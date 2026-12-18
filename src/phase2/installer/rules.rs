@@ -540,6 +540,9 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
         return Ok((true, None));
     }
 
+    if default_content.is_none() {
+        default_content = Some(super::bundle::embedded_default_rules().to_string());
+    }
     if let Some(ref def) = default_content {
         if current_content.as_deref() != Some(def.as_str()) {
             if let Some(rp) = rules_path.parent() {

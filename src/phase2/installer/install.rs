@@ -1,23 +1,20 @@
-//! `install`, `update`, and `uninstall` subcommands with atomic file syncing,
-//! `rules/*.local.md` preservation, `--dry-run`, isolated profile sync, and
-//! direct delegation to `super::super::updater`.
+//! `install` and `uninstall` subcommands with embedded bundle fallback,
+//! atomic stage-and-swap syncing, concrete OS-native `mcp_config.json`/`hooks.json`
+//! rendering, `rules/*.local.md` preservation, `PATH` bin shims, and `agy` CLI integration.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
-use super::super::updater::{
-    self, InstallKind, UpdateChannel, UpdateRunOptions, UpdateRunResult, UpdateRunStatus,
-};
+pub use super::update_cmd::run_update;
 use super::{
-    DEFAULT_REPO_URL, InstallerOptions, MAX_LOCAL_RULE_BYTES, NATIVE_BIN_NAME, OPTIONAL_DOC_FILES,
-    PLUGIN_NAME, RUNTIME_FILES, config, doctor, has_command, is_strict_ancestor_path, lstat_safe,
-    mcp_config, native_binary_path, now_epoch_ms, path_exists, resolve_source_repo_root, rules,
-    to_compare_path, tool_profile_tools_or_default,
+    InstallerOptions, MAX_LOCAL_RULE_BYTES, OPTIONAL_DOC_FILES, PLUGIN_NAME, RUNTIME_FILES,
+    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config, now_epoch_ms,
+    path_exists, resolve_source_repo_root, rules, shims, to_compare_path,
+    tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{
     is_native_rust_plugin_install, random_hex_bytes, read_regular_file_nofollow_bounded,
@@ -156,71 +153,6 @@ pub fn assert_source_files_present(src_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_native_binary_source(src_root: &Path) -> Result<PathBuf, String> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(real_exe) = fs::canonicalize(&exe)
-        && real_exe.is_file()
-    {
-        return Ok(real_exe);
-    }
-    let release_bin = src_root
-        .join("target")
-        .join("release")
-        .join(NATIVE_BIN_NAME);
-    if release_bin.is_file() {
-        return Ok(release_bin);
-    }
-    let bundled_bin = native_binary_path(src_root);
-    if bundled_bin.is_file() {
-        return Ok(bundled_bin);
-    }
-    Err(format!(
-        "Cannot locate native {NATIVE_BIN_NAME} binary (checked current executable and {}).",
-        release_bin.display()
-    ))
-}
-
-fn install_native_binary_atomically(src_root: &Path, dst_root: &Path) -> io::Result<()> {
-    let src_bin = resolve_native_binary_source(src_root)
-        .map_err(|msg| io::Error::new(io::ErrorKind::NotFound, msg))?;
-    let bin_dir = dst_root.join("bin");
-    fs::create_dir_all(&bin_dir)?;
-    let dst_bin = bin_dir.join(NATIVE_BIN_NAME);
-    if to_compare_path(&src_bin) != to_compare_path(&dst_bin) {
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".agy-fast-bin-")
-            .tempfile_in(&bin_dir)?;
-        let mut src_file = fs::File::open(&src_bin)?;
-        io::copy(&mut src_file, tmp.as_file_mut())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        tmp.as_file().sync_all()?;
-        if let Err(persist_err) = tmp.persist(&dst_bin) {
-            if cfg!(windows) {
-                fs::copy(persist_err.file.path(), &dst_bin)?;
-            } else {
-                return Err(persist_err.error);
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        let alias_path = bin_dir.join(PLUGIN_NAME);
-        let tmp_alias = bin_dir.join(format!(".agy-fast-alias-{}", random_hex_bytes(8)));
-        let _ = fs::remove_file(&tmp_alias);
-        std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)?;
-        if let Err(e) = fs::rename(&tmp_alias, &alias_path) {
-            let _ = fs::remove_file(&tmp_alias);
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
 pub fn copy_runtime_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
     assert_source_files_present(src_root)?;
     fs::create_dir_all(dst_root)
@@ -241,7 +173,7 @@ pub fn copy_runtime_files(src_root: &Path, dst_root: &Path) -> Result<(), String
         fs::copy(&src, &dst)
             .map_err(|e| format!("Failed to copy {} to {}: {e}", src.display(), dst.display()))?;
     }
-    install_native_binary_atomically(src_root, dst_root).map_err(|e| {
+    bundle::install_native_binary_atomically(Some(src_root), dst_root).map_err(|e| {
         format!(
             "Failed to install native binary into {}: {e}",
             dst_root.display()
@@ -272,14 +204,14 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
     let pid = std::process::id();
     for (seq, rel) in to_copy.into_iter().enumerate() {
         if rel == "plugin.json" {
-            install_native_binary_atomically(src_root, dst_root)?;
+            bundle::install_native_binary_atomically(Some(src_root), dst_root)?;
         }
         let src = src_root.join(rel);
         let dst = dst_root.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = std::path::PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
+        let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
         if let Err(e) = fs::copy(&src, &tmp) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -294,7 +226,7 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
 }
 
 struct IsolatedSyncSpec<'a> {
-    resolved_src: &'a Path,
+    source: &'a bundle::PluginSource,
     primary_global_dir: &'a Path,
     use_link: bool,
     tool_loading: &'a str,
@@ -305,7 +237,7 @@ struct IsolatedSyncSpec<'a> {
 }
 
 struct StageCopyRequest<'a> {
-    resolved_src: &'a Path,
+    source: &'a bundle::PluginSource,
     resolved_dst: &'a Path,
     tool_loading: &'a str,
     tool_profile: &'a str,
@@ -317,29 +249,33 @@ struct StageCopyRequest<'a> {
 }
 
 fn apply_copied_plugin_settings(
-    plugin_dir: &Path,
-    resolved_src: &Path,
+    write_dir: &Path,
+    final_plugin_dir: &Path,
+    source: &bundle::PluginSource,
     tool_loading: &str,
     tool_profile: &str,
     rules_profile: &str,
     effective_cmd: Option<&str>,
 ) -> Result<(), String> {
+    if is_native_rust_plugin_install(write_dir) {
+        bundle::apply_native_install_paths(write_dir, final_plugin_dir, effective_cmd)?;
+    }
     let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
-        plugin_dir,
+        write_dir,
         tool_loading,
         tool_profile,
         effective_cmd,
     )?;
-    if !is_native_rust_plugin_install(plugin_dir)
+    if !is_native_rust_plugin_install(write_dir)
         && let Some(cmd) = effective_cmd
     {
-        let _ = mcp_config::apply_command_to_copied_hooks(plugin_dir, cmd)?;
+        let _ = mcp_config::apply_command_to_copied_hooks(write_dir, cmd)?;
     }
-    let default_rules_src = resolved_src.join("rules").join("AGENTS.md");
+    let default_rules_src = source.as_dir().map(|d| d.join("rules").join("AGENTS.md"));
     let _ = rules::apply_rules_profile_to_copied_plugin_dir(
-        plugin_dir,
+        write_dir,
         rules_profile,
-        Some(&default_rules_src),
+        default_rules_src.as_deref(),
     )?;
     Ok(())
 }
@@ -365,10 +301,11 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
             )
         })?;
 
-    copy_runtime_files(req.resolved_src, stage_dir.path())?;
+    bundle::materialize_runtime_files(req.source, stage_dir.path())?;
     apply_copied_plugin_settings(
         stage_dir.path(),
-        req.resolved_src,
+        req.resolved_dst,
+        req.source,
         req.tool_loading,
         req.tool_profile,
         req.rules_profile,
@@ -404,7 +341,8 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
                 .is_some_and(|st| st.is_dir() && !st.file_type().is_symlink())
             && is_locked_error(&rename_err)
         {
-            if let Err(sync_err) = sync_runtime_files_atomically(req.resolved_src, req.resolved_dst)
+            if let Err(sync_err) =
+                bundle::sync_runtime_files_from_source_atomically(req.source, req.resolved_dst)
             {
                 if is_locked_error(&sync_err) {
                     return Err(format_locked_target_error(req.resolved_dst, &sync_err));
@@ -416,7 +354,8 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
             }
             apply_copied_plugin_settings(
                 req.resolved_dst,
-                req.resolved_src,
+                req.resolved_dst,
+                req.source,
                 req.tool_loading,
                 req.tool_profile,
                 req.rules_profile,
@@ -465,7 +404,7 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
 
 fn sync_isolated_profile(
     spec: &IsolatedSyncSpec<'_>,
-    isolated: &doctor::IsolatedProfile,
+    isolated: &agy_cli::IsolatedProfile,
 ) -> Result<(), String> {
     let iso_dir = &isolated.plugin_dir;
     if to_compare_path(iso_dir) == to_compare_path(spec.primary_global_dir) {
@@ -537,7 +476,7 @@ fn sync_isolated_profile(
 
     if allow_link {
         let link_target = if spec.use_link {
-            spec.resolved_src
+            spec.source.as_dir().unwrap_or(spec.primary_global_dir)
         } else {
             spec.primary_global_dir
         };
@@ -573,7 +512,7 @@ fn sync_isolated_profile(
     }
 
     let _ = stage_and_swap_copy(&StageCopyRequest {
-        resolved_src: spec.resolved_src,
+        source: spec.source,
         resolved_dst: iso_dir,
         tool_loading: spec.tool_loading,
         tool_profile: spec.tool_profile,
@@ -586,35 +525,59 @@ fn sync_isolated_profile(
     Ok(())
 }
 
+pub(crate) fn sync_isolated_profile_public(
+    source: &bundle::PluginSource,
+    primary_global_dir: &Path,
+    tool_loading: &str,
+    tool_profile: &str,
+    rules_profile: &str,
+    quiet: bool,
+    isolated: &agy_cli::IsolatedProfile,
+) -> Result<(), String> {
+    sync_isolated_profile(
+        &IsolatedSyncSpec {
+            source,
+            primary_global_dir,
+            use_link: false,
+            tool_loading,
+            tool_profile,
+            rules_profile,
+            effective_cmd: None,
+            quiet,
+        },
+        isolated,
+    )
+}
+
 pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
-    let raw_src = resolve_source_repo_root();
-    let resolved_src = fs::canonicalize(&raw_src).map_err(|e| {
-        format!(
-            "Cannot resolve source plugin directory {}: {e}",
-            raw_src.display()
-        )
-    })?;
+    let plugin_source = bundle::resolve_plugin_source();
     let resolved_dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     let dst_stat = lstat_safe(&resolved_dst);
 
     let mut same_directory = false;
-    if let Some(ref st) = dst_stat
-        && !st.file_type().is_symlink()
-    {
-        let src_cmp = to_compare_path(&resolved_src);
-        let dst_real = fs::canonicalize(&resolved_dst).unwrap_or_else(|_| resolved_dst.clone());
-        let dst_cmp = to_compare_path(&dst_real);
-        same_directory = src_cmp == dst_cmp;
-        if is_strict_ancestor_path(&dst_cmp, &src_cmp) {
-            return Err(format!(
-                "Refusing to install into {}: target is an ancestor directory of {}.",
-                resolved_dst.display(),
-                resolved_src.display()
-            ));
+    if let bundle::PluginSource::Directory(ref resolved_src) = plugin_source {
+        if let Some(ref st) = dst_stat
+            && !st.file_type().is_symlink()
+        {
+            let src_cmp = to_compare_path(resolved_src);
+            let dst_real = fs::canonicalize(&resolved_dst).unwrap_or_else(|_| resolved_dst.clone());
+            let dst_cmp = to_compare_path(&dst_real);
+            same_directory = src_cmp == dst_cmp;
+            if is_strict_ancestor_path(&dst_cmp, &src_cmp) {
+                return Err(format!(
+                    "Refusing to install into {}: target is an ancestor directory of {}.",
+                    resolved_dst.display(),
+                    resolved_src.display()
+                ));
+            }
         }
+        assert_source_files_present(resolved_src)?;
+    } else if opts.use_link {
+        return Err(String::from(
+            "Cannot use --link from a standalone binary without a local source repository checkout. Run without --link to install from the embedded plugin bundle.",
+        ));
     }
 
-    assert_source_files_present(&resolved_src)?;
     let eff_tool_loading = config::resolve_effective_tool_loading(&opts.tool_loading);
     let eff_tool_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
     let eff_rules_profile = config::resolve_effective_rules_profile(&opts.rules_profile);
@@ -630,12 +593,19 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             let mode = if opts.use_link { "link" } else { "copy" };
             println!(
                 "[dry-run] Would install agy-fast ({mode}) from {} to {}",
-                resolved_src.display(),
+                plugin_source.display_label(),
                 resolved_dst.display()
             );
             println!(
                 "[dry-run] toolLoading={eff_tool_loading}, toolProfile={eff_tool_profile}, rulesProfile={eff_rules_profile}"
             );
+            if opts.bin_shim || !opts.bin_shim_dir.is_empty() {
+                let shim_dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+                println!(
+                    "[dry-run] Would sync PATH bin shims in {}",
+                    shim_dir.display()
+                );
+            }
         }
         return Ok(());
     }
@@ -648,6 +618,11 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     } else if opts.use_link {
+        let Some(resolved_src) = plugin_source.as_dir() else {
+            return Err(String::from(
+                "Cannot use --link without a local source directory.",
+            ));
+        };
         assert_removable_target(&resolved_dst)?;
         let (replaced_local, _) = rules::snapshot_local_rule_files(&resolved_dst);
         if let Some(parent) = resolved_dst.parent() {
@@ -660,7 +635,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             }
             return Err(format!("Failed to remove {}: {e}", resolved_dst.display()));
         }
-        create_dir_link(&resolved_src, &resolved_dst)?;
+        create_dir_link(resolved_src, &resolved_dst)?;
         if !opts.quiet {
             println!(
                 "Linked {} -> {}",
@@ -683,7 +658,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         assert_removable_target(&resolved_dst)?;
         let (preserved_local, skipped_local) = rules::snapshot_local_rule_files(&resolved_dst);
         let (restored, in_place_synced) = stage_and_swap_copy(&StageCopyRequest {
-            resolved_src: &resolved_src,
+            source: &plugin_source,
             resolved_dst: &resolved_dst,
             tool_loading: &eff_tool_loading,
             tool_profile: &eff_tool_profile,
@@ -734,15 +709,21 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         }
     }
 
+    let want_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty();
+    if want_shims {
+        let shim_dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+        let _ = shims::sync_bin_shims(&resolved_dst, &shim_dir, opts.quiet)?;
+    }
+
     let is_global_target = !opts.is_project && !opts.is_custom_target;
     let sync_isolated = is_global_target && !opts.skip_acp;
     let isolated_targets = if sync_isolated {
-        doctor::discover_isolated_plugin_dirs(&resolved_dst)
+        agy_cli::discover_isolated_plugin_dirs(&resolved_dst)
     } else {
         Vec::new()
     };
     let iso_spec = IsolatedSyncSpec {
-        resolved_src: &resolved_src,
+        source: &plugin_source,
         primary_global_dir: &resolved_dst,
         use_link: opts.use_link,
         tool_loading: &eff_tool_loading,
@@ -755,19 +736,15 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         sync_isolated_profile(&iso_spec, isolated)?;
     }
 
-    if is_global_target && !opts.skip_enable && has_command("agy", &["--version"]) {
-        let status = Command::new("agy")
-            .args(["plugin", "enable", PLUGIN_NAME])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    let agy_probe = agy_cli::probe_agy_cli();
+    if is_global_target && !opts.skip_enable && agy_probe.available {
+        let enabled = agy_cli::enable_plugin_via_agy(PLUGIN_NAME);
         if !opts.quiet {
-            if status.is_ok_and(|s| s.success()) {
+            if enabled {
                 println!("Enabled plugin '{PLUGIN_NAME}' via agy CLI.");
             } else {
                 println!(
-                    "Note: could not auto-enable via 'agy plugin enable {PLUGIN_NAME}'. Enable it in Antigravity Customizations UI."
+                    "Note: could not auto-enable via 'agy plugin enable {PLUGIN_NAME}'. Enable it in Antigravity Customizations UI or '/plugin' in agy CLI."
                 );
             }
         }
@@ -782,7 +759,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         check_hygiene: false,
         workspace_dir: std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone()),
         bin_shim_dir: opts.bin_shim_dir.clone(),
-        check_bin_shims: false,
+        check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
         json: false,
     };
@@ -794,7 +771,9 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     if !opts.quiet {
         println!();
         println!("Installation complete. Next steps:");
-        println!("  - Antigravity CLI (agy)    : Start a new session to activate agy-fast.");
+        println!(
+            "  - Antigravity CLI (agy)    : Start a new `agy` session (check `/plugin` and `/mcp`)."
+        );
         println!(
             "  - Antigravity Desktop / IDE: Open Customizations -> Installed and ensure 'agy-fast' is enabled."
         );
@@ -820,306 +799,13 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn prompt_update_decision(question: &str) -> &'static str {
-    print!("{question}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
-        return "no";
-    }
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => "yes",
-        "s" | "skip" => "skip",
-        _ => "no",
-    }
-}
-
-fn is_skipped_status(status: UpdateRunStatus) -> bool {
-    matches!(
-        status,
-        UpdateRunStatus::SkippedDisabled
-            | UpdateRunStatus::SkippedLocked
-            | UpdateRunStatus::ManualUpdateRequired
-    )
-}
-
-pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
-    let resolved_dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
-    if !path_exists(&resolved_dst) {
-        return Err(format!(
-            "agy-fast is not installed at {}. Run 'install' first.",
-            resolved_dst.display()
-        ));
-    }
-
-    if opts.dry_run {
-        if !opts.quiet {
-            println!(
-                "[dry-run] Would run update for {} (checkOnly={}, force={})",
-                resolved_dst.display(),
-                opts.check_only,
-                opts.force
-            );
-        }
-        return Ok(());
-    }
-
-    if !opts.check_only {
-        let _ = config::persist_config_patch_from_opts(opts, false)?;
-    }
-
-    let env_map = updater::current_env();
-
-    let run_skip = |raw_ver: &str| -> Result<(), String> {
-        let lower = raw_ver.to_ascii_lowercase();
-        if lower == "none" || lower == "clear" {
-            let _ = updater::clear_skipped_version(&env_map, Some(&resolved_dst))?;
-            if !opts.quiet {
-                println!("Cleared skipped update version preference.");
-            }
-        } else {
-            let res = updater::skip_update_version(raw_ver, &env_map, Some(&resolved_dst))?;
-            if !opts.quiet {
-                println!("Skipped notifications for agy-fast v{}.", res.version);
-            }
-        }
-        Ok(())
-    };
-
-    if !opts.skip_version.is_empty() {
-        return run_skip(&opts.skip_version);
-    }
-
-    let channel_opt = if opts.channel.is_empty() {
-        None
-    } else {
-        UpdateChannel::from_str_opt(&opts.channel)
-    };
-    let repo_opt = if !opts.repo_url.is_empty() {
-        Some(opts.repo_url.clone())
-    } else if opts.clear_repo_url {
-        Some(DEFAULT_REPO_URL.to_string())
-    } else {
-        None
-    };
-
-    let make_run_opts = |check_only: bool| UpdateRunOptions {
-        plugin_dir: resolved_dst.clone(),
-        check_only,
-        force: opts.force,
-        background: false,
-        channel: channel_opt,
-        repo_url: repo_opt.clone(),
-        timeout_ms: Some(60_000),
-        env: Some(&env_map),
-        http_client: None,
-        checksums_text: None,
-    };
-
-    let mut result: Option<UpdateRunResult> = None;
-
-    if opts.prompt_update && !opts.check_only {
-        let check_res = updater::run_plugin_update(&make_run_opts(true));
-        if check_res.status == UpdateRunStatus::Error {
-            if !opts.quiet {
-                println!("{}", check_res.message);
-            }
-            return Err(check_res.error.unwrap_or(check_res.message));
-        }
-        if check_res.status == UpdateRunStatus::Available {
-            if !opts.quiet {
-                println!("{}", check_res.message);
-                if let Some(ref sha) = check_res.commit_sha {
-                    let short: String = sha.chars().take(12).collect();
-                    println!("Commit       : {short}");
-                }
-                if let Some(ref url) = check_res.compare_url {
-                    println!("Compare diff : {url}");
-                }
-                if let Some(ref url) = check_res.release_url {
-                    println!("Release notes: {url}");
-                }
-                if let Some(ref ts) = check_res.published_at {
-                    println!("Published at : {ts}");
-                }
-            }
-            let target_label = match &check_res.latest_version {
-                Some(lv) => format!("v{} -> v{lv}", check_res.current_version),
-                None => format!(
-                    "branch '{}'",
-                    check_res.latest_ref.as_deref().unwrap_or("main")
-                ),
-            };
-            let is_managed = matches!(
-                check_res.install_kind,
-                InstallKind::Copied | InstallKind::GitClone
-            );
-            let question = if is_managed {
-                format!(
-                    "Update agy-fast {target_label} now? [y]es / [n]o / [s]kip this version (default: n): "
-                )
-            } else {
-                format!(
-                    "This install ({}) requires manual git pull/build. Skip notifications for {target_label}? [s]kip / [n]o (default: n): ",
-                    check_res.install_kind.as_str()
-                )
-            };
-            match prompt_update_decision(&question) {
-                "skip" => {
-                    if let Some(ref lv) = check_res.latest_version {
-                        run_skip(lv)?;
-                    } else if !opts.quiet {
-                        println!("Skipped for now (no semver version tag to persist).");
-                    }
-                    return Ok(());
-                }
-                "yes" if is_managed => {}
-                _ => {
-                    if !opts.quiet {
-                        if is_managed {
-                            println!(
-                                "Update declined. Run `agy-fast update` whenever you are ready."
-                            );
-                        } else {
-                            println!("No changes made.");
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        } else {
-            result = Some(check_res);
-        }
-    }
-
-    let final_res =
-        result.unwrap_or_else(|| updater::run_plugin_update(&make_run_opts(opts.check_only)));
-
-    if !opts.check_only
-        && final_res.status != UpdateRunStatus::Error
-        && !is_skipped_status(final_res.status)
-        && (!opts.tool_loading.is_empty()
-            || !opts.tool_profile.is_empty()
-            || !opts.rules_profile.is_empty()
-            || !opts.node_path.is_empty()
-            || opts.force)
-    {
-        let eff_mode = config::resolve_effective_tool_loading(&opts.tool_loading);
-        let eff_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-        let eff_rules = config::resolve_effective_rules_profile(&opts.rules_profile);
-        let eff_node_bin = config::resolve_effective_node_path(&opts.node_path);
-        let cmd_opt = if eff_node_bin == "auto" {
-            None
-        } else {
-            Some(eff_node_bin.as_str())
-        };
-        let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
-            &resolved_dst,
-            &eff_mode,
-            &eff_profile,
-            cmd_opt,
-        );
-        if !is_native_rust_plugin_install(&resolved_dst)
-            && let Some(cmd) = cmd_opt
-        {
-            let _ = mcp_config::apply_command_to_copied_hooks(&resolved_dst, cmd);
-        }
-        let _ = rules::apply_rules_profile_to_copied_plugin_dir(&resolved_dst, &eff_rules, None);
-    }
-
-    if !opts.quiet {
-        println!("{}", final_res.message);
-        if opts.check_only && final_res.status == UpdateRunStatus::Available {
-            if let Some(ref sha) = final_res.commit_sha {
-                let short: String = sha.chars().take(12).collect();
-                println!("Commit       : {short}");
-            }
-            if let Some(ref url) = final_res.compare_url {
-                println!("Compare diff : {url}");
-            }
-            if let Some(ref url) = final_res.release_url {
-                println!("Release notes: {url}");
-            }
-            println!("  - Update now : agy-fast update");
-            if let Some(ref lv) = final_res.latest_version {
-                println!("  - Skip v{lv}: agy-fast update --skip-version {lv}");
-            }
-            println!("  - Auto-update: agy-fast config --auto-update auto");
-            println!("  - Turn off   : agy-fast config --auto-update off");
-        }
-    }
-
-    if final_res.status == UpdateRunStatus::Error {
-        return Err(final_res.error.unwrap_or(final_res.message));
-    }
-
-    if !opts.check_only
-        && !is_skipped_status(final_res.status)
-        && (!opts.channel.is_empty() || !opts.repo_url.is_empty() || opts.clear_repo_url)
-    {
-        let mut post_patch = Map::new();
-        let mut post_delete = Vec::new();
-        if !opts.channel.is_empty() {
-            post_patch.insert(String::from("channel"), json!(opts.channel));
-        }
-        if !opts.repo_url.is_empty() {
-            post_patch.insert(String::from("repoUrl"), json!(opts.repo_url));
-        }
-        if opts.clear_repo_url {
-            post_delete.push("repoUrl");
-        }
-        let _ = config::write_updater_config_file(&post_patch, &post_delete)?;
-    }
-
-    if final_res.status == UpdateRunStatus::Updated {
-        let is_global = !opts.is_project && !opts.is_custom_target;
-        let sync_isolated = is_global && !opts.skip_acp;
-        if sync_isolated && let Ok(link_target) = fs::canonicalize(&resolved_dst) {
-            let eff_mode = config::resolve_effective_tool_loading(&opts.tool_loading);
-            let eff_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-            let eff_rules = config::resolve_effective_rules_profile(&opts.rules_profile);
-            let iso_spec = IsolatedSyncSpec {
-                resolved_src: &link_target,
-                primary_global_dir: &link_target,
-                use_link: false,
-                tool_loading: &eff_mode,
-                tool_profile: &eff_profile,
-                rules_profile: &eff_rules,
-                effective_cmd: None,
-                quiet: opts.quiet,
-            };
-            for isolated in doctor::discover_isolated_plugin_dirs(&resolved_dst) {
-                let _ = sync_isolated_profile(&iso_spec, &isolated);
-            }
-        }
-        let doc_opts = doctor::DoctorOptions {
-            check_isolated: sync_isolated,
-            skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
-            bin_shim_dir: opts.bin_shim_dir.clone(),
-            ..doctor::DoctorOptions::default()
-        };
-        let outcome = doctor::run_doctor(&resolved_dst, opts.quiet, &doc_opts)?;
-        if !outcome.ok {
-            return Err(String::from("Post-update health check failed."));
-        }
-        if !opts.quiet {
-            println!();
-            println!(
-                "Update complete. Start a new session (or reload Desktop/IDE window) to load the updated MCP server."
-            );
-        }
-    }
-
-    Ok(())
-}
-
 pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     let resolved_dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     let dst_stat = lstat_safe(&resolved_dst);
     let is_global_target = !opts.is_project && !opts.is_custom_target;
     let sync_isolated = is_global_target && !opts.skip_acp;
-    let existing_isolated: Vec<doctor::IsolatedProfile> = if sync_isolated {
-        doctor::discover_isolated_plugin_dirs(&resolved_dst)
+    let existing_isolated: Vec<agy_cli::IsolatedProfile> = if sync_isolated {
+        agy_cli::discover_isolated_plugin_dirs(&resolved_dst)
             .into_iter()
             .filter(|iso| lstat_safe(&iso.plugin_dir).is_some())
             .collect()
@@ -1195,14 +881,13 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     if dst_stat.is_some()
         && is_global_target
         && !opts.skip_enable
-        && has_command("agy", &["--version"])
+        && agy_cli::probe_agy_cli().available
     {
-        let _ = Command::new("agy")
-            .args(["plugin", "disable", PLUGIN_NAME])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = agy_cli::disable_plugin_via_agy(PLUGIN_NAME);
+    }
+
+    if opts.bin_shim || !opts.bin_shim_dir.is_empty() || is_global_target {
+        let _ = shims::remove_bin_shims(&resolved_dst, &opts.bin_shim_dir, opts.quiet)?;
     }
 
     for iso in &existing_isolated {

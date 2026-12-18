@@ -8,10 +8,10 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use super::{
-    EXPECTED_MCP_TOOLS, InstallerOptions, NATIVE_MCP_COMMAND, config, escape_posix_double_quoted,
-    escape_posix_single_quoted, has_control_chars, is_native_mcp_command, native_binary_path,
-    path_exists, resolve_source_repo_root, rules, tool_profile_tools,
-    tool_profile_tools_or_default, write_file_atomically,
+    EXPECTED_MCP_TOOLS, InstallerOptions, NATIVE_MCP_COMMAND, bundle, config,
+    escape_posix_double_quoted, escape_posix_single_quoted, has_control_chars,
+    is_native_mcp_command, native_binary_path, path_exists, resolve_source_repo_root, rules,
+    tool_profile_tools, tool_profile_tools_or_default, write_file_atomically,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 use crate::utils::rules_profile::COMPACT_RULES_MARKER;
@@ -112,7 +112,7 @@ pub fn render_mcp_config_snippet(
     let (effective_command, mut args) = if is_native_mcp_command(command) {
         (command.to_string(), Vec::new())
     } else if is_native_mcp_command(mcp_entry_posix) {
-        let cmd = if host == "antigravity" {
+        let cmd = if host == "antigravity" && mcp_entry_posix.is_empty() {
             String::from(NATIVE_MCP_COMMAND)
         } else {
             mcp_entry_posix.to_string()
@@ -541,24 +541,28 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
         fast.insert(String::from("args"), Value::Array(cleaned));
     }
 
+    let has_unexpanded_plugin_var =
+        existing_cmd.contains("${PLUGIN_ROOT}") || existing_cmd.contains("${PLUGIN_DATA}");
+    let concrete_native_cmd = bundle::render_installed_native_mcp_command(plugin_dir);
+
     if let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) {
         if (cmd == "node" && (is_native_install || cleaned_args_empty))
             || (is_native_install && !is_native_mcp_command(cmd))
         {
-            if !is_native_mcp_command(&existing_cmd) {
-                fast.insert(
-                    String::from("command"),
-                    Value::String(String::from(NATIVE_MCP_COMMAND)),
-                );
+            if !is_native_mcp_command(&existing_cmd) || has_unexpanded_plugin_var {
+                fast.insert(String::from("command"), Value::String(concrete_native_cmd));
             }
         } else {
             fast.insert(String::from("command"), Value::String(cmd.to_string()));
         }
-    } else if existing_cmd == "node" && cleaned_args_empty {
-        fast.insert(
-            String::from("command"),
-            Value::String(String::from(NATIVE_MCP_COMMAND)),
-        );
+    } else if (is_native_install
+        && (existing_cmd.is_empty()
+            || existing_cmd == "node"
+            || existing_cmd == NATIVE_MCP_COMMAND
+            || has_unexpanded_plugin_var))
+        || (existing_cmd == "node" && cleaned_args_empty)
+    {
+        fast.insert(String::from("command"), Value::String(concrete_native_cmd));
     }
 
     if mode == "lazy" {
@@ -769,7 +773,9 @@ pub fn run_mcp_config(opts: &InstallerOptions) -> Result<(), String> {
         return Ok(());
     }
     let snippet_cmd = if opts.node_path.is_empty() || opts.node_path == "auto" {
-        if host == "antigravity" {
+        if exists {
+            posix.as_str()
+        } else if host == "antigravity" {
             NATIVE_MCP_COMMAND
         } else {
             posix.as_str()
