@@ -251,40 +251,90 @@ pub fn render_windows_ps1_shim(
     let target_json = serde_json::to_string(&target_str)
         .map_err(|e| format!("Failed to encode PowerShell shim target: {e}"))?;
     let ps_expr = to_windows_ps1_string_expr(&target_str);
+    let restore_env = |out: &mut Vec<String>, indent: &str| {
+        if invoke_as_installer {
+            out.push(format!("{indent}if ($null -eq $__agyPrevInvokedAs) {{"));
+            out.push(format!(
+                "{indent}  Remove-Item Env:AGY_FAST_INVOKED_AS -ErrorAction SilentlyContinue"
+            ));
+            out.push(format!("{indent}}} else {{"));
+            out.push(format!(
+                "{indent}  $env:AGY_FAST_INVOKED_AS = $__agyPrevInvokedAs"
+            ));
+            out.push(format!("{indent}}}"));
+        }
+    };
     let mut lines = vec![
         WINDOWS_PS1_SHIM_MARKER.to_string(),
         format!("{WINDOWS_PS1_TARGET_PREFIX} {target_json}"),
-        format!("$target = {ps_expr}"),
+        "begin {".to_string(),
+        format!("  $target = {ps_expr}"),
+        "  $__agyArgs = $args".to_string(),
+        "  $__agyPipe = $null".to_string(),
+        "  $__agyFailed = $false".to_string(),
     ];
     if invoke_as_installer {
-        lines.push("$prevInvokedAs = $env:AGY_FAST_INVOKED_AS".to_string());
-        lines.push("$env:AGY_FAST_INVOKED_AS = 'agy-fast'".to_string());
-        lines.push("try {".to_string());
-        lines.push("  if ($MyInvocation.ExpectingInput) {".to_string());
-        lines.push("    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)".to_string());
-        lines.push("    $input | & $target @args".to_string());
-        lines.push("  } else {".to_string());
-        lines.push("    & $target @args".to_string());
-        lines.push("  }".to_string());
-        lines.push("  exit $LASTEXITCODE".to_string());
-        lines.push("} finally {".to_string());
-        lines.push("  if ($null -eq $prevInvokedAs) {".to_string());
-        lines.push(
-            "    Remove-Item Env:AGY_FAST_INVOKED_AS -ErrorAction SilentlyContinue".to_string(),
-        );
-        lines.push("  } else {".to_string());
-        lines.push("    $env:AGY_FAST_INVOKED_AS = $prevInvokedAs".to_string());
-        lines.push("  }".to_string());
-        lines.push("}".to_string());
-    } else {
-        lines.push("if ($MyInvocation.ExpectingInput) {".to_string());
-        lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)".to_string());
-        lines.push("  $input | & $target @args".to_string());
-        lines.push("} else {".to_string());
-        lines.push("  & $target @args".to_string());
-        lines.push("}".to_string());
-        lines.push("exit $LASTEXITCODE".to_string());
+        lines.push("  $__agyPrevInvokedAs = $env:AGY_FAST_INVOKED_AS".to_string());
+        lines.push("  $env:AGY_FAST_INVOKED_AS = 'agy-fast'".to_string());
     }
+    lines.push("  if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {".to_string());
+    lines.push(
+        "    [Console]::Error.WriteLine(\"agy-fast shim target not found: $target\")".to_string(),
+    );
+    lines.push("    $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "    ");
+    lines.push("    exit 127".to_string());
+    lines.push("  }".to_string());
+    lines.push("  if ($MyInvocation.ExpectingInput) {".to_string());
+    lines.push("    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)".to_string());
+    lines.push("    $global:LASTEXITCODE = $null".to_string());
+    lines.push("    try {".to_string());
+    lines.push(
+        "      $__agyPipe = { & $target @__agyArgs }.GetSteppablePipeline($MyInvocation.CommandOrigin)"
+            .to_string(),
+    );
+    lines.push("      $__agyPipe.Begin($true)".to_string());
+    lines.push("    } catch {".to_string());
+    lines.push("      [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("      $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "      ");
+    lines.push("      exit 1".to_string());
+    lines.push("    }".to_string());
+    lines.push("  }".to_string());
+    lines.push("}".to_string());
+    lines.push("process {".to_string());
+    lines.push("  if ($null -ne $__agyPipe) {".to_string());
+    lines.push("    try {".to_string());
+    lines.push("      $__agyPipe.Process($_)".to_string());
+    lines.push("    } catch {".to_string());
+    lines.push("      [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("      $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "      ");
+    lines.push("      exit 1".to_string());
+    lines.push("    }".to_string());
+    lines.push("  }".to_string());
+    lines.push("}".to_string());
+    lines.push("end {".to_string());
+    lines.push("  try {".to_string());
+    lines.push("    if ($null -ne $__agyPipe) {".to_string());
+    lines.push("      $__agyPipe.End()".to_string());
+    lines.push("    } else {".to_string());
+    lines.push("      $global:LASTEXITCODE = $null".to_string());
+    lines.push("      & $target @__agyArgs".to_string());
+    lines.push("    }".to_string());
+    lines.push("  } catch {".to_string());
+    lines.push("    [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("    $__agyFailed = $true".to_string());
+    lines.push("  } finally {".to_string());
+    restore_env(&mut lines, "    ");
+    lines.push("  }".to_string());
+    lines.push("  if ($__agyFailed) { exit 1 }".to_string());
+    lines.push("  if ($null -eq $LASTEXITCODE) {".to_string());
+    lines.push("    if (-not $?) { exit 1 }".to_string());
+    lines.push("    exit 0".to_string());
+    lines.push("  }".to_string());
+    lines.push("  exit $LASTEXITCODE".to_string());
+    lines.push("}".to_string());
     lines.push(String::new());
     Ok(lines.join("\r\n"))
 }
@@ -374,6 +424,7 @@ pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> 
         };
         let out = Command::new(ps_exe)
             .args(["-NoProfile", "-Command", "Get-ExecutionPolicy"])
+            .env_remove("PSExecutionPolicyPreference")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -560,8 +611,14 @@ pub fn sync_bin_shims(
     if cfg!(windows) && !ps1_policy.allowed {
         for spec in WINDOWS_PS1_SHIM_SPECS {
             let ps1_path = shim_dir.join(spec.file_name);
-            if is_shim_owned_by_install(&ps1_path, shim_dir, spec.kind, &target_bin, plugin_dir) {
-                let _ = fs::remove_file(&ps1_path);
+            if is_shim_owned_by_install(&ps1_path, shim_dir, spec.kind, &target_bin, plugin_dir)
+                && let Err(err) = fs::remove_file(&ps1_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "Failed to remove disabled PowerShell shim {}: {err}",
+                    ps1_path.display()
+                ));
             }
         }
         if !quiet && ps1_policy.source != "env" {

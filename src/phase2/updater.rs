@@ -2104,6 +2104,15 @@ pub fn consume_snapshot_update_notice(
         state.available_install_kind,
         Some(InstallKind::Symlink | InstallKind::DevSource | InstallKind::GitDirty)
     );
+    let effective_native_kind = state
+        .available_install_kind
+        .unwrap_or_else(|| detect_install_kind(plugin_dir, env));
+    let is_native_auto_eligible = is_native
+        && effective_native_kind == InstallKind::Copied
+        && !state
+            .available_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("manual update required"));
 
     if let Some(ver) = state.available_version.as_deref()
         && compare_semver(ver, current_version) == Ordering::Greater
@@ -2131,7 +2140,7 @@ pub fn consume_snapshot_update_notice(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map_or_else(String::new, |u| format!(" | {u}"));
-        if is_native && !is_manual {
+        if is_native_auto_eligible {
             return Some(format!(
                 "[agy-fast] Update available: v{current_version} -> v{ver}{reason}. Run: agy-fast update --prompt (or --skip-version {ver}){url_suffix}"
             ));
@@ -3144,7 +3153,10 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         &mut staging_dir,
     );
 
-    if let Some(dir) = staging_dir {
+    let preserve_staging = matches!(&outcome, Err(msg) if msg.contains("rollback incomplete"));
+    if let Some(dir) = staging_dir
+        && !preserve_staging
+    {
         let _ = fs::remove_dir_all(dir);
     }
     drop(lock_guard);
@@ -3380,7 +3392,6 @@ fn run_plugin_update_inner(
                     remote: &remote,
                     current_version,
                     install_kind,
-                    settings,
                     updated_known_tags,
                     compare_url,
                     explicit_checksums: opts.checksums_text.as_deref(),

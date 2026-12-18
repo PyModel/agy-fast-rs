@@ -15,8 +15,9 @@ use agy_fast::phase2::installer::mcp_config::{
 use agy_fast::phase2::installer::parse_args;
 use agy_fast::phase2::installer::rules::apply_rules_profile_to_copied_plugin_dir;
 use agy_fast::phase2::installer::shims::{
-    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims, remove_bin_shims,
-    render_windows_cmd_shim, sync_bin_shims,
+    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims,
+    probe_windows_powershell_execution_policy, remove_bin_shims, render_windows_cmd_shim,
+    sync_bin_shims,
 };
 use agy_fast::runtime::{ParsedServerCliArgs, SERVER_VERSION, parse_mcp_server_cli_args};
 use serde_json::{Value, json};
@@ -79,7 +80,13 @@ fn shims_enforce_ownership_preflight_and_sibling_isolation() -> TestResult {
 
     // Install shims for plugin_a.
     let installed_a = sync_bin_shims(&plugin_a, &shim_dir, true)?;
-    assert_eq!(installed_a.len(), 2);
+    let expected_shim_count =
+        if cfg!(windows) && probe_windows_powershell_execution_policy(None).allowed {
+            4
+        } else {
+            2
+        };
+    assert_eq!(installed_a.len(), expected_shim_count);
     assert!(has_owned_bin_shims(&plugin_a, &shim_dir.to_string_lossy()));
     assert!(!has_owned_bin_shims(&plugin_b, &shim_dir.to_string_lossy()));
 
@@ -410,6 +417,11 @@ fn install_sh_404_diagnostics_and_releases_api_fallback_with_embedded_bundle() -
     let tmp = tempfile::tempdir()?;
     let mock_bin = tmp.path().join("mock-bin");
     fs::create_dir_all(&mock_bin)?;
+
+    // Keep Rosetta detection deterministic when an x86_64 test binary runs on Apple Silicon.
+    let mock_sysctl = mock_bin.join("sysctl");
+    fs::write(&mock_sysctl, "#!/bin/sh\necho 0\n")?;
+    fs::set_permissions(&mock_sysctl, fs::Permissions::from_mode(0o755))?;
 
     // Pack the compiled agy-fast-mcp binary into a real tar.gz + matching .sha256.
     let stage = tmp

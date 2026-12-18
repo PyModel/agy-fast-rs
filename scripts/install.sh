@@ -24,6 +24,7 @@ UNINSTALL=0
 QUIET=0
 DRY_RUN=0
 USE_EMBEDDED_BUNDLE=0
+HAS_PATH_FORWARD_ARG=0
 FORWARD_ARGS=()
 
 usage() {
@@ -143,6 +144,11 @@ while [[ $# -gt 0 ]]; do
       FORWARD_ARGS+=("$1")
       shift
       ;;
+    --project|--project=*|--target|--target=*|--dir|--dir=*|--bin-shim-dir|--bin-shim-dir=*)
+      HAS_PATH_FORWARD_ARG=1
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
     *)
       FORWARD_ARGS+=("$1")
       shift
@@ -216,13 +222,25 @@ download_release_file() {
   rm -f "$dest"
   if ! http_code="$(curl --proto '=https' --tlsv1.2 -sSL --retry 3 --retry-delay 2 --connect-timeout 15 -w '%{http_code}' -o "$dest" "$url")"; then
     rm -f "$dest"
-    printf '%s' "${http_code:-000}"
+    printf '000'
     return 0
   fi
   if [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
     rm -f "$dest"
   fi
   printf '%s' "${http_code:-000}"
+}
+
+linux_host_supports_glibc() {
+  if command -v ldd >/dev/null 2>&1; then
+    if ldd --version 2>&1 | grep -qiE 'glibc|gnu libc'; then
+      return 0
+    fi
+  fi
+  if [[ -e /lib64/ld-linux-x86-64.so.2 || -e /lib/ld-linux-aarch64.so.1 || -e /lib/x86_64-linux-gnu/libc.so.6 || -e /lib/aarch64-linux-gnu/libc.so.6 ]]; then
+    return 0
+  fi
+  return 1
 }
 
 find_latest_tag_with_assets() {
@@ -341,7 +359,7 @@ else
   HTTP_CODE="$(download_release_file "$ARCHIVE_URL" "$WORK_DIR/$ARCHIVE_NAME")"
 
   if [[ "$HTTP_CODE" == "404" && "$VERSION" == "latest" ]]; then
-    if [[ "$TRIPLE" == *-unknown-linux-musl ]]; then
+    if [[ "$TRIPLE" == *-unknown-linux-musl ]] && linux_host_supports_glibc; then
       GNU_TRIPLE="${TRIPLE%-musl}-gnu"
       GNU_ARCHIVE_NAME="agy-fast-rs-${GNU_TRIPLE}.tar.gz"
       GNU_CHECKSUM_NAME="${GNU_ARCHIVE_NAME}.sha256"
@@ -359,7 +377,7 @@ else
 
   if [[ "$HTTP_CODE" == "404" && "$VERSION" == "latest" ]]; then
     FALLBACK_TAG="$(find_latest_tag_with_assets "$REPO" "$ARCHIVE_NAME" "$CHECKSUM_NAME")"
-    if [[ -z "$FALLBACK_TAG" && "$TRIPLE" == *-unknown-linux-musl ]]; then
+    if [[ -z "$FALLBACK_TAG" && "$TRIPLE" == *-unknown-linux-musl ]] && linux_host_supports_glibc; then
       GNU_TRIPLE="${TRIPLE%-musl}-gnu"
       GNU_ARCHIVE_NAME="agy-fast-rs-${GNU_TRIPLE}.tar.gz"
       GNU_CHECKSUM_NAME="${GNU_ARCHIVE_NAME}.sha256"
@@ -409,7 +427,15 @@ fi
 
 log "Running agy-fast-mcp install --bin-shim..."
 if [[ "$USE_EMBEDDED_BUNDLE" -eq 1 ]]; then
-  AGY_FAST_PLUGIN_SOURCE=embedded "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+  if [[ "$HAS_PATH_FORWARD_ARG" -eq 0 && -n "$WORK_DIR" ]]; then
+    mkdir -p "$WORK_DIR/run-cwd"
+    (
+      cd "$WORK_DIR/run-cwd"
+      exec env -u PLUGIN_ROOT -u AGY_PLUGIN_ROOT AGY_FAST_PLUGIN_SOURCE=embedded "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+    )
+  else
+    env -u PLUGIN_ROOT -u AGY_PLUGIN_ROOT AGY_FAST_PLUGIN_SOURCE=embedded "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+  fi
 else
   "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
 fi

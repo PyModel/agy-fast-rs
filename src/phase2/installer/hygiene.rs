@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -27,6 +28,11 @@ pub const STORAGE_WARN_STALE_SESSIONS: usize = 50;
 pub const HOST_HYGIENE_SCAN_BUDGET_MS: u64 = 1_000;
 
 const MAX_RULES_PER_SUBDIR: usize = 16;
+const MAX_RULE_DIR_ENTRIES: usize = 256;
+
+fn is_not_found(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+}
 
 fn mtime_ms(meta: &fs::Metadata) -> u64 {
     meta.modified()
@@ -91,20 +97,36 @@ pub fn inspect_local_antigravity_storage(
             .join("userdata")
             .join("providers")
             .join("antigravity");
-        if let Ok(entries) = fs::read_dir(&t3_root) {
-            for entry in entries.flatten() {
-                if Instant::now() >= deadline {
-                    partial = true;
-                    break;
-                }
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    push_unique_dir(
-                        &mut app_seen,
-                        &mut app_dirs,
-                        entry.path().join("antigravity-acp"),
-                    );
+        match fs::read_dir(&t3_root) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    if Instant::now() >= deadline {
+                        partial = true;
+                        break;
+                    }
+                    let Ok(entry) = entry_res else {
+                        partial = true;
+                        continue;
+                    };
+                    match entry.file_type() {
+                        Ok(ft) if ft.is_dir() => {
+                            push_unique_dir(
+                                &mut app_seen,
+                                &mut app_dirs,
+                                entry.path().join("antigravity-acp"),
+                            );
+                        }
+                        Err(err) if !is_not_found(&err) => {
+                            partial = true;
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
                 }
             }
+            Err(err) if !is_not_found(&err) => {
+                partial = true;
+            }
+            Err(_) => {}
         }
     }
 
@@ -131,25 +153,49 @@ pub fn inspect_local_antigravity_storage(
         }
 
         let conv_dir = app_dir.join("conversations");
-        if seen_conv.insert(canonicalize_entry_compare_path(&conv_dir))
-            && let Ok(entries) = fs::read_dir(&conv_dir)
-        {
-            for entry in entries.flatten() {
-                if Instant::now() >= deadline {
-                    partial = true;
-                    break;
-                }
-                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                    continue;
-                }
-                if let Ok(st) = fs::metadata(entry.path()) {
-                    conversation_db_bytes = conversation_db_bytes.saturating_add(st.len());
-                    if entry.path().extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("pb")
-                    }) {
-                        conversation_db_files += 1;
+        if seen_conv.insert(canonicalize_entry_compare_path(&conv_dir)) {
+            match fs::read_dir(&conv_dir) {
+                Ok(entries) => {
+                    for entry_res in entries {
+                        if Instant::now() >= deadline {
+                            partial = true;
+                            break;
+                        }
+                        let Ok(entry) = entry_res else {
+                            partial = true;
+                            continue;
+                        };
+                        match entry.file_type() {
+                            Ok(ft) if ft.is_file() => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                if !is_not_found(&err) {
+                                    partial = true;
+                                }
+                                continue;
+                            }
+                        }
+                        match fs::metadata(entry.path()) {
+                            Ok(st) => {
+                                conversation_db_bytes =
+                                    conversation_db_bytes.saturating_add(st.len());
+                                if entry.path().extension().is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("pb")
+                                }) {
+                                    conversation_db_files += 1;
+                                }
+                            }
+                            Err(err) if !is_not_found(&err) => {
+                                partial = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
+                Err(err) if !is_not_found(&err) => {
+                    partial = true;
+                }
+                Err(_) => {}
             }
         }
 
@@ -159,33 +205,62 @@ pub fn inspect_local_antigravity_storage(
         }
 
         let brain_dir = app_dir.join("brain");
-        if seen_brain.insert(canonicalize_entry_compare_path(&brain_dir))
-            && let Ok(entries) = fs::read_dir(&brain_dir)
-        {
-            for entry in entries.flatten() {
-                if Instant::now() >= deadline {
-                    partial = true;
-                    break;
-                }
-                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    continue;
-                }
-                let sess_dir = entry.path();
-                let Ok(dir_st) = fs::metadata(&sess_dir) else {
-                    continue;
-                };
-                brain_session_dirs += 1;
-                let mut latest_mtime = mtime_ms(&dir_st);
-                let logs_dir = sess_dir.join(".system_generated").join("logs");
-                for log_name in ["transcript.jsonl", "transcript_full.jsonl"] {
-                    if let Ok(st) = fs::metadata(logs_dir.join(log_name)) {
-                        transcript_bytes = transcript_bytes.saturating_add(st.len());
-                        latest_mtime = latest_mtime.max(mtime_ms(&st));
+        if seen_brain.insert(canonicalize_entry_compare_path(&brain_dir)) {
+            match fs::read_dir(&brain_dir) {
+                Ok(entries) => {
+                    for entry_res in entries {
+                        if Instant::now() >= deadline {
+                            partial = true;
+                            break;
+                        }
+                        let Ok(entry) = entry_res else {
+                            partial = true;
+                            continue;
+                        };
+                        match entry.file_type() {
+                            Ok(ft) if ft.is_dir() => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                if !is_not_found(&err) {
+                                    partial = true;
+                                }
+                                continue;
+                            }
+                        }
+                        let sess_dir = entry.path();
+                        let dir_st = match fs::metadata(&sess_dir) {
+                            Ok(st) => st,
+                            Err(err) => {
+                                if !is_not_found(&err) {
+                                    partial = true;
+                                }
+                                continue;
+                            }
+                        };
+                        brain_session_dirs += 1;
+                        let mut latest_mtime = mtime_ms(&dir_st);
+                        let logs_dir = sess_dir.join(".system_generated").join("logs");
+                        for log_name in ["transcript.jsonl", "transcript_full.jsonl"] {
+                            match fs::metadata(logs_dir.join(log_name)) {
+                                Ok(st) => {
+                                    transcript_bytes = transcript_bytes.saturating_add(st.len());
+                                    latest_mtime = latest_mtime.max(mtime_ms(&st));
+                                }
+                                Err(err) if !is_not_found(&err) => {
+                                    partial = true;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if latest_mtime > 0 && latest_mtime < stale_cutoff_ms {
+                            stale_sessions_60d += 1;
+                        }
                     }
                 }
-                if latest_mtime > 0 && latest_mtime < stale_cutoff_ms {
-                    stale_sessions_60d += 1;
+                Err(err) if !is_not_found(&err) => {
+                    partial = true;
                 }
+                Err(_) => {}
             }
         }
     }
@@ -212,6 +287,7 @@ pub fn inspect_host_context_hygiene(
     gemini_home_override: Option<&str>,
 ) -> Value {
     let deadline = Instant::now() + Duration::from_millis(HOST_HYGIENE_SCAN_BUDGET_MS);
+    let mut partial = false;
     let default_gemini = home.join(".gemini");
     let custom_raw = gemini_home_override.map_or("", str::trim);
     let gemini_root = if custom_raw.is_empty() {
@@ -242,24 +318,55 @@ pub fn inspect_host_context_hygiene(
             (".gemini/rules", ws.join(".gemini").join("rules")),
         ] {
             if Instant::now() >= deadline {
+                partial = true;
                 break;
             }
-            if let Ok(entries) = fs::read_dir(&rel_path) {
-                let mut md_files: Vec<(String, PathBuf)> = entries
-                    .flatten()
-                    .filter(|e| {
-                        e.file_type().is_ok_and(|ft| ft.is_file())
-                            && e.path()
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    })
-                    .map(|e| {
+            match fs::read_dir(&rel_path) {
+                Ok(entries) => {
+                    let mut md_files: Vec<(String, PathBuf)> = Vec::new();
+                    for entry_res in entries {
+                        if Instant::now() >= deadline {
+                            partial = true;
+                            break;
+                        }
+                        let Ok(e) = entry_res else {
+                            partial = true;
+                            continue;
+                        };
+                        match e.file_type() {
+                            Ok(ft) if ft.is_file() => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                if !is_not_found(&err) {
+                                    partial = true;
+                                }
+                                continue;
+                            }
+                        }
+                        let path = e.path();
+                        if !path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                        {
+                            continue;
+                        }
+                        if md_files.len() >= MAX_RULE_DIR_ENTRIES {
+                            partial = true;
+                            break;
+                        }
                         let fname = e.file_name().to_string_lossy().into_owned();
-                        (format!("{rel_label}/{fname}"), e.path())
-                    })
-                    .collect();
-                md_files.sort_by(|a, b| a.0.cmp(&b.0));
-                rule_candidates.extend(md_files.into_iter().take(MAX_RULES_PER_SUBDIR));
+                        md_files.push((format!("{rel_label}/{fname}"), path));
+                    }
+                    md_files.sort_by(|a, b| a.0.cmp(&b.0));
+                    if md_files.len() > MAX_RULES_PER_SUBDIR {
+                        partial = true;
+                    }
+                    rule_candidates.extend(md_files.into_iter().take(MAX_RULES_PER_SUBDIR));
+                }
+                Err(err) if !is_not_found(&err) => {
+                    partial = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -275,13 +382,20 @@ pub fn inspect_host_context_hygiene(
     let mut seen_rule_paths = HashSet::new();
     for (label, path) in rule_candidates {
         if Instant::now() >= deadline {
+            partial = true;
             break;
         }
         if !seen_rule_paths.insert(canonicalize_entry_compare_path(&path)) {
             continue;
         }
-        let Ok(st) = fs::metadata(&path) else {
-            continue;
+        let st = match fs::metadata(&path) {
+            Ok(st) => st,
+            Err(err) => {
+                if !is_not_found(&err) {
+                    partial = true;
+                }
+                continue;
+            }
         };
         if !st.is_file() {
             continue;
@@ -321,35 +435,89 @@ pub fn inspect_host_context_hygiene(
         ("ACP", gemini_root.join("antigravity-acp").join("mcp")),
     ] {
         if Instant::now() >= deadline {
+            partial = true;
             break;
         }
-        let Ok(server_entries) = fs::read_dir(&dir) else {
-            continue;
+        let server_entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if !is_not_found(&err) {
+                    partial = true;
+                }
+                continue;
+            }
         };
         let mut server_count = 0usize;
         let mut total_bytes = 0u64;
-        for srv in server_entries.flatten() {
-            if !srv.file_type().is_ok_and(|ft| ft.is_dir()) {
+        for srv_res in server_entries {
+            if Instant::now() >= deadline {
+                partial = true;
+                break;
+            }
+            let Ok(srv) = srv_res else {
+                partial = true;
                 continue;
+            };
+            match srv.file_type() {
+                Ok(ft) if ft.is_dir() => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    if !is_not_found(&err) {
+                        partial = true;
+                    }
+                    continue;
+                }
             }
             server_count += 1;
             let mut srv_bytes = 0u64;
             let mut srv_files = 0usize;
-            if let Ok(files) = fs::read_dir(srv.path()) {
-                for f in files.flatten() {
-                    if f.file_type().is_ok_and(|ft| ft.is_file())
-                        && let Ok(st) = fs::metadata(f.path())
-                    {
-                        srv_bytes = srv_bytes.saturating_add(st.len());
-                        srv_files += 1;
+            match fs::read_dir(srv.path()) {
+                Ok(files) => {
+                    for f_res in files {
+                        if Instant::now() >= deadline {
+                            partial = true;
+                            break;
+                        }
+                        let Ok(f) = f_res else {
+                            partial = true;
+                            continue;
+                        };
+                        match f.file_type() {
+                            Ok(ft) if ft.is_file() => {}
+                            Ok(_) => continue,
+                            Err(err) => {
+                                if !is_not_found(&err) {
+                                    partial = true;
+                                }
+                                continue;
+                            }
+                        }
+                        match fs::metadata(f.path()) {
+                            Ok(st) => {
+                                srv_bytes = srv_bytes.saturating_add(st.len());
+                                srv_files += 1;
+                            }
+                            Err(err) if !is_not_found(&err) => {
+                                partial = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
+                Err(err) if !is_not_found(&err) => {
+                    partial = true;
+                }
+                Err(_) => {}
             }
             total_bytes = total_bytes.saturating_add(srv_bytes);
             if srv_bytes > 0 {
                 let srv_name = srv.file_name().to_string_lossy().into_owned();
                 let lower_srv = srv_name.to_ascii_lowercase();
                 for disabled_id in &disabled_plugins {
+                    if Instant::now() >= deadline {
+                        partial = true;
+                        break;
+                    }
                     if lower_srv == *disabled_id
                         || lower_srv.starts_with(&format!("{disabled_id}_"))
                     {
@@ -391,5 +559,6 @@ pub fn inspect_host_context_hygiene(
         "nearCapRules": near_cap_json,
         "mcpSurfaces": mcp_surfaces,
         "staleDisabledMcp": stale_disabled_mcp,
+        "partial": partial,
     })
 }

@@ -12,10 +12,12 @@ use std::process::Command;
 use agy_fast::phase2::installer::{bundle, hygiene, shims};
 use agy_fast::phase2::native_update::{
     candidate_release_archive_names, parse_archive_checksums, select_archive_and_digest,
+    validate_tar_verbose_listing_budget,
 };
 use agy_fast::phase2::updater::{
-    EnvMap, HttpBytesResponse, HttpClient, HttpResponse, UpdateChannel, UpdateRunOptions,
-    UpdateRunStatus, read_update_state, run_plugin_update,
+    EnvMap, HttpBytesResponse, HttpClient, HttpResponse, InstallKind, UpdateChannel,
+    UpdateRunOptions, UpdateRunStatus, UpdateStatePatch, consume_snapshot_update_notice,
+    read_update_state, run_plugin_update, write_update_state,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -547,4 +549,193 @@ fn g3_and_g4_doctor_local_storage_and_host_context_hygiene() {
         stale_mcp[0].get("bytes").and_then(Value::as_u64),
         Some(1500)
     );
+}
+
+#[test]
+fn review_regressions_tar_budget_hygiene_partial_and_native_git_notice() {
+    // 1. GNU & BSD tar verbose listing budget checks.
+    let gnu_ok = "-rwxr-xr-x runner/runner 7400000 2026-12-18 22:25 agy-fast-rs/agy-fast-mcp\n\
+                  drwxr-xr-x runner/runner       0 2026-12-18 22:25 agy-fast-rs/\n";
+    let parsed_gnu = validate_tar_verbose_listing_budget(gnu_ok);
+    assert_eq!(parsed_gnu, Ok((2, 7_400_000)));
+
+    let bsd_ok = "-rwxr-xr-x  0 panda  wheel   7400000 Dec 18 18:15 agy-fast-rs/agy-fast-mcp\n";
+    let parsed_bsd = validate_tar_verbose_listing_budget(bsd_ok);
+    assert_eq!(parsed_bsd, Ok((1, 7_400_000)));
+
+    // Reject oversized (>256 MiB), too many entries (>256), symlink, and path traversal.
+    let oversized = "-rw-r--r-- runner/runner 300000000 2026-12-18 22:25 big.bin\n";
+    assert!(validate_tar_verbose_listing_budget(oversized).is_err());
+
+    let symlink_line = "lrwxr-xr-x runner/runner 0 2026-12-18 22:25 bad -> /etc/passwd\n";
+    assert!(validate_tar_verbose_listing_budget(symlink_line).is_err());
+
+    let traversal = "-rw-r--r-- runner/runner 10 2026-12-18 22:25 ../escape.txt\n";
+    assert!(validate_tar_verbose_listing_budget(traversal).is_err());
+
+    let mut many = String::new();
+    for i in 0..260 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut many,
+            format_args!("-rw-r--r-- runner/runner 1 2026-12-18 22:25 f{i}.txt\n"),
+        );
+    }
+    assert!(validate_tar_verbose_listing_budget(&many).is_err());
+
+    // 2. Host hygiene reports partial=true when rule count cap (>16) truncates candidates.
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("ws");
+    let rules_dir = workspace.join(".agent").join("rules");
+    assert!(fs::create_dir_all(&home).is_ok());
+    assert!(fs::create_dir_all(&rules_dir).is_ok());
+    for i in 1..=18 {
+        assert!(fs::write(rules_dir.join(format!("{i:02}.md")), "# rule\n").is_ok());
+    }
+    let hyg = hygiene::inspect_host_context_hygiene(Some(&workspace), &home, None);
+    assert_eq!(hyg.get("partial").and_then(Value::as_bool), Some(true));
+
+    // 3. Native GitClone install gets manual guidance; native Copied install gets --prompt.
+    let mut env = EnvMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "USERPROFILE".to_string(),
+        home.to_string_lossy().into_owned(),
+    );
+    let plugin = home
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("agy-fast");
+    let bin_name = if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
+    assert!(fs::create_dir_all(plugin.join("bin")).is_ok());
+    assert!(fs::write(plugin.join("bin").join(bin_name), b"bin").is_ok());
+    assert!(
+        write_update_state(
+            UpdateStatePatch {
+                available_version: Some(Some("9.9.9".to_string())),
+                available_install_kind: Some(Some(InstallKind::GitClone)),
+                notified_available_version: Some(None),
+                ..UpdateStatePatch::default()
+            },
+            &env,
+            Some(&plugin),
+        )
+        .is_ok()
+    );
+    let git_notice = consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
+    assert!(
+        git_notice.contains("GitHub Releases") && !git_notice.contains("agy-fast update --prompt"),
+        "expected manual notice for native GitClone, got: {git_notice}"
+    );
+
+    assert!(
+        write_update_state(
+            UpdateStatePatch {
+                available_version: Some(Some("9.9.9".to_string())),
+                available_install_kind: Some(Some(InstallKind::Copied)),
+                notified_available_version: Some(None),
+                ..UpdateStatePatch::default()
+            },
+            &env,
+            Some(&plugin),
+        )
+        .is_ok()
+    );
+    let copied_notice = consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
+    assert!(
+        copied_notice.contains("agy-fast update --prompt"),
+        "expected self-update notice for native Copied, got: {copied_notice}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ps1_shim_executes_streams_and_reports_missing_target() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok());
+    let Ok(tmp) = tmp else { return };
+
+    let current_exe = PathBuf::from(env!("CARGO_BIN_EXE_agy-fast-mcp"));
+    let ok_shim = tmp.path().join("agy-fast-mcp.ps1");
+    let rendered = shims::render_windows_ps1_shim(&current_exe, false);
+    assert!(rendered.is_ok());
+    let Ok(rendered) = rendered else { return };
+    assert!(fs::write(&ok_shim, rendered).is_ok());
+
+    let ver_out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ok_shim.to_string_lossy(),
+            "--version",
+        ])
+        .output();
+    assert!(ver_out.is_ok());
+    if let Ok(out) = ver_out {
+        assert!(
+            out.status.success(),
+            "ps1 --version failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    // Piped stdin invocation exercises begin/process/end GetSteppablePipeline path.
+    let pipe_cmd = format!(
+        "'{{}}' | & '{}' --version",
+        ok_shim.to_string_lossy().replace('\'', "''")
+    );
+    let pipe_out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &pipe_cmd,
+        ])
+        .output();
+    assert!(pipe_out.is_ok());
+    if let Ok(out) = pipe_out {
+        assert!(
+            out.status.success(),
+            "piped ps1 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    // Missing target must return non-zero (127), never 0.
+    let missing_target = tmp.path().join("missing-agy-fast-mcp.exe");
+    let bad_shim = tmp.path().join("missing.ps1");
+    let bad_rendered = shims::render_windows_ps1_shim(&missing_target, false);
+    assert!(bad_rendered.is_ok());
+    let Ok(bad_rendered) = bad_rendered else {
+        return;
+    };
+    assert!(fs::write(&bad_shim, bad_rendered).is_ok());
+    let missing_out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &bad_shim.to_string_lossy(),
+        ])
+        .output();
+    assert!(missing_out.is_ok());
+    if let Ok(out) = missing_out {
+        assert_eq!(out.status.code(), Some(127));
+    }
 }

@@ -6,21 +6,28 @@
 //! against the new binary before touching the live plugin directory, and swaps files
 //! atomically with backup/rollback (including Windows running-executable `.old` rename).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::installer::{NATIVE_BIN_NAME, bundle, rules};
 use super::updater::{
-    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, ResolvedUpdaterSettings, UpdateRunResult,
-    UpdateRunStatus, UpdateStatePatch, apply_tool_loading_to_mcp_config, constant_time_eq,
-    exec_binary_with_timeout, merge_known_tag_commits, run_mcp_smoke_check, write_update_state,
+    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, UpdateRunResult, UpdateRunStatus,
+    UpdateStatePatch, apply_tool_loading_to_mcp_config, constant_time_eq, exec_binary_with_timeout,
+    merge_known_tag_commits, run_mcp_smoke_check, write_update_state,
 };
 
 /// Maximum native release archive size allowed during self-update (64 MiB).
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total uncompressed bytes permitted when extracting a release archive (256 MiB).
+pub const MAX_NATIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum member count permitted in a release archive.
+pub const MAX_NATIVE_ARCHIVE_ENTRIES: usize = 256;
+
+const RULES_DEFAULT_BACKUP_REL: &str = "scripts/.rules-default.md";
 
 const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "rules/AGENTS.md",
@@ -159,6 +166,137 @@ fn fetch_native_checksums(
     ))
 }
 
+fn is_date_like_token(tok: &str) -> bool {
+    if tok.len() == 10
+        && tok.as_bytes().get(4) == Some(&b'-')
+        && tok.as_bytes().get(7) == Some(&b'-')
+        && tok
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+    {
+        return true;
+    }
+    matches!(
+        tok,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    )
+}
+
+fn has_unsafe_archive_member_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\0')
+    {
+        return true;
+    }
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        return true;
+    }
+    trimmed.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Validate a verbose `tar -tzvf` or `tar -tvf` listing against member-count,
+/// uncompressed-byte, file-type, and path-traversal budgets before extraction.
+pub fn validate_tar_verbose_listing_budget(listing: &str) -> Result<(usize, u64), String> {
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    for raw_line in listing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        entries += 1;
+        if entries > MAX_NATIVE_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "Security check failed: archive exceeds maximum entry count ({MAX_NATIVE_ARCHIVE_ENTRIES})."
+            ));
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(&mode) = cols.first() else {
+            continue;
+        };
+        if mode.starts_with('l')
+            || mode.starts_with('h')
+            || mode.starts_with('b')
+            || mode.starts_with('c')
+        {
+            return Err(format!(
+                "Security check failed: archive contains disallowed entry type ({mode})."
+            ));
+        }
+
+        // Locate size and member path across both GNU tar (`mode user/group SIZE YYYY-MM-DD HH:MM path`)
+        // and BSD tar (`mode links user group SIZE Mon DD HH:MM path`).
+        let mut parsed_size: Option<u64> = None;
+        let mut name_start_col: Option<usize> = None;
+        if cols.get(1).is_some_and(|c| c.contains('/')) {
+            if let Some(sz) = cols.get(2).and_then(|s| s.parse::<u64>().ok()) {
+                parsed_size = Some(sz);
+                name_start_col = Some(5);
+            }
+        } else {
+            for idx in 2..cols.len().saturating_sub(1) {
+                if is_date_like_token(cols[idx + 1])
+                    && let Ok(sz) = cols[idx].parse::<u64>()
+                {
+                    parsed_size = Some(sz);
+                    // BSD tar: Mon DD HH:MM|YYYY path (3 date tokens after size)
+                    // GNU-like: YYYY-MM-DD HH:MM path (2 date tokens after size)
+                    name_start_col = if cols[idx + 1].contains('-') {
+                        Some(idx + 3)
+                    } else {
+                        Some(idx + 4)
+                    };
+                    break;
+                }
+            }
+        }
+
+        let size = match parsed_size {
+            Some(sz) => sz,
+            None if mode.starts_with('d') => 0,
+            None => {
+                return Err(format!(
+                    "Security check failed: could not determine uncompressed size for archive entry: {line}"
+                ));
+            }
+        };
+        if let Some(start_col) = name_start_col
+            && start_col < cols.len()
+        {
+            let member_path = cols[start_col..].join(" ");
+            if has_unsafe_archive_member_path(&member_path) {
+                return Err(format!(
+                    "Security check failed: unsafe archive member path '{member_path}'."
+                ));
+            }
+        }
+
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_NATIVE_EXTRACTED_BYTES {
+            return Err(format!(
+                "Security check failed: archive expanded size exceeds {} MiB budget.",
+                MAX_NATIVE_EXTRACTED_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    Ok((entries, total_bytes))
+}
+
 fn extract_archive(
     archive_path: &Path,
     archive_name: &str,
@@ -175,25 +313,47 @@ fn extract_archive(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
         if let Some(tar_bin) = resolve_windows_tar_bin() {
-            let tar_res = exec_binary_with_timeout(
+            let list_res = exec_binary_with_timeout(
                 &tar_bin,
-                &["-xf", &archive_str, "-C", &dest_str],
+                &["-tvf", &archive_str],
                 extract_dir,
                 extract_timeout,
                 env,
             );
-            if tar_res.error.is_none() && !tar_res.timed_out && tar_res.exit_code == Some(0) {
-                return Ok(());
+            if list_res.error.is_none() && !list_res.timed_out && list_res.exit_code == Some(0) {
+                validate_tar_verbose_listing_budget(&list_res.stdout)?;
+                let tar_res = exec_binary_with_timeout(
+                    &tar_bin,
+                    &["-xf", &archive_str, "-C", &dest_str],
+                    extract_dir,
+                    extract_timeout,
+                    env,
+                );
+                if tar_res.error.is_none() && !tar_res.timed_out && tar_res.exit_code == Some(0) {
+                    return Ok(());
+                }
+                let _ = fs::remove_dir_all(extract_dir);
+                fs::create_dir_all(extract_dir)
+                    .map_err(|e| format!("Failed to recreate extract dir: {e}"))?;
             }
-            let _ = fs::remove_dir_all(extract_dir);
-            fs::create_dir_all(extract_dir)
-                .map_err(|e| format!("Failed to recreate extract dir: {e}"))?;
         }
         let ps_bin = resolve_windows_powershell_bin();
         let archive_ps = archive_path.to_string_lossy().replace('\'', "''");
         let dest_ps = extract_dir.to_string_lossy().replace('\'', "''");
         let cmd_str = format!(
-            "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{dest_ps}' -Force"
+            "$ProgressPreference = 'SilentlyContinue'; \
+             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             $zip = [System.IO.Compression.ZipFile]::OpenRead('{archive_ps}'); \
+             try {{ \
+               if ($zip.Entries.Count -gt {MAX_NATIVE_ARCHIVE_ENTRIES}) {{ throw 'Archive exceeds maximum entry count' }}; \
+               [int64]$total = 0; \
+               foreach ($e in $zip.Entries) {{ \
+                 if ($e.FullName.StartsWith('/') -or $e.FullName.StartsWith('\\') -or ($e.FullName -split '[/\\\\]' -contains '..')) {{ throw ('Unsafe zip entry path: ' + $e.FullName) }}; \
+                 $total += [int64]$e.Length; \
+                 if ($total -gt {MAX_NATIVE_EXTRACTED_BYTES}) {{ throw 'Archive exceeds expanded byte budget' }} \
+               }} \
+             }} finally {{ $zip.Dispose() }}; \
+             Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{dest_ps}' -Force"
         );
         let res = exec_binary_with_timeout(
             &ps_bin,
@@ -215,6 +375,25 @@ fn extract_archive(
         }
         return Ok(());
     }
+    let list_res = exec_binary_with_timeout(
+        "tar",
+        &["-tzvf", &archive_str],
+        extract_dir,
+        extract_timeout,
+        env,
+    );
+    if list_res.error.is_some() || list_res.timed_out || list_res.exit_code != Some(0) {
+        let fallback = if list_res.timed_out {
+            "tar listing timed out"
+        } else {
+            "tar listing failed"
+        };
+        return Err(format!(
+            "Failed to inspect tar.gz archive '{archive_name}': {}",
+            first_non_empty(&list_res.stderr, list_res.error.as_deref(), fallback)
+        ));
+    }
+    validate_tar_verbose_listing_budget(&list_res.stdout)?;
     let res = exec_binary_with_timeout(
         "tar",
         &["-xzf", &archive_str, "-C", &dest_str],
@@ -365,7 +544,8 @@ fn swap_native_binary_with_backup(
     }
     if live_bin.is_file() {
         if let Some(parent) = backup_bin.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create backup dir {}: {e}", parent.display()))?;
         }
         fs::copy(live_bin, backup_bin)
             .map_err(|e| format!("Failed to back up existing binary: {e}"))?;
@@ -373,7 +553,11 @@ fn swap_native_binary_with_backup(
 
     #[cfg(windows)]
     {
-        let old_bin = PathBuf::from(format!("{}.old", live_bin.display()));
+        let old_bin = PathBuf::from(format!(
+            "{}.old-{}",
+            live_bin.display(),
+            crate::utils::fs_utils::random_hex_bytes(6)
+        ));
         let _ = fs::remove_file(&old_bin);
         let moved_live = if live_bin.is_file() {
             fs::rename(live_bin, &old_bin)
@@ -404,7 +588,6 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub remote: &'a RemoteVersionInfo,
     pub current_version: &'a str,
     pub install_kind: InstallKind,
-    pub settings: &'a ResolvedUpdaterSettings,
     pub updated_known_tags: Option<BTreeMap<String, String>>,
     pub compare_url: Option<String>,
     pub explicit_checksums: Option<&'a str>,
@@ -516,19 +699,23 @@ pub(crate) fn apply_native_release_update(
         }
     }
 
+    // Re-read current operator preferences under the update lock so concurrent
+    // `agy-fast config` changes are never clobbered by a stale pre-lock snapshot.
+    let live_settings = super::updater::resolve_updater_settings(ctx.env);
+
     // Rewrite staged launch configs for the live plugin_dir and apply user preferences.
     bundle::apply_native_install_paths(&staged_bundle, ctx.plugin_dir, None)?;
     let _ = apply_tool_loading_to_mcp_config(
         &staged_bundle,
-        ctx.settings.tool_loading,
-        ctx.settings.tool_profile,
+        live_settings.tool_loading,
+        live_settings.tool_profile,
         None,
     )?;
     let _ = rules::apply_rules_profile_to_copied_plugin_dir(
         &staged_bundle,
-        ctx.settings.rules_profile.as_str(),
+        live_settings.rules_profile.as_str(),
         None,
-    );
+    )?;
 
     if !run_mcp_smoke_check(&staged_bin, true, ctx.env) {
         return Err(format!(
@@ -537,45 +724,102 @@ pub(crate) fn apply_native_release_update(
         ));
     }
 
+    // Keep plugin.json last so the installed version marker only advances once all assets succeed.
+    let mut managed_files: Vec<&str> = RUNTIME_BUNDLE_FILES
+        .iter()
+        .copied()
+        .filter(|&rel| rel != "plugin.json")
+        .collect();
+    managed_files.push(RULES_DEFAULT_BACKUP_REL);
+    managed_files.push("plugin.json");
+
     let backup_dir = ctx.staging_dir.join("backup");
     let live_bin = ctx.plugin_dir.join("bin").join(NATIVE_BIN_NAME);
     let backup_bin = backup_dir.join("bin").join(NATIVE_BIN_NAME);
-    for &rel in RUNTIME_BUNDLE_FILES {
+    let mut existed_before: HashSet<&str> = HashSet::new();
+    for &rel in &managed_files {
         let live_file = ctx.plugin_dir.join(rel);
-        if live_file.is_file() {
-            let bak = backup_dir.join(rel);
-            if let Some(parent) = bak.parent() {
-                let _ = fs::create_dir_all(parent);
+        match fs::symlink_metadata(&live_file) {
+            Ok(_) => {
+                let bak = backup_dir.join(rel);
+                if let Some(parent) = bak.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create backup directory {} before swap: {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                fs::copy(&live_file, &bak).map_err(|e| {
+                    format!(
+                        "Failed to back up live file {} before swap: {e}",
+                        live_file.display()
+                    )
+                })?;
+                existed_before.insert(rel);
             }
-            let _ = fs::copy(&live_file, &bak);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect live file {} before swap: {err}",
+                    live_file.display()
+                ));
+            }
         }
     }
 
     swap_native_binary_with_backup(&staged_bin, &live_bin, &backup_bin)?;
 
-    let mut applied_files = Vec::new();
-    for &rel in RUNTIME_BUNDLE_FILES {
+    let mut applied_files: Vec<&str> = Vec::new();
+    for &rel in &managed_files {
         let src_file = staged_bundle.join(rel);
-        if !src_file.is_file() {
-            continue;
-        }
         let dst_file = ctx.plugin_dir.join(rel);
-        if let Err(err) = copy_file_atomically(&src_file, &dst_file) {
-            // Roll back already-updated files and binary on any swap failure.
-            if backup_bin.is_file() {
-                let _ = swap_native_binary_with_backup(
+        let step_res = if src_file.is_file() {
+            copy_file_atomically(&src_file, &dst_file)
+        } else if rel == RULES_DEFAULT_BACKUP_REL && existed_before.contains(rel) {
+            match fs::remove_file(&dst_file) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!(
+                    "Failed to remove stale default-rules backup {}: {err}",
+                    dst_file.display()
+                )),
+            }
+        } else {
+            continue;
+        };
+        if let Err(err) = step_res {
+            let mut rollback_errors: Vec<String> = Vec::new();
+            if backup_bin.is_file()
+                && let Err(rb_err) = swap_native_binary_with_backup(
                     &backup_bin,
                     &live_bin,
                     &backup_dir.join("rollback.tmp"),
-                );
+                )
+            {
+                rollback_errors.push(format!("binary rollback failed: {rb_err}"));
             }
-            for prev_rel in applied_files {
-                let bak = backup_dir.join(prev_rel);
-                if bak.is_file() {
-                    let _ = copy_file_atomically(&bak, &ctx.plugin_dir.join(prev_rel));
+            for prev_rel in applied_files.into_iter().rev() {
+                let target_dst = ctx.plugin_dir.join(prev_rel);
+                if existed_before.contains(prev_rel) {
+                    let bak = backup_dir.join(prev_rel);
+                    if let Err(rb_err) = copy_file_atomically(&bak, &target_dst) {
+                        rollback_errors.push(format!("restore {prev_rel} failed: {rb_err}"));
+                    }
+                } else if let Err(rb_err) = fs::remove_file(&target_dst)
+                    && rb_err.kind() != io::ErrorKind::NotFound
+                {
+                    rollback_errors.push(format!("remove new {prev_rel} failed: {rb_err}"));
                 }
             }
-            return Err(format!("Failed while updating {rel} (rolled back): {err}"));
+            if rollback_errors.is_empty() {
+                return Err(format!("Failed while updating {rel} (rolled back): {err}"));
+            }
+            return Err(format!(
+                "Failed while updating {rel}: {err}; rollback incomplete (backup preserved at {}; manual reinstall recommended): {}",
+                backup_dir.display(),
+                rollback_errors.join("; ")
+            ));
         }
         applied_files.push(rel);
     }
@@ -591,7 +835,7 @@ pub(crate) fn apply_native_release_update(
         ctx.remote.commit_sha.as_deref(),
     );
 
-    let _ = write_update_state(
+    let state_warning = match write_update_state(
         UpdateStatePatch {
             last_check_at: Some(Some(ctx.timestamp.to_string())),
             latest_version: Some(Some(next_version.clone())),
@@ -615,7 +859,12 @@ pub(crate) fn apply_native_release_update(
         },
         ctx.env,
         Some(ctx.plugin_dir),
-    );
+    ) {
+        Ok(_) => String::new(),
+        Err(state_err) => format!(
+            " (warning: failed to persist update receipt: {state_err}; reload Desktop/IDE manually if MCP was running)"
+        ),
+    };
 
     Ok(UpdateRunResult {
         status: UpdateRunStatus::Updated,
@@ -629,7 +878,7 @@ pub(crate) fn apply_native_release_update(
         published_at: ctx.remote.published_at.clone(),
         install_kind: ctx.install_kind,
         message: format!(
-            "Updated native agy-fast v{} -> v{} (SHA-256 verified: {archive_name}).",
+            "Updated native agy-fast v{} -> v{} (SHA-256 verified: {archive_name}).{state_warning}",
             ctx.current_version, next_version
         ),
         error: None,

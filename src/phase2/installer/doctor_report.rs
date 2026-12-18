@@ -802,12 +802,9 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
             .get("staleSessions60d")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let partial_tag = if stg.get("partial").and_then(Value::as_bool) == Some(true) {
-            "; partial scan"
-        } else {
-            ""
-        };
-        if total > 0 || brain_dirs > 0 || conv_files > 0 {
+        let is_partial = stg.get("partial").and_then(Value::as_bool) == Some(true);
+        let partial_tag = if is_partial { "; partial scan" } else { "" };
+        if total > 0 || brain_dirs > 0 || conv_files > 0 || is_partial {
             println!(
                 "  - Local data  : {} tracked (conversations: {}, {conv_files} DBs; brain: {brain_dirs} sessions, {}, {stale_60d} >60d stale{partial_tag})",
                 format_byte_size(total),
@@ -866,6 +863,11 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
                     items.join(", ")
                 );
             }
+        }
+        if ch.get("partial").and_then(Value::as_bool) == Some(true) {
+            println!(
+                "  - Host hygiene: partial scan (some rule or MCP entries were skipped due to scan limits/timeout)"
+            );
         }
     }
     if ctx.check_storage {

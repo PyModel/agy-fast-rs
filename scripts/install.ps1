@@ -214,8 +214,13 @@ if ($Uninstall) {
 
 $workDir = $null
 $useEmbeddedBundle = $false
+$pushedRunCwd = $false
 $hadPrevPluginSource = Test-Path env:AGY_FAST_PLUGIN_SOURCE
 $prevPluginSource = if ($hadPrevPluginSource) { $env:AGY_FAST_PLUGIN_SOURCE } else { $null }
+$hadPrevPluginRoot = Test-Path env:PLUGIN_ROOT
+$prevPluginRoot = if ($hadPrevPluginRoot) { $env:PLUGIN_ROOT } else { $null }
+$hadPrevAgyPluginRoot = Test-Path env:AGY_PLUGIN_ROOT
+$prevAgyPluginRoot = if ($hadPrevAgyPluginRoot) { $env:AGY_PLUGIN_ROOT } else { $null }
 try {
     $resolvedBin = ""
     if ($Bin) {
@@ -304,6 +309,14 @@ try {
     Write-Info "Running agy-fast-mcp.exe install --bin-shim..."
     if ($useEmbeddedBundle) {
         $env:AGY_FAST_PLUGIN_SOURCE = "embedded"
+        Remove-Item env:PLUGIN_ROOT -ErrorAction SilentlyContinue
+        Remove-Item env:AGY_PLUGIN_ROOT -ErrorAction SilentlyContinue
+        if (-not $Project -and -not $Target -and -not $BinShimDir -and $workDir) {
+            $runCwd = Join-Path $workDir "run-cwd"
+            New-Item -ItemType Directory -Path $runCwd -Force | Out-Null
+            Push-Location -LiteralPath $runCwd
+            $pushedRunCwd = $true
+        }
     }
     & $resolvedBin install --bin-shim @forwardArgs
     if ($LASTEXITCODE -ne 0) {
@@ -328,11 +341,20 @@ try {
         }
     }
 } finally {
+    if ($pushedRunCwd) {
+        Pop-Location
+    }
     if ($useEmbeddedBundle) {
         if ($hadPrevPluginSource) {
             $env:AGY_FAST_PLUGIN_SOURCE = $prevPluginSource
         } else {
             Remove-Item env:AGY_FAST_PLUGIN_SOURCE -ErrorAction SilentlyContinue
+        }
+        if ($hadPrevPluginRoot) {
+            $env:PLUGIN_ROOT = $prevPluginRoot
+        }
+        if ($hadPrevAgyPluginRoot) {
+            $env:AGY_PLUGIN_ROOT = $prevAgyPluginRoot
         }
     }
     if ($workDir -and (Test-Path -LiteralPath $workDir)) {
