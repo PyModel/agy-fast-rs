@@ -15,11 +15,19 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
+      issues: write
       pull-requests: write
     steps:
+      - name: Checkout repository
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Check release bot credentials
         id: bot_creds
         env:
@@ -31,9 +39,9 @@ jobs:
             exit 0
           fi
           if [[ -n "$CLIENT_ID" ]]; then
-            echo "::warning::RELEASE_BOT_PRIVATE_KEY is not set for this repository, so this job uses GITHUB_TOKEN"
+            echo "::warning::RELEASE_BOT_PRIVATE_KEY is not available to this repository, so this job uses GITHUB_TOKEN"
           elif [[ -n "$PRIVATE_KEY" ]]; then
-            echo "::warning::RELEASE_BOT_CLIENT_ID is not set for this repository, so this job uses GITHUB_TOKEN"
+            echo "::warning::RELEASE_BOT_CLIENT_ID is not available to this repository, so this job uses GITHUB_TOKEN"
           else
             echo "::warning::RELEASE_BOT_CLIENT_ID and RELEASE_BOT_PRIVATE_KEY are not available to this repository, so this job uses GITHUB_TOKEN (Release PRs will not trigger CI and release tags will not trigger release.yml)"
           fi
@@ -42,6 +50,7 @@ jobs:
       - name: Mint release bot token (optional GitHub App)
         id: bot_token
         if: ${{ steps.bot_creds.outputs.ready == 'true' }}
+        continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
@@ -49,6 +58,21 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+
+      - name: Resolve active token status
+        id: token_state
+        env:
+          CREDS_READY: ${{ steps.bot_creds.outputs.ready }}
+          HAS_BOT_TOKEN: ${{ steps.bot_token.outputs.token != '' }}
+        run: |
+          if [[ "$HAS_BOT_TOKEN" == "true" ]]; then
+            echo "used_bot=true" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$CREDS_READY" == "true" ]]; then
+              echo "::warning::pymodel-release-bot token minting failed; grant this repository access in https://github.com/organizations/PyModel/settings/installations/191022622. Falling back to GITHUB_TOKEN."
+            fi
+            echo "used_bot=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run release-please
         id: release
@@ -58,13 +82,53 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-      - name: Summarize created draft release
-        if: ${{ steps.release.outputs.release_created == 'true' }}
+      - name: Credit and thank contributors in release PR, CHANGELOG, and notes
+        if: ${{ steps.release.outputs.prs_created == 'true' || steps.release.outputs.release_created == 'true' }}
         env:
+          GITHUB_TOKEN: ${{ steps.bot_token.outputs.token || github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PRS_CREATED: ${{ steps.release.outputs.prs_created }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
           TAG_NAME: ${{ steps.release.outputs.tag_name }}
-          USED_RELEASE_BOT: ${{ steps.bot_creds.outputs.ready == 'true' }}
+        run: python3 scripts/credit_release_contributors.py
+
+      - name: Dispatch CI on release PR when bot token unavailable
+        if: ${{ steps.release.outputs.pr != '' && steps.token_state.outputs.used_bot != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
         run: |
-          echo "Created draft release and tag ${TAG_NAME}"
-          if [[ "${USED_RELEASE_BOT}" != "true" ]]; then
-            echo "::warning::pymodel-release-bot credentials are not available; GitHub Actions will not auto-trigger release.yml from a GITHUB_TOKEN tag push."
+          if [[ -z "$BRANCH" ]]; then
+            exit 0
+          fi
+          if gh workflow run ci.yml --ref "$BRANCH" --repo "$GITHUB_REPOSITORY"; then
+            echo "Dispatched CI on ${BRANCH}"
+          elif gh api "repos/${GITHUB_REPOSITORY}/branches/${BRANCH}" --silent; then
+            echo "::warning::Could not dispatch ci.yml on ${BRANCH}"
+          else
+            echo "::notice::${BRANCH} no longer exists; release PR was merged or closed."
+          fi
+
+      - name: Write release summary
+        if: always()
+        env:
+          USED_BOT: ${{ steps.token_state.outputs.used_bot }}
+          PRS_CREATED: ${{ steps.release.outputs.prs_created }}
+          RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
+          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+        run: |
+          {
+            echo "### Release Please Summary"
+            echo "- **Bot token (`pymodel-release-bot`):** ${USED_BOT:-false}"
+            echo "- **Release PR updated/created:** ${PRS_CREATED:-false}"
+            echo "- **Draft release created:** ${RELEASE_CREATED:-false}"
+            if [[ -n "${TAG_NAME:-}" ]]; then
+              echo "- **Tag:** \`${TAG_NAME}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${RELEASE_CREATED:-false}" == "true" && "${USED_BOT:-false}" != "true" ]]; then
+            echo "::warning::Created draft release ${TAG_NAME} with GITHUB_TOKEN; GitHub Actions will not auto-trigger release.yml until pymodel-release-bot is granted access or the tag is re-pushed."
           fi

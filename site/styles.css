@@ -216,20 +216,34 @@ a:hover {
 .theme-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
+  color: var(--muted);
   cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
 
 .theme-btn:hover {
   border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.theme-btn svg {
+  display: block;
+}
+
+.theme-btn[data-active-theme="light"] .icon-sun {
+  display: none;
+}
+
+.theme-btn[data-active-theme="dark"] .icon-moon {
+  display: none;
 }
 
 /* Workbench layout */

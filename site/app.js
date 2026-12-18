@@ -7,7 +7,6 @@
   // Theme controller: OS prefers-color-scheme owns the theme until the user explicitly clicks.
   const mediaDark = window.matchMedia("(prefers-color-scheme: dark)");
   const themeBtn = document.getElementById("theme-toggle");
-  const themeLabel = document.getElementById("theme-label");
 
   let savedTheme = null;
   try {
@@ -20,10 +19,13 @@
   let currentTheme = chosen ? savedTheme : mediaDark.matches ? "dark" : "light";
 
   function syncThemeButton() {
-    if (!themeBtn || !themeLabel) return;
+    if (!themeBtn) return;
     const isDark = currentTheme === "dark";
+    const nextLabel = isDark ? "Switch to light theme" : "Switch to dark theme";
+    themeBtn.setAttribute("data-active-theme", currentTheme);
     themeBtn.setAttribute("aria-pressed", String(isDark));
-    themeLabel.textContent = isDark ? "Dark" : "Light";
+    themeBtn.setAttribute("aria-label", nextLabel);
+    themeBtn.setAttribute("title", nextLabel);
   }
 
   if (chosen) {
