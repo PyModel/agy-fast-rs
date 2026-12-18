@@ -86,7 +86,19 @@ pub fn is_dir_on_path(dir: &Path) -> bool {
     })
 }
 
-fn is_managed_unix_symlink(shim_path: &Path, target_bin: &Path) -> bool {
+fn is_owned_target_path(candidate: &Path, target_bin: &Path, plugin_dir: &Path) -> bool {
+    let cand_canon = canonicalize_entry_compare_path(candidate);
+    let target_canon = canonicalize_entry_compare_path(target_bin);
+    if cand_canon == target_canon || to_compare_path(candidate) == to_compare_path(target_bin) {
+        return true;
+    }
+    let plugin_canon = canonicalize_entry_compare_path(plugin_dir);
+    let plugin_lex = to_compare_path(plugin_dir);
+    Path::new(&cand_canon).starts_with(Path::new(&plugin_canon))
+        || Path::new(&to_compare_path(candidate)).starts_with(Path::new(&plugin_lex))
+}
+
+fn is_managed_unix_symlink(shim_path: &Path, target_bin: &Path, plugin_dir: &Path) -> bool {
     let Ok(link_target) = fs::read_link(shim_path) else {
         return false;
     };
@@ -97,21 +109,7 @@ fn is_managed_unix_symlink(shim_path: &Path, target_bin: &Path) -> bool {
             .parent()
             .map_or_else(|| link_target.clone(), |p| p.join(&link_target))
     };
-    if canonicalize_entry_compare_path(&resolved_link)
-        == canonicalize_entry_compare_path(target_bin)
-    {
-        return true;
-    }
-    resolved_link
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|name| {
-            matches!(
-                name.as_str(),
-                "agy-fast-mcp" | "agy-fast" | "agy-fast-mcp.exe" | "agy-fast.exe"
-            )
-        })
+    is_owned_target_path(&resolved_link, target_bin, plugin_dir)
 }
 
 fn read_windows_shim_text(shim_path: &Path) -> Option<String> {
@@ -119,22 +117,89 @@ fn read_windows_shim_text(shim_path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn render_windows_cmd_shim(target_bin: &Path, invoke_as_installer: bool) -> Result<String, String> {
+/// Extract the unescaped target binary path from a managed Windows `.cmd` shim.
+#[must_use]
+pub fn extract_windows_shim_target(txt: &str) -> Option<PathBuf> {
+    if !txt.contains(WINDOWS_SHIM_MARKER) {
+        return None;
+    }
+    for line in txt.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix('"')
+            && let Some(end_quote) = rest.find('"')
+            && rest[end_quote + 1..].trim() == "%*"
+        {
+            let raw_target = &rest[..end_quote];
+            let unescaped = raw_target.replace("%%", "%");
+            if !unescaped.is_empty() {
+                return Some(PathBuf::from(unescaped));
+            }
+        }
+    }
+    None
+}
+
+/// Render a managed Windows `.cmd` launcher for `target_bin`, escaping literal `%` as `%%`.
+pub fn render_windows_cmd_shim(
+    target_bin: &Path,
+    invoke_as_installer: bool,
+) -> Result<String, String> {
     let target_str = target_bin.to_string_lossy().replace('/', "\\");
     if target_str.contains('"') || super::has_control_chars(&target_str) {
         return Err(format!(
             "Unsafe character in target binary path for Windows shim: {target_str}"
         ));
     }
+    let escaped = target_str.replace('%', "%%");
     if invoke_as_installer {
         Ok(format!(
-            "@echo off\r\n{WINDOWS_SHIM_MARKER}\r\nsetlocal\r\nset \"AGY_FAST_INVOKED_AS=agy-fast\"\r\n\"{target_str}\" %*\r\n"
+            "@echo off\r\n{WINDOWS_SHIM_MARKER}\r\nsetlocal\r\nset \"AGY_FAST_INVOKED_AS=agy-fast\"\r\n\"{escaped}\" %*\r\n"
         ))
     } else {
         Ok(format!(
-            "@echo off\r\n{WINDOWS_SHIM_MARKER}\r\n\"{target_str}\" %*\r\n"
+            "@echo off\r\n{WINDOWS_SHIM_MARKER}\r\n\"{escaped}\" %*\r\n"
         ))
     }
+}
+
+fn validate_shim_destination(
+    shim_path: &Path,
+    target_bin: &Path,
+    plugin_dir: &Path,
+) -> Result<(), String> {
+    let Some(st) = lstat_safe(shim_path) else {
+        return Ok(());
+    };
+    if cfg!(windows) {
+        if st.is_dir() || st.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite non-regular entry at {}",
+                shim_path.display()
+            ));
+        }
+        let owned = read_windows_shim_text(shim_path)
+            .and_then(|txt| extract_windows_shim_target(&txt))
+            .is_some_and(|t| is_owned_target_path(&t, target_bin, plugin_dir));
+        if !owned {
+            return Err(format!(
+                "Refusing to overwrite unmanaged or foreign-installation file at {}.",
+                shim_path.display()
+            ));
+        }
+    } else {
+        if !st.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite existing non-symlink file at {}.",
+                shim_path.display()
+            ));
+        }
+        if !is_managed_unix_symlink(shim_path, target_bin, plugin_dir) {
+            return Err(format!(
+                "Refusing to overwrite unrelated or foreign-installation symlink at {}.",
+                shim_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Create or update `agy-fast-mcp` and `agy-fast` shims in `shim_dir` pointing to `plugin_dir`.
@@ -159,45 +224,35 @@ pub fn sync_bin_shims(
         ));
     }
 
-    let mut installed = Vec::new();
+    // Preflight both destinations and render all payloads before modifying PATH.
+    let mut planned: Vec<(&ShimSpec, PathBuf, Option<String>)> =
+        Vec::with_capacity(SHIM_SPECS.len());
     for spec in SHIM_SPECS {
         let shim_path = shim_dir.join(spec.file_name);
+        validate_shim_destination(&shim_path, &target_bin, plugin_dir)?;
+        let body = if cfg!(windows) {
+            Some(render_windows_cmd_shim(
+                &target_bin,
+                spec.invoke_as_installer,
+            )?)
+        } else {
+            None
+        };
+        planned.push((spec, shim_path, body));
+    }
+
+    let mut installed = Vec::with_capacity(planned.len());
+    for (spec, shim_path, body) in planned {
+        // Re-check destination ownership at write time.
+        validate_shim_destination(&shim_path, &target_bin, plugin_dir)?;
         if cfg!(windows) {
-            if let Some(st) = lstat_safe(&shim_path) {
-                if st.is_dir() || st.file_type().is_symlink() {
-                    return Err(format!(
-                        "Refusing to overwrite non-regular entry at {}",
-                        shim_path.display()
-                    ));
-                }
-                let managed = read_windows_shim_text(&shim_path)
-                    .is_some_and(|txt| txt.contains(WINDOWS_SHIM_MARKER));
-                if !managed {
-                    return Err(format!(
-                        "Refusing to overwrite unmanaged file at {} (missing {WINDOWS_SHIM_MARKER}).",
-                        shim_path.display()
-                    ));
-                }
-            }
-            let body = render_windows_cmd_shim(&target_bin, spec.invoke_as_installer)?;
-            write_file_atomically(&shim_path, &body, None)?;
+            let body_str = body.ok_or_else(|| {
+                format!("Missing rendered Windows shim body for {}", spec.file_name)
+            })?;
+            write_file_atomically(&shim_path, &body_str, None)?;
         } else {
             #[cfg(unix)]
             {
-                if let Some(st) = lstat_safe(&shim_path) {
-                    if !st.file_type().is_symlink() {
-                        return Err(format!(
-                            "Refusing to overwrite existing non-symlink file at {}.",
-                            shim_path.display()
-                        ));
-                    }
-                    if !is_managed_unix_symlink(&shim_path, &target_bin) {
-                        return Err(format!(
-                            "Refusing to overwrite unrelated symlink at {}.",
-                            shim_path.display()
-                        ));
-                    }
-                }
                 let tmp_link = shim_dir.join(format!(
                     ".{}.agy-shim-{}",
                     spec.file_name,
@@ -260,15 +315,19 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
             Some(st) if cfg!(windows) => {
                 if !st.is_file() || st.file_type().is_symlink() {
                     ("unmanaged", None)
-                } else if let Some(txt) = read_windows_shim_text(&shim_path) {
-                    if !txt.contains(WINDOWS_SHIM_MARKER) {
-                        ("unmanaged", None)
-                    } else if expected_bin.is_file()
-                        && txt.contains(&expected_bin.to_string_lossy().replace('/', "\\"))
-                    {
-                        ("ok", Some(expected_bin.to_string_lossy().into_owned()))
+                } else if let Some(parsed_target) =
+                    read_windows_shim_text(&shim_path).and_then(|t| extract_windows_shim_target(&t))
+                {
+                    let target_str = parsed_target.to_string_lossy().into_owned();
+                    let exact_match = canonicalize_entry_compare_path(&parsed_target)
+                        == expected_cmp
+                        || to_compare_path(&parsed_target) == to_compare_path(&expected_bin);
+                    if exact_match && expected_bin.is_file() {
+                        ("ok", Some(target_str))
+                    } else if is_owned_target_path(&parsed_target, &expected_bin, plugin_dir) {
+                        ("stale", Some(target_str))
                     } else {
-                        ("stale", None)
+                        ("unmanaged", Some(target_str))
                     }
                 } else {
                     ("unmanaged", None)
@@ -288,13 +347,13 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
                         || to_compare_path(&resolved) == to_compare_path(&expected_bin);
                     if matches && expected_bin.is_file() {
                         ("ok", Some(target_str))
-                    } else if is_managed_unix_symlink(&shim_path, &expected_bin) {
+                    } else if is_owned_target_path(&resolved, &expected_bin, plugin_dir) {
                         ("stale", Some(target_str))
                     } else {
                         ("unmanaged", Some(target_str))
                     }
                 } else {
-                    ("stale", None)
+                    ("unmanaged", None)
                 }
             }
         };
@@ -323,6 +382,49 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
     out
 }
 
+fn is_shim_owned_by_install(
+    shim_path: &Path,
+    shim_dir: &Path,
+    expected_bin: &Path,
+    plugin_dir: &Path,
+) -> bool {
+    let Some(st) = lstat_safe(shim_path) else {
+        return false;
+    };
+    if cfg!(windows) {
+        st.is_file()
+            && !st.file_type().is_symlink()
+            && read_windows_shim_text(shim_path)
+                .and_then(|txt| extract_windows_shim_target(&txt))
+                .is_some_and(|target| is_owned_target_path(&target, expected_bin, plugin_dir))
+    } else {
+        st.file_type().is_symlink()
+            && fs::read_link(shim_path).is_ok_and(|raw_target| {
+                let resolved = if raw_target.is_absolute() {
+                    raw_target
+                } else {
+                    shim_dir.join(&raw_target)
+                };
+                is_owned_target_path(&resolved, expected_bin, plugin_dir)
+            })
+    }
+}
+
+/// Returns `true` if `shim_dir` contains at least one managed shim owned by `plugin_dir`.
+#[must_use]
+pub fn has_owned_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> bool {
+    let shim_dir = resolve_bin_shim_dir(explicit_dir);
+    let expected_bin = native_binary_path(plugin_dir);
+    SHIM_SPECS.iter().any(|spec| {
+        is_shim_owned_by_install(
+            &shim_dir.join(spec.file_name),
+            &shim_dir,
+            &expected_bin,
+            plugin_dir,
+        )
+    })
+}
+
 /// Remove only shims in `shim_dir` confirmed to belong to `plugin_dir`.
 pub fn remove_bin_shims(
     plugin_dir: &Path,
@@ -331,36 +433,11 @@ pub fn remove_bin_shims(
 ) -> Result<Vec<PathBuf>, String> {
     let shim_dir = resolve_bin_shim_dir(explicit_dir);
     let expected_bin = native_binary_path(plugin_dir);
-    let expected_cmp = canonicalize_entry_compare_path(&expected_bin);
-    let plugin_cmp = canonicalize_entry_compare_path(plugin_dir);
     let mut removed = Vec::new();
 
     for spec in SHIM_SPECS {
         let shim_path = shim_dir.join(spec.file_name);
-        let Some(st) = lstat_safe(&shim_path) else {
-            continue;
-        };
-        let owned = if cfg!(windows) {
-            st.is_file()
-                && !st.file_type().is_symlink()
-                && read_windows_shim_text(&shim_path).is_some_and(|txt| {
-                    txt.contains(WINDOWS_SHIM_MARKER)
-                        && (txt.contains(&expected_bin.to_string_lossy().replace('/', "\\"))
-                            || txt.contains(&plugin_dir.to_string_lossy().replace('/', "\\")))
-                })
-        } else {
-            st.file_type().is_symlink()
-                && fs::read_link(&shim_path).is_ok_and(|raw_target| {
-                    let resolved = if raw_target.is_absolute() {
-                        raw_target
-                    } else {
-                        shim_dir.join(&raw_target)
-                    };
-                    let res_cmp = canonicalize_entry_compare_path(&resolved);
-                    res_cmp == expected_cmp || res_cmp.starts_with(&plugin_cmp)
-                })
-        };
-        if !owned {
+        if !is_shim_owned_by_install(&shim_path, &shim_dir, &expected_bin, plugin_dir) {
             continue;
         }
         fs::remove_file(&shim_path)

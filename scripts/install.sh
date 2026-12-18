@@ -206,11 +206,11 @@ verify_sha256() {
 if [[ "$UNINSTALL" -eq 1 ]]; then
   LIVE_BIN="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"
   if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then
-    exec "$LOCAL_BIN" uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+    exec "$LOCAL_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif [[ -x "$LIVE_BIN" ]]; then
-    exec "$LIVE_BIN" uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+    exec "$LIVE_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif command -v agy-fast-mcp >/dev/null 2>&1; then
-    exec agy-fast-mcp uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+    exec agy-fast-mcp uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   else
     die "agy-fast-mcp binary not found; remove ${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast manually if present."
   fi
@@ -233,6 +233,11 @@ elif [[ "$FROM_SOURCE" -eq 1 ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
   [[ -f "$REPO_ROOT/Cargo.toml" ]] || die "--from-source must be run from an agy-fast-rs checkout"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[dry-run] Would run: cargo build --manifest-path \"$REPO_ROOT/Cargo.toml\" --release --locked --bin agy-fast-mcp"
+    log "[dry-run] Would run: \"$REPO_ROOT/target/release/agy-fast-mcp\" install --bin-shim ${FORWARD_ARGS[*]:-}"
+    exit 0
+  fi
   command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH"
   log "Building agy-fast-mcp release binary from $REPO_ROOT..."
   cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --locked --bin agy-fast-mcp

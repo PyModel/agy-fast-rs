@@ -555,6 +555,31 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let dst_stat = lstat_safe(&resolved_dst);
 
     let mut same_directory = false;
+    let active_repo = resolve_source_repo_root();
+    let active_repo_real = fs::canonicalize(&active_repo).unwrap_or(active_repo);
+    let active_repo_is_checkout = path_exists(&active_repo_real.join("src"))
+        || path_exists(&active_repo_real.join("Cargo.toml"));
+    if let Some(ref st) = dst_stat
+        && !st.file_type().is_symlink()
+        && active_repo_is_checkout
+    {
+        let repo_cmp = to_compare_path(&active_repo_real);
+        let dst_real = fs::canonicalize(&resolved_dst).unwrap_or_else(|_| resolved_dst.clone());
+        let dst_cmp = to_compare_path(&dst_real);
+        if is_strict_ancestor_path(&dst_cmp, &repo_cmp) {
+            return Err(format!(
+                "Refusing to install into {}: target is an ancestor directory of active source repository {}.",
+                resolved_dst.display(),
+                active_repo_real.display()
+            ));
+        }
+        if dst_cmp == repo_cmp && !matches!(plugin_source, bundle::PluginSource::Directory(_)) {
+            return Err(format!(
+                "Refusing to overwrite active source repository {} from embedded bundle.",
+                resolved_dst.display()
+            ));
+        }
+    }
     if let bundle::PluginSource::Directory(ref resolved_src) = plugin_source {
         if let Some(ref st) = dst_stat
             && !st.file_type().is_symlink()
@@ -813,7 +838,11 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         Vec::new()
     };
 
-    if dst_stat.is_none() && existing_isolated.is_empty() {
+    let check_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty() || is_global_target;
+    let has_owned_shims =
+        check_shims && shims::has_owned_bin_shims(&resolved_dst, &opts.bin_shim_dir);
+
+    if dst_stat.is_none() && existing_isolated.is_empty() && !has_owned_shims {
         if !opts.quiet {
             println!(
                 "Nothing to remove ({} does not exist).",
@@ -872,6 +901,13 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
                 println!(
                     "[dry-run] Would remove agy-fast from {}",
                     resolved_dst.display()
+                );
+            }
+            if has_owned_shims {
+                let shim_dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+                println!(
+                    "[dry-run] Would remove managed PATH bin shims from {}",
+                    shim_dir.display()
                 );
             }
         }

@@ -208,7 +208,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         } else {
             Some(eff_node_bin.as_str())
         };
-        if is_native_rust_plugin_install(&resolved_dst) {
+        if is_native_rust_plugin_install(&resolved_dst)
+            && config::copied_plugin_skip_reason(&resolved_dst).is_none()
+        {
             let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, cmd_opt);
         }
         let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
@@ -270,7 +272,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     if final_res.status == UpdateRunStatus::Updated {
-        if is_native_rust_plugin_install(&resolved_dst) {
+        if is_native_rust_plugin_install(&resolved_dst)
+            && config::copied_plugin_skip_reason(&resolved_dst).is_none()
+        {
             let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, None);
         }
         let existing_shims = shims::inspect_bin_shims(&resolved_dst, &opts.bin_shim_dir);
@@ -280,9 +284,15 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                 Some("ok" | "stale")
             )
         });
-        if opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed_shims {
+        let explicit_shim_req = opts.bin_shim || !opts.bin_shim_dir.is_empty();
+        if explicit_shim_req || has_managed_shims {
             let shim_dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
-            let _ = shims::sync_bin_shims(&resolved_dst, &shim_dir, opts.quiet);
+            if let Err(err) = shims::sync_bin_shims(&resolved_dst, &shim_dir, opts.quiet) {
+                return Err(format!(
+                    "Plugin update already completed, but failed to sync PATH bin shims in {}: {err}. Re-run 'agy-fast install --bin-shim' to repair shims.",
+                    shim_dir.display()
+                ));
+            }
         }
 
         let is_global = !opts.is_project && !opts.is_custom_target;

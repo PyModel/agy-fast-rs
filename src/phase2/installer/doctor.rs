@@ -68,6 +68,33 @@ fn expand_plugin_root_placeholder(raw: &str, target_dir: &Path) -> String {
     raw.replace("${PLUGIN_ROOT}", &target_str)
 }
 
+fn resolve_command_on_path(cmd: &str) -> Option<PathBuf> {
+    if cmd.is_empty() || cmd.contains(['/', '\\']) {
+        return None;
+    }
+    let raw_path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&raw_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(cmd);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        if cfg!(windows) {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| String::from(".COM;.EXE;.BAT;.CMD"));
+            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                let candidate = dir.join(format!("{cmd}{ext}"));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn run_doctor(
     target_dir: &Path,
     quiet: bool,
@@ -213,8 +240,9 @@ pub(crate) fn run_doctor(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    let mcp_cmd_unexpanded_var = configured_mcp_cmd.contains("${PLUGIN_ROOT}")
-        || configured_mcp_cmd.contains("${PLUGIN_DATA}");
+    let mcp_cmd_unexpanded_var = (configured_mcp_cmd.contains("${PLUGIN_ROOT}")
+        || configured_mcp_cmd.contains("${PLUGIN_DATA}"))
+        && !is_executable_file(Path::new(configured_mcp_cmd));
     let is_explicit_cmd = !configured_mcp_cmd.is_empty() && configured_mcp_cmd != "node";
     let is_native_install =
         is_native_rust_plugin_install(target_dir) || is_native_mcp_command(configured_mcp_cmd);
@@ -250,12 +278,14 @@ pub(crate) fn run_doctor(
         ));
     } else if is_native_install {
         let candidate: std::borrow::Cow<'_, Path> = if is_explicit_cmd {
-            let expanded = expand_plugin_root_placeholder(configured_mcp_cmd, target_dir);
-            let p = PathBuf::from(&expanded);
-            if !configured_mcp_cmd.contains(['/', '\\']) && is_executable_file(&native_bin) {
+            if configured_mcp_cmd.contains(['/', '\\']) {
+                std::borrow::Cow::Owned(PathBuf::from(configured_mcp_cmd))
+            } else if is_executable_file(&native_bin) {
                 std::borrow::Cow::Borrowed(native_bin.as_path())
+            } else if let Some(path_bin) = resolve_command_on_path(configured_mcp_cmd) {
+                std::borrow::Cow::Owned(path_bin)
             } else {
-                std::borrow::Cow::Owned(p)
+                std::borrow::Cow::Owned(PathBuf::from(configured_mcp_cmd))
             }
         } else {
             std::borrow::Cow::Borrowed(native_bin.as_path())
@@ -280,10 +310,14 @@ pub(crate) fn run_doctor(
             ));
         }
     } else if is_explicit_cmd {
-        let expanded = expand_plugin_root_placeholder(configured_mcp_cmd, target_dir);
-        let cmd_path = Path::new(&expanded);
-        if is_executable_file(cmd_path) {
-            match agy_cli::verify_mcp_binary_live(cmd_path, &live_args, None) {
+        let cmd_path = if configured_mcp_cmd.contains(['/', '\\']) {
+            PathBuf::from(configured_mcp_cmd)
+        } else {
+            resolve_command_on_path(configured_mcp_cmd)
+                .unwrap_or_else(|| PathBuf::from(configured_mcp_cmd))
+        };
+        if is_executable_file(&cmd_path) {
+            match agy_cli::verify_mcp_binary_live(&cmd_path, &live_args, None) {
                 Ok(res) => {
                     mcp_tools_found = res.tools;
                     edits_schema_type = res.apply_edits_schema_type;
@@ -324,6 +358,7 @@ pub(crate) fn run_doctor(
     let mut hook_node_missing = String::new();
     let mut hook_bytes: usize = 0;
     let mut hook_latency_ms: Option<u64> = None;
+    let mut hook_probe_mode: Option<&str> = None;
     let hook_cmd = installed_hooks_cfg
         .as_ref()
         .and_then(|c| c.get("agy-fast-snapshot"))
@@ -337,7 +372,24 @@ pub(crate) fn run_doctor(
     let pinned_hook_node = hook_cmd.and_then(mcp_config::extract_pinned_hook_node_path);
     let native_hook_exe = resolved_native_exe
         .or_else(|| is_executable_file(&native_bin).then_some(native_bin.clone()));
-    if let Some(ref hook_exe) = native_hook_exe {
+    if let Some(cmd_str) = hook_cmd
+        && cmd_str.contains("session-start")
+        && native_hook_exe.is_some()
+    {
+        hook_probe_mode = Some("launcher");
+        match agy_cli::verify_session_start_hook_command_live(
+            cmd_str,
+            target_dir,
+            &opts.workspace_dir,
+        ) {
+            Ok((ms, bytes)) => {
+                hook_latency_ms = Some(ms);
+                hook_bytes = bytes;
+            }
+            Err(e) => hook_error = Some(e),
+        }
+    } else if let Some(ref hook_exe) = native_hook_exe {
+        hook_probe_mode = Some("executable");
         match agy_cli::verify_session_start_hook_live(hook_exe, target_dir, &opts.workspace_dir) {
             Ok((ms, bytes)) => {
                 hook_latency_ms = Some(ms);
@@ -369,13 +421,17 @@ pub(crate) fn run_doctor(
 
     let mut agy_validated: Option<bool> = None;
     let mut agy_validate_output = String::new();
-    let mut agy_plugin_entry: Option<agy_cli::AgyPluginEntry> = None;
+    let mut agy_plugin_query: Option<Result<Option<agy_cli::AgyPluginEntry>, String>> = None;
     if agy_probe.available {
         let val_res = agy_cli::validate_plugin_with_agy(target_dir);
         agy_validated = Some(val_res.ok);
         agy_validate_output = val_res.output;
-        agy_plugin_entry = agy_cli::query_agy_plugin_status(PLUGIN_NAME);
+        agy_plugin_query = Some(agy_cli::query_agy_plugin_status(PLUGIN_NAME));
     }
+    let agy_plugin_entry = agy_plugin_query
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(Option::as_ref);
 
     let manifest = config::read_json_safe(&target_dir.join("plugin.json"));
     let installed_version = manifest
@@ -506,7 +562,7 @@ pub(crate) fn run_doctor(
     let surfaces = agy_cli::detect_antigravity_surfaces(
         &config::get_home_dir(),
         &agy_probe,
-        agy_plugin_entry.as_ref(),
+        agy_plugin_query.as_ref(),
         &discovered_isolated,
     );
 
@@ -734,6 +790,10 @@ pub(crate) fn run_doctor(
             json!(hook_bytes)
         },
     );
+    report.insert(
+        String::from("hookProbeMode"),
+        hook_probe_mode.map_or(Value::Null, |m| Value::String(m.to_string())),
+    );
     report.insert(String::from("toolLoading"), tl_obj);
     report.insert(String::from("toolProfile"), tool_profile_obj);
     report.insert(String::from("rulesProfile"), rp_obj);
@@ -745,9 +805,7 @@ pub(crate) fn run_doctor(
     );
     report.insert(
         String::from("agyPluginEnabled"),
-        agy_plugin_entry
-            .as_ref()
-            .map_or(Value::Null, |e| Value::Bool(e.enabled)),
+        agy_plugin_entry.map_or(Value::Null, |e| Value::Bool(e.enabled)),
     );
     report.insert(String::from("surfaces"), surfaces);
     if agy_probe.available {
@@ -809,6 +867,7 @@ pub(crate) fn run_doctor(
         hook_error: hook_error.as_deref(),
         hook_latency_ms,
         hook_bytes,
+        hook_probe_mode,
         hook_node_missing: &hook_node_missing,
         spill_cache: &spill_cache,
         swarm_rules: &swarm_rules,
@@ -817,7 +876,7 @@ pub(crate) fn run_doctor(
         check_interval_display: &check_interval_display,
         agy_available: agy_probe.available,
         agy_validated,
-        agy_plugin_enabled: agy_plugin_entry.as_ref().map(|e| e.enabled),
+        agy_plugin_enabled: agy_plugin_entry.map(|e| e.enabled),
         isolated_profiles: &isolated_profiles,
         bin_shims: &bin_shims,
         local_rules: local_rules.as_ref(),

@@ -489,6 +489,7 @@ pub(crate) struct DoctorTextContext<'a> {
     pub hook_error: Option<&'a str>,
     pub hook_latency_ms: Option<u64>,
     pub hook_bytes: usize,
+    pub hook_probe_mode: Option<&'a str>,
     pub hook_node_missing: &'a str,
     pub spill_cache: &'a Value,
     pub swarm_rules: &'a Value,
@@ -601,8 +602,12 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
         let latency_disp = ctx
             .hook_latency_ms
             .map_or_else(|| String::from("n/a"), |ms| format!("{ms}ms"));
+        let mode_suffix = match ctx.hook_probe_mode {
+            Some("executable") => ", executable only",
+            _ => "",
+        };
         println!(
-            "  - SessionStart: {} ({latency_disp}, {} bytes)",
+            "  - SessionStart: {} ({latency_disp}, {} bytes{mode_suffix})",
             if ctx.hook_bytes > 0 {
                 "OK"
             } else {

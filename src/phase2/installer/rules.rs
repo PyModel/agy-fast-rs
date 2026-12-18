@@ -498,6 +498,7 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
         read_file_nofollow_bounded_string(&rules_path, MAX_CONFIG_FILE_BYTES, false).ok();
     let mut default_content: Option<String> = None;
     let mut from_backup = false;
+    let mut backup_read_err: Option<String> = None;
 
     let candidates: [Option<&Path>; 4] = [
         default_source_path,
@@ -508,6 +509,16 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
     for cand in candidates.into_iter().flatten() {
         let text = if cand == rules_path.as_path() {
             current_content.clone()
+        } else if cand == backup_path.as_path() {
+            match read_file_nofollow_bounded_string(cand, MAX_CONFIG_FILE_BYTES, false) {
+                Ok(t) => Some(t),
+                Err(err) => {
+                    if lstat_safe(cand).is_some() {
+                        backup_read_err = Some(err.to_string());
+                    }
+                    None
+                }
+            }
         } else {
             read_file_nofollow_bounded_string(cand, MAX_CONFIG_FILE_BYTES, false).ok()
         };
@@ -541,6 +552,18 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
     }
 
     if default_content.is_none() {
+        if let Some(err) = backup_read_err {
+            return Err(format!(
+                "Failed to read saved default rules backup {}: {err}",
+                backup_path.display()
+            ));
+        }
+        if lstat_safe(&backup_path).is_some() {
+            return Err(format!(
+                "Saved default rules backup {} exists but does not contain a valid default rules profile.",
+                backup_path.display()
+            ));
+        }
         default_content = Some(super::bundle::embedded_default_rules().to_string());
     }
     if let Some(ref def) = default_content {

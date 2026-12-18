@@ -107,7 +107,7 @@ retry_with_timeout() {
   return 1
 }
 
-run_step 60 "Shell syntax checks" bash -n scripts/check.sh scripts/cutover.sh scripts/install.sh evals/run_evals.sh evals/run_live_agy_eval.sh
+run_step 60 "Shell syntax checks" bash -c 'for s in "$@"; do bash -n "$s" || exit 1; done' _ scripts/check.sh scripts/cutover.sh scripts/install.sh evals/run_evals.sh evals/run_live_agy_eval.sh
 run_step 120 "Formatting" cargo fmt --all -- --check
 run_step 600 "Clippy (all targets, all features)" cargo clippy --all-targets --all-features --locked -- -D warnings
 

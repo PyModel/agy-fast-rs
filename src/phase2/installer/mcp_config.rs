@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use super::{
     EXPECTED_MCP_TOOLS, InstallerOptions, NATIVE_MCP_COMMAND, bundle, config,
     escape_posix_double_quoted, escape_posix_single_quoted, has_control_chars,
-    is_native_mcp_command, native_binary_path, path_exists, resolve_source_repo_root, rules,
-    tool_profile_tools, tool_profile_tools_or_default, write_file_atomically,
+    is_native_mcp_command, native_binary_path, resolve_source_repo_root, rules, tool_profile_tools,
+    tool_profile_tools_or_default, write_file_atomically,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 use crate::utils::rules_profile::COMPACT_RULES_MARKER;
@@ -88,14 +88,14 @@ pub fn resolve_mcp_entry_posix(opts: &InstallerOptions) -> (String, bool) {
     let repo_mcp = native_binary_path(&resolve_source_repo_root());
     let chosen = if !opts.is_custom_target
         && !opts.is_project
-        && !path_exists(&target_mcp)
-        && path_exists(&repo_mcp)
+        && !super::is_executable_file(&target_mcp)
+        && super::is_executable_file(&repo_mcp)
     {
         repo_mcp
     } else {
         target_mcp
     };
-    let exists = path_exists(&chosen);
+    let exists = super::is_executable_file(&chosen);
     let posix = chosen
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
@@ -509,10 +509,41 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
     let effective_profile = config::parse_tool_profile_value(profile).unwrap_or("full");
     let enabled_tools = tool_profile_tools_or_default(effective_profile);
 
+    let is_legacy_node_cmd = existing_cmd == "node"
+        || Path::new(&existing_cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("node") || n.eq_ignore_ascii_case("node.exe"));
+    let is_legacy_entry_arg = |s: &str| {
+        Path::new(s)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"))
+            || s.ends_with("/mcp-server.js")
+            || s.ends_with("\\mcp-server.js")
+    };
+    let has_unrecognized_positional_args = |args: &[Value]| -> bool {
+        let mut idx = 0usize;
+        while idx < args.len() {
+            if let Some(s) = args.get(idx).and_then(Value::as_str) {
+                if s == "--tools" || s == "--schema-compat" {
+                    idx += 2;
+                    continue;
+                }
+                if !s.starts_with('-') && !is_legacy_entry_arg(s) {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        false
+    };
+
+    let mut migrated_native_args: Option<Vec<Value>> = None;
     let mut cleaned_args_empty = fast
         .get("args")
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
+    let mut keep_legacy_node = false;
     if let Some(args) = fast.get("args").and_then(Value::as_array) {
         let mut cleaned: Vec<Value> = Vec::with_capacity(args.len() + 2);
         let mut i = 0usize;
@@ -537,6 +568,18 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
             cleaned.push(Value::String(String::from("--tools")));
             cleaned.push(Value::String(enabled_tools.join(",")));
         }
+        if is_legacy_node_cmd && is_native_install {
+            if has_unrecognized_positional_args(&cleaned) {
+                keep_legacy_node = true;
+            } else {
+                let stripped: Vec<Value> = cleaned
+                    .iter()
+                    .filter(|a| !a.as_str().is_some_and(is_legacy_entry_arg))
+                    .cloned()
+                    .collect();
+                migrated_native_args = Some(stripped);
+            }
+        }
         cleaned_args_empty = cleaned.is_empty();
         fast.insert(String::from("args"), Value::Array(cleaned));
     }
@@ -544,25 +587,34 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
     let has_unexpanded_plugin_var =
         existing_cmd.contains("${PLUGIN_ROOT}") || existing_cmd.contains("${PLUGIN_DATA}");
     let concrete_native_cmd = bundle::render_installed_native_mcp_command(plugin_dir);
+    let mut switched_to_native = false;
 
     if let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) {
         if (cmd == "node" && (is_native_install || cleaned_args_empty))
             || (is_native_install && !is_native_mcp_command(cmd))
         {
-            if !is_native_mcp_command(&existing_cmd) || has_unexpanded_plugin_var {
+            if !keep_legacy_node
+                && (!is_native_mcp_command(&existing_cmd) || has_unexpanded_plugin_var)
+            {
                 fast.insert(String::from("command"), Value::String(concrete_native_cmd));
+                switched_to_native = true;
             }
         } else {
             fast.insert(String::from("command"), Value::String(cmd.to_string()));
         }
-    } else if (is_native_install
-        && (existing_cmd.is_empty()
-            || existing_cmd == "node"
-            || existing_cmd == NATIVE_MCP_COMMAND
-            || has_unexpanded_plugin_var))
-        || (existing_cmd == "node" && cleaned_args_empty)
+    } else if !keep_legacy_node
+        && ((is_native_install
+            && (existing_cmd.is_empty()
+                || is_legacy_node_cmd
+                || existing_cmd == NATIVE_MCP_COMMAND
+                || has_unexpanded_plugin_var))
+            || (existing_cmd == "node" && cleaned_args_empty))
     {
         fast.insert(String::from("command"), Value::String(concrete_native_cmd));
+        switched_to_native = true;
+    }
+    if switched_to_native && let Some(stripped) = migrated_native_args {
+        fast.insert(String::from("args"), Value::Array(stripped));
     }
 
     if mode == "lazy" {

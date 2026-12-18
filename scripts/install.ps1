@@ -66,13 +66,34 @@ function Verify-Sha256 {
     Write-Info ("Verified SHA-256 checksum: " + $actual.Substring(0, 16) + "...")
 }
 
+function Resolve-ShimDir {
+    param([string]$InputDir)
+    $trimmed = if ($InputDir) { $InputDir.Trim() } else { "" }
+    if ($trimmed) {
+        if ($trimmed -eq "~") {
+            $trimmed = $env:USERPROFILE
+        } elseif ($trimmed.StartsWith("~/") -or $trimmed.StartsWith("~\")) {
+            $trimmed = Join-Path $env:USERPROFILE $trimmed.Substring(2)
+        }
+        return [System.IO.Path]::GetFullPath($trimmed)
+    }
+    if ($env:LOCALAPPDATA) {
+        return [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\agy-fast\bin"))
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE ".local\bin"))
+}
+
+$geminiHome = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $env:USERPROFILE ".gemini" }
+$pathMarkerFile = Join-Path $geminiHome "cache\agy-fast\windows-added-path.txt"
+$resolvedBinShimDir = if ($BinShimDir) { Resolve-ShimDir -InputDir $BinShimDir } else { "" }
+
 $forwardArgs = New-Object System.Collections.Generic.List[string]
 if ($Project) { $forwardArgs.Add("--project"); $forwardArgs.Add($Project) }
 if ($Target) { $forwardArgs.Add("--target"); $forwardArgs.Add($Target) }
 if ($ToolLoading) { $forwardArgs.Add("--tool-loading"); $forwardArgs.Add($ToolLoading) }
 if ($ToolProfile) { $forwardArgs.Add("--profile"); $forwardArgs.Add($ToolProfile) }
 if ($RulesProfile) { $forwardArgs.Add("--rules-profile"); $forwardArgs.Add($RulesProfile) }
-if ($BinShimDir) { $forwardArgs.Add("--bin-shim-dir"); $forwardArgs.Add($BinShimDir) }
+if ($resolvedBinShimDir) { $forwardArgs.Add("--bin-shim-dir"); $forwardArgs.Add($resolvedBinShimDir) }
 if ($NoEnable) { $forwardArgs.Add("--no-enable") }
 if ($NoAcp) { $forwardArgs.Add("--no-acp") }
 if ($DryRun) { $forwardArgs.Add("--dry-run") }
@@ -80,7 +101,6 @@ if ($Force) { $forwardArgs.Add("--force") }
 if ($Quiet) { $forwardArgs.Add("--quiet") }
 
 if ($Uninstall) {
-    $geminiHome = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $env:USERPROFILE ".gemini" }
     $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
     $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) {
         $Bin
@@ -93,8 +113,24 @@ if ($Uninstall) {
     if (-not $exe) {
         throw "agy-fast-mcp.exe not found; remove $geminiHome\config\plugins\agy-fast manually if present."
     }
-    & $exe uninstall @forwardArgs
-    exit $LASTEXITCODE
+    & $exe uninstall --bin-shim @forwardArgs
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
+        $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()
+        $uninstalledShimDir = Resolve-ShimDir -InputDir $BinShimDir
+        if ($trackedDir -and $trackedDir.TrimEnd('\').Equals($uninstalledShimDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            if ($userPath) {
+                $remaining = ($userPath -split ';') | Where-Object {
+                    $_ -and $_.Trim() -ne "" -and -not $_.TrimEnd('\').Equals($trackedDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)
+                }
+                [Environment]::SetEnvironmentVariable("Path", ($remaining -join ';'), "User")
+                Write-Info "Removed installer-added PATH entry: $trackedDir"
+            }
+            Remove-Item -LiteralPath $pathMarkerFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+    exit $exitCode
 }
 
 $workDir = $null
@@ -163,13 +199,7 @@ try {
     }
 
     if ($AddToPath -and -not $DryRun) {
-        $shimDir = if ($BinShimDir) {
-            $BinShimDir
-        } elseif ($env:LOCALAPPDATA) {
-            Join-Path $env:LOCALAPPDATA "Programs\agy-fast\bin"
-        } else {
-            Join-Path $env:USERPROFILE ".local\bin"
-        }
+        $shimDir = if ($resolvedBinShimDir) { $resolvedBinShimDir } else { Resolve-ShimDir -InputDir "" }
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
         $entries = @()
         if ($userPath) {
@@ -179,6 +209,9 @@ try {
         if (-not $already) {
             $newPath = if ($userPath) { "$userPath;$shimDir" } else { $shimDir }
             [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+            $markerParent = Split-Path -Parent $pathMarkerFile
+            if ($markerParent) { New-Item -ItemType Directory -Path $markerParent -Force | Out-Null }
+            Set-Content -LiteralPath $pathMarkerFile -Value $shimDir -Encoding UTF8
             Write-Info "Added $shimDir to User PATH. Open a new terminal to use 'agy-fast' directly."
         }
     }

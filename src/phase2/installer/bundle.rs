@@ -156,24 +156,21 @@ pub fn sync_runtime_files_from_source_atomically(
         }
         PluginSource::Embedded => {
             fs::create_dir_all(dst_root)?;
-            let mut entries: Vec<(&str, &[u8])> = EMBEDDED_REQUIRED_ASSETS
-                .iter()
-                .copied()
-                .filter(|(rel, _)| *rel != "plugin.json")
-                .collect();
-            entries.extend_from_slice(EMBEDDED_OPTIONAL_ASSETS);
-            entries.push(("plugin.json", EMBEDDED_PLUGIN_JSON));
-
             let pid = std::process::id();
-            for (seq, (rel, bytes)) in entries.into_iter().enumerate() {
-                if rel == "plugin.json" {
-                    install_native_binary_atomically(None, dst_root)?;
-                }
+            let mut seq = 0usize;
+            for &(rel, bytes) in EMBEDDED_REQUIRED_ASSETS
+                .iter()
+                .chain(EMBEDDED_OPTIONAL_ASSETS.iter())
+                .filter(|(rel, _)| {
+                    *rel != "plugin.json" && *rel != "mcp_config.json" && *rel != "hooks.json"
+                })
+            {
                 let dst = dst_root.join(rel);
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
+                seq += 1;
                 if let Err(e) = fs::write(&tmp, bytes) {
                     let _ = fs::remove_file(&tmp);
                     return Err(e);
@@ -183,6 +180,49 @@ pub fn sync_runtime_files_from_source_atomically(
                     let _ = fs::remove_file(&tmp);
                     copy_res?;
                 }
+            }
+
+            install_native_binary_atomically(None, dst_root)?;
+
+            // Stage and render final launch configs before touching live mcp_config.json/hooks.json.
+            let cfg_stage = tempfile::Builder::new()
+                .prefix(".agy-fast-cfg-")
+                .tempdir_in(dst_root)?;
+            fs::write(
+                cfg_stage.path().join("mcp_config.json"),
+                EMBEDDED_MCP_CONFIG_JSON,
+            )?;
+            fs::write(cfg_stage.path().join("hooks.json"), EMBEDDED_HOOKS_JSON)?;
+            apply_native_install_paths(cfg_stage.path(), dst_root, None)
+                .map_err(io::Error::other)?;
+            for cfg_rel in ["mcp_config.json", "hooks.json"] {
+                let staged_bytes = fs::read(cfg_stage.path().join(cfg_rel))?;
+                let dst = dst_root.join(cfg_rel);
+                let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
+                seq += 1;
+                if let Err(e) = fs::write(&tmp, &staged_bytes) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if fs::rename(&tmp, &dst).is_err() {
+                    let copy_res = fs::copy(&tmp, &dst);
+                    let _ = fs::remove_file(&tmp);
+                    copy_res?;
+                }
+            }
+
+            // Write plugin.json last so version marker only advances after all assets succeed.
+            let manifest_dst = dst_root.join("plugin.json");
+            let manifest_tmp =
+                PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", manifest_dst.display()));
+            if let Err(e) = fs::write(&manifest_tmp, EMBEDDED_PLUGIN_JSON) {
+                let _ = fs::remove_file(&manifest_tmp);
+                return Err(e);
+            }
+            if fs::rename(&manifest_tmp, &manifest_dst).is_err() {
+                let copy_res = fs::copy(&manifest_tmp, &manifest_dst);
+                let _ = fs::remove_file(&manifest_tmp);
+                copy_res?;
             }
             Ok(())
         }
@@ -240,7 +280,7 @@ pub fn render_installed_native_hook_command_for_os(
     let unix_path = raw.replace('\\', "/");
     let quoted = format!("'{}'", escape_posix_single_quoted(&unix_path));
     Ok(format!(
-        "B={quoted}; if [ -f \"$B\" ] && [ -x \"$B\" ]; then exec \"$B\" session-start; fi; for d in \".\" \"${{PLUGIN_ROOT:-}}\" \"${{AGY_PLUGIN_ROOT:-}}\"; do [ -n \"$d\" ] && [ -f \"$d/bin/agy-fast-mcp\" ] && [ -x \"$d/bin/agy-fast-mcp\" ] && exec \"$d/bin/agy-fast-mcp\" session-start; done; C=\"$(command -v agy-fast-mcp 2>/dev/null || true)\"; [ -n \"$C\" ] && [ -x \"$C\" ] && exec \"$C\" session-start; printf '{{}}\\n'"
+        "B={quoted}; if [ -f \"$B\" ] && [ -x \"$B\" ]; then exec \"$B\" session-start; fi; for d in \".\" \"${{PLUGIN_ROOT:-}}\" \"${{AGY_PLUGIN_ROOT:-}}\"; do [ -n \"$d\" ] && [ -f \"$d/plugin.json\" ] && [ -f \"$d/bin/agy-fast-mcp\" ] && [ -x \"$d/bin/agy-fast-mcp\" ] && exec \"$d/bin/agy-fast-mcp\" session-start; done; printf '{{}}\\n'"
     ))
 }
 
@@ -255,69 +295,83 @@ pub fn apply_native_install_paths(
     custom_native_cmd: Option<&str>,
 ) -> Result<(), String> {
     let mcp_path = write_dir.join("mcp_config.json");
-    if let Some(mut mcp_cfg) = config::read_json_safe(&mcp_path)
-        && let Some(fast) = mcp_cfg
-            .get_mut("mcpServers")
-            .and_then(Value::as_object_mut)
-            .and_then(|s| s.get_mut("fast"))
-            .and_then(Value::as_object_mut)
-    {
-        let resolved_cmd = custom_native_cmd
-            .map(str::trim)
-            .filter(|c| !c.is_empty() && is_native_mcp_command(c))
-            .map_or_else(
-                || render_installed_native_mcp_command(final_plugin_dir),
-                str::to_string,
-            );
-        fast.insert(String::from("command"), Value::String(resolved_cmd));
-        if let Some(args) = fast.get("args").and_then(Value::as_array) {
-            let cleaned: Vec<Value> = args
-                .iter()
-                .filter(|a| {
-                    !a.as_str().is_some_and(|s| {
-                        Path::new(s)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"))
-                            || s.ends_with("/mcp-server.js")
-                    })
+    let mut mcp_cfg = config::read_json_safe(&mcp_path).ok_or_else(|| {
+        format!(
+            "Cannot rewrite native MCP config: {} is missing, unreadable, or invalid JSON.",
+            mcp_path.display()
+        )
+    })?;
+    let fast = mcp_cfg
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|s| s.get_mut("fast"))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            format!(
+                "Cannot rewrite native MCP config: {} is missing mcpServers.fast.",
+                mcp_path.display()
+            )
+        })?;
+    let resolved_cmd = custom_native_cmd
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && is_native_mcp_command(c))
+        .map_or_else(
+            || render_installed_native_mcp_command(final_plugin_dir),
+            str::to_string,
+        );
+    fast.insert(String::from("command"), Value::String(resolved_cmd));
+    if let Some(args) = fast.get("args").and_then(Value::as_array) {
+        let cleaned: Vec<Value> = args
+            .iter()
+            .filter(|a| {
+                !a.as_str().is_some_and(|s| {
+                    Path::new(s)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"))
+                        || s.ends_with("/mcp-server.js")
+                        || s.ends_with("\\mcp-server.js")
                 })
-                .cloned()
-                .collect();
-            fast.insert(String::from("args"), Value::Array(cleaned));
-        }
-        let serialized = serde_json::to_string_pretty(&Value::Object(mcp_cfg))
-            .map_err(|e| format!("Failed to serialize mcp_config.json: {e}"))?;
-        write_file_atomically(&mcp_path, &format!("{serialized}\n"), None)?;
+            })
+            .cloned()
+            .collect();
+        fast.insert(String::from("args"), Value::Array(cleaned));
     }
+    let serialized = serde_json::to_string_pretty(&Value::Object(mcp_cfg))
+        .map_err(|e| format!("Failed to serialize mcp_config.json: {e}"))?;
+    write_file_atomically(&mcp_path, &format!("{serialized}\n"), None)?;
 
     let hooks_path = write_dir.join("hooks.json");
-    if let Some(mut hooks_cfg) = config::read_json_safe(&hooks_path) {
-        let existing_timeout = hooks_cfg
-            .get("agy-fast-snapshot")
-            .and_then(Value::as_object)
-            .and_then(|s| s.get("SessionStart"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("timeout"))
-            .cloned()
-            .filter(Value::is_number)
-            .unwrap_or_else(|| json!(5));
-        let hook_cmd = render_installed_native_hook_command(final_plugin_dir)?;
-        let mut entry = Map::new();
-        entry.insert(String::from("type"), Value::String(String::from("command")));
-        entry.insert(String::from("command"), Value::String(hook_cmd));
-        entry.insert(String::from("timeout"), existing_timeout);
-        let mut snap = Map::new();
-        snap.insert(
-            String::from("SessionStart"),
-            Value::Array(vec![Value::Object(entry)]),
-        );
-        hooks_cfg.insert(String::from("agy-fast-snapshot"), Value::Object(snap));
-        let serialized = serde_json::to_string_pretty(&Value::Object(hooks_cfg))
-            .map_err(|e| format!("Failed to serialize hooks.json: {e}"))?;
-        write_file_atomically(&hooks_path, &format!("{serialized}\n"), None)?;
-    }
+    let mut hooks_cfg = config::read_json_safe(&hooks_path).ok_or_else(|| {
+        format!(
+            "Cannot rewrite native hooks config: {} is missing, unreadable, or invalid JSON.",
+            hooks_path.display()
+        )
+    })?;
+    let existing_timeout = hooks_cfg
+        .get("agy-fast-snapshot")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("SessionStart"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("timeout"))
+        .cloned()
+        .filter(Value::is_number)
+        .unwrap_or_else(|| json!(5));
+    let hook_cmd = render_installed_native_hook_command(final_plugin_dir)?;
+    let mut entry = Map::new();
+    entry.insert(String::from("type"), Value::String(String::from("command")));
+    entry.insert(String::from("command"), Value::String(hook_cmd));
+    entry.insert(String::from("timeout"), existing_timeout);
+    let mut snap = Map::new();
+    snap.insert(
+        String::from("SessionStart"),
+        Value::Array(vec![Value::Object(entry)]),
+    );
+    hooks_cfg.insert(String::from("agy-fast-snapshot"), Value::Object(snap));
+    let serialized = serde_json::to_string_pretty(&Value::Object(hooks_cfg))
+        .map_err(|e| format!("Failed to serialize hooks.json: {e}"))?;
+    write_file_atomically(&hooks_path, &format!("{serialized}\n"), None)?;
 
     let _ = OPTIONAL_DOC_FILES;
     Ok(())

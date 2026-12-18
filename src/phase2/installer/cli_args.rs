@@ -752,6 +752,7 @@ pub fn print_help() {
 
 Usage:
   agy-fast [command] [options]
+  agy-fast-mcp [server-options]   Start standalone MCP stdio server
 
 Commands:
   install      Install agy-fast plugin (default)
@@ -762,7 +763,6 @@ Commands:
   uninstall    Remove installed agy-fast plugin
   status       Check installation and run health checks
   doctor       Alias for status
-  mcp          Start standalone MCP stdio server (forwards extra args)
 
 Options (all value flags accept both '--flag value' and '--flag=value'):
   --project [dir]               Install/update <dir>/.agents/plugins/agy-fast

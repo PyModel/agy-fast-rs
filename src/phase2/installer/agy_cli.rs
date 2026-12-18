@@ -78,6 +78,20 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<Vec<u8
     rx
 }
 
+fn recv_pipe_bounded(
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
+    deadline: Instant,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let Some(receiver) = rx else {
+        return Ok(Vec::new());
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    receiver
+        .recv_timeout(remaining)
+        .map_err(|_| format!("{label} pipe remained open past deadline (incomplete capture)"))
+}
+
 fn run_agy_command(args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
     let mut child = Command::new("agy")
         .args(args)
@@ -110,12 +124,9 @@ fn run_agy_command(args: &[&str], timeout: Duration) -> Result<CmdOutput, String
         }
     };
 
-    let stdout_bytes = stdout_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
+    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
+    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "agy stdout")?;
+    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "agy stderr")?;
 
     Ok(CmdOutput {
         success: status.success(),
@@ -161,14 +172,22 @@ pub fn disable_plugin_via_agy(plugin_name: &str) -> bool {
 }
 
 /// Query `agy plugin list --json` for a specific plugin entry.
-#[must_use]
-pub fn query_agy_plugin_status(plugin_name: &str) -> Option<AgyPluginEntry> {
-    let out = run_agy_command(&["plugin", "list", "--json"], AGY_CMD_TIMEOUT).ok()?;
+///
+/// Returns `Ok(Some(entry))` when found, `Ok(None)` when the list succeeded without a match,
+/// or `Err(msg)` when the CLI call or JSON parsing failed.
+pub fn query_agy_plugin_status(plugin_name: &str) -> Result<Option<AgyPluginEntry>, String> {
+    let out = run_agy_command(&["plugin", "list", "--json"], AGY_CMD_TIMEOUT)?;
     if !out.success {
-        return None;
+        return Err(format!(
+            "agy plugin list --json failed: {}",
+            out.stderr.trim()
+        ));
     }
-    let parsed: Value = serde_json::from_str(out.stdout.trim()).ok()?;
-    let list = parsed.as_array()?;
+    let parsed: Value = serde_json::from_str(out.stdout.trim())
+        .map_err(|e| format!("Invalid JSON from agy plugin list --json: {e}"))?;
+    let list = parsed
+        .as_array()
+        .ok_or_else(|| String::from("Expected JSON array from agy plugin list --json"))?;
     for item in list {
         let Some(obj) = item.as_object() else {
             continue;
@@ -177,7 +196,7 @@ pub fn query_agy_plugin_status(plugin_name: &str) -> Option<AgyPluginEntry> {
             continue;
         };
         if name == plugin_name {
-            return Some(AgyPluginEntry {
+            return Ok(Some(AgyPluginEntry {
                 name: name.to_string(),
                 enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                 version: obj
@@ -185,10 +204,10 @@ pub fn query_agy_plugin_status(plugin_name: &str) -> Option<AgyPluginEntry> {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 path: obj.get("path").and_then(Value::as_str).map(str::to_string),
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Run `agy plugin validate --strict --json <target_dir>` with structured finding counts.
@@ -244,7 +263,7 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
 pub fn detect_antigravity_surfaces(
     home: &Path,
     agy_probe: &AgyProbe,
-    agy_entry: Option<&AgyPluginEntry>,
+    agy_query: Option<&Result<Option<AgyPluginEntry>, String>>,
     isolated: &[IsolatedProfile],
 ) -> Value {
     let gemini_dir = home.join(".gemini");
@@ -252,6 +271,11 @@ pub fn detect_antigravity_surfaces(
         || (cfg!(target_os = "macos") && is_dir_safe(Path::new("/Applications/Antigravity.app")));
     let ide_detected = is_dir_safe(&gemini_dir.join("antigravity-ide"));
     let cli_dir_detected = is_dir_safe(&gemini_dir.join("antigravity-cli"));
+    let (plugin_registered, plugin_enabled) = match agy_query {
+        Some(Ok(Some(entry))) => (Value::Bool(true), Value::Bool(entry.enabled)),
+        Some(Ok(None)) => (Value::Bool(false), Value::Null),
+        None | Some(Err(_)) => (Value::Null, Value::Null),
+    };
 
     json!({
         "antigravityApp": app_detected,
@@ -260,8 +284,8 @@ pub fn detect_antigravity_surfaces(
             "available": agy_probe.available,
             "configDirPresent": cli_dir_detected,
             "version": agy_probe.version,
-            "pluginRegistered": agy_entry.is_some(),
-            "pluginEnabled": agy_entry.map(|e| e.enabled),
+            "pluginRegistered": plugin_registered,
+            "pluginEnabled": plugin_enabled,
         },
         "acpProfiles": isolated.len(),
     })
@@ -512,12 +536,9 @@ pub(crate) fn verify_mcp_binary_live(
         }
     };
 
-    let stdout_bytes = stdout_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
+    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
+    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "MCP stdout")?;
+    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "MCP stderr")?;
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     let lines: Vec<&str> = stdout
@@ -670,12 +691,9 @@ pub(crate) fn verify_session_start_hook_live(
     };
 
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let stdout_bytes = stdout_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_rx
-        .and_then(|rx| rx.recv_timeout(AGY_PIPE_RECV_TIMEOUT).ok())
-        .unwrap_or_default();
+    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
+    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "SessionStart stdout")?;
+    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "SessionStart stderr")?;
 
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -693,6 +711,100 @@ pub(crate) fn verify_session_start_hook_live(
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
     if stdout_text.trim().is_empty() {
         return Err(String::from("SessionStart hook returned empty output"));
+    }
+    Ok((latency_ms, stdout_bytes.len()))
+}
+
+/// Execute the installed `SessionStart` shell launcher command from `hooks.json` through the OS
+/// shell (`sh -c` on Unix, `cmd /d /s /c` with raw args on Windows) and verify valid JSON output.
+pub(crate) fn verify_session_start_hook_command_live(
+    hook_cmd: &str,
+    plugin_dir: &Path,
+    workspace_dir: &Path,
+) -> Result<(u64, usize), String> {
+    let started = Instant::now();
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{hook_cmd}\""));
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", hook_cmd]);
+        c
+    };
+    cmd.current_dir(plugin_dir)
+        .env("PLUGIN_ROOT", plugin_dir)
+        .env("AGY_PLUGIN_ROOT", plugin_dir)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("AGY_FAST_INVOKED_AS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn SessionStart launcher: {e}"))?;
+    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = if workspace_dir.is_dir() {
+            json!({ "cwd": workspace_dir.to_string_lossy() }).to_string()
+        } else {
+            String::from("{}")
+        };
+        let _ = writeln!(stdin, "{payload}");
+    }
+
+    let deadline = Instant::now() + AGY_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(String::from("SessionStart launcher timed out after 5s"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for SessionStart launcher: {e}"));
+            }
+        }
+    };
+
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
+    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "SessionStart stdout")?;
+    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "SessionStart stderr")?;
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let detail = stderr_text.trim();
+        return Err(format!(
+            "SessionStart launcher exited with {:?}{}",
+            status.code(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| format!("SessionStart launcher emitted invalid JSON: {e}"))?;
+    if !parsed.is_object() {
+        return Err(String::from(
+            "SessionStart launcher did not emit a JSON object",
+        ));
     }
     Ok((latency_ms, stdout_bytes.len()))
 }
