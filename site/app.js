@@ -1,0 +1,698 @@
+(() => {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const THEME_STORAGE_KEY = "agy-fast-docs-theme";
+
+  // Theme controller: OS prefers-color-scheme owns the theme until the user explicitly clicks.
+  const mediaDark = window.matchMedia("(prefers-color-scheme: dark)");
+  const themeBtn = document.getElementById("theme-toggle");
+  const themeLabel = document.getElementById("theme-label");
+
+  let savedTheme = null;
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === "dark" || raw === "light") savedTheme = raw;
+  } catch {
+    savedTheme = null;
+  }
+  let chosen = savedTheme !== null;
+  let currentTheme = chosen ? savedTheme : mediaDark.matches ? "dark" : "light";
+
+  function syncThemeButton() {
+    if (!themeBtn || !themeLabel) return;
+    const isDark = currentTheme === "dark";
+    themeBtn.setAttribute("aria-pressed", String(isDark));
+    themeLabel.textContent = isDark ? "Dark" : "Light";
+  }
+
+  if (chosen) {
+    document.documentElement.setAttribute("data-theme", currentTheme);
+  }
+  syncThemeButton();
+
+  mediaDark.addEventListener("change", (ev) => {
+    if (!chosen) {
+      currentTheme = ev.matches ? "dark" : "light";
+      syncThemeButton();
+    }
+  });
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      chosen = true;
+      currentTheme = currentTheme === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", currentTheme);
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, currentTheme);
+      } catch {
+        // Ignore storage restrictions.
+      }
+      syncThemeButton();
+    });
+  }
+
+  // Install & tool tabs
+  const INSTALL_TABS = {
+    unix: {
+      code: "curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash",
+      note: "Downloads the SHA-256-verified release binary, installs into ~/.gemini/config/plugins/agy-fast, creates managed PATH shims, enables via agy, and runs doctor.",
+    },
+    windows: {
+      code: 'powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.ps1 | iex"\n# Or add shims to User PATH:\n.\\scripts\\install.ps1 -AddToPath',
+      note: "Verifies SHA-256 with Get-FileHash before extraction, writes Windows cmd.exe SessionStart hooks, and creates managed .cmd shims.",
+    },
+    source: {
+      code: "git clone https://github.com/PyModel/agy-fast-rs.git\ncd agy-fast-rs\n./scripts/install.sh --from-source",
+      note: "Requires Rust 1.88.0+. Compiles target/release/agy-fast-mcp with --locked and installs the embedded plugin bundle.",
+    },
+    project: {
+      code: "agy-fast-mcp install --project /path/to/repo",
+      note: "Installs into <repo>/.agents/plugins/agy-fast without touching your global ~/.gemini profile.",
+    },
+    agy: {
+      code: "agy plugin install https://github.com/PyModel/agy-fast-rs",
+      note: "Uses the repository's portable mcp_config.json (requires agy-fast-mcp on PATH; for macOS GUI launchd PATH safety, prefer scripts/install.sh).",
+    },
+  };
+
+  const TOOL_TABS = {
+    batch_search: {
+      code: JSON.stringify(
+        {
+          cwd: ".",
+          queries: [
+            { type: "text", pattern: "apply_native_install_paths", path: "src" },
+            { type: "symbol", pattern: "PluginSource", path: "src", enclosing: true },
+            { type: "glob", pattern: "*.rs", path: "src/phase2/installer" },
+            { type: "git", pattern: "status --short" },
+          ],
+        },
+        null,
+        2
+      ),
+      note: "1–20 text, regex, symbol, related, glob, fuzzy, or read-only git queries in one call (<= 8,800 B inline cap).",
+    },
+    apply_edits: {
+      code: JSON.stringify(
+        {
+          cwd: ".",
+          edits: [
+            {
+              path: "src/config.rs",
+              hunks: [{ target: "TIMEOUT_MS = 5000;", replacement: "TIMEOUT_MS = 8000;" }],
+            },
+            { path: "src/note.txt", create: "generated note\n" },
+          ],
+          verify: "cargo test --locked",
+        },
+        null,
+        2
+      ),
+      note: "1–50 multi-hunk edits or file creations applied atomically (or bestEffort: true), with optional dryRun, diff, and inline verify.",
+    },
+    quick_outline: {
+      code: JSON.stringify(
+        {
+          cwd: ".",
+          paths: ["src/phase2/installer/bundle.rs", "src/phase2/installer/shims.rs"],
+          mode: "skeleton",
+        },
+        null,
+        2
+      ),
+      note: "Extracts symbol tables or compact signatures across up to 40 files in one call before targeted reads.",
+    },
+    read_slices: {
+      code: JSON.stringify(
+        {
+          cwd: ".",
+          symbols: ["src/phase2/installer/bundle.rs::apply_native_install_paths"],
+          lineRanges: ["src/main.rs:1-40"],
+        },
+        null,
+        2
+      ),
+      note: "Reads up to 30 targeted symbol bodies, line ranges, and outlines in one call without dumping whole files.",
+    },
+    run_checks: {
+      code: JSON.stringify(
+        {
+          cwd: ".",
+          concurrency: 3,
+          outputMode: "compact",
+          commands: [
+            { name: "fmt", command: "cargo fmt --all -- --check" },
+            { name: "clippy", command: "cargo clippy --all-targets -- -D warnings" },
+            { name: "test", command: "cargo test --locked" },
+          ],
+        },
+        null,
+        2
+      ),
+      note: "Executes 1–12 commands concurrently with CI=1, compact filtering, failFast cancellation, and private spill-to-disk for >8.8 KB logs.",
+    },
+  };
+
+  function wireTabGroup(groupName, dataMap, codeElId, noteElId) {
+    const group = document.querySelector(`[data-tab-group="${groupName}"]`);
+    const codeEl = document.getElementById(codeElId);
+    const noteEl = document.getElementById(noteElId);
+    if (!group || !codeEl || !noteEl) return;
+    const buttons = Array.from(group.querySelectorAll(".tab-btn"));
+
+    function select(key) {
+      const entry = dataMap[key];
+      if (!entry) return;
+      codeEl.textContent = entry.code;
+      noteEl.textContent = entry.note;
+      for (const b of buttons) {
+        b.setAttribute("aria-selected", String(b.dataset.tab === key));
+      }
+    }
+
+    for (const b of buttons) {
+      b.addEventListener("click", () => select(b.dataset.tab));
+    }
+    const initial = buttons.find((b) => b.getAttribute("aria-selected") === "true");
+    if (initial) select(initial.dataset.tab);
+  }
+
+  wireTabGroup("install", INSTALL_TABS, "install-code", "install-note");
+  wireTabGroup("tools", TOOL_TABS, "tool-code", "tool-note");
+
+  // Copy buttons
+  const liveStatus = document.getElementById("live-status");
+  for (const btn of document.querySelectorAll(".copy-btn")) {
+    btn.addEventListener("click", async () => {
+      const target = document.getElementById(btn.dataset.copyTarget);
+      if (!target) return;
+      const text = target.textContent || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "Copied";
+        btn.classList.add("copied");
+        if (liveStatus) liveStatus.textContent = "Copied command to clipboard.";
+        window.setTimeout(() => {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1600);
+      } catch {
+        btn.textContent = "Select & copy";
+      }
+    });
+  }
+
+  // SVG helpers
+  function svgEl(tag, attrs = {}, textContent = null) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    if (textContent !== null) el.textContent = textContent;
+    return el;
+  }
+
+  function renderPairedBarChart(container, rows, opts) {
+    container.replaceChildren();
+    const width = opts.width || 760;
+    const labelW = opts.labelWidth || 215;
+    const rightPad = opts.rightPad || 92;
+    const barAreaW = width - labelW - rightPad;
+    const rowH = opts.rowHeight || 48;
+    const topPad = 12;
+    const height = topPad + rows.length * rowH + 14;
+    const maxVal = Math.max(
+      opts.minMax || 1,
+      ...rows.flatMap((r) => [r.a, r.b ?? 0]),
+      opts.capLine ? opts.capLine.value : 0
+    );
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": opts.ariaLabel || "Benchmark bar chart",
+    });
+
+    // Subtle vertical grid lines
+    for (let i = 0; i <= 4; i++) {
+      const gx = labelW + (barAreaW * i) / 4;
+      svg.appendChild(
+        svgEl("line", {
+          x1: gx,
+          y1: 4,
+          x2: gx,
+          y2: height - 10,
+          stroke: "var(--border)",
+          "stroke-width": 1,
+        })
+      );
+    }
+
+    rows.forEach((row, idx) => {
+      const y = topPad + idx * rowH;
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: 0,
+            y: y + 18,
+            fill: "var(--ink)",
+            "font-size": 12.5,
+            "font-weight": 500,
+            "font-family": "var(--font-sans)",
+          },
+          row.label
+        )
+      );
+      if (row.sublabel) {
+        svg.appendChild(
+          svgEl(
+            "text",
+            {
+              x: 0,
+              y: y + 34,
+              fill: "var(--muted)",
+              "font-size": 11,
+              "font-family": "var(--font-mono)",
+            },
+            row.sublabel
+          )
+        );
+      }
+
+      const wA = Math.max(3, (row.a / maxVal) * barAreaW);
+      const barH = row.b !== undefined ? 12 : 18;
+      const yA = row.b !== undefined ? y + 6 : y + 10;
+
+      svg.appendChild(
+        svgEl("rect", {
+          x: labelW,
+          y: yA,
+          width: wA,
+          height: barH,
+          rx: 3,
+          fill: row.colorA || "var(--accent)",
+        })
+      );
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: labelW + wA + 6,
+            y: yA + barH - 2,
+            fill: "var(--ink)",
+            "font-size": 11.5,
+            "font-weight": 600,
+            "font-family": "var(--font-mono)",
+          },
+          row.labelA
+        )
+      );
+
+      if (row.b !== undefined) {
+        const wB = Math.max(3, (row.b / maxVal) * barAreaW);
+        const yB = y + 22;
+        svg.appendChild(
+          svgEl("rect", {
+            x: labelW,
+            y: yB,
+            width: wB,
+            height: barH,
+            rx: 3,
+            fill: row.colorB || "var(--baseline)",
+          })
+        );
+        svg.appendChild(
+          svgEl(
+            "text",
+            {
+              x: labelW + wB + 6,
+              y: yB + barH - 2,
+              fill: "var(--muted)",
+              "font-size": 11,
+              "font-family": "var(--font-mono)",
+            },
+            row.labelB
+          )
+        );
+      }
+    });
+
+    if (opts.capLine) {
+      const cx = labelW + (opts.capLine.value / maxVal) * barAreaW;
+      svg.appendChild(
+        svgEl("line", {
+          x1: cx,
+          y1: 2,
+          x2: cx,
+          y2: height - 8,
+          stroke: "var(--warn)",
+          "stroke-width": 1.5,
+          "stroke-dasharray": "4 3",
+        })
+      );
+      svg.appendChild(
+        svgEl(
+          "text",
+          {
+            x: cx - 4,
+            y: 12,
+            "text-anchor": "end",
+            fill: "var(--warn)",
+            "font-size": 10.5,
+            "font-weight": 600,
+            "font-family": "var(--font-mono)",
+          },
+          opts.capLine.label
+        )
+      );
+    }
+
+    container.appendChild(svg);
+  }
+
+  function formatSec(ms) {
+    return `${(ms / 1000).toFixed(2)} s`;
+  }
+
+  function hydrateBenchmarks(data) {
+    const navVer = document.getElementById("nav-version");
+    if (navVer && data.project?.version) {
+      navVer.textContent = `v${data.project.version}`;
+    }
+
+    // Hero facts strip
+    const lat = data.latency;
+    const comp = data.contextCompression;
+    const env = data.environment;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    };
+
+    setText("fact-cold", `${lat.coldStartInitializeAndList.p50Ms} ms`);
+    setText("fact-search", `${lat.warmBatchSearch5Queries.p50Ms} ms`);
+    setText("fact-compression", `${comp.quickOutline6RustFiles.reductionRatio}x`);
+    setText("fact-binary", `${env.binaryMb} MB`);
+    setText("latency-samples-meta", `${env.samplesPerLatencyMetric} samples · p50 & p95`);
+
+    const envStrip = document.getElementById("env-strip");
+    if (envStrip) {
+      envStrip.textContent = [
+        `Host: ${env.cpu} (${env.os})`,
+        `Compiler: ${env.rustc}`,
+        `Binary: ${env.binaryMb} MB (${env.profile})`,
+        `Commit: ${data.project.gitSha}`,
+        `Measured: ${data.generatedAtUtc}`,
+      ].join("  |  ");
+    }
+
+    const methodEl = document.getElementById("model-methodology");
+    if (methodEl) {
+      methodEl.textContent = `Methodology: ${data.antigravityRoundTripModel.methodology}`;
+    }
+
+    // 1. Interactive speedup calculator & chart
+    const presetsHost = document.getElementById("workflow-presets");
+    const sliderOps = document.getElementById("slider-ops");
+    const sliderOverhead = document.getElementById("slider-overhead");
+    const valOps = document.getElementById("val-ops");
+    const valOverhead = document.getElementById("val-overhead");
+    const speedupHost = document.getElementById("chart-speedup");
+
+    const workflows = data.antigravityRoundTripModel.workflows || [];
+    let activePreset = workflows[0] || {
+      id: "custom",
+      label: "Custom batch",
+      serialCalls: 10,
+      batchedCalls: 2,
+      batchedLocalExecMs: 12,
+      serialLocalExecMs: 25,
+      toolsUsed: "agy-fast",
+    };
+
+    function renderSpeedup() {
+      const serialOps = Number(sliderOps.value);
+      const overheadMs = Number(sliderOverhead.value);
+      valOps.textContent = `${serialOps} calls`;
+      valOverhead.textContent = `${(overheadMs / 1000).toFixed(1)} s`;
+
+      const batchedCalls =
+        serialOps === activePreset.serialCalls
+          ? activePreset.batchedCalls
+          : serialOps <= 8
+            ? 1
+            : 2;
+
+      const serialMs = serialOps * overheadMs + activePreset.serialLocalExecMs;
+      const batchedMs = batchedCalls * overheadMs + activePreset.batchedLocalExecMs;
+      const savedMs = Math.max(0, serialMs - batchedMs);
+      const mult = serialMs / Math.max(1, batchedMs);
+
+      setText("kpi-serial", formatSec(serialMs));
+      setText("kpi-batched", formatSec(batchedMs));
+      setText("kpi-speedup", `${mult.toFixed(1)}x (-${formatSec(savedMs)})`);
+
+      const chartRows = workflows.map((wf) => {
+        const isCurrent = wf.id === activePreset.id;
+        const sCalls = isCurrent ? serialOps : wf.serialCalls;
+        const bCalls = isCurrent ? batchedCalls : wf.batchedCalls;
+        const sMs = sCalls * overheadMs + wf.serialLocalExecMs;
+        const bMs = bCalls * overheadMs + wf.batchedLocalExecMs;
+        const ratio = (sMs / Math.max(1, bMs)).toFixed(1);
+        return {
+          label: wf.label,
+          sublabel: `${sCalls} -> ${bCalls} call(s) · ${ratio}x faster`,
+          a: sMs,
+          b: bMs,
+          labelA: formatSec(sMs),
+          labelB: formatSec(bMs),
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        };
+      });
+
+      renderPairedBarChart(speedupHost, chartRows, {
+        width: 780,
+        labelWidth: 265,
+        rightPad: 82,
+        rowHeight: 50,
+        ariaLabel: "Serial baseline versus agy-fast batched workflow duration",
+      });
+    }
+
+    if (presetsHost) {
+      presetsHost.replaceChildren();
+      workflows.forEach((wf, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "preset-btn";
+        btn.textContent = wf.label;
+        btn.setAttribute("aria-pressed", String(idx === 0));
+        btn.addEventListener("click", () => {
+          activePreset = wf;
+          sliderOps.value = String(wf.serialCalls);
+          for (const sib of presetsHost.querySelectorAll(".preset-btn")) {
+            sib.setAttribute("aria-pressed", String(sib === btn));
+          }
+          renderSpeedup();
+        });
+        presetsHost.appendChild(btn);
+      });
+    }
+
+    sliderOps.value = String(activePreset.serialCalls);
+    sliderOverhead.value = String(
+      (data.antigravityRoundTripModel.defaultReviewMs || 1300) +
+        (data.antigravityRoundTripModel.defaultModelStepMs || 800)
+    );
+    sliderOps.addEventListener("input", renderSpeedup);
+    sliderOverhead.addEventListener("input", renderSpeedup);
+    renderSpeedup();
+
+    // 2. Release binary local execution latency chart
+    const latencyRows = [
+      {
+        label: "Cold start (init + tools/list)",
+        sublabel: `min ${lat.coldStartInitializeAndList.minMs} ms`,
+        a: lat.coldStartInitializeAndList.p50Ms,
+        b: lat.coldStartInitializeAndList.p95Ms,
+        labelA: `${lat.coldStartInitializeAndList.p50Ms} ms`,
+        labelB: `p95 ${lat.coldStartInitializeAndList.p95Ms} ms`,
+      },
+      {
+        label: "SessionStart hook",
+        sublabel: `${lat.sessionStartHook.payloadBytes} B JSON`,
+        a: lat.sessionStartHook.p50Ms,
+        b: lat.sessionStartHook.p95Ms,
+        labelA: `${lat.sessionStartHook.p50Ms} ms`,
+        labelB: `p95 ${lat.sessionStartHook.p95Ms} ms`,
+      },
+      {
+        label: "batch_search (5 queries)",
+        sublabel: "text + regex + symbol + glob + git",
+        a: lat.warmBatchSearch5Queries.p50Ms,
+        b: lat.warmBatchSearch5Queries.p95Ms,
+        labelA: `${lat.warmBatchSearch5Queries.p50Ms} ms`,
+        labelB: `p95 ${lat.warmBatchSearch5Queries.p95Ms} ms`,
+      },
+      {
+        label: "quick_outline (6 Rust files)",
+        sublabel: "skeleton mode",
+        a: lat.warmQuickOutline6Files.p50Ms,
+        b: lat.warmQuickOutline6Files.p95Ms,
+        labelA: `${lat.warmQuickOutline6Files.p50Ms} ms`,
+        labelB: `p95 ${lat.warmQuickOutline6Files.p95Ms} ms`,
+      },
+      {
+        label: "read_slices (2 symbols)",
+        sublabel: "targeted extraction",
+        a: lat.warmReadSlices2Symbols.p50Ms,
+        b: lat.warmReadSlices2Symbols.p95Ms,
+        labelA: `${lat.warmReadSlices2Symbols.p50Ms} ms`,
+        labelB: `p95 ${lat.warmReadSlices2Symbols.p95Ms} ms`,
+      },
+      {
+        label: "apply_edits (3 files atomic)",
+        sublabel: "write + rename",
+        a: lat.warmApplyEdits3Files.p50Ms,
+        b: lat.warmApplyEdits3Files.p95Ms,
+        labelA: `${lat.warmApplyEdits3Files.p50Ms} ms`,
+        labelB: `p95 ${lat.warmApplyEdits3Files.p95Ms} ms`,
+      },
+      {
+        label: "run_checks (3 x 120ms)",
+        sublabel: `concurrent ${lat.runChecksConcurrencySpeedup}x vs sequential`,
+        a: lat.runChecks3Concurrent.p50Ms,
+        b: lat.runChecks3Sequential.p50Ms,
+        labelA: `${lat.runChecks3Concurrent.p50Ms} ms (conc)`,
+        labelB: `${lat.runChecks3Sequential.p50Ms} ms (seq)`,
+      },
+    ];
+    renderPairedBarChart(document.getElementById("chart-latency"), latencyRows, {
+      width: 780,
+      labelWidth: 235,
+      rightPad: 132,
+      rowHeight: 48,
+      ariaLabel: "Measured release binary execution latencies in milliseconds",
+    });
+
+    // 3. Context & token compression chart
+    const q6 = comp.quickOutline6RustFiles;
+    const s2 = comp.readSlices2Symbols;
+    renderPairedBarChart(
+      document.getElementById("chart-compression"),
+      [
+        {
+          label: "6 installer .rs files",
+          sublabel: `${q6.reductionRatio}x fewer (-${q6.tokensSavedPct}%)`,
+          a: q6.rawEstTokens,
+          b: q6.batchedEstTokens,
+          labelA: `${q6.rawEstTokens.toLocaleString()} tok`,
+          labelB: `${q6.batchedEstTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "2 files -> 2 symbols",
+          sublabel: `${s2.reductionRatio}x fewer (-${s2.tokensSavedPct}%)`,
+          a: s2.rawEstTokens,
+          b: s2.batchedEstTokens,
+          labelA: `${s2.rawEstTokens.toLocaleString()} tok`,
+          labelB: `${s2.batchedEstTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+      ],
+      {
+        width: 500,
+        labelWidth: 196,
+        rightPad: 96,
+        rowHeight: 56,
+        ariaLabel: "Measured token compression comparing full file reads to quick_outline and read_slices",
+      }
+    );
+
+    // 4. Schema & rules budgets chart
+    const b = data.budgets;
+    renderPairedBarChart(
+      document.getElementById("chart-budgets"),
+      [
+        {
+          label: "rules/AGENTS.md (default)",
+          sublabel: `~${b.rules.default.estTokens} tok`,
+          a: b.rules.default.bytes,
+          labelA: `${b.rules.default.bytes.toLocaleString()} B`,
+        },
+        {
+          label: "rules/AGENTS.md (compact)",
+          sublabel: `~${b.rules.compact.estTokens} tok`,
+          a: b.rules.compact.bytes,
+          labelA: `${b.rules.compact.bytes.toLocaleString()} B`,
+        },
+        {
+          label: "Schema: full (5 tools)",
+          sublabel: `~${b.schemas.fullStandard.estTokens} tok`,
+          a: b.schemas.fullStandard.bytes,
+          labelA: `${b.schemas.fullStandard.bytes.toLocaleString()} B`,
+        },
+        {
+          label: "Schema: minimal (3 tools)",
+          sublabel: `~${b.schemas.minimalProfile.estTokens} tok`,
+          a: b.schemas.minimalProfile.bytes,
+          labelA: `${b.schemas.minimalProfile.bytes.toLocaleString()} B`,
+        },
+        {
+          label: "Schema: readonly (3 tools)",
+          sublabel: `~${b.schemas.readonlyProfile.estTokens} tok`,
+          a: b.schemas.readonlyProfile.bytes,
+          labelA: `${b.schemas.readonlyProfile.bytes.toLocaleString()} B`,
+        },
+      ],
+      {
+        width: 460,
+        labelWidth: 175,
+        rightPad: 82,
+        rowHeight: 44,
+        capLine: { value: b.antigravityRuleCapBytes, label: "24,000 B cap" },
+        ariaLabel: "Measured rules and MCP schema byte budgets against Antigravity 24,000 byte cap",
+      }
+    );
+  }
+
+  // Scroll-spy for left TOC rail
+  const tocLinks = Array.from(document.querySelectorAll(".toc-list a"));
+  const sections = tocLinks
+    .map((a) => document.querySelector(a.getAttribute("href")))
+    .filter(Boolean);
+  if ("IntersectionObserver" in window && sections.length > 0) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const id = `#${entry.target.id}`;
+            for (const link of tocLinks) {
+              link.setAttribute("aria-current", String(link.getAttribute("href") === id));
+            }
+          }
+        }
+      },
+      { rootMargin: "-20% 0px -65% 0px" }
+    );
+    for (const sec of sections) io.observe(sec);
+  }
+
+  fetch("./data/benchmarks.json")
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    })
+    .then(hydrateBenchmarks)
+    .catch((err) => {
+      const envStrip = document.getElementById("env-strip");
+      if (envStrip) {
+        envStrip.textContent = `Could not load data/benchmarks.json (${err.message}). Run ./evals/measure_docs_benchmarks.sh and serve site/ over HTTP.`;
+      }
+    });
+})();

@@ -76,3 +76,11 @@ To measure real session impact from historical Antigravity Desktop and `agy` CLI
 agy-fast-mcp benchmark analyze --recent 20
 agy-fast-mcp benchmark surfaces --since 14d
 ```
+
+## GitHub Pages Docs & Reproducible Benchmarks
+
+The interactive documentation and benchmark portal deploys automatically to GitHub Pages at `https://pymodel.github.io/agy-fast-rs/` via `.github/workflows/docs.yml`. Regenerate `site/data/benchmarks.json` against a fresh local release build at any time:
+
+```sh
+./evals/measure_docs_benchmarks.sh
+```
