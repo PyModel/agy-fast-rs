@@ -9,35 +9,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* Antigravity/agy auto-install integration, documentation, and eval suite ([c51b895](https://github.com/PyModel/agy-fast-rs/commit/c51b8953142308437ef6bac9bd657efd52ffe51c))
-* **docs:** add GitHub Pages docs site with measured release benchmarks and charts ([0dbb86a](https://github.com/PyModel/agy-fast-rs/commit/0dbb86abcebd8a6595fdb9a934966dd56240b90b))
-* **docs:** add GitHub Pages docs site with measured release benchmarks and charts ([2c719c8](https://github.com/PyModel/agy-fast-rs/commit/2c719c85d370af6d3efaf06a28b665bade7364fa))
-* **docs:** add GitHub SVG icon, static corner copy icons, and README docs link ([c8f3911](https://github.com/PyModel/agy-fast-rs/commit/c8f3911e73c6d119978ed8cc1a1d857ac17d3056))
-* initial pure-Rust agy-fast-rs MCP server and CLI ([dd2e26b](https://github.com/PyModel/agy-fast-rs/commit/dd2e26bbb506077d8e60c61ef239a54f561fd068))
-* **installer:** add Antigravity/agy auto-install, embedded bundle, PATH shims, and doctor probes ([e8615f8](https://github.com/PyModel/agy-fast-rs/commit/e8615f87e75976328d171091ff3d010f2b7adb4f))
-* **release:** add pymodel-release-bot contributor credits, post-release automation, CI hardening, and docs theme icon ([0770211](https://github.com/PyModel/agy-fast-rs/commit/0770211c30a7ab7821779239b886b56b3a12eec3))
-* **release:** add pymodel-release-bot credits, post-release CI, and docs theme icon ([240bf02](https://github.com/PyModel/agy-fast-rs/commit/240bf029bb5668412c2a543d2b16c5c41e474b5c))
+* Antigravity/agy auto-install integration, documentation, and eval suite ([c51b895](https://github.com/PyModel/agy-fast-rs/commit/c51b8953142308437ef6bac9bd657efd52ffe51c)) by @elkaix
+* **docs:** add GitHub Pages docs site with measured release benchmarks and charts ([0dbb86a](https://github.com/PyModel/agy-fast-rs/commit/0dbb86abcebd8a6595fdb9a934966dd56240b90b)) by @elkaix
+* **docs:** add GitHub Pages docs site with measured release benchmarks and charts ([2c719c8](https://github.com/PyModel/agy-fast-rs/commit/2c719c85d370af6d3efaf06a28b665bade7364fa)) by @elkaix
+* **docs:** add GitHub SVG icon, static corner copy icons, and README docs link ([c8f3911](https://github.com/PyModel/agy-fast-rs/commit/c8f3911e73c6d119978ed8cc1a1d857ac17d3056)) by @elkaix
+* initial pure-Rust agy-fast-rs MCP server and CLI ([dd2e26b](https://github.com/PyModel/agy-fast-rs/commit/dd2e26bbb506077d8e60c61ef239a54f561fd068)) by @elkaix
+* **installer:** add Antigravity/agy auto-install, embedded bundle, PATH shims, and doctor probes ([e8615f8](https://github.com/PyModel/agy-fast-rs/commit/e8615f87e75976328d171091ff3d010f2b7adb4f)) by @elkaix
+* **release:** add pymodel-release-bot contributor credits, post-release automation, CI hardening, and docs theme icon ([0770211](https://github.com/PyModel/agy-fast-rs/commit/0770211c30a7ab7821779239b886b56b3a12eec3)) by @elkaix
+* **release:** add pymodel-release-bot credits, post-release CI, and docs theme icon ([240bf02](https://github.com/PyModel/agy-fast-rs/commit/240bf029bb5668412c2a543d2b16c5c41e474b5c)) by @elkaix
 
 
 ### Bug Fixes
 
-* **ci:** resolve Windows Clippy/cmd hook issues and macOS Bash 3.2 array expansion ([63c032c](https://github.com/PyModel/agy-fast-rs/commit/63c032c58ba3fbae0a8f327697fafc021d03dd48))
-* **installer:** harden shim ownership, native config staging, doctor probes, and installers ([a91e92d](https://github.com/PyModel/agy-fast-rs/commit/a91e92dea5f93c15ace970805dd6f58097a4f67b))
-* **installer:** normalize POSIX separators in hook renderer for Windows tests ([e94b4a9](https://github.com/PyModel/agy-fast-rs/commit/e94b4a9d9177aea2fc47a6fe5b680b5b712a35a0))
-* **installer:** scope unix-only imports to cfg(unix) for Windows CI ([c4b9d38](https://github.com/PyModel/agy-fast-rs/commit/c4b9d382fd2a1fb8d18fa4c85b06fd2f9f858646))
-* resolve Windows Clippy lints and inherited CI env in tests ([de9d237](https://github.com/PyModel/agy-fast-rs/commit/de9d2379593dbb74a64682c42b28515fd0df4cc1))
+* **ci:** resolve Windows Clippy/cmd hook issues and macOS Bash 3.2 array expansion ([63c032c](https://github.com/PyModel/agy-fast-rs/commit/63c032c58ba3fbae0a8f327697fafc021d03dd48)) by @elkaix
+* **installer:** harden shim ownership, native config staging, doctor probes, and installers ([a91e92d](https://github.com/PyModel/agy-fast-rs/commit/a91e92dea5f93c15ace970805dd6f58097a4f67b)) by @elkaix
+* **installer:** normalize POSIX separators in hook renderer for Windows tests ([e94b4a9](https://github.com/PyModel/agy-fast-rs/commit/e94b4a9d9177aea2fc47a6fe5b680b5b712a35a0)) by @elkaix
+* **installer:** scope unix-only imports to cfg(unix) for Windows CI ([c4b9d38](https://github.com/PyModel/agy-fast-rs/commit/c4b9d382fd2a1fb8d18fa4c85b06fd2f9f858646)) by @elkaix
+* resolve Windows Clippy lints and inherited CI env in tests ([de9d237](https://github.com/PyModel/agy-fast-rs/commit/de9d2379593dbb74a64682c42b28515fd0df4cc1)) by @elkaix
 
 
 ### Documentation
 
-* add Antigravity integration, architecture, evals, troubleshooting, and research guides ([3a789d6](https://github.com/PyModel/agy-fast-rs/commit/3a789d652e882529479d081411886abe1c909621))
-* **readme:** add dark/light SVG banner and status/stack badges ([78dda4c](https://github.com/PyModel/agy-fast-rs/commit/78dda4ce42706d652c51f90026361c6c008b66ca))
-* **readme:** replace title with dark/light SVG banner and status/stack badges ([487fe80](https://github.com/PyModel/agy-fast-rs/commit/487fe804f1b87a7cb99d82a1983ea7b947e7a96d))
+* add Antigravity integration, architecture, evals, troubleshooting, and research guides ([3a789d6](https://github.com/PyModel/agy-fast-rs/commit/3a789d652e882529479d081411886abe1c909621)) by @elkaix
+* **readme:** add dark/light SVG banner and status/stack badges ([78dda4c](https://github.com/PyModel/agy-fast-rs/commit/78dda4ce42706d652c51f90026361c6c008b66ca)) by @elkaix
+* **readme:** replace title with dark/light SVG banner and status/stack badges ([487fe80](https://github.com/PyModel/agy-fast-rs/commit/487fe804f1b87a7cb99d82a1983ea7b947e7a96d)) by @elkaix
 
 
 ### Code Refactoring
 
-* adopt bounded runtime shutdown and remove redundant clones ([f0aac9d](https://github.com/PyModel/agy-fast-rs/commit/f0aac9db588761746f9bc1861b0b5185fb146751))
+* adopt bounded runtime shutdown and remove redundant clones ([f0aac9d](https://github.com/PyModel/agy-fast-rs/commit/f0aac9db588761746f9bc1861b0b5185fb146751)) by @elkaix
 
 ## [0.1.0] - 2026-12-18
 
