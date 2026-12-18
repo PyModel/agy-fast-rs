@@ -33,7 +33,19 @@
           <a href="#benchmarks">Benchmarks</a>
           <a href="#how-to-run" class="keep-mobile">How to run</a>
           <a href="#mcp-tools">Tools</a>
-          <a href="https://github.com/PyModel/agy-fast-rs" rel="noopener noreferrer" class="keep-mobile">GitHub</a>
+          <a
+            href="https://github.com/PyModel/agy-fast-rs"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="github-link keep-mobile"
+            aria-label="PyModel/agy-fast-rs on GitHub"
+            title="PyModel/agy-fast-rs on GitHub"
+          >
+            <svg class="github-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
+            <span class="github-link-label">GitHub</span>
+          </a>
           <button type="button" class="theme-btn" id="theme-toggle" aria-pressed="false" aria-label="Switch color theme">
             <span id="theme-label">Theme</span>
           </button>
@@ -81,7 +93,15 @@
             </div>
             <div class="code-wrap">
               <pre><code id="install-code">curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash</code></pre>
-              <button type="button" class="copy-btn" data-copy-target="install-code">Copy</button>
+              <button type="button" class="copy-btn" data-copy-target="install-code" aria-label="Copy install command" title="Copy">
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
             </div>
             <div class="code-note" id="install-note">
               Downloads the SHA-256-verified release binary, installs into <code>~/.gemini/config/plugins/agy-fast</code>, creates managed PATH shims, enables via <code>agy</code>, and runs <code>doctor</code>.
@@ -225,7 +245,15 @@
               <pre><code id="verify-code">agy-fast doctor
 agy-fast doctor --json
 agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
-              <button type="button" class="copy-btn" data-copy-target="verify-code">Copy</button>
+              <button type="button" class="copy-btn" data-copy-target="verify-code" aria-label="Copy verification commands" title="Copy">
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
             </div>
             <div class="code-note">
               On Windows, run <code>.\scripts\install.ps1 -AddToPath</code> and open a new terminal, or invoke <code>&amp; "$env:USERPROFILE\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe" doctor</code>.
@@ -279,7 +307,15 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
             </div>
             <div class="code-wrap">
               <pre><code id="tool-code"></code></pre>
-              <button type="button" class="copy-btn" data-copy-target="tool-code">Copy</button>
+              <button type="button" class="copy-btn" data-copy-target="tool-code" aria-label="Copy tool example" title="Copy">
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
             </div>
             <div class="code-note" id="tool-note"></div>
           </div>
@@ -296,7 +332,15 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
 agy-fast-mcp --cli outline src/main.rs src/lib.rs
 agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test --locked"
 agy-fast swarm-brief</code></pre>
-              <button type="button" class="copy-btn" data-copy-target="cli-code">Copy</button>
+              <button type="button" class="copy-btn" data-copy-target="cli-code" aria-label="Copy CLI commands" title="Copy">
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
             </div>
           </div>
         </section>
@@ -366,7 +410,15 @@ agy-fast swarm-brief</code></pre>
 
 # 4. Clean uninstall (removes plugin dir, managed PATH shims, and disables via agy)
 agy-fast uninstall</code></pre>
-              <button type="button" class="copy-btn" data-copy-target="repro-code">Copy</button>
+              <button type="button" class="copy-btn" data-copy-target="repro-code" aria-label="Copy reproduction commands" title="Copy">
+                <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <svg class="icon-check" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+              </button>
             </div>
           </div>
         </section>
@@ -376,7 +428,7 @@ agy-fast uninstall</code></pre>
     <footer class="site-footer">
       <span>agy-fast-rs · MIT License · Elkaix — PyModel LLC</span>
       <span>
-        <a href="https://github.com/PyModel/agy-fast-rs">Repository</a> ·
+        <a href="https://github.com/PyModel/agy-fast-rs" target="_blank" rel="noopener noreferrer" class="footer-github-link"><svg class="github-icon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" /></svg>Repository</a> ·
         <a href="https://github.com/PyModel/agy-fast-rs/releases">Releases</a> ·
         <a href="data/benchmarks.json">Raw benchmarks.json</a>
       </span>

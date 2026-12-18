@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/PyModel/agy-fast-rs/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/agy-fast-rs/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
+  <a href="https://pymodel.github.io/agy-fast-rs/"><img src="https://img.shields.io/badge/Docs%20%26%20Benchmarks-GitHub%20Pages-1A88FF?style=flat-square&logo=githubpages&logoColor=white" alt="Docs & Benchmarks" /></a>
   <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/total?style=flat-square&logo=github&logoColor=white&label=Downloads&color=1A88FF" alt="Downloads" /></a>
   <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/v/release/PyModel/agy-fast-rs?include_prereleases&style=flat-square&logo=github&logoColor=white&label=Release&color=0F172A" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/PyModel/agy-fast-rs?style=flat-square&label=License&color=22C55E" alt="License: MIT" /></a>

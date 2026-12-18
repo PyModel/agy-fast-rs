@@ -165,6 +165,7 @@
       const entry = dataMap[key];
       if (!entry) return;
       codeEl.textContent = entry.code;
+      if (codeEl.parentElement) codeEl.parentElement.scrollLeft = 0;
       noteEl.textContent = entry.note;
       for (const b of buttons) {
         b.setAttribute("aria-selected", String(b.dataset.tab === key));
@@ -184,21 +185,28 @@
   // Copy buttons
   const liveStatus = document.getElementById("live-status");
   for (const btn of document.querySelectorAll(".copy-btn")) {
+    const defaultLabel = btn.getAttribute("aria-label") || "Copy code";
+    let resetTimer = null;
     btn.addEventListener("click", async () => {
       const target = document.getElementById(btn.dataset.copyTarget);
       if (!target) return;
       const text = target.textContent || "";
       try {
         await navigator.clipboard.writeText(text);
-        btn.textContent = "Copied";
+        if (resetTimer) window.clearTimeout(resetTimer);
         btn.classList.add("copied");
+        btn.setAttribute("aria-label", "Copied");
+        btn.setAttribute("title", "Copied");
         if (liveStatus) liveStatus.textContent = "Copied command to clipboard.";
-        window.setTimeout(() => {
-          btn.textContent = "Copy";
+        resetTimer = window.setTimeout(() => {
           btn.classList.remove("copied");
+          btn.setAttribute("aria-label", defaultLabel);
+          btn.setAttribute("title", "Copy");
+          resetTimer = null;
         }, 1600);
       } catch {
-        btn.textContent = "Select & copy";
+        btn.setAttribute("title", "Select & copy");
+        if (liveStatus) liveStatus.textContent = "Clipboard unavailable; select and copy manually.";
       }
     });
   }

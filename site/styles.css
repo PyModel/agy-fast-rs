@@ -195,6 +195,24 @@ a:hover {
   text-decoration: none;
 }
 
+.github-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.github-icon {
+  display: block;
+  flex-shrink: 0;
+}
+
+.footer-github-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+}
+
 .theme-btn {
   display: inline-flex;
   align-items: center;
@@ -406,12 +424,12 @@ a:hover {
   position: relative;
   background: var(--code-bg);
   color: var(--code-ink);
-  padding: 14px 86px 14px 16px;
-  overflow-x: auto;
 }
 
 .code-wrap pre {
   margin: 0;
+  padding: 14px 52px 14px 16px;
+  overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.55;
@@ -422,24 +440,43 @@ a:hover {
   position: absolute;
   top: 10px;
   right: 10px;
-  padding: 4px 10px;
-  border-radius: 5px;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
   border: 1px solid #2b3b4b;
-  background: #141d25;
-  color: #e2e8f0;
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
+  background: rgba(20, 29, 37, 0.92);
+  backdrop-filter: blur(4px);
+  color: #cbd5e1;
   cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
 
 .copy-btn:hover {
   border-color: var(--accent);
+  color: #ffffff;
+  background: #1a2632;
+}
+
+.copy-btn .icon-check {
+  display: none;
 }
 
 .copy-btn.copied {
   border-color: var(--pass);
   color: #86efac;
+}
+
+.copy-btn.copied .icon-copy {
+  display: none;
+}
+
+.copy-btn.copied .icon-check {
+  display: block;
 }
 
 .code-note {
@@ -726,6 +763,9 @@ tr:last-child td {
 
 @media (max-width: 560px) {
   .brand-version {
+    display: none;
+  }
+  .github-link-label {
     display: none;
   }
   .topbar-nav {
