@@ -1,0 +1,38 @@
+name: CI Retry
+
+# Reruns a CI, Release, or Deploy Docs run ONLY when every failed job was
+# cancelled due to hosted runner starvation ("not acquired by Runner").
+# Runs from the default branch only so the write token never meets untrusted PR code.
+on:
+  workflow_run:
+    workflows: [CI, Release, Deploy Docs]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry Runner-Starved Jobs
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rerun runner-starved jobs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAX_ATTEMPTS: "3"
+        run: python3 scripts/retry_starved_runs.py

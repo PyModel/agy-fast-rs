@@ -107,7 +107,9 @@ retry_with_timeout() {
   return 1
 }
 
-run_step 60 "Shell syntax checks" bash -c 'for s in "$@"; do bash -n "$s" || exit 1; done' _ scripts/check.sh scripts/cutover.sh scripts/install.sh evals/run_evals.sh evals/run_live_agy_eval.sh evals/measure_docs_benchmarks.sh
+run_step 60 "Shell syntax checks" bash -c 'for s in "$@"; do bash -n "$s" || exit 1; done' _ scripts/check.sh scripts/cutover.sh scripts/install.sh scripts/release.sh evals/run_evals.sh evals/run_live_agy_eval.sh evals/measure_docs_benchmarks.sh
+run_step 60 "Python release tooling tests" python3 -m unittest discover -s scripts -p 'test_*.py' -v
+run_step 30 "Release helper dry-run" ./scripts/release.sh --dry-run
 run_step 120 "Formatting" cargo fmt --all -- --check
 run_step 600 "Clippy (all targets, all features)" cargo clippy --all-targets --all-features --locked -- -D warnings
 

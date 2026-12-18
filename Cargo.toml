@@ -7,6 +7,7 @@ license = "MIT"
 authors = ["Elkaix — PyModel LLC"]
 description = "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity"
 repository = "https://github.com/PyModel/agy-fast-rs"
+homepage = "https://pymodel.github.io/agy-fast-rs/"
 readme = "README.md"
 keywords = ["mcp", "antigravity", "rust", "cli", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
