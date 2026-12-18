@@ -414,17 +414,14 @@ pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -816,6 +813,10 @@ pub(crate) fn aborted_result() -> ExecResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellMode {
     None,
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "constructed only on non-Windows targets")
+    )]
     PosixDefault,
     #[cfg(windows)]
     WindowsCmd,

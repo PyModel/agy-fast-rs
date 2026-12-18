@@ -282,8 +282,30 @@ async fn run_checks_ci_env_compact_full_fail_fast_and_timeout() -> TestResult {
     )
     .await;
     assert!(!res.is_error);
-    assert!(res.text.contains("CI_IS=1"));
-    assert!(res.text.contains("CI_OVR=empty"));
+    let expected_ci = std::env::var("CI").unwrap_or_else(|_| "1".to_owned());
+    assert!(
+        res.text.contains(&format!("CI_IS={expected_ci}")),
+        "expected CI_IS={expected_ci}, got: {}",
+        res.text
+    );
+    assert!(
+        res.text.contains("CI_OVR=empty"),
+        "expected CI_OVR=empty, got: {}",
+        res.text
+    );
+
+    // When CI is unset in the host process, run_checks must default CI=1 (even inside GitHub Actions).
+    let unset_ci_out = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+        .args(["--cli", "check", "--full", ci_default_cmd])
+        .current_dir(tmp.path())
+        .env_remove("CI")
+        .output()?;
+    assert!(unset_ci_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&unset_ci_out.stdout).contains("CI_IS=1"),
+        "expected default CI_IS=1 when CI is unset, got: {}",
+        String::from_utf8_lossy(&unset_ci_out.stdout)
+    );
 
     // failFast with concurrency=1 stops after first failure.
     let sentinel = tmp.path().join("ran.flag");

@@ -1196,6 +1196,8 @@ pub fn write_file_atomically(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(mode.unwrap_or(0o644));
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut fh = opts
             .open(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
@@ -1354,17 +1356,14 @@ pub fn is_executable_file(file_path: &Path) -> bool {
     let Ok(meta) = fs::metadata(file_path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

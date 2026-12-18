@@ -404,6 +404,10 @@ fn apply_file_mode(file: &File, mode: u32) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches unix apply_file_mode signature"
+)]
 fn apply_file_mode(_file: &File, _mode: u32) -> Result<(), std::io::Error> {
     Ok(())
 }
