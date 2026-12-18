@@ -1,0 +1,78 @@
+# Evaluations & Benchmarks
+
+`agy-fast-rs` uses a **4-pillar evaluation suite** designed around modern MCP server and coding-agent evaluation practices (grounded in Anthropic's *"Writing effective tools for agents"* and *"Demystifying evals for AI agents"*, plus MCP transport and schema-footprint benchmarking methodology).
+
+## Design Principles
+
+1. **Separate deterministic regression evals from stochastic model evals.**
+   - **Pillars 1–3** are 100% deterministic, offline, fast, and CI-gated (`cargo test --test eval_suite --locked` on Linux, macOS, and Windows). They must maintain a **100% pass rate**.
+   - **Pillar 4** runs real `agy -p --output-format json` sessions against a live authenticated model and scores repeated trials with both **`pass@k`** (peak capability: at least 1 of `k` trials succeeds) and **`pass^k`** (consistency: all `k` trials succeed).
+2. **Separate cold startup from warmed steady-state latency.**
+   - Process spawn + MCP `initialize` + `tools/list` is measured independently from warmed per-call `p50`/`p95` dispatch latency.
+3. **Measure tool-definition and rule token overhead directly.**
+   - Every eager MCP schema and always-on rule file (`rules/AGENTS.md`) adds per-turn prefill cost, and Antigravity enforces a 24,000-byte truncation cap on rule files. Pillar 3 asserts exact byte and token budgets on every run.
+4. **Keep datasets declarative and auditable.**
+   - Tool scenarios (`evals/datasets/tool_scenarios.json`) and live routing tasks (`evals/datasets/agent_routing_tasks.json`) live as plain JSON datasets separated from runner code.
+
+## The Four Eval Pillars
+
+| Pillar | Runner | Mode | What It Proves |
+| :--- | :--- | :--- | :--- |
+| **1. Integration & Protocol Conformance** | `tests/eval_suite.rs` (`eval_pillar1_*`) | Offline, CI-gated | Antigravity v1 `plugin.json` schema, embedded standalone auto-install, concrete `mcp_config.json` command (no `${PLUGIN_ROOT}`), live OS-native `hooks.json` execution (`sh` / `cmd.exe`), `AGENTS.local.md` preservation, bin-shim lifecycle, mocked `agy` CLI (`enable`/`disable`/`list --json`/`validate --strict`), `scripts/install.sh` SHA-256 verification (positive + tampered fail-closed), NDJSON & `Content-Length` MCP framing |
+| **2. Declarative Tool Correctness & Safety** | `tests/eval_suite.rs` (`eval_pillar2_*`) + `evals/datasets/tool_scenarios.json` | Offline, CI-gated | ~20 positive and negative scenarios across all 5 MCP tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`), workspace containment, atomic rollback on ambiguous hunk, read-only `git` enforcement, 8.8 KB spill truncation, malformed input resilience |
+| **3. Performance, Token Budgets & Compression** | `tests/eval_suite.rs` (`eval_pillar3_*`) | Offline, CI-gated | Cold-start latency, warmed steady-state `p50`/`p95` latency, `SessionStart` latency & bytes, `tools/list` schema token footprint (`full`/`readonly`/`minimal` × `standard`/`minimal`), `rules/AGENTS.md` `< 24,000 B` cap (`default` and `compact`), and batch call-compression ratio (`>= 3x`) |
+| **4. Live `agy` CLI Routing & Transcript Eval** | `evals/run_live_agy_eval.sh` + `evals/datasets/agent_routing_tasks.json` | Opt-in, requires authenticated `agy` | End-to-end tool selection precision/recall, negative routing discipline (single `read_file`, Plan Mode safety), `pass@1`, `pass@k`, `pass^k`, and transcript efficiency via `agy-fast-mcp benchmark` |
+
+## Running the Offline Deterministic Suite (Local & CI)
+
+### Full Scorecard + Live `agy plugin validate`
+
+```sh
+./evals/run_evals.sh
+```
+
+This script:
+1. Runs `tests/eval_suite.rs` with `AGY_FAST_EVAL_REPORT` enabled to generate JSON and Markdown scorecards under `evals/reports/` (gitignored).
+2. If `agy` CLI is installed, runs:
+   - `agy plugin validate --json .` (filtering only the documented multi-tool root `AGENTS.md` warning).
+   - A fresh embedded auto-install into a temporary `HOME` followed by `agy plugin validate --strict <temp_plugin_dir>` (asserting **0 errors and 0 warnings**).
+
+### Direct Cargo Execution
+
+```sh
+cargo test --test eval_suite --locked -- --nocapture
+```
+
+## Running the Opt-In Live `agy` CLI Eval (Pillar 4)
+
+Requires an authenticated `agy` CLI session on `PATH`:
+
+```sh
+# Run 3 trials per task in an isolated temporary workspace
+./evals/run_live_agy_eval.sh --trials 3
+
+# Filter to a single task ID
+./evals/run_live_agy_eval.sh --trials 1 --filter batch-search
+```
+
+## Target Thresholds & Budgets
+
+| Metric | Target / Gate |
+| :--- | :--- |
+| Deterministic Pillars 1–2 pass rate | `100%` (CI-blocking) |
+| Installed `agy plugin validate --strict` findings | `0` errors, `0` warnings |
+| `rules/AGENTS.md` byte size (`default` & `compact`) | `< 24,000 B` (strictly below Antigravity truncation cap) |
+| Single MCP tool response inline size | `<= 8,800 B` UTF-8 (oversized outputs spill to disk) |
+| Cold-start `initialize` + `tools/list` (CI ceiling) | `< 1,000 ms` (typical local macOS/Linux: `< 50 ms`) |
+| Batch call-compression ratio (`batch_search`, `apply_edits`, `run_checks`) | `>= 3.0x` fewer round-trips |
+| Live Pillar 4 tool selection precision / recall (recommended) | `>= 85%` precision, `>= 90%` recall |
+| Live Pillar 4 consistency (`pass^3` on core routing tasks) | `>= 80%` |
+
+## Offline Transcript Benchmarking
+
+To measure real session impact from historical Antigravity Desktop and `agy` CLI transcripts:
+
+```sh
+agy-fast-mcp benchmark analyze --recent 20
+agy-fast-mcp benchmark surfaces --since 14d
+```

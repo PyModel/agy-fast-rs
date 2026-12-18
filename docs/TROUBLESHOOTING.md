@@ -1,0 +1,77 @@
+# Troubleshooting Runbook
+
+Concrete symptom-to-fix recipes for `agy-fast-rs` across Antigravity App, Antigravity IDE, `agy` CLI, and T3 Code / ACP.
+
+## 1. `agy plugin validate --strict` Warns About `${PLUGIN_ROOT}` in `mcp_config.json`
+
+- **Symptom:**
+  `server "fast": ${PLUGIN_ROOT} and ${PLUGIN_DATA} aren't expanded in "command", only in "args", "env" and "cwd"`
+- **Cause:** Antigravity only expands `${PLUGIN_ROOT}` inside `args`, `env`, and `cwd`, never inside `command`. Older installs or manual edits that put `${PLUGIN_ROOT}/bin/agy-fast-mcp` in `command` fail strict validation and can fail to spawn.
+- **Fix:** Re-run `agy-fast-mcp install` (or `agy-fast config --reset` on an existing native install). The installer rewrites `mcp_config.json` `"command"` to the concrete absolute path `<plugin_dir>/bin/agy-fast-mcp(.exe)`.
+
+## 2. MCP Server Works in `agy` CLI but Fails to Start in Antigravity Desktop App (macOS)
+
+- **Symptom:** Tools appear in `agy` CLI, but Antigravity App launched from Dock/Spotlight fails to connect to `agy-fast_fast`.
+- **Cause:** macOS GUI apps launched by `launchd` inherit a minimal `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) that excludes `~/.local/bin`, `/opt/homebrew/bin`, and `~/.cargo/bin`. If `mcp_config.json` uses a bare `"command": "agy-fast-mcp"`, `launchd` cannot resolve it.
+- **Fix:** Run `agy-fast-mcp install` so `~/.gemini/config/plugins/agy-fast/mcp_config.json` pins the concrete absolute binary path. Verify with `agy-fast doctor`.
+
+## 3. `SessionStart` Hook Fails on Windows
+
+- **Symptom:** Windows sessions emit a hook error or empty snapshot on startup.
+- **Cause:** Antigravity runs `hooks.json` commands via `cmd.exe` on Windows, which cannot execute POSIX `for d in ...; do ...; done` loops.
+- **Fix:** Run `agy-fast-mcp.exe install` on Windows. The installer writes a `cmd.exe`-native `SessionStart` command with fail-open `echo {}` fallback.
+
+## 4. `Cannot replace ...: target is in use by a running MCP host process`
+
+- **Symptom:** `install`, `update`, or `uninstall` reports a file/directory lock error (most common on Windows while Antigravity is open).
+- **Cause:** The running MCP host holds an open handle to `bin/agy-fast-mcp.exe`.
+- **Fix:** Close Antigravity App/IDE/`agy` sessions, re-run the command, then reopen Antigravity.
+
+## 5. `agy-fast` Installed but Not Active in `agy` CLI
+
+- **Symptom:** `agy-fast doctor` passes, or shows `agy plugin: DISABLED`, and tools are missing in `agy`.
+- **Cause:** The plugin was previously disabled in Antigravity's user config, or installed with `--no-enable`.
+- **Fix:**
+  ```sh
+  agy plugin enable agy-fast
+  agy plugin list
+  ```
+  Start a new `agy` session and verify with `/plugin` and `/mcp`.
+
+## 6. Antigravity ACP (`1.5.25+`) Fails to Load Eager Tools
+
+- **Symptom:** `agy-fast doctor` prints `Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools`.
+- **Cause:** Some ACP hosts drop eager tool declarations on `1.5.25+`.
+- **Fix:** Switch to lazy tool loading:
+  ```sh
+  agy-fast config --tool-loading lazy
+  ```
+  Start a new ACP thread or reload the provider.
+
+## 7. `agy plugin validate` Fails on Custom `rules/*.local.md`
+
+- **Symptom:** `agy plugin validate --strict` fails after adding `rules/AGENTS.local.md`.
+- **Cause:** Named rule files outside `rules/AGENTS.md` require YAML frontmatter (`trigger: always_on`, `model_decision`, `glob`, or `manual`), and Antigravity silently truncates rule files above `24,000` bytes.
+- **Fix:** Start `rules/AGENTS.local.md` with:
+  ```markdown
+  ---
+  trigger: always_on
+  ---
+  ```
+  Keep total rule size well under 24 KB (`agy-fast doctor` reports exact bytes and estimated tokens).
+
+## 8. `scripts/install.sh` Reports `SHA-256 checksum mismatch`
+
+- **Symptom:** Installation aborts before extracting.
+- **Cause:** Corrupted download, partial proxy response, or mismatched `--archive` / `--checksum` pair.
+- **Fix:** Never bypass checksum verification. Re-run the download or re-download both the `.tar.gz`/`.zip` and its matching `.sha256` file from the official GitHub Release.
+
+## 9. Clean Reset or Full Uninstall
+
+```sh
+# Reset saved agy-fast preferences (keeps plugin installed)
+agy-fast config --reset
+
+# Full clean removal (disables via agy, removes managed shims and plugin dir)
+agy-fast uninstall
+```

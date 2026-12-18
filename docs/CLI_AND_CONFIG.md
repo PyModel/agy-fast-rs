@@ -2,24 +2,36 @@
 
 ## Invocation Modes
 
-`agy-fast-mcp` is a single multi-mode binary. When invoked via a symlink named `agy-fast`, installer subcommands (`install`, `config`, `status`, `doctor`, `swarm-brief`, `--version`) are dispatched directly while core modes (`--cli`, `mcp`, `session-start`, `updater`, `benchmark`, `--schema-compat=*`, `--tools=*`) continue through the standard front door.
+`agy-fast-mcp` is a single multi-mode binary. When invoked via a symlink named `agy-fast` (or with `AGY_FAST_INVOKED_AS=agy-fast` via Windows `.cmd` shims), installer subcommands (`install`, `update`, `uninstall`, `config`, `mcp-config`, `swarm-brief`, `status`, `doctor`, `--version`, `--help`) are dispatched directly while core modes (`--cli`, `session-start`, `updater`, `benchmark`, `--schema-compat=*`, `--tools=*`) continue through the standard front door.
 
 | Mode | Command | Purpose |
 | :--- | :--- | :--- |
-| MCP stdio server | `agy-fast-mcp` (or `agy-fast mcp`) | JSON-RPC 2.0 over stdio (NDJSON and `Content-Length`) |
+| MCP stdio server | `agy-fast-mcp` | JSON-RPC 2.0 over stdio (NDJSON and `Content-Length`) |
 | CLI runner | `agy-fast-mcp --cli <cmd> [opts]` | Direct CLI access for subagents, scripts, and swarm workers |
 | SessionStart hook | `agy-fast-mcp session-start` | Fast workspace snapshot JSON (fail-open `{}`) |
 | Updater | `agy-fast-mcp updater [opts]` | Check for releases and manage update notices |
 | Benchmark | `agy-fast-mcp benchmark <cmd>` | Offline Antigravity transcript analysis |
-| Installer | `agy-fast-mcp <install\|config\|status\|doctor\|swarm-brief>` | Manage local plugin installation and diagnostics |
+| Installer | `agy-fast-mcp <install\|update\|uninstall\|config\|mcp-config\|swarm-brief\|status\|doctor>` | Manage plugin installation, shims, configuration, and diagnostics |
+
+## Installer Subcommands & Key Flags
+
+| Subcommand | Description | Key Flags |
+| :--- | :--- | :--- |
+| `install` | Install or re-install the plugin from local checkout or embedded bundle | `--project [dir]`, `--target <dir>`, `--link`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--quiet` |
+| `update` | Check for or apply updates and refresh native paths/shims | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--dry-run` |
+| `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
+| `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
+| `mcp-config` | Print a host-ready `mcp_config.json` snippet or host-agnostic routing rules | `--host mcp-only\|json\|generic\|antigravity`, `--tools <list>`, `--profile <preset>`, `--schema-compat standard\|minimal`, `--rules` |
+| `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--tools <list>`, `--profile <preset>`, `--target <dir>` |
+| `uninstall` | Disable via `agy`, remove managed shims, remove plugin dir and tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
 
 ## MCP Tools
 
-1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call.
-2. **`apply_edits`** — Apply 1–50 multi-hunk edits or file creations atomically (or with `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify`.
-3. **`quick_outline`** — Extract symbol tables or compact skeletons across multiple files.
-4. **`read_slices`** — Read targeted line ranges, symbol bodies, and outlines within a strict byte/character budget.
-5. **`run_checks`** — Execute 1–12 commands concurrently with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
+1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call (`maxChars` 500–8,800).
+2. **`apply_edits`** — Apply 1–50 multi-hunk edits or file creations atomically (or with `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` (`verifyTimeoutSec` max 150s; writes scoped to `cwd`).
+3. **`quick_outline`** — Extract symbol tables or compact skeletons across up to 40 files (`mode: "outline" | "skeleton"`).
+4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 8,800 B UTF-8 cap.
+5. **`run_checks`** — Execute 1–12 commands concurrently (`concurrency` 1–8) with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
 
 ## CLI Examples
 
@@ -48,48 +60,56 @@ EOF
 | Variable | Effect |
 | :--- | :--- |
 | `GEMINI_HOME` | Override the default `~/.gemini` configuration/cache directory |
-| `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | Plugin directory hint for `session-start` hook discovery |
-| `AGY_FAST_SPILL` | Set to `0` to disable spill files for truncated outputs |
-| `AGY_FAST_SPILL_DIR` | Override the spill output directory |
-| `AGY_FAST_AUTO_UPDATE` | Control update checks (`off`, `notify`, etc.) |
-| `AGY_FAST_HOST` | Override detected Antigravity host surface/version (e.g. `desktop@2.36.0`) |
-| `AGY_FAST_SCHEMA_COMPAT` | Override schema compatibility mode |
+| `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | Plugin directory hint for source discovery and `session-start` hook |
+| `AGY_FAST_CACHE_DIR` | Override private cache and spill directory (`~/.gemini/cache/agy-fast`) |
+| `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
+| `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
+| `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`) |
+| `AGY_FAST_HOST` | Override detected Antigravity host surface/version (e.g., `desktop@2.36.0`) |
+| `AGY_FAST_SCHEMA_COMPAT` | Override schema compatibility mode (`standard` or `minimal`) |
+| `AGY_FAST_TOOLS` | Comma-separated subset of MCP tools to expose |
+| `AGY_FAST_ALLOW_OUTSIDE_CWD` | Set to `1` to opt out of `apply_edits` workspace-boundary enforcement |
+| `AGY_FAST_RG_PATH` | Explicit path to `rg` executable for search acceleration |
+| `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd` shims |
 
-## Plugin Configuration
+## Plugin Manifest Contracts
+
+### `plugin.json`
+
+Follows the official Antigravity v1 schema (`https://antigravity.google/schemas/v1/plugin.json`). Only valid schema fields are included (`$schema`, `name`, `displayName`, `version`, `description`, `logo`, `author`, `homepage`, `repository`, `license`, `keywords`, `suggestedPrompts`).
 
 ### `mcp_config.json`
 
-```json
-{
-  "mcpServers": {
-    "fast": {
-      "command": "${PLUGIN_ROOT}/bin/agy-fast-mcp",
-      "args": []
-    }
-  }
-}
-```
+Antigravity does **not** expand `${PLUGIN_ROOT}` or `${PLUGIN_DATA}` inside `"command"` (only inside `"args"`, `"env"`, and `"cwd"`).
 
-### Local Cutover & Rollback
+- **Source repository (`mcp_config.json`)**: uses `"command": "agy-fast-mcp"` so direct `agy plugin install` works when on `PATH` and `agy plugin validate` emits zero MCP warnings.
+- **Installed plugin (`~/.gemini/config/plugins/agy-fast/mcp_config.json`)**: `agy-fast-mcp install` writes the concrete absolute path `<plugin_dir>/bin/agy-fast-mcp` (`.exe` on Windows) so macOS GUI `launchd` launches work regardless of shell `PATH` and `agy plugin validate --strict` passes with 0 findings.
 
-After building `target/release/agy-fast-mcp`, you can atomically install or update a local Antigravity plugin directory:
+### `hooks.json`
+
+Antigravity executes command hooks via `sh` on macOS/Linux and `cmd.exe` on Windows, with working directory set to `<plugin_dir>`. `agy-fast-mcp install` generates an OS-native `SessionStart` command with fail-open `{}` fallback.
+
+### Validating with `agy plugin validate`
+
+Installed plugins must pass strict validation with zero findings:
 
 ```sh
-# Dry run (default)
-./scripts/cutover.sh
-
-# Apply cutover
-./scripts/cutover.sh --yes
-
-# Roll back to backed-up configs
-./scripts/cutover.sh --rollback
+agy plugin validate --strict ~/.gemini/config/plugins/agy-fast
 ```
 
-Personal routing rule overrides belong in `rules/AGENTS.local.md` and are preserved across updates.
+When validating the source repository directly, Antigravity emits one expected multi-tool warning on root `AGENTS.md` (contributor rules that are intentionally not loaded as end-user plugin rules). Filter only that known file in CI:
+
+```sh
+agy plugin validate --json . | jq -e '
+  [.findings[] | select(
+    .severity == "error" or (.severity == "warning" and .file != "AGENTS.md")
+  )] | length == 0
+'
+```
 
 ## Release Workflow
 
-Releases are configured with `release-please` (draft releases with tag creation) and `cargo-dist` (`dist-workspace.toml`, `create-release = false`). Edit `dist-workspace.toml` and regenerate `.github/workflows/release.yml` using:
+Releases are configured with `release-please` (draft releases with tag creation) and `cargo-dist` (`dist-workspace.toml`, `create-release = false`, `github-attestations = true`). Edit `dist-workspace.toml` and regenerate `.github/workflows/release.yml` using:
 
 ```sh
 dist generate

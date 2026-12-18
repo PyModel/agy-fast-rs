@@ -1,68 +1,82 @@
 # agy-fast-rs
 
-A single-binary, pure-Rust MCP server and CLI tool accelerator for Google Antigravity, maintained by Elkaix — PyModel LLC.
+A single-binary, pure-Rust MCP server, CLI accelerator, and self-contained Antigravity plugin (`agy-fast-mcp`) maintained by Elkaix — PyModel LLC.
 
-Batching multiple searches, edits, outlines, slices, and verification checks into one call reduces round-trip tool latency with no Node.js or OpenSSL runtime dependencies.
+Batching multiple searches, edits, outlines, slices, and verification checks into one call reduces round-trip tool latency with zero Node.js or OpenSSL runtime dependencies.
 
-## Features
+## One-Command Auto-Install (Antigravity App, IDE, and `agy` CLI)
 
-- **Five batched MCP tools:** `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, and `run_checks`.
-- **Single multi-mode binary (`agy-fast-mcp`):** MCP stdio server (NDJSON and `Content-Length`), `--cli` runner for subagents and scripts, `session-start` workspace snapshot hook, `benchmark` transcript analyzer, `updater`, and `installer`.
-- **Pure-Rust & hardened:** `unsafe_code = "forbid"`, pure-Rust TLS (`rustls`), `O_NOFOLLOW` bounded regular-file reads, explicit-stack lexical path normalization, strict HTTPS redirect validation, bounded MCP framing/concurrency, RAII process-group cleanup, and atomic read-only rollback.
-
-## Quick Start
-
-### Build from source
-
-Requires Rust `1.88.0+` (workspace pins `1.100.1` via `rust-toolchain.toml`):
+### macOS & Linux
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+```
+
+### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.ps1 | iex"
+```
+
+### From a Local Binary or Source Checkout
+
+`agy-fast-mcp` embeds its full plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, icons, and license), so `install` works from any directory without a git checkout:
+
+```sh
+# Build from source (requires Rust 1.88.0+)
 git clone https://github.com/PyModel/agy-fast-rs.git
 cd agy-fast-rs
-cargo build --release --locked --bin agy-fast-mcp
+./scripts/install.sh --from-source
+
+# Or run the built binary directly from anywhere
+./target/release/agy-fast-mcp install --bin-shim
 ```
 
-### Verify the binary
+After installation:
 
-```sh
-./target/release/agy-fast-mcp --help
-./target/release/agy-fast-mcp --cli outline Cargo.toml
-```
+- **Antigravity CLI (`agy`)**: Start a new `agy` session and verify with `/plugin` and `/mcp`.
+- **Antigravity Desktop / IDE**: Open **Customizations > Installed** and confirm **agy-fast** is enabled.
+- **Health check**: Run `agy-fast doctor` (or `agy-fast doctor --json`).
 
-Expected output from `--cli outline Cargo.toml`:
+See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace installs (`--project`), Homebrew / `cargo-dist`, `agy plugin install`, SLSA provenance verification, upgrades, and clean uninstall.
 
-```text
-## Outline: Cargo.toml (80 lines)
-(no top-level symbols detected)
-```
+## Five Batched MCP Tools
 
-### Install as an Antigravity plugin
+| Tool | Purpose | Key Bounds |
+| :--- | :--- | :--- |
+| `batch_search` | Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call | 1–20 queries, `<= 8.8 KB` inline cap |
+| `apply_edits` | Apply 1–50 multi-hunk edits or file creations atomically (or `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` | `create` XOR `hunks`, scoped to `cwd` |
+| `quick_outline` | Extract symbol tables or compact skeletons across multiple files | Up to 40 files, `<= 8.8 KB` inline cap |
+| `read_slices` | Read targeted symbol bodies, line ranges, and outlines in one call | Up to 30 targets, `<= 8.8 KB` inline cap |
+| `run_checks` | Execute 1–12 checks concurrently with compact filtering, `CI=1`, `failFast`, and spill-to-disk for large logs | 1–12 commands, 150s shared budget |
 
-```sh
-# Preview cutover changes (dry run)
-./scripts/cutover.sh
+## Verification & Evals
 
-# Apply atomic cutover to ~/.gemini/config/plugins/agy-fast
-./scripts/cutover.sh --yes
-```
-
-To revert to backed-up configs, run `./scripts/cutover.sh --rollback`.
-
-## Verification
-
-Run the canonical workspace gate (shell syntax, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, `cargo test`, and MSRV `1.88.0` check):
+Run the canonical workspace gate (`bash -n`, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, all unit/integration/eval tests, and MSRV `1.88.0`):
 
 ```sh
 ./scripts/check.sh
 ```
 
-## Documentation
+Run the 4-pillar deterministic evaluation suite and live `agy plugin validate` check:
 
-- [CLI, MCP Tools, and Configuration](docs/CLI_AND_CONFIG.md)
-- [Agent & Development Guide](AGENTS.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security Policy](SECURITY.md)
-- [Changelog](CHANGELOG.md)
+```sh
+./evals/run_evals.sh
+```
+
+## Documentation (Diátaxis)
+
+- **How-To Guides**
+  - [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) — macOS/Linux/Windows auto-install, Antigravity App/IDE/`agy` CLI/ACP setup, upgrades, rollback, and uninstall
+  - [Troubleshooting Runbook](docs/TROUBLESHOOTING.md) — macOS `launchd` `PATH`, Windows `cmd.exe`/file locks, `agy plugin validate`, ACP eager mode, and local rule hygiene
+- **Reference**
+  - [CLI, MCP Tools, and Configuration Reference](docs/CLI_AND_CONFIG.md) — binary modes, installer flags, MCP tools, environment variables, and manifest contracts
+  - [Evaluations & Benchmarks](docs/EVALS.md) — 4-pillar eval suite, declarative datasets, offline CI gating, and live `agy` CLI `pass@k`/`pass^k` harness
+- **Explanation & Research**
+  - [Architecture & Security](docs/ARCHITECTURE.md) — single-binary dispatch, embedded bundle, atomic stage-and-swap, and security boundaries
+  - [Research Report: Antigravity Plugins & MCP Evals](docs/research/antigravity-plugin-and-evals.md) — primary-source synthesis and design trade-offs
+- **Project Governance**
+  - [Agent & Development Guide](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
