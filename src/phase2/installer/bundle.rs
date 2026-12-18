@@ -78,10 +78,18 @@ pub fn has_all_runtime_files(dir: &Path) -> bool {
     RUNTIME_FILES.iter().all(|rel| path_exists(&dir.join(rel)))
 }
 
-/// Resolve the plugin asset source: explicit env var, executable ancestor,
+/// Resolve the plugin asset source: `AGY_FAST_PLUGIN_SOURCE=embedded` override,
+/// explicit `PLUGIN_ROOT`/`AGY_PLUGIN_ROOT` env var, executable ancestor,
 /// current directory, or compile-time [`PluginSource::Embedded`] fallback.
 #[must_use]
 pub fn resolve_plugin_source() -> PluginSource {
+    if std::env::var("AGY_FAST_PLUGIN_SOURCE")
+        .ok()
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("embedded"))
+    {
+        return PluginSource::Embedded;
+    }
     for var in ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT"] {
         if let Ok(raw) = std::env::var(var) {
             let trimmed = raw.trim();

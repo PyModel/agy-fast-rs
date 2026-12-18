@@ -148,6 +148,10 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                     print_mcp_server_help();
                     return ExitCode::SUCCESS;
                 }
+                ParsedServerCliArgs::Version => {
+                    let _ = writeln!(std::io::stdout(), "agy-fast-mcp {SERVER_VERSION}");
+                    return ExitCode::SUCCESS;
+                }
                 ParsedServerCliArgs::Run {
                     schema_compat,
                     tools,

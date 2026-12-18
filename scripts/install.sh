@@ -23,6 +23,7 @@ FROM_SOURCE=0
 UNINSTALL=0
 QUIET=0
 DRY_RUN=0
+USE_EMBEDDED_BUNDLE=0
 FORWARD_ARGS=()
 
 usage() {
@@ -155,6 +156,11 @@ detect_target_triple() {
   arch="$(uname -m)"
   case "$os" in
     Darwin)
+      if [[ "$arch" == "x86_64" || "$arch" == "amd64" ]]; then
+        if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
+          arch="arm64"
+        fi
+      fi
       case "$arch" in
         arm64|aarch64) printf 'aarch64-apple-darwin' ;;
         x86_64|amd64)  printf 'x86_64-apple-darwin' ;;
@@ -201,6 +207,62 @@ verify_sha256() {
     die "SHA-256 checksum mismatch for $archive (expected $expected, got $actual)"
   fi
   log "Verified SHA-256 checksum: ${actual:0:16}..."
+}
+
+download_release_file() {
+  local url="$1"
+  local dest="$2"
+  local http_code=""
+  rm -f "$dest"
+  if ! http_code="$(curl --proto '=https' --tlsv1.2 -sSL --retry 3 --retry-delay 2 --connect-timeout 15 -w '%{http_code}' -o "$dest" "$url")"; then
+    rm -f "$dest"
+    printf '%s' "${http_code:-000}"
+    return 0
+  fi
+  if [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]]; then
+    rm -f "$dest"
+  fi
+  printf '%s' "${http_code:-000}"
+}
+
+find_latest_tag_with_assets() {
+  local repo="$1"
+  local archive_name="$2"
+  local checksum_name="$3"
+  local api_url="https://api.github.com/repos/${repo}/releases?per_page=10"
+  local payload=""
+  payload="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 15 \
+    -H 'Accept: application/vnd.github+json' \
+    -H 'User-Agent: agy-fast-installer' \
+    "$api_url" 2>/dev/null || true)"
+  if [[ -z "$payload" ]]; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$payload" | python3 -c '
+import json, sys
+archive, checksum = sys.argv[1], sys.argv[2]
+try:
+    releases = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(releases, list):
+    sys.exit(0)
+for rel in releases:
+    if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+        continue
+    names = {a.get("name") for a in rel.get("assets", []) if isinstance(a, dict)}
+    if archive in names and checksum in names:
+        tag = rel.get("tag_name")
+        if isinstance(tag, str) and tag:
+            sys.stdout.write(tag)
+            sys.exit(0)
+' "$archive_name" "$checksum_name" 2>/dev/null || true
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$payload" | jq -r --arg a "$archive_name" --arg c "$checksum_name" \
+      '[.[] | select((.draft | not) and (.prerelease | not)) | select((.assets | map(.name) | index($a)) != null and (.assets | map(.name) | index($c)) != null)][0].tag_name // empty' \
+      2>/dev/null || true
+  fi
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
@@ -250,6 +312,7 @@ elif [[ -n "$LOCAL_ARCHIVE" ]]; then
   RESOLVED_BIN="$(find "$WORK_DIR" -type f -name 'agy-fast-mcp' | head -n 1 || true)"
   [[ -n "$RESOLVED_BIN" ]] || die "Archive did not contain an agy-fast-mcp binary"
   chmod 0755 "$RESOLVED_BIN"
+  USE_EMBEDDED_BUNDLE=1
 else
   command -v curl >/dev/null 2>&1 || die "curl is required to download release artifacts"
   command -v tar >/dev/null 2>&1 || die "tar is required to extract release artifacts"
@@ -275,15 +338,78 @@ else
 
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-fast-install.XXXXXX")"
   log "Downloading ${ARCHIVE_NAME} (${VERSION}) from ${REPO}..."
-  curl --proto '=https' --tlsv1.2 -fsSL "$ARCHIVE_URL" -o "$WORK_DIR/$ARCHIVE_NAME"
-  curl --proto '=https' --tlsv1.2 -fsSL "$CHECKSUM_URL" -o "$WORK_DIR/$CHECKSUM_NAME"
+  HTTP_CODE="$(download_release_file "$ARCHIVE_URL" "$WORK_DIR/$ARCHIVE_NAME")"
+
+  if [[ "$HTTP_CODE" == "404" && "$VERSION" == "latest" ]]; then
+    if [[ "$TRIPLE" == *-unknown-linux-musl ]]; then
+      GNU_TRIPLE="${TRIPLE%-musl}-gnu"
+      GNU_ARCHIVE_NAME="agy-fast-rs-${GNU_TRIPLE}.tar.gz"
+      GNU_CHECKSUM_NAME="${GNU_ARCHIVE_NAME}.sha256"
+      GNU_HTTP_CODE="$(download_release_file "${BASE_URL}/${GNU_ARCHIVE_NAME}" "$WORK_DIR/$GNU_ARCHIVE_NAME")"
+      if [[ "$GNU_HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+        TRIPLE="$GNU_TRIPLE"
+        ARCHIVE_NAME="$GNU_ARCHIVE_NAME"
+        CHECKSUM_NAME="$GNU_CHECKSUM_NAME"
+        ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
+        CHECKSUM_URL="${BASE_URL}/${CHECKSUM_NAME}"
+        HTTP_CODE="$GNU_HTTP_CODE"
+      fi
+    fi
+  fi
+
+  if [[ "$HTTP_CODE" == "404" && "$VERSION" == "latest" ]]; then
+    FALLBACK_TAG="$(find_latest_tag_with_assets "$REPO" "$ARCHIVE_NAME" "$CHECKSUM_NAME")"
+    if [[ -z "$FALLBACK_TAG" && "$TRIPLE" == *-unknown-linux-musl ]]; then
+      GNU_TRIPLE="${TRIPLE%-musl}-gnu"
+      GNU_ARCHIVE_NAME="agy-fast-rs-${GNU_TRIPLE}.tar.gz"
+      GNU_CHECKSUM_NAME="${GNU_ARCHIVE_NAME}.sha256"
+      FALLBACK_TAG="$(find_latest_tag_with_assets "$REPO" "$GNU_ARCHIVE_NAME" "$GNU_CHECKSUM_NAME")"
+      if [[ -n "$FALLBACK_TAG" ]]; then
+        TRIPLE="$GNU_TRIPLE"
+        ARCHIVE_NAME="$GNU_ARCHIVE_NAME"
+        CHECKSUM_NAME="$GNU_CHECKSUM_NAME"
+      fi
+    fi
+    if [[ -n "$FALLBACK_TAG" ]]; then
+      log "Latest release is missing ${ARCHIVE_NAME}; falling back to ${FALLBACK_TAG}..."
+      BASE_URL="https://github.com/${REPO}/releases/download/${FALLBACK_TAG}"
+      ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
+      CHECKSUM_URL="${BASE_URL}/${CHECKSUM_NAME}"
+      HTTP_CODE="$(download_release_file "$ARCHIVE_URL" "$WORK_DIR/$ARCHIVE_NAME")"
+    fi
+  fi
+
+  if [[ ! "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+    if [[ "$HTTP_CODE" == "404" ]]; then
+      if [[ "$VERSION" == "latest" ]]; then
+        die "Release asset not found (HTTP 404): ${ARCHIVE_URL}
+  No published release in ${REPO} currently contains ${ARCHIVE_NAME}.
+  Check https://github.com/${REPO}/releases (a release build may still be in progress),
+  pass --version <tag>, or install from a checkout with: ./scripts/install.sh --from-source"
+      else
+        die "Release asset not found (HTTP 404): ${ARCHIVE_URL}
+  Verify tag ${TAG} and available assets at https://github.com/${REPO}/releases/tag/${TAG}"
+      fi
+    fi
+    die "Failed to download ${ARCHIVE_URL} (HTTP ${HTTP_CODE})"
+  fi
+
+  CHECKSUM_CODE="$(download_release_file "$CHECKSUM_URL" "$WORK_DIR/$CHECKSUM_NAME")"
+  if [[ ! "$CHECKSUM_CODE" =~ ^2[0-9][0-9]$ ]]; then
+    die "Failed to download SHA-256 checksum ${CHECKSUM_URL} (HTTP ${CHECKSUM_CODE})"
+  fi
   verify_sha256 "$WORK_DIR/$ARCHIVE_NAME" "$WORK_DIR/$CHECKSUM_NAME"
 
   tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$WORK_DIR"
   RESOLVED_BIN="$(find "$WORK_DIR" -type f -name 'agy-fast-mcp' | head -n 1 || true)"
   [[ -n "$RESOLVED_BIN" ]] || die "Downloaded archive did not contain agy-fast-mcp"
   chmod 0755 "$RESOLVED_BIN"
+  USE_EMBEDDED_BUNDLE=1
 fi
 
 log "Running agy-fast-mcp install --bin-shim..."
-"$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+if [[ "$USE_EMBEDDED_BUNDLE" -eq 1 ]]; then
+  AGY_FAST_PLUGIN_SOURCE=embedded "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+else
+  "$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+fi

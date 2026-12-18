@@ -66,6 +66,85 @@ function Verify-Sha256 {
     Write-Info ("Verified SHA-256 checksum: " + $actual.Substring(0, 16) + "...")
 }
 
+function Download-ReleaseFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile
+    )
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        if (Test-Path -LiteralPath $OutFile) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -Headers @{ "User-Agent" = "agy-fast-installer" }
+            return 200
+        } catch {
+            $statusCode = 0
+            if ($_.Exception -and $_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
+                try {
+                    $statusCode = [int]$_.Exception.Response.StatusCode
+                } catch {
+                    $statusCode = 0
+                }
+            }
+            if (Test-Path -LiteralPath $OutFile) {
+                Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+            }
+            if ($statusCode -eq 404) {
+                return 404
+            }
+            if ($attempt -lt $maxAttempts) {
+                Start-Sleep -Seconds 2
+                continue
+            }
+            if ($statusCode -gt 0) {
+                return $statusCode
+            }
+            throw "Failed to download ${Uri}: $($_.Exception.Message)"
+        }
+    }
+    return 0
+}
+
+function Find-LatestTagWithAssets {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoName,
+        [Parameter(Mandatory = $true)][string]$ArchiveName,
+        [Parameter(Mandatory = $true)][string]$ChecksumName
+    )
+    $apiUrl = "https://api.github.com/repos/$RepoName/releases?per_page=10"
+    try {
+        $releases = Invoke-RestMethod -Uri $apiUrl -UseBasicParsing -Headers @{
+            "Accept"     = "application/vnd.github+json"
+            "User-Agent" = "agy-fast-installer"
+        }
+    } catch {
+        return ""
+    }
+    if (-not $releases) {
+        return ""
+    }
+    foreach ($rel in @($releases)) {
+        if (-not $rel) { continue }
+        $isDraft = $false
+        $isPre = $false
+        if ($rel.PSObject.Properties['draft']) { $isDraft = [bool]$rel.draft }
+        if ($rel.PSObject.Properties['prerelease']) { $isPre = [bool]$rel.prerelease }
+        if ($isDraft -or $isPre) { continue }
+        $assetNames = @()
+        if ($rel.PSObject.Properties['assets'] -and $rel.assets) {
+            $assetNames = @($rel.assets | ForEach-Object { if ($_.PSObject.Properties['name']) { $_.name } })
+        }
+        if (($assetNames -contains $ArchiveName) -and ($assetNames -contains $ChecksumName)) {
+            if ($rel.PSObject.Properties['tag_name'] -and $rel.tag_name) {
+                return [string]$rel.tag_name
+            }
+        }
+    }
+    return ""
+}
+
 function Resolve-ShimDir {
     param([string]$InputDir)
     $trimmed = if ($InputDir) { $InputDir.Trim() } else { "" }
@@ -134,6 +213,9 @@ if ($Uninstall) {
 }
 
 $workDir = $null
+$useEmbeddedBundle = $false
+$hadPrevPluginSource = Test-Path env:AGY_FAST_PLUGIN_SOURCE
+$prevPluginSource = if ($hadPrevPluginSource) { $env:AGY_FAST_PLUGIN_SOURCE } else { $null }
 try {
     $resolvedBin = ""
     if ($Bin) {
@@ -154,10 +236,12 @@ try {
             throw "Archive did not contain agy-fast-mcp.exe"
         }
         $resolvedBin = $found.FullName
+        $useEmbeddedBundle = $true
     } else {
         $triple = "x86_64-pc-windows-msvc"
         $archiveName = "agy-fast-rs-$triple.zip"
         $checksumName = "$archiveName.sha256"
+        $tag = ""
         if ($Version -eq "latest") {
             $baseUrl = "https://github.com/$Repo/releases/latest/download"
         } else {
@@ -180,8 +264,32 @@ try {
         $checksumPath = Join-Path $workDir $checksumName
 
         Write-Info "Downloading $archiveName ($Version) from $Repo..."
-        Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
-        Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -UseBasicParsing
+        $httpCode = Download-ReleaseFile -Uri $archiveUrl -OutFile $archivePath
+        if ($httpCode -eq 404 -and $Version -eq "latest") {
+            $fallbackTag = Find-LatestTagWithAssets -RepoName $Repo -ArchiveName $archiveName -ChecksumName $checksumName
+            if ($fallbackTag) {
+                Write-Info "Latest release is missing $archiveName; falling back to $fallbackTag..."
+                $baseUrl = "https://github.com/$Repo/releases/download/$fallbackTag"
+                $archiveUrl = "$baseUrl/$archiveName"
+                $checksumUrl = "$baseUrl/$checksumName"
+                $httpCode = Download-ReleaseFile -Uri $archiveUrl -OutFile $archivePath
+            }
+        }
+        if ($httpCode -lt 200 -or $httpCode -ge 300) {
+            if ($httpCode -eq 404) {
+                if ($Version -eq "latest") {
+                    throw "Release asset not found (HTTP 404): $archiveUrl`n  No published release in $Repo currently contains $archiveName.`n  Check https://github.com/$Repo/releases (a release build may still be in progress) or pass -Version <tag>."
+                } else {
+                    throw "Release asset not found (HTTP 404): $archiveUrl`n  Verify tag $tag and available assets at https://github.com/$Repo/releases/tag/$tag"
+                }
+            }
+            throw "Failed to download $archiveUrl (HTTP $httpCode)"
+        }
+
+        $checksumCode = Download-ReleaseFile -Uri $checksumUrl -OutFile $checksumPath
+        if ($checksumCode -lt 200 -or $checksumCode -ge 300) {
+            throw "Failed to download SHA-256 checksum $checksumUrl (HTTP $checksumCode)"
+        }
         Verify-Sha256 -FilePath $archivePath -ChecksumPath $checksumPath
 
         Expand-Archive -LiteralPath $archivePath -DestinationPath $workDir -Force
@@ -190,9 +298,13 @@ try {
             throw "Downloaded archive did not contain agy-fast-mcp.exe"
         }
         $resolvedBin = $found.FullName
+        $useEmbeddedBundle = $true
     }
 
     Write-Info "Running agy-fast-mcp.exe install --bin-shim..."
+    if ($useEmbeddedBundle) {
+        $env:AGY_FAST_PLUGIN_SOURCE = "embedded"
+    }
     & $resolvedBin install --bin-shim @forwardArgs
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
@@ -216,6 +328,13 @@ try {
         }
     }
 } finally {
+    if ($useEmbeddedBundle) {
+        if ($hadPrevPluginSource) {
+            $env:AGY_FAST_PLUGIN_SOURCE = $prevPluginSource
+        } else {
+            Remove-Item env:AGY_FAST_PLUGIN_SOURCE -ErrorAction SilentlyContinue
+        }
+    }
     if ($workDir -and (Test-Path -LiteralPath $workDir)) {
         Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
     }
