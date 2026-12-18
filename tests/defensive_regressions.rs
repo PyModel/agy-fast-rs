@@ -15,6 +15,7 @@ use agy_fast::protocol::mcp::{
     McpServerOptions, McpStdioServer, McpToolDefinition, McpToolDefinitionProvider, McpToolResult,
 };
 use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_server};
+#[cfg(unix)]
 use agy_fast::tools::apply_edits::run_apply_edits;
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
@@ -22,6 +23,7 @@ use agy_fast::utils::error_hydrate::hydrate_error_context;
 use agy_fast::utils::exec_utils::{ExecOptions, run_shell_command_async};
 use agy_fast::utils::fs_utils::{glob_to_regex, normalize_lexical, relative_path, resolve_path};
 use agy_fast::utils::session_workspace::is_same_or_subdir;
+#[cfg(unix)]
 use agy_fast::utils::snapshot::build_workspace_snapshot;
 use agy_fast::utils::spill::is_spill_enabled;
 use agy_fast::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
