@@ -1,0 +1,174 @@
+{
+  "schemaVersion": "1.0",
+  "generatedAtUtc": "2026-12-18T20:45:47Z",
+  "project": {
+    "name": "agy-fast-rs",
+    "version": "0.1.0",
+    "gitSha": "c51b89531423",
+    "repository": "https://github.com/PyModel/agy-fast-rs"
+  },
+  "environment": {
+    "os": "Darwin arm64",
+    "cpu": "Apple M5 Max",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile": "release (lto=thin, codegen-units=1, strip=symbols)",
+    "binaryBytes": 8230960,
+    "binaryMb": 7.85,
+    "samplesPerLatencyMetric": 25
+  },
+  "latency": {
+    "coldStartInitializeAndList": {
+      "minMs": 6.21,
+      "p50Ms": 7.53,
+      "p95Ms": 10.29,
+      "meanMs": 8.17
+    },
+    "sessionStartHook": {
+      "minMs": 18.43,
+      "p50Ms": 24.0,
+      "p95Ms": 47.61,
+      "meanMs": 26.21,
+      "payloadBytes": 1474
+    },
+    "warmBatchSearch5Queries": {
+      "minMs": 10.49,
+      "p50Ms": 12.05,
+      "p95Ms": 22.93,
+      "meanMs": 13.54
+    },
+    "warmQuickOutline6Files": {
+      "minMs": 1.56,
+      "p50Ms": 2.11,
+      "p95Ms": 2.96,
+      "meanMs": 2.25
+    },
+    "warmReadSlices2Symbols": {
+      "minMs": 0.29,
+      "p50Ms": 0.73,
+      "p95Ms": 1.53,
+      "meanMs": 0.77
+    },
+    "warmApplyEdits3Files": {
+      "minMs": 0.61,
+      "p50Ms": 0.92,
+      "p95Ms": 2.08,
+      "meanMs": 1.36
+    },
+    "runChecks3Concurrent": {
+      "minMs": 145.2,
+      "p50Ms": 151.51,
+      "p95Ms": 153.46,
+      "meanMs": 150.62
+    },
+    "runChecks3Sequential": {
+      "minMs": 442.59,
+      "p50Ms": 444.6,
+      "p95Ms": 454.88,
+      "meanMs": 447.53
+    },
+    "runChecksConcurrencySpeedup": 2.93
+  },
+  "contextCompression": {
+    "quickOutline6RustFiles": {
+      "fileCount": 6,
+      "rawBytes": 165511,
+      "rawEstTokens": 41378,
+      "batchedBytes": 8251,
+      "batchedEstTokens": 2063,
+      "reductionRatio": 20.06,
+      "tokensSavedPct": 95.0
+    },
+    "readSlices2Symbols": {
+      "fileCount": 2,
+      "rawBytes": 34344,
+      "rawEstTokens": 8586,
+      "batchedBytes": 7922,
+      "batchedEstTokens": 1981,
+      "reductionRatio": 4.34,
+      "tokensSavedPct": 76.9
+    },
+    "batchSearchRoundTrips": {
+      "queriesInOneCall": 5,
+      "roundTripCompressionRatio": 5.0
+    }
+  },
+  "budgets": {
+    "antigravityRuleCapBytes": 24000,
+    "inlineResponseCapBytes": 8800,
+    "schemas": {
+      "fullStandard": {
+        "bytes": 5409,
+        "estTokens": 1353,
+        "toolCount": 5
+      },
+      "fullMinimalCompat": {
+        "bytes": 4883,
+        "estTokens": 1221,
+        "toolCount": 5
+      },
+      "minimalProfile": {
+        "bytes": 3668,
+        "estTokens": 917,
+        "toolCount": 3
+      },
+      "readonlyProfile": {
+        "bytes": 2968,
+        "estTokens": 742,
+        "toolCount": 3
+      }
+    },
+    "rules": {
+      "default": {
+        "bytes": 8071,
+        "estTokens": 2018
+      },
+      "compact": {
+        "bytes": 2580,
+        "estTokens": 645
+      }
+    }
+  },
+  "antigravityRoundTripModel": {
+    "methodology": "Combines measured local release-binary p50 execution latency with Antigravity's serial per-call cloud safety review (1.1s-1.5s, midpoint 1.3s) and model turn latency (configurable in the interactive chart).",
+    "defaultReviewMs": 1300,
+    "defaultModelStepMs": 800,
+    "workflows": [
+      {
+        "id": "explore-module",
+        "label": "Explore module (6 outlines + 4 searches)",
+        "serialCalls": 10,
+        "batchedCalls": 2,
+        "batchedLocalExecMs": 14.16,
+        "serialLocalExecMs": 33.29,
+        "toolsUsed": "quick_outline + batch_search"
+      },
+      {
+        "id": "multi-edit-verify",
+        "label": "Multi-file refactor (4 edits + verify)",
+        "serialCalls": 5,
+        "batchedCalls": 1,
+        "batchedLocalExecMs": 120.92,
+        "serialLocalExecMs": 121.84,
+        "toolsUsed": "apply_edits(verify)"
+      },
+      {
+        "id": "pre-pr-checks",
+        "label": "Pre-PR verification (4 checks)",
+        "serialCalls": 4,
+        "batchedCalls": 1,
+        "batchedLocalExecMs": 151.51,
+        "serialLocalExecMs": 591.32,
+        "toolsUsed": "run_checks(compact)"
+      },
+      {
+        "id": "cross-repo-search",
+        "label": "Cross-repo hunt (8 text/regex/git queries)",
+        "serialCalls": 8,
+        "batchedCalls": 1,
+        "batchedLocalExecMs": 16.87,
+        "serialLocalExecMs": 54.23,
+        "toolsUsed": "batch_search"
+      }
+    ]
+  }
+}
