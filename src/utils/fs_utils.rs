@@ -282,7 +282,7 @@ pub(crate) fn create_strict_dir_0700(
 /// Generates `byte_len` cryptographically random bytes encoded as lowercase hex.
 pub(crate) fn random_hex_bytes(byte_len: usize) -> String {
     let mut buf = vec![0u8; byte_len];
-    if getrandom::getrandom(&mut buf).is_err() {
+    if getrandom::fill(&mut buf).is_err() {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(std::process::id().to_le_bytes());

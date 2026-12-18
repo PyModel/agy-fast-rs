@@ -171,7 +171,7 @@ pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64>
         let local_tz = TimeZone::system();
         let local_dt = Timestamp::from_millisecond(now_ms)
             .ok()?
-            .to_zoned(local_tz.clone());
+            .to_zoned_datetime(local_tz.clone());
         let base_date = local_dt.date();
         let target_date = if lower == "yesterday" {
             base_date.yesterday().ok()?

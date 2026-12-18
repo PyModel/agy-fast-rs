@@ -1,11 +1,24 @@
 # Dependency security, license, ban, and source policy for agy-fast (cargo-deny v2).
 
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
 [advisories]
-version = 2
+unmaintained = "all"
+unused-ignored-advisory = "warn"
 ignore = []
 
 [licenses]
-version = 2
+confidence-threshold = 0.93
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
@@ -15,16 +28,19 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
 deny = [
-    { name = "chrono", reason = "RUSTSEC-2026-0543 (unmaintained); use jiff" },
-    { name = "fancy-regex", reason = "ADR-011: linear-time regex only" },
-    { name = "openssl", reason = "ADR-007: pure-Rust TLS via rustls only" },
-    { name = "openssl-sys", reason = "ADR-007: pure-Rust TLS via rustls only" },
+    { crate = "chrono", reason = "RUSTSEC-2026-0543 (unmaintained); use jiff" },
+    { crate = "fancy-regex", reason = "ADR-011: linear-time regex only" },
+    { crate = "openssl", reason = "ADR-007: pure-Rust TLS via rustls only" },
+    { crate = "openssl-sys", reason = "ADR-007: pure-Rust TLS via rustls only" },
+]
+skip = [
+    { crate = "base64@0.22.1", reason = "Pulled transitively by ureq 2.x; direct dependency uses base64 0.23" },
+    { crate = "getrandom@0.2.17", reason = "Pulled transitively by ring 0.17; direct dependency uses getrandom 0.4" },
 ]
 
 [sources]
