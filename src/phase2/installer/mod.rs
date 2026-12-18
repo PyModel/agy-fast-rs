@@ -10,6 +10,7 @@ pub mod cli_args;
 pub mod config;
 pub mod doctor;
 pub mod doctor_report;
+pub mod hygiene;
 pub mod install;
 pub mod mcp_config;
 pub mod rules;

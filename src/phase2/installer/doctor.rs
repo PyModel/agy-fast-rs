@@ -15,8 +15,8 @@ pub use super::doctor_report::inspect_spill_cache;
 use super::{
     DEFAULT_REPO_URL, EXPECTED_MCP_TOOLS, INSTALLER_VERSION, MAX_CONFIG_FILE_BYTES, PLUGIN_NAME,
     agy_cli, compare_semver_simple, config, doctor_report, extract_semver_from_label, has_command,
-    is_dir_safe, is_executable_file, is_native_mcp_command, lstat_safe, mcp_config,
-    native_binary_path, read_file_nofollow_bounded_string, rules, shims,
+    hygiene, is_dir_safe, is_executable_file, is_native_mcp_command, lstat_safe, mcp_config,
+    native_binary_path, now_epoch_ms, read_file_nofollow_bounded_string, rules, shims,
     tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
@@ -636,6 +636,29 @@ pub(crate) fn run_doctor(
     } else {
         None
     };
+    let gemini_home_env = std::env::var("GEMINI_HOME").ok();
+    let app_data_env = std::env::var("ANTIGRAVITY_APP_DATA_DIR").ok();
+    let home_dir = config::get_home_dir();
+    let local_storage = if opts.check_storage {
+        Some(hygiene::inspect_local_antigravity_storage(
+            &home_dir,
+            gemini_home_env.as_deref(),
+            app_data_env.as_deref(),
+            u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX),
+        ))
+    } else {
+        None
+    };
+    let host_hygiene = if opts.check_hygiene {
+        let cwd = std::env::current_dir().ok();
+        Some(hygiene::inspect_host_context_hygiene(
+            cwd.as_deref(),
+            &home_dir,
+            gemini_home_env.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     let missing_tools: Vec<String> = mcp_config_tools
         .iter()
@@ -822,6 +845,14 @@ pub(crate) fn run_doctor(
     report.insert(String::from("spillCache"), spill_cache.clone());
     report.insert(String::from("swarmRules"), swarm_rules.clone());
     report.insert(
+        String::from("localStorage"),
+        local_storage.clone().unwrap_or(Value::Null),
+    );
+    report.insert(
+        String::from("hostHygiene"),
+        host_hygiene.clone().unwrap_or(Value::Null),
+    );
+    report.insert(
         String::from("localRules"),
         local_rules.clone().unwrap_or(Value::Null),
     );
@@ -880,6 +911,8 @@ pub(crate) fn run_doctor(
         isolated_profiles: &isolated_profiles,
         bin_shims: &bin_shims,
         local_rules: local_rules.as_ref(),
+        local_storage: local_storage.as_ref(),
+        context_hygiene: host_hygiene.as_ref(),
         check_storage: opts.check_storage,
     });
 

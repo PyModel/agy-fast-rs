@@ -1,0 +1,549 @@
+//! Offline integration tests for parity gap closures G1–G4:
+//! - G1: Native pure-Rust self-update (SHA-256 verification, live smoke check, atomic swap, rollback)
+//! - G2: Windows PowerShell `.ps1` companion bin shims & `ExecutionPolicy` probe
+//! - G3: `doctor` read-only local Antigravity storage health (`conversations/` + `brain/`)
+//! - G4: `doctor` host context hygiene (`24,000 B` workspace/global rules + disabled-plugin MCP schema residue)
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use agy_fast::phase2::installer::{bundle, hygiene, shims};
+use agy_fast::phase2::native_update::{
+    candidate_release_archive_names, parse_archive_checksums, select_archive_and_digest,
+};
+use agy_fast::phase2::updater::{
+    EnvMap, HttpBytesResponse, HttpClient, HttpResponse, UpdateChannel, UpdateRunOptions,
+    UpdateRunStatus, read_update_state, run_plugin_update,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+struct MockReleaseHttpClient {
+    text_routes: BTreeMap<String, HttpResponse>,
+    byte_routes: BTreeMap<String, HttpBytesResponse>,
+}
+
+impl HttpClient for MockReleaseHttpClient {
+    fn get(
+        &self,
+        url: &str,
+        _headers: &[(&str, &str)],
+        _timeout_ms: u64,
+    ) -> Result<HttpResponse, String> {
+        Ok(self.text_routes.get(url).cloned().unwrap_or(HttpResponse {
+            status: 404,
+            body: String::from("not found"),
+        }))
+    }
+
+    fn get_bytes(
+        &self,
+        url: &str,
+        _headers: &[(&str, &str)],
+        _timeout_ms: u64,
+        _max_bytes: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        Ok(self
+            .byte_routes
+            .get(url)
+            .cloned()
+            .unwrap_or(HttpBytesResponse {
+                status: 404,
+                body: Vec::new(),
+            }))
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str) -> Vec<u8> {
+    let bin_name = if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
+    let payload_dir = tmp.join("archive_payload").join("agy-fast-rs-pkg");
+    let create_res = fs::create_dir_all(&payload_dir);
+    assert!(create_res.is_ok(), "create payload dir failed");
+
+    let current_exe = PathBuf::from(env!("CARGO_BIN_EXE_agy-fast-mcp"));
+    let copy_bin = fs::copy(&current_exe, payload_dir.join(bin_name));
+    assert!(copy_bin.is_ok(), "copy test binary failed");
+
+    let plugin_json =
+        format!(r#"{{"name":"agy-fast","version":"{new_version}","description":"test release"}}"#);
+    assert!(fs::write(payload_dir.join("plugin.json"), plugin_json).is_ok());
+    assert!(
+        fs::write(
+            payload_dir.join("AGENTS.md"),
+            "---\ntrigger: always_on\n---\n# Updated Rules v0.9.9\n"
+        )
+        .is_ok()
+    );
+
+    let archive_path = tmp.join(archive_name);
+    if Path::new(archive_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        let src_ps = payload_dir.to_string_lossy().replace('\'', "''");
+        let dst_ps = archive_path.to_string_lossy().replace('\'', "''");
+        let cmd_str =
+            format!("Compress-Archive -Path '{src_ps}' -DestinationPath '{dst_ps}' -Force");
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd_str])
+            .status();
+        assert!(
+            status.is_ok_and(|s| s.success()),
+            "Compress-Archive failed to build test zip"
+        );
+    } else {
+        let parent = tmp.join("archive_payload");
+        let status = Command::new("tar")
+            .args([
+                "-czf",
+                &archive_path.to_string_lossy(),
+                "-C",
+                &parent.to_string_lossy(),
+                "agy-fast-rs-pkg",
+            ])
+            .status();
+        assert!(
+            status.is_ok_and(|s| s.success()),
+            "tar failed to build test tar.gz"
+        );
+    }
+
+    fs::read(&archive_path).unwrap_or_default()
+}
+
+fn seed_native_plugin_install(plugin_dir: &Path, version: &str) {
+    let mat = bundle::materialize_runtime_files(&bundle::PluginSource::Embedded, plugin_dir);
+    assert!(mat.is_ok(), "materialize embedded bundle failed: {mat:?}");
+    let bin_name = if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
+    let bin_path = plugin_dir.join("bin").join(bin_name);
+    assert!(fs::copy(env!("CARGO_BIN_EXE_agy-fast-mcp"), &bin_path).is_ok());
+    let plugin_json =
+        format!(r#"{{"name":"agy-fast","version":"{version}","description":"seeded"}}"#);
+    assert!(fs::write(plugin_dir.join("plugin.json"), plugin_json).is_ok());
+    assert!(
+        fs::write(
+            plugin_dir.join("rules").join("AGENTS.local.md"),
+            "---\ntrigger: always_on\n---\n# User Custom Local Rule\n"
+        )
+        .is_ok()
+    );
+    let native_ok = bundle::apply_native_install_paths(plugin_dir, plugin_dir, None);
+    assert!(native_ok.is_ok(), "apply_native_install_paths failed");
+}
+
+fn isolated_updater_env(tmp: &Path) -> EnvMap {
+    let mut env = EnvMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+    let home = tmp.join("home");
+    let cache = tmp.join("cache");
+    let _ = fs::create_dir_all(&home);
+    let _ = fs::create_dir_all(&cache);
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "USERPROFILE".to_string(),
+        home.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AGY_FAST_CACHE_DIR".to_string(),
+        cache.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "GEMINI_HOME".to_string(),
+        home.join(".gemini").to_string_lossy().into_owned(),
+    );
+    // Force GitHub API lookup instead of shelling out to real git ls-remote.
+    env.insert(
+        "GIT_EXEC_PATH".to_string(),
+        tmp.join("no-git").to_string_lossy().into_owned(),
+    );
+    env
+}
+
+#[test]
+fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok(), "tempdir");
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    let candidates = candidate_release_archive_names();
+    assert!(
+        !candidates.is_empty(),
+        "expected supported host archive candidate"
+    );
+    let archive_name = candidates[0];
+
+    let plugin_dir = tmp.path().join("plugin");
+    seed_native_plugin_install(&plugin_dir, "0.1.0");
+
+    let archive_bytes = build_test_release_archive(tmp.path(), archive_name, "0.9.9");
+    assert_ne!(archive_bytes.len(), 0);
+    let digest = sha256_hex(&archive_bytes);
+    let sums_text = format!("{digest}  {archive_name}\n");
+
+    let mut text_routes = BTreeMap::new();
+    text_routes.insert(
+        "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest".to_string(),
+        HttpResponse {
+            status: 200,
+            body: r#"{"tag_name":"v0.9.9","html_url":"https://github.com/PyModel/agy-fast-rs/releases/tag/v0.9.9","published_at":"2026-12-18T00:00:00Z"}"#.to_string(),
+        },
+    );
+    text_routes.insert(
+        "https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/sha256.sum".to_string(),
+        HttpResponse {
+            status: 200,
+            body: sums_text,
+        },
+    );
+    let mut byte_routes = BTreeMap::new();
+    byte_routes.insert(
+        format!("https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/{archive_name}"),
+        HttpBytesResponse {
+            status: 200,
+            body: archive_bytes,
+        },
+    );
+
+    let client = MockReleaseHttpClient {
+        text_routes,
+        byte_routes,
+    };
+    let mut env = isolated_updater_env(tmp.path());
+    // Ensure git ls-remote fails offline by pointing PATH to empty dir? No, tar/powershell need PATH!
+    // Instead use a non-existent local/https slug that git ls-remote cannot reach in 1s, OR use
+    // an unreachable github repo slug only served by our MockReleaseHttpClient.
+    env.insert(
+        "GIT_HTTP_PROXY".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+    env.insert("ALL_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin_dir.clone(),
+        check_only: false,
+        force: true,
+        background: false,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs.git".to_string()),
+        timeout_ms: Some(15_000),
+        env: Some(&env),
+        http_client: Some(&client),
+        checksums_text: None,
+    });
+
+    assert_eq!(
+        res.status,
+        UpdateRunStatus::Updated,
+        "unexpected result: {res:?}"
+    );
+    assert_eq!(res.checksum_verified, Some(true));
+    assert_eq!(res.current_version, "0.9.9");
+
+    let updated_manifest = fs::read_to_string(plugin_dir.join("plugin.json")).unwrap_or_default();
+    assert!(
+        updated_manifest.contains("\"0.9.9\""),
+        "plugin.json not updated: {updated_manifest}"
+    );
+
+    // User's AGENTS.local.md must survive untouched.
+    let local_rule =
+        fs::read_to_string(plugin_dir.join("rules").join("AGENTS.local.md")).unwrap_or_default();
+    assert!(local_rule.contains("User Custom Local Rule"));
+
+    // Update state must record applied version.
+    let state = read_update_state(&env, Some(&plugin_dir));
+    assert_eq!(state.last_applied_version.as_deref(), Some("0.9.9"));
+}
+
+#[test]
+fn g1_native_self_update_rejects_tampered_checksum_without_mutating_install() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok(), "tempdir");
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    let candidates = candidate_release_archive_names();
+    let archive_name = candidates[0];
+
+    let plugin_dir = tmp.path().join("plugin");
+    seed_native_plugin_install(&plugin_dir, "0.1.0");
+
+    let archive_bytes = build_test_release_archive(tmp.path(), archive_name, "0.9.9");
+    let bad_digest = "0".repeat(64);
+    let sums_text = format!("{bad_digest}  {archive_name}\n");
+
+    let mut text_routes = BTreeMap::new();
+    text_routes.insert(
+        "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest".to_string(),
+        HttpResponse {
+            status: 200,
+            body: r#"{"tag_name":"v0.9.9"}"#.to_string(),
+        },
+    );
+    text_routes.insert(
+        "https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/sha256.sum".to_string(),
+        HttpResponse {
+            status: 200,
+            body: sums_text,
+        },
+    );
+    let mut byte_routes = BTreeMap::new();
+    byte_routes.insert(
+        format!("https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/{archive_name}"),
+        HttpBytesResponse {
+            status: 200,
+            body: archive_bytes,
+        },
+    );
+    let client = MockReleaseHttpClient {
+        text_routes,
+        byte_routes,
+    };
+    let mut env = isolated_updater_env(tmp.path());
+    env.insert(
+        "GIT_HTTP_PROXY".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+    env.insert("ALL_PROXY".to_string(), "http://127.0.0.1:1".to_string());
+
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin_dir.clone(),
+        check_only: false,
+        force: true,
+        background: false,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs.git".to_string()),
+        timeout_ms: Some(15_000),
+        env: Some(&env),
+        http_client: Some(&client),
+        checksums_text: None,
+    });
+
+    assert_eq!(res.status, UpdateRunStatus::Error);
+    assert!(
+        res.message.contains("SHA-256 mismatch")
+            || res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SHA-256 mismatch")),
+        "expected SHA-256 mismatch error, got: {res:?}"
+    );
+    // Live install must stay at 0.1.0 untouched.
+    let manifest = fs::read_to_string(plugin_dir.join("plugin.json")).unwrap_or_default();
+    assert!(manifest.contains("\"0.1.0\""));
+}
+
+#[test]
+fn g1_checksum_parser_and_candidate_selection_guards() {
+    let parsed = parse_archive_checksums(&format!(
+        "# comment\n{}  ./agy-fast-rs-x86_64-unknown-linux-musl.tar.gz\n{} *agy-fast-rs-x86_64-unknown-linux-gnu.tar.gz\n",
+        "a".repeat(64),
+        "b".repeat(64)
+    ));
+    assert!(parsed.is_ok());
+    if let Ok(map) = parsed {
+        let sel = select_archive_and_digest(
+            &map,
+            &[
+                "agy-fast-rs-x86_64-unknown-linux-musl.tar.gz",
+                "agy-fast-rs-x86_64-unknown-linux-gnu.tar.gz",
+            ],
+        );
+        assert_eq!(
+            sel,
+            Some((
+                "agy-fast-rs-x86_64-unknown-linux-musl.tar.gz".to_string(),
+                "a".repeat(64)
+            ))
+        );
+    }
+
+    assert!(parse_archive_checksums(&format!("{}  ../escape.tar.gz\n", "a".repeat(64))).is_err());
+    assert!(parse_archive_checksums("not-hex  file.tar.gz\n").is_err());
+}
+
+#[test]
+fn g2_windows_ps1_shim_rendering_escaping_and_policy_probe() {
+    let ascii_target = Path::new(r"C:\Users\Alice's\100%App\agy-fast\bin\agy-fast-mcp.exe");
+    let rendered_installer = shims::render_windows_ps1_shim(ascii_target, true);
+    assert!(rendered_installer.is_ok());
+    if let Ok(txt) = rendered_installer {
+        assert!(txt.contains(shims::WINDOWS_PS1_SHIM_MARKER));
+        assert!(txt.contains("$env:AGY_FAST_INVOKED_AS = 'agy-fast'"));
+        assert!(txt.contains("$MyInvocation.ExpectingInput"));
+        assert!(txt.contains("exit $LASTEXITCODE"));
+        let extracted = shims::extract_windows_ps1_shim_target(&txt);
+        assert_eq!(extracted.as_deref(), Some(ascii_target));
+    }
+
+    let cjk_target = Path::new("C:\\Users\\测试用户\\agy-fast\\bin\\agy-fast-mcp.exe");
+    let rendered_mcp = shims::render_windows_ps1_shim(cjk_target, false);
+    assert!(rendered_mcp.is_ok());
+    if let Ok(txt) = rendered_mcp {
+        assert!(
+            txt.contains("[char]0x"),
+            "non-ASCII path should use [char]0xNNNN expr: {txt}"
+        );
+        assert!(!txt.contains("AGY_FAST_INVOKED_AS"));
+        let extracted = shims::extract_windows_ps1_shim_target(&txt);
+        assert_eq!(extracted.as_deref(), Some(cjk_target));
+    }
+
+    // Foreign unmarked .ps1 file must never be treated as managed.
+    assert!(
+        shims::extract_windows_ps1_shim_target("# custom user script\nWrite-Host 'hi'\n").is_none()
+    );
+
+    assert!(shims::is_powershell_execution_policy_permissive(
+        "RemoteSigned"
+    ));
+    assert!(shims::is_powershell_execution_policy_permissive(
+        "Unrestricted"
+    ));
+    assert!(shims::is_powershell_execution_policy_permissive("bypass"));
+    assert!(!shims::is_powershell_execution_policy_permissive(
+        "Restricted"
+    ));
+    assert!(!shims::is_powershell_execution_policy_permissive(
+        "AllSigned"
+    ));
+    assert!(!shims::is_powershell_execution_policy_permissive(""));
+
+    assert!(shims::probe_windows_powershell_execution_policy(Some("1")).allowed);
+    assert!(!shims::probe_windows_powershell_execution_policy(Some("0")).allowed);
+}
+
+#[test]
+fn g3_and_g4_doctor_local_storage_and_host_context_hygiene() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok(), "tempdir");
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let workspace = tmp.path().join("workspace");
+
+    // Seed G3 local storage: conversations DB + brain session transcript.
+    let conv_dir = gemini.join("antigravity").join("conversations");
+    let log_dir = gemini
+        .join("antigravity")
+        .join("brain")
+        .join("session-1")
+        .join(".system_generated")
+        .join("logs");
+    assert!(fs::create_dir_all(&conv_dir).is_ok());
+    assert!(fs::create_dir_all(&log_dir).is_ok());
+    assert!(fs::write(conv_dir.join("conv1.pb"), vec![b'x'; 2048]).is_ok());
+    assert!(fs::write(log_dir.join("transcript.jsonl"), vec![b'y'; 4096]).is_ok());
+
+    let now_far_future_ms = 9_000_000_000_000u64;
+    let stg = hygiene::inspect_local_antigravity_storage(&home, None, None, now_far_future_ms);
+    assert_eq!(
+        stg.get("conversationDbFiles").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        stg.get("conversationDbBytes").and_then(Value::as_u64),
+        Some(2048)
+    );
+    assert_eq!(stg.get("brainSessionDirs").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        stg.get("transcriptBytes").and_then(Value::as_u64),
+        Some(4096)
+    );
+    assert_eq!(
+        stg.get("totalTrackedBytes").and_then(Value::as_u64),
+        Some(6144)
+    );
+    assert_eq!(stg.get("staleSessions60d").and_then(Value::as_u64), Some(1));
+    assert_eq!(stg.get("partial").and_then(Value::as_bool), Some(false));
+
+    // Seed G4 host context hygiene: >24,000 B workspace rule + disabled plugin MCP schema residue.
+    assert!(fs::create_dir_all(&workspace).is_ok());
+    assert!(fs::write(workspace.join("AGENTS.md"), "a".repeat(25_500)).is_ok());
+    let cfg_dir = gemini.join("config");
+    assert!(fs::create_dir_all(&cfg_dir).is_ok());
+    assert!(
+        fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"plugins":{"legacy-plug":{"enabled":false},"active-plug":{"enabled":true}}}"#
+        )
+        .is_ok()
+    );
+    let stale_mcp_dir = gemini
+        .join("antigravity")
+        .join("mcp")
+        .join("legacy-plug_srv");
+    let active_mcp_dir = gemini
+        .join("antigravity")
+        .join("mcp")
+        .join("active-plug_srv");
+    assert!(fs::create_dir_all(&stale_mcp_dir).is_ok());
+    assert!(fs::create_dir_all(&active_mcp_dir).is_ok());
+    assert!(fs::write(stale_mcp_dir.join("schema.json"), vec![b'z'; 1500]).is_ok());
+    assert!(fs::write(active_mcp_dir.join("schema.json"), vec![b'w'; 500]).is_ok());
+
+    let hyg = hygiene::inspect_host_context_hygiene(Some(&workspace), &home, None);
+    let oversized = hyg
+        .get("oversizedRules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(oversized.len(), 1);
+    assert_eq!(
+        oversized[0].get("label").and_then(Value::as_str),
+        Some("AGENTS.md")
+    );
+    assert_eq!(
+        oversized[0].get("truncatedBytes").and_then(Value::as_u64),
+        Some(1500)
+    );
+
+    let stale_mcp = hyg
+        .get("staleDisabledMcp")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(stale_mcp.len(), 1);
+    assert_eq!(
+        stale_mcp[0].get("serverDir").and_then(Value::as_str),
+        Some("legacy-plug_srv")
+    );
+    assert_eq!(
+        stale_mcp[0].get("bytes").and_then(Value::as_u64),
+        Some(1500)
+    );
+}

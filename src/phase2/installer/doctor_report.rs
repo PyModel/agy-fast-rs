@@ -502,6 +502,8 @@ pub(crate) struct DoctorTextContext<'a> {
     pub isolated_profiles: &'a [Value],
     pub bin_shims: &'a [Value],
     pub local_rules: Option<&'a Value>,
+    pub local_storage: Option<&'a Value>,
+    pub context_hygiene: Option<&'a Value>,
     pub check_storage: bool,
 }
 
@@ -529,14 +531,17 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
         };
         println!("  - MCP command : {label}");
     }
-    let rg_label = if let Some(p) = ctx.explicit_rg {
-        format!("available via AGY_FAST_RG_PATH ({})", p.display())
+    let search_label = if let Some(p) = ctx.explicit_rg {
+        format!(
+            "built-in pure-Rust engine (AGY_FAST_RG_PATH={} set)",
+            p.display()
+        )
     } else if ctx.has_path_rg {
-        String::from("available (fast search active)")
+        String::from("built-in pure-Rust engine (no rg subprocess needed; rg also on PATH)")
     } else {
-        String::from("not found (built-in Rust search active)")
+        String::from("built-in pure-Rust engine (no rg subprocess needed)")
     };
-    println!("  - ripgrep (rg): {rg_label}");
+    println!("  - Search      : {search_label}");
     if let Some(err) = ctx.mcp_error {
         println!("  - MCP server  : FAILED ({err})");
     } else if ctx.has_all_tools {
@@ -771,6 +776,97 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
     }
     if let Some(lr) = ctx.local_rules {
         print_local_rules_summary(lr);
+    }
+    if let Some(stg) = ctx.local_storage {
+        let total = stg
+            .get("totalTrackedBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let conv_bytes = stg
+            .get("conversationDbBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let conv_files = stg
+            .get("conversationDbFiles")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let brain_dirs = stg
+            .get("brainSessionDirs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let transcript_bytes = stg
+            .get("transcriptBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let stale_60d = stg
+            .get("staleSessions60d")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let partial_tag = if stg.get("partial").and_then(Value::as_bool) == Some(true) {
+            "; partial scan"
+        } else {
+            ""
+        };
+        if total > 0 || brain_dirs > 0 || conv_files > 0 {
+            println!(
+                "  - Local data  : {} tracked (conversations: {}, {conv_files} DBs; brain: {brain_dirs} sessions, {}, {stale_60d} >60d stale{partial_tag})",
+                format_byte_size(total),
+                format_byte_size(conv_bytes),
+                format_byte_size(transcript_bytes),
+            );
+            if total >= super::hygiene::STORAGE_WARN_BYTES
+                || usize::try_from(stale_60d).unwrap_or(usize::MAX)
+                    >= super::hygiene::STORAGE_WARN_STALE_SESSIONS
+            {
+                println!(
+                    "      Tip: archive or prune old Antigravity sessions manually if disk usage or startup slows down (doctor is read-only)."
+                );
+            }
+        }
+    }
+    if let Some(ch) = ctx.context_hygiene {
+        if let Some(oversized) = ch.get("oversizedRules").and_then(Value::as_array)
+            && !oversized.is_empty()
+        {
+            let items: Vec<String> = oversized
+                .iter()
+                .filter_map(|r| {
+                    let lbl = r.get("label")?.as_str()?;
+                    let bytes = r.get("bytes")?.as_u64()?;
+                    let trunc = r.get("truncatedBytes")?.as_u64()?;
+                    Some(format!(
+                        "{lbl} ({}, -{} truncated)",
+                        format_byte_size(bytes),
+                        format_byte_size(trunc)
+                    ))
+                })
+                .collect();
+            if !items.is_empty() {
+                println!(
+                    "  - Host rules  : WARNING exceeds 24,000 B Antigravity cap: {}",
+                    items.join(", ")
+                );
+            }
+        }
+        if let Some(stale) = ch.get("staleDisabledMcp").and_then(Value::as_array)
+            && !stale.is_empty()
+        {
+            let items: Vec<String> = stale
+                .iter()
+                .filter_map(|s| {
+                    let surf = s.get("surface")?.as_str()?;
+                    let dir = s.get("serverDir")?.as_str()?;
+                    let bytes = s.get("bytes")?.as_u64()?;
+                    Some(format!("{surf}/{dir} ({})", format_byte_size(bytes)))
+                })
+                .collect();
+            if !items.is_empty() {
+                println!(
+                    "  - Disabled MCP: WARNING stale schema dirs from disabled plugins: {}",
+                    items.join(", ")
+                );
+            }
+        }
     }
     if ctx.check_storage {
         let target_posix = ctx.target_str.replace(std::path::MAIN_SEPARATOR, "/");
