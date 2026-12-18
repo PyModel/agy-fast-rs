@@ -26,7 +26,7 @@ encoding_rs = "0.8"
 getrandom = "0.2"
 hex = "0.4"
 indexmap = { version = "2", features = ["serde"] }
-jiff = "0.2"
+jiff = "1.1"
 memchr = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
