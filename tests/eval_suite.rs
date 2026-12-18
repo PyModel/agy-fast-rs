@@ -19,7 +19,6 @@ use std::time::Instant;
 use agy_fast::phase2::installer::bundle::render_installed_native_hook_command_for_os;
 use agy_fast::utils::rules_profile::render_compact_plugin_rules;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 type EvalResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -424,6 +423,8 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+
+        use sha2::{Digest, Sha256};
 
         let mock_bin_dir = tmp.path().join("mock-agy-bin");
         let mock_log = tmp.path().join("mock-agy.log");

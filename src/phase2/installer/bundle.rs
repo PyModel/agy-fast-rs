@@ -12,7 +12,7 @@ use super::{
     escape_posix_single_quoted, has_control_chars, install, is_native_mcp_command,
     native_binary_path, path_exists, to_compare_path, write_file_atomically,
 };
-use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
+use crate::utils::fs_utils::resolve_path;
 
 const EMBEDDED_PLUGIN_JSON: &[u8] = include_bytes!("../../../plugin.json");
 const EMBEDDED_MCP_CONFIG_JSON: &[u8] = include_bytes!("../../../mcp_config.json");
@@ -380,7 +380,10 @@ pub(crate) fn install_native_binary_atomically(
     #[cfg(unix)]
     {
         let alias_path = bin_dir.join(PLUGIN_NAME);
-        let tmp_alias = bin_dir.join(format!(".agy-fast-alias-{}", random_hex_bytes(8)));
+        let tmp_alias = bin_dir.join(format!(
+            ".agy-fast-alias-{}",
+            crate::utils::fs_utils::random_hex_bytes(8)
+        ));
         let _ = fs::remove_file(&tmp_alias);
         std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)?;
         if let Err(e) = fs::rename(&tmp_alias, &alias_path) {

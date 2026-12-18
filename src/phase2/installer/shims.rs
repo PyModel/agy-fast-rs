@@ -10,7 +10,7 @@ use super::{
     PLUGIN_NAME, canonicalize_entry_compare_path, config, lstat_safe, native_binary_path,
     to_compare_path, write_file_atomically,
 };
-use crate::utils::fs_utils::{random_hex_bytes, read_regular_file_nofollow_bounded, resolve_path};
+use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 
 /// Marker comment embedded in managed Windows `.cmd` shims so we never overwrite
 /// or delete an unrelated user script.
@@ -201,7 +201,7 @@ pub fn sync_bin_shims(
                 let tmp_link = shim_dir.join(format!(
                     ".{}.agy-shim-{}",
                     spec.file_name,
-                    random_hex_bytes(8)
+                    crate::utils::fs_utils::random_hex_bytes(8)
                 ));
                 let _ = fs::remove_file(&tmp_link);
                 std::os::unix::fs::symlink(&target_bin, &tmp_link).map_err(|e| {
