@@ -104,19 +104,82 @@ def seed_workspace(ws: Path) -> None:
         encoding="utf-8",
     )
     (ws / "config.yaml").write_text("service: billing-api\nport: 8080\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
-    subprocess.run(["git", "config", "user.email", "eval@example.com"], cwd=ws, check=True)
-    subprocess.run(["git", "config", "user.name", "Eval"], cwd=ws, check=True)
-    subprocess.run(["git", "add", "."], cwd=ws, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=ws, check=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    subprocess.run(["git", "init", "-q"], cwd=ws, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "eval@example.com"], cwd=ws, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Eval"], cwd=ws, env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=ws, env=git_env, check=True)
+    subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "initial fixture"],
+        cwd=ws,
+        env=git_env,
+        check=True,
+    )
 
 
-def extract_tool_names(raw_text: str) -> list[str]:
-    names: list[str] = []
-    for key in ["batch_search", "apply_edits", "quick_outline", "read_slices", "run_checks", "read_file", "edit_file", "write_file", "run_command"]:
-        if key in raw_text:
-            names.append(key)
-    return names
+def _normalize_tool_name(raw_name: str, args: object) -> str:
+    name = raw_name.strip()
+    if name == "call_mcp_tool" and isinstance(args, dict):
+        nested = args.get("ToolName") or args.get("tool_name") or args.get("toolName")
+        if isinstance(nested, str) and nested.strip():
+            name = nested.strip()
+    for prefix in ("mcp_agy-fast_fast_", "agy-fast_fast/", "agy-fast_fast:", "default_api:"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def _collect_tool_calls(obj: object, out: list[str]) -> None:
+    if isinstance(obj, list):
+        for item in obj:
+            _collect_tool_calls(item, out)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    rec_type = obj.get("type")
+    if rec_type in ("tool_use", "tool_call", "function_call"):
+        raw = obj.get("name") or obj.get("tool") or obj.get("toolName")
+        if isinstance(raw, str) and raw.strip():
+            out.append(_normalize_tool_name(raw, obj.get("input") or obj.get("arguments") or obj.get("args")))
+            return
+
+    for nested_key in ("toolCall", "tool_call", "functionCall", "function_call"):
+        nested = obj.get(nested_key)
+        if isinstance(nested, dict):
+            raw = nested.get("name") or nested.get("tool") or nested.get("toolName")
+            if isinstance(raw, str) and raw.strip():
+                out.append(_normalize_tool_name(raw, nested.get("args") or nested.get("arguments") or nested.get("input")))
+
+    for val in obj.values():
+        if isinstance(val, (dict, list)):
+            _collect_tool_calls(val, out)
+
+
+def extract_tool_calls_from_stdout(stdout_text: str) -> list[str]:
+    calls: list[str] = []
+    stripped = stdout_text.strip()
+    if not stripped:
+        return calls
+    # Parse either a single JSON document or stream-json NDJSON lines.
+    try:
+        _collect_tool_calls(json.loads(stripped), calls)
+        return calls
+    except json.JSONDecodeError:
+        pass
+    for line in stripped.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            _collect_tool_calls(json.loads(line), calls)
+        except json.JSONDecodeError:
+            continue
+    return calls
 
 
 results = []
@@ -127,21 +190,26 @@ for task in tasks:
         if ws.exists():
             shutil.rmtree(ws)
         seed_workspace(ws)
-        cmd = ["agy", "-p", task["prompt"], "--output-format", "json", "--print-timeout", "120s"]
+        cmd = ["agy", "-p", task["prompt"], "--output-format", "stream-json", "--print-timeout", "120s"]
         if task.get("mode"):
             cmd.extend(["--mode", task["mode"]])
         if model:
             cmd.extend(["--model", model])
         proc = subprocess.run(cmd, cwd=ws, capture_output=True, text=True)
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        observed = extract_tool_names(combined)
-        expected_ok = all(t in observed for t in task.get("expectedTools", []))
-        forbidden_ok = all(t not in observed for t in task.get("forbiddenTools", []))
-        passed = proc.returncode == 0 and expected_ok and forbidden_ok
+        observed_calls = extract_tool_calls_from_stdout(proc.stdout or "")
+        unique_observed = list(dict.fromkeys(observed_calls))
+        expected_ok = all(t in unique_observed for t in task.get("expectedTools", []))
+        forbidden_ok = all(t not in unique_observed for t in task.get("forbiddenTools", []))
+        max_calls = task.get("maxToolCalls")
+        call_count_ok = (max_calls is None) or (len(observed_calls) <= max_calls)
+        passed = proc.returncode == 0 and expected_ok and forbidden_ok and call_count_ok
         trial_passes.append({
             "trial": k,
             "exitCode": proc.returncode,
-            "observedTools": observed,
+            "toolCallCount": len(observed_calls),
+            "maxToolCalls": max_calls,
+            "observedToolCalls": observed_calls,
+            "observedTools": unique_observed,
             "passed": passed,
         })
     n_pass = sum(1 for t in trial_passes if t["passed"])

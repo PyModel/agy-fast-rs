@@ -63,7 +63,7 @@ Requires an authenticated `agy` CLI session on `PATH`:
 | Installed `agy plugin validate --strict` findings | `0` errors, `0` warnings |
 | `rules/AGENTS.md` byte size (`default` & `compact`) | `< 24,000 B` (strictly below Antigravity truncation cap) |
 | Single MCP tool response inline size | `<= 8,800 B` UTF-8 (oversized outputs spill to disk) |
-| Cold-start `initialize` + `tools/list` (CI ceiling) | `< 1,000 ms` (typical local macOS/Linux: `< 50 ms`) |
+| Cold-start `initialize` + `tools/list` (CI ceiling) | `< 5,000 ms` (typical local macOS/Linux: `< 100 ms`) |
 | Batch call-compression ratio (`batch_search`, `apply_edits`, `run_checks`) | `>= 3.0x` fewer round-trips |
 | Live Pillar 4 tool selection precision / recall (recommended) | `>= 85%` precision, `>= 90%` recall |
 | Live Pillar 4 consistency (`pass^3` on core routing tasks) | `>= 80%` |

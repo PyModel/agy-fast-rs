@@ -18,7 +18,7 @@
 | Subcommand | Description | Key Flags |
 | :--- | :--- | :--- |
 | `install` | Install or re-install the plugin from local checkout or embedded bundle | `--project [dir]`, `--target <dir>`, `--link`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--quiet` |
-| `update` | Check for or apply updates and refresh native paths/shims | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--dry-run` |
+| `update` | Check for newer releases (and apply updates on legacy installs; native pure-Rust installs apply updates via reinstall) | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
 | `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
 | `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
 | `mcp-config` | Print a host-ready `mcp_config.json` snippet or host-agnostic routing rules | `--host mcp-only\|json\|generic\|antigravity`, `--tools <list>`, `--profile <preset>`, `--schema-compat standard\|minimal`, `--rules` |
@@ -102,7 +102,12 @@ When validating the source repository directly, Antigravity emits one expected m
 ```sh
 agy plugin validate --json . | jq -e '
   [.findings[] | select(
-    .severity == "error" or (.severity == "warning" and .file != "AGENTS.md")
+    .severity == "error" or (
+      .severity == "warning" and (
+        .file != "AGENTS.md" or
+        .message != "never loaded: plugins load rules only from rules/. Move it to rules/AGENTS.md"
+      )
+    )
   )] | length == 0
 '
 ```

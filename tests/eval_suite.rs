@@ -25,14 +25,7 @@ type EvalResult = Result<(), Box<dyn std::error::Error>>;
 const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
 const REPO_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-fn run_cmd(
-    bin: &Path,
-    args: &[&str],
-    cwd: &Path,
-    home: &Path,
-    extra_env: &[(&str, &str)],
-    stdin_bytes: Option<&[u8]>,
-) -> Result<Output, Box<dyn std::error::Error>> {
+fn isolated_cmd(bin: &Path, args: &[&str], cwd: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(cwd)
@@ -44,8 +37,25 @@ fn run_cmd(
         .env_remove("GEMINI_HOME")
         .env_remove("AGY_FAST_CACHE_DIR")
         .env_remove("AGY_FAST_INVOKED_AS")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("AGY_FAST_TOOLS")
+        .env_remove("AGY_FAST_SCHEMA_COMPAT")
+        .env_remove("AGY_FAST_EDITS_FORMAT")
+        .env_remove("AGY_FAST_SPILL")
+        .env_remove("AGY_FAST_SWARM_RULES")
+        .env_remove("AGY_FAST_HOST");
+    cmd
+}
+
+fn run_cmd(
+    bin: &Path,
+    args: &[&str],
+    cwd: &Path,
+    home: &Path,
+    extra_env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    let mut cmd = isolated_cmd(bin, args, cwd, home);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -101,19 +111,41 @@ fn seed_eval_workspace(work: &Path) -> EvalResult {
         "service: billing-api\nport: 8080\n",
     )?;
 
-    let git_init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(work)
-        .status()?;
-    assert!(git_init.success(), "git init failed in eval workspace");
+    let git_global_cfg = work.parent().unwrap_or(work).join(".eval-gitconfig");
+    fs::write(&git_global_cfg, "")?;
+    let run_git = |args: &[&str]| -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+        Ok(Command::new("git")
+            .args(args)
+            .current_dir(work)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &git_global_cfg)
+            .status()?)
+    };
+    assert!(
+        run_git(&["init", "-q"])?.success(),
+        "git init failed in eval workspace"
+    );
     for args in [
         &["config", "user.email", "eval@example.com"][..],
         &["config", "user.name", "Eval"][..],
         &["add", "."][..],
-        &["commit", "-q", "-m", "initial fixture"][..],
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-q",
+            "-m",
+            "initial fixture",
+        ][..],
     ] {
-        let st = Command::new("git").args(args).current_dir(work).status()?;
-        assert!(st.success(), "git {args:?} failed in eval workspace");
+        assert!(
+            run_git(args)?.success(),
+            "git {args:?} failed in eval workspace"
+        );
     }
     Ok(())
 }
@@ -121,11 +153,11 @@ fn seed_eval_workspace(work: &Path) -> EvalResult {
 fn mcp_roundtrip_single_session(
     bin: &Path,
     server_args: &[&str],
+    cwd: &Path,
+    home: &Path,
     requests: &[Value],
 ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let mut child = Command::new(bin)
-        .args(server_args)
-        .env("AGY_FAST_AUTO_UPDATE", "off")
+    let mut child = isolated_cmd(bin, server_args, cwd, home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -630,12 +662,12 @@ fn eval_pillar2_declarative_tool_scenarios() -> EvalResult {
 
     let tmp = tempfile::tempdir()?;
     let work = tmp.path().join("workspace");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
     seed_eval_workspace(&work)?;
     let work_str = work.to_string_lossy().into_owned();
 
-    let mut child = Command::new(BIN)
-        .current_dir(&work)
-        .env("AGY_FAST_AUTO_UPDATE", "off")
+    let mut child = isolated_cmd(Path::new(BIN), &[], &work, &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -769,6 +801,8 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     let cold_resps = mcp_roundtrip_single_session(
         Path::new(BIN),
         &[],
+        &work,
+        &home,
         &[
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"eval-perf","version":"1.0"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -782,9 +816,7 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     );
 
     // 2. Warmed steady-state p50 / p95 dispatch latency across 15 calls.
-    let mut child = Command::new(BIN)
-        .current_dir(&work)
-        .env("AGY_FAST_AUTO_UPDATE", "off")
+    let mut child = isolated_cmd(Path::new(BIN), &[], &work, &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -856,6 +888,8 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
         let resps = mcp_roundtrip_single_session(
             Path::new(BIN),
             args,
+            &work,
+            &home,
             &[
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"eval","version":"1.0"}}}),
                 json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -901,8 +935,6 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
         let scorecard = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "pillars": {
-                "pillar1_integration": "PASS",
-                "pillar2_tool_scenarios": "PASS",
                 "pillar3_perf_and_budgets": "PASS"
             },
             "latencyMs": {

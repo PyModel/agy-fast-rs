@@ -115,9 +115,25 @@ The repository's `mcp_config.json` uses `"command": "agy-fast-mcp"` and passes `
 
 ### Check and Apply Updates
 
+Check for newer releases:
+
 ```sh
 agy-fast update --check
-agy-fast update
+```
+
+For native pure-Rust installations, `agy-fast update` checks release status and intentionally requires reinstalling a verified release binary (preserving your `rules/*.local.md` and saved preferences). Re-run the auto-installer or the new binary's `install` command (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
+
+```sh
+# macOS / Linux (re-downloads latest verified release and refreshes native paths & shims)
+curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+
+# Or with a custom shim directory
+./scripts/install.sh --bin-shim-dir /custom/bin
+```
+
+```powershell
+# Windows (re-downloads latest verified release; pass -BinShimDir if custom)
+.\scripts\install.ps1 -AddToPath
 ```
 
 ### Legacy Node.js Cutover & Rollback
