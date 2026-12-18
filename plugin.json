@@ -1,0 +1,29 @@
+{
+  "name": "agy-fast",
+  "displayName": "agy-fast",
+  "version": "0.1.0",
+  "description": "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity with batched search, atomic multi-hunk edits, symbol-aware slice reading, concurrent checks, and fast session snapshots.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Elkaix — PyModel LLC",
+    "url": "https://github.com/PyModel"
+  },
+  "homepage": "https://github.com/PyModel/agy-fast-rs",
+  "repository": "https://github.com/PyModel/agy-fast-rs",
+  "license": "MIT",
+  "keywords": [
+    "performance",
+    "latency",
+    "batch",
+    "search",
+    "edit",
+    "mcp",
+    "rust",
+    "productivity"
+  ],
+  "suggestedPrompts": [
+    "Search for all route handlers across the codebase and summarize their symbols",
+    "Apply related edits across multiple files and run typecheck in one call",
+    "Run typecheck, lint, and tests concurrently with compact output"
+  ]
+}

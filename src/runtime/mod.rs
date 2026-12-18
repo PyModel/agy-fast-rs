@@ -1,0 +1,177 @@
+//! Wave 2 runtime entrypoints: unified CLI/MCP dispatch (`src/mcp-server.ts`),
+//! `MCP` server core (`src/mcp-server-core.ts`), `--cli` runner (`src/cli-runner.ts`),
+//! and `SessionStart` hook (`src/session-start.ts`).
+
+pub mod cli_runner;
+pub mod mcp_server_core;
+pub mod session_start;
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::process::ExitCode;
+
+use crate::utils::exec_utils::terminate_active_children;
+
+pub use cli_runner::{
+    CliCanonicalTool, format_cli_usage, resolve_cli_tool_alias, run_agy_fast_cli,
+};
+pub use mcp_server_core::{
+    ALL_MCP_TOOLS, AgyFastServerOptions, AgyFastToolName, ParsedServerCliArgs, SERVER_VERSION,
+    SchemaCompatMode, create_agy_fast_server, format_mcp_server_help, parse_mcp_server_cli_args,
+    parse_schema_compat_mode, parse_tool_filter, print_mcp_server_help,
+    sanitize_schema_to_minimal_subset,
+};
+pub use session_start::run_session_start;
+
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("Failed to initialize async runtime: {err}"))
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Primary binary entrypoint dispatching `argv` across installer, `--cli`,
+/// `session-start`, Phase 2 utilities, and the `MCP` stdio server.
+pub fn run_argv(argv: &[OsString]) -> ExitCode {
+    let rest_args: Vec<String> = argv
+        .get(1..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let first_arg = rest_args.first().map(String::as_str);
+
+    let bin_stem = argv
+        .first()
+        .and_then(|arg0| Path::new(arg0).file_stem())
+        .and_then(|stem| stem.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let is_front_door_arg = matches!(
+        first_arg,
+        Some("--cli" | "--schema-compat" | "--tools" | "session-start" | "updater" | "benchmark")
+    ) || first_arg
+        .is_some_and(|arg| arg.starts_with("--schema-compat=") || arg.starts_with("--tools="));
+
+    if bin_stem.as_deref() == Some("agy-fast") && !is_front_door_arg {
+        return ExitCode::from(crate::phase2::installer::run_installer_cli(&rest_args));
+    }
+
+    match first_arg {
+        Some("--cli") => {
+            let cli_args = rest_args.get(1..).unwrap_or(&[]);
+            let rt = match build_tokio_runtime() {
+                Ok(rt) => rt,
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            let code = rt.block_on(cli_runner::run_agy_fast_cli(cli_args));
+            rt.shutdown_background();
+            ExitCode::from(code)
+        }
+        Some("session-start") => {
+            let Ok(rt) = build_tokio_runtime() else {
+                let _ = writeln!(std::io::stdout(), "{{}}");
+                let _ = std::io::stdout().flush();
+                return ExitCode::SUCCESS;
+            };
+            let code = if let Ok(code) = catch_unwind(AssertUnwindSafe(|| {
+                rt.block_on(session_start::run_session_start())
+            })) {
+                code
+            } else {
+                let _ = writeln!(std::io::stdout(), "{{}}");
+                let _ = std::io::stdout().flush();
+                0
+            };
+            rt.shutdown_background();
+            ExitCode::from(code)
+        }
+        Some("updater") => {
+            let sub = rest_args.get(1..).unwrap_or(&[]);
+            ExitCode::from(crate::phase2::updater::run_updater_cli(sub))
+        }
+        Some("benchmark") => {
+            let sub = rest_args.get(1..).unwrap_or(&[]);
+            ExitCode::from(crate::phase2::benchmark::run_benchmark_cli(sub))
+        }
+        Some(
+            "install" | "update" | "uninstall" | "config" | "mcp-config" | "swarm-brief" | "status"
+            | "doctor",
+        ) => ExitCode::from(crate::phase2::installer::run_installer_cli(&rest_args)),
+        _ => {
+            let parsed = match parse_mcp_server_cli_args(&rest_args, None) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            let (schema_compat, tools) = match parsed {
+                ParsedServerCliArgs::Help => {
+                    print_mcp_server_help();
+                    return ExitCode::SUCCESS;
+                }
+                ParsedServerCliArgs::Run {
+                    schema_compat,
+                    tools,
+                } => (schema_compat, tools),
+            };
+            let server_opts = AgyFastServerOptions {
+                schema_compat,
+                tools: tools.map(|set| set.into_iter().collect()),
+                ..AgyFastServerOptions::default()
+            };
+            let server = match create_agy_fast_server(server_opts) {
+                Ok(server) => server,
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rt = match build_tokio_runtime() {
+                Ok(rt) => rt,
+                Err(msg) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            rt.block_on(async move {
+                tokio::select! {
+                    () = server.listen(tokio::io::stdin(), tokio::io::stdout()) => {}
+                    () = wait_for_shutdown_signal() => {}
+                }
+                let _ = std::io::stdout().flush();
+                terminate_active_children();
+            });
+            rt.shutdown_background();
+            ExitCode::SUCCESS
+        }
+    }
+}

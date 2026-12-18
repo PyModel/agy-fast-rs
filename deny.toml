@@ -1,0 +1,33 @@
+# Dependency security, license, ban, and source policy for agy-fast (cargo-deny v2).
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { name = "chrono", reason = "RUSTSEC-2026-0543 (unmaintained); use jiff" },
+    { name = "fancy-regex", reason = "ADR-011: linear-time regex only" },
+    { name = "openssl", reason = "ADR-007: pure-Rust TLS via rustls only" },
+    { name = "openssl-sys", reason = "ADR-007: pure-Rust TLS via rustls only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

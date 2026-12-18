@@ -1,0 +1,11 @@
+target/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.private.*
+*.pem
+*.key
+*.p12
+*.log
+*.node.bak

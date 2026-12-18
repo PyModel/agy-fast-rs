@@ -1,0 +1,537 @@
+//! `glob` and `fuzzy` query execution (`src/tools/batch-search.ts`).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use crate::utils::fs_utils::{
+    WalkOptions, WalkResult, glob_to_regex, relative_path, to_posix_path, walk_files_sync,
+};
+use crate::utils::fuzzy_match::rank_fuzzy_paths;
+use crate::utils::utf16::{cmp_utf16, js_trim};
+
+use super::content::{
+    FileTypeMatcher, glob_targets_dir, relative_file, resolve_file_type_globs,
+    should_include_hidden,
+};
+use super::{QueryBudgetContext, SearchQuery, clamp_usize_opt};
+
+type GlobMatcher = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+struct GlobFallbackPlan {
+    match_fn: GlobMatcher,
+    matched_note: String,
+    empty_message: String,
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+fn is_bare_keyword(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
+    if !pattern.contains('{') && pattern.contains('|') {
+        let count = pattern
+            .split('|')
+            .filter(|p| !js_trim(p).is_empty())
+            .count();
+        if count >= 2 {
+            return true;
+        }
+    }
+    is_bare_keyword(pattern)
+}
+
+fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
+    // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
+    if !pattern.contains('{') && pattern.contains('|') {
+        let terms: Vec<String> = pattern
+            .split('|')
+            .map(js_trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        if terms.len() >= 2 {
+            let mut matchers: Vec<GlobMatcher> = Vec::new();
+            for term in &terms {
+                if has_glob_meta(term)
+                    && let Ok(re) = glob_to_regex(term)
+                {
+                    let match_base = !term.contains('/');
+                    matchers.push(Arc::new(move |rel_posix: &str, base: &str| {
+                        re.is_match(rel_posix) || (match_base && re.is_match(base))
+                    }));
+                    continue;
+                }
+                let needle = term.to_lowercase();
+                matchers.push(Arc::new(move |rel_posix: &str, _base: &str| {
+                    rel_posix.to_lowercase().contains(&needle)
+                }));
+            }
+            let all_bare = terms.iter().all(|t| !has_glob_meta(t) && !t.contains('/'));
+            let joined = terms.join(",");
+            let label = if all_bare {
+                format!("**/*{{{joined}}}*")
+            } else {
+                format!("{{{joined}}}")
+            };
+            return Some(GlobFallbackPlan {
+                match_fn: Arc::new(move |rel_posix: &str, base: &str| {
+                    matchers.iter().any(|fn_ref| fn_ref(rel_posix, base))
+                }),
+                matched_note: format!(
+                    "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
+                ),
+                empty_message: "(no files matched; hint: glob uses * and {a,b}, not regex |)"
+                    .to_string(),
+            });
+        }
+    }
+
+    // Case 2: Bare keyword without glob wildcards, slashes, or extension dot (e.g. "proxy")
+    if is_bare_keyword(pattern) {
+        let needle = pattern.to_lowercase();
+        return Some(GlobFallbackPlan {
+            match_fn: Arc::new(move |rel_posix: &str, _base: &str| {
+                rel_posix.to_lowercase().contains(&needle)
+            }),
+            matched_note: format!(
+                "[note: exact glob \"{pattern}\" matched 0 files; showing case-insensitive path matches for \"*{pattern}*\"]"
+            ),
+            empty_message: "(no files matched)".to_string(),
+        });
+    }
+
+    None
+}
+
+fn lstat_mtime_ns(path: &Path) -> Option<i128> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some(i128::try_from(d.as_nanos()).unwrap_or(i128::MAX)),
+        Err(err) => Some(-i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX)),
+    }
+}
+
+async fn format_glob_walk_result(
+    walked: &WalkResult,
+    search_root: &Path,
+    base_cwd: &Path,
+    max_results: usize,
+    sort_by: Option<&str>,
+    note_prefix: Option<&str>,
+) -> String {
+    let rel_prefix = to_posix_path(&relative_path(base_cwd, search_root));
+    let mut sorted_files = walked.files.clone();
+    sorted_files.sort_by(|a, b| cmp_utf16(a, b));
+    if sort_by == Some("mtime") {
+        let root_owned = search_root.to_path_buf();
+        let files_for_stat = sorted_files.clone();
+        let mtimes: HashMap<String, Option<i128>> = tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::with_capacity(files_for_stat.len());
+            for file in files_for_stat {
+                let mt = lstat_mtime_ns(&root_owned.join(&file));
+                map.insert(file, mt);
+            }
+            map
+        })
+        .await
+        .unwrap_or_default();
+        sorted_files.sort_by(|a, b| {
+            let ma = mtimes.get(a).copied().flatten();
+            let mb = mtimes.get(b).copied().flatten();
+            let ord = match (ma, mb) {
+                (Some(va), Some(vb)) => vb.cmp(&va),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            ord.then_with(|| cmp_utf16(a, b))
+        });
+    }
+
+    let items: Vec<String> = sorted_files
+        .iter()
+        .take(max_results)
+        .map(|f| {
+            if rel_prefix.is_empty() || rel_prefix == "." {
+                f.clone()
+            } else {
+                format!("{rel_prefix}/{f}")
+            }
+        })
+        .collect();
+    let truncated = walked.truncated || sorted_files.len() > max_results;
+    let header = note_prefix.map_or_else(String::new, |n| format!("{n}\n"));
+    if !truncated {
+        return format!("{header}{}", items.join("\n"));
+    }
+
+    let mut dir_counts: HashMap<String, usize> = HashMap::new();
+    for f in sorted_files.iter().skip(max_results) {
+        let bucket = match f.find('/') {
+            Some(slash) => format!("{}/", f.get(..slash).unwrap_or(f)),
+            None => "(root)".to_string(),
+        };
+        *dir_counts.entry(bucket).or_insert(0) += 1;
+    }
+    let mut top_dirs: Vec<(String, usize)> = dir_counts.into_iter().collect();
+    top_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp_utf16(&a.0, &b.0)));
+    let top_dirs_str: Vec<String> = top_dirs
+        .into_iter()
+        .take(6)
+        .map(|(dir, cnt)| format!("{dir} ({cnt})"))
+        .collect();
+    let total_label = if walked.truncated {
+        format!("{}+", walked.files.len())
+    } else {
+        walked.files.len().to_string()
+    };
+    let dir_summary = if top_dirs_str.is_empty() {
+        String::new()
+    } else {
+        format!("; omitted dirs: {}", top_dirs_str.join(", "))
+    };
+    let budget_note = if walked.timed_out || walked.dirs_truncated {
+        "; scan budget reached — narrow 'path' or 'glob'"
+    } else {
+        ""
+    };
+    format!(
+        "{header}{}\n... [truncated at {max_results} of {total_label} files{dir_summary}{budget_note}]",
+        items.join("\n")
+    )
+}
+
+pub(crate) async fn run_glob_query(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    is_file_target: bool,
+    budget: &QueryBudgetContext,
+) -> Result<String, String> {
+    let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 300, 80);
+    let trimmed = js_trim(&query.pattern);
+    let pattern = if trimmed.is_empty() { "**/*" } else { trimmed };
+    let matcher = glob_to_regex(pattern)?;
+    let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
+    let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
+    let match_basename = !pattern.contains('/');
+    let include_hidden = should_include_hidden(search_root, base_cwd, &[Some(pattern)]);
+
+    if is_file_target {
+        if !matches_type.matches_path(search_root) {
+            return Ok("(no files matched)".to_string());
+        }
+        let rel = relative_file(base_cwd, search_root);
+        let base = search_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rel);
+        if matcher.is_match(&rel) || (match_basename && matcher.is_match(base)) {
+            return Ok(rel);
+        }
+        if let Some(fallback) = build_glob_fallback_plan(pattern) {
+            return Ok(if (fallback.match_fn)(&rel, base) {
+                format!("{}\n{rel}", fallback.matched_note)
+            } else {
+                fallback.empty_message
+            });
+        }
+        return Ok("(no files matched)".to_string());
+    }
+
+    let walk_remaining_ms = budget.effective_walk_timeout_ms();
+    if walk_remaining_ms == 0 {
+        return Ok(
+            "(no files matched before scan budget reached — narrow 'path' or 'glob')".to_string(),
+        );
+    }
+
+    let scan_limit = (max_results + 1).max(2000);
+    let pattern_owned = pattern.to_string();
+    let is_negated = pattern.starts_with('!');
+    let literal_override = !match_basename && !pattern.contains(['*', '?', '[', '{', '}']);
+    let root_owned = search_root.to_path_buf();
+    let cwd_owned = base_cwd.to_path_buf();
+    let dir_cache = budget.dir_cache.clone();
+    let ignore_cache = budget.ignore_cache.clone();
+    let max_dirs = budget.walk_max_dirs;
+    let matches_type_arc = Arc::new(matches_type);
+    let mt_clone = Arc::clone(&matches_type_arc);
+    let pat_for_unignore = pattern_owned.clone();
+
+    let walked = tokio::task::spawn_blocking(move || {
+        let filter = move |rel_posix: &str| -> bool {
+            if !mt_clone.matches_rel(rel_posix) {
+                return false;
+            }
+            if matcher.is_match(rel_posix) {
+                return true;
+            }
+            if match_basename {
+                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+                return matcher.is_match(base);
+            }
+            false
+        };
+        let unignore = move |dir_name: &str, _rel: &str| -> bool {
+            glob_targets_dir(&pat_for_unignore, dir_name)
+        };
+        walk_files_sync(
+            &root_owned,
+            &WalkOptions {
+                max_files: scan_limit,
+                include_hidden,
+                timeout_ms: Some(walk_remaining_ms),
+                max_dirs: Some(max_dirs),
+                dir_cache: dir_cache.as_deref(),
+                respect_gitignore: true,
+                require_git_for_gitignore: false,
+                ignore_cache: ignore_cache.as_deref(),
+                ignore_boundary_root: Some(&cwd_owned),
+                unignore_gitignore_dir: if is_negated { None } else { Some(&unignore) },
+                file_filter_overrides_ignore: literal_override,
+                file_filter: Some(&filter),
+                ..WalkOptions::default()
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("glob walk task failed: {e}"))?;
+
+    if !walked.files.is_empty() {
+        return Ok(format_glob_walk_result(
+            &walked,
+            search_root,
+            base_cwd,
+            max_results,
+            query.sort_by.as_deref(),
+            None,
+        )
+        .await);
+    }
+    if walked.timed_out || walked.dirs_truncated {
+        return Ok(
+            "(no files matched before scan budget reached — narrow 'path' or 'glob')".to_string(),
+        );
+    }
+
+    if let Some(fallback) = build_glob_fallback_plan(&pattern_owned) {
+        let fallback_remaining_ms = budget.effective_walk_timeout_ms();
+        if fallback_remaining_ms == 0 {
+            return Ok(
+                "(no files matched before scan budget reached — narrow 'path' or 'glob')"
+                    .to_string(),
+            );
+        }
+        let root_owned = search_root.to_path_buf();
+        let cwd_owned = base_cwd.to_path_buf();
+        let dir_cache = budget.dir_cache.clone();
+        let ignore_cache = budget.ignore_cache.clone();
+        let fb_match = Arc::clone(&fallback.match_fn);
+        let mt_clone = Arc::clone(&matches_type_arc);
+        let pat_for_unignore = pattern_owned;
+        let fallback_walked = tokio::task::spawn_blocking(move || {
+            let filter = move |rel_posix: &str| -> bool {
+                if !mt_clone.matches_rel(rel_posix) {
+                    return false;
+                }
+                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+                fb_match(rel_posix, base)
+            };
+            let unignore = move |dir_name: &str, _rel: &str| -> bool {
+                glob_targets_dir(&pat_for_unignore, dir_name)
+            };
+            walk_files_sync(
+                &root_owned,
+                &WalkOptions {
+                    max_files: scan_limit,
+                    include_hidden,
+                    timeout_ms: Some(fallback_remaining_ms),
+                    max_dirs: Some(max_dirs),
+                    dir_cache: dir_cache.as_deref(),
+                    respect_gitignore: true,
+                    require_git_for_gitignore: false,
+                    ignore_cache: ignore_cache.as_deref(),
+                    ignore_boundary_root: Some(&cwd_owned),
+                    unignore_gitignore_dir: if is_negated { None } else { Some(&unignore) },
+                    file_filter: Some(&filter),
+                    ..WalkOptions::default()
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("glob fallback walk task failed: {e}"))?;
+
+        if !fallback_walked.files.is_empty() {
+            return Ok(format_glob_walk_result(
+                &fallback_walked,
+                search_root,
+                base_cwd,
+                max_results,
+                query.sort_by.as_deref(),
+                Some(&fallback.matched_note),
+            )
+            .await);
+        }
+        if fallback_walked.timed_out || fallback_walked.dirs_truncated {
+            return Ok(
+                "(no files matched before scan budget reached — narrow 'path' or 'glob')"
+                    .to_string(),
+            );
+        }
+        return Ok(fallback.empty_message);
+    }
+
+    Ok("(no files matched)".to_string())
+}
+
+pub(crate) async fn run_fuzzy_query(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    is_file_target: bool,
+    budget: &QueryBudgetContext,
+) -> Result<String, String> {
+    let pattern = js_trim(&query.pattern);
+    if pattern.is_empty() {
+        return Err("Fuzzy pattern must not be blank".to_string());
+    }
+    let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
+    let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
+    let glob_negated = query.glob.as_deref().is_some_and(|g| g.starts_with('!'));
+    let raw_glob = query
+        .glob
+        .as_deref()
+        .map(|g| if glob_negated { &g[1..] } else { g });
+    let glob_re = match raw_glob {
+        Some(g) => Some(glob_to_regex(g)?),
+        None => None,
+    };
+    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+    let raw_glob_owned = raw_glob.map(str::to_string);
+    let matches_candidate = Arc::new(move |rel_posix: &str| -> bool {
+        if !matches_type.matches_rel(rel_posix) {
+            return false;
+        }
+        let Some(re) = &glob_re else {
+            return true;
+        };
+        let hit = re.is_match(rel_posix)
+            || (!raw_glob_has_slash
+                && re.is_match(rel_posix.rsplit('/').next().unwrap_or(rel_posix)));
+        if glob_negated { !hit } else { hit }
+    });
+
+    let include_hidden = should_include_hidden(
+        search_root,
+        base_cwd,
+        &[Some(pattern), query.glob.as_deref()],
+    );
+    let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 30);
+    let walk_remaining_ms = budget.effective_walk_timeout_ms();
+    if !is_file_target && walk_remaining_ms == 0 {
+        return Ok("(no files matched before scan budget reached — narrow 'path')".to_string());
+    }
+
+    let walked = if is_file_target {
+        WalkResult {
+            files: vec![search_root.to_string_lossy().into_owned()],
+            ..WalkResult::default()
+        }
+    } else {
+        let root_owned = search_root.to_path_buf();
+        let cwd_owned = base_cwd.to_path_buf();
+        let dir_cache = budget.dir_cache.clone();
+        let ignore_cache = budget.ignore_cache.clone();
+        let max_dirs = budget.walk_max_dirs;
+        let mc_clone = Arc::clone(&matches_candidate);
+        let pos_glob = if glob_negated { None } else { raw_glob_owned };
+        let has_pos_glob = pos_glob.is_some();
+        tokio::task::spawn_blocking(move || {
+            let filter = move |rel_posix: &str| mc_clone(rel_posix);
+            let unignore = move |dir_name: &str, _rel: &str| {
+                pos_glob
+                    .as_deref()
+                    .is_some_and(|g| glob_targets_dir(g, dir_name))
+            };
+            walk_files_sync(
+                &root_owned,
+                &WalkOptions {
+                    max_files: 8000,
+                    include_hidden,
+                    file_filter: Some(&filter),
+                    file_filter_overrides_ignore: has_pos_glob,
+                    timeout_ms: Some(walk_remaining_ms),
+                    max_dirs: Some(max_dirs),
+                    dir_cache: dir_cache.as_deref(),
+                    respect_gitignore: true,
+                    require_git_for_gitignore: false,
+                    ignore_cache: ignore_cache.as_deref(),
+                    ignore_boundary_root: Some(&cwd_owned),
+                    unignore_gitignore_dir: if has_pos_glob { Some(&unignore) } else { None },
+                    ..WalkOptions::default()
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("fuzzy walk task failed: {e}"))?
+    };
+
+    let candidates: Vec<String> = if !is_file_target && search_root == base_cwd {
+        walked.files
+    } else {
+        walked
+            .files
+            .into_iter()
+            .map(|file| {
+                let abs = if is_file_target {
+                    search_root.to_path_buf()
+                } else {
+                    search_root.join(&file)
+                };
+                relative_file(base_cwd, &abs)
+            })
+            .filter(|rel| !is_file_target || matches_candidate(rel))
+            .collect()
+    };
+
+    let ranked = rank_fuzzy_paths(pattern, &candidates, max_results);
+    let budget_hit = walked.timed_out || walked.dirs_truncated;
+    if ranked.matches.is_empty() {
+        if budget_hit {
+            return Ok("(no files matched before scan budget reached — narrow 'path')".to_string());
+        }
+        return Ok(if walked.truncated {
+            "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')"
+                .to_string()
+        } else {
+            "(no files matched)".to_string()
+        });
+    }
+
+    let body: Vec<&str> = ranked.matches.iter().map(|m| m.path.as_str()).collect();
+    let budget_note = if budget_hit {
+        "; scan budget reached — narrow 'path'"
+    } else {
+        ""
+    };
+    let footer = if walked.truncated || ranked.total_matched > max_results {
+        format!(
+            "\n... [truncated; showing {} files{budget_note}]",
+            ranked.matches.len()
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!("{}{footer}", body.join("\n")))
+}

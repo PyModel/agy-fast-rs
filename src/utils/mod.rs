@@ -1,0 +1,19 @@
+//! Shared utility modules for `agy-fast`.
+
+pub mod arg_validation;
+pub mod error_hydrate;
+pub mod exec_utils;
+pub mod fs_utils;
+pub mod fuzzy_match;
+pub mod gitignore;
+pub mod host_compat;
+pub mod mcp_cwd;
+pub mod output_filter;
+pub mod rules_profile;
+pub mod session_workspace;
+pub mod snapshot;
+pub mod spill;
+pub mod swarm_rules;
+pub mod symbol_shorthand;
+pub mod utf16;
+pub mod workspace_cache;

@@ -1,0 +1,79 @@
+[package]
+name = "agy-fast-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Elkaix — PyModel LLC"]
+description = "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity"
+repository = "https://github.com/PyModel/agy-fast-rs"
+readme = "README.md"
+keywords = ["mcp", "antigravity", "rust", "cli", "developer-tools"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[lib]
+name = "agy_fast"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agy-fast-mcp"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+encoding_rs = "0.8"
+getrandom = "0.2"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+jiff = "0.2"
+memchr = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "process", "io-std", "io-util", "time", "signal", "sync"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true
+
+[package.metadata.dist]
+dist = true
+
+[workspace]

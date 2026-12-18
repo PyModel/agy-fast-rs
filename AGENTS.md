@@ -1,0 +1,40 @@
+# agy-fast-rs
+
+`agy-fast-rs` is a standalone pure-Rust MCP stdio server and CLI accelerator (`agy-fast-mcp`) for Google Antigravity, maintained by Elkaix — PyModel LLC. It has no Node.js runtime and no OpenSSL dependency.
+
+## Build & Verify
+
+Run the full gate before submitting any Rust or script change:
+
+```sh
+./scripts/check.sh
+```
+
+Individual commands:
+- Format: `cargo fmt --all -- --check`
+- Lint: `cargo clippy --all-targets --all-features --locked -- -D warnings`
+- Advisories & licenses: `cargo deny --locked check`
+- Docs: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
+- Tests: `cargo test --locked`
+- MSRV: `cargo +1.88.0 check --locked`
+- Release build: `cargo build --release --locked --bin agy-fast-mcp`
+
+## Architecture
+
+- `src/main.rs`, `src/lib.rs`: Binary entry and library root (`agy_fast`).
+- `src/protocol/mcp.rs`: MCP stdio JSON-RPC framing (NDJSON and `Content-Length`), bounded batching, concurrency limits, and panic isolation.
+- `src/runtime/`: Unified front-door dispatch (`mod.rs`), MCP tool registration (`mcp_server_core.rs`), `--cli` runner (`cli_runner.rs`), and `session-start` hook (`session_start.rs`).
+- `src/tools/`: `batch_search`, `apply_edits`, `read_slices`, `run_checks`.
+- `src/outliners/`: Language-aware symbol and skeleton extractors.
+- `src/utils/`: Shared filesystem primitives (`fs_utils.rs`), hardened `git` config args, subprocess lifecycle (`exec_utils/`), `snapshot.rs`, `swarm_rules.rs`, `spill.rs`, `error_hydrate.rs`, `host_compat.rs`, `output_filter/`.
+- `src/phase2/`: `updater.rs`, `installer/`, and `benchmark/`.
+- `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`: Pure-Rust Antigravity plugin manifests.
+- `scripts/cutover.sh`: Atomic cutover and `--rollback` helper for local plugin installs.
+
+## Rust Contracts
+
+- Rust 2024, MSRV `1.88.0`, `unsafe_code = "forbid"`.
+- Clippy `all` + `pedantic` warn (denied with `-D warnings`); `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, and `allow_attributes` are denied. Use `#[expect(lint, reason = "...")]` only when strictly required.
+- Reuse `crate::utils::fs_utils` helpers (`normalize_lexical`, `read_regular_file_nofollow_bounded`, `create_strict_dir_0700`, `verify_real_dir_owned`, `random_hex_bytes`, `HARDENED_GIT_CONFIG_ARGS`, `is_native_rust_plugin_install`) instead of duplicating filesystem or git-hardening logic.
+- All tests must run offline inside temporary directories.
+- Keep `AGENTS.md` canonical and `CLAUDE.md` as a single `@AGENTS.md` import.

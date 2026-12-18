@@ -1,0 +1,1251 @@
+//! In-process `text` and `regex` content search (`src/tools/batch-search.ts`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+use memchr::memmem;
+use regex::{Regex, RegexBuilder};
+
+use crate::utils::fs_utils::{
+    DEFAULT_IGNORE_DIR_LIST, DecodeTextBufferOptions, TextFileEncoding, WalkOptions,
+    decode_text_buffer, glob_to_regex, is_likely_binary, relative_path, resolve_path,
+    to_posix_path, walk_files_sync,
+};
+use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
+
+use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
+
+pub const MAX_CONTEXT_LINES: usize = 20;
+const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const PERMISSION_DENIED_WARNING: &str =
+    "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
+
+pub const DEFAULT_LOCKFILE_EXCLUDES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "Cargo.lock",
+    "uv.lock",
+    "poetry.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "Podfile.lock",
+];
+
+pub const DEFAULT_MINIFIED_EXCLUDES: &[&str] = &["*.min.js", "*.min.css", "*.min.mjs", "*.min.cjs"];
+const DEFAULT_MINIFIED_LOWER_SUFFIXES: &[&str] = &[".min.js", ".min.css", ".min.mjs", ".min.cjs"];
+pub const DEFAULT_SOURCEMAP_EXCLUDES: &[&str] = &["*.map"];
+
+static DEFAULT_LOCKFILE_LOWER_SET: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    DEFAULT_LOCKFILE_EXCLUDES
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+});
+
+// Rewrite of batch-search.ts:787 sticky `y` regex -> anchored `^` on slice `&pattern[byte_idx..]`.
+static RG_INLINE_FLAG_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\(\?([imsUuRx]*)(?:-([imsUuRx]*))?([):])").ok());
+
+// Rewrite of batch-search.ts:967 negative lookahead -> match prefix+dot, inspect next 1-2 chars.
+static HIDDEN_DOT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:^|[/{,(\s])\.").ok());
+
+// Rewrite of batch-search.ts:1015 `\b(?![/\\])` -> `(?-u:\b)(?:[^/\\]|$)`.
+static GLOB_LOCKFILE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9])(?i-u:lock)(?:(?i-u:file|b)|(?-u:\b)(?:[^/\\]|$))").ok()
+});
+
+// Rewrite of batch-search.ts:1019 `(?=[,}])` -> consume `[,}]`.
+static GLOB_MINIFIED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i-u:\.min)(?:\.|[*?\[\]{}]|,|$)|\.\{(?:[^}]*,)?(?i-u:min)(?:\.|[*?\[{,}])").ok()
+});
+
+// Rewrite of batch-search.ts:1023 `(?=[,}])` -> consume `[,}]`.
+static GLOB_SOURCEMAP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i-u:\.map)(?:[^A-Za-z0-9]|$)|\.\{(?:[^}]*,)?(?i-u:map)[*?\[{,}]").ok()
+});
+
+static GLOB_DOT_SLASH_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(^|[,{])(?:\./)+").ok());
+
+static REGEX_UNSAFE_WHOLE_FILE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\(\?<?[=!]|\(\?[a-z]*-[a-z]*m").ok());
+
+#[derive(Debug, Clone)]
+pub struct SearchLine {
+    pub line_number: usize,
+    pub text: String,
+    pub is_match: bool,
+    /// Match start in UTF-16 code units within `text`.
+    pub match_start: Option<usize>,
+    /// Match end in UTF-16 code units within `text`.
+    pub match_end: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MatchedLineInfo {
+    line_index: usize,
+    match_start: Option<usize>,
+    match_end: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileMatches {
+    pub file: String,
+    pub lines: Vec<SearchLine>,
+    pub count: Option<usize>,
+    pub encoding: Option<TextFileEncoding>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContentSearchResult {
+    pub files: Vec<FileMatches>,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub budget_exceeded: bool,
+    pub permission_denied: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoiseExcludeFlags {
+    pub exclude_lockfiles: bool,
+    pub exclude_minified: bool,
+    pub exclude_sourcemaps: bool,
+}
+
+pub(crate) fn format_matched_file_header(fm: &FileMatches) -> String {
+    if fm.encoding == Some(TextFileEncoding::Gb18030) {
+        format!("{} [encoding: gb18030 (read-only)]", fm.file)
+    } else {
+        fm.file.clone()
+    }
+}
+
+pub(crate) fn relative_file(base_cwd: &Path, file: &Path) -> String {
+    let resolved = resolve_path(&file.to_string_lossy(), Some(base_cwd));
+    let rel = to_posix_path(&relative_path(base_cwd, &resolved));
+    if rel.is_empty() {
+        file.file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| file.to_string_lossy().into_owned(), str::to_string)
+    } else {
+        rel
+    }
+}
+
+pub(crate) fn resolve_file_type_globs(
+    file_type: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = file_type else {
+        return Ok(None);
+    };
+    let lower = js_trim(raw).to_ascii_lowercase();
+    let key = lower.strip_prefix('.').unwrap_or(&lower);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let mapped: Option<&[&str]> = match key {
+        "ts" | "typescript" => Some(&["*.ts", "*.tsx", "*.mts", "*.cts"]),
+        "js" | "javascript" => Some(&["*.js", "*.jsx", "*.mjs", "*.cjs"]),
+        "py" | "python" => Some(&["*.py", "*.pyi"]),
+        "go" => Some(&["*.go"]),
+        "gd" | "gdscript" => Some(&["*.gd"]),
+        "rust" | "rs" => Some(&["*.rs"]),
+        "java" => Some(&["*.java"]),
+        "kt" | "kotlin" => Some(&["*.kt", "*.kts"]),
+        "c" => Some(&["*.c", "*.h"]),
+        "cpp" => Some(&["*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"]),
+        "cs" | "csharp" => Some(&["*.cs"]),
+        "swift" => Some(&["*.swift"]),
+        "rb" | "ruby" => Some(&["*.rb"]),
+        "php" => Some(&["*.php"]),
+        "css" => Some(&["*.css", "*.scss", "*.sass", "*.less"]),
+        "html" => Some(&["*.html", "*.htm"]),
+        "vue" => Some(&["*.vue"]),
+        "svelte" => Some(&["*.svelte"]),
+        "md" | "markdown" => Some(&["*.md", "*.mdx", "*.markdown"]),
+        "json" => Some(&["*.json", "*.jsonc"]),
+        "yaml" | "yml" => Some(&["*.yml", "*.yaml"]),
+        "toml" => Some(&["*.toml"]),
+        "xml" => Some(&["*.xml"]),
+        "sql" => Some(&["*.sql"]),
+        "sh" | "shell" => Some(&["*.sh", "*.bash", "*.zsh"]),
+        _ => None,
+    };
+    if let Some(globs) = mapped {
+        return Ok(Some(globs.iter().map(|s| (*s).to_string()).collect()));
+    }
+    if key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Ok(Some(vec![format!("*.{key}")]));
+    }
+    Err(format!("Unsupported fileType '{raw}'"))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FileTypeMatcher {
+    matchers: Vec<Regex>,
+}
+
+impl FileTypeMatcher {
+    pub(crate) fn new(type_globs: Option<&[String]>) -> Result<Self, String> {
+        let mut matchers = Vec::new();
+        if let Some(globs) = type_globs {
+            for g in globs {
+                matchers.push(glob_to_regex(g)?);
+            }
+        }
+        Ok(Self { matchers })
+    }
+
+    pub(crate) fn matches_rel(&self, rel_posix: &str) -> bool {
+        if self.matchers.is_empty() {
+            return true;
+        }
+        let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+        self.matchers.iter().any(|re| re.is_match(base))
+    }
+
+    pub(crate) fn matches_path(&self, path: &Path) -> bool {
+        if self.matchers.is_empty() {
+            return true;
+        }
+        let base = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| path.to_string_lossy().into_owned(), str::to_string);
+        self.matchers.iter().any(|re| re.is_match(&base))
+    }
+}
+
+fn is_always_safe_rg_identity_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        '/' | '!' | '"' | '\'' | ';' | ',' | '@' | '%' | '=' | '`' | '_'
+    )
+}
+
+fn is_outside_class_safe_rg_identity_escape(ch: char) -> bool {
+    matches!(ch, ':' | '~' | '&')
+}
+
+fn is_valid_rg_letter_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        'a' | 'b'
+            | 'd'
+            | 'f'
+            | 'n'
+            | 'r'
+            | 's'
+            | 't'
+            | 'v'
+            | 'w'
+            | 'z'
+            | 'A'
+            | 'B'
+            | 'D'
+            | 'P'
+            | 'S'
+            | 'U'
+            | 'W'
+            | 'p'
+            | 'u'
+            | 'x'
+    )
+}
+
+fn is_rg_meta_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '.'
+            | '+'
+            | '*'
+            | '?'
+            | '('
+            | ')'
+            | '|'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '^'
+            | '$'
+            | '-'
+            | '<'
+            | '>'
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RgEscapeAnalysis {
+    pub sanitized: String,
+    #[expect(dead_code, reason = "kept for parity with TS analyzeRgIdentityEscapes")]
+    pub has_preserved_safe_identity_escape: bool,
+    #[expect(dead_code, reason = "kept for parity with TS analyzeRgIdentityEscapes")]
+    pub has_unknown_escape: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClassState {
+    allow_leading_close: bool,
+    allow_negation: bool,
+}
+
+pub(crate) fn analyze_rg_identity_escapes(pattern: &str) -> RgEscapeAnalysis {
+    if !pattern.contains('\\') {
+        return RgEscapeAnalysis {
+            sanitized: pattern.to_string(),
+            has_preserved_safe_identity_escape: false,
+            has_unknown_escape: false,
+        };
+    }
+
+    let mut out = String::with_capacity(pattern.len());
+    let mut x_mode = false;
+    let mut x_mode_stack: Vec<bool> = Vec::new();
+    let mut class_stack: Vec<ClassState> = Vec::new();
+    let mut has_preserved_safe_identity_escape = false;
+    let mut has_unknown_escape = false;
+
+    let mut i = 0usize;
+    let len = pattern.len();
+    while i < len {
+        let Some(rest) = pattern.get(i..) else {
+            break;
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+
+        if x_mode && ch == '#' {
+            if let Some(rel_nl) = rest.find('\n') {
+                out.push_str(rest.get(..=rel_nl).unwrap_or(rest));
+                i += rel_nl + 1;
+                continue;
+            }
+            out.push_str(rest);
+            break;
+        }
+
+        if ch == '\\'
+            && let Some(next_rest) = rest.get(ch_len..)
+            && let Some(next) = next_rest.chars().next()
+        {
+            let in_class = !class_stack.is_empty();
+            if let Some(top) = class_stack.last_mut() {
+                top.allow_leading_close = false;
+                top.allow_negation = false;
+            }
+
+            let can_strip = is_always_safe_rg_identity_escape(next)
+                || (!in_class
+                    && is_outside_class_safe_rg_identity_escape(next)
+                    && !(next == ':' && out.ends_with("(?")))
+                || (!in_class && !x_mode && next == '#');
+
+            if can_strip {
+                out.push(next);
+                i += ch_len + next.len_utf8();
+                continue;
+            }
+
+            if is_always_safe_rg_identity_escape(next)
+                || is_outside_class_safe_rg_identity_escape(next)
+                || next == '#'
+            {
+                has_preserved_safe_identity_escape = true;
+            } else if !(is_rg_meta_escape(next)
+                || is_valid_rg_letter_escape(next)
+                || (x_mode && is_js_whitespace(next)))
+            {
+                has_unknown_escape = true;
+            }
+
+            out.push(ch);
+            out.push(next);
+            i += ch_len + next.len_utf8();
+            continue;
+        }
+
+        if let Some(top) = class_stack.last_mut() {
+            if x_mode && is_js_whitespace(ch) {
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == '^' && top.allow_negation {
+                top.allow_negation = false;
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == ']' && top.allow_leading_close {
+                top.allow_leading_close = false;
+                top.allow_negation = false;
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == '[' {
+                top.allow_leading_close = false;
+                top.allow_negation = false;
+                class_stack.push(ClassState {
+                    allow_leading_close: true,
+                    allow_negation: true,
+                });
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            if ch == ']' {
+                class_stack.pop();
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            top.allow_leading_close = false;
+            top.allow_negation = false;
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '[' {
+            class_stack.push(ClassState {
+                allow_leading_close: true,
+                allow_negation: true,
+            });
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '(' {
+            if let Some(caps) = RG_INLINE_FLAG_RE.as_ref().and_then(|re| re.captures(rest))
+                && let Some(full) = caps.get(0)
+            {
+                let on_flags = caps.get(1).map_or("", |m| m.as_str());
+                let off_flags = caps.get(2).map_or("", |m| m.as_str());
+                let closer = caps.get(3).map_or("", |m| m.as_str());
+                if closer == ":" {
+                    x_mode_stack.push(x_mode);
+                    if on_flags.contains('x') {
+                        x_mode = true;
+                    }
+                    if off_flags.contains('x') {
+                        x_mode = false;
+                    }
+                    out.push_str(full.as_str());
+                    i += full.as_str().len();
+                    continue;
+                }
+                if !on_flags.is_empty() || !off_flags.is_empty() {
+                    if on_flags.contains('x') {
+                        x_mode = true;
+                    }
+                    if off_flags.contains('x') {
+                        x_mode = false;
+                    }
+                    out.push_str(full.as_str());
+                    i += full.as_str().len();
+                    continue;
+                }
+            }
+            x_mode_stack.push(x_mode);
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == ')' {
+            if let Some(prev) = x_mode_stack.pop() {
+                x_mode = prev;
+            }
+            out.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        out.push(ch);
+        i += ch_len;
+    }
+
+    RgEscapeAnalysis {
+        sanitized: out,
+        has_preserved_safe_identity_escape,
+        has_unknown_escape,
+    }
+}
+
+/// Checks whether a path or glob targets a hidden segment (ignoring `.` and `..`).
+pub fn pattern_targets_hidden_path(raw: Option<&str>) -> bool {
+    let Some(raw_str) = raw else {
+        return false;
+    };
+    let trimmed = js_trim(raw_str);
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+        return false;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let Some(re) = HIDDEN_DOT_RE.as_ref() else {
+        return false;
+    };
+    for m in re.find_iter(&norm) {
+        let rest = norm.get(m.end()..).unwrap_or("");
+        let after_opt_dot = rest.strip_prefix('.').unwrap_or(rest);
+        match after_opt_dot.chars().next() {
+            None => {}
+            Some(c) if matches!(c, '/' | ',' | '}' | ')') || is_js_whitespace(c) => {}
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
+pub(crate) fn should_include_hidden(
+    search_root: &Path,
+    base_cwd: &Path,
+    patterns: &[Option<&str>],
+) -> bool {
+    let rel_search_root = to_posix_path(&relative_path(base_cwd, search_root));
+    if pattern_targets_hidden_path(Some(&rel_search_root)) {
+        return true;
+    }
+    patterns.iter().any(|p| pattern_targets_hidden_path(*p))
+}
+
+fn glob_targets_lockfiles(glob: &str) -> bool {
+    GLOB_LOCKFILE_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(glob))
+}
+
+fn glob_targets_minified(glob: &str) -> bool {
+    GLOB_MINIFIED_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(glob))
+}
+
+fn glob_targets_sourcemaps(glob: &str) -> bool {
+    GLOB_SOURCEMAP_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(glob))
+}
+
+pub(crate) fn glob_targets_dir(glob: &str, dir: &str) -> bool {
+    let replaced = glob.replace('\\', "/");
+    let normalized = GLOB_DOT_SLASH_RE.as_ref().map_or_else(
+        || replaced.clone(),
+        |re| re.replace_all(&replaced, "$1").into_owned(),
+    );
+    let escaped = regex::escape(dir);
+    let pat = format!(r"(?:^|[/,{{]){escaped}(?:$|[/}},])");
+    Regex::new(&pat).is_ok_and(|re| re.is_match(&normalized))
+}
+
+pub(crate) fn resolve_noise_exclude_flags(
+    positive_glob: Option<&str>,
+    type_globs: Option<&[String]>,
+) -> NoiseExcludeFlags {
+    let targeted = |pred: fn(&str) -> bool| -> bool {
+        positive_glob.is_some_and(pred) || type_globs.is_some_and(|gs| gs.iter().any(|g| pred(g)))
+    };
+    NoiseExcludeFlags {
+        exclude_lockfiles: !targeted(glob_targets_lockfiles),
+        exclude_minified: !targeted(glob_targets_minified),
+        exclude_sourcemaps: !targeted(glob_targets_sourcemaps),
+    }
+}
+
+pub(crate) fn is_noise_excluded_basename(basename: &str, flags: NoiseExcludeFlags) -> bool {
+    if !flags.exclude_lockfiles && !flags.exclude_minified && !flags.exclude_sourcemaps {
+        return false;
+    }
+    let lower = basename.to_ascii_lowercase();
+    if flags.exclude_lockfiles && DEFAULT_LOCKFILE_LOWER_SET.contains(&lower) {
+        return true;
+    }
+    if flags.exclude_minified
+        && DEFAULT_MINIFIED_LOWER_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    {
+        return true;
+    }
+    if flags.exclude_sourcemaps
+        && std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("map"))
+    {
+        return true;
+    }
+    false
+}
+
+fn split_lines_like_js(content: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let bytes = content.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if i > start && bytes.get(i - 1).copied() == Some(b'\r') {
+                i - 1
+            } else {
+                i
+            };
+            lines.push(content.get(start..end).unwrap_or("").to_string());
+            start = i + 1;
+        }
+    }
+    lines.push(content.get(start..).unwrap_or("").to_string());
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut previous_end: Option<usize> = None;
+    let bytes = content.as_bytes();
+    for m in regex.find_iter(content) {
+        let start = m.start();
+        let end = m.end();
+        if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
+            break;
+        }
+        if start == end {
+            let adj_prev = previous_end == Some(start);
+            let between_crlf = start > 0
+                && bytes.get(start - 1).copied() == Some(b'\r')
+                && bytes.get(start).copied() == Some(b'\n');
+            if adj_prev || between_crlf {
+                continue;
+            }
+        }
+        previous_end = Some(end);
+        spans.push((start, end));
+    }
+    spans
+}
+
+fn multiline_match_lines(content: &str, regex: &Regex, limit: usize) -> Vec<MatchedLineInfo> {
+    let mut results: Vec<MatchedLineInfo> = Vec::new();
+    let bytes = content.as_bytes();
+    let mut line = 0usize;
+    let mut line_start = 0usize;
+    let mut next_break = memchr::memchr(b'\n', bytes);
+
+    for (start, raw_end) in multiline_match_spans(content, regex) {
+        let end = if raw_end > start { raw_end - 1 } else { start };
+        while let Some(nb) = next_break {
+            if nb >= start {
+                break;
+            }
+            line += 1;
+            line_start = nb + 1;
+            next_break = memchr::memchr(b'\n', bytes.get(line_start..).unwrap_or(&[]))
+                .map(|off| line_start + off);
+        }
+        loop {
+            if results.last().is_none_or(|r| r.line_index != line) {
+                let raw_line_end = next_break.unwrap_or(content.len());
+                let line_end = if raw_line_end > line_start
+                    && bytes.get(raw_line_end - 1).copied() == Some(b'\r')
+                {
+                    raw_line_end - 1
+                } else {
+                    raw_line_end
+                };
+                let line_str = content.get(line_start..line_end).unwrap_or("");
+                let ms_bytes = start.saturating_sub(line_start).min(line_str.len());
+                let match_end_bytes = raw_end
+                    .saturating_sub(line_start)
+                    .max(ms_bytes)
+                    .min(line_str.len());
+                let match_start = utf16_len(line_str.get(..ms_bytes).unwrap_or(""));
+                let match_end = utf16_len(line_str.get(..match_end_bytes).unwrap_or(""));
+                results.push(MatchedLineInfo {
+                    line_index: line,
+                    match_start: Some(match_start),
+                    match_end: Some(match_end),
+                });
+            }
+            if results.len() >= limit {
+                return results;
+            }
+            let Some(nb) = next_break else {
+                break;
+            };
+            if nb >= end {
+                break;
+            }
+            line += 1;
+            line_start = nb + 1;
+            next_break = memchr::memchr(b'\n', bytes.get(line_start..).unwrap_or(&[]))
+                .map(|off| line_start + off);
+        }
+    }
+    results
+}
+
+fn build_file_matches(
+    rel_file: String,
+    all_lines: &[String],
+    kept_matches: &[MatchedLineInfo],
+    context_lines: usize,
+    encoding: TextFileEncoding,
+) -> FileMatches {
+    let mut line_map: BTreeMap<usize, SearchLine> = BTreeMap::new();
+    for m in kept_matches {
+        let m_idx = m.line_index;
+        let from = m_idx.saturating_sub(context_lines);
+        let to = (m_idx + context_lines).min(all_lines.len().saturating_sub(1));
+        for j in from..=to {
+            let ln = j + 1;
+            let text = all_lines.get(j).cloned().unwrap_or_default();
+            if j == m_idx {
+                let already_match = line_map.get(&ln).is_some_and(|prev| prev.is_match);
+                if !already_match {
+                    line_map.insert(
+                        ln,
+                        SearchLine {
+                            line_number: ln,
+                            text,
+                            is_match: true,
+                            match_start: m.match_start,
+                            match_end: m.match_end,
+                        },
+                    );
+                }
+            } else {
+                line_map.entry(ln).or_insert(SearchLine {
+                    line_number: ln,
+                    text,
+                    is_match: false,
+                    match_start: None,
+                    match_end: None,
+                });
+            }
+        }
+    }
+    FileMatches {
+        file: rel_file,
+        lines: line_map.into_values().collect(),
+        count: None,
+        encoding: if encoding == TextFileEncoding::Gb18030 {
+            Some(encoding)
+        } else {
+            None
+        },
+    }
+}
+
+fn compile_search_regex(
+    query_type: SearchQueryType,
+    pattern: &str,
+    case_sensitive: bool,
+    multiline: bool,
+) -> Result<(Regex, String), String> {
+    let build = |pat: &str| -> Result<Regex, regex::Error> {
+        RegexBuilder::new(pat)
+            .case_insensitive(!case_sensitive)
+            .multi_line(multiline)
+            .dot_matches_new_line(multiline)
+            .crlf(multiline)
+            .build()
+    };
+    if query_type == SearchQueryType::Text {
+        let escaped = regex::escape(pattern);
+        let re = build(&escaped).map_err(|e| format!("Invalid regex '{pattern}': {e}"))?;
+        return Ok((re, escaped));
+    }
+    match build(pattern) {
+        Ok(re) => Ok((re, pattern.to_string())),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg
+                .to_ascii_lowercase()
+                .contains("unrecognized escape sequence")
+            {
+                let analysis = analyze_rg_identity_escapes(pattern);
+                if analysis.sanitized != pattern
+                    && let Ok(re) = build(&analysis.sanitized)
+                {
+                    return Ok((re, analysis.sanitized));
+                }
+            }
+            Err(format!("Invalid regex '{pattern}': {err}"))
+        }
+    }
+}
+
+struct ScannedFile {
+    rel_file: String,
+    lines: Vec<String>,
+    matched_lines: Vec<MatchedLineInfo>,
+    count: usize,
+    file_truncated: bool,
+    encoding: TextFileEncoding,
+}
+
+#[derive(Clone)]
+struct ScanPlan {
+    regex: Regex,
+    whole_file_regex: Option<Regex>,
+    regex_has_dollar: bool,
+    literal_bytes: Option<Vec<u8>>,
+    pattern_is_ascii: bool,
+    can_text_ci_precheck: bool,
+    multiline: bool,
+    output_mode: OutputMode,
+    max_results: usize,
+    per_file_cap: usize,
+}
+
+fn scan_single_file(
+    abs_file: &Path,
+    rel_file: String,
+    plan: &ScanPlan,
+) -> Result<Option<ScannedFile>, bool> {
+    let meta = match std::fs::metadata(abs_file) {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(err.kind() == std::io::ErrorKind::PermissionDenied);
+        }
+    };
+    if meta.len() > MAX_CONTENT_FILE_BYTES {
+        return Ok(None);
+    }
+    let buf = match std::fs::read(abs_file) {
+        Ok(b) => b,
+        Err(err) => {
+            return Err(err.kind() == std::io::ErrorKind::PermissionDenied);
+        }
+    };
+    if is_likely_binary(&buf) {
+        return Ok(None);
+    }
+    if let Some(needle) = &plan.literal_bytes
+        && memmem::find(&buf, needle).is_none()
+        && (plan.pattern_is_ascii || std::str::from_utf8(&buf).is_ok())
+    {
+        return Ok(None);
+    }
+
+    let label = abs_file.display().to_string();
+    let Ok(decoded) = decode_text_buffer(
+        &buf,
+        &DecodeTextBufferOptions {
+            decode_utf16: false,
+            allow_legacy_encoding: true,
+            file_path: Some(&label),
+        },
+    ) else {
+        return Ok(None);
+    };
+    let content = &decoded.content;
+    if plan.can_text_ci_precheck && !plan.regex.is_match(content) {
+        return Ok(None);
+    }
+    if let Some(wfr) = &plan.whole_file_regex
+        && (!plan.regex_has_dollar || memchr::memchr(b'\r', &buf).is_none())
+        && !wfr.is_match(content)
+    {
+        return Ok(None);
+    }
+
+    let summary = matches!(
+        plan.output_mode,
+        OutputMode::Count | OutputMode::FilesWithMatches
+    );
+    let mut lines: Vec<String> = Vec::new();
+    let mut matched_lines: Vec<MatchedLineInfo> = Vec::new();
+    let mut count = 0usize;
+    let mut file_truncated = false;
+
+    if plan.multiline && summary {
+        for _ in multiline_match_spans(content, &plan.regex) {
+            count += 1;
+            if plan.output_mode == OutputMode::FilesWithMatches {
+                break;
+            }
+        }
+    } else if plan.multiline {
+        matched_lines = multiline_match_lines(content, &plan.regex, plan.max_results + 1);
+        count = matched_lines.len();
+        if count > 0 {
+            lines = split_lines_like_js(content);
+        }
+    } else {
+        lines = split_lines_like_js(content);
+        let finder = plan.literal_bytes.as_deref().map(memmem::Finder::new);
+        for (idx, line) in lines.iter().enumerate() {
+            let hit: Option<(usize, usize)> = if let Some(ref f) = finder {
+                f.find(line.as_bytes()).map(|start| {
+                    let end = start + f.needle().len();
+                    (start, end)
+                })
+            } else if summary {
+                plan.regex.is_match(line).then_some((0, 0))
+            } else {
+                plan.regex.find(line).map(|m| (m.start(), m.end()))
+            };
+            if let Some((start_b, end_b)) = hit {
+                if !summary && matched_lines.len() >= plan.per_file_cap {
+                    file_truncated = true;
+                    break;
+                }
+                let (ms, me) = if summary {
+                    (Some(0), Some(0))
+                } else {
+                    (
+                        Some(utf16_len(line.get(..start_b).unwrap_or(""))),
+                        Some(utf16_len(line.get(..end_b).unwrap_or(""))),
+                    )
+                };
+                matched_lines.push(MatchedLineInfo {
+                    line_index: idx,
+                    match_start: ms,
+                    match_end: me,
+                });
+                if plan.output_mode == OutputMode::FilesWithMatches {
+                    break;
+                }
+            }
+        }
+        count = matched_lines.len();
+    }
+
+    if count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ScannedFile {
+        rel_file,
+        lines: if summary { Vec::new() } else { lines },
+        matched_lines,
+        count,
+        file_truncated,
+        encoding: decoded.encoding,
+    }))
+}
+
+pub(crate) async fn run_content_search_in_process(
+    query: &SearchQuery,
+    search_root: &Path,
+    base_cwd: &Path,
+    budget: &QueryBudgetContext,
+) -> Result<ContentSearchResult, String> {
+    let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
+    let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
+    let case_sensitive = query.case_sensitive != Some(false);
+    let multiline = query.multiline == Some(true);
+    let (regex, compiled_source) =
+        compile_search_regex(query.query_type, &query.pattern, case_sensitive, multiline)?;
+
+    let summary = matches!(
+        query.output_mode,
+        OutputMode::Count | OutputMode::FilesWithMatches
+    );
+    let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
+    let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
+    let glob_negated = query.glob.as_deref().is_some_and(|g| g.starts_with('!'));
+    let raw_glob = query
+        .glob
+        .as_deref()
+        .map(|g| g.strip_prefix('!').unwrap_or(g));
+    let glob_regex = match raw_glob {
+        Some(g) => Some(glob_to_regex(g)?),
+        None => None,
+    };
+    let positive_glob = if glob_negated { None } else { raw_glob };
+    let noise_flags = resolve_noise_exclude_flags(positive_glob, type_globs.as_deref());
+    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+
+    let glob_matches_file = Arc::new(
+        move |rel_posix: &str, is_single_file_target: bool| -> bool {
+            if !matches_type.matches_rel(rel_posix) {
+                return false;
+            }
+            if !is_single_file_target {
+                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+                if is_noise_excluded_basename(base, noise_flags) {
+                    return false;
+                }
+            }
+            let Some(ref re) = glob_regex else {
+                return true;
+            };
+            let mut matched = re.is_match(rel_posix);
+            if !matched && !raw_glob_has_slash {
+                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+                matched = re.is_match(base);
+            }
+            if glob_negated { !matched } else { matched }
+        },
+    );
+
+    let stat = tokio::fs::metadata(search_root)
+        .await
+        .map_err(|e| format!("Cannot access path '{}': {e}", search_root.display()))?;
+    let is_file_target = stat.is_file();
+    let per_file_cap = if is_file_target {
+        max_results
+    } else {
+        max_results.min(50)
+    };
+
+    let mut discovery_truncated = false;
+    let mut discovery_budget_exceeded = false;
+    let mut permission_denied_count = 0usize;
+
+    let target_files: Vec<(PathBuf, String)> = if is_file_target {
+        let rel = relative_file(base_cwd, search_root);
+        if glob_matches_file(&rel, true) {
+            vec![(search_root.to_path_buf(), rel)]
+        } else {
+            Vec::new()
+        }
+    } else {
+        let include_hidden = should_include_hidden(search_root, base_cwd, &[query.glob.as_deref()]);
+        let ignore_dirs: Option<HashSet<String>> = positive_glob.and_then(|pg| {
+            let targeted: Vec<&str> = DEFAULT_IGNORE_DIR_LIST
+                .iter()
+                .copied()
+                .filter(|dir| glob_targets_dir(pg, dir))
+                .collect();
+            if targeted.is_empty() {
+                None
+            } else {
+                let mut set: HashSet<String> = DEFAULT_IGNORE_DIR_LIST
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                for dir in targeted {
+                    set.remove(dir);
+                }
+                Some(set)
+            }
+        });
+        let walk_remaining_ms = budget.effective_walk_timeout_ms();
+        if walk_remaining_ms == 0 {
+            return Ok(ContentSearchResult {
+                files: Vec::new(),
+                total_matches: 0,
+                truncated: true,
+                budget_exceeded: true,
+                permission_denied: false,
+            });
+        }
+        let root_rel = to_posix_path(&relative_path(base_cwd, search_root));
+        let use_fast_prefix = root_rel.is_empty()
+            || (!root_rel.starts_with("..") && !Path::new(&root_rel).is_absolute());
+        let glob_prefix = if use_fast_prefix && !root_rel.is_empty() && raw_glob_has_slash {
+            format!("{root_rel}/")
+        } else {
+            String::new()
+        };
+        let has_positive_glob = positive_glob.is_some();
+        let root_owned = search_root.to_path_buf();
+        let cwd_owned = base_cwd.to_path_buf();
+        let dir_cache = budget.dir_cache.clone();
+        let ignore_cache = budget.ignore_cache.clone();
+        let max_dirs = budget.walk_max_dirs;
+        let gmf = Arc::clone(&glob_matches_file);
+
+        let walked = tokio::task::spawn_blocking(move || {
+            let filter = move |rel_posix: &str| -> bool {
+                if glob_prefix.is_empty() {
+                    gmf(rel_posix, false)
+                } else {
+                    gmf(&format!("{glob_prefix}{rel_posix}"), false)
+                }
+            };
+            walk_files_sync(
+                &root_owned,
+                &WalkOptions {
+                    max_files: 8000,
+                    include_hidden,
+                    ignore_dirs: ignore_dirs.as_ref(),
+                    file_filter: Some(&filter),
+                    file_filter_overrides_ignore: has_positive_glob,
+                    require_git_for_gitignore: true,
+                    timeout_ms: Some(walk_remaining_ms),
+                    max_dirs: Some(max_dirs),
+                    dir_cache: dir_cache.as_deref(),
+                    respect_gitignore: true,
+                    ignore_cache: ignore_cache.as_deref(),
+                    ignore_boundary_root: Some(&cwd_owned),
+                    ..WalkOptions::default()
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("content walk task failed: {e}"))?;
+
+        discovery_truncated = walked.truncated;
+        if walked.timed_out || walked.dirs_truncated {
+            discovery_budget_exceeded = true;
+        }
+        permission_denied_count += walked.permission_denied_count;
+
+        let mut list: Vec<(PathBuf, String)> = walked
+            .files
+            .into_iter()
+            .map(|rel| {
+                let abs = search_root.join(&rel);
+                let display_rel = if use_fast_prefix {
+                    if root_rel.is_empty() {
+                        rel
+                    } else {
+                        format!("{root_rel}/{rel}")
+                    }
+                } else {
+                    relative_file(base_cwd, &abs)
+                };
+                (abs, display_rel)
+            })
+            .collect();
+        list.sort_by(|a, b| cmp_utf16(&a.1, &b.1));
+        list
+    };
+
+    let can_buf_precheck = query.query_type == SearchQueryType::Text
+        && case_sensitive
+        && !multiline
+        && !query.pattern.is_empty()
+        && !query.pattern.contains('\u{FFFD}');
+    let literal_bytes = can_buf_precheck.then(|| query.pattern.as_bytes().to_vec());
+    let pattern_is_ascii = query.pattern.is_ascii();
+    let can_text_ci_precheck = query.query_type == SearchQueryType::Text
+        && !case_sensitive
+        && !multiline
+        && !query.pattern.is_empty();
+    let regex_has_dollar =
+        query.query_type == SearchQueryType::Regex && query.pattern.contains('$');
+    let regex_unsafe = query.query_type == SearchQueryType::Regex
+        && REGEX_UNSAFE_WHOLE_FILE_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&query.pattern));
+    let whole_file_regex =
+        if query.query_type == SearchQueryType::Regex && !multiline && !regex_unsafe {
+            RegexBuilder::new(&compiled_source)
+                .case_insensitive(!case_sensitive)
+                .multi_line(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+
+    let plan = Arc::new(ScanPlan {
+        regex,
+        whole_file_regex,
+        regex_has_dollar,
+        literal_bytes,
+        pattern_is_ascii,
+        can_text_ci_precheck,
+        multiline,
+        output_mode: query.output_mode,
+        max_results,
+        per_file_cap,
+    });
+
+    let mut files: Vec<FileMatches> = Vec::new();
+    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut any_file_truncated = false;
+    let mut scan_timed_out = false;
+
+    for chunk in target_files.chunks(16) {
+        if truncated {
+            break;
+        }
+        if Instant::now() >= budget.call_deadline {
+            scan_timed_out = true;
+            truncated = true;
+            break;
+        }
+        let batch: Vec<(PathBuf, String)> = chunk.to_vec();
+        let plan_clone = Arc::clone(&plan);
+        let batch_results = tokio::task::spawn_blocking(move || {
+            batch
+                .into_iter()
+                .map(|(abs, rel)| scan_single_file(&abs, rel, &plan_clone))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| format!("content scan batch failed: {e}"))?;
+
+        for res in batch_results {
+            let item = match res {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(is_perm) => {
+                    if is_perm {
+                        permission_denied_count += 1;
+                    }
+                    continue;
+                }
+            };
+            if summary {
+                if files.len() == max_results {
+                    truncated = true;
+                    break;
+                }
+                files.push(FileMatches {
+                    file: item.rel_file,
+                    lines: Vec::new(),
+                    count: Some(item.count),
+                    encoding: if item.encoding == TextFileEncoding::Gb18030 {
+                        Some(item.encoding)
+                    } else {
+                        None
+                    },
+                });
+                continue;
+            }
+            if item.file_truncated {
+                any_file_truncated = true;
+            }
+            if total_matches + item.matched_lines.len() > max_results {
+                let remaining = max_results.saturating_sub(total_matches);
+                if remaining > 0 {
+                    let kept = item.matched_lines.get(..remaining).unwrap_or(&[]);
+                    files.push(build_file_matches(
+                        item.rel_file,
+                        &item.lines,
+                        kept,
+                        context_lines,
+                        item.encoding,
+                    ));
+                    total_matches += kept.len();
+                }
+                truncated = true;
+                break;
+            }
+            total_matches += item.matched_lines.len();
+            files.push(build_file_matches(
+                item.rel_file,
+                &item.lines,
+                &item.matched_lines,
+                context_lines,
+                item.encoding,
+            ));
+        }
+    }
+
+    Ok(ContentSearchResult {
+        files,
+        total_matches,
+        truncated: truncated || any_file_truncated || discovery_truncated,
+        budget_exceeded: discovery_budget_exceeded || scan_timed_out,
+        permission_denied: permission_denied_count > 0,
+    })
+}
