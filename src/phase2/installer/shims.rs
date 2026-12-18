@@ -16,13 +16,33 @@ use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 /// or delete an unrelated user script.
 pub const WINDOWS_SHIM_MARKER: &str = "@rem agy-fast-managed-shim";
 
+/// Marker comment embedded in managed Windows PowerShell `.ps1` companion shims.
+pub const WINDOWS_PS1_SHIM_MARKER: &str = "# agy-fast-managed-shim";
+const WINDOWS_PS1_TARGET_PREFIX: &str = "# agy-fast-target:";
+
 const MAX_SHIM_FILE_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShimKind {
+    UnixSymlink,
+    WindowsCmd,
+    WindowsPs1,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ShimSpec {
     logical_name: &'static str,
     file_name: &'static str,
     invoke_as_installer: bool,
+    kind: ShimKind,
+}
+
+/// Result of probing whether Windows PowerShell `ExecutionPolicy` permits `.ps1` shims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ps1PolicyProbe {
+    pub allowed: bool,
+    pub policy: String,
+    pub source: &'static str,
 }
 
 const SHIM_SPECS: &[ShimSpec] = if cfg!(windows) {
@@ -31,11 +51,13 @@ const SHIM_SPECS: &[ShimSpec] = if cfg!(windows) {
             logical_name: "agy-fast-mcp",
             file_name: "agy-fast-mcp.cmd",
             invoke_as_installer: false,
+            kind: ShimKind::WindowsCmd,
         },
         ShimSpec {
             logical_name: PLUGIN_NAME,
             file_name: "agy-fast.cmd",
             invoke_as_installer: true,
+            kind: ShimKind::WindowsCmd,
         },
     ]
 } else {
@@ -44,14 +66,31 @@ const SHIM_SPECS: &[ShimSpec] = if cfg!(windows) {
             logical_name: "agy-fast-mcp",
             file_name: "agy-fast-mcp",
             invoke_as_installer: false,
+            kind: ShimKind::UnixSymlink,
         },
         ShimSpec {
             logical_name: PLUGIN_NAME,
             file_name: "agy-fast",
             invoke_as_installer: true,
+            kind: ShimKind::UnixSymlink,
         },
     ]
 };
+
+const WINDOWS_PS1_SHIM_SPECS: &[ShimSpec] = &[
+    ShimSpec {
+        logical_name: "agy-fast-mcp",
+        file_name: "agy-fast-mcp.ps1",
+        invoke_as_installer: false,
+        kind: ShimKind::WindowsPs1,
+    },
+    ShimSpec {
+        logical_name: PLUGIN_NAME,
+        file_name: "agy-fast.ps1",
+        invoke_as_installer: true,
+        kind: ShimKind::WindowsPs1,
+    },
+];
 
 /// Resolve the target bin-shim directory from `--bin-shim-dir` or platform defaults.
 #[must_use]
@@ -161,42 +200,312 @@ pub fn render_windows_cmd_shim(
     }
 }
 
+/// Encode `raw` as an ASCII-safe PowerShell string expression so Windows PowerShell 5.1
+/// OEM codepages never mangle non-ASCII paths (e.g. CJK usernames).
+#[must_use]
+pub fn to_windows_ps1_string_expr(raw: &str) -> String {
+    if raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return format!("'{}'", raw.replace('\'', "''"));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut ascii_buf = String::new();
+    for unit in raw.encode_utf16() {
+        if (0x20..=0x7e).contains(&unit) {
+            if let Some(ch) = char::from_u32(u32::from(unit)) {
+                ascii_buf.push(ch);
+            }
+        } else {
+            if !ascii_buf.is_empty() {
+                parts.push(format!("'{}'", ascii_buf.replace('\'', "''")));
+                ascii_buf.clear();
+            }
+            parts.push(format!("[char]0x{unit:04x}"));
+        }
+    }
+    if !ascii_buf.is_empty() {
+        parts.push(format!("'{}'", ascii_buf.replace('\'', "''")));
+    }
+    if parts.is_empty() {
+        return String::from("''");
+    }
+    if !parts[0].starts_with('\'') {
+        parts.insert(0, String::from("''"));
+    }
+    format!("({})", parts.join(" + "))
+}
+
+/// Render a managed Windows PowerShell `.ps1` companion launcher for `target_bin`.
+///
+/// PowerShell executes `.ps1` directly without `cmd.exe`, preserving regex metacharacters
+/// (`|`, `&`, `^`, `%`) passed to `--cli`.
+pub fn render_windows_ps1_shim(
+    target_bin: &Path,
+    invoke_as_installer: bool,
+) -> Result<String, String> {
+    let target_str = target_bin.to_string_lossy().replace('/', "\\");
+    if target_str.contains('\r') || target_str.contains('\n') || target_str.contains('\0') {
+        return Err(format!(
+            "Unsafe character in target binary path for Windows PowerShell shim: {target_str}"
+        ));
+    }
+    let target_json = serde_json::to_string(&target_str)
+        .map_err(|e| format!("Failed to encode PowerShell shim target: {e}"))?;
+    let ps_expr = to_windows_ps1_string_expr(&target_str);
+    let restore_env = |out: &mut Vec<String>, indent: &str| {
+        if invoke_as_installer {
+            out.push(format!("{indent}if ($null -eq $__agyPrevInvokedAs) {{"));
+            out.push(format!(
+                "{indent}  Remove-Item Env:AGY_FAST_INVOKED_AS -ErrorAction SilentlyContinue"
+            ));
+            out.push(format!("{indent}}} else {{"));
+            out.push(format!(
+                "{indent}  $env:AGY_FAST_INVOKED_AS = $__agyPrevInvokedAs"
+            ));
+            out.push(format!("{indent}}}"));
+        }
+    };
+    let mut lines = vec![
+        WINDOWS_PS1_SHIM_MARKER.to_string(),
+        format!("{WINDOWS_PS1_TARGET_PREFIX} {target_json}"),
+        "begin {".to_string(),
+        format!("  $target = {ps_expr}"),
+        "  $__agyArgs = $args".to_string(),
+        "  $__agyPipe = $null".to_string(),
+        "  $__agyFailed = $false".to_string(),
+    ];
+    if invoke_as_installer {
+        lines.push("  $__agyPrevInvokedAs = $env:AGY_FAST_INVOKED_AS".to_string());
+        lines.push("  $env:AGY_FAST_INVOKED_AS = 'agy-fast'".to_string());
+    }
+    lines.push("  if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {".to_string());
+    lines.push(
+        "    [Console]::Error.WriteLine(\"agy-fast shim target not found: $target\")".to_string(),
+    );
+    lines.push("    $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "    ");
+    lines.push("    exit 127".to_string());
+    lines.push("  }".to_string());
+    lines.push("  if ($MyInvocation.ExpectingInput) {".to_string());
+    lines.push("    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)".to_string());
+    lines.push("    $global:LASTEXITCODE = $null".to_string());
+    lines.push("    try {".to_string());
+    lines.push(
+        "      $__agyPipe = { & $target @__agyArgs }.GetSteppablePipeline($MyInvocation.CommandOrigin)"
+            .to_string(),
+    );
+    lines.push("      $__agyPipe.Begin($true)".to_string());
+    lines.push("    } catch {".to_string());
+    lines.push("      [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("      $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "      ");
+    lines.push("      exit 1".to_string());
+    lines.push("    }".to_string());
+    lines.push("  }".to_string());
+    lines.push("}".to_string());
+    lines.push("process {".to_string());
+    lines.push("  if ($null -ne $__agyPipe) {".to_string());
+    lines.push("    try {".to_string());
+    lines.push("      $__agyPipe.Process($_)".to_string());
+    lines.push("    } catch {".to_string());
+    lines.push("      [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("      $__agyFailed = $true".to_string());
+    restore_env(&mut lines, "      ");
+    lines.push("      exit 1".to_string());
+    lines.push("    }".to_string());
+    lines.push("  }".to_string());
+    lines.push("}".to_string());
+    lines.push("end {".to_string());
+    lines.push("  try {".to_string());
+    lines.push("    if ($null -ne $__agyPipe) {".to_string());
+    lines.push("      $__agyPipe.End()".to_string());
+    lines.push("    } else {".to_string());
+    lines.push("      $global:LASTEXITCODE = $null".to_string());
+    lines.push("      & $target @__agyArgs".to_string());
+    lines.push("    }".to_string());
+    lines.push("  } catch {".to_string());
+    lines.push("    [Console]::Error.WriteLine($_.Exception.Message)".to_string());
+    lines.push("    $__agyFailed = $true".to_string());
+    lines.push("  } finally {".to_string());
+    restore_env(&mut lines, "    ");
+    lines.push("  }".to_string());
+    lines.push("  if ($__agyFailed) { exit 1 }".to_string());
+    lines.push("  if ($null -eq $LASTEXITCODE) {".to_string());
+    lines.push("    if (-not $?) { exit 1 }".to_string());
+    lines.push("    exit 0".to_string());
+    lines.push("  }".to_string());
+    lines.push("  exit $LASTEXITCODE".to_string());
+    lines.push("}".to_string());
+    lines.push(String::new());
+    Ok(lines.join("\r\n"))
+}
+
+/// Extract the target binary path from a managed Windows PowerShell `.ps1` shim.
+#[must_use]
+pub fn extract_windows_ps1_shim_target(txt: &str) -> Option<PathBuf> {
+    let mut has_marker = false;
+    let mut target: Option<PathBuf> = None;
+    for raw_line in txt.lines() {
+        let line = raw_line.trim();
+        if line == WINDOWS_PS1_SHIM_MARKER {
+            has_marker = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(WINDOWS_PS1_TARGET_PREFIX) {
+            let trimmed = rest.trim();
+            if let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+                && !parsed.is_empty()
+            {
+                target = Some(PathBuf::from(parsed));
+            }
+        }
+    }
+    if has_marker { target } else { None }
+}
+
+/// Returns `true` when a PowerShell `ExecutionPolicy` permits running unsigned local `.ps1` shims.
+#[must_use]
+pub fn is_powershell_execution_policy_permissive(policy: &str) -> bool {
+    matches!(
+        policy.trim().to_ascii_lowercase().as_str(),
+        "remotesigned" | "unrestricted" | "bypass"
+    )
+}
+
+/// Probe whether Windows PowerShell `ExecutionPolicy` allows companion `.ps1` bin shims.
+#[must_use]
+pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> Ps1PolicyProbe {
+    let raw_override = env_override
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AGY_FAST_BIN_SHIM_PS1").ok())
+        .unwrap_or_default();
+    match raw_override.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => {
+            return Ps1PolicyProbe {
+                allowed: true,
+                policy: String::from("env-override"),
+                source: "env",
+            };
+        }
+        "0" | "false" | "off" => {
+            return Ps1PolicyProbe {
+                allowed: false,
+                policy: String::from("env-disabled"),
+                source: "env",
+            };
+        }
+        _ => {}
+    }
+    #[cfg(not(windows))]
+    {
+        Ps1PolicyProbe {
+            allowed: false,
+            policy: String::from("non-windows"),
+            source: "platform",
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| String::from("C:\\Windows"));
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let ps_exe = if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from("powershell.exe")
+        };
+        let out = Command::new(ps_exe)
+            .args(["-NoProfile", "-Command", "Get-ExecutionPolicy"])
+            .env_remove("PSExecutionPolicyPreference")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        if let Ok(output) = out
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let policy = stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_string();
+            return Ps1PolicyProbe {
+                allowed: is_powershell_execution_policy_permissive(&policy),
+                policy: if policy.is_empty() {
+                    String::from("unknown")
+                } else {
+                    policy
+                },
+                source: "probe",
+            };
+        }
+        Ps1PolicyProbe {
+            allowed: false,
+            policy: String::from("unknown"),
+            source: "probe-error",
+        }
+    }
+}
+
+fn extract_managed_windows_target(shim_path: &Path, kind: ShimKind) -> Option<PathBuf> {
+    let txt = read_windows_shim_text(shim_path)?;
+    match kind {
+        ShimKind::WindowsCmd => extract_windows_shim_target(&txt),
+        ShimKind::WindowsPs1 => extract_windows_ps1_shim_target(&txt),
+        ShimKind::UnixSymlink => None,
+    }
+}
+
 fn validate_shim_destination(
     shim_path: &Path,
+    kind: ShimKind,
     target_bin: &Path,
     plugin_dir: &Path,
 ) -> Result<(), String> {
     let Some(st) = lstat_safe(shim_path) else {
         return Ok(());
     };
-    if cfg!(windows) {
-        if st.is_dir() || st.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to overwrite non-regular entry at {}",
-                shim_path.display()
-            ));
+    match kind {
+        ShimKind::WindowsCmd | ShimKind::WindowsPs1 => {
+            if st.is_dir() || st.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular entry at {}",
+                    shim_path.display()
+                ));
+            }
+            let owned = extract_managed_windows_target(shim_path, kind)
+                .is_some_and(|t| is_owned_target_path(&t, target_bin, plugin_dir));
+            if !owned {
+                return Err(format!(
+                    "Refusing to overwrite unmanaged or foreign-installation file at {}.",
+                    shim_path.display()
+                ));
+            }
         }
-        let owned = read_windows_shim_text(shim_path)
-            .and_then(|txt| extract_windows_shim_target(&txt))
-            .is_some_and(|t| is_owned_target_path(&t, target_bin, plugin_dir));
-        if !owned {
-            return Err(format!(
-                "Refusing to overwrite unmanaged or foreign-installation file at {}.",
-                shim_path.display()
-            ));
-        }
-    } else {
-        if !st.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to overwrite existing non-symlink file at {}.",
-                shim_path.display()
-            ));
-        }
-        if !is_managed_unix_symlink(shim_path, target_bin, plugin_dir) {
-            return Err(format!(
-                "Refusing to overwrite unrelated or foreign-installation symlink at {}.",
-                shim_path.display()
-            ));
+        ShimKind::UnixSymlink => {
+            if !st.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite existing non-symlink file at {}.",
+                    shim_path.display()
+                ));
+            }
+            if !is_managed_unix_symlink(shim_path, target_bin, plugin_dir) {
+                return Err(format!(
+                    "Refusing to overwrite unrelated or foreign-installation symlink at {}.",
+                    shim_path.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -224,19 +533,37 @@ pub fn sync_bin_shims(
         ));
     }
 
-    // Preflight both destinations and render all payloads before modifying PATH.
+    let ps1_policy = if cfg!(windows) {
+        probe_windows_powershell_execution_policy(None)
+    } else {
+        Ps1PolicyProbe {
+            allowed: false,
+            policy: String::from("non-windows"),
+            source: "platform",
+        }
+    };
+
+    let mut active_specs: Vec<&ShimSpec> = SHIM_SPECS.iter().collect();
+    if cfg!(windows) && ps1_policy.allowed {
+        active_specs.extend(WINDOWS_PS1_SHIM_SPECS.iter());
+    }
+
+    // Preflight all destinations and render all payloads before modifying PATH.
     let mut planned: Vec<(&ShimSpec, PathBuf, Option<String>)> =
-        Vec::with_capacity(SHIM_SPECS.len());
-    for spec in SHIM_SPECS {
+        Vec::with_capacity(active_specs.len());
+    for spec in active_specs {
         let shim_path = shim_dir.join(spec.file_name);
-        validate_shim_destination(&shim_path, &target_bin, plugin_dir)?;
-        let body = if cfg!(windows) {
-            Some(render_windows_cmd_shim(
+        validate_shim_destination(&shim_path, spec.kind, &target_bin, plugin_dir)?;
+        let body = match spec.kind {
+            ShimKind::WindowsCmd => Some(render_windows_cmd_shim(
                 &target_bin,
                 spec.invoke_as_installer,
-            )?)
-        } else {
-            None
+            )?),
+            ShimKind::WindowsPs1 => Some(render_windows_ps1_shim(
+                &target_bin,
+                spec.invoke_as_installer,
+            )?),
+            ShimKind::UnixSymlink => None,
         };
         planned.push((spec, shim_path, body));
     }
@@ -244,38 +571,62 @@ pub fn sync_bin_shims(
     let mut installed = Vec::with_capacity(planned.len());
     for (spec, shim_path, body) in planned {
         // Re-check destination ownership at write time.
-        validate_shim_destination(&shim_path, &target_bin, plugin_dir)?;
-        if cfg!(windows) {
-            let body_str = body.ok_or_else(|| {
-                format!("Missing rendered Windows shim body for {}", spec.file_name)
-            })?;
-            write_file_atomically(&shim_path, &body_str, None)?;
-        } else {
-            #[cfg(unix)]
-            {
-                let tmp_link = shim_dir.join(format!(
-                    ".{}.agy-shim-{}",
-                    spec.file_name,
-                    crate::utils::fs_utils::random_hex_bytes(8)
-                ));
-                let _ = fs::remove_file(&tmp_link);
-                std::os::unix::fs::symlink(&target_bin, &tmp_link).map_err(|e| {
-                    format!(
-                        "Failed to create symlink {} -> {}: {e}",
-                        tmp_link.display(),
-                        target_bin.display()
-                    )
+        validate_shim_destination(&shim_path, spec.kind, &target_bin, plugin_dir)?;
+        match spec.kind {
+            ShimKind::WindowsCmd | ShimKind::WindowsPs1 => {
+                let body_str = body.ok_or_else(|| {
+                    format!("Missing rendered Windows shim body for {}", spec.file_name)
                 })?;
-                if let Err(e) = fs::rename(&tmp_link, &shim_path) {
-                    let _ = fs::remove_file(&tmp_link);
-                    return Err(format!(
-                        "Failed to place bin shim {}: {e}",
-                        shim_path.display()
+                write_file_atomically(&shim_path, &body_str, None)?;
+            }
+            ShimKind::UnixSymlink => {
+                #[cfg(unix)]
+                {
+                    let tmp_link = shim_dir.join(format!(
+                        ".{}.agy-shim-{}",
+                        spec.file_name,
+                        crate::utils::fs_utils::random_hex_bytes(8)
                     ));
+                    let _ = fs::remove_file(&tmp_link);
+                    std::os::unix::fs::symlink(&target_bin, &tmp_link).map_err(|e| {
+                        format!(
+                            "Failed to create symlink {} -> {}: {e}",
+                            tmp_link.display(),
+                            target_bin.display()
+                        )
+                    })?;
+                    if let Err(e) = fs::rename(&tmp_link, &shim_path) {
+                        let _ = fs::remove_file(&tmp_link);
+                        return Err(format!(
+                            "Failed to place bin shim {}: {e}",
+                            shim_path.display()
+                        ));
+                    }
                 }
             }
         }
         installed.push(shim_path);
+    }
+
+    if cfg!(windows) && !ps1_policy.allowed {
+        for spec in WINDOWS_PS1_SHIM_SPECS {
+            let ps1_path = shim_dir.join(spec.file_name);
+            if is_shim_owned_by_install(&ps1_path, shim_dir, spec.kind, &target_bin, plugin_dir)
+                && let Err(err) = fs::remove_file(&ps1_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "Failed to remove disabled PowerShell shim {}: {err}",
+                    ps1_path.display()
+                ));
+            }
+        }
+        if !quiet && ps1_policy.source != "env" {
+            println!(
+                "Note: skipped PowerShell .ps1 shim(s) because ExecutionPolicy is {} (run 'Set-ExecutionPolicy RemoteSigned -Scope CurrentUser' to enable).",
+                ps1_policy.policy
+            );
+        }
     }
 
     if !quiet {
@@ -307,16 +658,26 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
     let expected_bin = native_binary_path(plugin_dir);
     let expected_cmp = canonicalize_entry_compare_path(&expected_bin);
 
-    let mut out = Vec::with_capacity(SHIM_SPECS.len());
-    for spec in SHIM_SPECS {
+    let mut specs_to_inspect: Vec<&ShimSpec> = SHIM_SPECS.iter().collect();
+    if cfg!(windows) {
+        let ps1_allowed = probe_windows_powershell_execution_policy(None).allowed;
+        for spec in WINDOWS_PS1_SHIM_SPECS {
+            if ps1_allowed || lstat_safe(&shim_dir.join(spec.file_name)).is_some() {
+                specs_to_inspect.push(spec);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(specs_to_inspect.len());
+    for spec in specs_to_inspect {
         let shim_path = shim_dir.join(spec.file_name);
         let (status, target) = match lstat_safe(&shim_path) {
             None => ("missing", None),
-            Some(st) if cfg!(windows) => {
+            Some(st) if matches!(spec.kind, ShimKind::WindowsCmd | ShimKind::WindowsPs1) => {
                 if !st.is_file() || st.file_type().is_symlink() {
                     ("unmanaged", None)
                 } else if let Some(parsed_target) =
-                    read_windows_shim_text(&shim_path).and_then(|t| extract_windows_shim_target(&t))
+                    extract_managed_windows_target(&shim_path, spec.kind)
                 {
                     let target_str = parsed_target.to_string_lossy().into_owned();
                     let exact_match = canonicalize_entry_compare_path(&parsed_target)
@@ -385,29 +746,40 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
 fn is_shim_owned_by_install(
     shim_path: &Path,
     shim_dir: &Path,
+    kind: ShimKind,
     expected_bin: &Path,
     plugin_dir: &Path,
 ) -> bool {
     let Some(st) = lstat_safe(shim_path) else {
         return false;
     };
-    if cfg!(windows) {
-        st.is_file()
-            && !st.file_type().is_symlink()
-            && read_windows_shim_text(shim_path)
-                .and_then(|txt| extract_windows_shim_target(&txt))
-                .is_some_and(|target| is_owned_target_path(&target, expected_bin, plugin_dir))
-    } else {
-        st.file_type().is_symlink()
-            && fs::read_link(shim_path).is_ok_and(|raw_target| {
-                let resolved = if raw_target.is_absolute() {
-                    raw_target
-                } else {
-                    shim_dir.join(&raw_target)
-                };
-                is_owned_target_path(&resolved, expected_bin, plugin_dir)
-            })
+    match kind {
+        ShimKind::WindowsCmd | ShimKind::WindowsPs1 => {
+            st.is_file()
+                && !st.file_type().is_symlink()
+                && extract_managed_windows_target(shim_path, kind)
+                    .is_some_and(|target| is_owned_target_path(&target, expected_bin, plugin_dir))
+        }
+        ShimKind::UnixSymlink => {
+            st.file_type().is_symlink()
+                && fs::read_link(shim_path).is_ok_and(|raw_target| {
+                    let resolved = if raw_target.is_absolute() {
+                        raw_target
+                    } else {
+                        shim_dir.join(&raw_target)
+                    };
+                    is_owned_target_path(&resolved, expected_bin, plugin_dir)
+                })
+        }
     }
+}
+
+fn all_removable_specs() -> Vec<&'static ShimSpec> {
+    let mut specs: Vec<&ShimSpec> = SHIM_SPECS.iter().collect();
+    if cfg!(windows) {
+        specs.extend(WINDOWS_PS1_SHIM_SPECS.iter());
+    }
+    specs
 }
 
 /// Returns `true` if `shim_dir` contains at least one managed shim owned by `plugin_dir`.
@@ -415,10 +787,11 @@ fn is_shim_owned_by_install(
 pub fn has_owned_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> bool {
     let shim_dir = resolve_bin_shim_dir(explicit_dir);
     let expected_bin = native_binary_path(plugin_dir);
-    SHIM_SPECS.iter().any(|spec| {
+    all_removable_specs().into_iter().any(|spec| {
         is_shim_owned_by_install(
             &shim_dir.join(spec.file_name),
             &shim_dir,
+            spec.kind,
             &expected_bin,
             plugin_dir,
         )
@@ -435,9 +808,9 @@ pub fn remove_bin_shims(
     let expected_bin = native_binary_path(plugin_dir);
     let mut removed = Vec::new();
 
-    for spec in SHIM_SPECS {
+    for spec in all_removable_specs() {
         let shim_path = shim_dir.join(spec.file_name);
-        if !is_shim_owned_by_install(&shim_path, &shim_dir, &expected_bin, plugin_dir) {
+        if !is_shim_owned_by_install(&shim_path, &shim_dir, spec.kind, &expected_bin, plugin_dir) {
             continue;
         }
         fs::remove_file(&shim_path)

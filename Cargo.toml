@@ -80,8 +80,10 @@ overflow-checks = true
 
 [profile.dist]
 inherits = "release"
-lto = "thin"
+lto = true
+codegen-units = 1
 strip = true
+overflow-checks = false
 
 [package.metadata.dist]
 dist = true

@@ -15,10 +15,14 @@ use agy_fast::phase2::installer::mcp_config::{
 use agy_fast::phase2::installer::parse_args;
 use agy_fast::phase2::installer::rules::apply_rules_profile_to_copied_plugin_dir;
 use agy_fast::phase2::installer::shims::{
-    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims, remove_bin_shims,
-    render_windows_cmd_shim, sync_bin_shims,
+    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims,
+    probe_windows_powershell_execution_policy, remove_bin_shims, render_windows_cmd_shim,
+    sync_bin_shims,
 };
+use agy_fast::runtime::{ParsedServerCliArgs, SERVER_VERSION, parse_mcp_server_cli_args};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -76,7 +80,13 @@ fn shims_enforce_ownership_preflight_and_sibling_isolation() -> TestResult {
 
     // Install shims for plugin_a.
     let installed_a = sync_bin_shims(&plugin_a, &shim_dir, true)?;
-    assert_eq!(installed_a.len(), 2);
+    let expected_shim_count =
+        if cfg!(windows) && probe_windows_powershell_execution_policy(None).allowed {
+            4
+        } else {
+            2
+        };
+    assert_eq!(installed_a.len(), expected_shim_count);
     assert!(has_owned_bin_shims(&plugin_a, &shim_dir.to_string_lossy()));
     assert!(!has_owned_bin_shims(&plugin_b, &shim_dir.to_string_lossy()));
 
@@ -341,5 +351,253 @@ fn install_sh_from_source_dry_run_skips_cargo_build() -> TestResult {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[dry-run] Would run: cargo build"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_detects_rosetta_apple_silicon() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let mock_bin = tmp.path().join("bin");
+    fs::create_dir_all(&mock_bin)?;
+
+    let mock_uname = mock_bin.join("uname");
+    fs::write(
+        &mock_uname,
+        "#!/bin/sh\nif [ \"$1\" = \"-s\" ]; then echo Darwin; elif [ \"$1\" = \"-m\" ]; then echo x86_64; else /usr/bin/uname \"$@\"; fi\n",
+    )?;
+    fs::set_permissions(&mock_uname, fs::Permissions::from_mode(0o755))?;
+
+    let mock_sysctl = mock_bin.join("sysctl");
+    fs::write(&mock_sysctl, "#!/bin/sh\necho 1\n")?;
+    fs::set_permissions(&mock_sysctl, fs::Permissions::from_mode(0o755))?;
+
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let path_env = format!("{}:{base_path}", mock_bin.display());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let out = Command::new("/bin/bash")
+        .args([
+            &repo.join("scripts/install.sh").to_string_lossy(),
+            "--dry-run",
+        ])
+        .env("PATH", path_env)
+        .current_dir(repo)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "install.sh --dry-run failed under Rosetta mock: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("agy-fast-rs-aarch64-apple-darwin.tar.gz"),
+        "expected native arm64 archive under Rosetta 2, got:\n{stdout}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_404_diagnostics_and_releases_api_fallback_with_embedded_bundle() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        _ => return Ok(()),
+    };
+    let archive_name = format!("agy-fast-rs-{triple}.tar.gz");
+    let checksum_name = format!("{archive_name}.sha256");
+
+    let tmp = tempfile::tempdir()?;
+    let mock_bin = tmp.path().join("mock-bin");
+    fs::create_dir_all(&mock_bin)?;
+
+    // Keep Rosetta detection deterministic when an x86_64 test binary runs on Apple Silicon.
+    let mock_sysctl = mock_bin.join("sysctl");
+    fs::write(&mock_sysctl, "#!/bin/sh\necho 0\n")?;
+    fs::set_permissions(&mock_sysctl, fs::Permissions::from_mode(0o755))?;
+
+    // Pack the compiled agy-fast-mcp binary into a real tar.gz + matching .sha256.
+    let stage = tmp
+        .path()
+        .join("stage")
+        .join(format!("agy-fast-rs-{triple}"));
+    fs::create_dir_all(&stage)?;
+    let staged_bin = stage.join("agy-fast-mcp");
+    fs::copy(BIN, &staged_bin)?;
+    fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))?;
+    let archive_path = tmp.path().join(&archive_name);
+    let tar_status = Command::new("tar")
+        .args([
+            "-czf",
+            &archive_path.to_string_lossy(),
+            "-C",
+            &tmp.path().join("stage").to_string_lossy(),
+            &format!("agy-fast-rs-{triple}"),
+        ])
+        .status()?;
+    assert!(tar_status.success(), "failed to pack test archive");
+
+    let archive_bytes = fs::read(&archive_path)?;
+    let sha_hex = hex::encode(Sha256::digest(&archive_bytes));
+    let checksum_path = tmp.path().join(&checksum_name);
+    fs::write(&checksum_path, format!("{sha_hex} *{archive_name}\n"))?;
+
+    // Write a mock curl that serves 404 on /releases/latest/download/ and handles API + fallback.
+    let mock_curl = mock_bin.join("curl");
+    fs::write(
+        &mock_curl,
+        r#"#!/bin/sh
+OUT=""
+WRITE_OUT=""
+URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    -w) WRITE_OUT="$2"; shift 2 ;;
+    -H|--proto|--retry|--retry-delay|--connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) URL="$1"; shift ;;
+  esac
+done
+case "$URL" in
+  *"/releases?per_page="*)
+    if [ "$MOCK_MODE" = "empty" ]; then
+      printf '[]'
+    else
+      printf '[{"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"%s"},{"name":"%s"}]}]' "$MOCK_ARCHIVE_NAME" "$MOCK_CHECKSUM_NAME"
+    fi
+    exit 0
+    ;;
+  *"/releases/latest/download/"*)
+    [ -n "$WRITE_OUT" ] && printf '404'
+    exit 0
+    ;;
+  *"/releases/download/v0.2.0/"*.sha256)
+    cp "$MOCK_CHECKSUM_PATH" "$OUT"
+    [ -n "$WRITE_OUT" ] && printf '200'
+    exit 0
+    ;;
+  *"/releases/download/v0.2.0/"*)
+    cp "$MOCK_ARCHIVE_PATH" "$OUT"
+    [ -n "$WRITE_OUT" ] && printf '200'
+    exit 0
+    ;;
+  *)
+    [ -n "$WRITE_OUT" ] && printf '404'
+    exit 0
+    ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&mock_curl, fs::Permissions::from_mode(0o755))?;
+
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let path_env = format!("{}:{base_path}", mock_bin.display());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = repo.join("scripts/install.sh");
+
+    // Case A: latest returns 404 and no published release has the asset -> actionable error.
+    let empty_out = Command::new("/bin/bash")
+        .arg(&script)
+        .env("PATH", &path_env)
+        .env("MOCK_MODE", "empty")
+        .env("MOCK_ARCHIVE_NAME", &archive_name)
+        .env("MOCK_CHECKSUM_NAME", &checksum_name)
+        .output()?;
+    assert!(
+        !empty_out.status.success(),
+        "expected failure when no release exists"
+    );
+    let stderr_a = String::from_utf8_lossy(&empty_out.stderr);
+    assert!(
+        stderr_a.contains("HTTP 404")
+            && stderr_a.contains("https://github.com/PyModel/agy-fast-rs/releases"),
+        "expected actionable 404 diagnostic, got:\n{stderr_a}"
+    );
+
+    // Case B: latest returns 404, API fallback resolves v0.2.0, and stale CWD plugin.json is ignored.
+    let stale_cwd = tmp.path().join("stale-checkout");
+    fs::create_dir_all(stale_cwd.join("rules"))?;
+    fs::create_dir_all(stale_cwd.join("assets"))?;
+    fs::write(
+        stale_cwd.join("plugin.json"),
+        serde_json::to_string_pretty(&json!({ "name": "agy-fast", "version": "0.0.1-stale" }))?,
+    )?;
+    fs::write(
+        stale_cwd.join("mcp_config.json"),
+        r#"{"mcpServers":{"fast":{"command":"agy-fast-mcp","args":[]}}}"#,
+    )?;
+    fs::write(stale_cwd.join("hooks.json"), r#"{"hooks":{}}"#)?;
+    fs::write(stale_cwd.join("rules/AGENTS.md"), "# stale rules\n")?;
+    fs::write(stale_cwd.join("assets/logo.svg"), "<svg/>")?;
+    fs::write(stale_cwd.join("LICENSE"), "MIT\n")?;
+    fs::write(stale_cwd.join("README.md"), "# stale\n")?;
+
+    let home = tmp.path().join("home");
+    let gemini_home = home.join(".gemini");
+    fs::create_dir_all(&home)?;
+
+    let fallback_out = Command::new("/bin/bash")
+        .args([&script.to_string_lossy(), "--no-enable", "--no-acp"])
+        .current_dir(&stale_cwd)
+        .env("PATH", &path_env)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini_home)
+        .env("MOCK_MODE", "fallback")
+        .env("MOCK_ARCHIVE_NAME", &archive_name)
+        .env("MOCK_CHECKSUM_NAME", &checksum_name)
+        .env("MOCK_ARCHIVE_PATH", &archive_path)
+        .env("MOCK_CHECKSUM_PATH", &checksum_path)
+        .output()?;
+    assert!(
+        fallback_out.status.success(),
+        "expected fallback install to succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fallback_out.stdout),
+        String::from_utf8_lossy(&fallback_out.stderr)
+    );
+    let stdout_b = String::from_utf8_lossy(&fallback_out.stdout);
+    assert!(
+        stdout_b.contains("falling back to v0.2.0"),
+        "expected fallback log message, got:\n{stdout_b}"
+    );
+    let installed_manifest: Value = serde_json::from_str(&fs::read_to_string(
+        gemini_home.join("config/plugins/agy-fast/plugin.json"),
+    )?)?;
+    assert_eq!(
+        installed_manifest.get("version").and_then(Value::as_str),
+        Some(SERVER_VERSION),
+        "expected embedded version rather than stale CWD plugin.json"
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_server_cli_supports_version_flag() -> TestResult {
+    assert_eq!(
+        parse_mcp_server_cli_args(&["--version".to_string()], None),
+        Ok(ParsedServerCliArgs::Version)
+    );
+    assert_eq!(
+        parse_mcp_server_cli_args(&["-V".to_string()], None),
+        Ok(ParsedServerCliArgs::Version)
+    );
+    let out = Command::new(BIN).arg("--version").output()?;
+    assert!(
+        out.status.success(),
+        "agy-fast-mcp --version failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(SERVER_VERSION),
+        "expected version {SERVER_VERSION} in output, got: {stdout}"
+    );
     Ok(())
 }

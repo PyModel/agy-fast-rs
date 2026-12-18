@@ -132,6 +132,7 @@ impl std::fmt::Debug for AgyFastServerOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedServerCliArgs {
     Help,
+    Version,
     Run {
         schema_compat: Option<SchemaCompatMode>,
         tools: Option<HashSet<AgyFastToolName>>,
@@ -293,6 +294,9 @@ pub fn parse_mcp_server_cli_args(
         if arg == "-h" || arg == "--help" {
             return Ok(ParsedServerCliArgs::Help);
         }
+        if arg == "-V" || arg == "--version" {
+            return Ok(ParsedServerCliArgs::Version);
+        }
         if arg == "--tools" || arg.starts_with("--tools=") {
             let raw_tools = if let Some(rest) = arg.strip_prefix("--tools=") {
                 rest
@@ -380,6 +384,8 @@ pub fn format_mcp_server_help() -> String {
         "      for strict JSON Schema subset hosts while keeping all runtime checks intact.",
         "  -h, --help",
         "      Show this help message.",
+        "  -V, --version",
+        "      Show server version.",
         "",
     ]
     .join("\n")

@@ -390,6 +390,12 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpBytesResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
 /// Minimal HTTP client abstraction so updater tests can mock GitHub API responses offline.
 pub trait HttpClient: Send + Sync {
     fn get(
@@ -398,6 +404,16 @@ pub trait HttpClient: Send + Sync {
         headers: &[(&str, &str)],
         timeout_ms: u64,
     ) -> Result<HttpResponse, String>;
+
+    fn get_bytes(
+        &self,
+        _url: &str,
+        _headers: &[(&str, &str)],
+        _timeout_ms: u64,
+        _max_bytes: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        Err("Binary HTTP downloads are not supported by this HttpClient".to_string())
+    }
 }
 
 /// Validates that a redirect target URL uses `https://` on the default port (`443`),
@@ -515,6 +531,79 @@ impl HttpClient for UreqHttpClient {
                     let _ = resp.into_reader().take(cap_u64).read_to_end(&mut buf);
                     let body = String::from_utf8_lossy(&buf).into_owned();
                     return Ok(HttpResponse { status, body });
+                }
+                Err(ureq::Error::Transport(err)) => return Err(err.to_string()),
+            }
+        }
+        Err(format!(
+            "HTTP redirect limit exceeded (max {MAX_HTTP_REDIRECTS})"
+        ))
+    }
+
+    fn get_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        let timeout = Duration::from_millis(timeout_ms);
+        let agent = ureq::AgentBuilder::new()
+            .https_only(true)
+            .timeout_connect(timeout)
+            .timeout(timeout)
+            .redirects(0)
+            .build();
+        let mut current_url = validate_redirect_url(url, ALLOWED_GITHUB_ASSET_HOSTS)?;
+        let initial_host = parse_https_host(&current_url).unwrap_or_default();
+
+        for hop in 0..=MAX_HTTP_REDIRECTS {
+            let current_host = parse_https_host(&current_url).unwrap_or_default();
+            let cross_host = !current_host.eq_ignore_ascii_case(&initial_host);
+            let mut req = agent.get(&current_url);
+            for &(key, val) in headers {
+                if cross_host
+                    && (key.eq_ignore_ascii_case("authorization")
+                        || key.eq_ignore_ascii_case("cookie"))
+                {
+                    continue;
+                }
+                req = req.set(key, val);
+            }
+            match req.call() {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        if hop == MAX_HTTP_REDIRECTS {
+                            return Err(format!(
+                                "HTTP redirect limit exceeded (max {MAX_HTTP_REDIRECTS})"
+                            ));
+                        }
+                        let Some(location) = resp.header("location") else {
+                            return Err(format!("HTTP {status} redirect missing Location header"));
+                        };
+                        current_url = validate_redirect_url(location, ALLOWED_GITHUB_ASSET_HOSTS)?;
+                        continue;
+                    }
+                    let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+                    let limit = cap_u64.saturating_add(1);
+                    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+                    resp.into_reader()
+                        .take(limit)
+                        .read_to_end(&mut buf)
+                        .map_err(|err| err.to_string())?;
+                    if buf.len() > max_bytes {
+                        return Err(format!(
+                            "HTTP binary response exceeds maximum allowed size ({max_bytes} bytes)"
+                        ));
+                    }
+                    return Ok(HttpBytesResponse { status, body: buf });
+                }
+                Err(ureq::Error::Status(status, resp)) => {
+                    let cap_u64 = u64::try_from(MAX_HTTP_ERROR_BYTES).unwrap_or(u64::MAX);
+                    let mut buf = Vec::new();
+                    let _ = resp.into_reader().take(cap_u64).read_to_end(&mut buf);
+                    return Ok(HttpBytesResponse { status, body: buf });
                 }
                 Err(ureq::Error::Transport(err)) => return Err(err.to_string()),
             }
@@ -996,7 +1085,7 @@ pub fn detect_tag_hijack(
     ))
 }
 
-fn merge_known_tag_commits(
+pub(crate) fn merge_known_tag_commits(
     existing: Option<&BTreeMap<String, String>>,
     tag: &str,
     commit_sha: Option<&str>,
@@ -1100,7 +1189,7 @@ pub fn parse_sha256_sums(content: &str) -> Result<ParsedSha256Sums, String> {
     })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -2011,11 +2100,19 @@ pub fn consume_snapshot_update_notice(
     let is_native = is_native_rust_plugin_install(plugin_dir);
     let installer_path = plugin_dir.join("scripts").join("install.mjs");
     let installer_str = installer_path.to_string_lossy();
-    let is_manual = is_native
-        || matches!(
-            state.available_install_kind,
-            Some(InstallKind::Symlink | InstallKind::DevSource | InstallKind::GitDirty)
-        );
+    let is_manual = matches!(
+        state.available_install_kind,
+        Some(InstallKind::Symlink | InstallKind::DevSource | InstallKind::GitDirty)
+    );
+    let effective_native_kind = state
+        .available_install_kind
+        .unwrap_or_else(|| detect_install_kind(plugin_dir, env));
+    let is_native_auto_eligible = is_native
+        && effective_native_kind == InstallKind::Copied
+        && !state
+            .available_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("manual update required"));
 
     if let Some(ver) = state.available_version.as_deref()
         && compare_semver(ver, current_version) == Ordering::Greater
@@ -2043,9 +2140,14 @@ pub fn consume_snapshot_update_notice(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map_or_else(String::new, |u| format!(" | {u}"));
+        if is_native_auto_eligible {
+            return Some(format!(
+                "[agy-fast] Update available: v{current_version} -> v{ver}{reason}. Run: agy-fast update --prompt (or --skip-version {ver}){url_suffix}"
+            ));
+        }
         if is_native {
             return Some(format!(
-                "[agy-fast] Update available: v{current_version} -> v{ver}{reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and re-run `./scripts/cutover.sh --yes`, or skip: agy-fast-mcp updater --skip-version {ver}{url_suffix}"
+                "[agy-fast] Update available: v{current_version} -> v{ver}{reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release`, or skip: agy-fast-mcp updater --skip-version {ver}{url_suffix}"
             ));
         }
         if is_manual {
@@ -2106,12 +2208,12 @@ pub fn consume_snapshot_update_notice(
     None
 }
 
-struct ExecResult {
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    error: Option<String>,
+pub(crate) struct ExecResult {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
+    pub(crate) error: Option<String>,
 }
 
 fn non_interactive_git_env(base: &EnvMap) -> EnvMap {
@@ -2140,7 +2242,7 @@ fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc:
     rx
 }
 
-fn exec_binary_with_timeout(
+pub(crate) fn exec_binary_with_timeout(
     bin: &str,
     args: &[&str],
     cwd: &Path,
@@ -2612,7 +2714,11 @@ pub fn fetch_latest_remote_version(
     })
 }
 
-fn run_mcp_smoke_check(target_path: &Path, is_native_binary: bool, env: &EnvMap) -> bool {
+pub(crate) fn run_mcp_smoke_check(
+    target_path: &Path,
+    is_native_binary: bool,
+    env: &EnvMap,
+) -> bool {
     let mut clean_env = env.clone();
     if cfg!(windows) {
         clean_env.retain(|k, _| !k.eq_ignore_ascii_case("AGY_FAST_TOOLS"));
@@ -3047,7 +3153,10 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         &mut staging_dir,
     );
 
-    if let Some(dir) = staging_dir {
+    let preserve_staging = matches!(&outcome, Err(msg) if msg.contains("rollback incomplete"));
+    if let Some(dir) = staging_dir
+        && !preserve_staging
+    {
         let _ = fs::remove_dir_all(dir);
     }
     drop(lock_guard);
@@ -3263,6 +3372,37 @@ fn run_plugin_update_inner(
     }
 
     if is_native_rust_plugin_install(plugin_dir) {
+        let safe_repo_url = validate_repo_url(repo_url)?;
+        if install_kind == InstallKind::Copied
+            && remote.version.is_some()
+            && let Some(slug) = extract_github_slug(&safe_repo_url)
+            && !super::native_update::candidate_release_archive_names().is_empty()
+        {
+            let staging_dir = paths.cache_dir.join(format!(
+                "staging-native-{}-{}",
+                std::process::id(),
+                now_epoch_ms()
+            ));
+            *staging_dir_out = Some(staging_dir.clone());
+            return super::native_update::apply_native_release_update(
+                &super::native_update::NativeUpdateContext {
+                    plugin_dir,
+                    staging_dir: &staging_dir,
+                    slug: &slug,
+                    remote: &remote,
+                    current_version,
+                    install_kind,
+                    updated_known_tags,
+                    compare_url,
+                    explicit_checksums: opts.checksums_text.as_deref(),
+                    timeout_ms,
+                    timestamp,
+                    env,
+                    client,
+                },
+            );
+        }
+
         let native_reason = "native Rust install; manual update required";
         write_update_state(
             UpdateStatePatch {
@@ -3287,7 +3427,7 @@ fn run_plugin_update_inner(
             |ver| format!("v{current_version} -> v{ver}"),
         );
         let message = format!(
-            "Update available ({version_label}), but automatic updates are disabled for native pure-Rust installs to avoid overwriting mcp_config.json or hooks.json. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and re-run `./scripts/cutover.sh --yes`."
+            "Update available ({version_label}), but automatic updates for native installs require a published GitHub release tag on a copied install. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and re-run `./scripts/cutover.sh --yes`."
         );
         return Ok(UpdateRunResult {
             status: UpdateRunStatus::ManualUpdateRequired,
