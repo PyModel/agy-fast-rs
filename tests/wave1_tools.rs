@@ -260,12 +260,22 @@ async fn run_checks_ci_env_compact_full_fail_fast_and_timeout() -> TestResult {
     let tmp = tempfile::tempdir()?;
 
     // Default CI=1 and explicit CI= override (POSIX sh).
+    let ci_default_cmd = if cfg!(windows) {
+        "echo CI_IS=%CI%"
+    } else {
+        "echo CI_IS=$CI"
+    };
+    let ci_override_cmd = if cfg!(windows) {
+        r#"set "CI=" && cmd /V:ON /C "if not defined CI (echo CI_OVR=empty) else (echo CI_OVR=!CI!)""#
+    } else {
+        "CI= sh -c 'echo CI_OVR=${CI:-empty}'"
+    };
     let res = run_checks(
         &obj(json!({
             "outputMode": "full",
             "commands": [
-                { "name": "ci_default", "command": "echo CI_IS=$CI" },
-                { "name": "ci_override", "command": "CI= sh -c 'echo CI_OVR=${CI:-empty}'" }
+                { "name": "ci_default", "command": ci_default_cmd },
+                { "name": "ci_override", "command": ci_override_cmd }
             ]
         }))?,
         tmp.path(),
@@ -277,13 +287,18 @@ async fn run_checks_ci_env_compact_full_fail_fast_and_timeout() -> TestResult {
 
     // failFast with concurrency=1 stops after first failure.
     let sentinel = tmp.path().join("ran.flag");
+    let skip_cmd = if cfg!(windows) {
+        format!(r#"cmd /C "echo x > \"{}\"""#, sentinel.display())
+    } else {
+        format!("touch '{}'", sentinel.display())
+    };
     let ff = run_checks(
         &obj(json!({
             "concurrency": 1,
             "failFast": true,
             "commands": [
                 { "name": "fail_one", "command": "exit 2" },
-                { "name": "should_skip", "command": format!("touch '{}'", sentinel.display()) }
+                { "name": "should_skip", "command": skip_cmd }
             ]
         }))?,
         tmp.path(),
@@ -293,12 +308,17 @@ async fn run_checks_ci_env_compact_full_fail_fast_and_timeout() -> TestResult {
     assert!(ff.text.contains("skipped (failFast)"));
 
     // Timeout enforcement kills sleeping process.
+    let slow_cmd = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
     let started = std::time::Instant::now();
     let to = run_checks(
         &obj(json!({
             "timeoutSec": 1,
             "commands": [
-                { "name": "slow", "command": "sleep 30" }
+                { "name": "slow", "command": slow_cmd }
             ]
         }))?,
         tmp.path(),

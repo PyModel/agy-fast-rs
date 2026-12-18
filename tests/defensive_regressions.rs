@@ -520,10 +520,11 @@ async fn s13_batch_search_and_run_checks_respect_default_cwd_for_relative_cwd() 
         search.text
     );
 
+    let pwd_cmd = if cfg!(windows) { "cd" } else { "pwd" };
     let checks = run_checks(
         &obj(json!({
             "cwd": "sub",
-            "commands": [{ "name": "ls", "command": "ls" }]
+            "commands": [{ "name": "pwd", "command": pwd_cmd }]
         }))?,
         tmp.path(),
     )
@@ -558,11 +559,19 @@ async fn s13_batch_search_and_run_checks_respect_default_cwd_for_relative_cwd() 
         "read_slices via server with relative cwd must not double-join: {text}"
     );
 
-    // Trigger lazy roots/list returning file:/// when process_cwd is a non-workspace root.
+    // Trigger lazy roots/list returning system root when process_cwd is a non-workspace root.
     let (mut client_w, server_r) = tokio::io::duplex(4096);
     let (server_w, mut client_r) = tokio::io::duplex(4096);
+    #[cfg(windows)]
+    let (sys_root_path, sys_root_uri, hosts_range) = (
+        "C:\\",
+        "file:///C:/",
+        "Windows/System32/drivers/etc/hosts:1-1",
+    );
+    #[cfg(not(windows))]
+    let (sys_root_path, sys_root_uri, hosts_range) = ("/", "file:///", "etc/hosts:1-1");
     let root_server = create_agy_fast_server(AgyFastServerOptions {
-        process_cwd: Some(Arc::new(|| std::path::PathBuf::from("/"))),
+        process_cwd: Some(Arc::new(move || std::path::PathBuf::from(sys_root_path))),
         ..AgyFastServerOptions::default()
     })
     .map_err(|e| format!("create_agy_fast_server failed: {e}"))?;
@@ -578,8 +587,14 @@ async fn s13_batch_search_and_run_checks_respect_default_cwd_for_relative_cwd() 
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .await;
         // Send tools/call without cwd to trigger lazy roots/list probe.
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "read_slices", "arguments": { "lineRanges": [hosts_range] } }
+        });
         let _ = client_w
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_slices\",\"arguments\":{\"lineRanges\":[\"etc/hosts:1-1\"]}}}\n")
+            .write_all(format!("{call_req}\n").as_bytes())
             .await;
         let mut lines = BufReader::new(&mut client_r).lines();
         let mut saw_id3 = false;
@@ -591,7 +606,7 @@ async fn s13_batch_search_and_run_checks_respect_default_cwd_for_relative_cwd() 
                     let reply = json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": { "roots": [{ "uri": "file:///" }] }
+                        "result": { "roots": [{ "uri": sys_root_uri }] }
                     });
                     let _ = client_w.write_all(format!("{reply}\n").as_bytes()).await;
                     continue;
@@ -617,26 +632,29 @@ async fn s13_batch_search_and_run_checks_respect_default_cwd_for_relative_cwd() 
 #[tokio::test]
 async fn s15_grandchild_inherited_pipe_timeout_and_cancel_aborted() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let started = Instant::now();
-    let res = run_shell_command_async(
-        "sleep 30 & echo QUICK_OK",
-        &ExecOptions {
-            cwd: Some(tmp.path().to_path_buf()),
-            timeout_ms: Some(1_000),
-            ..ExecOptions::default()
-        },
-    )
-    .await;
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "grandchild-inherited pipe hung for {:?}",
-        started.elapsed()
-    );
-    assert!(
-        res.stdout.contains("QUICK_OK"),
-        "got stdout: {}",
-        res.stdout
-    );
+    #[cfg(unix)]
+    {
+        let started = Instant::now();
+        let res = run_shell_command_async(
+            "sleep 30 & echo QUICK_OK",
+            &ExecOptions {
+                cwd: Some(tmp.path().to_path_buf()),
+                timeout_ms: Some(1_000),
+                ..ExecOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "grandchild-inherited pipe hung for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            res.stdout.contains("QUICK_OK"),
+            "got stdout: {}",
+            res.stdout
+        );
+    }
 
     // Pre-cancelled ExecOptions must report aborted == true.
     let cancel = Arc::new(AtomicBool::new(true));
@@ -655,7 +673,12 @@ async fn s15_grandchild_inherited_pipe_timeout_and_cancel_aborted() -> TestResul
         "cancelled ExecOptions must set aborted=true"
     );
 
-    // failFast with concurrency=2 must cancel sibling sleep 30 promptly.
+    // failFast with concurrency=2 must cancel slow sibling promptly.
+    let slow_sibling_cmd = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
     let ff_started = Instant::now();
     let ff = run_checks(
         &obj(json!({
@@ -663,7 +686,7 @@ async fn s15_grandchild_inherited_pipe_timeout_and_cancel_aborted() -> TestResul
             "failFast": true,
             "commands": [
                 { "name": "fast_fail", "command": "exit 1" },
-                { "name": "slow_sibling", "command": "sleep 30" }
+                { "name": "slow_sibling", "command": slow_sibling_cmd }
             ]
         }))?,
         tmp.path(),
@@ -819,7 +842,12 @@ fn s20_session_start_emits_pending_update_notice() -> TestResult {
         plugin.join("plugin.json"),
         r#"{"name":"agy-fast","version":"0.1.0"}"#,
     )?;
-    let plugin_bin = plugin.join("bin").join("agy-fast-mcp");
+    let bin_name = if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
+    let plugin_bin = plugin.join("bin").join(bin_name);
     fs::copy(BIN, &plugin_bin)?;
     #[cfg(unix)]
     {
@@ -830,6 +858,10 @@ fn s20_session_start_emits_pending_update_notice() -> TestResult {
 
     let mut env: EnvMap = BTreeMap::new();
     env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    env.insert(
+        "USERPROFILE".to_owned(),
+        home.to_string_lossy().into_owned(),
+    );
     write_update_state(
         UpdateStatePatch {
             available_version: Some(Some("9.9.9".to_owned())),
