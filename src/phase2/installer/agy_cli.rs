@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     PLUGIN_NAME, canonicalize_entry_compare_path, canonicalize_existing_path, config,
-    extract_semver_from_label, is_dir_safe, lstat_safe, native_binary_path, path_exists,
+    extract_semver_from_label, is_dir_safe, is_executable_file, lstat_safe, native_binary_path,
     to_compare_path,
 };
 use crate::utils::fs_utils::resolve_path;
@@ -388,7 +388,7 @@ pub fn inspect_isolated_plugin_dir(isolated: &IsolatedProfile) -> Value {
         .and_then(Value::as_bool)
         == Some(false);
     let manifest = config::read_json_safe(&isolated.plugin_dir.join("plugin.json"));
-    let mcp_exists = path_exists(&native_binary_path(&isolated.plugin_dir));
+    let mcp_exists = is_executable_file(&native_binary_path(&isolated.plugin_dir));
     let valid = manifest
         .as_ref()
         .and_then(|m| m.get("name"))
@@ -445,6 +445,7 @@ pub(crate) fn verify_mcp_binary_live(
     let mut child = Command::new(executable)
         .args(args)
         .env_remove("AGY_FAST_TOOLS")
+        .env_remove("AGY_FAST_INVOKED_AS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -454,6 +455,7 @@ pub(crate) fn verify_mcp_binary_live(
     let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
     let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
 
+    let mut sent_call = false;
     if let Some(mut stdin) = child.stdin.take() {
         let init = json!({
             "jsonrpc": "2.0",
@@ -486,6 +488,7 @@ pub(crate) fn verify_mcp_binary_live(
                 }
             });
             let _ = writeln!(stdin, "{call}");
+            sent_call = true;
         }
     }
 
@@ -522,6 +525,22 @@ pub(crate) fn verify_mcp_binary_live(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
+    if !status.success() {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(format!(
+            "MCP server exited with {:?}{}",
+            status.code(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
     if lines.len() < 2 {
         let detail = if stderr.is_empty() {
             stdout.as_ref()
@@ -553,10 +572,12 @@ pub(crate) fn verify_mcp_binary_live(
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    if probe_call_dir.is_some()
-        && tools.iter().any(|t| t == "batch_search")
-        && let Some(call_line) = lines.get(2)
-    {
+    if sent_call && tools.iter().any(|t| t == "batch_search") {
+        let Some(call_line) = lines.get(2) else {
+            return Err(String::from(
+                "MCP server omitted expected tools/call smoke probe response",
+            ));
+        };
         let call_resp: Value = serde_json::from_str(call_line)
             .map_err(|e| format!("Invalid MCP tools/call JSON: {e}"))?;
         let is_err = call_resp
@@ -607,6 +628,7 @@ pub(crate) fn verify_session_start_hook_live(
         .env("PLUGIN_ROOT", plugin_dir)
         .env("AGY_PLUGIN_ROOT", plugin_dir)
         .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("AGY_FAST_INVOKED_AS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

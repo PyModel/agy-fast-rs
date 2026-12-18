@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value, json};
 
 use super::{
-    NATIVE_BIN_NAME, OPTIONAL_DOC_FILES, PLUGIN_NAME, RUNTIME_FILES, config,
-    escape_posix_single_quoted, has_control_chars, install, is_native_mcp_command,
-    native_binary_path, path_exists, to_compare_path, write_file_atomically,
+    NATIVE_BIN_NAME, OPTIONAL_DOC_FILES, RUNTIME_FILES, config, escape_posix_single_quoted,
+    has_control_chars, install, is_native_mcp_command, native_binary_path, path_exists,
+    to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::resolve_path;
 
@@ -379,7 +379,7 @@ pub(crate) fn install_native_binary_atomically(
     }
     #[cfg(unix)]
     {
-        let alias_path = bin_dir.join(PLUGIN_NAME);
+        let alias_path = bin_dir.join(super::PLUGIN_NAME);
         let tmp_alias = bin_dir.join(format!(
             ".agy-fast-alias-{}",
             crate::utils::fs_utils::random_hex_bytes(8)

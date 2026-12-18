@@ -206,11 +206,11 @@ verify_sha256() {
 if [[ "$UNINSTALL" -eq 1 ]]; then
   LIVE_BIN="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"
   if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then
-    exec "$LOCAL_BIN" uninstall "${FORWARD_ARGS[@]}"
+    exec "$LOCAL_BIN" uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif [[ -x "$LIVE_BIN" ]]; then
-    exec "$LIVE_BIN" uninstall "${FORWARD_ARGS[@]}"
+    exec "$LIVE_BIN" uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif command -v agy-fast-mcp >/dev/null 2>&1; then
-    exec agy-fast-mcp uninstall "${FORWARD_ARGS[@]}"
+    exec agy-fast-mcp uninstall ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   else
     die "agy-fast-mcp binary not found; remove ${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast manually if present."
   fi
@@ -281,4 +281,4 @@ else
 fi
 
 log "Running agy-fast-mcp install --bin-shim..."
-"$RESOLVED_BIN" install --bin-shim "${FORWARD_ARGS[@]}"
+"$RESOLVED_BIN" install --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}

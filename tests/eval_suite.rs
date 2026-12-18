@@ -43,6 +43,7 @@ fn run_cmd(
         .env_remove("AGY_PLUGIN_ROOT")
         .env_remove("GEMINI_HOME")
         .env_remove("AGY_FAST_CACHE_DIR")
+        .env_remove("AGY_FAST_INVOKED_AS")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for &(k, v) in extra_env {
@@ -291,11 +292,16 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     let hook_cmd = installed_hooks["agy-fast-snapshot"]["SessionStart"][0]["command"]
         .as_str()
         .ok_or("missing installed SessionStart hook command")?;
-    let mut shell = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.args(["/C", hook_cmd]);
+        c.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{hook_cmd}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
         let mut c = Command::new("sh");
         c.args(["-c", hook_cmd]);
         c

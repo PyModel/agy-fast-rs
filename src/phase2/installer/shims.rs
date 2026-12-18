@@ -263,7 +263,9 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
                 } else if let Some(txt) = read_windows_shim_text(&shim_path) {
                     if !txt.contains(WINDOWS_SHIM_MARKER) {
                         ("unmanaged", None)
-                    } else if txt.contains(&expected_bin.to_string_lossy().replace('/', "\\")) {
+                    } else if expected_bin.is_file()
+                        && txt.contains(&expected_bin.to_string_lossy().replace('/', "\\"))
+                    {
                         ("ok", Some(expected_bin.to_string_lossy().into_owned()))
                     } else {
                         ("stale", None)
