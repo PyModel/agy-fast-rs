@@ -1,0 +1,285 @@
+{
+  "version": "1.0",
+  "description": "Deterministic offline MCP stdio evaluation scenarios covering all 5 agy-fast tools, compatibility modes, and safety boundaries.",
+  "scenarios": [
+    {
+      "id": "batch_search_multi_query_core",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "text", "pattern": "calculateInvoiceTotal", "path": "src" },
+          { "type": "regex", "pattern": "pub fn compute_[a-z_]+", "path": "src" },
+          { "type": "symbol", "pattern": "BillingEngine", "path": "src", "enclosing": true },
+          { "type": "glob", "pattern": "*.ts", "path": "src" },
+          { "type": "fuzzy", "pattern": "router", "path": "src" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["src/router.ts", "src/lib.rs", "BillingEngine", "compute_tax"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
+      "id": "batch_search_files_with_matches_and_count",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "text", "pattern": "DEFAULT_TIMEOUT_MS", "outputMode": "files_with_matches" },
+          { "type": "text", "pattern": "return", "path": "src", "outputMode": "count" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["src/router.ts", "Query 2"]
+    },
+    {
+      "id": "batch_search_git_readonly_allowed",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "git", "pattern": "status --short" },
+          { "type": "git", "pattern": "log -n 1 --oneline" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["initial fixture"]
+    },
+    {
+      "id": "batch_search_git_mutation_blocked",
+      "category": "negative-security",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "git", "pattern": "reset --hard HEAD" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["read-only"]
+    },
+    {
+      "id": "quick_outline_multi_language_skeleton",
+      "category": "positive",
+      "tool": "quick_outline",
+      "arguments": {
+        "paths": ["src/lib.rs", "src/router.ts", "src/worker.py", "config.yaml"],
+        "mode": "skeleton"
+      },
+      "expectError": false,
+      "expectContains": ["BillingEngine", "calculateInvoiceTotal", "process_batch", "service"]
+    },
+    {
+      "id": "quick_outline_outline_mode",
+      "category": "positive",
+      "tool": "quick_outline",
+      "arguments": {
+        "paths": ["src/lib.rs", "src/router.ts"],
+        "mode": "outline"
+      },
+      "expectError": false,
+      "expectContains": ["compute_tax", "registerRoutes"]
+    },
+    {
+      "id": "read_slices_symbols_and_line_ranges",
+      "category": "positive",
+      "tool": "read_slices",
+      "arguments": {
+        "symbols": ["src/lib.rs::compute_tax"],
+        "lineRanges": ["src/router.ts:1-6"]
+      },
+      "expectError": false,
+      "expectContains": ["pub fn compute_tax", "DEFAULT_TIMEOUT_MS"]
+    },
+    {
+      "id": "apply_edits_dry_run_and_diff",
+      "category": "positive",
+      "tool": "apply_edits",
+      "arguments": {
+        "dryRun": true,
+        "diff": true,
+        "edits": [
+          {
+            "path": "src/router.ts",
+            "hunks": [
+              { "target": "DEFAULT_TIMEOUT_MS = 5000;", "replacement": "DEFAULT_TIMEOUT_MS = 8000;" }
+            ]
+          }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["8000"],
+      "verifyFileContains": [
+        { "path": "src/router.ts", "substring": "DEFAULT_TIMEOUT_MS = 5000;" }
+      ]
+    },
+    {
+      "id": "apply_edits_multi_file_atomic",
+      "category": "positive",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": [
+          {
+            "path": "src/router.ts",
+            "hunks": [
+              { "target": "DEFAULT_TIMEOUT_MS = 5000;", "replacement": "DEFAULT_TIMEOUT_MS = 7500;" }
+            ]
+          },
+          {
+            "path": "src/worker.py",
+            "hunks": [
+              { "target": "MAX_RETRIES = 3", "replacement": "MAX_RETRIES = 5" }
+            ]
+          }
+        ]
+      },
+      "expectError": false,
+      "verifyFileContains": [
+        { "path": "src/router.ts", "substring": "DEFAULT_TIMEOUT_MS = 7500;" },
+        { "path": "src/worker.py", "substring": "MAX_RETRIES = 5" }
+      ]
+    },
+    {
+      "id": "apply_edits_create_and_verify",
+      "category": "positive",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": [
+          {
+            "path": "src/generated_note.txt",
+            "create": "hello from eval\n"
+          }
+        ],
+        "verify": "echo VERIFY_OK"
+      },
+      "expectError": false,
+      "expectContains": ["VERIFY_OK"],
+      "verifyFileContains": [
+        { "path": "src/generated_note.txt", "substring": "hello from eval" }
+      ]
+    },
+    {
+      "id": "apply_edits_stringified_compat",
+      "category": "positive",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": "[{\"path\":\"src/generated_note.txt\",\"hunks\":[{\"target\":\"hello from eval\",\"replacement\":\"hello compat\"}]}]"
+      },
+      "expectError": false,
+      "verifyFileContains": [
+        { "path": "src/generated_note.txt", "substring": "hello compat" }
+      ]
+    },
+    {
+      "id": "apply_edits_best_effort_partial_success",
+      "category": "positive",
+      "tool": "apply_edits",
+      "arguments": {
+        "bestEffort": true,
+        "edits": [
+          {
+            "path": "src/generated_note.txt",
+            "hunks": [
+              { "target": "hello compat", "replacement": "hello best effort" }
+            ]
+          },
+          {
+            "path": "src/worker.py",
+            "hunks": [
+              { "target": "NON_EXISTENT_SENTINEL", "replacement": "X" }
+            ]
+          }
+        ]
+      },
+      "expectError": true,
+      "verifyFileContains": [
+        { "path": "src/generated_note.txt", "substring": "hello best effort" }
+      ]
+    },
+    {
+      "id": "apply_edits_atomic_rollback_on_second_file_error",
+      "category": "negative-safety",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": [
+          {
+            "path": "src/generated_note.txt",
+            "hunks": [
+              { "target": "hello best effort", "replacement": "SHOULD_ROLL_BACK" }
+            ]
+          },
+          {
+            "path": "src/worker.py",
+            "hunks": [
+              { "target": "MISSING_ROLLBACK_TRIGGER", "replacement": "X" }
+            ]
+          }
+        ]
+      },
+      "expectError": true,
+      "verifyFileContains": [
+        { "path": "src/generated_note.txt", "substring": "hello best effort" }
+      ]
+    },
+    {
+      "id": "apply_edits_outside_cwd_blocked",
+      "category": "negative-security",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": [
+          {
+            "path": "../escaped_outside.txt",
+            "create": "must not be written\n"
+          }
+        ]
+      },
+      "expectError": true,
+      "expectContains": ["outside"]
+    },
+    {
+      "id": "apply_edits_empty_edits_rejected",
+      "category": "negative",
+      "tool": "apply_edits",
+      "arguments": {
+        "edits": []
+      },
+      "expectError": true
+    },
+    {
+      "id": "run_checks_concurrent_pass",
+      "category": "positive",
+      "tool": "run_checks",
+      "arguments": {
+        "outputMode": "compact",
+        "commands": [
+          { "name": "alpha", "command": "echo ALPHA_OK" },
+          { "name": "beta", "command": "echo BETA_OK" },
+          { "name": "gamma", "command": "echo GAMMA_OK" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["alpha", "beta", "gamma"]
+    },
+    {
+      "id": "run_checks_failure_and_fail_fast",
+      "category": "negative",
+      "tool": "run_checks",
+      "arguments": {
+        "outputMode": "compact",
+        "failFast": true,
+        "commands": [
+          { "name": "boom", "command": "echo BOOM_ERR && exit 2" },
+          { "name": "ok", "command": "echo OK_AFTER" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["1 failed", "FAIL (exit 2)", "boom", "BOOM_ERR"]
+    },
+    {
+      "id": "unknown_tool_graceful_jsonrpc_error",
+      "category": "negative",
+      "tool": "nonexistent_tool_xyz",
+      "arguments": {},
+      "expectError": true
+    }
+  ]
+}
