@@ -232,11 +232,13 @@ pub fn render_installed_native_hook_command_for_os(
             ));
         }
         let win_path = raw.replace('/', "\\");
+        let win_path = win_path.strip_prefix(r"\\?\").unwrap_or(&win_path);
         return Ok(format!(
             "if exist \"{win_path}\" (\"{win_path}\" session-start) else if exist \"bin\\agy-fast-mcp.exe\" (\"bin\\agy-fast-mcp.exe\" session-start) else (echo {{}})"
         ));
     }
-    let quoted = format!("'{}'", escape_posix_single_quoted(&raw));
+    let unix_path = raw.replace('\\', "/");
+    let quoted = format!("'{}'", escape_posix_single_quoted(&unix_path));
     Ok(format!(
         "B={quoted}; if [ -f \"$B\" ] && [ -x \"$B\" ]; then exec \"$B\" session-start; fi; for d in \".\" \"${{PLUGIN_ROOT:-}}\" \"${{AGY_PLUGIN_ROOT:-}}\"; do [ -n \"$d\" ] && [ -f \"$d/bin/agy-fast-mcp\" ] && [ -x \"$d/bin/agy-fast-mcp\" ] && exec \"$d/bin/agy-fast-mcp\" session-start; done; C=\"$(command -v agy-fast-mcp 2>/dev/null || true)\"; [ -n \"$C\" ] && [ -x \"$C\" ] && exec \"$C\" session-start; printf '{{}}\\n'"
     ))
