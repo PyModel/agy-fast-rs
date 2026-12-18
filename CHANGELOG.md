@@ -9,15 +9,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* **phase2:** add native self-update, Windows ps1 shims, and doctor hygiene ([3c0a176](https://github.com/PyModel/agy-fast-rs/commit/3c0a176f699f7750a54f55537dd5f3f22dd8a8ad))
-* **phase2:** add native self-update, Windows ps1 shims, and doctor storage/hygiene checks ([21e4c75](https://github.com/PyModel/agy-fast-rs/commit/21e4c75a1a528a75f662d66628cf42f789ffc290))
+* **phase2:** add native self-update, Windows ps1 shims, and doctor hygiene ([3c0a176](https://github.com/PyModel/agy-fast-rs/commit/3c0a176f699f7750a54f55537dd5f3f22dd8a8ad)) by @elkaix
+* **phase2:** add native self-update, Windows ps1 shims, and doctor storage/hygiene checks ([21e4c75](https://github.com/PyModel/agy-fast-rs/commit/21e4c75a1a528a75f662d66628cf42f789ffc290)) by @elkaix
 
 
 ### Bug Fixes
 
-* address CodeRabbit review findings across updater, shims, hygiene, and installers ([71442f8](https://github.com/PyModel/agy-fast-rs/commit/71442f89f43550af0f92f94130c61f90a695f63b))
-* **install:** harden release downloads, Rosetta detection, and embedded bundle source ([23717cd](https://github.com/PyModel/agy-fast-rs/commit/23717cdbc9c7ecd2a98a86301f02ff1d3d22c043))
-* **updater:** accelerate Windows zip extraction with System32 tar and silent PowerShell progress ([e5992db](https://github.com/PyModel/agy-fast-rs/commit/e5992dbfaed94a04bfda145911bf6d53e102428a))
+* address CodeRabbit review findings across updater, shims, hygiene, and installers ([71442f8](https://github.com/PyModel/agy-fast-rs/commit/71442f89f43550af0f92f94130c61f90a695f63b)) by @elkaix
+* **install:** harden release downloads, Rosetta detection, and embedded bundle source ([23717cd](https://github.com/PyModel/agy-fast-rs/commit/23717cdbc9c7ecd2a98a86301f02ff1d3d22c043)) by @elkaix
+* **updater:** accelerate Windows zip extraction with System32 tar and silent PowerShell progress ([e5992db](https://github.com/PyModel/agy-fast-rs/commit/e5992dbfaed94a04bfda145911bf6d53e102428a)) by @elkaix
 
 ## [0.2.0](https://github.com/PyModel/agy-fast-rs/compare/v0.1.0...v0.2.0) (2026-12-18)
 
