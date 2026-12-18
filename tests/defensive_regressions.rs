@@ -61,6 +61,9 @@ fn s1_normalize_lexical_and_relative_path_edge_cases() {
         Path::new("../../a/secret"),
         Path::new("a")
     ));
+    #[cfg(windows)]
+    assert_eq!(resolve_path("C:\\..\\etc", None), Path::new("C:\\etc"));
+    #[cfg(not(windows))]
     assert_eq!(resolve_path("/../etc", None), Path::new("/etc"));
     assert_eq!(
         relative_path(Path::new("."), Path::new("foo")),
