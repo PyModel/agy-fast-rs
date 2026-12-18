@@ -95,8 +95,9 @@ fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str)
     {
         let src_ps = payload_dir.to_string_lossy().replace('\'', "''");
         let dst_ps = archive_path.to_string_lossy().replace('\'', "''");
-        let cmd_str =
-            format!("Compress-Archive -Path '{src_ps}' -DestinationPath '{dst_ps}' -Force");
+        let cmd_str = format!(
+            "$ProgressPreference = 'SilentlyContinue'; Compress-Archive -Path '{src_ps}' -DestinationPath '{dst_ps}' -CompressionLevel Fastest -Force"
+        );
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &cmd_str])
             .status();

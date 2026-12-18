@@ -167,44 +167,70 @@ fn extract_archive(
     env: &EnvMap,
 ) -> Result<(), String> {
     fs::create_dir_all(extract_dir).map_err(|e| format!("Failed to create extract dir: {e}"))?;
+    let extract_timeout = timeout_ms.max(90_000);
+    let archive_str = archive_path.to_string_lossy().into_owned();
+    let dest_str = extract_dir.to_string_lossy().into_owned();
     if Path::new(archive_name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
     {
+        if let Some(tar_bin) = resolve_windows_tar_bin() {
+            let tar_res = exec_binary_with_timeout(
+                &tar_bin,
+                &["-xf", &archive_str, "-C", &dest_str],
+                extract_dir,
+                extract_timeout,
+                env,
+            );
+            if tar_res.error.is_none() && !tar_res.timed_out && tar_res.exit_code == Some(0) {
+                return Ok(());
+            }
+            let _ = fs::remove_dir_all(extract_dir);
+            fs::create_dir_all(extract_dir)
+                .map_err(|e| format!("Failed to recreate extract dir: {e}"))?;
+        }
         let ps_bin = resolve_windows_powershell_bin();
         let archive_ps = archive_path.to_string_lossy().replace('\'', "''");
         let dest_ps = extract_dir.to_string_lossy().replace('\'', "''");
         let cmd_str = format!(
-            "Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{dest_ps}' -Force"
+            "$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{dest_ps}' -Force"
         );
         let res = exec_binary_with_timeout(
             &ps_bin,
             &["-NoProfile", "-NonInteractive", "-Command", &cmd_str],
             extract_dir,
-            timeout_ms.max(30_000),
+            extract_timeout,
             env,
         );
         if res.error.is_some() || res.timed_out || res.exit_code != Some(0) {
+            let fallback = if res.timed_out {
+                "Expand-Archive timed out"
+            } else {
+                "Expand-Archive failed"
+            };
             return Err(format!(
                 "Failed to extract zip archive '{archive_name}': {}",
-                first_non_empty(&res.stderr, res.error.as_deref(), "Expand-Archive failed")
+                first_non_empty(&res.stderr, res.error.as_deref(), fallback)
             ));
         }
         return Ok(());
     }
-    let archive_str = archive_path.to_string_lossy().into_owned();
-    let dest_str = extract_dir.to_string_lossy().into_owned();
     let res = exec_binary_with_timeout(
         "tar",
         &["-xzf", &archive_str, "-C", &dest_str],
         extract_dir,
-        timeout_ms.max(30_000),
+        extract_timeout,
         env,
     );
     if res.error.is_some() || res.timed_out || res.exit_code != Some(0) {
+        let fallback = if res.timed_out {
+            "tar extraction timed out"
+        } else {
+            "tar extraction failed"
+        };
         return Err(format!(
             "Failed to extract tar.gz archive '{archive_name}': {}",
-            first_non_empty(&res.stderr, res.error.as_deref(), "tar extraction failed")
+            first_non_empty(&res.stderr, res.error.as_deref(), fallback)
         ));
     }
     Ok(())
@@ -221,6 +247,20 @@ fn first_non_empty<'a>(a: &'a str, b: Option<&'a str>, fallback: &'a str) -> &'a
         return bt;
     }
     fallback
+}
+
+fn resolve_windows_tar_bin() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| "C:\\Windows".to_string());
+        let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn resolve_windows_powershell_bin() -> String {
