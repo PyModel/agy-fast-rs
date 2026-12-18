@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "fast": {
-      "command": "${PLUGIN_ROOT}/bin/agy-fast-mcp",
+      "command": "agy-fast-mcp",
       "args": [],
       "tools": {
         "batch_search": {

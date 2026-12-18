@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "for d in \"${PLUGIN_ROOT:-}\" \"${AGY_PLUGIN_ROOT:-}\" \"${GEMINI_HOME:+$GEMINI_HOME/config/plugins/agy-fast}\" \"${HOME:+$HOME/.gemini/config/plugins/agy-fast}\" \".agents/plugins/agy-fast\" \".\"; do [ -n \"$d\" ] || continue; b=\"$d/bin/agy-fast-mcp\"; if [ -f \"$b\" ] && [ -x \"$b\" ] && [ -f \"$d/plugin.json\" ]; then exec \"$b\" session-start; fi; done; printf '{}\\n'",
+        "command": "for d in \".\" \"${PLUGIN_ROOT:-}\" \"${AGY_PLUGIN_ROOT:-}\" \"${GEMINI_HOME:+$GEMINI_HOME/config/plugins/agy-fast}\" \"${HOME:+$HOME/.gemini/config/plugins/agy-fast}\" \".agents/plugins/agy-fast\"; do [ -n \"$d\" ] || continue; b=\"$d/bin/agy-fast-mcp\"; if [ -f \"$b\" ] && [ -x \"$b\" ] && [ -f \"$d/plugin.json\" ]; then exec \"$b\" session-start; fi; done; printf '{}\\n'",
         "timeout": 5
       }
     ]

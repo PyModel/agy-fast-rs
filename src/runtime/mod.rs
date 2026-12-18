@@ -81,7 +81,13 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
     ) || first_arg
         .is_some_and(|arg| arg.starts_with("--schema-compat=") || arg.starts_with("--tools="));
 
-    if bin_stem.as_deref() == Some("agy-fast") && !is_front_door_arg {
+    let invoked_as_installer = bin_stem.as_deref() == Some("agy-fast")
+        || std::env::var("AGY_FAST_INVOKED_AS")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("agy-fast"));
+
+    if invoked_as_installer && !is_front_door_arg {
         return ExitCode::from(crate::phase2::installer::run_installer_cli(&rest_args));
     }
 

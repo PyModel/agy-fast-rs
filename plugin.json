@@ -1,4 +1,5 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-fast",
   "displayName": "agy-fast",
   "version": "0.1.0",

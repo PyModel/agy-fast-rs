@@ -9,3 +9,4 @@ target/
 *.p12
 *.log
 *.node.bak
+evals/reports/
