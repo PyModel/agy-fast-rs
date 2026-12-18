@@ -1106,20 +1106,20 @@ pub(crate) fn run_doctor(
     let mut edits_schema_type = String::from("unknown");
     let mut resolved_native_exe: Option<PathBuf> = None;
     if is_native_install {
-        let candidate = if is_explicit_cmd {
+        let candidate: std::borrow::Cow<'_, Path> = if is_explicit_cmd {
             let expanded = expand_plugin_root_placeholder(configured_mcp_cmd, target_dir);
             let p = PathBuf::from(&expanded);
             if !configured_mcp_cmd.contains(['/', '\\']) && is_executable_file(&native_bin) {
-                native_bin.clone()
+                std::borrow::Cow::Borrowed(native_bin.as_path())
             } else {
-                p
+                std::borrow::Cow::Owned(p)
             }
         } else {
-            native_bin.clone()
+            std::borrow::Cow::Borrowed(native_bin.as_path())
         };
         if is_executable_file(&candidate) {
             if is_native_mcp_command(&candidate.to_string_lossy()) {
-                resolved_native_exe = Some(candidate.clone());
+                resolved_native_exe = Some(candidate.as_ref().to_path_buf());
             }
             match verify_mcp_binary_live(&candidate, &live_args) {
                 Ok(res) => {
@@ -1604,7 +1604,7 @@ pub(crate) fn run_doctor(
     if agy_probe.available {
         report.insert(
             String::from("agyValidateOutput"),
-            Value::String(agy_validate_output.clone()),
+            Value::String(agy_validate_output),
         );
     }
     report.insert(

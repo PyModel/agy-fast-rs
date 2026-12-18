@@ -765,7 +765,7 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
         Value::String(
             env_repo
                 .clone()
-                .or(saved_repo.clone())
+                .or(saved_repo)
                 .unwrap_or_else(|| DEFAULT_REPO_URL.to_string()),
         ),
     );
@@ -785,7 +785,7 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
         String::from("rulesProfile"),
         Value::String(env_rules.or(saved_rules).unwrap_or("default").to_string()),
     );
-    if let Some(np) = env_node.clone().or(saved_node.clone()) {
+    if let Some(np) = env_node.clone().or(saved_node) {
         effective.insert(String::from("nodePath"), Value::String(np));
     }
     effective.insert(

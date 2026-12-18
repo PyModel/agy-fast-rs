@@ -11,6 +11,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use crate::utils::exec_utils::terminate_active_children;
 
@@ -24,6 +25,9 @@ pub use mcp_server_core::{
     sanitize_schema_to_minimal_subset,
 };
 pub use session_start::run_session_start;
+
+const CLI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const HOOK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
@@ -92,7 +96,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 }
             };
             let code = rt.block_on(cli_runner::run_agy_fast_cli(cli_args));
-            rt.shutdown_background();
+            rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
             ExitCode::from(code)
         }
         Some("session-start") => {
@@ -110,7 +114,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 let _ = std::io::stdout().flush();
                 0
             };
-            rt.shutdown_background();
+            rt.shutdown_timeout(HOOK_SHUTDOWN_TIMEOUT);
             ExitCode::from(code)
         }
         Some("updater") => {
@@ -170,7 +174,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 let _ = std::io::stdout().flush();
                 terminate_active_children();
             });
-            rt.shutdown_background();
+            rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
             ExitCode::SUCCESS
         }
     }

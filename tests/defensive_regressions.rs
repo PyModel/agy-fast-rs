@@ -91,7 +91,7 @@ proptest! {
             parts.join("/")
         };
         let norm = normalize_lexical(Path::new(&joined));
-        prop_assert_eq!(normalize_lexical(&norm), norm.clone());
+        prop_assert_eq!(&normalize_lexical(&norm), &norm);
         let norm_str = norm.to_string_lossy();
         if norm_str != "." {
             prop_assert!(!norm_str.split('/').any(|s| s == "."));
