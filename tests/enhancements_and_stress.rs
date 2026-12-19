@@ -244,7 +244,7 @@ async fn mcp_tools_list_annotations_and_progress_notifications() -> TestResult {
 }
 
 #[test]
-fn outliners_extract_go_rust_and_typescript_symbols() -> TestResult {
+fn outliners_extract_go_rust_and_typescript_symbols() {
     let go_src = "\
 package billing
 
@@ -317,7 +317,6 @@ export function helperFn(n: number): number {
     assert!(ts_names.contains(&"Payable"), "{ts_names:?}");
     assert!(ts_names.contains(&"Invoice"), "{ts_names:?}");
     assert!(ts_names.contains(&"helperFn"), "{ts_names:?}");
-    Ok(())
 }
 
 #[test]
