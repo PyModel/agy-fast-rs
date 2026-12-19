@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Documentation
 
-* **readme:** add latest release downloads and Homebrew tap badges ([2e41b15](https://github.com/PyModel/agy-fast-rs/commit/2e41b158976b4e9961a0ac0642b486f09d9bb7e1))
+* **readme:** add latest release downloads and Homebrew tap badges ([2e41b15](https://github.com/PyModel/agy-fast-rs/commit/2e41b158976b4e9961a0ac0642b486f09d9bb7e1)) by @elkaix
 
 ## [0.4.0](https://github.com/PyModel/agy-fast-rs/compare/v0.3.0...v0.4.0) (2026-12-19)
 
