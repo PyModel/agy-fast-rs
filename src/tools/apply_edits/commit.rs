@@ -399,32 +399,33 @@ fn write_bytes_with_fallback(
 
 #[derive(Default)]
 pub(super) struct Receipt {
-    files: Vec<(usize, File)>,
-    dirs: Vec<(PathBuf, Option<DirectoryIdentity>)>,
+    files: Vec<(usize, Option<FileIdentity>)>,
+    dirs: Vec<(PathBuf, Option<FileIdentity>)>,
 }
 
 #[cfg(unix)]
-type DirectoryIdentity = File;
+type FileIdentity = File;
 #[cfg(not(unix))]
-type DirectoryIdentity = std::time::SystemTime;
+type FileIdentity = std::time::SystemTime;
 
-#[cfg(unix)]
-fn same_file(original: &File, current: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    original
-        .metadata()
-        .is_ok_and(|m| m.dev() == current.dev() && m.ino() == current.ino())
+fn same_file(original: Option<&FileIdentity>, current: &fs::Metadata) -> bool {
+    let Some(original) = original else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        original
+            .metadata()
+            .is_ok_and(|m| m.dev() == current.dev() && m.ino() == current.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        current.created().ok() == Some(*original)
+    }
 }
 
-#[cfg(not(unix))]
-fn same_file(original: &File, current: &fs::Metadata) -> bool {
-    original
-        .metadata()
-        .and_then(|m| m.created())
-        .is_ok_and(|created| current.created().ok() == Some(created))
-}
-
-fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+fn directory_identity(path: &Path) -> Option<FileIdentity> {
     #[cfg(unix)]
     {
         File::open(path).ok()
@@ -435,24 +436,11 @@ fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
     }
 }
 
-fn same_directory(path: &Path, original: Option<&DirectoryIdentity>) -> bool {
-    let Some(original) = original else {
-        return false;
-    };
+fn same_directory(path: &Path, original: Option<&FileIdentity>) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_dir() || canonicalize_target_path(path) != path {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        same_file(original, &meta)
-    }
-    #[cfg(not(unix))]
-    {
-        meta.created().ok() == Some(*original)
-    }
+    meta.is_dir() && canonicalize_target_path(path) == path && same_file(original, &meta)
 }
 
 fn write_planned_files(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt, String> {
@@ -502,7 +490,12 @@ fn write_planned_files(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt
                 },
             )?;
             if rollback {
-                receipt.files.push((idx, file));
+                #[cfg(unix)]
+                let identity = Some(file);
+                // A live write handle can block Windows shell redirection during verification.
+                #[cfg(not(unix))]
+                let identity = file.metadata().and_then(|m| m.created()).ok();
+                receipt.files.push((idx, identity));
             }
         }
         Ok(())
@@ -585,7 +578,7 @@ fn cleanup_directories(receipt: &Receipt, rollback_failures: &mut Vec<String>) {
     }
 }
 
-fn restore_verified(item: &PlannedWrite, original: &File) -> std::io::Result<()> {
+fn restore_verified(item: &PlannedWrite, original: Option<&FileIdentity>) -> std::io::Result<()> {
     let target = &item.write_target_path;
     let dir = target
         .parent()
@@ -640,9 +633,9 @@ pub(super) async fn rollback_verified_edits(plans: Vec<PlannedWrite>, receipt: R
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let mut failures = Vec::new();
-        for (index, file) in receipt.files.iter().rev() {
+        for (index, identity) in receipt.files.iter().rev() {
             let item = &plans[*index];
-            if let Err(err) = restore_verified(item, file) {
+            if let Err(err) = restore_verified(item, identity.as_ref()) {
                 failures.push(format!("#{} skipped: {err}: {}", index + 1, item.rel_path));
             }
         }

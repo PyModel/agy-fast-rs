@@ -14,6 +14,8 @@ Record verification, the new release comparison and thread status against the pu
 
 Windows Clippy rejected the borrowed creation timestamp on `1d43e1f`. Pass the optional identity to the directory check by value. Keep the Unix file handle open through cleanup and skip removal when identity is unavailable.
 
+On `3aadd66`, Windows passed Clippy but the open write handle blocked verification from redirecting output to the edited file. Capture the creation time from the committed handle and close it before verification on non-Unix platforms. Verify that the original regression preserves the external write, reports incomplete rollback and removes unchanged creations.
+
 ## Adoption checklist
 
 - [x] Check stable hook bytes and prefix, ignore precedence, terminal normalization, wire limits and command tails.
