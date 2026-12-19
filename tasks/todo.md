@@ -1,0 +1,40 @@
+# Adopt the search, output and editing optimizations
+
+Base: v0.5.0 (`9a560fb`). Keep one Rust crate, Rust 1.88, five MCP tools and the locked dependencies.
+
+- [x] Check stable hook bytes and prefix, ignore precedence, terminal normalization, wire limits and command tails.
+- [x] Compare indexed results with exact scans, including external edits, fallback paths and concurrent walks.
+- [x] Preserve mixed line endings. Check revisions, safe commit and opt-in rollback, signature hints and oversized symbols.
+- [x] Run the repository gate, evals, plugin validation, interleaved release measurements and docs benchmarks.
+- [x] Review the public diff and commit history. Keep deployment, merge and release out of scope.
+
+## Verification
+
+| Check | Result |
+| --- | --- |
+| `./scripts/check.sh` | PASS on `3116edf`, including MSRV and 139 Rust tests |
+| `./evals/run_evals.sh` | PASS on the `71b6d1e` source tree, including strict validation of a fresh install |
+| `PROPTEST_CASES=4096 cargo test --locked --lib trigram::tests` | PASS on `71b6d1e` |
+| `./evals/measure_docs_benchmarks.sh` | PASS on `3116edf`, 25 samples per latency metric |
+
+The unlimited snapshot budget regression failed before the fix. All nine adoption tests passed after the fix. The benchmark script now checks the sample count for edits and commands as well as reads.
+
+## Release comparison
+
+`python3 scripts/bench_polyglot.py --baseline <v0.5.0> --candidate target/release/agy-fast-mcp --samples 61` compared the release binaries on macOS arm64. The measured source was `71b6d1e`. The subsequent change in `3116edf` only corrected the separate docs benchmark. The harness alternated execution order and compared warm search output byte for byte. Both builds returned all nine expected related files.
+
+| Median latency (ms) | v0.5.0 | Candidate |
+| --- | ---: | ---: |
+| Warm MCP search, one query over 2,000 files | 34.34 | 7.72 |
+| Warm MCP search, four queries | 37.82 | 7.99 |
+| CLI search, one query | 42.27 | 47.74 |
+| CLI search, eight queries | 49.08 | 50.88 |
+| Related files | 153.60 | 153.33 |
+| Session start | 37.00 | 31.62 |
+| Transcript analysis (30 samples) | 17.06 | 18.29 |
+| Outline five Rust files | 9.84 | 9.21 |
+| Version | 7.04 | 7.32 |
+
+The binary grew from 8,887,584 to 9,014,080 bytes. Size tuning applies only to `rustls` and `ureq`. Host load varied. A separate 31-sample run also showed faster warm searches, but the direction of the single CLI search and transcript changes varied.
+
+Delivery: publish a feature PR against `main`. Record the final commit and platform checks in the PR verification report.
