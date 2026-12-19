@@ -27,7 +27,7 @@ use markup_sfc::{
 use python::extract_python_symbols;
 use sql::extract_sql_symbols;
 use ts_js::extract_ts_js_symbols;
-use yaml::{extract_json_yaml_symbols, extract_markdown_symbols};
+use yaml::{extract_json_yaml_symbols, extract_markdown_symbols, extract_toml_symbols};
 
 pub use skeleton::{
     BuiltSkeletonSection, PackedSkeleton, SkeletonBlock, SkeletonLang, SkeletonPartialSpec,
@@ -73,6 +73,17 @@ fn split_normalized_lines(content: &str) -> Vec<String> {
 
 #[must_use]
 pub fn extract_symbols_from_lines(file_path: &str, lines: &[String]) -> Vec<SymbolEntry> {
+    let stripped_owned: Option<Vec<String>> = lines
+        .first()
+        .and_then(|first| first.strip_prefix('\u{feff}'))
+        .map(|clean_first| {
+            let mut out = Vec::with_capacity(lines.len());
+            out.push(clean_first.to_owned());
+            out.extend(lines.iter().skip(1).cloned());
+            out
+        });
+    let lines = stripped_owned.as_deref().unwrap_or(lines);
+
     let base = path_basename_lower(file_path);
     let ext = path_extname_from_base(&base);
 
@@ -103,8 +114,9 @@ pub fn extract_symbols_from_lines(file_path: &str, lines: &[String]) -> Vec<Symb
         | ".hh" | ".hpp" | ".hxx" => extract_c_like_symbols(lines, c_like_dialect_for_ext(ext)),
         ".sh" | ".bash" | ".zsh" => extract_shell_symbols(lines),
         ".md" | ".mdx" => extract_markdown_symbols(lines),
-        ".json" => extract_json_yaml_symbols(lines, true),
+        ".json" | ".jsonc" | ".json5" => extract_json_yaml_symbols(lines, true),
         ".yaml" | ".yml" => extract_json_yaml_symbols(lines, false),
+        ".toml" => extract_toml_symbols(lines),
         ".sql" => extract_sql_symbols(lines),
         ".proto" => extract_proto_symbols(lines),
         ".graphql" | ".gql" | ".graphqls" => extract_graphql_symbols(lines),
