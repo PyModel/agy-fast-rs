@@ -3,16 +3,19 @@
 //! spans, MCP framing fragmentation, and compact diagnostics survival.
 //! All tests run strictly offline inside temporary directories.
 
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 use agy_fast::outliners::extract_symbols;
+#[cfg(unix)]
 use agy_fast::tools::apply_edits::run_apply_edits;
 use agy_fast::utils::fs_utils::glob_to_regex;
 use agy_fast::utils::output_filter::{
     FormatCompactCommandOutputParams, format_compact_command_output, normalize_terminal_output,
 };
 use proptest::prelude::*;
+#[cfg(unix)]
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -28,6 +31,7 @@ fn compact(stdout: &str, exit: i64) -> String {
     })
 }
 
+#[cfg(unix)]
 fn obj(value: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
     match value {
         Value::Object(map) => Ok(map),
@@ -201,7 +205,27 @@ fn mcp_content_length_framing_survives_arbitrary_chunk_splits() -> TestResult {
             .extend_from_slice(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
     }
 
+    let tmp = tempfile::tempdir()?;
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&home)?;
     let mut child = Command::new(BIN)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("PLUGIN_ROOT")
+        .env_remove("AGY_PLUGIN_ROOT")
+        .env_remove("GEMINI_HOME")
+        .env_remove("AGY_FAST_CACHE_DIR")
+        .env_remove("AGY_FAST_INVOKED_AS")
+        .env_remove("AGY_FAST_TOOLS")
+        .env_remove("AGY_FAST_SCHEMA_COMPAT")
+        .env_remove("AGY_FAST_EDITS_FORMAT")
+        .env_remove("AGY_FAST_SPILL")
+        .env_remove("AGY_FAST_SWARM_RULES")
+        .env_remove("AGY_FAST_HOST")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

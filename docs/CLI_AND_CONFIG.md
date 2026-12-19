@@ -53,7 +53,7 @@ agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test"
 # Apply edits from a JSON file, stdin, or base64 JSON
 agy-fast-mcp --cli edit --from-file edits.json
 agy-fast-mcp --cli edit --path src/main.rs --old "fn a()" --new "fn b()"
-agy-fast-mcp --cli edit --json-b64 eyJlZGl0cyI6W119
+agy-fast-mcp --cli edit --json-b64 eyJlZGl0cyI6W3sicGF0aCI6ImV4YW1wbGUudHh0IiwiY3JlYXRlIjoiaGVsbG9cbiJ9XX0=
 agy-fast-mcp --cli edit --stdin <<'EOF'
 {"edits":[{"path":"example.txt","create":"hello\n"}]}
 EOF

@@ -1448,15 +1448,12 @@ impl<'a> NormToRawCursor<'a> {
         while self.norm_pos < target_norm && self.raw_pos < self.bytes.len() {
             let rem = target_norm - self.norm_pos;
             let tail = self.bytes.get(self.raw_pos..).unwrap_or(&[]);
-            match memchr::memchr(b'\r', tail) {
+            let search_len = rem.min(tail.len());
+            let window = tail.get(..search_len).unwrap_or(tail);
+            match memchr::memchr(b'\r', window) {
                 None => {
-                    let step = rem.min(tail.len());
-                    self.raw_pos += step;
-                    self.norm_pos += step;
-                }
-                Some(dist) if dist >= rem => {
-                    self.raw_pos += rem;
-                    self.norm_pos += rem;
+                    self.raw_pos += search_len;
+                    self.norm_pos += search_len;
                 }
                 Some(dist) => {
                     self.raw_pos += dist;

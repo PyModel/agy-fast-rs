@@ -1,5 +1,7 @@
 //! Port of `src/utils/symbol-shorthand.ts` (mirrors gated `symbol-shorthand-rs`).
 
+use std::path::Path;
+
 use crate::utils::utf16::js_trim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,13 +46,29 @@ pub fn split_symbol_shorthand_spec(raw: &str) -> Option<SymbolShorthandSpec> {
         }
     } else {
         let after_slash = trimmed.rfind(['/', '\\']).map_or(0, |s| s + 1);
-        let first_after_slash = trimmed.get(after_slash..).and_then(|tail| {
-            tail.find('#')
-                .filter(|&rel| rel > 0)
-                .or_else(|| tail.get(1..).and_then(|rest| rest.find('#').map(|r| r + 1)))
-                .map(|rel| after_slash + rel)
-        });
-        (first_after_slash.or_else(|| trimmed.rfind('#')), 1)
+        let tail = trimmed.get(after_slash..).unwrap_or("");
+        let mut first_after_slash = None;
+        let mut first_with_extension = None;
+        for (rel, _) in tail.match_indices('#') {
+            if rel == 0 {
+                continue;
+            }
+            let pos = after_slash + rel;
+            first_after_slash.get_or_insert(pos);
+            if Path::new(trimmed.get(..pos).unwrap_or(""))
+                .extension()
+                .is_some()
+            {
+                first_with_extension = Some(pos);
+                break;
+            }
+        }
+        (
+            first_with_extension
+                .or(first_after_slash)
+                .or_else(|| trimmed.rfind('#')),
+            1,
+        )
     };
 
     let pos = split_at?;

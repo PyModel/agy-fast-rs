@@ -157,7 +157,7 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
-    let updater_fut = async {
+    let updater_prep_fut = async {
         if is_subagent {
             return None;
         }
@@ -170,8 +170,6 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
             }
             let current_version = read_installed_version(&updater_plugin_dir);
             let state = read_update_state(&env, Some(&updater_plugin_dir));
-            let notice =
-                consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env);
             let now = Timestamp::now();
             let now_ms = now.as_millisecond();
             let interval_ms = i64::try_from(settings.check_interval_ms).unwrap_or(i64::MAX);
@@ -187,17 +185,17 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
                 );
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
-            notice
+            Some((updater_plugin_dir, env, current_version))
         })
         .await
         .ok()
         .flatten()
     };
 
-    let (snapshot_opt, oversized_rule_res, update_notice, config_edits_res) = tokio::join!(
+    let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res) = tokio::join!(
         build_workspace_snapshot_with_options(&workspace_dir, &snapshot_opts),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
-        updater_fut,
+        updater_prep_fut,
         tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
     );
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
@@ -206,6 +204,17 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     let Some(snapshot) = snapshot_opt.filter(|s| !s.is_empty()) else {
         write_payload("{}\n");
         return 0;
+    };
+
+    let update_notice = if let Some((updater_plugin_dir, env, current_version)) = updater_prep {
+        tokio::task::spawn_blocking(move || {
+            consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
     };
 
     if !is_subagent {

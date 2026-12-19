@@ -33,8 +33,10 @@ static ANSI_REGEX: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\x1B(?:",
         r"\[[0-?]*[ -/]*(?:[@-~]|(?m:$))",
-        r"|\][^\x07\x1B\n]*(?:\x07|\x1B\\|\x1B?(?m:$))",
-        r"|[P_^X][^\x07\x1B\n]*(?:\x07|\x1B\\|\x1B?(?m:$))",
+        r"|\][^\x07\x1B]*(?:\x07|\x1B\\)",
+        r"|[P_^X][^\x07\x1B]*(?:\x07|\x1B\\)",
+        r"|\][^\x07\x1B\n]*(?:\x1B?(?m:$))",
+        r"|[P_^X][^\x07\x1B\n]*(?:\x1B?(?m:$))",
         r"|[@-Z\\-_]",
         r")",
     ))

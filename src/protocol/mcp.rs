@@ -1704,6 +1704,9 @@ mod tests {
     fn file_url_to_path_rejects_nul_bytes() {
         assert!(file_url_to_path("file:///tmp/a%00b").is_none());
         assert!(file_url_to_path("file:///tmp/a\0b").is_none());
+        #[cfg(windows)]
+        assert!(file_url_to_path("file:///C:/tmp/normal").is_some());
+        #[cfg(not(windows))]
         assert!(file_url_to_path("file:///tmp/normal").is_some());
     }
 

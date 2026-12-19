@@ -30,7 +30,7 @@ pub fn inspect_spill_cache() -> Value {
 }
 
 pub(crate) fn inspect_spill_cache_with_cached_config(
-    cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
+    _cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
 ) -> Value {
     let paths = config::resolve_spill_cache_paths();
     let raw_env = std::env::var("AGY_FAST_SPILL")
@@ -98,11 +98,6 @@ pub(crate) fn inspect_spill_cache_with_cached_config(
     };
 
     let read_cfg_for_safe_dir = |dir: &Path| {
-        if let Some((cached_dir, cached_map)) = cached_safe_cfg
-            && to_compare_path(dir) == to_compare_path(cached_dir)
-        {
-            return cached_map.cloned();
-        }
         config::read_safe_cache_config_json(dir, false)
             .ok()
             .flatten()

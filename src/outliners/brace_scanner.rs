@@ -63,6 +63,22 @@ fn prev_non_ws(line: &str, start: usize, end: usize) -> Option<(usize, char)> {
     None
 }
 
+/// Return the last non-whitespace character before `end` on the same line without
+/// scanning the entire line prefix.
+#[inline]
+fn prev_non_ws_before_line_start(text: &str, end: usize) -> Option<char> {
+    let prefix = text.get(..end.min(text.len()))?;
+    for ch in prefix.chars().rev() {
+        if ch == '\n' {
+            return None;
+        }
+        if !is_ws_char(ch) {
+            return Some(ch);
+        }
+    }
+    None
+}
+
 /// Return whether a `/` at byte offset `slash_idx` starts a JS/TS regex literal
 /// rather than a division operator.
 #[must_use]
@@ -237,19 +253,18 @@ pub fn find_closing_regex_slash_on_line(
             continue;
         }
         if b == b'/' {
-            // AR-22: Reject `</` inside a regex candidate opened after `>` so JSX text
-            // like `<span>/</span>` or `<span>/ {x} </span>` does not pair `/` with `</span>`.
-            if text
-                .get(scan_start..=i)
-                .is_some_and(|body| body.contains("</"))
+            // AR-22: Reject a JSX closing-tag slash inside a regex candidate opened after `>`
+            // so JSX text like `<span>/</span>` or `<span>/ {x} </span>` does not pair `/`
+            // with `</span>`. Slashes inside regex character classes (e.g. `/[</{]/`) and
+            // other regex content do not precede a JSX tag name and stay valid.
+            if i > 0
+                && bytes.get(i - 1) == Some(&b'<')
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&next| next == b'>' || is_ident_byte(next))
+                && prev_non_ws_before_line_start(text, open_slash_idx).is_some_and(|ch| ch == '>')
             {
-                let line_start = text
-                    .get(..open_slash_idx)
-                    .and_then(|prefix| prefix.rfind('\n'))
-                    .map_or(0, |nl| nl + 1);
-                if prev_non_ws(text, line_start, open_slash_idx).is_some_and(|(_, ch)| ch == '>') {
-                    return None;
-                }
+                return None;
             }
             return Some(i);
         }

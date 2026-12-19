@@ -830,22 +830,31 @@ mod tests {
 
     #[test]
     fn regex_free_host_matchers_preserve_behavior() {
+        let empty_env = HashMap::new();
         assert_eq!(parse_host_semver("v1.5.7-rc.1"), Some((1, 5, 7)));
         assert_eq!(parse_host_semver("1.2.3.4"), Some((1, 2, 3)));
         assert_eq!(
             parse_host_override(Some("cli@1.5.3")),
             Some((HostSurface::Cli, Some("1.5.3".to_owned())))
         );
-        assert!(should_always_load_tools(Some("Claude-Code"), None));
-        assert!(!should_always_load_tools(Some("antigravity-cli"), None));
+        assert!(should_always_load_tools(
+            Some("Claude-Code"),
+            Some(&empty_env)
+        ));
+        assert!(!should_always_load_tools(
+            Some("antigravity-cli"),
+            Some(&empty_env)
+        ));
         let third = detect_host_identity(&HostSignals {
             client_name: Some("Visual Studio Code".to_owned()),
+            env: Some(HashMap::new()),
             ..HostSignals::default()
         });
         assert_eq!(third.surface, HostSurface::Unknown);
         let cli = detect_host_identity(&HostSignals {
             client_name: Some("google-antigravity-cli".to_owned()),
             client_version: Some("1.5.4".to_owned()),
+            env: Some(HashMap::new()),
             ..HostSignals::default()
         });
         assert_eq!(cli.surface, HostSurface::Cli);

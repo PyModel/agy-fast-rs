@@ -1,7 +1,9 @@
 //! Compact unified diff generation and byte-budget packing for `apply_edits`.
 //! Port of the diff logic from `src/tools/apply-edits.ts`.
 
-use crate::utils::fs_utils::{DecodeTextBufferOptions, decode_text_buffer, has_utf8_bom};
+use crate::utils::fs_utils::{
+    DecodeTextBufferOptions, TextFileEncoding, decode_text_buffer, has_utf8_bom,
+};
 
 use super::hunks::{MatchSpan, compute_line_starts, offset_to_line};
 
@@ -480,6 +482,7 @@ pub(super) fn build_compact_diff_for_create(
     }
 
     let orig_buf = original_buffer.unwrap_or(&[]);
+    let mut legacy_encoding: Option<TextFileEncoding> = None;
     let raw_old = if let Ok(decoded) = decode_text_buffer(
         orig_buf,
         &DecodeTextBufferOptions {
@@ -488,6 +491,9 @@ pub(super) fn build_compact_diff_for_create(
             file_path: Some(rel_path),
         },
     ) {
+        if decoded.encoding != TextFileEncoding::Utf8 {
+            legacy_encoding = Some(decoded.encoding);
+        }
         decoded.content
     } else {
         let payload = if has_utf8_bom(orig_buf) {
@@ -503,6 +509,17 @@ pub(super) fn build_compact_diff_for_create(
     let mut hunks = format_unified_hunks_from_ops(&ops, DIFF_CONTEXT_LINES);
     if hunks.is_empty() {
         if old_trailing_nl == new_trailing_nl {
+            if let Some(encoding) = legacy_encoding {
+                let utf8_bytes = create_body_normalized.as_bytes();
+                let byte_identical = orig_buf == utf8_bytes
+                    || (has_utf8_bom(orig_buf) && orig_buf.get(3..) == Some(utf8_bytes));
+                if !byte_identical {
+                    return format!(
+                        "--- a/{rel_path}\n+++ b/{rel_path}\n@@ encoding conversion @@\n- encoding: {}\n+ encoding: utf-8",
+                        encoding.as_str()
+                    );
+                }
+            }
             return String::new();
         }
         let note = if old_trailing_nl {
@@ -565,12 +582,12 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
             }
         }
 
-        truncated = true;
         if last_body_end > 0 {
             let valid_slice = candidate_lines.get(..last_body_end).unwrap_or(&[]);
             kept.extend(valid_slice.iter().copied());
+            truncated = true;
+            break;
         }
-        break;
     }
 
     if kept.is_empty() {

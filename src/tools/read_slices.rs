@@ -884,20 +884,20 @@ fn read_text_file_bounded_single_open(
 
     let content_bytes = decoded.content.as_bytes();
     let total_lines = memchr::memchr_iter(b'\n', content_bytes).count() + 1;
-    let lines: Vec<String> = if let Some(cap) = stop_after_line {
-        decoded
-            .content
-            .split('\n')
-            .take(cap)
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect()
-    } else {
-        decoded
-            .content
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect()
-    };
+    let mut split = decoded.content.split('\n').peekable();
+    let mut lines: Vec<String> = Vec::new();
+    while stop_after_line.is_none_or(|cap| lines.len() < cap) {
+        let Some(segment) = split.next() else {
+            break;
+        };
+        let terminated_by_lf = split.peek().is_some();
+        let line = if terminated_by_lf {
+            segment.strip_suffix('\r').unwrap_or(segment)
+        } else {
+            segment
+        };
+        lines.push(line.to_string());
+    }
     Ok(LoadedFile {
         lines,
         total_lines,
@@ -2032,7 +2032,7 @@ fn run_read_slices_sync(
                 let total_lines_i = i64::try_from(total_lines).unwrap_or(i64::MAX);
                 let mut blocks: Vec<String> = Vec::new();
                 let mut has_valid_range = false;
-                let mut emitted_intervals: Vec<(usize, usize)> = Vec::new();
+                let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
                 for range_opt in raw_ranges {
                     let Some((va, vb)) = range_opt else {
@@ -2081,26 +2081,32 @@ fn run_read_slices_sync(
                     let start_u = usize::try_from(start).unwrap_or(1);
                     let end_u = usize::try_from(end).unwrap_or(1);
 
-                    // Deduplicate lines already emitted by earlier overlapping ranges in this slice request.
-                    let mut uncovered: Vec<(usize, usize)> = vec![(start_u, end_u)];
-                    for &(es, ee) in &emitted_intervals {
-                        let mut next = Vec::with_capacity(uncovered.len());
-                        for (cs, ce) in uncovered {
-                            if ce < es || cs > ee {
-                                next.push((cs, ce));
-                            } else {
-                                if cs < es {
-                                    next.push((cs, es - 1));
-                                }
-                                if ce > ee {
-                                    next.push((ee + 1, ce));
-                                }
+                    // Deduplicate lines already emitted by earlier overlapping ranges in this slice
+                    // request using an ordered interval index (no rescan of all earlier ranges).
+                    let mut uncovered: Vec<(usize, usize)> = Vec::new();
+                    let mut cursor = start_u;
+                    if let Some((_, &pe)) = emitted_intervals.range(..=start_u).next_back()
+                        && pe >= cursor
+                    {
+                        cursor = pe.saturating_add(1);
+                    }
+                    if cursor <= end_u {
+                        for (&is, &ie) in emitted_intervals.range(cursor..) {
+                            if is > end_u {
+                                break;
                             }
+                            if is > cursor {
+                                uncovered.push((cursor, is - 1));
+                            }
+                            if ie >= end_u {
+                                cursor = end_u.saturating_add(1);
+                                break;
+                            }
+                            cursor = cursor.max(ie.saturating_add(1));
                         }
-                        uncovered = next;
-                        if uncovered.is_empty() {
-                            break;
-                        }
+                    }
+                    if cursor <= end_u {
+                        uncovered.push((cursor, end_u));
                     }
 
                     if uncovered.is_empty() {
@@ -2119,20 +2125,23 @@ fn run_read_slices_sync(
                         blocks.push(snippet.join("\n"));
                     }
 
-                    emitted_intervals.push((start_u, end_u));
-                    emitted_intervals.sort_unstable();
-                    let mut merged: Vec<(usize, usize)> =
-                        Vec::with_capacity(emitted_intervals.len());
-                    for (ms, me) in emitted_intervals {
-                        if let Some(last) = merged.last_mut()
-                            && ms <= last.1.saturating_add(1)
-                        {
-                            last.1 = last.1.max(me);
-                        } else {
-                            merged.push((ms, me));
-                        }
+                    let mut new_start = start_u;
+                    let mut new_end = end_u;
+                    if let Some((&ps, &pe)) = emitted_intervals.range(..=new_start).next_back()
+                        && pe.saturating_add(1) >= new_start
+                    {
+                        new_start = ps;
+                        new_end = new_end.max(pe);
+                        emitted_intervals.remove(&ps);
                     }
-                    emitted_intervals = merged;
+                    while let Some((&ns, &ne)) = emitted_intervals.range(new_start..).next() {
+                        if ns > new_end.saturating_add(1) {
+                            break;
+                        }
+                        new_end = new_end.max(ne);
+                        emitted_intervals.remove(&ns);
+                    }
+                    emitted_intervals.insert(new_start, new_end);
                 }
 
                 let full_text = format!(

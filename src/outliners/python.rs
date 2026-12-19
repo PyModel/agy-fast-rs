@@ -542,7 +542,8 @@ pub(crate) fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLe
                 let mut next = pos + 1;
                 // Skip optional `[fill]align` (`<`, `>`, `=`, `^`) so fill char `{` or `}`
                 // (e.g. `f"{x:{<10}"`) never corrupts `spec_depth`.
-                if let Some((_, fill_len)) = next_char_at(text, next)
+                if let Some((fill_ch, fill_len)) = next_char_at(text, next)
+                    && fill_ch != '}'
                     && bytes
                         .get(next + fill_len)
                         .copied()
@@ -1169,7 +1170,8 @@ pub fn extract_python_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                         j += 1;
                         // Skip optional `[fill]align` (`<`, `>`, `=`, `^`) so fill char `{` or `}`
                         // never locks `f_expr_stack`.
-                        if let Some((_, fill_len)) = next_char_at(line, j)
+                        if let Some((fill_ch, fill_len)) = next_char_at(line, j)
+                            && fill_ch != '}'
                             && bytes
                                 .get(j + fill_len)
                                 .copied()
@@ -1374,7 +1376,11 @@ pub fn extract_python_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             }
         }
 
-        let in_class = suite_stack.last().is_some_and(|s| s.kind == "class");
+        let in_class = suite_stack
+            .iter()
+            .rev()
+            .find(|s| matches!(s.kind, "class" | "function" | "method"))
+            .is_some_and(|s| s.kind == "class");
         let final_kind: &'static str = match item.raw_kind {
             PyRawKind::Class => "class",
             PyRawKind::Callable => {

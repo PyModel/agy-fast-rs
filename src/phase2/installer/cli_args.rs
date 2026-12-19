@@ -490,7 +490,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
         } else if a == "--project" {
             if let Some(next) = args.get(i + 1)
                 && !next.starts_with('-')
-                && !KNOWN_COMMANDS.contains(&next.as_str())
+                && !(positional.is_empty() && KNOWN_COMMANDS.contains(&next.as_str()))
             {
                 if next.trim().is_empty() {
                     return Err(String::from("Missing directory path after --project"));

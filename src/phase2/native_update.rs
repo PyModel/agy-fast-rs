@@ -663,7 +663,6 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub remote: &'a RemoteVersionInfo,
     pub current_version: &'a str,
     pub install_kind: InstallKind,
-    pub background: bool,
     pub updated_known_tags: Option<BTreeMap<String, String>>,
     pub compare_url: Option<String>,
     pub explicit_checksums: Option<&'a str>,
@@ -938,11 +937,9 @@ pub(crate) fn apply_native_release_update(
             last_applied_from: Some(Some(ctx.current_version.to_string())),
             last_applied_at: Some(Some(ctx.timestamp.to_string())),
             last_applied_commit: Some(ctx.remote.commit_sha.clone()),
-            notified_applied_version: Some(if ctx.background {
-                None
-            } else {
-                Some(next_version.clone())
-            }),
+            // Keep the SessionStart reload reminder pending; the direct updater command does
+            // not deliver reload guidance on its own.
+            notified_applied_version: Some(None),
             notified_available_version: Some(None),
             notified_available_commit: Some(None),
             known_tag_commits: Some(final_known_tags),

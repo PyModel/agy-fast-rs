@@ -251,19 +251,16 @@ fn parse_go_func_header(lines: &[String], start_idx: usize) -> Option<(String, &
     {
         let clean = strip_go_line_comment(l);
         let c_start = if offset == 0 { pos } else { 0 };
-        for (rel, &b) in clean
-            .as_bytes()
-            .get(c_start..)
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
-            let idx = c_start + rel;
+        let clean_bytes = clean.as_bytes();
+        let mut idx = c_start;
+        while idx < clean_bytes.len() {
+            let b = clean_bytes[idx];
             if b == b'(' {
                 if paren_depth > 0 {
                     combined.push('(');
                 }
                 paren_depth += 1;
+                idx += 1;
             } else if b == b')' {
                 paren_depth = paren_depth.saturating_sub(1);
                 if paren_depth == 0 {
@@ -271,8 +268,16 @@ fn parse_go_func_header(lines: &[String], start_idx: usize) -> Option<(String, &
                     break;
                 }
                 combined.push(')');
+                idx += 1;
             } else if paren_depth > 0 {
-                combined.push(char::from(b));
+                if let Some(ch) = clean.get(idx..).and_then(|s| s.chars().next()) {
+                    combined.push(ch);
+                    idx += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                idx += 1;
             }
         }
         if closed_recv_col.is_some() {
@@ -293,17 +298,66 @@ fn parse_go_func_header(lines: &[String], start_idx: usize) -> Option<(String, &
     Some((name, "method"))
 }
 
-/// Parse a Go `const` or `var` spec line (either standalone after `const`/`var` or inside a group).
-fn parse_go_value_spec_name(spec: &str) -> Option<String> {
+/// Parse all non-blank identifiers in a Go `const` or `var` spec line
+/// (either standalone after `const`/`var` or inside a group).
+fn parse_go_value_spec_names(spec: &str) -> Vec<String> {
     let clean = js_trim(strip_go_line_comment(spec));
     if clean.is_empty() || clean.starts_with(')') {
-        return None;
+        return Vec::new();
     }
-    let (name, _) = read_ident(clean, 0)?;
-    if name == "_" {
-        return None;
+    let mut names = Vec::new();
+    let mut pos = 0usize;
+    while let Some((name, next)) = read_ident(clean, pos) {
+        if name != "_" {
+            names.push(name.to_owned());
+        }
+        let after = skip_ws(clean, next);
+        if clean.as_bytes().get(after) == Some(&b',') {
+            pos = skip_ws(clean, after + 1);
+        } else {
+            break;
+        }
     }
-    Some(name.to_owned())
+    names
+}
+
+/// Parse a Go grouped type spec that may span multiple lines because of a generic
+/// type parameter list, e.g. `C[` / `T any,` / `] struct{}`.
+fn parse_go_multiline_type_spec(
+    lines: &[String],
+    start_idx: usize,
+) -> Option<(String, &'static str)> {
+    let first = lines.get(start_idx)?;
+    let first_clean = js_trim(strip_go_line_comment(first));
+    if let Some(parsed) = parse_go_type_spec(first_clean) {
+        return Some(parsed);
+    }
+    let mut combined = String::new();
+    let mut state = ScanState::default();
+    let mut bracket_depth = 0isize;
+    let max_line = lines.len().min(start_idx.saturating_add(64));
+    for (offset, line) in lines
+        .get(start_idx..max_line)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        let scan = scan_braces_on_line(line, &mut state, BraceLang::Go, false, false);
+        bracket_depth = bracket_depth
+            .saturating_add(isize::try_from(scan.open_bracket).unwrap_or(isize::MAX))
+            .saturating_sub(isize::try_from(scan.close_bracket).unwrap_or(isize::MAX));
+        if !combined.is_empty() {
+            combined.push(' ');
+        }
+        combined.push_str(js_trim(strip_go_line_comment(line)));
+        if offset == 0 && bracket_depth <= 0 {
+            break;
+        }
+        if bracket_depth <= 0 && !combined.is_empty() {
+            break;
+        }
+    }
+    parse_go_type_spec(&combined)
 }
 
 fn find_go_spec_end(lines: &[String], start_idx: usize) -> usize {
@@ -359,6 +413,7 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut active_group: Option<GoGroupKind> = None;
     let mut group_paren_depth = 0usize;
     let mut group_brace_depth = 0usize;
+    let mut group_bracket_depth = 0usize;
 
     for (i, line) in lines.iter().enumerate() {
         let was_in_comment = comment_state.in_block_comment;
@@ -366,6 +421,7 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
         let top_brace_before = top_brace_depth;
         let paren_before = group_paren_depth;
         let brace_before = group_brace_depth;
+        let bracket_before = group_bracket_depth;
 
         let scan = scan_braces_on_line(line, &mut comment_state, BraceLang::Go, false, false);
         top_brace_depth = top_brace_depth
@@ -378,6 +434,9 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             group_paren_depth = group_paren_depth
                 .saturating_add(scan.open_paren)
                 .saturating_sub(scan.close_paren);
+            group_bracket_depth = group_bracket_depth
+                .saturating_add(scan.open_bracket)
+                .saturating_sub(scan.close_bracket);
         }
 
         if was_in_comment || was_in_backtick {
@@ -396,10 +455,14 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
         }
 
         if let Some(group_kind) = active_group {
-            if paren_before == 1 && brace_before == 0 && !trimmed.starts_with(')') {
+            if paren_before == 1
+                && brace_before == 0
+                && bracket_before == 0
+                && !trimmed.starts_with(')')
+            {
                 match group_kind {
                     GoGroupKind::Type => {
-                        if let Some((name, kind)) = parse_go_type_spec(trimmed) {
+                        if let Some((name, kind)) = parse_go_multiline_type_spec(lines, i) {
                             let end_line = if kind == "struct" || kind == "interface" {
                                 find_brace_block_end(lines, i, BraceLang::Go)
                             } else {
@@ -416,17 +479,18 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                         }
                     }
                     GoGroupKind::Const | GoGroupKind::Var => {
-                        if let Some(name) = parse_go_value_spec_name(trimmed) {
-                            let kind = if group_kind == GoGroupKind::Const {
-                                "const"
-                            } else {
-                                "var"
-                            };
+                        let kind = if group_kind == GoGroupKind::Const {
+                            "const"
+                        } else {
+                            "var"
+                        };
+                        let end_line = find_go_spec_end(lines, i);
+                        for name in parse_go_value_spec_names(trimmed) {
                             symbols.push(SymbolEntry {
                                 kind: kind.to_owned(),
                                 name,
                                 start_line: i + 1,
-                                end_line: find_go_spec_end(lines, i),
+                                end_line,
                                 depth: 0,
                                 detail: None,
                             });
@@ -436,6 +500,7 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             }
             if group_paren_depth == 0 {
                 active_group = None;
+                group_bracket_depth = 0;
             }
             continue;
         }
@@ -444,11 +509,9 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             continue;
         }
 
-        if !line.starts_with(' ')
-            && !line.starts_with('\t')
-            && let Some(gm) = GO_GROUP_OPEN_RE
-                .as_ref()
-                .and_then(|re| re.captures(trimmed))
+        if let Some(gm) = GO_GROUP_OPEN_RE
+            .as_ref()
+            .and_then(|re| re.captures(trimmed))
             && let Some(kw) = gm.get(1).map(|m| m.as_str())
         {
             active_group = Some(match kw {
@@ -458,6 +521,7 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             });
             group_paren_depth = scan.open_paren.saturating_sub(scan.close_paren).max(1);
             group_brace_depth = scan.open.saturating_sub(scan.close);
+            group_bracket_depth = scan.open_bracket.saturating_sub(scan.close_bracket);
             continue;
         }
 
@@ -503,17 +567,22 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 .first()
                 .copied()
                 .is_some_and(|b| b.is_ascii_whitespace())
-            && let Some(name) = parse_go_value_spec_name(rest)
         {
-            symbols.push(SymbolEntry {
-                kind: "const".to_owned(),
-                name,
-                start_line: i + 1,
-                end_line: find_go_spec_end(lines, i),
-                depth: 0,
-                detail: None,
-            });
-            continue;
+            let names = parse_go_value_spec_names(rest);
+            if !names.is_empty() {
+                let end_line = find_go_spec_end(lines, i);
+                for name in names {
+                    symbols.push(SymbolEntry {
+                        kind: "const".to_owned(),
+                        name,
+                        start_line: i + 1,
+                        end_line,
+                        depth: 0,
+                        detail: None,
+                    });
+                }
+                continue;
+            }
         }
 
         if let Some(rest) = line.strip_prefix("var")
@@ -522,16 +591,21 @@ pub fn extract_go_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 .first()
                 .copied()
                 .is_some_and(|b| b.is_ascii_whitespace())
-            && let Some(name) = parse_go_value_spec_name(rest)
         {
-            symbols.push(SymbolEntry {
-                kind: "var".to_owned(),
-                name,
-                start_line: i + 1,
-                end_line: find_go_spec_end(lines, i),
-                depth: 0,
-                detail: None,
-            });
+            let names = parse_go_value_spec_names(rest);
+            if !names.is_empty() {
+                let end_line = find_go_spec_end(lines, i);
+                for name in names {
+                    symbols.push(SymbolEntry {
+                        kind: "var".to_owned(),
+                        name,
+                        start_line: i + 1,
+                        end_line,
+                        depth: 0,
+                        detail: None,
+                    });
+                }
+            }
         }
     }
 
@@ -576,24 +650,25 @@ fn find_rust_semi_end(lines: &[String], start_idx: usize) -> usize {
     start_idx + 1
 }
 
-/// Strip comments from a single Rust header line (preserving strings).
-fn strip_rust_line_comments(line: &str) -> String {
+/// Strip comments from a single Rust header line (preserving strings), carrying
+/// nested block-comment depth across lines through `block_depth`.
+fn strip_rust_line_comments_with_depth(line: &str, block_depth: &mut usize) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut in_double = false;
     let mut escape = false;
-    let mut block_depth = 0usize;
+    let mut depth = *block_depth;
 
     while i < bytes.len() {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
-        if block_depth > 0 {
+        if depth > 0 {
             if b == b'/' && next == Some(b'*') {
-                block_depth += 1;
+                depth += 1;
                 i += 2;
             } else if b == b'*' && next == Some(b'/') {
-                block_depth -= 1;
+                depth -= 1;
                 out.push(' ');
                 i += 2;
             } else {
@@ -629,7 +704,7 @@ fn strip_rust_line_comments(line: &str) -> String {
             break;
         }
         if b == b'/' && next == Some(b'*') {
-            block_depth = 1;
+            depth = 1;
             i += 2;
             continue;
         }
@@ -649,6 +724,7 @@ fn strip_rust_line_comments(line: &str) -> String {
             i += 1;
         }
     }
+    *block_depth = depth;
     out
 }
 
@@ -657,6 +733,7 @@ fn format_rust_impl_name(
     lines: &[String],
     start_idx: usize,
     first_line_after_impl: &str,
+    mut comment_depth: usize,
 ) -> Option<String> {
     let mut header = String::new();
     let max_line = lines.len().min(start_idx.saturating_add(10));
@@ -670,8 +747,10 @@ fn format_rust_impl_name(
         let cleaned = if offset == 0 {
             first_line_after_impl
         } else {
-            cleaned_owned =
-                strip_rust_line_comments(lines.get(start_idx + offset).map_or("", String::as_str));
+            cleaned_owned = strip_rust_line_comments_with_depth(
+                lines.get(start_idx + offset).map_or("", String::as_str),
+                &mut comment_depth,
+            );
             cleaned_owned.as_str()
         };
         let bytes = cleaned.as_bytes();
@@ -790,7 +869,8 @@ struct ParsedRustItem {
 
 fn parse_rust_item(lines: &[String], line_idx: usize) -> Option<ParsedRustItem> {
     let raw_line = lines.get(line_idx)?;
-    let line = strip_rust_line_comments(raw_line);
+    let mut comment_depth = 0usize;
+    let line = strip_rust_line_comments_with_depth(raw_line, &mut comment_depth);
     let bytes = line.as_bytes();
     let mut pos = skip_ws(&line, 0);
     if pos >= bytes.len() {
@@ -903,7 +983,7 @@ fn parse_rust_item(lines: &[String], line_idx: usize) -> Option<ParsedRustItem> 
                 return None;
             }
             let after_impl = line.get(kw_end..).unwrap_or("");
-            let name = format_rust_impl_name(lines, line_idx, after_impl)?;
+            let name = format_rust_impl_name(lines, line_idx, after_impl, comment_depth)?;
             Some(ParsedRustItem {
                 kind: "impl".to_owned(),
                 name,
@@ -966,8 +1046,12 @@ fn parse_rust_item(lines: &[String], line_idx: usize) -> Option<ParsedRustItem> 
     }
 }
 
-fn is_rust_extern_block_start(line: &str) -> bool {
-    let stripped = strip_rust_line_comments(line);
+fn is_rust_extern_block_start(lines: &[String], start_idx: usize) -> bool {
+    let Some(line) = lines.get(start_idx) else {
+        return false;
+    };
+    let mut comment_depth = 0usize;
+    let stripped = strip_rust_line_comments_with_depth(line, &mut comment_depth);
     let trimmed = js_trim(&stripped);
     let Some(rest) = trimmed
         .strip_prefix("unsafe")
@@ -999,7 +1083,19 @@ fn is_rust_extern_block_start(line: &str) -> bool {
     {
         s = js_trim(after_q.get(end_q + 1..).unwrap_or(""));
     }
-    s.starts_with('{')
+    if !s.is_empty() {
+        return s.starts_with('{');
+    }
+    let max_line = lines.len().min(start_idx.saturating_add(16));
+    for line in lines.get(start_idx + 1..max_line).unwrap_or(&[]) {
+        let cleaned = strip_rust_line_comments_with_depth(line, &mut comment_depth);
+        let t = js_trim(&cleaned);
+        if t.is_empty() {
+            continue;
+        }
+        return t.starts_with('{');
+    }
+    false
 }
 
 struct RustContainer {
@@ -1046,7 +1142,7 @@ pub fn extract_rust_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             continue;
         }
 
-        if is_rust_extern_block_start(line) {
+        if is_rust_extern_block_start(lines, i) {
             let end_line = find_brace_block_end(lines, i, BraceLang::Rust);
             if end_line > ln {
                 containers.push(RustContainer { end_line });

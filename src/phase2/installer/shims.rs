@@ -45,6 +45,15 @@ pub struct Ps1PolicyProbe {
     pub source: &'static str,
 }
 
+impl Ps1PolicyProbe {
+    fn is_conclusive(&self) -> bool {
+        matches!(self.source, "env" | "platform")
+            || (self.source == "probe"
+                && !self.policy.is_empty()
+                && !self.policy.eq_ignore_ascii_case("unknown"))
+    }
+}
+
 const SHIM_SPECS: &[ShimSpec] = if cfg!(windows) {
     &[
         ShimSpec {
@@ -448,12 +457,17 @@ pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> 
         let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
         match wait_child_with_timeout(&mut child, PS_POLICY_PROBE_TIMEOUT) {
             ChildWaitOutcome::Exited(status) if status.success() => {
-                let stdout_bytes = recv_pipe_bounded(
+                let Ok(stdout_bytes) = recv_pipe_bounded(
                     stdout_rx,
                     Instant::now() + PS_PIPE_RECV_TIMEOUT,
                     "powershell stdout",
-                )
-                .unwrap_or_default();
+                ) else {
+                    return Ps1PolicyProbe {
+                        allowed: false,
+                        policy: String::from("unknown"),
+                        source: "probe-error",
+                    };
+                };
                 let stdout = String::from_utf8_lossy(&stdout_bytes);
                 let policy = stdout
                     .lines()
@@ -461,13 +475,16 @@ pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> 
                     .find(|l| !l.is_empty())
                     .unwrap_or("")
                     .to_string();
+                if policy.is_empty() {
+                    return Ps1PolicyProbe {
+                        allowed: false,
+                        policy: String::from("unknown"),
+                        source: "probe-error",
+                    };
+                }
                 Ps1PolicyProbe {
                     allowed: is_powershell_execution_policy_permissive(&policy),
-                    policy: if policy.is_empty() {
-                        String::from("unknown")
-                    } else {
-                        policy
-                    },
+                    policy,
                     source: "probe",
                 }
             }
@@ -635,7 +652,7 @@ pub fn sync_bin_shims(
         installed.push(shim_path);
     }
 
-    if cfg!(windows) && !ps1_policy.allowed {
+    if cfg!(windows) && !ps1_policy.allowed && ps1_policy.is_conclusive() {
         for spec in WINDOWS_PS1_SHIM_SPECS {
             let ps1_path = shim_dir.join(spec.file_name);
             if is_shim_owned_by_install(&ps1_path, shim_dir, spec.kind, &target_bin, plugin_dir)

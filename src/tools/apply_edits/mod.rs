@@ -3,7 +3,7 @@
 mod diff;
 mod hunks;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -634,9 +634,6 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
 
 fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<(), String> {
     for plan in plans {
-        if plan.is_no_op {
-            continue;
-        }
         let target = &plan.write_target_path;
         let current = match fs::symlink_metadata(target) {
             Ok(meta) => Some(meta),
@@ -673,32 +670,31 @@ fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<(), String> {
 }
 
 async fn commit_planned_writes(plans: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>, String> {
-    let _guard = PENDING_EDIT_COMMIT.lock().await;
-    let plans = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        let _guard = PENDING_EDIT_COMMIT.blocking_lock();
         commit_planned_writes_sync(&plans)?;
+
+        let mut affected_paths: Vec<PathBuf> = Vec::new();
+        let mut created_any = false;
+        for plan in &plans {
+            if plan.is_no_op {
+                continue;
+            }
+            affected_paths.push(plan.abs_path.clone());
+            if plan.write_target_path != plan.abs_path {
+                affected_paths.push(plan.write_target_path.clone());
+            }
+            if plan.created {
+                created_any = true;
+            }
+        }
+        if !affected_paths.is_empty() {
+            invalidate_caches_after_write(&affected_paths, created_any);
+        }
         Ok::<Vec<PlannedWrite>, String>(plans)
     })
     .await
-    .map_err(|err| format!("Write failed (commit task panicked or cancelled): {err}"))??;
-
-    let mut affected_paths: Vec<PathBuf> = Vec::new();
-    let mut created_any = false;
-    for plan in &plans {
-        if plan.is_no_op {
-            continue;
-        }
-        affected_paths.push(plan.abs_path.clone());
-        if plan.write_target_path != plan.abs_path {
-            affected_paths.push(plan.write_target_path.clone());
-        }
-        if plan.created {
-            created_any = true;
-        }
-    }
-    if !affected_paths.is_empty() {
-        invalidate_caches_after_write(&affected_paths, created_any);
-    }
-    Ok(plans)
+    .map_err(|err| format!("Write failed (commit task panicked or cancelled): {err}"))?
 }
 
 fn resolve_hunk_field_with_aliases<'a>(
@@ -1090,25 +1086,6 @@ struct NormalizedFileEdit {
     entry_errors: Vec<String>,
 }
 
-fn path_merge_key(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
-        s.to_lowercase()
-    } else {
-        s.into_owned()
-    }
-}
-
-#[cfg(unix)]
-fn regular_file_dev_ino(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    Some((meta.dev(), meta.ino()))
-}
-
 struct MergedFileEdit {
     abs_path: PathBuf,
     write_target_path: PathBuf,
@@ -1477,9 +1454,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     let base_cwd_plan = base_cwd.clone();
     let canonical_base_cwd_plan = canonical_base_cwd.clone();
     let plan_res = tokio::task::spawn_blocking(move || {
-        let mut merged_by_path: IndexMap<String, MergedFileEdit> = IndexMap::new();
-        #[cfg(unix)]
-        let mut dev_ino_to_key: HashMap<(u64, u64), String> = HashMap::new();
+        let mut merged_by_path: IndexMap<PathBuf, MergedFileEdit> = IndexMap::new();
         let mut validation_errors: Vec<String> = Vec::new();
 
         for (i, entry) in normalized_edits.into_iter().enumerate() {
@@ -1554,15 +1529,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 continue;
             }
 
-            let mut merge_key = path_merge_key(&write_target_path);
-            #[cfg(unix)]
-            let file_dev_ino = regular_file_dev_ino(&write_target_path);
-            #[cfg(unix)]
-            if let Some(di) = file_dev_ino
-                && let Some(existing_key) = dev_ino_to_key.get(&di)
-            {
-                merge_key.clone_from(existing_key);
-            }
+            let merge_key = write_target_path.clone();
 
             if let Some(existing) = merged_by_path.get_mut(&merge_key) {
                 if has_create || existing.create.is_some() {
@@ -1575,10 +1542,6 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                     existing.hunks.extend(new_hunks);
                 }
             } else {
-                #[cfg(unix)]
-                if let Some(di) = file_dev_ino {
-                    dev_ino_to_key.insert(di, merge_key.clone());
-                }
                 merged_by_path.insert(
                     merge_key,
                     MergedFileEdit {

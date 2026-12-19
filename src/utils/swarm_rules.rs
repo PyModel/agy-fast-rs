@@ -574,7 +574,13 @@ struct GitRepoInfo {
 }
 
 fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
-    let mut current = canonicalize_dir_sync(workspace_dir);
+    // Avoid re-parsing an already-canonical path through string-based resolution, which
+    // trims trailing whitespace from valid directory names and loses the repository.
+    let mut current = if workspace_dir.is_absolute() {
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf())
+    } else {
+        canonicalize_dir_sync(workspace_dir)
+    };
     for _ in 0..32 {
         let dot_git = current.join(".git");
         match std::fs::symlink_metadata(&dot_git) {

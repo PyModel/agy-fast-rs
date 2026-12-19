@@ -929,7 +929,9 @@ fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
                 }
             }
 
-            first_error_line_idx.get_or_insert(if from < i.saturating_sub(1) { from } else { i });
+            // The diagnostic itself is the required line; Go lookback and file headers
+            // included via `from` are optional context around it.
+            first_error_line_idx.get_or_insert(i);
             for j in from..=to {
                 keep_indices.insert(j);
             }
@@ -983,7 +985,12 @@ fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
     if head_budget >= 24
         && let Some(first_pos) = first_pos_in_candidates
     {
-        if first_err_idx > 0 {
+        let context_before = candidate_indices.get(..first_pos).unwrap_or(&[]);
+        let mut with_context: Vec<usize> = context_before.to_vec();
+        with_context.push(first_err_idx);
+        if utf16_len(&render_selected_indices(lines, &with_context, true, true)) <= head_budget {
+            head_indices = with_context;
+        } else if first_err_idx > 0 {
             let prev_idx = first_err_idx - 1;
             let lead_if_prev = if prev_idx > 0 {
                 format_omitted_lines_marker(prev_idx, true).len() + 1
@@ -1000,6 +1007,9 @@ fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
         }
 
         for &idx in candidate_indices.get(first_pos..).unwrap_or(&[]) {
+            if head_indices.contains(&idx) {
+                continue;
+            }
             if head_indices.last().is_some_and(|&last| idx > last + 1) {
                 break;
             }
@@ -1341,7 +1351,9 @@ fn extract_exit_zero_signals(lines: &[&str], summary_text: &str) -> Option<Strin
                     .or_else(|| caps.get(2))
                     .and_then(|m| m.as_str().parse::<usize>().ok())
                 {
-                    hidden_skipped_count = hidden_skipped_count.saturating_add(n);
+                    // Scope is not established across repeated summary lines; keep a
+                    // conservative maximum instead of double-counting the same skipped tests.
+                    hidden_skipped_count = hidden_skipped_count.max(n);
                 }
             }
         }

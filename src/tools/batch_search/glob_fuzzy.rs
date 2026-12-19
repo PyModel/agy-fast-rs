@@ -285,15 +285,26 @@ pub(crate) async fn run_glob_query(
     let matches_type_arc = Arc::new(matches_type);
     let mt_clone = Arc::clone(&matches_type_arc);
     let pat_for_unignore = pattern_owned.clone();
+    let rel_prefix = to_posix_path(&relative_path(base_cwd, search_root));
+    let rel_prefix = if rel_prefix == "." {
+        String::new()
+    } else {
+        rel_prefix
+    };
 
     let walked = tokio::task::spawn_blocking(move || {
         let filter = move |rel_posix: &str| -> bool {
             if !mt_clone.matches_rel(rel_posix) {
                 return false;
             }
-            let mut hit = matcher.is_match(rel_posix);
+            let full_rel = if rel_prefix.is_empty() {
+                rel_posix.to_string()
+            } else {
+                format!("{rel_prefix}/{rel_posix}")
+            };
+            let mut hit = matcher.is_match(&full_rel);
             if !hit && match_basename {
-                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
+                let base = full_rel.rsplit('/').next().unwrap_or(&full_rel);
                 hit = matcher.is_match(base);
             }
             if is_negated { !hit } else { hit }

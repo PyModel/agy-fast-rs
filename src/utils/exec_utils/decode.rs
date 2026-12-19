@@ -76,23 +76,29 @@ pub(crate) fn strip_trailing_incomplete_utf8(buf: &[u8]) -> &[u8] {
     let Some(&lead) = buf.get(i) else {
         return buf;
     };
-    if (lead & 0x80) == 0 {
-        return buf;
-    }
-    let expected_len = if (lead & 0xe0) == 0xc0 {
-        2
-    } else if (lead & 0xf0) == 0xe0 {
-        3
-    } else if (lead & 0xf8) == 0xf0 {
-        4
-    } else {
-        return buf;
+    let expected_len = match lead {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return buf,
     };
-    if buf.len().saturating_sub(i) < expected_len {
-        buf.get(..i).unwrap_or(buf)
-    } else {
-        buf
+    let present = buf.get(i..).unwrap_or(&[]);
+    if present.len() >= expected_len {
+        return buf;
     }
+    if let Some(&second) = present.get(1) {
+        let second_ok = match lead {
+            0xe0 => (0xa0..=0xbf).contains(&second),
+            0xed => (0x80..=0x9f).contains(&second),
+            0xf0 => (0x90..=0xbf).contains(&second),
+            0xf4 => (0x80..=0x8f).contains(&second),
+            _ => (0x80..=0xbf).contains(&second),
+        };
+        if !second_ok {
+            return buf;
+        }
+    }
+    buf.get(..i).unwrap_or(buf)
 }
 
 #[cfg(windows)]

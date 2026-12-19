@@ -11,7 +11,6 @@ use crate::utils::fs_utils::{
     resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::strip_ansi;
-use crate::utils::session_workspace::is_same_or_subdir;
 use crate::utils::utf16::{slice_safe_chars, utf16_len};
 
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
@@ -36,12 +35,12 @@ static GO_PANIC_FRAME_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 static JS_STACK_PAREN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"^\s*at\s+.+\((?:file://)?((?:[A-Za-z]:[\\/])?[^():\r\n]+?):([0-9]+)(?::[0-9]+)?\)\s*$",
+        r"^\s*at\s+.+\((file://)?((?:[A-Za-z]:[\\/])?[^()\r\n]+?):([0-9]+)(?::[0-9]+)?\)\s*$",
     )
     .ok()
 });
 static JS_STACK_BARE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^\s*at\s+(?:file://)?((?:[A-Za-z]:[\\/])?[^\s():\r\n]+?):([0-9]+)(?::[0-9]+)?\s*$")
+    Regex::new(r"^\s*at\s+(file://)?((?:[A-Za-z]:[\\/])?[^\s()\r\n]+?):([0-9]+)(?::[0-9]+)?\s*$")
         .ok()
 });
 static PY_TRACE_RE: LazyLock<Option<Regex>> =
@@ -149,7 +148,10 @@ fn has_existing_code_frames(text: &str) -> bool {
 }
 
 fn is_inside_dir(target: &Path, root: &Path) -> bool {
-    is_same_or_subdir(target, root) && !is_same_or_subdir(root, target)
+    let root_components: Vec<_> = root.components().collect();
+    let target_components: Vec<_> = target.components().collect();
+    target_components.len() > root_components.len()
+        && target_components.get(..root_components.len()) == Some(root_components.as_slice())
 }
 
 fn is_sensitive_file(p: &Path) -> bool {
@@ -173,6 +175,50 @@ fn is_sensitive_file(p: &Path) -> bool {
         || [".pem", ".key", ".p12", ".pfx"]
             .iter()
             .any(|suffix| lower.ends_with(suffix))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let hex_value = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Convert the portion of a `file://` URL after the scheme to a native filesystem path.
+fn file_url_to_native_path(raw_after_scheme: &str) -> Option<String> {
+    let decoded = percent_decode_utf8(raw_after_scheme)?;
+    if cfg!(windows) {
+        let stripped = decoded
+            .strip_prefix('/')
+            .filter(|rest| {
+                let bytes = rest.as_bytes();
+                bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+            })
+            .map_or(decoded.as_str(), |rest| rest);
+        Some(stripped.replace('/', "\\"))
+    } else {
+        Some(decoded)
+    }
 }
 
 fn parse_valid_candidate(raw_path: &str, raw_line: &str) -> Option<CandidateSite> {
@@ -270,10 +316,18 @@ fn extract_candidate_sites(failure_text: &str) -> Vec<CandidateSite> {
             .or_else(|| JS_STACK_BARE_RE.as_ref().and_then(|r| r.captures(line)))
         {
             flush_py(&mut pending_py, &mut errors);
-            if let (Some(p), Some(l)) = (caps.get(1), caps.get(2))
-                && let Some(c) = parse_valid_candidate(p.as_str(), l.as_str())
-            {
-                errors.push(c);
+            if let (Some(p), Some(l)) = (caps.get(2), caps.get(3)) {
+                let normalized = if caps.get(1).is_some() {
+                    let Some(decoded) = file_url_to_native_path(p.as_str()) else {
+                        continue;
+                    };
+                    decoded
+                } else {
+                    p.as_str().to_string()
+                };
+                if let Some(c) = parse_valid_candidate(&normalized, l.as_str()) {
+                    errors.push(c);
+                }
             }
             continue;
         }

@@ -4197,31 +4197,11 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-const MTIME_PREFILTER_SKEW_MARGIN_MS: i64 = 60_000;
-
-fn file_mtime_predates_since(file: &str, since_ms: i64) -> bool {
-    let Ok(mtime) = fs::metadata(file).and_then(|m| m.modified()) else {
-        return false;
-    };
-    let Ok(dur) = mtime.duration_since(UNIX_EPOCH) else {
-        return false;
-    };
-    let Ok(mtime_ms) = i64::try_from(dur.as_millis()) else {
-        return false;
-    };
-    mtime_ms.saturating_add(MTIME_PREFILTER_SKEW_MARGIN_MS) < since_ms
-}
-
 fn load_single_transcript_file(
     file: &str,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> LoadedOutcome {
-    if let Some(since) = since_ms
-        && file_mtime_predates_since(file, since)
-    {
-        return LoadedOutcome::Empty;
-    }
     let (raw_steps, malformed) = match parse_transcript_jsonl_file_detailed(Path::new(file)) {
         Ok(res) => res,
         Err(err) => return LoadedOutcome::Skipped(make_skipped_entry(file, &err)),

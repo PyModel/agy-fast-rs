@@ -173,79 +173,128 @@ pub fn sync_runtime_files_from_source_atomically(
         }
         PluginSource::Embedded => {
             fs::create_dir_all(dst_root)?;
-            // Swap the native binary first (using `.old-<rand>` rename-aside on Windows)
-            // so a locked binary never leaves `rules/AGENTS.md` updated out of sync.
-            install_native_binary_atomically(None, dst_root)?;
-
-            let pid = std::process::id();
-            let mut seq = 0usize;
+            // Stage every runtime asset (including rendered launch configs) and validate live
+            // destination layout before replacing any live file.
+            let parent = dst_root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stage = tempfile::Builder::new()
+                .prefix(".agy-fast-sync-")
+                .tempdir_in(parent)?;
             for &(rel, bytes) in EMBEDDED_REQUIRED_ASSETS
                 .iter()
                 .chain(EMBEDDED_OPTIONAL_ASSETS.iter())
-                .filter(|(rel, _)| {
+            {
+                let dst = stage.path().join(rel);
+                if let Some(dir) = dst.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                fs::write(&dst, bytes)?;
+            }
+            apply_native_install_paths(stage.path(), dst_root, None).map_err(io::Error::other)?;
+
+            let rels: Vec<&str> = EMBEDDED_REQUIRED_ASSETS
+                .iter()
+                .chain(EMBEDDED_OPTIONAL_ASSETS.iter())
+                .map(|(rel, _)| *rel)
+                .filter(|rel| {
                     *rel != "plugin.json" && *rel != "mcp_config.json" && *rel != "hooks.json"
                 })
-            {
-                let dst = dst_root.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
-                seq += 1;
-                if let Err(e) = fs::write(&tmp, bytes) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                if fs::rename(&tmp, &dst).is_err() {
-                    let copy_res = fs::copy(&tmp, &dst);
-                    let _ = fs::remove_file(&tmp);
-                    copy_res?;
-                }
-            }
+                .chain(["mcp_config.json", "hooks.json", "plugin.json"])
+                .collect();
+            validate_sync_destination_layout(dst_root, &rels)?;
 
-            // Stage and render final launch configs before touching live mcp_config.json/hooks.json.
-            let cfg_stage = tempfile::Builder::new()
-                .prefix(".agy-fast-cfg-")
-                .tempdir_in(dst_root)?;
-            fs::write(
-                cfg_stage.path().join("mcp_config.json"),
-                EMBEDDED_MCP_CONFIG_JSON,
-            )?;
-            fs::write(cfg_stage.path().join("hooks.json"), EMBEDDED_HOOKS_JSON)?;
-            apply_native_install_paths(cfg_stage.path(), dst_root, None)
-                .map_err(io::Error::other)?;
-            for cfg_rel in ["mcp_config.json", "hooks.json"] {
-                let staged_bytes = fs::read(cfg_stage.path().join(cfg_rel))?;
-                let dst = dst_root.join(cfg_rel);
-                let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
-                seq += 1;
-                if let Err(e) = fs::write(&tmp, &staged_bytes) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                if fs::rename(&tmp, &dst).is_err() {
-                    let copy_res = fs::copy(&tmp, &dst);
-                    let _ = fs::remove_file(&tmp);
-                    copy_res?;
+            let guard = swap_native_binary_with_backup(None, dst_root)?;
+            let pid = std::process::id();
+            let mut seq = 0usize;
+            for rel in rels {
+                if let Err(write_err) =
+                    write_staged_runtime_file(stage.path(), dst_root, rel, pid, &mut seq)
+                {
+                    return Err(combine_rollback_error(write_err, guard.rollback()));
                 }
             }
-
-            // Write plugin.json last so version marker only advances after all assets succeed.
-            let manifest_dst = dst_root.join("plugin.json");
-            let manifest_tmp =
-                PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", manifest_dst.display()));
-            if let Err(e) = fs::write(&manifest_tmp, EMBEDDED_PLUGIN_JSON) {
-                let _ = fs::remove_file(&manifest_tmp);
-                return Err(e);
-            }
-            if fs::rename(&manifest_tmp, &manifest_dst).is_err() {
-                let copy_res = fs::copy(&manifest_tmp, &manifest_dst);
-                let _ = fs::remove_file(&manifest_tmp);
-                copy_res?;
-            }
+            guard.commit();
             Ok(())
         }
     }
+}
+
+fn combine_rollback_error(primary: io::Error, rollback: io::Result<()>) -> io::Error {
+    match rollback {
+        Ok(()) => primary,
+        Err(rollback_err) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; additionally failed to restore previous binary: {rollback_err}"),
+        ),
+    }
+}
+
+/// Validate live parent/child layout for staged runtime files before touching any live file.
+pub(crate) fn validate_sync_destination_layout(dst_root: &Path, rels: &[&str]) -> io::Result<()> {
+    for rel in rels {
+        let dst = dst_root.join(rel);
+        if let Some(parent_rel) = Path::new(rel).parent() {
+            let mut current = dst_root.to_path_buf();
+            for comp in parent_rel.components() {
+                current.push(comp);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "Cannot install {rel}: {} exists and is not a directory",
+                                current.display()
+                            ),
+                        ));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && meta.is_dir()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Cannot install {rel}: {} exists and is a directory",
+                    dst.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy one staged runtime file into the live tree via temp-file + rename.
+pub(crate) fn write_staged_runtime_file(
+    stage_root: &Path,
+    dst_root: &Path,
+    rel: &str,
+    pid: u32,
+    seq: &mut usize,
+) -> io::Result<()> {
+    let src = stage_root.join(rel);
+    let dst = dst_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
+    *seq += 1;
+    if let Err(e) = fs::copy(&src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if fs::rename(&tmp, &dst).is_err() {
+        let copy_res = fs::copy(&tmp, &dst);
+        let _ = fs::remove_file(&tmp);
+        copy_res?;
+    }
+    Ok(())
 }
 
 /// Concrete absolute path to the installed native `agy-fast-mcp` binary for `mcp_config.json`.
@@ -427,15 +476,65 @@ fn resolve_native_binary_source(src_root: Option<&Path>) -> Result<PathBuf, Stri
     ))
 }
 
-pub(crate) fn install_native_binary_atomically(
+pub(crate) struct NativeBinaryRollback {
+    dst_bin: PathBuf,
+    backup_bin: Option<PathBuf>,
+    committed: bool,
+}
+
+impl NativeBinaryRollback {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        if let Some(backup) = self.backup_bin.take() {
+            let _ = fs::remove_file(backup);
+        }
+    }
+
+    pub(crate) fn rollback(mut self) -> io::Result<()> {
+        self.committed = true;
+        if let Some(backup) = self.backup_bin.take() {
+            #[cfg(windows)]
+            let _ = fs::remove_file(&self.dst_bin);
+            if let Err(err) = fs::rename(&backup, &self.dst_bin) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to restore previous binary from {} to {}: {err}; backup preserved at {}",
+                        backup.display(),
+                        self.dst_bin.display(),
+                        backup.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeBinaryRollback {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.committed = true;
+            if let Some(backup) = self.backup_bin.take() {
+                #[cfg(windows)]
+                let _ = fs::remove_file(&self.dst_bin);
+                let _ = fs::rename(backup, &self.dst_bin);
+            }
+        }
+    }
+}
+
+/// Swap the native binary while keeping the previous executable aside for rollback.
+pub(crate) fn swap_native_binary_with_backup(
     src_root: Option<&Path>,
     dst_root: &Path,
-) -> io::Result<()> {
+) -> io::Result<NativeBinaryRollback> {
     let src_bin = resolve_native_binary_source(src_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::NotFound, msg))?;
     let bin_dir = dst_root.join("bin");
     fs::create_dir_all(&bin_dir)?;
     let dst_bin = bin_dir.join(NATIVE_BIN_NAME);
+    let mut backup_bin: Option<PathBuf> = None;
     if to_compare_path(&src_bin) != to_compare_path(&dst_bin) {
         let mut tmp = tempfile::Builder::new()
             .prefix(".agy-fast-bin-")
@@ -449,29 +548,34 @@ pub(crate) fn install_native_binary_atomically(
                 .set_permissions(fs::Permissions::from_mode(0o755))?;
         }
         tmp.as_file().sync_all()?;
+        if fs::symlink_metadata(&dst_bin).is_ok() {
+            let old_bin = bin_dir.join(format!(
+                "{NATIVE_BIN_NAME}.old-{}",
+                crate::utils::fs_utils::random_hex_bytes(6)
+            ));
+            let _ = fs::remove_file(&old_bin);
+            fs::rename(&dst_bin, &old_bin)?;
+            backup_bin = Some(old_bin);
+        }
         if let Err(persist_err) = tmp.persist(&dst_bin) {
-            if cfg!(windows) {
-                let old_bin = bin_dir.join(format!(
-                    "{NATIVE_BIN_NAME}.old-{}",
-                    crate::utils::fs_utils::random_hex_bytes(6)
-                ));
-                let _ = fs::remove_file(&old_bin);
-                let moved_live = if dst_bin.is_file() {
-                    fs::rename(&dst_bin, &old_bin)?;
-                    true
-                } else {
-                    false
-                };
-                if let Err(e) = persist_err.file.persist(&dst_bin) {
-                    if moved_live {
-                        let _ = fs::rename(&old_bin, &dst_bin);
-                    }
-                    return Err(e.error);
+            let error = if let Some(backup_path) = backup_bin.take() {
+                match fs::rename(&backup_path, &dst_bin) {
+                    Ok(()) => persist_err.error,
+                    Err(restore_err) => io::Error::new(
+                        persist_err.error.kind(),
+                        format!(
+                            "failed to replace {}: {}; failed to restore previous binary from {}: {restore_err}; backup preserved at {}",
+                            dst_bin.display(),
+                            persist_err.error,
+                            backup_path.display(),
+                            backup_path.display()
+                        ),
+                    ),
                 }
-                let _ = fs::remove_file(&old_bin);
             } else {
-                return Err(persist_err.error);
-            }
+                persist_err.error
+            };
+            return Err(error);
         }
     }
     #[cfg(unix)]
@@ -482,11 +586,37 @@ pub(crate) fn install_native_binary_atomically(
             crate::utils::fs_utils::random_hex_bytes(8)
         ));
         let _ = fs::remove_file(&tmp_alias);
-        std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)?;
-        if let Err(e) = fs::rename(&tmp_alias, &alias_path) {
+        let alias_res = std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)
+            .and_then(|()| fs::rename(&tmp_alias, &alias_path));
+        if let Err(err) = alias_res {
             let _ = fs::remove_file(&tmp_alias);
-            return Err(e);
+            let guard = NativeBinaryRollback {
+                dst_bin,
+                backup_bin,
+                committed: false,
+            };
+            return Err(match guard.rollback() {
+                Ok(()) => err,
+                Err(rollback_err) => io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err}; additionally failed to restore previous binary: {rollback_err}"
+                    ),
+                ),
+            });
         }
     }
+    Ok(NativeBinaryRollback {
+        dst_bin,
+        backup_bin,
+        committed: false,
+    })
+}
+
+pub(crate) fn install_native_binary_atomically(
+    src_root: Option<&Path>,
+    dst_root: &Path,
+) -> io::Result<()> {
+    swap_native_binary_with_backup(src_root, dst_root)?.commit();
     Ok(())
 }

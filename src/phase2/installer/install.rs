@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -215,28 +215,43 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
     }
     to_copy.push("plugin.json");
 
-    // Swap the native binary first (using `.old-<rand>` rename-aside on Windows)
-    // so a locked binary never leaves `rules/AGENTS.md` updated out of sync.
-    bundle::install_native_binary_atomically(Some(src_root), dst_root)?;
-
-    let pid = std::process::id();
-    for (seq, rel) in to_copy.into_iter().enumerate() {
+    // Stage and validate all runtime assets before touching live files or the binary.
+    let parent = dst_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".agy-fast-sync-")
+        .tempdir_in(parent)?;
+    for rel in &to_copy {
         let src = src_root.join(rel);
-        let dst = dst_root.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        let dst = stage.path().join(rel);
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
         }
-        let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
-        if let Err(e) = fs::copy(&src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if fs::rename(&tmp, &dst).is_err() {
-            let copy_res = fs::copy(&tmp, &dst);
-            let _ = fs::remove_file(&tmp);
-            copy_res?;
+        fs::copy(&src, &dst)?;
+    }
+    bundle::validate_sync_destination_layout(dst_root, &to_copy)?;
+
+    let guard = bundle::swap_native_binary_with_backup(Some(src_root), dst_root)?;
+    let pid = std::process::id();
+    let mut seq = 0usize;
+    for rel in &to_copy {
+        if let Err(write_err) =
+            bundle::write_staged_runtime_file(stage.path(), dst_root, rel, pid, &mut seq)
+        {
+            return Err(match guard.rollback() {
+                Ok(()) => write_err,
+                Err(rollback_err) => io::Error::new(
+                    write_err.kind(),
+                    format!(
+                        "{write_err}; additionally failed to restore previous binary: {rollback_err}"
+                    ),
+                ),
+            });
         }
     }
+    guard.commit();
     Ok(())
 }
 

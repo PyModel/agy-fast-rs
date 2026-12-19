@@ -454,17 +454,17 @@ pub fn build_non_interactive_check_env(
 }
 
 pub(crate) fn resolve_windows_comspec(env: Option<&HashMap<String, String>>) -> String {
-    if let Some(map) = env
-        && let Some(val) = map
-            .get("ComSpec")
-            .or_else(|| {
-                map.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
-                    .map(|(_, v)| v)
-            })
-            .filter(|s| !s.trim().is_empty())
-    {
-        return val.clone();
+    if let Some(map) = env {
+        if let Some(val) = map.get("ComSpec").filter(|s| !s.trim().is_empty()) {
+            return val.clone();
+        }
+        if let Some(val) = map
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("ComSpec") && !v.trim().is_empty())
+            .map(|(_, v)| v)
+        {
+            return val.clone();
+        }
     }
     std::env::var("ComSpec")
         .ok()
@@ -478,19 +478,16 @@ pub(crate) fn resolve_windows_comspec(env: Option<&HashMap<String, String>>) -> 
 }
 
 pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        meta.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
-        true
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
 }
 
@@ -1149,7 +1146,30 @@ fn try_parse_direct_unix_command(
         full.to_string_lossy().into_owned()
     } else {
         let (_, path_val) = get_env_path_key_and_value(env, false);
-        find_binary_in_path_sync(first, &path_val)?
+        let resolved_path = if let Some(dir) = cwd {
+            let base_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(dir)
+            };
+            path_val
+                .split(':')
+                .map(|entry| {
+                    let raw = entry.trim().trim_matches('"').trim();
+                    if raw.is_empty() || Path::new(raw).is_absolute() {
+                        entry.to_string()
+                    } else {
+                        base_dir.join(raw).to_string_lossy().into_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(":")
+        } else {
+            path_val
+        };
+        find_binary_in_path_sync(first, &resolved_path)?
             .to_string_lossy()
             .into_owned()
     };
@@ -1220,6 +1240,7 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
     #[cfg(not(windows))]

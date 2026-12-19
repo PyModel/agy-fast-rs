@@ -24,6 +24,14 @@ Built-in `read_file` is locally allowlisted (0 cloud review, ~7ms, 46 KB / 800 l
 
 ## Schemas
 
-Tool schemas come from `tools/list` when eager; in lazy mode run `agy-fast-mcp mcp-config --rules` or `agy-fast-mcp --cli --help`.
+Full tool schemas come from MCP `tools/list` (also available in lazy mode from the MCP server). Required argument shapes:
+
+- `batch_search`: `{queries: [{type: "text"|"regex"|"glob"|"fuzzy"|"git"|"symbol"|"related", pattern: string, ...}]}` (1-20 queries)
+- `apply_edits`: `{edits: [{path: string, create: string | hunks: [{target: string, replacement: string, startLine?: int, endLine?: int, replaceAll?: bool}], overwrite?: bool}]}` (1-50 edits)
+- `quick_outline`: `{paths: [string], mode?: "outline"|"skeleton"}` (1-40 paths)
+- `read_slices`: `{lineRanges?: [string], symbols?: [string], outlines?: [string], slices?: [{path: string, ranges: [[int, int]]}]}`
+- `run_checks`: `{commands: [{command: string, name?: string, cwd?: string, timeoutSec?: int}], outputMode?: "compact"|"full", failFast?: bool, concurrency?: int}` (1-12 commands)
+
+All tools accept optional `cwd` (absolute path when `roots/list` is unavailable). `maxChars` ranges: `batch_search`/`run_checks` 500-8,800, `quick_outline`/`read_slices` 1,000-8,800; `apply_edits` uses `maxVerifyChars` 300-7,500 and `verifyTimeoutSec` within the shared call budget.
 
 > Overrides: `rules/AGENTS.local.md` with `---\ntrigger: always_on\n---` frontmatter (gitignored, kept on updates).

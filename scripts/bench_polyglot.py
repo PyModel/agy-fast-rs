@@ -218,15 +218,31 @@ def generate_synthetic_transcripts(root: Path, count: int = 24, steps_per_file: 
         lines = []
         for s in range(steps_per_file):
             tool = "mcp_agy-fast_fast_batch_search" if s % 2 == 0 else "read_file"
-            rec = {
-                "timestamp": "2026-12-18T12:00:00Z",
-                "type": "tool_call",
-                "toolName": tool,
-                "arguments": json.dumps({"queries": [{"type": "text", "pattern": f"tok_{s}"}]}),
-                "durationMs": 12 + (s % 5),
-                "responseBytes": 1200 + s * 3,
+            call_id = f"call_{idx}_{s}"
+            planner = {
+                "step_index": s * 2,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-18T12:00:00Z",
+                "input_tokens": 5000 + s,
+                "cache_read_tokens": 15000,
+                "output_tokens": 120 + (s % 5),
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "name": tool,
+                        "args": {"queries": [{"type": "text", "pattern": f"tok_{s}"}]},
+                    }
+                ],
             }
-            lines.append(json.dumps(rec))
+            result = {
+                "step_index": s * 2 + 1,
+                "type": "GENERIC",
+                "tool_call_id": call_id,
+                "created_at": "2026-12-18T12:00:01Z",
+                "content": "ok",
+            }
+            lines.append(json.dumps(planner))
+            lines.append(json.dumps(result))
         (tdir / f"session_{idx:03d}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return tdir
 
@@ -245,6 +261,21 @@ def run_once(
         check=True,
     )
     return (time.perf_counter() - t0) * 1000.0, proc.stdout
+
+
+def validate_analyze_output(label: str, output: str) -> dict:
+    try:
+        metrics = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"benchmark analyze returned invalid JSON for {label}: {exc}") from exc
+    sessions = int(metrics.get("sessions", 0))
+    tool_calls = int(metrics.get("totalToolCalls", 0))
+    if sessions <= 0 or tool_calls <= 0:
+        raise RuntimeError(
+            f"benchmark analyze reported no analyzed sessions/tool calls for {label} "
+            f"(sessions={sessions}, totalToolCalls={tool_calls})"
+        )
+    return metrics
 
 
 def measure_binaries(
@@ -315,9 +346,11 @@ def measure_binaries(
     }
     related_out: dict[str, str] = {}
 
-    for _, bpath in bins:
+    for label, bpath in bins:
         run_once(bpath, ["--version"], repo_root, env)
         run_once(bpath, search1_args, poly_root, env)
+        _, bench_out = run_once(bpath, bench_args, repo_root, env)
+        validate_analyze_output(label, bench_out)
 
     # Interleave samples across baseline & candidate to avoid drift bias.
     for i in range(samples):
@@ -344,7 +377,8 @@ def measure_binaries(
             per_bin[label]["sessionStartRealRepo"].append(ms)
 
             if i < max(3, samples // 2):
-                ms, _ = run_once(bpath, bench_args, repo_root, env)
+                ms, bench_out = run_once(bpath, bench_args, repo_root, env)
+                validate_analyze_output(label, bench_out)
                 per_bin[label]["benchmarkAnalyze24Files"].append(ms)
 
     out_map: dict[str, dict] = {}
@@ -395,9 +429,9 @@ def main() -> int:
         generate_polyglot_workspace(poly_root)
         transcripts_dir = generate_synthetic_transcripts(tmp)
 
-        bins: list[tuple[str, Path]] = [("baseline", args.baseline)]
+        bins: list[tuple[str, Path]] = [("baseline", args.baseline.resolve())]
         if args.candidate:
-            bins.append(("candidate", args.candidate))
+            bins.append(("candidate", args.candidate.resolve()))
         out = measure_binaries(bins, repo_root, poly_root, transcripts_dir, home_dir, args.samples)
         if "candidate" in out:
             speedups = {}

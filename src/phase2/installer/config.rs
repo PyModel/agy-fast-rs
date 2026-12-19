@@ -1194,6 +1194,11 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
             opts.node_path.as_str()
         };
         let is_native_target = is_native_rust_plugin_install(&resolved_dst);
+        let explicit_node_override = parse_node_path_value(&opts.node_path).is_some()
+            || env_trimmed("AGY_FAST_NODE_PATH")
+                .as_deref()
+                .and_then(parse_node_path_value)
+                .is_some();
         let effective_cmd = if target_node_path == "auto" {
             if is_native_target {
                 None
@@ -1202,8 +1207,12 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
             } else {
                 None
             }
-        } else if is_native_target && !is_native_mcp_command(target_node_path) {
-            None
+        } else if is_native_target {
+            if explicit_node_override && is_native_mcp_command(target_node_path) {
+                Some(target_node_path)
+            } else {
+                None
+            }
         } else {
             Some(target_node_path)
         };

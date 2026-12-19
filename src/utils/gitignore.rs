@@ -639,9 +639,9 @@ pub fn is_gitignored(
         &owned_full
     };
     let mut ignored = false;
-    let mut matched_rank: Option<(u16, IgnoreRulePriority)> = None;
+    let mut matched_rank: Option<(IgnoreRulePriority, u16)> = None;
     for rule in rules {
-        let rank = (rule.base_dir_depth, rule.priority);
+        let rank = (rule.priority, rule.base_dir_depth);
         if matched_rank.is_some_and(|best| rank < best) {
             continue;
         }

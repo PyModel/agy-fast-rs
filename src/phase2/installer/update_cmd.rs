@@ -10,8 +10,8 @@ use super::super::updater::{
     self, InstallKind, UpdateChannel, UpdateRunOptions, UpdateRunResult, UpdateRunStatus,
 };
 use super::{
-    DEFAULT_REPO_URL, InstallerOptions, agy_cli, bundle, config, doctor, install, mcp_config,
-    path_exists, rules, shims,
+    DEFAULT_REPO_URL, InstallerOptions, agy_cli, bundle, config, doctor, install,
+    is_native_mcp_command, mcp_config, path_exists, rules, shims,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 
@@ -36,6 +36,19 @@ fn is_skipped_status(status: UpdateRunStatus) -> bool {
             | UpdateRunStatus::SkippedLocked
             | UpdateRunStatus::ManualUpdateRequired
     )
+}
+
+fn explicit_native_pin<'a>(
+    opts: &InstallerOptions,
+    resolved_node_path: &'a str,
+) -> Option<&'a str> {
+    if resolved_node_path == "auto" || resolved_node_path == "node" {
+        return None;
+    }
+    let explicit = config::parse_node_path_value(&opts.node_path).is_some()
+        || std::env::var("AGY_FAST_NODE_PATH")
+            .is_ok_and(|raw| config::parse_node_path_value(&raw).is_some());
+    (explicit && is_native_mcp_command(resolved_node_path)).then_some(resolved_node_path)
 }
 
 pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
@@ -214,16 +227,21 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         } else {
             Some(eff_node_bin.as_str())
         };
-        if is_native_rust_plugin_install(&resolved_dst)
-            && config::copied_plugin_skip_reason(&resolved_dst).is_none()
-        {
-            let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, cmd_opt);
+        let is_native_target = is_native_rust_plugin_install(&resolved_dst);
+        let native_pin = explicit_native_pin(opts, &eff_node_bin);
+        if is_native_target && config::copied_plugin_skip_reason(&resolved_dst).is_none() {
+            let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, native_pin);
         }
+        let loading_cmd_opt = if is_native_target {
+            native_pin
+        } else {
+            cmd_opt
+        };
         let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
             &resolved_dst,
             &eff_mode,
             &eff_profile,
-            cmd_opt,
+            loading_cmd_opt,
         );
         if !is_native_rust_plugin_install(&resolved_dst)
             && let Some(cmd) = cmd_opt
@@ -284,11 +302,7 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             &opts.rules_profile,
             &opts.node_path,
         );
-        let post_cmd_opt = if post_prefs.node_path == "auto" {
-            None
-        } else {
-            Some(post_prefs.node_path.as_str())
-        };
+        let post_cmd_opt = explicit_native_pin(opts, &post_prefs.node_path);
         if is_native_rust_plugin_install(&resolved_dst)
             && config::copied_plugin_skip_reason(&resolved_dst).is_none()
         {

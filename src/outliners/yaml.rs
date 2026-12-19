@@ -105,14 +105,28 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut active_fence_len: usize = 0;
 
     // Skip YAML frontmatter (`---` on line 0 until closing `---` or `...`) so `#` comments
-    // inside frontmatter are never emitted as Markdown H1 headings.
+    // inside frontmatter are never emitted as Markdown H1 headings. Confirm the block is real
+    // frontmatter: a Markdown fence before the closing delimiter means the opener was a
+    // thematic break, not frontmatter, and delimiters inside fenced examples must not close it.
     let mut start_line_idx = 0usize;
     if lines.first().is_some_and(|l| js_trim(l) == "---") {
+        let mut saw_markdown_fence = false;
         for (idx, line) in lines.iter().enumerate().skip(1) {
             let t = js_trim(line);
             if t == "---" || t == "..." {
-                start_line_idx = idx + 1;
+                if !saw_markdown_fence {
+                    start_line_idx = idx + 1;
+                }
                 break;
+            }
+            if let Some(open_match) = re_captures(&MD_FENCE_OPEN_RE, t)
+                && let Some(marker) = open_match.get(1).map(|m| m.as_str())
+            {
+                let info = open_match.get(2).map_or("", |m| m.as_str());
+                let first = marker.as_bytes().first().copied();
+                if first != Some(b'`') || !info.contains('`') {
+                    saw_markdown_fence = true;
+                }
             }
         }
     }
@@ -179,6 +193,48 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
         .collect()
 }
 
+enum JsonKeyScan {
+    Colon(usize),
+    Pending(usize),
+    NotKey,
+}
+
+/// Scan whitespace and JSON5 comments after a root key candidate, stopping at the colon
+/// that confirms it, at trivia that continues onto another line, or at a non-key token.
+fn scan_json_key_trivia(bytes: &[u8], mut pos: usize) -> JsonKeyScan {
+    loop {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return JsonKeyScan::Pending(pos);
+        }
+        if bytes[pos] == b':' {
+            return JsonKeyScan::Colon(pos);
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            return JsonKeyScan::Pending(pos);
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            let mut end = pos + 2;
+            let mut closed = None;
+            while end < bytes.len() {
+                if bytes[end] == b'*' && bytes.get(end + 1) == Some(&b'/') {
+                    closed = Some(end + 2);
+                    break;
+                }
+                end += 1;
+            }
+            if let Some(next) = closed {
+                pos = next;
+                continue;
+            }
+            return JsonKeyScan::Pending(pos);
+        }
+        return JsonKeyScan::NotKey;
+    }
+}
+
 fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut symbols: Vec<SymbolEntry> = Vec::new();
     // Track structural JSON container depth (`{` vs `[`) outside strings and JSONC/JSON5
@@ -189,6 +245,7 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut string_quote: Option<u8> = None;
     let mut escape = false;
     let mut in_block_comment = false;
+    let mut pending_key: Option<(String, usize)> = None;
 
     for (i, line) in lines.iter().enumerate() {
         let bytes = line.as_bytes();
@@ -227,6 +284,36 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 c += 2;
                 continue;
             }
+            if pending_key.is_some() {
+                if let Some(wc) = line.get(c..).and_then(|s| s.chars().next())
+                    && is_js_whitespace(wc)
+                {
+                    c += wc.len_utf8();
+                    continue;
+                }
+                if ch == b':' {
+                    if let Some((key_name, key_line)) = pending_key.take() {
+                        if let Some(idx) = active_sym_idx
+                            && let Some(sym) = symbols.get_mut(idx)
+                        {
+                            sym.end_line = sym.start_line.max(i);
+                        }
+                        let new_idx = symbols.len();
+                        symbols.push(SymbolEntry {
+                            kind: "key".to_string(),
+                            name: key_name,
+                            start_line: key_line,
+                            end_line: key_line,
+                            depth: 0,
+                            detail: None,
+                        });
+                        active_sym_idx = Some(new_idx);
+                    }
+                    c += 1;
+                    continue;
+                }
+                pending_key = None;
+            }
             if ch == b'"' || ch == b'\'' {
                 if stack.len() == 1 && stack.first().copied() == Some(b'{') {
                     let mut end_quote = c + 1;
@@ -251,34 +338,32 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                     }
                     if end_quote < bytes.len() {
                         let key_name = line.get(c + 1..end_quote).unwrap_or("");
-                        let mut colon_idx = end_quote + 1;
-                        while colon_idx < bytes.len() {
-                            if let Some(wc) = line.get(colon_idx..).and_then(|s| s.chars().next())
-                                && is_js_whitespace(wc)
-                            {
-                                colon_idx += wc.len_utf8();
-                            } else {
-                                break;
+                        match scan_json_key_trivia(bytes, end_quote + 1) {
+                            JsonKeyScan::Colon(colon_idx) => {
+                                if let Some(idx) = active_sym_idx
+                                    && let Some(sym) = symbols.get_mut(idx)
+                                {
+                                    sym.end_line = sym.start_line.max(i);
+                                }
+                                let new_idx = symbols.len();
+                                symbols.push(SymbolEntry {
+                                    kind: "key".to_string(),
+                                    name: key_name.to_string(),
+                                    start_line: i + 1,
+                                    end_line: i + 1,
+                                    depth: 0,
+                                    detail: None,
+                                });
+                                active_sym_idx = Some(new_idx);
+                                c = colon_idx + 1;
+                                continue;
                             }
-                        }
-                        if bytes.get(colon_idx).copied() == Some(b':') {
-                            if let Some(idx) = active_sym_idx
-                                && let Some(sym) = symbols.get_mut(idx)
-                            {
-                                sym.end_line = sym.start_line.max(i);
+                            JsonKeyScan::Pending(pos) => {
+                                pending_key = Some((key_name.to_string(), i + 1));
+                                c = pos;
+                                continue;
                             }
-                            let new_idx = symbols.len();
-                            symbols.push(SymbolEntry {
-                                kind: "key".to_string(),
-                                name: key_name.to_string(),
-                                start_line: i + 1,
-                                end_line: i + 1,
-                                depth: 0,
-                                detail: None,
-                            });
-                            active_sym_idx = Some(new_idx);
-                            c = colon_idx + 1;
-                            continue;
+                            JsonKeyScan::NotKey => {}
                         }
                     }
                 }
@@ -300,30 +385,28 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 {
                     key_end += 1;
                 }
-                let mut colon_idx = key_end;
-                while colon_idx < bytes.len() {
-                    if let Some(wc) = line.get(colon_idx..).and_then(|s| s.chars().next())
-                        && is_js_whitespace(wc)
-                    {
-                        colon_idx += wc.len_utf8();
-                    } else {
-                        break;
+                match scan_json_key_trivia(bytes, key_end) {
+                    JsonKeyScan::Colon(colon_idx) => {
+                        let key_name = line.get(c..key_end).unwrap_or("");
+                        let new_idx = symbols.len();
+                        symbols.push(SymbolEntry {
+                            kind: "key".to_string(),
+                            name: key_name.to_string(),
+                            start_line: i + 1,
+                            end_line: i + 1,
+                            depth: 0,
+                            detail: None,
+                        });
+                        active_sym_idx = Some(new_idx);
+                        c = colon_idx + 1;
+                        continue;
                     }
-                }
-                if bytes.get(colon_idx).copied() == Some(b':') {
-                    let key_name = line.get(c..key_end).unwrap_or("");
-                    let new_idx = symbols.len();
-                    symbols.push(SymbolEntry {
-                        kind: "key".to_string(),
-                        name: key_name.to_string(),
-                        start_line: i + 1,
-                        end_line: i + 1,
-                        depth: 0,
-                        detail: None,
-                    });
-                    active_sym_idx = Some(new_idx);
-                    c = colon_idx + 1;
-                    continue;
+                    JsonKeyScan::Pending(pos) => {
+                        pending_key = Some((line.get(c..key_end).unwrap_or("").to_string(), i + 1));
+                        c = pos;
+                        continue;
+                    }
+                    JsonKeyScan::NotKey => {}
                 }
             }
             if ch == b'{' || ch == b'[' {
@@ -348,6 +431,11 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 sym.end_line = i + 1;
             }
             c += if ch < 0x80 { 1 } else { next_char_len(line, c) };
+        }
+        if escape {
+            // A trailing backslash escapes the line break in a JSON5 string, not the first
+            // character of the next line.
+            escape = false;
         }
     }
 
@@ -859,7 +947,11 @@ fn parse_toml_header(trimmed: &str) -> Option<(&'static str, String)> {
     Some((kind, name.to_owned()))
 }
 
-fn advance_toml_multiline_state(line: &str, multi_quote: &mut Option<&'static [u8]>) {
+fn advance_toml_multiline_state(
+    line: &str,
+    multi_quote: &mut Option<&'static [u8]>,
+    array_depth: &mut usize,
+) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut escape = false;
@@ -912,6 +1004,10 @@ fn advance_toml_multiline_state(line: &str, multi_quote: &mut Option<&'static [u
         }
         if b == b'"' || b == b'\'' {
             single_quote = Some(b);
+        } else if b == b'[' {
+            *array_depth = array_depth.saturating_add(1);
+        } else if b == b']' {
+            *array_depth = array_depth.saturating_sub(1);
         }
         i += 1;
     }
@@ -945,10 +1041,11 @@ fn toml_header_depth(name: &str) -> usize {
 pub fn extract_toml_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut headers: Vec<(&'static str, String, usize)> = Vec::new();
     let mut multi_quote: Option<&'static [u8]> = None;
+    let mut array_depth = 0usize;
 
     for (i, line) in lines.iter().enumerate() {
         let was_in_multi = multi_quote.is_some();
-        if !was_in_multi {
+        if !was_in_multi && array_depth == 0 {
             let trimmed = js_trim(line);
             if !trimmed.is_empty()
                 && !trimmed.starts_with('#')
@@ -958,7 +1055,7 @@ pub fn extract_toml_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 continue;
             }
         }
-        advance_toml_multiline_state(line, &mut multi_quote);
+        advance_toml_multiline_state(line, &mut multi_quote, &mut array_depth);
     }
 
     let mut symbols: Vec<SymbolEntry> = Vec::with_capacity(headers.len());

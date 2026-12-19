@@ -1829,7 +1829,12 @@ fn cargo_manifest_declares_workspace_members(raw: &str) -> bool {
     for line in raw.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix('[') {
-            let header = rest.trim_end_matches(']').trim();
+            let header = if rest.starts_with('[') {
+                // Array-of-tables headers are never the `[workspace]` table.
+                ""
+            } else {
+                rest.split(']').next().unwrap_or("").trim()
+            };
             in_workspace = header == "workspace";
             continue;
         }

@@ -217,12 +217,22 @@ fn dispatch_inner(args: &[String], parsed_json_mode: &mut Option<bool>) -> Resul
         }
         "status" | "doctor" => {
             let check_isolated = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
+            let fallback_workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let workspace_dir = if opts.is_project {
+                opts.target_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .map_or(fallback_workspace, Path::to_path_buf)
+            } else {
+                fallback_workspace
+            };
             let doc_opts = doctor::DoctorOptions {
                 check_isolated,
                 allow_linked_isolated: false,
                 check_storage: true,
                 check_hygiene: true,
-                workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                workspace_dir,
                 bin_shim_dir: opts.bin_shim_dir.clone(),
                 check_bin_shims: true,
                 skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),

@@ -510,6 +510,7 @@ fn match_arrow_expr_rhs(
     let mut cur_col = skip_ws_from(first_line, rhs_col);
 
     // Optional `async` keyword followed by whitespace, `<`, or `(`.
+    // `async => ...` is a non-async arrow whose parameter is named `async`, not a modifier.
     let slice = lines.get(cur_line)?.get(cur_col..).unwrap_or("");
     if let Some(after_async) = slice.strip_prefix("async")
         && after_async
@@ -517,6 +518,10 @@ fn match_arrow_expr_rhs(
             .first()
             .copied()
             .is_some_and(|b| b.is_ascii_whitespace() || b == b'<' || b == b'(')
+        && !after_async
+            .as_bytes()
+            .get(skip_ws_from(after_async, 0)..)
+            .is_some_and(|rest| rest.starts_with(b"=>"))
     {
         cur_col = skip_ws_from(lines.get(cur_line)?.as_str(), cur_col + 5);
     }
@@ -570,6 +575,7 @@ fn match_arrow_expr_rhs(
     let mut bracket_depth = 0usize;
     let mut quote: Option<char> = None;
     let mut in_block_comment = false;
+    let mut in_return_type = false;
 
     for (offset, text) in lines.get(cur_line..limit).unwrap_or(&[]).iter().enumerate() {
         let ln = cur_line + offset;
@@ -634,7 +640,38 @@ fn match_arrow_expr_rhs(
                 continue;
             }
 
-            // After parameter list closed: allow return-type annotations until `=>`.
+            // After parameter list closed: only whitespace, a TypeScript return-type
+            // annotation introduced by `:`, or `=>` itself can continue this arrow header.
+            // Anything else (e.g. the next class field/declaration) ends the probe.
+            if !in_return_type {
+                if ch == '='
+                    && next == Some(b'>')
+                    && paren_depth == 0
+                    && brace_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                {
+                    return Some((ln, c + 2));
+                }
+                if ch == ':'
+                    && paren_depth == 0
+                    && brace_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                {
+                    in_return_type = true;
+                    c += ch_len;
+                    continue;
+                }
+                if is_js_whitespace(ch) {
+                    c += ch_len;
+                } else {
+                    return None;
+                }
+                continue;
+            }
+
+            // Inside a TypeScript return-type annotation: allow tokens until a top-level `=>`.
             if ch == '='
                 && next == Some(b'>')
                 && paren_depth == 0
@@ -761,16 +798,27 @@ fn find_arrow_body_end(lines: &[String], arrow_line_idx: usize, col_after_arrow:
 /// has a `{` body within `max_lookahead` lines, stopping early on `semi: false` overload
 /// signatures so they never scan into the following implementation's `{` (AR-62).
 fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usize) -> bool {
-    let mut state = ScanState::default();
-    let mut paren_depth: isize = 0;
-    let mut angle_depth: isize = 0;
     let mut seen_paren = false;
+    let mut paren_depth: isize = 0;
+    let mut bracket_depth: isize = 0;
+    let mut angle_depth: isize = 0;
+    let mut type_brace_depth: isize = 0;
+    let mut in_return_type = false;
+    let mut prev_sig: Option<char> = None;
+    let mut prev_was_arrow = false;
+    let mut block_comment_depth = 0usize;
     let mut prev_line_continues = true;
     let end = lines.len().min(start_idx.saturating_add(max_lookahead));
 
     for (offset, line) in lines.get(start_idx..end).unwrap_or(&[]).iter().enumerate() {
         let trimmed = js_trim(line);
-        if offset > 0 && seen_paren && paren_depth <= 0 && angle_depth <= 0 {
+        if offset > 0
+            && seen_paren
+            && paren_depth <= 0
+            && bracket_depth <= 0
+            && angle_depth <= 0
+            && type_brace_depth <= 0
+        {
             if trimmed.is_empty() {
                 return false;
             }
@@ -785,20 +833,199 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
             }
         }
 
-        let scan = scan_braces_on_line(line, &mut state, BraceLang::Js, true, false);
-        if scan.open_paren > 0 {
-            seen_paren = true;
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut escape = false;
+        let mut last_code_on_line: Option<char> = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if block_comment_depth > 0 {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    escape = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            let Some((ch, ch_len)) = next_char_at(line, i) else {
+                break;
+            };
+            let prev = if i > 0 {
+                bytes.get(i - 1).copied()
+            } else {
+                None
+            };
+            if !is_js_whitespace(ch) {
+                last_code_on_line = Some(ch);
+            }
+
+            if type_brace_depth > 0 {
+                if ch == '{' {
+                    type_brace_depth += 1;
+                } else if ch == '}' {
+                    type_brace_depth -= 1;
+                    if type_brace_depth == 0 {
+                        prev_sig = Some('}');
+                        prev_was_arrow = false;
+                    }
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if !seen_paren {
+                if angle_depth > 0 {
+                    if ch == '<' {
+                        angle_depth += 1;
+                    } else if ch == '>' && prev != Some(b'=') {
+                        angle_depth -= 1;
+                    }
+                    i += ch_len;
+                    continue;
+                }
+                match ch {
+                    '(' => {
+                        seen_paren = true;
+                        paren_depth = 1;
+                    }
+                    '<' => angle_depth += 1,
+                    '>' if prev != Some(b'=') && angle_depth > 0 => {
+                        angle_depth -= 1;
+                    }
+                    _ => {}
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if paren_depth > 0 {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => paren_depth = paren_depth.saturating_sub(1),
+                    _ => {}
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if !in_return_type {
+                if ch == ':' {
+                    in_return_type = true;
+                    prev_sig = Some(':');
+                    prev_was_arrow = false;
+                } else if ch == '{' {
+                    return true;
+                } else if ch == ';' {
+                    return false;
+                } else if !is_js_whitespace(ch) {
+                    prev_sig = Some(ch);
+                }
+                i += ch_len;
+                continue;
+            }
+
+            // Inside a TypeScript return-type annotation.
+            if bracket_depth > 0 || angle_depth > 0 || paren_depth > 0 {
+                if ch == '{' {
+                    type_brace_depth = 1;
+                } else if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                } else if ch == '[' {
+                    bracket_depth += 1;
+                } else if ch == ']' {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                } else if ch == '<' {
+                    angle_depth += 1;
+                } else if ch == '>' && prev != Some(b'=') && angle_depth > 0 {
+                    angle_depth -= 1;
+                }
+                if !is_js_whitespace(ch) {
+                    prev_sig = Some(ch);
+                    prev_was_arrow = false;
+                }
+                i += ch_len;
+                continue;
+            }
+
+            if ch == '=' && bytes.get(i + 1) == Some(&b'>') {
+                prev_sig = Some('>');
+                prev_was_arrow = true;
+                last_code_on_line = Some('>');
+                i += 2;
+                continue;
+            }
+            match ch {
+                ';' => return false,
+                '{' => {
+                    let starts_type_literal = prev_was_arrow
+                        || matches!(prev_sig, Some(':' | '|' | '&' | '<' | '(' | '[' | ','));
+                    if starts_type_literal {
+                        type_brace_depth = 1;
+                        prev_sig = Some('{');
+                        prev_was_arrow = false;
+                    } else {
+                        return true;
+                    }
+                }
+                '(' => {
+                    paren_depth += 1;
+                    prev_sig = Some('(');
+                    prev_was_arrow = false;
+                }
+                '[' => {
+                    bracket_depth += 1;
+                    prev_sig = Some('[');
+                    prev_was_arrow = false;
+                }
+                '<' => {
+                    angle_depth += 1;
+                    prev_sig = Some('<');
+                    prev_was_arrow = false;
+                }
+                _ => {
+                    if !is_js_whitespace(ch) {
+                        prev_sig = Some(ch);
+                        prev_was_arrow = false;
+                    }
+                }
+            }
+            i += ch_len;
         }
-        paren_depth = paren_depth.saturating_add(delta_isize(scan.open_paren, scan.close_paren));
-        angle_depth = isize::try_from(state.angle_depth).unwrap_or(isize::MAX);
-        if scan.open > 0 && (!seen_paren || paren_depth <= 0) {
-            return true;
-        }
-        if seen_paren && paren_depth <= 0 && scan.ends_with_semi {
-            return false;
-        }
+
         prev_line_continues = matches!(
-            scan.last_code_char,
+            last_code_on_line,
             Some(':' | '|' | '&' | ',' | '<' | '(' | '=' | '?')
         );
     }

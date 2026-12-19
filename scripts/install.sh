@@ -225,7 +225,8 @@ extract_archive_safely() {
   if printf '%s\n' "$listing" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
     die "Archive contains unsafe path entries: $archive"
   fi
-  if printf '%s\n' "$listing" | grep -Eq '^[lhbpsc]'; then
+  types="$(tar -tvzf "$archive")" || die "Failed to inspect archive members: $archive"
+  if printf '%s\n' "$types" | grep -Eq '^[^d-]'; then
     die "Archive contains links or special files: $archive"
   fi
   if tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$dest" 2>/dev/null; then

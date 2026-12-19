@@ -445,7 +445,10 @@ fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String>
             }
         } else if lang == SkeletonLang::Go {
             if re_is_match(&GO_IMPORT_BLOCK_RE, t) {
-                if t.contains(')') {
+                let mut import_scan_state = ScanState::default();
+                let import_scan =
+                    scan_braces_on_line(line, &mut import_scan_state, BraceLang::Go, false, false);
+                if import_scan.close_paren > 0 {
                     imports.push(cap_skeleton_line(t, 140));
                 } else {
                     let mut j = i + 1;
@@ -666,13 +669,26 @@ struct CollapsedHeader {
 /// Advance a TS multi-line object return-type brace depth across `line`, returning
 /// `Some(open_idx)` if the return type closes on this line and a subsequent `{`
 /// opens the function body on the same line (e.g. `} {`).
-fn scan_ts_return_type_braces(line: &str, depth: &mut usize) -> Option<usize> {
+fn scan_ts_return_type_braces(
+    line: &str,
+    depth: &mut usize,
+    block_comment_depth: &mut usize,
+) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
     let mut escape = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if *block_comment_depth > 0 {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if escape {
             escape = false;
             i += 1;
@@ -689,6 +705,11 @@ fn scan_ts_return_type_braces(line: &str, depth: &mut usize) -> Option<usize> {
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *block_comment_depth += 1;
+            i += 2;
+            continue;
         }
         if matches!(b, b'\'' | b'"' | b'`') {
             quote = Some(b);
@@ -727,6 +748,7 @@ fn collapse_brace_callable(
     let mut state = ScanState::default();
     let mut sig_lines: Vec<String> = Vec::new();
     let mut ts_ret_type_depth = 0usize;
+    let mut ts_block_comment_depth = 0usize;
     let mut max_idx = end_idx.min(start_idx.saturating_add(5));
     let hard_max_idx = end_idx.min(start_idx.saturating_add(16));
 
@@ -736,7 +758,11 @@ fn collapse_brace_callable(
             break;
         };
         if ts_ret_type_depth > 0 {
-            let body_open = scan_ts_return_type_braces(line, &mut ts_ret_type_depth);
+            let body_open = scan_ts_return_type_braces(
+                line,
+                &mut ts_ret_type_depth,
+                &mut ts_block_comment_depth,
+            );
             let _ = scan_braces_on_line(line, &mut state, b_lang, true, false);
             if let Some(open_idx) = body_open {
                 let before = js_trim_end(line.get(..open_idx).unwrap_or(""));
@@ -776,6 +802,7 @@ fn collapse_brace_callable(
                 && (before.ends_with(':') || before.ends_with('|') || before.ends_with('&'))
             {
                 ts_ret_type_depth = scan.open - scan.close;
+                ts_block_comment_depth = state.block_comment_depth;
                 max_idx = hard_max_idx;
                 sig_lines.push(line.clone());
                 i += 1;
