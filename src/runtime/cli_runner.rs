@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -19,6 +20,12 @@ use crate::utils::utf16::{is_js_whitespace, js_trim};
 
 const MAX_CLI_STDIN_BYTES: usize = 2 * 1024 * 1024;
 const IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS: u64 = 500;
+
+static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_stdin_read_timed_out() -> bool {
+    STDIN_READ_TIMED_OUT.swap(false, Ordering::AcqRel)
+}
 
 static INT_FLAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\A-?[0-9]+\z").ok());
 static BASE64_RE: LazyLock<Option<Regex>> =
@@ -165,6 +172,7 @@ fn parse_int_flag(flag: &str, raw: Option<&str>) -> Result<i64, String> {
 }
 
 async fn read_stdin_text(explicit_stdin: bool) -> Result<String, String> {
+    STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
     if !explicit_stdin && std::io::stdin().is_terminal() {
         return Ok(String::new());
     }
@@ -175,14 +183,16 @@ async fn read_stdin_text(explicit_stdin: bool) -> Result<String, String> {
 
     loop {
         let read_res = if !explicit_stdin && first_read {
-            match tokio::time::timeout(
+            if let Ok(res) = tokio::time::timeout(
                 Duration::from_millis(IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS),
                 stdin.read(&mut buf),
             )
             .await
             {
-                Ok(res) => res,
-                Err(_) => return Ok(String::new()),
+                res
+            } else {
+                STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+                return Ok(String::new());
             }
         } else {
             stdin.read(&mut buf).await
@@ -204,7 +214,13 @@ async fn read_stdin_text(explicit_stdin: bool) -> Result<String, String> {
         }
     }
 
-    Ok(String::from_utf8_lossy(&collected).into_owned())
+    if let Some(utf16) = detect_utf16_bom(&collected) {
+        return Err(format!(
+            "stdin payload is encoded as {}; pipe UTF-8 JSON instead.",
+            utf16.label()
+        ));
+    }
+    String::from_utf8(collected).map_err(|_| "Invalid UTF-8 bytes in stdin payload.".to_owned())
 }
 
 fn parse_json_payload(
@@ -915,6 +931,11 @@ fn parse_tool_flags(
         let handled = match tool {
             CliCanonicalTool::BatchSearch => match arg {
                 "--text" | "-t" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "text")?;
                     push_scoped_query(
                         &mut opts,
@@ -928,6 +949,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--regex" | "-r" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "regex")?;
                     push_scoped_query(
                         &mut opts,
@@ -941,6 +967,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--symbol" | "-s" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat =
                         consume_search_pattern(raw_args, &mut i, arg, inline_value, "symbol")?;
                     push_scoped_query(
@@ -955,6 +986,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--related" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat =
                         consume_search_pattern(raw_args, &mut i, arg, inline_value, "related")?;
                     push_scoped_query(
@@ -969,6 +1005,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--glob" | "-g" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "glob")?;
                     push_scoped_query(
                         &mut opts,
@@ -982,6 +1023,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--fuzzy" | "-f" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "fuzzy")?;
                     push_scoped_query(
                         &mut opts,
@@ -995,6 +1041,11 @@ fn parse_tool_flags(
                     true
                 }
                 "--git" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "git")?;
                     push_scoped_query(
                         &mut opts,
@@ -1427,7 +1478,8 @@ async fn read_input_file_payload(
             utf16.label()
         ));
     }
-    let decoded = String::from_utf8_lossy(&raw_buf);
+    let decoded = String::from_utf8(raw_buf)
+        .map_err(|_| format!("Invalid UTF-8 bytes in '--file' payload: {input_file}"))?;
     let stripped = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     let file_text = js_trim(stripped);
     if file_text.is_empty() {
@@ -1549,6 +1601,7 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
 
     if let Some(ref map) = json_input
         && let Some(cwd_val) = map.get("cwd")
+        && !cwd_val.is_null()
         && !cwd_val.is_string()
     {
         write_stderr_line("Error: 'cwd' in JSON input must be a string.");
@@ -1884,5 +1937,23 @@ pub(crate) fn should_cli_exit_non_zero(
             let sections = split_sections_by_heading(text, QUERY_HEADING_RE.as_ref());
             !sections.is_empty() && sections.iter().all(|s| is_batch_search_error_section(s))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_rejects_type_combined_with_explicit_query_flag() {
+        let args: Vec<String> = ["--type", "regex", "--text", "foo"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let res = parse_tool_flags(CliCanonicalTool::BatchSearch, &args);
+        assert!(
+            res.is_err(),
+            "--type regex --text foo must error, not drop --type"
+        );
     }
 }

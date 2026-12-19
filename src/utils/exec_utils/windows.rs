@@ -15,7 +15,8 @@ use tempfile::Builder as TempFileBuilder;
 
 use crate::utils::exec_utils::decode::get_windows_system32_binary;
 use crate::utils::exec_utils::spawn::{
-    ShellMode, aborted_result, exec_binary_async, get_env_path_key_and_value, spawn_and_collect,
+    ShellMode, aborted_result, exec_binary_async, get_env_path_key_and_value,
+    resolve_windows_comspec, spawn_and_collect,
 };
 use crate::utils::exec_utils::{ExecOptions, ExecResult};
 
@@ -31,7 +32,7 @@ pub const MAX_PS_ENCODED_COMMAND_CHARS: usize = 28_000;
 
 const PS_UTF8_PREFIX: &str = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false);";
 
-const PS_FAIL_FAST_STMT_CHECK: &str = "$__agyOk = $?; $__agyCode = $LASTEXITCODE; if ($__agyCode -and $__agyCode -ne 0) { exit $__agyCode }; if (-not $__agyOk -and $null -eq $__agyCode) { exit 1 }; $global:LASTEXITCODE = $null";
+const PS_FAIL_FAST_STMT_CHECK: &str = "$__agyOk = $?; $__agyCode = $LASTEXITCODE; if ($__agyCode -and $__agyCode -ne 0) { exit $__agyCode }; if (-not $__agyOk) { exit 1 }; $global:LASTEXITCODE = $null";
 
 const DEFAULT_WINDOWS_PATHEXT: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
 
@@ -279,6 +280,7 @@ static WINDOWS_BATCH_SHIMS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 #[derive(Debug, Default)]
 struct WindowsShellCache {
+    path_key: String,
     preferred_probed: bool,
     preferred: Option<WindowsPowerShellBin>,
     preferred_exec_path: Option<String>,
@@ -2449,7 +2451,22 @@ pub fn detect_windows_cmd_single_quote_hint(
     None
 }
 
-async fn probe_shell_exec_path(bin: WindowsPowerShellBin) -> Option<String> {
+struct ProbeShellOutcome {
+    path: Option<String>,
+    timed_out: bool,
+}
+
+fn cache_path_key_for_env(env: Option<&HashMap<String, String>>) -> String {
+    match env {
+        Some(map) => get_env_path_key_and_value(map, true).1,
+        None => std::env::var("PATH").unwrap_or_default(),
+    }
+}
+
+async fn probe_shell_exec_path(
+    bin: WindowsPowerShellBin,
+    env: Option<&HashMap<String, String>>,
+) -> ProbeShellOutcome {
     let (where_bin, cwd) = get_windows_system32_binary("where.exe");
     let exe_query = if bin.as_str().to_ascii_lowercase().ends_with(".exe") {
         bin.as_str().to_owned()
@@ -2460,7 +2477,7 @@ async fn probe_shell_exec_path(bin: WindowsPowerShellBin) -> Option<String> {
         cwd: Some(cwd.clone()),
         timeout_ms: Some(2000),
         max_output_bytes: Some(4096),
-        env: None,
+        env: env.cloned(),
         cancel: None,
     };
     let where_res = exec_binary_async(
@@ -2471,14 +2488,21 @@ async fn probe_shell_exec_path(bin: WindowsPowerShellBin) -> Option<String> {
     .await;
     if where_res.error.is_none() && !where_res.timed_out {
         if where_res.exit_code != Some(0) {
-            return None;
+            return ProbeShellOutcome {
+                path: None,
+                timed_out: false,
+            };
         }
-        return where_res
+        let found = where_res
             .stdout
             .lines()
             .map(str::trim)
             .find(|l| has_ascii_ext(l, &[".exe"]))
             .map(ToOwned::to_owned);
+        return ProbeShellOutcome {
+            path: found,
+            timed_out: false,
+        };
     }
     let probe_opts = ExecOptions {
         timeout_ms: Some(3000),
@@ -2493,44 +2517,74 @@ async fn probe_shell_exec_path(bin: WindowsPowerShellBin) -> Option<String> {
     ];
     let res = exec_binary_async(&exe_query, &args, &probe_opts).await;
     if res.error.is_none() && !res.timed_out && res.exit_code == Some(0) {
-        Some(exe_query)
+        ProbeShellOutcome {
+            path: Some(exe_query),
+            timed_out: false,
+        }
     } else {
-        None
+        ProbeShellOutcome {
+            path: None,
+            timed_out: where_res.timed_out || res.timed_out,
+        }
     }
 }
 
-/// Resolves and caches the preferred Windows PowerShell executable (`pwsh` then `powershell.exe`).
-pub async fn resolve_windows_powershell() -> (Option<WindowsPowerShellBin>, Option<String>) {
+async fn resolve_windows_powershell_with_env(
+    env: Option<&HashMap<String, String>>,
+) -> (Option<WindowsPowerShellBin>, Option<String>) {
+    let path_key = cache_path_key_for_env(env);
     if let Ok(guard) = WINDOWS_SHELL_CACHE.lock()
+        && guard.path_key == path_key
         && guard.preferred_probed
     {
         return (guard.preferred, guard.preferred_exec_path.clone());
     }
-    if let Some(path) = probe_shell_exec_path(WindowsPowerShellBin::Pwsh).await {
+    let pwsh = probe_shell_exec_path(WindowsPowerShellBin::Pwsh, env).await;
+    if let Some(path) = pwsh.path {
         if let Ok(mut guard) = WINDOWS_SHELL_CACHE.lock() {
+            if guard.path_key != path_key {
+                *guard = WindowsShellCache {
+                    path_key,
+                    ..WindowsShellCache::default()
+                };
+            }
             guard.preferred_probed = true;
             guard.preferred = Some(WindowsPowerShellBin::Pwsh);
             guard.preferred_exec_path = Some(path.clone());
         }
         return (Some(WindowsPowerShellBin::Pwsh), Some(path));
     }
-    let legacy = probe_shell_exec_path(WindowsPowerShellBin::PowerShellExe).await;
-    let preferred = legacy.as_ref().map(|_| WindowsPowerShellBin::PowerShellExe);
+    let legacy = probe_shell_exec_path(WindowsPowerShellBin::PowerShellExe, env).await;
+    let preferred = legacy
+        .path
+        .as_ref()
+        .map(|_| WindowsPowerShellBin::PowerShellExe);
     if let Ok(mut guard) = WINDOWS_SHELL_CACHE.lock() {
-        guard.preferred_probed = true;
-        guard.preferred = preferred;
-        guard.preferred_exec_path.clone_from(&legacy);
-        guard.legacy_probed = true;
-        guard.legacy_exec_path.clone_from(&legacy);
+        if guard.path_key != path_key {
+            *guard = WindowsShellCache {
+                path_key,
+                ..WindowsShellCache::default()
+            };
+        }
+        if !legacy.timed_out {
+            guard.legacy_probed = true;
+            guard.legacy_exec_path.clone_from(&legacy.path);
+        }
+        if !pwsh.timed_out && !legacy.timed_out {
+            guard.preferred_probed = true;
+            guard.preferred = preferred;
+            guard.preferred_exec_path.clone_from(&legacy.path);
+        }
     }
-    (preferred, legacy)
+    (preferred, legacy.path)
 }
 
-/// Resolves and caches the executable path for an explicit PowerShell binary request.
-pub async fn resolve_explicit_windows_powershell_exec_path(
+async fn resolve_explicit_windows_powershell_exec_path_with_env(
     requested: WindowsPowerShellBin,
+    env: Option<&HashMap<String, String>>,
 ) -> Option<String> {
-    let (preferred, pref_path) = resolve_windows_powershell().await;
+    let path_key = cache_path_key_for_env(env);
+    let (preferred, pref_path) = resolve_windows_powershell_with_env(env).await;
     if requested == WindowsPowerShellBin::Pwsh {
         return if preferred == Some(WindowsPowerShellBin::Pwsh) {
             Some(pref_path.unwrap_or_else(|| "pwsh".to_owned()))
@@ -2542,16 +2596,37 @@ pub async fn resolve_explicit_windows_powershell_exec_path(
         return pref_path;
     }
     if let Ok(guard) = WINDOWS_SHELL_CACHE.lock()
+        && guard.path_key == path_key
         && guard.legacy_probed
     {
         return guard.legacy_exec_path.clone();
     }
-    let resolved = probe_shell_exec_path(WindowsPowerShellBin::PowerShellExe).await;
-    if let Ok(mut guard) = WINDOWS_SHELL_CACHE.lock() {
+    let resolved = probe_shell_exec_path(WindowsPowerShellBin::PowerShellExe, env).await;
+    if !resolved.timed_out
+        && let Ok(mut guard) = WINDOWS_SHELL_CACHE.lock()
+    {
+        if guard.path_key != path_key {
+            *guard = WindowsShellCache {
+                path_key,
+                ..WindowsShellCache::default()
+            };
+        }
         guard.legacy_probed = true;
-        guard.legacy_exec_path.clone_from(&resolved);
+        guard.legacy_exec_path.clone_from(&resolved.path);
     }
-    resolved
+    resolved.path
+}
+
+/// Resolves and caches the preferred Windows PowerShell executable (`pwsh` then `powershell.exe`).
+pub async fn resolve_windows_powershell() -> (Option<WindowsPowerShellBin>, Option<String>) {
+    resolve_windows_powershell_with_env(None).await
+}
+
+/// Resolves and caches the executable path for an explicit PowerShell binary request.
+pub async fn resolve_explicit_windows_powershell_exec_path(
+    requested: WindowsPowerShellBin,
+) -> Option<String> {
+    resolve_explicit_windows_powershell_exec_path_with_env(requested, None).await
 }
 
 /// Runs a PowerShell script directly (`-Command`, `-EncodedCommand`, or temp UTF-8 BOM `.ps1`).
@@ -2652,15 +2727,7 @@ pub async fn run_windows_multiline_cmd_batch(command: &str, opts: &ExecOptions) 
             };
         }
     };
-    let cmd_exe = std::env::var("ComSpec")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            get_windows_system32_binary("cmd.exe")
-                .0
-                .to_string_lossy()
-                .into_owned()
-        });
+    let cmd_exe = resolve_windows_comspec(opts.env.as_ref());
     let args = vec![
         "/d".to_owned(),
         "/c".to_owned(),
@@ -2683,8 +2750,11 @@ pub(crate) async fn run_windows_shell_command(command: &str, opts: &ExecOptions)
             script,
             effective_command,
         } => {
-            if let Some(exec_path) =
-                resolve_explicit_windows_powershell_exec_path(requested_bin).await
+            if let Some(exec_path) = resolve_explicit_windows_powershell_exec_path_with_env(
+                requested_bin,
+                opts.env.as_ref(),
+            )
+            .await
             {
                 let utf8_cmd = build_powershell_utf8_command(&script);
                 run_powershell_script(&exec_path, &[], &utf8_cmd, false, opts).await
@@ -2698,9 +2768,12 @@ pub(crate) async fn run_windows_shell_command(command: &str, opts: &ExecOptions)
             flags,
             script,
         } => {
-            let exec_path = resolve_explicit_windows_powershell_exec_path(requested_bin)
-                .await
-                .unwrap_or(bin);
+            let exec_path = resolve_explicit_windows_powershell_exec_path_with_env(
+                requested_bin,
+                opts.env.as_ref(),
+            )
+            .await
+            .unwrap_or(bin);
             let body = build_powershell_utf8_command(&script);
             run_powershell_script(&exec_path, &flags, &body, true, opts).await
         }
@@ -2713,7 +2786,7 @@ pub(crate) async fn run_windows_shell_command(command: &str, opts: &ExecOptions)
             command: ps_cmd,
             is_multiline,
         } => {
-            let (ps_bin, pref_path) = resolve_windows_powershell().await;
+            let (ps_bin, pref_path) = resolve_windows_powershell_with_env(opts.env.as_ref()).await;
             if opts
                 .cancel
                 .as_ref()

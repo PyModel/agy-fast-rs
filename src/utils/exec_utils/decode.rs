@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use encoding_rs::Encoding;
 use regex::Regex;
 
-static CODEPAGE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b(\d{3,5})\b").ok());
+static CODEPAGE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?-u:\b)([0-9]{3,5})(?-u:\b)").ok());
 
 /// Resolves a binary inside `%SystemRoot%\System32` on Windows (or bare name if unset).
 pub(crate) fn get_windows_system32_binary(name: &str) -> (PathBuf, PathBuf) {
@@ -155,10 +156,10 @@ pub(crate) fn decode_process_output_with_fallback(
         None => get_windows_fallback_encoding(),
     };
     let Some(label) = label.filter(|l| !l.eq_ignore_ascii_case("utf-8")) else {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return String::from_utf8_lossy(candidate).into_owned();
     };
     let Some(encoding) = Encoding::for_label(label.as_bytes()) else {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return String::from_utf8_lossy(candidate).into_owned();
     };
 
     if memchr::memchr(b'\n', bytes).is_none() {
@@ -184,4 +185,30 @@ pub(crate) fn decode_process_output_with_fallback(
         offset = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codepage_parses_latin1_gbk_fullwidth_colon() {
+        assert_eq!(
+            parse_windows_code_page("\u{00a3}\u{00ba}936\r\n"),
+            Some("gb18030")
+        );
+        assert_eq!(parse_windows_code_page("Active code page: 65001\r\n"), None);
+        assert_eq!(
+            parse_windows_code_page("Active code page: 932\r\n"),
+            Some("shift_jis")
+        );
+    }
+
+    #[test]
+    fn truncated_utf8_fallback_uses_stripped_candidate() {
+        // Invalid byte mid-stream plus trailing incomplete 3-byte UTF-8 sequence.
+        let bytes = b"hi\x80ok\xe4\xb8";
+        let decoded = decode_process_output_with_fallback(bytes, true, Some("utf-8"));
+        assert_eq!(decoded, "hi\u{fffd}ok");
+    }
 }

@@ -12,7 +12,7 @@ use crate::protocol::mcp::{
     McpInitializeInfo, McpServerOptions, McpStdioServer, McpToolAnnotations, McpToolDefinition,
     McpToolDefinitionProvider, McpToolFuture, McpToolHandler, McpToolResult,
 };
-use crate::utils::fs_utils::resolve_path;
+use crate::utils::fs_utils::{normalize_lexical, resolve_path};
 use crate::utils::host_compat::{
     EditsFormatMode, HostSignals, MCP_CALL_BUDGET_SEC, ResolvedEditsFormat, ResolvedHostCompat,
     read_saved_edits_format_sync, resolve_host_compat, should_always_load_tools,
@@ -21,7 +21,7 @@ use crate::utils::mcp_cwd::{
     detect_non_workspace_cwd, infer_cwd_from_all_absolute_tool_args,
     is_explicit_absolute_or_home_path,
 };
-use crate::utils::session_workspace::detect_plugin_install_dir;
+use crate::utils::session_workspace::{detect_plugin_install_dir, resolve_home_from_env};
 use crate::utils::utf16::js_trim;
 
 /// Advertised `MCP` server version (matches `package.json`).
@@ -799,8 +799,19 @@ impl CwdResolver {
             return Ok((args, resolved));
         }
 
-        let effective = resolve_path(&raw_cwd, None);
-        args.insert("cwd".to_owned(), Value::String(raw_cwd));
+        let effective = if raw_cwd == "~" {
+            resolve_home_from_env(env_ref).unwrap_or_else(|| resolve_path(&raw_cwd, None))
+        } else if let Some(rest) = raw_cwd
+            .strip_prefix("~/")
+            .or_else(|| raw_cwd.strip_prefix("~\\"))
+            && let Some(home) = resolve_home_from_env(env_ref)
+        {
+            normalize_lexical(&home.join(rest))
+        } else {
+            resolve_path(&raw_cwd, None)
+        };
+        let effective_str = effective.to_string_lossy().into_owned();
+        args.insert("cwd".to_owned(), Value::String(effective_str));
         Ok((args, effective))
     }
 }

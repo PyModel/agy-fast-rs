@@ -36,6 +36,13 @@ fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|err| format!("Failed to initialize async runtime: {err}"))
 }
 
+fn build_current_thread_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("Failed to initialize async runtime: {err}"))
+}
+
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -94,7 +101,16 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
     match first_arg {
         Some("--cli") => {
             let cli_args = rest_args.get(1..).unwrap_or(&[]);
-            let rt = match build_tokio_runtime() {
+            if matches!(
+                cli_args.first().map(String::as_str),
+                None | Some("" | "--help" | "-h" | "help")
+            ) {
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "{}", format_cli_usage());
+                let _ = stdout.flush();
+                return ExitCode::SUCCESS;
+            }
+            let rt = match build_current_thread_runtime() {
                 Ok(rt) => rt,
                 Err(msg) => {
                     let _ = writeln!(std::io::stderr(), "Error: {msg}");
@@ -102,11 +118,15 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 }
             };
             let code = rt.block_on(cli_runner::run_agy_fast_cli(cli_args));
-            rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
+            if cli_runner::take_stdin_read_timed_out() {
+                rt.shutdown_timeout(Duration::from_millis(5));
+            } else {
+                rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
+            }
             ExitCode::from(code)
         }
         Some("session-start") => {
-            let Ok(rt) = build_tokio_runtime() else {
+            let Ok(rt) = build_current_thread_runtime() else {
                 let _ = writeln!(std::io::stdout(), "{{}}");
                 let _ = std::io::stdout().flush();
                 return ExitCode::SUCCESS;
@@ -120,7 +140,11 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 let _ = std::io::stdout().flush();
                 0
             };
-            rt.shutdown_timeout(HOOK_SHUTDOWN_TIMEOUT);
+            if session_start::take_stdin_read_timed_out() {
+                rt.shutdown_timeout(Duration::from_millis(5));
+            } else {
+                rt.shutdown_timeout(HOOK_SHUTDOWN_TIMEOUT);
+            }
             ExitCode::from(code)
         }
         Some("updater") => {
