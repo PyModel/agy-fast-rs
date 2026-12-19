@@ -63,6 +63,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from scripts.bench_polyglot import WarmMcpSession
 
 repo_root = Path(sys.argv[1])
 bin_path = Path(sys.argv[2])
@@ -74,6 +75,8 @@ ISOLATED_DROP_VARS = [
     "AGY_PLUGIN_ROOT",
     "GEMINI_HOME",
     "AGY_FAST_CACHE_DIR",
+    "AGY_FAST_STABLE_PREFIX_ONLY",
+    "AGY_FAST_INDEX_DISK_CACHE",
     "AGY_FAST_INVOKED_AS",
     "AGY_FAST_TOOLS",
     "AGY_FAST_SCHEMA_COMPAT",
@@ -158,75 +161,6 @@ def mcp_cold_roundtrip(env: dict[str, str], extra_args: list[str] | None = None)
     return elapsed_ms, lines
 
 
-class WarmMcpSession:
-    def __init__(self, cwd: Path, env: dict[str, str]) -> None:
-        self.proc = subprocess.Popen(
-            [str(bin_path)],
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        self.req_id = 1
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": self.req_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "docs-bench-warm", "version": "1.0"},
-            },
-        }
-        self.req_id += 1
-        self.proc.stdin.write(json.dumps(init_req) + "\n")
-        self.proc.stdin.write(
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
-        )
-        self.proc.stdin.flush()
-        init_line = self.proc.stdout.readline()
-        if not init_line:
-            raise RuntimeError("MCP server closed during initialize")
-
-    def call_tool(self, name: str, arguments: dict) -> tuple[float, str]:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        req = {
-            "jsonrpc": "2.0",
-            "id": self.req_id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        }
-        self.req_id += 1
-        t0 = time.perf_counter()
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        resp_line = self.proc.stdout.readline()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if not resp_line:
-            raise RuntimeError(f"MCP server closed on tool {name}")
-        resp = json.loads(resp_line)
-        if resp.get("error"):
-            raise RuntimeError(f"MCP error on {name}: {resp['error']}")
-        result = resp.get("result", {})
-        if result.get("isError"):
-            raise RuntimeError(f"MCP tool error on {name}: {result}")
-        text = "\n".join(
-            item.get("text", "")
-            for item in result.get("content", [])
-            if isinstance(item, dict)
-        )
-        return elapsed_ms, text
-
-    def close(self) -> None:
-        if self.proc.stdin:
-            self.proc.stdin.close()
-        self.proc.wait(timeout=5)
-
-
 with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     tmp = Path(tmp_raw)
     home = tmp / "home"
@@ -273,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     ]
     slice_raw_bytes = sum((repo_root / p).stat().st_size for p in slice_files)
 
-    warm = WarmMcpSession(repo_root, env)
+    warm = WarmMcpSession(bin_path, repo_root, env)
     try:
         # Warm-up 2 calls (excluded from stats)
         for _ in range(2):
@@ -330,7 +264,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     finally:
         warm.close()
 
-    # 4. Warmed apply_edits (3-file atomic edit + dryRun diff) in an isolated temp workspace
+    # 4. Warmed apply_edits (3-file atomic edit) in an isolated temp workspace
     edit_ws = tmp / "edit-ws"
     (edit_ws / "src").mkdir(parents=True)
     for idx in range(1, 4):
@@ -338,10 +272,10 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
             f"pub const VERSION_{idx}: u32 = 1;\npub fn value_{idx}() -> u32 {{ VERSION_{idx} }}\n",
             encoding="utf-8",
         )
-    warm_edit = WarmMcpSession(edit_ws, env)
+    warm_edit = WarmMcpSession(bin_path, edit_ws, env)
     try:
         apply_edit_samples: list[float] = []
-        for step in range(min(20, samples)):
+        for step in range(samples):
             cur = step + 1
             nxt = step + 2
             ms, _ = warm_edit.call_tool(
@@ -368,7 +302,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
         py_cmd = f"{sys.executable} -c \"import time; time.sleep(0.12); print('ok')\""
         conc_samples: list[float] = []
         seq_samples: list[float] = []
-        for _ in range(5):
+        for _ in range(samples):
             ms_c, _ = warm_edit.call_tool(
                 "run_checks",
                 {
@@ -445,6 +379,10 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     plugin_ver = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
     bin_bytes = bin_path.stat().st_size
 
+    for timings in (cold_samples, hook_samples, batch_search_samples, outline_samples,
+                    slice_samples, apply_edit_samples, conc_samples, seq_samples):
+        if len(timings) != samples:
+            raise RuntimeError(f"Expected {samples} latency samples, got {len(timings)}")
     cold_stats = summarize_ms(cold_samples)
     hook_stats = summarize_ms(hook_samples)
     search_stats = summarize_ms(batch_search_samples)

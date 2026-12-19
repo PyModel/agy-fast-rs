@@ -23,7 +23,7 @@ use crate::utils::host_compat::{
 use crate::utils::output_filter::truncate_with_byte_notice;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
-    SnapshotOptions, build_workspace_snapshot_with_options, detect_oversized_workspace_rule_files,
+    SnapshotOptions, build_session_snapshot, detect_oversized_workspace_rule_files,
     format_rule_limit_notice,
 };
 use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
@@ -150,6 +150,8 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     };
 
     let is_subagent = is_subagent_session(payload);
+    let stable_prefix_only =
+        is_subagent || crate::utils::env_flags::env_var_is_truthy("AGY_FAST_STABLE_PREFIX_ONLY");
     let snapshot_opts = SnapshotOptions {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
@@ -193,7 +195,7 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     };
 
     let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res) = tokio::join!(
-        build_workspace_snapshot_with_options(&workspace_dir, &snapshot_opts),
+        build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
         updater_prep_fut,
         tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
@@ -201,12 +203,11 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
     let config_edits_format = config_edits_res.ok().flatten();
 
-    let Some(snapshot) = snapshot_opt.filter(|s| !s.is_empty()) else {
-        write_payload("{}\n");
-        return 0;
-    };
+    let (mut snapshot, stable_len) = snapshot_opt.unwrap_or_default();
 
-    let update_notice = if let Some((updater_plugin_dir, env, current_version)) = updater_prep {
+    let update_notice = if !stable_prefix_only
+        && let Some((updater_plugin_dir, env, current_version)) = updater_prep
+    {
         tokio::task::spawn_blocking(move || {
             consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
         })
@@ -244,13 +245,16 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     });
     let compat_notice = format_session_start_compat_notice(&host_compat);
 
-    let trailing_notices: Vec<String> = [rule_limit_notice, compat_notice, update_notice]
+    let trailing_notices: Vec<String> = [rule_limit_notice, compat_notice]
         .into_iter()
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
 
-    let message_text = if trailing_notices.is_empty() {
+    let git = snapshot.split_off(stable_len);
+    let mut message_text = if snapshot.is_empty() {
+        truncate_with_byte_notice(&trailing_notices.join("\n"), MAX_SNAPSHOT_BYTES)
+    } else if trailing_notices.is_empty() {
         snapshot
     } else {
         let suffix = trailing_notices.join("\n");
@@ -270,6 +274,33 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
             }
         }
     };
+
+    if let Some(notice) = update_notice
+        && message_text.len() + 1 < MAX_SNAPSHOT_BYTES
+    {
+        if !message_text.is_empty() {
+            message_text.push('\n');
+        }
+        message_text.push_str(crate::utils::utf16::slice_utf8_bytes(
+            &notice,
+            MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len()),
+        ));
+    }
+    if !message_text.is_empty()
+        && !git.is_empty()
+        && !git.starts_with('\n')
+        && message_text.len() + 33 <= MAX_SNAPSHOT_BYTES
+    {
+        message_text.push('\n');
+    }
+    let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len());
+    if remaining >= 32 {
+        message_text.push_str(crate::utils::utf16::slice_utf8_bytes(&git, remaining));
+    }
+    if message_text.is_empty() {
+        write_payload("{}\n");
+        return 0;
+    }
 
     let response = json!({
         "injectSteps": [

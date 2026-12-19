@@ -1,8 +1,8 @@
 //! Port of `src/utils/gitignore.ts`.
 //!
 //! Custom iterative two-pointer wildmatch (`O(P*T)` per segment, `O(P*S)` across segments)
-//! with zero regex backtracking, matching ripgrep's ignore precedence:
-//! `.rgignore` (2) > `.ignore` (1) > `.gitignore` & `.git/info/exclude` (0).
+//! with zero regex backtracking, matching ripgrep's ignore precedence plus `.antigravityignore`:
+//! `.antigravityignore` (3) > `.rgignore` (2) > `.ignore` (1) > `.gitignore` & `.git/info/exclude` (0).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,15 +13,16 @@ use regex::Regex;
 
 use crate::utils::fs_utils::{home_dir, read_regular_file_nofollow_bounded};
 
-pub type IgnoreRulePriority = u8; // 0, 1, or 2
+pub type IgnoreRulePriority = u8; // 0, 1, 2, or 3
 
 pub const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_IGNORE_PATTERN_LENGTH: usize = 1024;
 pub const MAX_IGNORE_RULES_PER_FILE: usize = 4096;
 pub const DEFAULT_MAX_IGNORE_CACHE_ENTRIES: usize = 4096;
 
-const IGNORE_FILENAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
-const NON_GIT_IGNORE_FILENAMES: [&str; 2] = [".ignore", ".rgignore"];
+pub(crate) const IGNORE_FILENAMES: [&str; 4] =
+    [".gitignore", ".ignore", ".rgignore", ".antigravityignore"];
+const NON_GIT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".rgignore", ".antigravityignore"];
 const STACK_PATH_SEGS_CAP: usize = 16;
 
 static GITDIR_RE: LazyLock<Option<Regex>> =
@@ -121,10 +122,11 @@ fn build_fast_matcher(anchored: bool, segments: &[PatternSegment]) -> FastMatche
 
 #[must_use]
 pub fn ignore_priority_for_filename(file_name: &str) -> IgnoreRulePriority {
-    if file_name == ".rgignore" {
-        2
-    } else {
-        u8::from(file_name == ".ignore")
+    match file_name {
+        ".antigravityignore" => 3,
+        ".rgignore" => 2,
+        ".ignore" => 1,
+        _ => 0,
     }
 }
 

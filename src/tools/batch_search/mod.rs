@@ -8,7 +8,7 @@ pub mod smart;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -20,7 +20,7 @@ use crate::utils::arg_validation::{
     CorruptedItem, EXAMPLE_BATCH_SEARCH, ParsedArrayResult, format_corrupted_array_error,
     is_plain_object, parse_maybe_json_array, with_validation_example,
 };
-use crate::utils::fs_utils::{DirCache, resolve_path};
+use crate::utils::fs_utils::{DirCache, WalkResult, resolve_path};
 use crate::utils::gitignore::{DEFAULT_MAX_IGNORE_CACHE_ENTRIES, IgnoreCache};
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
@@ -98,6 +98,54 @@ pub struct SearchQuery {
     pub max_results: Option<Value>,
 }
 
+type BatchWalkKey = (PathBuf, bool);
+type BatchWalkCell = Arc<OnceLock<WalkResult>>;
+
+#[test]
+fn concurrent_walks_are_shared_only_for_matching_keys() {
+    let cache = BatchWalkCache::default();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for hidden in [true, false, true, false] {
+            let (cache, calls) = (&cache, &calls);
+            scope.spawn(move || {
+                cache.get_or_walk(Path::new("."), hidden, || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    WalkResult::default()
+                });
+            });
+        }
+    });
+    assert_eq!(calls.into_inner(), 2);
+}
+
+/// Single-flight per-call directory walk cache coalescing concurrent walks targeting the same
+/// `(root, include_hidden)` across parallel queries within one `batch_search` invocation.
+#[derive(Default)]
+pub(crate) struct BatchWalkCache {
+    entries: Mutex<HashMap<BatchWalkKey, BatchWalkCell>>,
+}
+
+impl BatchWalkCache {
+    pub(crate) fn get_or_walk<F>(&self, root: &Path, include_hidden: bool, walk_fn: F) -> WalkResult
+    where
+        F: FnOnce() -> WalkResult,
+    {
+        let cell = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                guard
+                    .entry((root.to_path_buf(), include_hidden))
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        cell.get_or_init(walk_fn).clone()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct QueryBudgetContext {
     pub call_deadline: Instant,
@@ -105,6 +153,7 @@ pub(crate) struct QueryBudgetContext {
     pub walk_max_dirs: usize,
     pub dir_cache: Option<Arc<DirCache>>,
     pub ignore_cache: Option<Arc<IgnoreCache>>,
+    pub walk_cache: Option<Arc<BatchWalkCache>>,
 }
 
 impl QueryBudgetContext {
@@ -405,314 +454,6 @@ fn parse_raw_query(
     })
 }
 
-struct ContentQueryMeta {
-    sym_name: String,
-    requested_max: usize,
-    summary_mode: bool,
-}
-
-fn prepare_content_exec_query(query: &SearchQuery) -> (SearchQuery, ContentQueryMeta) {
-    let is_symbol = query.query_type == SearchQueryType::Symbol;
-    let sym_name = if is_symbol {
-        js_trim(&query.pattern).to_string()
-    } else {
-        String::new()
-    };
-    let summary_mode = matches!(
-        query.output_mode,
-        OutputMode::Count | OutputMode::FilesWithMatches
-    );
-    let requested_max = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
-    let exec_query = if is_symbol {
-        SearchQuery {
-            query_type: SearchQueryType::Regex,
-            pattern: build_symbol_regex_pattern(&sym_name),
-            multiline: Some(false),
-            max_results: Some(Value::from(if summary_mode {
-                requested_max
-            } else {
-                requested_max.max(200)
-            })),
-            context_lines: Some(Value::from(0)),
-            ..query.clone()
-        }
-    } else if query.enclosing == Some(true) && !summary_mode {
-        SearchQuery {
-            context_lines: Some(Value::from(0)),
-            ..query.clone()
-        }
-    } else {
-        query.clone()
-    };
-    (
-        exec_query,
-        ContentQueryMeta {
-            sym_name,
-            requested_max,
-            summary_mode,
-        },
-    )
-}
-
-async fn render_content_query_section(
-    header: String,
-    query: &SearchQuery,
-    meta: &ContentQueryMeta,
-    base_cwd: &Path,
-    budget: &QueryBudgetContext,
-    res: Result<ContentSearchResult, String>,
-) -> ExecutedQuerySection {
-    let sym_name = meta.sym_name.as_str();
-    let requested_max = meta.requested_max;
-    let summary_mode = meta.summary_mode;
-    let is_symbol = query.query_type == SearchQueryType::Symbol;
-    let res = match res {
-        Ok(r) => r,
-        Err(msg) => return runtime_err(header, &msg),
-    };
-    let budget_note = if res.budget_exceeded {
-        "; scan budget reached — narrow 'path' or 'glob'"
-    } else {
-        ""
-    };
-    let perm_note = if res.permission_denied {
-        PERMISSION_DENIED_WARNING
-    } else {
-        ""
-    };
-
-    if summary_mode {
-        let body = if res.files.is_empty() {
-            if res.budget_exceeded {
-                "(no matches before scan budget reached — narrow 'path' or 'glob')".to_string()
-            } else {
-                "(no matches)".to_string()
-            }
-        } else {
-            res.files
-                .iter()
-                .map(|fm| {
-                    let display_file = format_matched_file_header(fm);
-                    if query.output_mode == OutputMode::Count {
-                        let unit = if !is_symbol && query.multiline == Some(true) {
-                            "matches"
-                        } else {
-                            "matching lines"
-                        };
-                        format!("{display_file}: {} {unit}", fm.count.unwrap_or(0))
-                    } else {
-                        display_file
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let footer = if res.truncated && !res.files.is_empty() {
-            format!(
-                "\n... [truncated; showing {} files{budget_note}]",
-                res.files.len()
-            )
-        } else {
-            String::new()
-        };
-        return ExecutedQuerySection {
-            text: format!("{header}\n{body}{footer}{perm_note}"),
-            header,
-            schema_error: false,
-            custom_fit: None,
-            content_result: None,
-        };
-    }
-
-    if query.enclosing == Some(true) {
-        let sm_opts = SymbolModeOpts {
-            symbol: sym_name,
-            case_sensitive: query.case_sensitive != Some(false),
-            max_results: requested_max,
-        };
-        let sec = build_enclosing_section(
-            header.clone(),
-            base_cwd,
-            &res.files,
-            if is_symbol { Some(&sm_opts) } else { None },
-            res.truncated,
-            res.budget_exceeded,
-            true,
-            budget.remaining_ms(),
-        )
-        .await;
-        return ExecutedQuerySection {
-            text: format!("{}{perm_note}", sec.text),
-            header,
-            schema_error: false,
-            custom_fit: wrap_custom_fit_with_perm_note(sec.custom_fit, perm_note),
-            content_result: None,
-        };
-    }
-
-    if is_symbol {
-        let sec = build_symbol_section(
-            header.clone(),
-            &res.files,
-            sym_name,
-            query.case_sensitive != Some(false),
-            requested_max,
-            res.truncated,
-            res.budget_exceeded,
-        );
-        return ExecutedQuerySection {
-            text: format!("{}{perm_note}", sec.text),
-            header,
-            schema_error: false,
-            custom_fit: wrap_custom_fit_with_perm_note(sec.custom_fit, perm_note),
-            content_result: None,
-        };
-    }
-
-    let formatted_body = if res.files.is_empty() && res.budget_exceeded {
-        "(no matches before scan budget reached — narrow 'path' or 'glob')".to_string()
-    } else {
-        let base = format_file_matches(&res.files, res.total_matches, res.truncated);
-        if res.budget_exceeded && !res.files.is_empty() {
-            format!("{base}\n... [scan budget reached — narrow 'path' or 'glob']")
-        } else {
-            base
-        }
-    };
-    let text = format!("{header}\n{formatted_body}{perm_note}");
-    let content_result = (!res.files.is_empty()).then(|| ExecutedContentResult {
-        files: res.files,
-        total_matches: res.total_matches,
-        truncated: res.truncated,
-        context_lines: clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0),
-        permission_denied: res.permission_denied,
-    });
-    ExecutedQuerySection {
-        text,
-        header,
-        schema_error: false,
-        custom_fit: None,
-        content_result,
-    }
-}
-
-async fn execute_parsed_query(
-    pq: ParsedQuery,
-    base_cwd: &Path,
-    budget: &QueryBudgetContext,
-) -> ExecutedQuerySection {
-    let ParsedQuery {
-        header,
-        query,
-        effective_path,
-        search_root,
-        ..
-    } = pq;
-    let target_stat = match tokio::fs::metadata(&search_root).await {
-        Ok(st) => st,
-        Err(err) => {
-            let hint = if err.kind() == std::io::ErrorKind::NotFound {
-                let sr = search_root.clone();
-                let bc = base_cwd.to_path_buf();
-                tokio::task::spawn_blocking(move || format_did_you_mean_suffix_sync(&sr, &bc, true))
-                    .await
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let label = effective_path
-                .as_deref()
-                .map_or_else(|| base_cwd.display().to_string(), str::to_string);
-            return runtime_err(header, &format!("Path does not exist: {label}{hint}"));
-        }
-    };
-
-    match query.query_type {
-        SearchQueryType::Git => {
-            let git_cwd = if target_stat.is_file() {
-                search_root.parent().unwrap_or(base_cwd)
-            } else {
-                &search_root
-            };
-            match run_git_query(&query.pattern, git_cwd, budget).await {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
-            }
-        }
-        SearchQueryType::Glob => {
-            match run_glob_query(
-                &query,
-                &search_root,
-                base_cwd,
-                target_stat.is_file(),
-                budget,
-            )
-            .await
-            {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
-            }
-        }
-        SearchQueryType::Fuzzy => {
-            match run_fuzzy_query(
-                &query,
-                &search_root,
-                base_cwd,
-                target_stat.is_file(),
-                budget,
-            )
-            .await
-            {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
-            }
-        }
-        SearchQueryType::Related => {
-            let rel_root = if target_stat.is_dir() {
-                search_root.as_path()
-            } else {
-                base_cwd
-            };
-            match run_related_query(header.clone(), &query.pattern, base_cwd, rel_root, budget)
-                .await
-            {
-                Ok(related) => ExecutedQuerySection {
-                    text: related.text,
-                    header,
-                    schema_error: false,
-                    custom_fit: related.custom_fit,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
-            }
-        }
-        SearchQueryType::Symbol | SearchQueryType::Text | SearchQueryType::Regex => {
-            let (exec_query, meta) = prepare_content_exec_query(&query);
-            let res =
-                run_content_search_in_process(&exec_query, &search_root, base_cwd, budget).await;
-            render_content_query_section(header, &query, &meta, base_cwd, budget, res).await
-        }
-    }
-}
-
 /// Executes 1–20 search queries concurrently with dual UTF-16/UTF-8 budgeting and spill support.
 pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
     let raw_queries_val = args.get("queries");
@@ -864,6 +605,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
             .then(|| Arc::new(DirCache::new(DEFAULT_DIR_CACHE_MAX_ENTRIES))),
         ignore_cache: (walk_query_count >= 1)
             .then(|| Arc::new(IgnoreCache::new(DEFAULT_MAX_IGNORE_CACHE_ENTRIES))),
+        walk_cache: (walk_query_count >= 2).then(|| Arc::new(BatchWalkCache::default())),
     };
 
     let q_len = query_maps.len();
@@ -1243,3 +985,6 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         is_error: all_schema_errors,
     }
 }
+
+mod execution;
+use execution::{execute_parsed_query, prepare_content_exec_query, render_content_query_section};

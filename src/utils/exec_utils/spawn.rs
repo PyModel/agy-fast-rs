@@ -210,438 +210,138 @@ pub fn terminate_active_children() {
     }
 }
 
-fn current_process_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+const TAIL_RING_CAPACITY: usize = 16 * 1024;
+const TAIL_RING_MIN_MAX_BYTES: usize = 4 * 1024;
+
+/// Fixed-capacity lazy circular buffer retaining the true tail of oversized command streams.
+#[derive(Debug, Default)]
+struct TailRing {
+    capacity: usize,
+    buffer: Vec<u8>,
+    cursor: usize,
+    len: usize,
+    total_pushed: u64,
 }
 
-pub(crate) fn has_defined_env_key(env: &HashMap<String, String>, key: &str, windows: bool) -> bool {
-    if env.contains_key(key) {
-        return true;
-    }
-    if !windows {
-        return false;
-    }
-    env.keys().any(|k| k.eq_ignore_ascii_case(key))
-}
-
-pub(crate) fn get_env_path_key_and_value<S: std::hash::BuildHasher>(
-    env: &HashMap<String, String, S>,
-    windows: bool,
-) -> (String, String) {
-    if !windows {
-        return (
-            "PATH".to_owned(),
-            env.get("PATH").cloned().unwrap_or_default(),
-        );
-    }
-    // Prefer exact "PATH" when present alongside "Path" so overrides win deterministically.
-    if let Some(val) = env.get("PATH") {
-        return ("PATH".to_owned(), val.clone());
-    }
-    for (k, v) in env {
-        if k.eq_ignore_ascii_case("PATH") {
-            return (k.clone(), v.clone());
+impl TailRing {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            buffer: Vec::new(),
+            cursor: 0,
+            len: 0,
+            total_pushed: 0,
         }
     }
-    ("PATH".to_owned(), String::new())
-}
 
-fn get_home_dir_safe(env: &HashMap<String, String>) -> String {
-    if cfg!(windows) {
-        if let Some(up) = env.get("USERPROFILE").filter(|s| !s.is_empty()) {
-            return up.clone();
-        }
-        if let (Some(drive), Some(hp)) = (env.get("HOMEDRIVE"), env.get("HOMEPATH")) {
-            let combined = format!("{drive}{hp}");
-            if !combined.is_empty() {
-                return combined;
-            }
-        }
-        if let Some(h) = env.get("HOME").filter(|s| !s.is_empty()) {
-            return h.clone();
-        }
-    } else if let Some(h) = env
-        .get("HOME")
-        .or_else(|| env.get("USERPROFILE"))
-        .filter(|s| !s.is_empty())
-    {
-        return h.clone();
-    }
-    home_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn build_enriched_path(env: &HashMap<String, String>) -> String {
-    let windows = cfg!(windows);
-    let (_, raw_path) = get_env_path_key_and_value(env, windows);
-    if raw_path.trim().is_empty() {
-        return raw_path;
-    }
-
-    let home = get_home_dir_safe(env);
-    let exe_path = cached_current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cache_key = format!("{}|{raw_path}|{home}|{exe_path}", std::env::consts::OS);
-
-    if let Ok(guard) = ENRICHED_PATH_CACHE.lock()
-        && let Some((cached_key, cached_val)) = guard.as_ref()
-        && *cached_key == cache_key
-    {
-        return cached_val.clone();
-    }
-
-    let delim = if windows { ';' } else { ':' };
-    let existing: Vec<String> = raw_path
-        .split(delim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-
-    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
-    let compare_norm = |p: &str| -> String {
-        let cleaned = p.trim().trim_matches('"').trim();
-        if cleaned.is_empty() {
-            return String::new();
-        }
-        let resolved = normalize_lexical(&resolve_path(cleaned, None))
-            .to_string_lossy()
-            .into_owned();
-        if case_insensitive {
-            resolved.to_lowercase()
-        } else {
-            resolved
-        }
-    };
-
-    let mut seen: HashSet<String> = existing
-        .iter()
-        .map(|s| compare_norm(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut result = existing;
-
-    let mut add_dir = |dir: &str| {
-        if dir.is_empty() {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
-        let norm = compare_norm(dir);
-        if norm.is_empty() || seen.contains(&norm) {
+        self.total_pushed = self
+            .total_pushed
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.capacity == 0 {
             return;
         }
-        if !Path::new(dir).is_dir() {
+        if self.buffer.is_empty() {
+            self.buffer = vec![0u8; self.capacity];
+        }
+        if bytes.len() >= self.capacity {
+            if let Some(tail) = bytes.get(bytes.len() - self.capacity..)
+                && let Some(dst) = self.buffer.get_mut(..self.capacity)
+            {
+                dst.copy_from_slice(tail);
+            }
+            self.cursor = 0;
+            self.len = self.capacity;
             return;
         }
-        seen.insert(norm);
-        result.push(dir.to_owned());
-    };
-
-    if let Some(exe) = cached_current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        add_dir(&parent.to_string_lossy());
-    }
-
-    if !windows {
-        let mut std_dirs: Vec<String> = Vec::new();
-        if !home.is_empty() {
-            let hp = Path::new(&home);
-            for sub in [".local/bin", ".cargo/bin", ".volta/bin", ".bun/bin"] {
-                std_dirs.push(hp.join(sub).to_string_lossy().into_owned());
-            }
+        let first = bytes.len().min(self.capacity - self.cursor);
+        if let (Some(dst), Some(src)) = (
+            self.buffer.get_mut(self.cursor..self.cursor + first),
+            bytes.get(..first),
+        ) {
+            dst.copy_from_slice(src);
         }
-        std_dirs.push("/opt/homebrew/bin".to_owned());
-        std_dirs.push("/opt/homebrew/sbin".to_owned());
-        std_dirs.push("/usr/local/bin".to_owned());
-        for dir in &std_dirs {
-            add_dir(dir);
-        }
-    }
-
-    let joined = result.join(&delim.to_string());
-    if let Ok(mut guard) = ENRICHED_PATH_CACHE.lock() {
-        *guard = Some((cache_key, joined.clone()));
-    }
-    joined
-}
-
-/// Builds a spawn environment with enriched `PATH` (preserving empty `PATH=""` and
-/// deduplicating case-variant `PATH` keys on Windows).
-#[must_use]
-#[expect(
-    clippy::implicit_hasher,
-    reason = "callers pass Option::None without hasher turbofish"
-)]
-pub fn build_spawn_env(base: Option<&HashMap<String, String>>) -> HashMap<String, String> {
-    let owned_env = match base {
-        Some(map) => map.clone(),
-        None => current_process_env(),
-    };
-    let windows = cfg!(windows);
-    let (path_key, current) = get_env_path_key_and_value(&owned_env, windows);
-    let path_keys: Vec<String> = if windows {
-        owned_env
-            .keys()
-            .filter(|k| k.eq_ignore_ascii_case("PATH"))
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let has_dups = path_keys.len() > 1;
-    let enriched = if current.trim().is_empty() {
-        current.clone()
-    } else {
-        build_enriched_path(&owned_env)
-    };
-    if !has_dups && enriched == current {
-        return owned_env;
-    }
-    let mut next = owned_env;
-    if windows {
-        for k in path_keys {
-            if k != path_key {
-                next.remove(&k);
-            }
-        }
-    }
-    next.insert(path_key, enriched);
-    next
-}
-
-/// Adds `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` when unset (case-insensitive
-/// on Windows), enriching `PATH` via `build_spawn_env` when `base` is `None`.
-#[must_use]
-#[expect(
-    clippy::implicit_hasher,
-    reason = "callers pass Option::None without hasher turbofish"
-)]
-pub fn with_non_interactive_git_env(
-    base: Option<&HashMap<String, String>>,
-) -> HashMap<String, String> {
-    let windows = cfg!(windows);
-    let mut result = match base {
-        Some(map) => map.clone(),
-        None => build_spawn_env(None),
-    };
-    if !has_defined_env_key(&result, "GIT_TERMINAL_PROMPT", windows) {
-        result.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    }
-    if !has_defined_env_key(&result, "GCM_INTERACTIVE", windows) {
-        result.insert("GCM_INTERACTIVE".to_owned(), "never".to_owned());
-    }
-    result
-}
-
-/// Sets `CI=1` only when `CI` is unset (preserving explicit `CI=""`, `CI="0"`, etc.,
-/// case-insensitive on Windows), plus `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`
-/// when unset. Enriches `PATH` via `build_spawn_env` when `base` is `None`.
-#[must_use]
-#[expect(
-    clippy::implicit_hasher,
-    reason = "callers pass Option::None without hasher turbofish"
-)]
-pub fn build_non_interactive_check_env(
-    base: Option<&HashMap<String, String>>,
-) -> HashMap<String, String> {
-    let windows = cfg!(windows);
-    let mut result = with_non_interactive_git_env(base);
-    if !has_defined_env_key(&result, "CI", windows) {
-        result.insert("CI".to_owned(), "1".to_owned());
-    }
-    result
-}
-
-pub(crate) fn resolve_windows_comspec(env: Option<&HashMap<String, String>>) -> String {
-    if let Some(map) = env {
-        if let Some(val) = map.get("ComSpec").filter(|s| !s.trim().is_empty()) {
-            return val.clone();
-        }
-        if let Some(val) = map
-            .iter()
-            .find(|(k, v)| k.eq_ignore_ascii_case("ComSpec") && !v.trim().is_empty())
-            .map(|(_, v)| v)
+        let rem = bytes.len() - first;
+        if rem > 0
+            && let (Some(dst), Some(src)) = (self.buffer.get_mut(..rem), bytes.get(first..))
         {
-            return val.clone();
+            dst.copy_from_slice(src);
         }
-    }
-    std::env::var("ComSpec")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            crate::utils::exec_utils::decode::get_windows_system32_binary("cmd.exe")
-                .0
-                .to_string_lossy()
-                .into_owned()
-        })
-}
-
-pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        meta.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::metadata(path).is_ok_and(|m| m.is_file())
-    }
-}
-
-/// Searches a `PATH`-formatted string for an executable binary.
-#[must_use]
-pub fn find_binary_in_path_sync(bin_name: &str, path_value: &str) -> Option<PathBuf> {
-    if path_value.is_empty() {
-        return None;
-    }
-    let windows = cfg!(windows);
-    let exts: &[&str] = if windows {
-        let lower = bin_name.to_ascii_lowercase();
-        if Path::new(&lower)
-            .extension()
-            .is_some_and(|e| e == "exe" || e == "com")
-        {
-            &[""]
-        } else {
-            &[".exe", ".com"]
-        }
-    } else {
-        &[""]
-    };
-    let delim = if windows { ';' } else { ':' };
-    for raw_dir in path_value.split(delim) {
-        let dir = raw_dir.trim().trim_matches('"').trim();
-        if dir.is_empty() {
-            continue;
-        }
-        for ext in exts {
-            let candidate = Path::new(dir).join(format!("{bin_name}{ext}"));
-            if is_executable_file_sync(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Resolves the POSIX `sh` executable path, handling custom Android/Termux `PREFIX`
-/// and avoiding non-POSIX shells (`fish`, `nu`, `csh`, `tcsh`, `pwsh`).
-pub fn resolve_posix_shell_option<S: std::hash::BuildHasher>(
-    env: &HashMap<String, String, S>,
-) -> String {
-    let is_android = cfg!(target_os = "android");
-    let raw_prefix = env.get("PREFIX").map_or("", |s| s.trim());
-    let prefix = if raw_prefix.starts_with('/') {
-        normalize_lexical(Path::new(raw_prefix))
-            .to_string_lossy()
-            .trim_end_matches('/')
-            .to_owned()
-    } else {
-        String::new()
-    };
-    let has_android_prefix = !prefix.is_empty()
-        && (is_android
-            || env.get("TERMUX_VERSION").is_some_and(|s| !s.is_empty())
-            || ANDROID_PREFIX_RE
-                .as_ref()
-                .is_some_and(|r| r.is_match(&prefix)));
-
-    if !is_android && !has_android_prefix {
-        if is_executable_file_sync(Path::new("/bin/sh")) {
-            return "/bin/sh".to_owned();
-        }
-    } else if (prefix.is_empty() || prefix == TERMUX_DEFAULT_PREFIX)
-        && is_executable_file_sync(Path::new(TERMUX_DEFAULT_SH))
-    {
-        return TERMUX_DEFAULT_SH.to_owned();
+        self.cursor = (self.cursor + bytes.len()) % self.capacity;
+        self.len = (self.len + bytes.len()).min(self.capacity);
     }
 
-    let mut candidates: Vec<String> = Vec::new();
-    if !prefix.is_empty() {
-        candidates.push(format!("{prefix}/bin/sh"));
-    }
-    let (_, raw_path) = get_env_path_key_and_value(env, false);
-    for raw_dir in raw_path.split(':') {
-        let dir = raw_dir.trim();
-        if dir.starts_with('/') {
-            candidates.push(format!("{}/sh", dir.trim_end_matches('/')));
+    fn take_tail(&self) -> Vec<u8> {
+        if self.len == 0 {
+            return Vec::new();
         }
-    }
-    candidates.push("/bin/sh".to_owned());
-    candidates.push("/system/bin/sh".to_owned());
-    candidates.push(TERMUX_DEFAULT_SH.to_owned());
-
-    let mut seen: HashSet<String> = HashSet::new();
-    for cand in candidates {
-        if !seen.insert(cand.clone()) {
-            continue;
+        if self.len < self.capacity {
+            return self.buffer.get(..self.len).unwrap_or(&[]).to_vec();
         }
-        if is_executable_file_sync(Path::new(&cand)) {
-            return cand;
-        }
+        let mut out = Vec::with_capacity(self.capacity);
+        out.extend_from_slice(self.buffer.get(self.cursor..self.capacity).unwrap_or(&[]));
+        out.extend_from_slice(self.buffer.get(..self.cursor).unwrap_or(&[]));
+        out
     }
-
-    let env_shell = env.get("SHELL").map_or("", |s| s.trim());
-    if env_shell.starts_with('/')
-        && NON_POSIX_SHELL_RE
-            .as_ref()
-            .is_none_or(|r| !r.is_match(env_shell))
-        && is_executable_file_sync(Path::new(env_shell))
-    {
-        return env_shell.to_owned();
-    }
-
-    "/bin/sh".to_owned()
 }
 
 #[derive(Debug, Default)]
 struct StreamBuffer {
     bytes: Vec<u8>,
     truncated: bool,
+    tail: TailRing,
 }
 
 fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     max_bytes: usize,
+    keep_tail: bool,
 ) -> (Arc<Mutex<StreamBuffer>>, tokio::task::JoinHandle<()>) {
-    let shared = Arc::new(Mutex::new(StreamBuffer::default()));
+    let tail_cap = if keep_tail && max_bytes >= TAIL_RING_MIN_MAX_BYTES {
+        TAIL_RING_CAPACITY.min(max_bytes / 4)
+    } else {
+        0
+    };
+    let head_cap = max_bytes.saturating_sub(tail_cap.saturating_add(64));
+    let shared = Arc::new(Mutex::new(StreamBuffer {
+        tail: TailRing::new(tail_cap),
+        ..StreamBuffer::default()
+    }));
     let shared_clone = Arc::clone(&shared);
     let handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
-        let mut bytes_collected = 0usize;
-        let mut marked_truncated = false;
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if marked_truncated {
-                        continue;
-                    }
                     let Some(data) = chunk.get(..n) else {
                         break;
                     };
-                    if bytes_collected >= max_bytes {
-                        marked_truncated = true;
-                        if let Ok(mut guard) = shared_clone.lock() {
-                            guard.truncated = true;
-                        }
-                        continue;
-                    }
-                    let remaining = max_bytes - bytes_collected;
                     if let Ok(mut guard) = shared_clone.lock() {
+                        if guard.truncated {
+                            guard.tail.push(data);
+                            continue;
+                        }
+                        let remaining = max_bytes.saturating_sub(guard.bytes.len());
                         if data.len() > remaining {
-                            if let Some(slice) = data.get(..remaining) {
-                                guard.bytes.extend_from_slice(slice);
-                                bytes_collected += slice.len();
+                            let (kept, overflow) = data.split_at(remaining);
+                            guard.bytes.extend_from_slice(kept);
+                            if tail_cap > 0 {
+                                let StreamBuffer { bytes, tail, .. } = &mut *guard;
+                                let end = super::decode::strip_trailing_incomplete_utf8(
+                                    &bytes[..head_cap],
+                                )
+                                .len();
+                                tail.push(&bytes[end..]);
+                                bytes.truncate(end);
+                                tail.push(overflow);
                             }
                             guard.truncated = true;
-                            marked_truncated = true;
                         } else {
                             guard.bytes.extend_from_slice(data);
-                            bytes_collected += data.len();
                         }
                     }
                 }
@@ -652,10 +352,30 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 fn take_stream_buffer(shared: &Arc<Mutex<StreamBuffer>>) -> (Vec<u8>, bool) {
-    shared
+    let StreamBuffer {
+        mut bytes,
+        truncated,
+        tail,
+    } = shared
         .lock()
-        .map(|mut guard| (std::mem::take(&mut guard.bytes), guard.truncated))
-        .unwrap_or_default()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    if tail.len > 0 {
+        let suffix = tail.take_tail();
+        let skip = suffix
+            .iter()
+            .take(3)
+            .take_while(|&&b| b & 0xc0 == 0x80)
+            .count();
+        let omitted = tail
+            .total_pushed
+            .saturating_sub((suffix.len() - skip) as u64);
+        bytes.extend_from_slice(
+            format!("\n... [truncated {omitted} middle bytes] ...\n").as_bytes(),
+        );
+        bytes.extend_from_slice(&suffix[skip..]);
+    }
+    (bytes, truncated)
 }
 
 async fn wait_for_cancel(cancel: Option<&Arc<AtomicBool>>) {
@@ -717,6 +437,8 @@ pub(crate) fn aborted_result() -> ExecResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellMode {
     None,
+    /// Direct execution with machine-readable stdout. Never insert a diagnostic into its records.
+    Probe,
     #[cfg_attr(
         windows,
         expect(dead_code, reason = "constructed only on non-Windows targets")
@@ -782,7 +504,7 @@ pub(crate) async fn spawn_and_collect_with_env(
     let detached = !cfg!(windows);
 
     let mut cmd = match shell_mode {
-        ShellMode::None => {
+        ShellMode::None | ShellMode::Probe => {
             let mut c = Command::new(command_or_bin);
             c.args(args);
             c
@@ -847,11 +569,11 @@ pub(crate) async fn spawn_and_collect_with_env(
     let stdout_pipe = child
         .stdout
         .take()
-        .map(|r| spawn_drain_task(r, max_output_bytes));
+        .map(|r| spawn_drain_task(r, max_output_bytes, shell_mode != ShellMode::Probe));
     let stderr_pipe = child
         .stderr
         .take()
-        .map(|r| spawn_drain_task(r, max_output_bytes));
+        .map(|r| spawn_drain_task(r, max_output_bytes, true));
     tree_guard.stdout_abort = stdout_pipe.as_ref().map(|(_, h)| h.abort_handle());
     tree_guard.stderr_abort = stderr_pipe.as_ref().map(|(_, h)| h.abort_handle());
 
@@ -1179,7 +901,7 @@ fn try_parse_direct_unix_command(
 
 /// Executes a binary directly (no shell) and collects bounded stdout/stderr.
 pub async fn exec_binary_async(bin: &str, args: &[String], opts: &ExecOptions) -> ExecResult {
-    spawn_and_collect(bin, args, ShellMode::None, opts).await
+    spawn_and_collect(bin, args, ShellMode::Probe, opts).await
 }
 
 /// Executes a shell command (POSIX `sh -c` on Unix, routed via `plan_windows_shell_route`
@@ -1239,17 +961,13 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
 }
 
 #[cfg(test)]
-mod tests {
-    #[cfg(not(windows))]
-    use super::*;
+mod tests;
 
-    #[cfg(not(windows))]
-    #[test]
-    fn direct_unix_command_fast_path_filters_shell_syntax_and_builtins() {
-        let env = build_spawn_env(None);
-        assert!(try_parse_direct_unix_command("echo hi", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("FOO=1 env", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("git status | head", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("git status --short", &env, None).is_some());
-    }
-}
+mod environment;
+#[cfg(not(windows))]
+use environment::is_executable_file_sync;
+pub use environment::{
+    build_non_interactive_check_env, build_spawn_env, find_binary_in_path_sync,
+    resolve_posix_shell_option, with_non_interactive_git_env,
+};
+pub(crate) use environment::{get_env_path_key_and_value, resolve_windows_comspec};

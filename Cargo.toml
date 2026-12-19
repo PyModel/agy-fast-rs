@@ -54,10 +54,13 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 allow_attributes = "deny"
 await_holding_lock = "deny"
+clone_on_ref_ptr = "warn"
 dbg_macro = "deny"
 expect_used = "deny"
 incompatible_msrv = "deny"
+large_futures = "warn"
 panic = "deny"
+rc_buffer = "warn"
 redundant_clone = "deny"
 todo = "deny"
 unimplemented = "deny"
@@ -72,11 +75,24 @@ too_many_lines = "allow"
 [lints.cargo]
 unused_dependencies = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+
+# Keep size tuning off the search, snapshot and transcript paths.
+[profile.release.package.rustls]
+opt-level = "s"
+
+[profile.release.package.ureq]
+opt-level = "s"
 
 [profile.dist]
 inherits = "release"

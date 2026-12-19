@@ -1,0 +1,361 @@
+use super::{
+    BTreeMap, BTreeSet, OUTLINE_BATCH_TIP, OutlineMode, SKELETON_BATCH_TIP, SymbolEntry,
+    format_symbol_line, utf16_len,
+};
+
+pub(super) fn format_outline_truncation_footer(
+    omitted_files: usize,
+    total_files: usize,
+    outline_mode: OutlineMode,
+    compact: bool,
+) -> String {
+    if compact {
+        return format!(
+            "\n[truncated: {omitted_files}/{total_files} files omitted symbols; budget reached]"
+        );
+    }
+    let tip = match outline_mode {
+        OutlineMode::Skeleton => SKELETON_BATCH_TIP,
+        OutlineMode::Outline => OUTLINE_BATCH_TIP,
+    };
+    format!(
+        "\n[truncated: {omitted_files}/{total_files} files omitted symbols; budget reached — {tip}]"
+    )
+}
+
+fn format_nested_omission_footer(omitted_nested: usize, compact: bool) -> String {
+    if compact {
+        format!("\n... (+{omitted_nested} nested)")
+    } else {
+        format!("\n... (+{omitted_nested} nested symbols omitted)")
+    }
+}
+
+fn pick_top_level_omission_footer(
+    omitted_top: usize,
+    min_start: usize,
+    max_end: usize,
+    has_omitted_nested: bool,
+    avail_chars: isize,
+    avail_bytes: isize,
+) -> Option<String> {
+    let first = if has_omitted_nested {
+        format!(
+            "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted, plus nested; use batch_search or read_file)"
+        )
+    } else {
+        format!(
+            "\n... (+{omitted_top} more top-level symbols in L{min_start}-L{max_end} omitted; use batch_search or read_file)"
+        )
+    };
+    let candidates = [
+        first,
+        format!("\n... (+{omitted_top} more in L{min_start}-L{max_end} omitted)"),
+        format!("\n... (+{omitted_top} L{min_start}-L{max_end})"),
+    ];
+    for cand in candidates {
+        let c_len = isize::try_from(utf16_len(&cand)).unwrap_or(isize::MAX);
+        let b_len = isize::try_from(cand.len()).unwrap_or(isize::MAX);
+        if c_len <= avail_chars && b_len <= avail_bytes {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+struct OutlineLineItem {
+    line: String,
+    chars: usize,
+    bytes: usize,
+}
+
+pub(super) fn pack_outline_to_budget(
+    header: &str,
+    symbols: &[SymbolEntry],
+    char_budget: usize,
+    byte_budget: usize,
+) -> (String, bool) {
+    let items: Vec<OutlineLineItem> = symbols
+        .iter()
+        .map(|sym| {
+            let line = format_symbol_line(sym);
+            let chars = utf16_len(&line) + 1;
+            let bytes = line.len() + 1;
+            OutlineLineItem { line, chars, bytes }
+        })
+        .collect();
+
+    let header_chars = utf16_len(header);
+    let header_bytes = header.len();
+    let mut full_chars = header_chars;
+    let mut full_bytes = header_bytes;
+    for item in &items {
+        full_chars += item.chars;
+        full_bytes += item.bytes;
+    }
+
+    if full_chars <= char_budget && full_bytes <= byte_budget {
+        let body = items
+            .iter()
+            .map(|it| it.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (format!("{header}\n{body}"), false);
+    }
+
+    let mut by_depth: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (idx, sym) in symbols.iter().enumerate() {
+        by_depth.entry(sym.depth).or_default().push(idx);
+    }
+    let top_depth = by_depth.keys().next().copied().unwrap_or(0);
+    let top_indices = by_depth.get(&top_depth).cloned().unwrap_or_default();
+    let nested_total_count = symbols.len().saturating_sub(top_indices.len());
+
+    let mut top_chars = header_chars;
+    let mut top_bytes = header_bytes;
+    for &idx in &top_indices {
+        if let Some(item) = items.get(idx) {
+            top_chars += item.chars;
+            top_bytes += item.bytes;
+        }
+    }
+
+    // Branch A: all top-level symbols fit alongside a nested-omission footer
+    if nested_total_count > 0 {
+        let full_nested_footer = format_nested_omission_footer(nested_total_count, false);
+        let compact_nested_footer = format_nested_omission_footer(nested_total_count, true);
+        let full_len = utf16_len(&full_nested_footer);
+        let compact_len = utf16_len(&compact_nested_footer);
+        let fits_full = top_chars + full_len <= char_budget && top_bytes + full_len <= byte_budget;
+        let fits_compact = !fits_full
+            && top_chars + compact_len <= char_budget
+            && top_bytes + compact_len <= byte_budget;
+
+        if fits_full || fits_compact {
+            let use_compact = !fits_full;
+            let mut selected: BTreeSet<usize> = top_indices.iter().copied().collect();
+            let mut used_chars = top_chars;
+            let mut used_bytes = top_bytes;
+            let mut omitted_nested = nested_total_count;
+            let mut stopped = false;
+
+            for (&d, indices) in &by_depth {
+                if d == top_depth {
+                    continue;
+                }
+                if stopped {
+                    break;
+                }
+                for &idx in indices {
+                    let Some(item) = items.get(idx) else {
+                        continue;
+                    };
+                    let next_omitted = omitted_nested - 1;
+                    let next_footer_len = if next_omitted > 0 {
+                        utf16_len(&format_nested_omission_footer(next_omitted, use_compact))
+                    } else {
+                        0
+                    };
+                    if used_chars + item.chars + next_footer_len <= char_budget
+                        && used_bytes + item.bytes + next_footer_len <= byte_budget
+                    {
+                        selected.insert(idx);
+                        used_chars += item.chars;
+                        used_bytes += item.bytes;
+                        omitted_nested = next_omitted;
+                    } else {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+
+            let footer = if omitted_nested > 0 {
+                format_nested_omission_footer(omitted_nested, use_compact)
+            } else {
+                String::new()
+            };
+            if selected.is_empty() {
+                return (format!("{header}{footer}"), omitted_nested > 0);
+            }
+            let body = selected
+                .iter()
+                .filter_map(|&idx| items.get(idx).map(|it| it.line.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return (format!("{header}\n{body}{footer}"), omitted_nested > 0);
+        }
+    }
+
+    // Branch B: even top-level symbols overflow budget
+    let m = top_indices.len();
+    let mut suffix_min_start = vec![0usize; m];
+    let mut suffix_max_end = vec![0usize; m];
+    for k in (0..m).rev() {
+        let Some(&sym_idx) = top_indices.get(k) else {
+            continue;
+        };
+        let Some(sym) = symbols.get(sym_idx) else {
+            continue;
+        };
+        if k + 1 == m {
+            if let Some(s) = suffix_min_start.get_mut(k) {
+                *s = sym.start_line;
+            }
+            if let Some(e) = suffix_max_end.get_mut(k) {
+                *e = sym.end_line;
+            }
+        } else {
+            let next_min = suffix_min_start
+                .get(k + 1)
+                .copied()
+                .unwrap_or(sym.start_line);
+            let next_max = suffix_max_end.get(k + 1).copied().unwrap_or(sym.end_line);
+            if let Some(s) = suffix_min_start.get_mut(k) {
+                *s = sym.start_line.min(next_min);
+            }
+            if let Some(e) = suffix_max_end.get_mut(k) {
+                *e = sym.end_line.max(next_max);
+            }
+        }
+    }
+
+    let char_budget_i = isize::try_from(char_budget).unwrap_or(isize::MAX);
+    let byte_budget_i = isize::try_from(byte_budget).unwrap_or(isize::MAX);
+
+    let try_pack_prefix = |full_tier: bool| -> (usize, String) {
+        let mut used_chars = header_chars;
+        let mut used_bytes = header_bytes;
+        let mut picked_count = 0usize;
+        let mut chosen_footer = String::new();
+
+        for (k, &top_idx) in top_indices.iter().enumerate() {
+            let next_omitted = m - (k + 1);
+            let Some(item) = items.get(top_idx) else {
+                continue;
+            };
+            if next_omitted == 0 {
+                if used_chars + item.chars <= char_budget && used_bytes + item.bytes <= byte_budget
+                {
+                    picked_count = k + 1;
+                    chosen_footer.clear();
+                }
+                break;
+            }
+            let rem_chars =
+                char_budget_i - isize::try_from(used_chars + item.chars).unwrap_or(isize::MAX);
+            let rem_bytes =
+                byte_budget_i - isize::try_from(used_bytes + item.bytes).unwrap_or(isize::MAX);
+            let min_s = suffix_min_start.get(k + 1).copied().unwrap_or(1);
+            let max_e = suffix_max_end.get(k + 1).copied().unwrap_or(1);
+            let cand_footer = if full_tier {
+                let full = if nested_total_count > 0 {
+                    format!(
+                        "\n... (+{next_omitted} more top-level symbols in L{min_s}-L{max_e} omitted, plus nested; use batch_search or read_file)"
+                    )
+                } else {
+                    format!(
+                        "\n... (+{next_omitted} more top-level symbols in L{min_s}-L{max_e} omitted; use batch_search or read_file)"
+                    )
+                };
+                if isize::try_from(utf16_len(&full)).unwrap_or(isize::MAX) <= rem_chars
+                    && isize::try_from(full.len()).unwrap_or(isize::MAX) <= rem_bytes
+                {
+                    Some(full)
+                } else {
+                    None
+                }
+            } else {
+                pick_top_level_omission_footer(
+                    next_omitted,
+                    min_s,
+                    max_e,
+                    nested_total_count > 0,
+                    rem_chars,
+                    rem_bytes,
+                )
+            };
+
+            if let Some(footer) = cand_footer {
+                used_chars += item.chars;
+                used_bytes += item.bytes;
+                picked_count = k + 1;
+                chosen_footer = footer;
+            } else {
+                break;
+            }
+        }
+        (picked_count, chosen_footer)
+    };
+
+    let (mut picked_count, mut chosen_footer) = try_pack_prefix(true);
+    if picked_count == 0 {
+        (picked_count, chosen_footer) = try_pack_prefix(false);
+    }
+
+    if picked_count > 0 {
+        let picked_lines = top_indices
+            .iter()
+            .take(picked_count)
+            .filter_map(|&idx| items.get(idx).map(|it| it.line.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (
+            format!("{header}\n{picked_lines}{chosen_footer}"),
+            picked_count < m || nested_total_count > 0,
+        );
+    }
+
+    let fallback_footer = if m > 0 {
+        pick_top_level_omission_footer(
+            m,
+            suffix_min_start.first().copied().unwrap_or(1),
+            suffix_max_end.first().copied().unwrap_or(1),
+            nested_total_count > 0,
+            char_budget_i - isize::try_from(header_chars).unwrap_or(isize::MAX),
+            byte_budget_i - isize::try_from(header_bytes).unwrap_or(isize::MAX),
+        )
+    } else {
+        None
+    };
+    let text = match fallback_footer {
+        Some(f) => format!("{header}{f}"),
+        None => header.to_string(),
+    };
+    (text, true)
+}
+
+pub(super) fn compute_water_fill_budgets(sizes: &[usize], total_budget: usize) -> Vec<usize> {
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let mut budgets = vec![0usize; sizes.len()];
+    if total_budget == 0 {
+        return budgets;
+    }
+    let mut remaining_budget = total_budget;
+    let mut order: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
+    order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (i, &(idx, size)) in order.iter().enumerate() {
+        let remaining_count = order.len() - i;
+        let share = remaining_budget / remaining_count;
+        if size <= share {
+            if let Some(slot) = budgets.get_mut(idx) {
+                *slot = size;
+            }
+            remaining_budget -= size;
+        } else {
+            for (j, &(j_idx, _)) in order.iter().enumerate().skip(i) {
+                let rem = order.len() - j;
+                let alloc = remaining_budget / rem;
+                if let Some(slot) = budgets.get_mut(j_idx) {
+                    *slot = alloc;
+                }
+                remaining_budget -= alloc;
+            }
+            break;
+        }
+    }
+    budgets
+}

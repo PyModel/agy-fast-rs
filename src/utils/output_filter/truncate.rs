@@ -387,3 +387,178 @@ pub fn fit_sections_to_byte_budget<S: AsRef<str>>(
         truncate_bytes(&fitted, max_b)
     }
 }
+
+/// `CommonMark` fenced code block state tracker (```` ``` ```` and `~~~`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FenceTracker {
+    open: Option<(u8, usize)>,
+}
+
+impl FenceTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { open: None }
+    }
+
+    pub fn feed_line(&mut self, line: &str) {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            return;
+        }
+        let rest = line.get(indent..).unwrap_or("");
+        let Some(&fence_char) = rest.as_bytes().first() else {
+            return;
+        };
+        if fence_char != b'`' && fence_char != b'~' {
+            return;
+        }
+        let fence_len = rest.bytes().take_while(|&b| b == fence_char).count();
+        if fence_len < 3 {
+            return;
+        }
+        let after_fence = rest.get(fence_len..).unwrap_or("");
+        if let Some((open_char, open_len)) = self.open {
+            if fence_char == open_char
+                && fence_len >= open_len
+                && after_fence.bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                self.open = None;
+            }
+        } else {
+            if fence_char == b'`' && after_fence.contains('`') {
+                return;
+            }
+            self.open = Some((fence_char, fence_len));
+        }
+    }
+
+    #[must_use]
+    pub fn scan(text: &str) -> Self {
+        let mut tracker = Self::new();
+        for line in text.split('\n') {
+            tracker.feed_line(line);
+        }
+        tracker
+    }
+
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    #[must_use]
+    pub fn closing_fence(&self) -> Option<String> {
+        self.open.map(|(ch, len)| {
+            let unit = if ch == b'`' { "`" } else { "~" };
+            unit.repeat(len)
+        })
+    }
+}
+
+/// Exact JSON-encoded byte length of `text` (including surrounding `"` quotes).
+#[must_use]
+pub fn json_string_encoded_len(text: &str) -> usize {
+    let mut len = 2usize; // opening and closing quotes
+    for b in text.bytes() {
+        len += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
+            0x00..=0x1F => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
+    if max_json_bytes <= 2 {
+        return "";
+    }
+    let mut used = 2usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_encoded = if ch.is_ascii() {
+            match ch as u8 {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
+                0x00..=0x1F => 6,
+                _ => 1,
+            }
+        } else {
+            ch.len_utf8()
+        };
+        if used + ch_encoded > max_json_bytes {
+            break;
+        }
+        used += ch_encoded;
+        end = idx + ch.len_utf8();
+    }
+    text.get(..end).unwrap_or("")
+}
+
+/// Clamps `text` so its JSON-encoded representation (plus `envelope_overhead_bytes`) stays within
+/// `max_wire_bytes` UTF-8 bytes even with dense quotes/backslashes/newlines, while closing any
+/// Markdown code fence left open by truncation.
+#[must_use]
+pub fn clamp_text_to_wire_bytes(
+    text: &str,
+    max_wire_bytes: usize,
+    envelope_overhead_bytes: usize,
+) -> String {
+    const WIRE_NOTICE: &str = "\n... [truncated for wire budget]";
+    let text_json_budget = max_wire_bytes.saturating_sub(envelope_overhead_bytes);
+    if text_json_budget <= 2 {
+        return String::new();
+    }
+    if json_string_encoded_len(text) <= text_json_budget {
+        return text.to_owned();
+    }
+
+    let notice_extra = json_string_encoded_len(WIRE_NOTICE).saturating_sub(2);
+    if text_json_budget > notice_extra + 2 {
+        let prefix_budget = text_json_budget - notice_extra;
+        let mut prefix = slice_prefix_for_json_budget(text, prefix_budget);
+        if let Some(last_nl) = prefix.rfind('\n')
+            && last_nl.saturating_mul(10) > prefix.len().saturating_mul(6)
+        {
+            prefix = prefix.get(..last_nl).unwrap_or(prefix);
+        }
+        let mut close = FenceTracker::scan(prefix).closing_fence();
+        if let Some(fence) = &close
+            && json_string_encoded_len(prefix) + 2 + fence.len() > prefix_budget
+        {
+            let shorter =
+                slice_prefix_for_json_budget(prefix, prefix_budget.saturating_sub(2 + fence.len()));
+            if FenceTracker::scan(shorter).closing_fence() == close {
+                prefix = shorter;
+            } else {
+                // The opener itself no longer fits. Retain everything before it.
+                let mut tracker = FenceTracker::new();
+                let mut safe_end = 0;
+                let mut end = 0;
+                for line in prefix.split_inclusive('\n') {
+                    tracker.feed_line(line);
+                    end += line.len();
+                    if !tracker.is_open() {
+                        safe_end = end;
+                    }
+                }
+                prefix = &prefix[..safe_end];
+                close = None;
+            }
+        }
+        let mut out = String::with_capacity(prefix.len() + 48);
+        out.push_str(prefix);
+        if let Some(close) = close {
+            out.push('\n');
+            out.push_str(&close);
+        }
+        out.push_str(WIRE_NOTICE);
+        if json_string_encoded_len(&out) <= text_json_budget {
+            return out;
+        }
+    }
+
+    // A long opening fence may itself exceed half the remaining budget.
+    slice_prefix_for_json_budget(WIRE_NOTICE, text_json_budget).to_owned()
+}
