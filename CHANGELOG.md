@@ -4,6 +4,20 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/PyModel/agy-fast-rs/compare/v0.3.0...v0.4.0) (2026-12-19)
+
+
+### Features
+
+* adopt parallel search, MCP annotations/progress, Ruby/PHP outliners, native stress/suggest benchmarks, and container/Termux support ([596515e](https://github.com/PyModel/agy-fast-rs/commit/596515e0ff93e10ca02988e89ccd7954e61f4cd0))
+* parallel search, MCP annotations/progress, native stress/suggest benchmarks, and ARM64/Termux ([360339d](https://github.com/PyModel/agy-fast-rs/commit/360339d65dad8d754d726c670273bc98ddd71141))
+
+
+### Bug Fixes
+
+* address PR review findings across batch_search, stress/suggest benchmarks, native updater, and docs; focus outliners on Go/Rust/TS ([3cd2eed](https://github.com/PyModel/agy-fast-rs/commit/3cd2eedcbcc127a992088c599e50bbe8d8dd8b64))
+* bound batch_search join wait by deadline, quote Windows PowerShell --target, handle zero-session suggest output, and qualify Termux rule preservation ([70f577b](https://github.com/PyModel/agy-fast-rs/commit/70f577b62185b8e8051767e1956945ef086daf3c))
+
 ## [0.3.0](https://github.com/PyModel/agy-fast-rs/compare/v0.2.0...v0.3.0) (2026-12-18)
 
 
