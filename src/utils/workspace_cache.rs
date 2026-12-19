@@ -10,10 +10,11 @@ use indexmap::IndexMap;
 
 use crate::outliners::types::SymbolEntry;
 use crate::utils::fs_utils::{
-    DEFAULT_IGNORE_DIRS, FileFingerprint, TextFileEncoding, WalkOptions, relative_path,
-    resolve_path, to_posix_path, walk_files_sync,
+    DEFAULT_IGNORE_DIRS, DirCache, FileFingerprint, TextFileEncoding, WalkOptions, WalkResult,
+    relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
 use crate::utils::fuzzy_match::fuzzy_score_path;
+use crate::utils::gitignore::IgnoreCache;
 use crate::utils::session_workspace::is_same_or_subdir;
 use crate::utils::utf16::utf16_len;
 
@@ -255,6 +256,98 @@ pub(crate) fn get_or_build_workspace_file_index_sync(
         cache.insert(key, (index.clone(), inserted_at));
     }
     index
+}
+
+/// Cached directory file listing for content searches (keys include `require_git_for_gitignore`
+/// and `ignore_boundary_root` so semantics match uncached `walk_files_sync` exactly).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors WalkOptions fields required for exact cache keying"
+)]
+pub(crate) fn get_or_build_content_file_index_sync(
+    root_dir: &Path,
+    include_hidden: bool,
+    require_git_for_gitignore: bool,
+    ignore_boundary_root: &Path,
+    max_files: usize,
+    max_dirs: usize,
+    timeout_ms: u64,
+    dir_cache: Option<&DirCache>,
+    ignore_cache: Option<&IgnoreCache>,
+) -> WalkResult {
+    let resolved = resolve_path(&root_dir.to_string_lossy(), None);
+    let boundary_norm = norm_cache_path(ignore_boundary_root);
+    let key = format!(
+        "{}\0{}\01\0{}\0{}",
+        norm_cache_path(&resolved),
+        u8::from(include_hidden),
+        u8::from(require_git_for_gitignore),
+        boundary_norm,
+    );
+    let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
+    {
+        let mut cache = lock_recover(&FILE_INDEX_CACHE);
+        if let Some((entry, inserted_at)) = cache.shift_remove(&key)
+            && inserted_at.elapsed() <= ttl
+        {
+            let files = entry.files.clone();
+            let truncated = entry.truncated;
+            let timed_out = entry.timed_out;
+            let dirs_truncated = entry.dirs_truncated;
+            cache.insert(key, (entry, inserted_at));
+            return WalkResult {
+                files,
+                truncated,
+                timed_out,
+                dirs_truncated,
+                permission_denied_count: 0,
+            };
+        }
+    }
+    let start_gen = FILE_INDEX_GEN.load(Ordering::Relaxed);
+    let real_root = std::fs::canonicalize(&resolved).ok();
+    let walked = walk_files_sync(
+        &resolved,
+        &WalkOptions {
+            max_files,
+            include_hidden,
+            require_git_for_gitignore,
+            timeout_ms: Some(timeout_ms),
+            max_dirs: Some(max_dirs),
+            dir_cache,
+            respect_gitignore: true,
+            ignore_cache,
+            ignore_boundary_root: Some(ignore_boundary_root),
+            ..WalkOptions::default()
+        },
+    );
+    if !walked.truncated
+        && !walked.timed_out
+        && !walked.dirs_truncated
+        && walked.permission_denied_count == 0
+        && walked.files.len() <= FILE_INDEX_MAX_FILES
+        && FILE_INDEX_GEN.load(Ordering::Relaxed) == start_gen
+    {
+        let inserted_at = Instant::now();
+        let entry = CachedFileIndex {
+            root_dir: resolved,
+            real_root_dir: real_root,
+            include_hidden,
+            respect_gitignore: true,
+            files: walked.files.clone(),
+            truncated: walked.truncated,
+            timed_out: walked.timed_out,
+            dirs_truncated: walked.dirs_truncated,
+            created_at_ms: now_ms(),
+        };
+        let mut cache = lock_recover(&FILE_INDEX_CACHE);
+        cache.shift_remove(&key);
+        while cache.len() >= FILE_INDEX_CACHE_MAX_WORKSPACES {
+            cache.shift_remove_index(0);
+        }
+        cache.insert(key, (entry, inserted_at));
+    }
+    walked
 }
 
 // ---- path-suggest.ts ----

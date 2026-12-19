@@ -205,3 +205,109 @@ async fn batched_text_queries_keep_deterministic_order() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn fused_batch_search_matches_individual_query_oracle() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    seed_polyglot_workspace(&root)?;
+    let cwd = root.to_string_lossy().into_owned();
+
+    let queries = vec![
+        json!({"type": "text", "pattern": "computeInvoiceTotal"}),
+        json!({"type": "text", "pattern": "calc_price", "outputMode": "files_with_matches"}),
+        json!({"type": "text", "pattern": "tax", "outputMode": "count"}),
+        json!({"type": "regex", "pattern": "pub fn [a-z_]+"}),
+        json!({"type": "symbol", "pattern": "Entry"}),
+        json!({"type": "text", "pattern": "computeInvoiceTotal", "glob": "!*.test.ts"}),
+    ];
+
+    let fused_args = object(json!({"cwd": cwd, "queries": queries, "maxChars": 8800}))?;
+    let fused_res = run_batch_search(&fused_args, Path::new(".")).await;
+    assert!(
+        !fused_res.is_error,
+        "fused search failed: {}",
+        fused_res.text
+    );
+
+    for (idx, q) in queries.iter().enumerate() {
+        let solo_args = object(json!({"cwd": cwd, "queries": [q], "maxChars": 8800}))?;
+        let solo_res = run_batch_search(&solo_args, Path::new(".")).await;
+        assert!(
+            !solo_res.is_error,
+            "solo query {} failed: {}",
+            idx + 1,
+            solo_res.text
+        );
+        let solo_body = solo_res.text.split_once('\n').map_or("", |(_, rest)| rest);
+        let expected_hdr = format!("## Query {} ", idx + 1);
+        assert!(
+            fused_res.text.contains(&expected_hdr),
+            "missing header {expected_hdr}"
+        );
+        assert!(
+            fused_res.text.contains(solo_body),
+            "fused output diverged from solo query {}:\n--- solo ---\n{solo_body}\n--- fused ---\n{}",
+            idx + 1,
+            fused_res.text
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn related_resolves_imports_for_in_workspace_symlink() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    seed_polyglot_workspace(&root)?;
+    let link = root.join("ts/src/services/invoice_link.ts");
+    symlink(root.join("ts/src/services/invoice.ts"), &link)?;
+    let cwd = root.to_string_lossy().into_owned();
+
+    let args = object(json!({
+        "cwd": cwd,
+        "queries": [{"type": "related", "pattern": "ts/src/services/invoice_link.ts"}]
+    }))?;
+    let res = run_batch_search(&args, Path::new(".")).await;
+    assert!(!res.is_error, "related on symlink failed: {}", res.text);
+    assert!(
+        res.text.contains("money.ts"),
+        "expected symlinked target to resolve @core/money.ts:\n{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn negated_glob_matches_consistently_on_file_and_dir_targets() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/a.ts"), "export const a = 1;\n")?;
+    fs::write(root.join("src/b.ts"), "export const b = 2;\n")?;
+    let cwd = root.to_string_lossy().into_owned();
+
+    let args = object(json!({
+        "cwd": cwd,
+        "queries": [
+            {"type": "glob", "path": "src/a.ts", "pattern": "!a.ts"},
+            {"type": "glob", "path": "src", "pattern": "!a.ts"}
+        ]
+    }))?;
+    let res = run_batch_search(&args, Path::new(".")).await;
+    assert!(!res.is_error, "negated glob failed: {}", res.text);
+    assert!(
+        res.text.contains("(no files matched)"),
+        "single file a.ts should be excluded: {}",
+        res.text
+    );
+    assert!(
+        res.text.contains("src/b.ts"),
+        "dir walk should keep src/b.ts: {}",
+        res.text
+    );
+    Ok(())
+}

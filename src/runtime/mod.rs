@@ -101,14 +101,8 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
     match first_arg {
         Some("--cli") => {
             let cli_args = rest_args.get(1..).unwrap_or(&[]);
-            if matches!(
-                cli_args.first().map(String::as_str),
-                None | Some("" | "--help" | "-h" | "help")
-            ) {
-                let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{}", format_cli_usage());
-                let _ = stdout.flush();
-                return ExitCode::SUCCESS;
+            if let Some(code) = cli_runner::try_run_sync_cli(cli_args) {
+                return ExitCode::from(code);
             }
             let rt = match build_current_thread_runtime() {
                 Ok(rt) => rt,

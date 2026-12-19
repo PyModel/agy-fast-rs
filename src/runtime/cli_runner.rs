@@ -1494,6 +1494,246 @@ fn write_stderr_line(msg: &str) {
     let _ = stderr.flush();
 }
 
+fn emit_cli_result(
+    tool: CliCanonicalTool,
+    text: &str,
+    is_error: bool,
+    all_sections_failed: Option<bool>,
+) -> u8 {
+    {
+        let mut stdout = std::io::stdout().lock();
+        if text.ends_with('\n') {
+            let _ = stdout.write_all(text.as_bytes());
+        } else {
+            let _ = writeln!(stdout, "{text}");
+        }
+        let _ = stdout.flush();
+    }
+    u8::from(should_cli_exit_non_zero(
+        tool,
+        text,
+        is_error,
+        all_sections_failed,
+    ))
+}
+
+fn run_sync_outline_or_slice(
+    tool: CliCanonicalTool,
+    opts: ParsedCliOptions,
+    json_input: Option<Map<String, Value>>,
+    effective_cwd: &Path,
+) -> Result<(String, bool, Option<bool>), u8> {
+    let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
+    match tool {
+        CliCanonicalTool::QuickOutline => {
+            let mut payload = if let Some(map) = json_input {
+                map
+            } else {
+                if opts.positionals.is_empty() {
+                    write_stderr_line(
+                        "Error: 'outline' requires one or more file paths (e.g. --cli outline src/a.ts src/b.ts) or JSON input.",
+                    );
+                    return Err(1);
+                }
+                let mut map = Map::new();
+                map.insert(
+                    "paths".to_owned(),
+                    Value::Array(opts.positionals.into_iter().map(Value::String).collect()),
+                );
+                map
+            };
+            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
+            if let Some(mode) = opts.outline_mode {
+                payload.insert("mode".to_owned(), Value::String(mode.to_owned()));
+            }
+            if let Some(mc) = opts.max_chars {
+                payload.insert("maxChars".to_owned(), json!(mc));
+            }
+            let res =
+                crate::tools::read_slices::run_quick_outline_detailed(&payload, effective_cwd);
+            Ok((res.text, res.is_error, Some(res.all_sections_failed)))
+        }
+        CliCanonicalTool::ReadSlices => {
+            let mut payload = if let Some(map) = json_input {
+                map
+            } else {
+                let mut auto_symbols = opts.symbol_specs;
+                let mut line_ranges = Vec::new();
+                for pos in opts.positionals {
+                    let trimmed_pos = js_trim(&pos);
+                    if trimmed_pos.contains("::")
+                        || (trimmed_pos.contains('#')
+                            && !re_is_match(LINE_RANGE_SUFFIX_RE.as_ref(), trimmed_pos))
+                    {
+                        auto_symbols.push(pos);
+                    } else {
+                        line_ranges.push(pos);
+                    }
+                }
+                if line_ranges.is_empty()
+                    && opts.outline_files.is_empty()
+                    && auto_symbols.is_empty()
+                {
+                    write_stderr_line(
+                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.",
+                    );
+                    return Err(1);
+                }
+                let mut map = Map::new();
+                if !opts.outline_files.is_empty() {
+                    map.insert(
+                        "outlines".to_owned(),
+                        Value::Array(opts.outline_files.into_iter().map(Value::String).collect()),
+                    );
+                }
+                if !auto_symbols.is_empty() {
+                    map.insert(
+                        "symbols".to_owned(),
+                        Value::Array(auto_symbols.into_iter().map(Value::String).collect()),
+                    );
+                }
+                if !line_ranges.is_empty() {
+                    map.insert(
+                        "lineRanges".to_owned(),
+                        Value::Array(line_ranges.into_iter().map(Value::String).collect()),
+                    );
+                }
+                map
+            };
+            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
+            if let Some(mc) = opts.max_chars {
+                payload.insert("maxChars".to_owned(), json!(mc));
+            }
+            let res = crate::tools::read_slices::run_read_slices_detailed(&payload, effective_cwd);
+            Ok((res.text, res.is_error, Some(res.all_sections_failed)))
+        }
+        _ => Err(1),
+    }
+}
+
+/// Fast synchronous front-door for `--cli` invocations that need no async runtime
+/// (`--help`, parse errors, and shorthand/`--json`/`--json-b64` `outline` / `slice`).
+/// Returns `None` when async execution (`search`, `edit`, `check`, `--stdin`, `--from-file`) is needed.
+pub(crate) fn try_run_sync_cli(args: &[String]) -> Option<u8> {
+    let cmd_arg = args.first().map(String::as_str);
+    if matches!(cmd_arg, None | Some("" | "--help" | "-h" | "help")) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{}", format_cli_usage());
+        let _ = stdout.flush();
+        return Some(0);
+    }
+    let cmd_str = cmd_arg?;
+    let rest = args.get(1..).unwrap_or(&[]);
+    let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
+        let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
+        write_stderr_line(&format!(
+            "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+        ));
+        return Some(1);
+    };
+    let opts = match parse_tool_flags(tool, rest) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            write_stderr_line(&format!("Error: {msg}"));
+            return Some(1);
+        }
+    };
+    if opts.show_help {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{}", format_cli_usage());
+        let _ = stdout.flush();
+        return Some(0);
+    }
+    if let Some(ref cwd) = opts.cwd
+        && js_trim(cwd).is_empty()
+    {
+        write_stderr_line("Error: '--cwd' must be a non-empty directory path.");
+        return Some(1);
+    }
+    if !matches!(
+        tool,
+        CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices
+    ) {
+        return None;
+    }
+    if opts.input_file.is_some() || opts.explicit_stdin {
+        return None;
+    }
+    let has_shorthand_args = !opts.positionals.is_empty()
+        || !opts.outline_files.is_empty()
+        || !opts.symbol_specs.is_empty();
+    let inline_json_sources =
+        usize::from(opts.json_raw.is_some()) + usize::from(opts.json_b64_raw.is_some());
+    if !has_shorthand_args && inline_json_sources == 0 {
+        return None;
+    }
+    if inline_json_sources > 1 {
+        write_stderr_line(
+            "Error: Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64').",
+        );
+        return Some(1);
+    }
+    if inline_json_sources > 0 && has_shorthand_args {
+        write_stderr_line(
+            "Error: Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags.",
+        );
+        return Some(1);
+    }
+    let json_input = if let Some(ref raw) = opts.json_raw {
+        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        match parse_json_payload(stripped, tool) {
+            Ok(v) => Some(v),
+            Err(msg) => {
+                write_stderr_line(&format!("Error: {msg}"));
+                return Some(1);
+            }
+        }
+    } else if let Some(ref raw) = opts.json_b64_raw {
+        match decode_json_base64_payload(raw, tool) {
+            Ok(v) => Some(v),
+            Err(msg) => {
+                write_stderr_line(&format!("Error: {msg}"));
+                return Some(1);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref map) = json_input
+        && let Some(cwd_val) = map.get("cwd")
+        && !cwd_val.is_null()
+        && !cwd_val.is_string()
+    {
+        write_stderr_line("Error: 'cwd' in JSON input must be a string.");
+        return Some(1);
+    }
+    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let json_cwd = json_input
+        .as_ref()
+        .and_then(|m| m.get("cwd"))
+        .and_then(Value::as_str)
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let raw_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(json_cwd);
+    let effective_cwd = raw_cwd.as_deref().map_or_else(
+        || default_cwd.clone(),
+        |c| resolve_path(c, Some(&default_cwd)),
+    );
+    match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
+        Ok((text, is_error, all_sections_failed)) => {
+            Some(emit_cli_result(tool, &text, is_error, all_sections_failed))
+        }
+        Err(code) => Some(code),
+    }
+}
+
 /// Execute `agy-fast --cli <args...>` and return the process exit status code.
 pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
     let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1675,87 +1915,11 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
             let res = crate::tools::batch_search::run_batch_search(&payload, &effective_cwd).await;
             (res.text, res.is_error, None)
         }
-        CliCanonicalTool::QuickOutline => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                if opts.positionals.is_empty() {
-                    write_stderr_line(
-                        "Error: 'outline' requires one or more file paths (e.g. --cli outline src/a.ts src/b.ts) or JSON input.",
-                    );
-                    return 1;
-                }
-                let mut map = Map::new();
-                map.insert(
-                    "paths".to_owned(),
-                    Value::Array(opts.positionals.into_iter().map(Value::String).collect()),
-                );
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(mode) = opts.outline_mode {
-                payload.insert("mode".to_owned(), Value::String(mode.to_owned()));
+        CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
+            match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
+                Ok(res) => res,
+                Err(code) => return code,
             }
-            if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
-            }
-            let res =
-                crate::tools::read_slices::run_quick_outline_detailed(&payload, &effective_cwd);
-            (res.text, res.is_error, Some(res.all_sections_failed))
-        }
-        CliCanonicalTool::ReadSlices => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                let mut auto_symbols = opts.symbol_specs;
-                let mut line_ranges = Vec::new();
-                for pos in opts.positionals {
-                    let trimmed_pos = js_trim(&pos);
-                    if trimmed_pos.contains("::")
-                        || (trimmed_pos.contains('#')
-                            && !re_is_match(LINE_RANGE_SUFFIX_RE.as_ref(), trimmed_pos))
-                    {
-                        auto_symbols.push(pos);
-                    } else {
-                        line_ranges.push(pos);
-                    }
-                }
-                if line_ranges.is_empty()
-                    && opts.outline_files.is_empty()
-                    && auto_symbols.is_empty()
-                {
-                    write_stderr_line(
-                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.",
-                    );
-                    return 1;
-                }
-                let mut map = Map::new();
-                if !opts.outline_files.is_empty() {
-                    map.insert(
-                        "outlines".to_owned(),
-                        Value::Array(opts.outline_files.into_iter().map(Value::String).collect()),
-                    );
-                }
-                if !auto_symbols.is_empty() {
-                    map.insert(
-                        "symbols".to_owned(),
-                        Value::Array(auto_symbols.into_iter().map(Value::String).collect()),
-                    );
-                }
-                if !line_ranges.is_empty() {
-                    map.insert(
-                        "lineRanges".to_owned(),
-                        Value::Array(line_ranges.into_iter().map(Value::String).collect()),
-                    );
-                }
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
-            }
-            let res = crate::tools::read_slices::run_read_slices_detailed(&payload, &effective_cwd);
-            (res.text, res.is_error, Some(res.all_sections_failed))
         }
         CliCanonicalTool::ApplyEdits => {
             if !opts.inline_edits.is_empty()
@@ -1855,22 +2019,7 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
         }
     };
 
-    {
-        let mut stdout = std::io::stdout().lock();
-        if text.ends_with('\n') {
-            let _ = stdout.write_all(text.as_bytes());
-        } else {
-            let _ = writeln!(stdout, "{text}");
-        }
-        let _ = stdout.flush();
-    }
-
-    u8::from(should_cli_exit_non_zero(
-        tool,
-        &text,
-        is_error,
-        all_sections_failed,
-    ))
+    emit_cli_result(tool, &text, is_error, all_sections_failed)
 }
 
 fn split_sections_by_heading<'a>(text: &'a str, heading_re: Option<&Regex>) -> Vec<&'a str> {
