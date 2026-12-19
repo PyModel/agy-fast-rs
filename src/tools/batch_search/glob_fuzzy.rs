@@ -302,7 +302,8 @@ pub(crate) async fn run_glob_query(
             } else {
                 format!("{rel_prefix}/{rel_posix}")
             };
-            let mut hit = matcher.is_match(&full_rel);
+            let mut hit = matcher.is_match(&full_rel)
+                || (!rel_prefix.is_empty() && matcher.is_match(rel_posix));
             if !hit && match_basename {
                 let base = full_rel.rsplit('/').next().unwrap_or(&full_rel);
                 hit = matcher.is_match(base);

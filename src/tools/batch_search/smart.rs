@@ -1513,6 +1513,14 @@ impl ImportWorkspace {
             .is_dir()
             .then(|| dir.to_path_buf())
     }
+
+    fn contained_regular_file(&self, cand: &Path) -> Option<PathBuf> {
+        self.contained_existing(cand)?;
+        std::fs::metadata(cand)
+            .ok()?
+            .is_file()
+            .then(|| cand.to_path_buf())
+    }
 }
 
 fn first_existing_inside(cands: Vec<PathBuf>, ws: &ImportWorkspace) -> Option<PathBuf> {
@@ -1716,23 +1724,38 @@ fn find_go_module(start_dir: &Path, ws: &ImportWorkspace) -> Option<(PathBuf, St
     Some((go_mod.parent()?.to_path_buf(), module))
 }
 
-fn go_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+fn go_files_in_dir(dir: &Path, deadline: StdInstant, complete: &mut bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("go")))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        if StdInstant::now() >= deadline {
+            *complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("go"))
+            {
+                files.push(path);
+            }
+        }
+    }
     files.sort_by_key(|p| to_posix_path(p));
     files
 }
 
 fn go_package_name(path: &Path, ws: &ImportWorkspace) -> Option<String> {
     ws.contained_existing(path)?;
-    let bytes = read_regular_file_nofollow_bounded(path, MAX_GO_PACKAGE_PROBE_BYTES, false).ok()?;
+    let bytes =
+        crate::utils::fs_utils::read_regular_file_nofollow_prefix(path, MAX_GO_PACKAGE_PROBE_BYTES)
+            .ok()?;
     let raw = String::from_utf8_lossy(&bytes);
     let caps = GO_PACKAGE_RE.as_ref()?.captures(&raw)?;
     Some(caps.get(1)?.as_str().to_string())
@@ -1743,7 +1766,13 @@ fn resolve_go_import(
     import_path: &str,
     module_info: Option<&(PathBuf, String)>,
     ws: &ImportWorkspace,
+    deadline: StdInstant,
+    complete: &mut bool,
 ) -> Vec<PathBuf> {
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
     let Some((root, module)) = module_info else {
         return Vec::new();
     };
@@ -1761,10 +1790,18 @@ fn resolve_go_import(
     } else {
         root.join(rel)
     };
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
     let Some(dir) = ws.contained_dir(&dir) else {
         return Vec::new();
     };
-    go_files_in_dir(&dir)
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
+    go_files_in_dir(&dir, deadline, complete)
 }
 
 fn extract_go_import_paths(content: &str) -> Vec<String> {
@@ -1809,7 +1846,7 @@ fn resolve_python_module(spec: &str, ws: &ImportWorkspace) -> Option<PathBuf> {
     ] {
         let base = root.join(&rel);
         for cand in [base.with_extension("py"), base.join("__init__.py")] {
-            if ws.contained_existing(&cand).is_some() {
+            if ws.contained_regular_file(&cand).is_some() {
                 return Some(cand);
             }
         }
@@ -2097,22 +2134,27 @@ fn extract_any_module_specifiers(content: &str) -> Vec<String> {
     specs.into_keys().collect()
 }
 
-fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) -> Vec<String> {
+fn find_local_imports_sync(
+    target_abs: &Path,
+    cwd: &Path,
+    deadline: StdInstant,
+) -> (Vec<String>, bool) {
     let ws = ImportWorkspace::new(cwd);
+    let mut complete = true;
     if StdInstant::now() >= deadline {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Ok(meta) = std::fs::metadata(target_abs) else {
-        return Vec::new();
+        return (Vec::new(), complete);
     };
     if meta.len() > MAX_FILE_BYTES {
-        return Vec::new();
+        return (Vec::new(), complete);
     }
     let Ok(buf) = read_regular_file_nofollow_bounded(target_abs, MAX_FILE_BYTES, false) else {
-        return Vec::new();
+        return (Vec::new(), complete);
     };
     if is_likely_binary(&buf) {
-        return Vec::new();
+        return (Vec::new(), complete);
     }
     let content = String::from_utf8_lossy(&buf);
     let ext = target_abs
@@ -2129,6 +2171,7 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
     let mut resolved = HashSet::new();
     for s in &specs {
         if StdInstant::now() >= deadline {
+            complete = false;
             break;
         }
         if is_js_ts && !s.starts_with('.') {
@@ -2147,10 +2190,12 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
             let ts_config = if StdInstant::now() < deadline {
                 load_ts_alias_config(from_dir, &ws)
             } else {
+                complete = false;
                 None
             };
             for s in &specs {
                 if StdInstant::now() >= deadline {
+                    complete = false;
                     break;
                 }
                 if s.starts_with('.') || s.starts_with('/') {
@@ -2165,25 +2210,39 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
             let go_module = if StdInstant::now() < deadline {
                 find_go_module(from_dir, &ws)
             } else {
+                complete = false;
                 None
             };
             for import_path in extract_go_import_paths(&content) {
                 if StdInstant::now() >= deadline {
+                    complete = false;
                     break;
                 }
-                extra.extend(resolve_go_import(&import_path, go_module.as_ref(), &ws));
+                extra.extend(resolve_go_import(
+                    &import_path,
+                    go_module.as_ref(),
+                    &ws,
+                    deadline,
+                    &mut complete,
+                ));
             }
-            if let Some(dir) = target_abs.parent()
-                && StdInstant::now() < deadline
-                && ws.contained_dir(dir).is_some()
-            {
-                let pkg = go_package_name(target_abs, &ws);
-                for f in go_files_in_dir(dir) {
-                    if StdInstant::now() >= deadline {
-                        break;
-                    }
-                    if f != target_abs && (pkg.is_none() || go_package_name(&f, &ws) == pkg) {
-                        extra.push(f);
+            if let Some(dir) = target_abs.parent() {
+                if StdInstant::now() >= deadline {
+                    complete = false;
+                } else if ws.contained_dir(dir).is_some()
+                    && let Some(pkg) = go_package_name(target_abs, &ws)
+                {
+                    let files = go_files_in_dir(dir, deadline, &mut complete);
+                    for f in files {
+                        if StdInstant::now() >= deadline {
+                            complete = false;
+                            break;
+                        }
+                        if f != target_abs
+                            && go_package_name(&f, &ws).as_deref() == Some(pkg.as_str())
+                        {
+                            extra.push(f);
+                        }
                     }
                 }
             }
@@ -2191,6 +2250,7 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
         ".py" | ".pyi" => {
             for module in extract_python_absolute_modules(&content) {
                 if StdInstant::now() >= deadline {
+                    complete = false;
                     break;
                 }
                 if let Some(p) = resolve_python_module(&module, &ws) {
@@ -2202,6 +2262,7 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
             if let Some(re) = RUST_MOD_DECL_RE.as_ref() {
                 for caps in re.captures_iter(&content) {
                     if StdInstant::now() >= deadline {
+                        complete = false;
                         break;
                     }
                     if let Some(name) = caps.get(1)
@@ -2214,11 +2275,13 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
             if let Some(re) = RUST_USE_STMT_RE.as_ref() {
                 for caps in re.captures_iter(&content) {
                     if StdInstant::now() >= deadline {
+                        complete = false;
                         break;
                     }
                     if let Some(stmt) = caps.get(1) {
                         for branch in expand_rust_use_branches(stmt.as_str()) {
                             if StdInstant::now() >= deadline {
+                                complete = false;
                                 break;
                             }
                             extra.extend(resolve_rust_use_stmt(target_abs, &branch, &ws));
@@ -2230,14 +2293,14 @@ fn find_local_imports_sync(target_abs: &Path, cwd: &Path, deadline: StdInstant) 
         _ => {}
     }
     for p in extra {
-        if p != target_abs && ws.contained_existing(&p).is_some() {
+        if p != target_abs {
             resolved.insert(to_posix_path(&relative_path(&ws.cwd, &p)));
         }
     }
 
     let mut list: Vec<String> = resolved.into_iter().collect();
     list.sort_by(|a, b| cmp_utf16(a, b));
-    list
+    (list, complete)
 }
 
 async fn find_reverse_importers(
@@ -2450,6 +2513,9 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
         } else {
             resolve_path(rel_dir, Some(cwd))
         };
+        if ws.contained_dir(&abs_dir).is_none() {
+            return Vec::new();
+        }
         let Ok(entries) = std::fs::read_dir(abs_dir) else {
             return Vec::new();
         };
@@ -2691,7 +2757,7 @@ pub(crate) async fn run_related_query(
         tests_fut,
         find_git_cochanges(&rel_target, &cwd, remaining_ms),
     );
-    let imports = imports_res.unwrap_or_default();
+    let (imports, imports_complete) = imports_res.unwrap_or((Vec::new(), false));
     let tests = tests_res.unwrap_or_default();
 
     let secs: Vec<(&'static str, Vec<String>)> = vec![
@@ -2707,13 +2773,22 @@ pub(crate) async fn run_related_query(
             let mut out = vec![header.clone()];
             for (i, (label, items)) in secs.iter().enumerate() {
                 if items.is_empty() {
-                    out.push(format!("{label} (none)"));
+                    if i == 0 && !imports_complete {
+                        out.push(format!("{label} (incomplete - scan budget reached)"));
+                    } else {
+                        out.push(format!("{label} (none)"));
+                    }
                     continue;
                 }
                 let take_n = cnts.get(i).copied().unwrap_or(0);
                 out.push((*label).to_string());
                 for item in items.iter().take(take_n) {
                     out.push(format!("  {item}"));
+                }
+                if i == 0 && !imports_complete {
+                    out.push(String::from(
+                        "  ... (import scan incomplete - scan budget reached)",
+                    ));
                 }
                 if items.len() > take_n {
                     out.push(format!("  ... (+{} more)", items.len() - take_n));

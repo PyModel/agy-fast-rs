@@ -1824,8 +1824,7 @@ fn has_pyproject_tool(raw: &str, tool: &str) -> bool {
     })
 }
 
-fn cargo_manifest_declares_workspace_members(raw: &str) -> bool {
-    let mut in_workspace = false;
+fn cargo_manifest_declares_workspace(raw: &str) -> bool {
     for line in raw.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix('[') {
@@ -1835,11 +1834,9 @@ fn cargo_manifest_declares_workspace_members(raw: &str) -> bool {
             } else {
                 rest.split(']').next().unwrap_or("").trim()
             };
-            in_workspace = header == "workspace";
-            continue;
-        }
-        if in_workspace && t.split('=').next().is_some_and(|k| k.trim() == "members") {
-            return true;
+            if header == "workspace" {
+                return true;
+            }
         }
     }
     false
@@ -2030,7 +2027,7 @@ async fn detect_manifests_in_dir(
         )
         .await
     {
-        let is_ws = cargo_manifest_declares_workspace_members(&raw);
+        let is_ws = cargo_manifest_declares_workspace(&raw);
         if is_ws {
             hints.push(format!("{prefix}Cargo.toml (workspace)"));
         } else {

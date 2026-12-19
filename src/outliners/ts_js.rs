@@ -797,7 +797,11 @@ fn find_arrow_body_end(lines: &[String], arrow_line_idx: usize, col_after_arrow:
 /// Check whether a class method header starting at `start_idx` (after any generic params)
 /// has a `{` body within `max_lookahead` lines, stopping early on `semi: false` overload
 /// signatures so they never scan into the following implementation's `{` (AR-62).
-fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usize) -> bool {
+fn class_method_has_body(
+    lines: &[String],
+    start_idx: usize,
+    max_lookahead: usize,
+) -> Option<(usize, usize)> {
     let mut seen_paren = false;
     let mut paren_depth: isize = 0;
     let mut bracket_depth: isize = 0;
@@ -820,7 +824,7 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
             && type_brace_depth <= 0
         {
             if trimmed.is_empty() {
-                return false;
+                return None;
             }
             let starts_continuation = trimmed.starts_with('{')
                 || trimmed.starts_with('|')
@@ -829,7 +833,7 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
                 || trimmed.starts_with("=>");
             if !prev_line_continues && !starts_continuation {
                 // Previous line ended a complete `semi: false` overload/abstract signature.
-                return false;
+                return None;
             }
         }
 
@@ -860,6 +864,10 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
                     escape = true;
                 } else if b == q {
                     quote = None;
+                    let completed = char::from(q);
+                    prev_sig = Some(completed);
+                    prev_was_arrow = false;
+                    last_code_on_line = Some(completed);
                 }
                 i += 1;
                 continue;
@@ -944,9 +952,9 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
                     prev_sig = Some(':');
                     prev_was_arrow = false;
                 } else if ch == '{' {
-                    return true;
+                    return Some((start_idx + offset, i));
                 } else if ch == ';' {
-                    return false;
+                    return None;
                 } else if !is_js_whitespace(ch) {
                     prev_sig = Some(ch);
                 }
@@ -987,7 +995,7 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
                 continue;
             }
             match ch {
-                ';' => return false,
+                ';' => return None,
                 '{' => {
                     let starts_type_literal = prev_was_arrow
                         || matches!(prev_sig, Some(':' | '|' | '&' | '<' | '(' | '[' | ','));
@@ -996,7 +1004,7 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
                         prev_sig = Some('{');
                         prev_was_arrow = false;
                     } else {
-                        return true;
+                        return Some((start_idx + offset, i));
                     }
                 }
                 '(' => {
@@ -1029,7 +1037,7 @@ fn class_method_has_body(lines: &[String], start_idx: usize, max_lookahead: usiz
             Some(':' | '|' | '&' | ',' | '<' | '(' | '=' | '?')
         );
     }
-    false
+    None
 }
 
 /// Classify a RHS expression starting at `(rhs_line_idx, rhs_col)` for `const`/`let`/`var`
@@ -1532,8 +1540,15 @@ pub fn extract_ts_js_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                                 current_class_last_method_end = end_line;
                             } else {
                                 let probe_line = after_gen.map_or(i, |(ln, _)| ln);
-                                if class_method_has_body(lines, probe_line, 10) {
-                                    let end_line = find_brace_block_end(lines, i, BraceLang::Js);
+                                if let Some((body_line, body_col)) =
+                                    class_method_has_body(lines, probe_line, 10)
+                                {
+                                    let end_line = find_brace_block_end_from(
+                                        lines,
+                                        body_line,
+                                        body_col,
+                                        BraceLang::Js,
+                                    );
                                     symbols.push(SymbolEntry {
                                         kind: "method".to_owned(),
                                         name: member_name.to_owned(),

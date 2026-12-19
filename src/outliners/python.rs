@@ -81,6 +81,7 @@ pub(crate) enum PyLexFrame {
         brace_depth: usize,
         paren_depth: usize,
     },
+    FormatSpec,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -538,10 +539,12 @@ pub(crate) fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLe
                 && ch == ':'
                 && bytes.get(pos + 1) != Some(&b'=')
             {
-                let mut spec_depth = 1usize;
+                if let Some(last) = stack.last_mut() {
+                    *last = PyLexFrame::FormatSpec;
+                }
                 let mut next = pos + 1;
                 // Skip optional `[fill]align` (`<`, `>`, `=`, `^`) so fill char `{` or `}`
-                // (e.g. `f"{x:{<10}"`) never corrupts `spec_depth`.
+                // (e.g. `f"{x:{<10}"`) never starts a nested replacement field.
                 if let Some((fill_ch, fill_len)) = next_char_at(text, next)
                     && fill_ch != '}'
                     && bytes
@@ -550,24 +553,6 @@ pub(crate) fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLe
                         .is_some_and(|b| matches!(b, b'<' | b'>' | b'=' | b'^'))
                 {
                     next += fill_len + 1;
-                }
-                while next < bytes.len() && spec_depth > 0 {
-                    let Some((sc, sc_len)) = next_char_at(text, next) else {
-                        return text.len();
-                    };
-                    if sc == '\\' && next + 1 < bytes.len() {
-                        next = advance_escape(text, next);
-                        continue;
-                    }
-                    if sc == '{' {
-                        spec_depth += 1;
-                    } else if sc == '}' {
-                        spec_depth -= 1;
-                    }
-                    next += sc_len;
-                }
-                if spec_depth == 0 {
-                    stack.pop();
                 }
                 return next;
             }
@@ -613,6 +598,24 @@ pub(crate) fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLe
                 _ => pos + ch_len,
             }
         }
+        PyLexFrame::FormatSpec => match ch {
+            '{' => {
+                if bytes.get(pos + 1) == Some(&b'{') {
+                    pos + 2
+                } else {
+                    stack.push(PyLexFrame::Expr {
+                        brace_depth: 1,
+                        paren_depth: 0,
+                    });
+                    pos + 1
+                }
+            }
+            '}' => {
+                stack.pop();
+                pos + 1
+            }
+            _ => pos + ch_len,
+        },
     }
 }
 

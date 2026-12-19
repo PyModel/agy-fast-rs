@@ -1,6 +1,7 @@
 //! `status` and `doctor` subcommands: plugin layout, manifest, config, `agy` CLI,
 //! bin shims, and live MCP / `SessionStart` runtime checks.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,8 @@ pub struct DoctorOptions {
     pub check_storage: bool,
     pub check_hygiene: bool,
     pub workspace_dir: PathBuf,
+    /// Explicit project workspace scope, only set for project-local installs.
+    pub project_dir: Option<PathBuf>,
     pub bin_shim_dir: String,
     pub check_bin_shims: bool,
     pub skip_bin_shims: bool,
@@ -69,6 +72,7 @@ impl Default for DoctorOptions {
             check_storage: false,
             check_hygiene: false,
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            project_dir: None,
             bin_shim_dir: String::new(),
             check_bin_shims: false,
             skip_bin_shims: false,
@@ -183,16 +187,23 @@ fn path_is_inside(root: &Path, candidate: &Path) -> bool {
     !rel.is_absolute() && posix != ".." && !posix.starts_with("../")
 }
 
-fn is_project_local_plugin_dir(target_dir: &Path, workspace_dir: Option<&Path>) -> bool {
+pub(crate) fn project_workspace_from_target(target_dir: &Path) -> Option<PathBuf> {
+    target_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+fn is_project_local_plugin_dir(target_dir: &Path, project_dir: Option<&Path>) -> bool {
     let canon_target = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
     let posix = to_posix_path(&canon_target);
     if posix.contains("/.agents/plugins/") {
         return true;
     }
-    if let Some(workspace) = workspace_dir {
-        let canon_workspace =
-            fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        if path_is_inside(&canon_workspace, &canon_target) {
+    if let Some(project) = project_dir {
+        let canon_project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        if path_is_inside(&canon_project, &canon_target) {
             return true;
         }
     }
@@ -206,7 +217,7 @@ fn is_project_local_plugin_dir(target_dir: &Path, workspace_dir: Option<&Path>) 
 pub(crate) fn is_trusted_native_mcp_executable(
     candidate: &Path,
     target_dir: &Path,
-    workspace_dir: Option<&Path>,
+    project_dir: Option<&Path>,
 ) -> bool {
     if !is_native_mcp_command(&candidate.to_string_lossy()) || !is_executable_file(candidate) {
         return false;
@@ -230,7 +241,7 @@ pub(crate) fn is_trusted_native_mcp_executable(
         return true;
     }
     if is_owned_by_current_user(&meta)
-        && !is_project_local_plugin_dir(target_dir, workspace_dir)
+        && !is_project_local_plugin_dir(target_dir, project_dir)
         && let Ok(real_bin_dir) = fs::canonicalize(target_dir.join("bin"))
         && real_candidate
             .parent()
@@ -242,8 +253,9 @@ pub(crate) fn is_trusted_native_mcp_executable(
 }
 
 fn is_safe_mcp_server_args(args: &[String]) -> bool {
+    let empty_env = HashMap::new();
     matches!(
-        parse_mcp_server_cli_args(args, None),
+        parse_mcp_server_cli_args(args, Some(&empty_env)),
         Ok(ParsedServerCliArgs::Run { .. })
     )
 }
@@ -291,7 +303,7 @@ fn parse_direct_native_hook_executable(cmd_str: &str, target_dir: &Path) -> Opti
 pub(crate) fn is_trusted_native_hook_command(
     cmd_str: &str,
     target_dir: &Path,
-    workspace_dir: Option<&Path>,
+    project_dir: Option<&Path>,
 ) -> bool {
     let trimmed = cmd_str.trim();
     if trimmed.is_empty() {
@@ -319,7 +331,7 @@ pub(crate) fn is_trusted_native_hook_command(
     let Some(cand) = parse_direct_native_hook_executable(trimmed, target_dir) else {
         return false;
     };
-    is_trusted_native_mcp_executable(&cand, target_dir, workspace_dir)
+    is_trusted_native_mcp_executable(&cand, target_dir, project_dir)
 }
 
 fn resolve_embedded_default_hook_executable(target_dir: &Path) -> Option<PathBuf> {
@@ -579,7 +591,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         } else if !is_trusted_native_mcp_executable(
             &candidate,
             target_dir,
-            Some(&opts.workspace_dir),
+            opts.project_dir.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
@@ -610,7 +622,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         } else if !is_trusted_native_mcp_executable(
             &cmd_path,
             target_dir,
-            Some(&opts.workspace_dir),
+            opts.project_dir.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{configured_mcp_cmd}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary."
@@ -627,7 +639,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             }
         }
     } else if is_executable_file(&native_bin) {
-        if !is_trusted_native_mcp_executable(&native_bin, target_dir, Some(&opts.workspace_dir)) {
+        if !is_trusted_native_mcp_executable(&native_bin, target_dir, opts.project_dir.as_deref()) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP binary '{}' in read-only doctor.",
                 native_bin.display()
@@ -666,7 +678,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         .and_then(Value::as_str);
     let pinned_hook_node = hook_cmd.and_then(mcp_config::extract_pinned_hook_node_path);
     let native_hook_exe = resolved_native_exe.or_else(|| {
-        is_trusted_native_mcp_executable(&native_bin, target_dir, Some(&opts.workspace_dir))
+        is_trusted_native_mcp_executable(&native_bin, target_dir, opts.project_dir.as_deref())
             .then_some(native_bin.clone())
     });
 
@@ -691,7 +703,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                     if is_trusted_native_mcp_executable(
                         &native_bin,
                         target_dir,
-                        Some(&opts.workspace_dir),
+                        opts.project_dir.as_deref(),
                     ) {
                         HookProbePlan::Executable(native_bin)
                     } else {
@@ -709,7 +721,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                         if is_trusted_native_mcp_executable(
                             &exe,
                             target_dir,
-                            Some(&opts.workspace_dir),
+                            opts.project_dir.as_deref(),
                         ) {
                             HookProbePlan::Executable(exe)
                         } else {
@@ -721,14 +733,17 @@ pub(crate) fn run_doctor_with_agy_probe(
                         missing_node: String::new(),
                     },
                 }
-            } else if is_trusted_native_hook_command(cmd_str, target_dir, Some(&opts.workspace_dir))
-            {
+            } else if is_trusted_native_hook_command(
+                cmd_str,
+                target_dir,
+                opts.project_dir.as_deref(),
+            ) {
                 match parse_direct_native_hook_executable(trimmed_hook, target_dir) {
                     Some(exe)
                         if is_trusted_native_mcp_executable(
                             &exe,
                             target_dir,
-                            Some(&opts.workspace_dir),
+                            opts.project_dir.as_deref(),
                         ) =>
                     {
                         HookProbePlan::Executable(exe)

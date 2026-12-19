@@ -75,6 +75,30 @@ fn prev_char_is_ws(text: &str, idx: usize) -> bool {
         .is_some_and(is_js_whitespace)
 }
 
+fn starts_yaml_block_scalar(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return false;
+    }
+    let Some((_, value)) = t.split_once(':') else {
+        return false;
+    };
+    let mut v = value.trim();
+    while let Some(rest) = v.strip_prefix(['&', '!']) {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        v = rest.get(end..).unwrap_or("").trim();
+    }
+    let v = v.split(" #").next().unwrap_or(v).trim();
+    let Some(rest) = v.strip_prefix('|').or_else(|| v.strip_prefix('>')) else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest.is_empty()
+        || rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '+' || c == '-')
+}
+
 struct MarkdownHeading {
     level: usize,
     text: String,
@@ -111,13 +135,25 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut start_line_idx = 0usize;
     if lines.first().is_some_and(|l| js_trim(l) == "---") {
         let mut saw_markdown_fence = false;
+        let mut yaml_block_scalar_indent: Option<usize> = None;
         for (idx, line) in lines.iter().enumerate().skip(1) {
+            let raw_indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
             let t = js_trim(line);
+            if let Some(base_indent) = yaml_block_scalar_indent {
+                if t.is_empty() || raw_indent > base_indent {
+                    continue;
+                }
+                yaml_block_scalar_indent = None;
+            }
             if t == "---" || t == "..." {
                 if !saw_markdown_fence {
                     start_line_idx = idx + 1;
                 }
                 break;
+            }
+            if starts_yaml_block_scalar(line) {
+                yaml_block_scalar_indent = Some(raw_indent);
+                continue;
             }
             if let Some(open_match) = re_captures(&MD_FENCE_OPEN_RE, t)
                 && let Some(marker) = open_match.get(1).map(|m| m.as_str())
@@ -201,10 +237,14 @@ enum JsonKeyScan {
 
 /// Scan whitespace and JSON5 comments after a root key candidate, stopping at the colon
 /// that confirms it, at trivia that continues onto another line, or at a non-key token.
-fn scan_json_key_trivia(bytes: &[u8], mut pos: usize) -> JsonKeyScan {
+fn scan_json_key_trivia(text: &str, mut pos: usize) -> JsonKeyScan {
+    let bytes = text.as_bytes();
     loop {
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
-            pos += 1;
+        while let Some(ch) = text.get(pos..).and_then(|s| s.chars().next()) {
+            if !is_js_whitespace(ch) {
+                break;
+            }
+            pos += ch.len_utf8();
         }
         if pos >= bytes.len() {
             return JsonKeyScan::Pending(pos);
@@ -338,7 +378,7 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                     }
                     if end_quote < bytes.len() {
                         let key_name = line.get(c + 1..end_quote).unwrap_or("");
-                        match scan_json_key_trivia(bytes, end_quote + 1) {
+                        match scan_json_key_trivia(line, end_quote + 1) {
                             JsonKeyScan::Colon(colon_idx) => {
                                 if let Some(idx) = active_sym_idx
                                     && let Some(sym) = symbols.get_mut(idx)
@@ -385,7 +425,7 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 {
                     key_end += 1;
                 }
-                match scan_json_key_trivia(bytes, key_end) {
+                match scan_json_key_trivia(line, key_end) {
                     JsonKeyScan::Colon(colon_idx) => {
                         let key_name = line.get(c..key_end).unwrap_or("");
                         let new_idx = symbols.len();
@@ -971,8 +1011,13 @@ fn advance_toml_multiline_state(
                 continue;
             }
             if bytes.get(i..i + 3) == Some(mq) {
+                let quote = mq[0];
+                let mut run = 3usize;
+                while bytes.get(i + run).copied() == Some(quote) {
+                    run += 1;
+                }
                 *multi_quote = None;
-                i += 3;
+                i += run;
                 continue;
             }
             i += 1;

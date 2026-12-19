@@ -588,6 +588,7 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
             truncated = true;
             break;
         }
+        truncated = true;
     }
 
     if kept.is_empty() {

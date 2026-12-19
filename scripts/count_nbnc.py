@@ -18,6 +18,7 @@ class RustLexer:
         self.block_comment_depth = 0
         # None, "normal", or ("raw", hash_count)
         self.string_state: None | str | tuple[str, int] = None
+        self.last_code_char: str | None = None
 
     def is_clean(self) -> bool:
         return self.block_comment_depth == 0 and self.string_state is None
@@ -49,18 +50,30 @@ class RustLexer:
         if i >= n or line[i] != "'":
             return 0
         j = i + 1
-        if j < n and line[j] == "\\":
-            j += 1
-            while j < n:
-                if line[j] == "\\":
-                    j += 2
-                    continue
-                if line[j] == "'":
-                    return j - i + 1
-                j += 1
+        if j >= n:
             return 0
-        if j + 1 < n and line[j + 1] == "'":
-            return 3
+        if line[j] == "\\":
+            j += 1
+            if j >= n:
+                return 0
+            esc = line[j]
+            if esc == "x":
+                j += 3
+            elif esc == "u":
+                if j + 1 >= n or line[j + 1] != "{":
+                    return 0
+                close = line.find("}", j + 2)
+                if close == -1:
+                    return 0
+                j = close + 1
+            else:
+                j += 1
+            if j < n and line[j] == "'":
+                return j - i + 1
+            return 0
+        j += 1
+        if j < n and line[j] == "'":
+            return j - i + 1
         return 0
 
     def scan_line(self, line: str) -> tuple[bool, int, int]:
@@ -70,6 +83,7 @@ class RustLexer:
         closes = 0
         i = 0
         n = len(line)
+        self.last_code_char = None
         while i < n:
             ch = line[i]
             nxt = line[i + 1] if i + 1 < n else ""
@@ -92,11 +106,13 @@ class RustLexer:
                         continue
                     if ch == '"':
                         self.string_state = None
+                        self.last_code_char = '"'
                     i += 1
                     continue
                 _, hashes = self.string_state
                 if ch == '"' and line.startswith("#" * hashes, i + 1):
                     self.string_state = None
+                    self.last_code_char = '"'
                     i += 1 + hashes
                     continue
                 i += 1
@@ -111,11 +127,13 @@ class RustLexer:
             if raw is not None:
                 hashes, consumed = raw
                 self.string_state = ("raw", hashes)
+                self.last_code_char = '"'
                 has_code = True
                 i += consumed
                 continue
             if ch == '"':
                 self.string_state = "normal"
+                self.last_code_char = '"'
                 has_code = True
                 i += 1
                 continue
@@ -123,10 +141,12 @@ class RustLexer:
                 consumed = self._match_char_literal(line, i)
                 if consumed:
                     has_code = True
+                    self.last_code_char = "'"
                     i += consumed
                     continue
             if not ch.isspace():
                 has_code = True
+                self.last_code_char = ch
             if ch == "{":
                 opens += 1
             elif ch == "}":
@@ -147,11 +167,22 @@ def count_file_nbnc(path: Path) -> tuple[int, int, int]:
     saw_test_open = False
 
     for line in lines:
-        if not in_test_mod and lexer.is_clean() and CFG_TEST_RE.match(line):
+        if not in_test_mod and lexer.is_clean() and (attr := CFG_TEST_RE.match(line)):
             in_test_mod = True
             test_brace_depth = 0
             saw_test_open = False
             test_raw += 1
+            rest = line[attr.end() :]
+            has_code, opens, closes = lexer.scan_line(rest)
+            if has_code:
+                if opens:
+                    test_brace_depth += opens
+                    saw_test_open = True
+                test_brace_depth -= closes
+                if saw_test_open and test_brace_depth <= 0:
+                    in_test_mod = False
+                elif not saw_test_open and lexer.last_code_char == ";":
+                    in_test_mod = False
             continue
 
         if in_test_mod:
@@ -163,7 +194,7 @@ def count_file_nbnc(path: Path) -> tuple[int, int, int]:
             test_brace_depth -= closes
             if saw_test_open and test_brace_depth <= 0:
                 in_test_mod = False
-            elif not saw_test_open and line.rstrip().endswith(";"):
+            elif not saw_test_open and lexer.last_code_char == ";":
                 in_test_mod = False
             continue
 

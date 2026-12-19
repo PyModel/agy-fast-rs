@@ -690,11 +690,17 @@ pub(crate) fn verify_session_start_hook_live(
     workspace_dir: &Path,
 ) -> Result<(u64, usize), String> {
     let started = Instant::now();
+    let hook_payload = if workspace_dir.is_dir() {
+        json!({ "cwd": workspace_dir.to_string_lossy() }).to_string()
+    } else {
+        String::from("{}")
+    };
     let mut cmd = Command::new(executable);
     cmd.arg("session-start")
         .env("PLUGIN_ROOT", plugin_dir)
         .env("AGY_PLUGIN_ROOT", plugin_dir)
         .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_SWARM_RULES", "off")
         .env_remove("AGY_FAST_INVOKED_AS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -713,7 +719,7 @@ pub(crate) fn verify_session_start_hook_live(
     let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{{}}");
+        let _ = writeln!(stdin, "{hook_payload}");
     }
 
     let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {

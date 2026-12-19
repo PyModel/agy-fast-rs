@@ -101,7 +101,7 @@ def generate_polyglot_workspace(root: Path) -> None:
         (root / d).mkdir(parents=True, exist_ok=True)
     (root / "ts/src/core/money.ts").write_text(
         "export interface Money { readonly cents: number; }\n"
-        "export const addMoney = <T Money extends>(a: T, b: T): Money => ({\n"
+        "export const addMoney = <T extends Money>(a: T, b: T): Money => ({\n"
         "  cents: a.cents + b.cents,\n"
         "});\n",
         encoding="utf-8",
@@ -418,6 +418,8 @@ def main() -> int:
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    if args.samples < 1:
+        parser.error("--samples must be at least 1")
 
     repo_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="agy-fast-poly-bench-") as tmp_raw:

@@ -486,6 +486,7 @@ fn write_bytes_with_fallback(
     bytes: &[u8],
     mode: Option<u32>,
     allow_replace_symlink: bool,
+    no_clobber: bool,
     disallow_dir_set: Option<&HashSet<PathBuf>>,
     on_started_mutation: &mut dyn FnMut(),
 ) -> Result<(), std::io::Error> {
@@ -494,6 +495,27 @@ fn write_bytes_with_fallback(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let tmp_path = write_staged_temp_file(dir, bytes, mode)?;
+    if no_clobber {
+        return match tmp_path.persist_noclobber(target) {
+            Ok(()) => {
+                on_started_mutation();
+                Ok(())
+            }
+            Err(err) => {
+                let kind = err.error.kind();
+                let message = if kind == ErrorKind::AlreadyExists {
+                    format!(
+                        "Edit conflict: {} appeared after planning; re-read and retry",
+                        target.display()
+                    )
+                } else {
+                    err.error.to_string()
+                };
+                drop(err);
+                Err(std::io::Error::new(kind, message))
+            }
+        };
+    }
     if let Err(persist_err) = tmp_path.persist(target) {
         let rename_err = persist_err.error;
         drop(persist_err.path);
@@ -559,6 +581,7 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
                 plan.new_content.as_bytes(),
                 plan.original_mode,
                 plan.original_symlink_target.is_some(),
+                plan.created,
                 Some(&created_dir_set),
                 &mut || {
                     if !pushed {
@@ -591,6 +614,7 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
                         target,
                         orig_buf,
                         item.original_mode,
+                        false,
                         false,
                         None,
                         &mut || {},
@@ -670,8 +694,9 @@ fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<(), String> {
 }
 
 async fn commit_planned_writes(plans: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>, String> {
+    let guard = PENDING_EDIT_COMMIT.lock().await;
     tokio::task::spawn_blocking(move || {
-        let _guard = PENDING_EDIT_COMMIT.blocking_lock();
+        let _guard = guard;
         commit_planned_writes_sync(&plans)?;
 
         let mut affected_paths: Vec<PathBuf> = Vec::new();

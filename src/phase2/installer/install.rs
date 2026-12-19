@@ -234,21 +234,27 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
     bundle::validate_sync_destination_layout(dst_root, &to_copy)?;
 
     let guard = bundle::swap_native_binary_with_backup(Some(src_root), dst_root)?;
+    let backup_root = stage.path().join(".agy-fast-orig");
+    let mut runtime_rollback = bundle::RuntimeRollback::new();
     let pid = std::process::id();
     let mut seq = 0usize;
     for rel in &to_copy {
-        if let Err(write_err) =
-            bundle::write_staged_runtime_file(stage.path(), dst_root, rel, pid, &mut seq)
-        {
-            return Err(match guard.rollback() {
-                Ok(()) => write_err,
-                Err(rollback_err) => io::Error::new(
-                    write_err.kind(),
-                    format!(
-                        "{write_err}; additionally failed to restore previous binary: {rollback_err}"
-                    ),
-                ),
-            });
+        if let Err(write_err) = bundle::write_staged_runtime_file(
+            stage.path(),
+            dst_root,
+            rel,
+            pid,
+            &mut seq,
+            &backup_root,
+            &mut runtime_rollback,
+        ) {
+            let runtime_res = runtime_rollback.rollback();
+            let binary_res = guard.rollback();
+            return Err(bundle::combine_rollback_results(
+                write_err,
+                runtime_res,
+                binary_res,
+            ));
         }
     }
     guard.commit();
@@ -819,6 +825,11 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         check_storage: false,
         check_hygiene: false,
         workspace_dir: std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone()),
+        project_dir: if opts.is_project {
+            doctor::project_workspace_from_target(&resolved_dst)
+        } else {
+            None
+        },
         bin_shim_dir: opts.bin_shim_dir.clone(),
         check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),

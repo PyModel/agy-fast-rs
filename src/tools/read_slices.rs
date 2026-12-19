@@ -27,7 +27,9 @@ use crate::utils::fs_utils::{
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, fit_sections_to_byte_budget,
 };
-use crate::utils::symbol_shorthand::split_symbol_shorthand_spec;
+use crate::utils::symbol_shorthand::{
+    split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
+};
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
     format_did_you_mean_suffix_sync, get_cached_outline, set_cached_outline,
@@ -592,8 +594,10 @@ fn parse_symbol_shorthand(
     raw: &str,
     label: &str,
     slice_format_error: &mut Option<String>,
+    base_cwd: &Path,
 ) -> Option<SymbolSliceRequest> {
-    let Some(split) = split_symbol_shorthand_spec(raw) else {
+    let candidates = split_symbol_shorthand_candidates(raw);
+    if candidates.is_empty() {
         if slice_format_error.is_none() {
             *slice_format_error = Some(with_validation_example(
                 &format!(
@@ -604,6 +608,34 @@ fn parse_symbol_shorthand(
             ));
         }
         return None;
+    }
+    let split = if candidates.len() == 1 {
+        candidates.first().cloned()?
+    } else {
+        let existing: Vec<_> = candidates
+            .iter()
+            .filter(|cand| {
+                let path = resolve_path(&cand.file_path, Some(base_cwd));
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+            })
+            .cloned()
+            .collect();
+        match existing.len() {
+            1 => existing.into_iter().next()?,
+            0 => split_symbol_shorthand_spec(raw).or_else(|| candidates.first().cloned())?,
+            _ => {
+                if slice_format_error.is_none() {
+                    *slice_format_error = Some(with_validation_example(
+                        &format!(
+                            "Error: {label} is ambiguous because multiple candidate files exist (got {}); use explicit 'path::sym1,sym2' or {{ path, names }}.",
+                            json_stringify(&Value::String(raw.to_string()))
+                        ),
+                        EXAMPLE_READ_SLICES_SYMBOLS,
+                    ));
+                }
+                return None;
+            }
+        }
     };
     let names: Vec<String> = split
         .names_part
@@ -1293,6 +1325,10 @@ fn run_read_slices_sync(
     let raw_slices = args.get("slices");
     let raw_line_ranges = args.get("lineRanges");
     let raw_symbols = args.get("symbols");
+    let base_cwd = match args.get("cwd").and_then(Value::as_str) {
+        Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
+        _ => resolve_path(&default_cwd.to_string_lossy(), None),
+    };
 
     let has_non_null_selector = raw_outlines.is_some_and(|v| !v.is_null())
         || raw_slices.is_some_and(|v| !v.is_null())
@@ -1577,6 +1613,7 @@ fn run_read_slices_sync(
                             s,
                             &format!("symbols[{i}]"),
                             &mut slice_format_error,
+                            &base_cwd,
                         ) {
                             normalized.push(parsed);
                         }
@@ -1746,10 +1783,6 @@ fn run_read_slices_sync(
         };
     }
 
-    let base_cwd = match args.get("cwd").and_then(Value::as_str) {
-        Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
-        _ => resolve_path(&default_cwd.to_string_lossy(), None),
-    };
     let raw_max_chars = args
         .get("maxChars")
         .filter(|v| !v.is_null())

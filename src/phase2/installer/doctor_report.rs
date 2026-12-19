@@ -19,9 +19,67 @@ use super::{
 static SPILL_FILENAME_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$").ok());
 static STAGING_DIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^staging-(?:native-)?\d+-\d+$").ok());
+    LazyLock::new(|| Regex::new(r"^staging-(?:native-)?(\d+)-(\d+)$").ok());
 static SAFE_TRIGGER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,24}$").ok());
+const STAGING_ACTIVE_GRACE_MS: u64 = 30 * 60 * 1000;
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> Option<bool> {
+    let raw = i32::try_from(pid).ok()?;
+    if raw <= 0 {
+        return Some(false);
+    }
+    let rpid = rustix::process::Pid::from_raw(raw)?;
+    match rustix::process::test_kill_process(rpid) {
+        Err(rustix::io::Errno::SRCH) => Some(false),
+        Ok(()) | Err(_) => Some(true),
+    }
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> Option<bool> {
+    use std::process::{Command, Stdio};
+
+    let tasklist = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("tasklist.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("tasklist"));
+    let output = Command::new(tasklist)
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let pid_text = pid.to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(stdout.lines().any(|line| {
+        line.split(',')
+            .nth(1)
+            .map(|field| field.trim().trim_matches('"') == pid_text)
+            .unwrap_or(false)
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_alive(_pid: u32) -> Option<bool> {
+    None
+}
+
+fn staging_dir_is_active(pid: u32, created_ms: u64) -> bool {
+    if let Some(alive) = process_is_alive(pid) {
+        return alive;
+    }
+    let now_ms = u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX);
+    now_ms.saturating_sub(created_ms) < STAGING_ACTIVE_GRACE_MS
+}
 
 /// Inspect the private spill-cache directory and report counts, size, and safety status.
 #[must_use]
@@ -148,8 +206,17 @@ pub(crate) fn inspect_spill_cache_with_cached_config(
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten().take(SPILL_SCAN_MAX_ENTRIES) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if STAGING_DIR_RE.as_ref().is_some_and(|re| re.is_match(&name))
-                    && let Some(st) = lstat_safe(&dir.join(&name))
+                let Some(caps) = STAGING_DIR_RE.as_ref().and_then(|re| re.captures(&name)) else {
+                    continue;
+                };
+                let pid = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
+                let created_ms = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok());
+                if let (Some(pid), Some(created_ms)) = (pid, created_ms)
+                    && staging_dir_is_active(pid, created_ms)
+                {
+                    continue;
+                }
+                if let Some(st) = lstat_safe(&dir.join(&name))
                     && is_safe_owned_entry(&st, "dir")
                 {
                     orphaned_staging += 1;

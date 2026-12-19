@@ -179,6 +179,42 @@ pub(crate) fn read_regular_file_nofollow_bounded(
     Ok(buf)
 }
 
+/// Reads at most `max_bytes` from the start of a regular file without following symlinks.
+pub(crate) fn read_regular_file_nofollow_prefix(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(Error::from)?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            let smeta = std::fs::symlink_metadata(path)?;
+            if smeta.file_type().is_symlink() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to follow symlink",
+                ));
+            }
+            std::fs::File::open(path)?
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 #[cfg(unix)]
 fn verify_and_chmod_dir_0700(path: &Path) -> bool {
     use rustix::fs::{Mode, OFlags};

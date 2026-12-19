@@ -151,7 +151,7 @@ pub fn is_regex_start_context(line: &str, slash_idx: usize, line_start: usize) -
         k -= 1;
     }
     let word = line.get(k..=j).unwrap_or("");
-    matches!(
+    let is_keyword = matches!(
         word,
         "return"
             | "case"
@@ -166,7 +166,17 @@ pub fn is_regex_start_context(line: &str, slash_idx: usize, line_start: usize) -
             | "yield"
             | "else"
             | "do"
-    )
+    );
+    if !is_keyword {
+        return false;
+    }
+    // Property names such as `obj.await / 2` are values, not keyword operators.
+    if let Some((dot_idx, '.')) = prev_non_ws(line, start, k)
+        && prev_non_ws(line, start, dot_idx).is_none_or(|(_, c)| c != '.')
+    {
+        return false;
+    }
+    prev_non_ws(line, start, k).is_none_or(|(_, c)| c != '#')
 }
 
 /// Find the closing `/` byte offset of a JS/TS regex literal starting at `open_slash_idx`

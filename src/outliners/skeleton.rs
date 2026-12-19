@@ -666,54 +666,96 @@ struct CollapsedHeader {
     header_end_line: usize,
 }
 
+#[derive(Default)]
+struct TsReturnLex {
+    block_comment_depth: usize,
+    quote: Option<u8>,
+    escape: bool,
+    in_backtick: bool,
+    template_expr_stack: Vec<usize>,
+}
+
 /// Advance a TS multi-line object return-type brace depth across `line`, returning
 /// `Some(open_idx)` if the return type closes on this line and a subsequent `{`
 /// opens the function body on the same line (e.g. `} {`).
 fn scan_ts_return_type_braces(
     line: &str,
     depth: &mut usize,
-    block_comment_depth: &mut usize,
+    lex: &mut TsReturnLex,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut escape = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if *block_comment_depth > 0 {
+        if lex.block_comment_depth > 0 {
             if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                *block_comment_depth -= 1;
+                lex.block_comment_depth -= 1;
                 i += 2;
             } else {
-                i += 1;
+                i += next_char_len(line, i);
             }
             continue;
         }
-        if escape {
-            escape = false;
-            i += 1;
+        if lex.escape {
+            lex.escape = false;
+            i += next_char_len(line, i);
             continue;
         }
-        if let Some(q) = quote {
+        if let Some(q) = lex.quote {
             if b == b'\\' {
-                escape = true;
+                lex.escape = true;
             } else if b == q {
-                quote = None;
+                lex.quote = None;
             }
-            i += 1;
+            i += next_char_len(line, i);
+            continue;
+        }
+        if lex.in_backtick {
+            if b == b'\\' {
+                lex.escape = true;
+                i += 1;
+            } else if b == b'`' {
+                lex.in_backtick = false;
+                i += 1;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                lex.in_backtick = false;
+                lex.template_expr_stack.push(0);
+                i += 2;
+            } else {
+                i += next_char_len(line, i);
+            }
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             break;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            *block_comment_depth += 1;
+            lex.block_comment_depth += 1;
             i += 2;
             continue;
         }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
+        if matches!(b, b'\'' | b'"') {
+            lex.quote = Some(b);
             i += 1;
+            continue;
+        }
+        if b == b'`' {
+            lex.in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if let Some(top) = lex.template_expr_stack.last_mut() {
+            if b == b'{' {
+                *top += 1;
+            } else if b == b'}' {
+                if *top == 0 {
+                    lex.template_expr_stack.pop();
+                    lex.in_backtick = true;
+                } else {
+                    *top -= 1;
+                }
+            }
+            i += next_char_len(line, i);
             continue;
         }
         if b == b'{' {
@@ -724,7 +766,7 @@ fn scan_ts_return_type_braces(
         } else if b == b'}' {
             *depth = depth.saturating_sub(1);
         }
-        i += 1;
+        i += next_char_len(line, i);
     }
     None
 }
@@ -748,7 +790,7 @@ fn collapse_brace_callable(
     let mut state = ScanState::default();
     let mut sig_lines: Vec<String> = Vec::new();
     let mut ts_ret_type_depth = 0usize;
-    let mut ts_block_comment_depth = 0usize;
+    let mut ts_lex = TsReturnLex::default();
     let mut max_idx = end_idx.min(start_idx.saturating_add(5));
     let hard_max_idx = end_idx.min(start_idx.saturating_add(16));
 
@@ -758,11 +800,7 @@ fn collapse_brace_callable(
             break;
         };
         if ts_ret_type_depth > 0 {
-            let body_open = scan_ts_return_type_braces(
-                line,
-                &mut ts_ret_type_depth,
-                &mut ts_block_comment_depth,
-            );
+            let body_open = scan_ts_return_type_braces(line, &mut ts_ret_type_depth, &mut ts_lex);
             let _ = scan_braces_on_line(line, &mut state, b_lang, true, false);
             if let Some(open_idx) = body_open {
                 let before = js_trim_end(line.get(..open_idx).unwrap_or(""));
@@ -802,7 +840,13 @@ fn collapse_brace_callable(
                 && (before.ends_with(':') || before.ends_with('|') || before.ends_with('&'))
             {
                 ts_ret_type_depth = scan.open - scan.close;
-                ts_block_comment_depth = state.block_comment_depth;
+                ts_lex = TsReturnLex {
+                    block_comment_depth: state.block_comment_depth,
+                    quote: None,
+                    escape: false,
+                    in_backtick: state.in_backtick,
+                    template_expr_stack: state.template_expr_stack.clone(),
+                };
                 max_idx = hard_max_idx;
                 sig_lines.push(line.clone());
                 i += 1;

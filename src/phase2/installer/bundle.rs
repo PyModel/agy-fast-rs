@@ -206,13 +206,23 @@ pub fn sync_runtime_files_from_source_atomically(
             validate_sync_destination_layout(dst_root, &rels)?;
 
             let guard = swap_native_binary_with_backup(None, dst_root)?;
+            let backup_root = stage.path().join(".agy-fast-orig");
+            let mut runtime_rollback = RuntimeRollback::new();
             let pid = std::process::id();
             let mut seq = 0usize;
             for rel in rels {
-                if let Err(write_err) =
-                    write_staged_runtime_file(stage.path(), dst_root, rel, pid, &mut seq)
-                {
-                    return Err(combine_rollback_error(write_err, guard.rollback()));
+                if let Err(write_err) = write_staged_runtime_file(
+                    stage.path(),
+                    dst_root,
+                    rel,
+                    pid,
+                    &mut seq,
+                    &backup_root,
+                    &mut runtime_rollback,
+                ) {
+                    let runtime_res = runtime_rollback.rollback();
+                    let binary_res = guard.rollback();
+                    return Err(combine_rollback_results(write_err, runtime_res, binary_res));
                 }
             }
             guard.commit();
@@ -221,13 +231,26 @@ pub fn sync_runtime_files_from_source_atomically(
     }
 }
 
-fn combine_rollback_error(primary: io::Error, rollback: io::Result<()>) -> io::Error {
-    match rollback {
-        Ok(()) => primary,
-        Err(rollback_err) => io::Error::new(
-            primary.kind(),
-            format!("{primary}; additionally failed to restore previous binary: {rollback_err}"),
-        ),
+pub(crate) fn combine_rollback_results(
+    primary: io::Error,
+    runtime: io::Result<()>,
+    binary: io::Result<()>,
+) -> io::Error {
+    let mut details: Vec<String> = Vec::new();
+    if let Err(err) = runtime {
+        details.push(format!(
+            "additionally failed to restore runtime files: {err}"
+        ));
+    }
+    if let Err(err) = binary {
+        details.push(format!(
+            "additionally failed to restore previous binary: {err}"
+        ));
+    }
+    if details.is_empty() {
+        primary
+    } else {
+        io::Error::new(primary.kind(), format!("{primary}; {}", details.join("; ")))
     }
 }
 
@@ -270,16 +293,143 @@ pub(crate) fn validate_sync_destination_layout(dst_root: &Path, rels: &[&str]) -
     Ok(())
 }
 
-/// Copy one staged runtime file into the live tree via temp-file + rename.
+enum RuntimeBackupEntry {
+    Remove(PathBuf),
+    RestoreFile { dst: PathBuf, backup: PathBuf },
+    RestoreSymlink { dst: PathBuf, target: PathBuf },
+}
+
+/// Tracks live runtime-file backups so a partial sync can restore every replaced file.
+pub(crate) struct RuntimeRollback {
+    entries: Vec<RuntimeBackupEntry>,
+}
+
+impl RuntimeRollback {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn record_destination(&mut self, dst: &Path, rel: &str, backup_root: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(dst) {
+            Ok(meta) if meta.is_dir() => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Cannot install {rel}: {} exists and is a directory",
+                    dst.display()
+                ),
+            )),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(dst)?;
+                self.entries.push(RuntimeBackupEntry::RestoreSymlink {
+                    dst: dst.to_path_buf(),
+                    target,
+                });
+                Ok(())
+            }
+            Ok(meta) if meta.is_file() => {
+                let backup = backup_root.join(rel);
+                if let Some(parent) = backup.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(dst, &backup)?;
+                self.entries.push(RuntimeBackupEntry::RestoreFile {
+                    dst: dst.to_path_buf(),
+                    backup,
+                });
+                Ok(())
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Cannot install {rel}: {} is not a regular file",
+                    dst.display()
+                ),
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.entries
+                    .push(RuntimeBackupEntry::Remove(dst.to_path_buf()));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn rollback(self) -> io::Result<()> {
+        let mut failures: Vec<String> = Vec::new();
+        for entry in self.entries.into_iter().rev() {
+            match entry {
+                RuntimeBackupEntry::Remove(dst) => match fs::remove_file(&dst) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => failures.push(format!("{}: {err}", dst.display())),
+                },
+                RuntimeBackupEntry::RestoreFile { dst, backup } => {
+                    if let Some(parent) = dst.parent()
+                        && let Err(err) = fs::create_dir_all(parent)
+                    {
+                        failures.push(format!("{}: {err}", dst.display()));
+                        continue;
+                    }
+                    if let Err(err) = fs::copy(&backup, &dst) {
+                        failures.push(format!(
+                            "{} restore from {}: {err}",
+                            dst.display(),
+                            backup.display()
+                        ));
+                    }
+                }
+                RuntimeBackupEntry::RestoreSymlink { dst, target } => {
+                    let _ = fs::remove_file(&dst);
+                    #[cfg(unix)]
+                    {
+                        if let Some(parent) = dst.parent()
+                            && let Err(err) = fs::create_dir_all(parent)
+                        {
+                            failures.push(format!("{}: {err}", dst.display()));
+                            continue;
+                        }
+                        if let Err(err) = std::os::unix::fs::symlink(&target, &dst) {
+                            failures.push(format!("{}: {err}", dst.display()));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = target;
+                        failures.push(format!(
+                            "{}: symlink restoration unsupported on this platform",
+                            dst.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "failed to restore runtime files: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+}
+
+/// Copy one staged runtime file into the live tree via temp-file + rename, recording a
+/// rollback backup of the destination first.
 pub(crate) fn write_staged_runtime_file(
     stage_root: &Path,
     dst_root: &Path,
     rel: &str,
     pid: u32,
     seq: &mut usize,
+    backup_root: &Path,
+    rollback: &mut RuntimeRollback,
 ) -> io::Result<()> {
     let src = stage_root.join(rel);
     let dst = dst_root.join(rel);
+    rollback.record_destination(&dst, rel, backup_root)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -476,9 +626,19 @@ fn resolve_native_binary_source(src_root: Option<&Path>) -> Result<PathBuf, Stri
     ))
 }
 
+#[cfg(unix)]
+enum AliasRestore {
+    Remove(PathBuf),
+    Symlink { path: PathBuf, target: PathBuf },
+    File { path: PathBuf, backup: PathBuf },
+}
+
 pub(crate) struct NativeBinaryRollback {
     dst_bin: PathBuf,
     backup_bin: Option<PathBuf>,
+    created_bin: bool,
+    #[cfg(unix)]
+    alias_restore: Option<AliasRestore>,
     committed: bool,
 }
 
@@ -488,26 +648,79 @@ impl NativeBinaryRollback {
         if let Some(backup) = self.backup_bin.take() {
             let _ = fs::remove_file(backup);
         }
+        #[cfg(unix)]
+        if let Some(AliasRestore::File { backup, .. }) = self.alias_restore.take() {
+            let _ = fs::remove_file(backup);
+        }
+    }
+
+    fn rollback_inner(&mut self) -> io::Result<()> {
+        let mut failures: Vec<String> = Vec::new();
+        if self.created_bin {
+            match fs::remove_file(&self.dst_bin) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => failures.push(format!(
+                    "failed to remove newly installed binary {}: {err}",
+                    self.dst_bin.display()
+                )),
+            }
+        } else if let Some(backup) = self.backup_bin.take() {
+            #[cfg(windows)]
+            let _ = fs::remove_file(&self.dst_bin);
+            if let Err(err) = fs::rename(&backup, &self.dst_bin) {
+                failures.push(format!(
+                    "failed to restore previous binary from {} to {}: {err}; backup preserved at {}",
+                    backup.display(),
+                    self.dst_bin.display(),
+                    backup.display()
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(restore) = self.alias_restore.take() {
+            match restore {
+                AliasRestore::Remove(path) => match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => failures.push(format!(
+                        "failed to remove created alias {}: {err}",
+                        path.display()
+                    )),
+                },
+                AliasRestore::Symlink { path, target } => {
+                    let _ = fs::remove_file(&path);
+                    if let Err(err) = std::os::unix::fs::symlink(&target, &path) {
+                        failures.push(format!(
+                            "failed to restore previous alias {} -> {}: {err}",
+                            path.display(),
+                            target.display()
+                        ));
+                    }
+                }
+                AliasRestore::File { path, backup } => {
+                    let _ = fs::remove_file(&path);
+                    if let Err(err) = fs::rename(&backup, &path) {
+                        failures.push(format!(
+                            "failed to restore previous alias {} from {}: {err}; backup preserved at {}",
+                            path.display(),
+                            backup.display(),
+                            backup.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(failures.join("; ")))
+        }
     }
 
     pub(crate) fn rollback(mut self) -> io::Result<()> {
         self.committed = true;
-        if let Some(backup) = self.backup_bin.take() {
-            #[cfg(windows)]
-            let _ = fs::remove_file(&self.dst_bin);
-            if let Err(err) = fs::rename(&backup, &self.dst_bin) {
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to restore previous binary from {} to {}: {err}; backup preserved at {}",
-                        backup.display(),
-                        self.dst_bin.display(),
-                        backup.display()
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        self.rollback_inner()
     }
 }
 
@@ -515,16 +728,78 @@ impl Drop for NativeBinaryRollback {
     fn drop(&mut self) {
         if !self.committed {
             self.committed = true;
-            if let Some(backup) = self.backup_bin.take() {
-                #[cfg(windows)]
-                let _ = fs::remove_file(&self.dst_bin);
-                let _ = fs::rename(backup, &self.dst_bin);
-            }
+            let _ = self.rollback_inner();
         }
     }
 }
 
-/// Swap the native binary while keeping the previous executable aside for rollback.
+#[cfg(unix)]
+fn prepare_alias_restore(bin_dir: &Path) -> io::Result<Option<AliasRestore>> {
+    let alias_path = bin_dir.join(super::PLUGIN_NAME);
+    match fs::symlink_metadata(&alias_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::read_link(&alias_path)?;
+            if target == Path::new(NATIVE_BIN_NAME) {
+                Ok(None)
+            } else {
+                Ok(Some(AliasRestore::Symlink {
+                    path: alias_path,
+                    target,
+                }))
+            }
+        }
+        Ok(meta) if meta.is_file() => {
+            let backup = bin_dir.join(format!(
+                ".agy-fast-alias-old-{}",
+                crate::utils::fs_utils::random_hex_bytes(8)
+            ));
+            let _ = fs::remove_file(&backup);
+            fs::copy(&alias_path, &backup)?;
+            Ok(Some(AliasRestore::File {
+                path: alias_path,
+                backup,
+            }))
+        }
+        Ok(meta) if meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Cannot install alias {}: existing path is a directory",
+                alias_path.display()
+            ),
+        )),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Cannot install alias {}: existing path is not a symlink",
+                alias_path.display()
+            ),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Ok(Some(AliasRestore::Remove(alias_path)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn install_alias_symlink(bin_dir: &Path) -> io::Result<()> {
+    let alias_path = bin_dir.join(super::PLUGIN_NAME);
+    let tmp_alias = bin_dir.join(format!(
+        ".agy-fast-alias-{}",
+        crate::utils::fs_utils::random_hex_bytes(8)
+    ));
+    let _ = fs::remove_file(&tmp_alias);
+    let alias_res = std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)
+        .and_then(|()| fs::rename(&tmp_alias, &alias_path));
+    if let Err(err) = alias_res {
+        let _ = fs::remove_file(&tmp_alias);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Swap the native binary atomically while keeping rollback state for the previous
+/// executable and Unix alias.
 pub(crate) fn swap_native_binary_with_backup(
     src_root: Option<&Path>,
     dst_root: &Path,
@@ -534,7 +809,27 @@ pub(crate) fn swap_native_binary_with_backup(
     let bin_dir = dst_root.join("bin");
     fs::create_dir_all(&bin_dir)?;
     let dst_bin = bin_dir.join(NATIVE_BIN_NAME);
+    let existing = match fs::symlink_metadata(&dst_bin) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|meta| !meta.file_type().is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Cannot replace {}: existing path is not a regular file",
+                dst_bin.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    let alias_restore = prepare_alias_restore(&bin_dir)?;
     let mut backup_bin: Option<PathBuf> = None;
+    let mut created_bin = false;
     if to_compare_path(&src_bin) != to_compare_path(&dst_bin) {
         let mut tmp = tempfile::Builder::new()
             .prefix(".agy-fast-bin-")
@@ -548,69 +843,97 @@ pub(crate) fn swap_native_binary_with_backup(
                 .set_permissions(fs::Permissions::from_mode(0o755))?;
         }
         tmp.as_file().sync_all()?;
-        if fs::symlink_metadata(&dst_bin).is_ok() {
+        if existing.is_some() {
             let old_bin = bin_dir.join(format!(
                 "{NATIVE_BIN_NAME}.old-{}",
                 crate::utils::fs_utils::random_hex_bytes(6)
             ));
             let _ = fs::remove_file(&old_bin);
-            fs::rename(&dst_bin, &old_bin)?;
+            #[cfg(unix)]
+            {
+                // Preserve the live path until the atomic replacement succeeds.
+                if fs::hard_link(&dst_bin, &old_bin).is_err() {
+                    let _ = fs::remove_file(&old_bin);
+                    fs::copy(&dst_bin, &old_bin)?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                fs::rename(&dst_bin, &old_bin)?;
+            }
             backup_bin = Some(old_bin);
+        } else {
+            created_bin = true;
         }
         if let Err(persist_err) = tmp.persist(&dst_bin) {
-            let error = if let Some(backup_path) = backup_bin.take() {
-                match fs::rename(&backup_path, &dst_bin) {
-                    Ok(()) => persist_err.error,
-                    Err(restore_err) => io::Error::new(
-                        persist_err.error.kind(),
-                        format!(
-                            "failed to replace {}: {}; failed to restore previous binary from {}: {restore_err}; backup preserved at {}",
-                            dst_bin.display(),
-                            persist_err.error,
-                            backup_path.display(),
-                            backup_path.display()
-                        ),
-                    ),
+            #[cfg(unix)]
+            {
+                if let Some(backup) = backup_bin.take() {
+                    let _ = fs::remove_file(backup);
                 }
-            } else {
-                persist_err.error
-            };
-            return Err(error);
+                return Err(persist_err.error);
+            }
+            #[cfg(not(unix))]
+            {
+                let error = if let Some(backup_path) = backup_bin.take() {
+                    match fs::rename(&backup_path, &dst_bin) {
+                        Ok(()) => persist_err.error,
+                        Err(restore_err) => io::Error::new(
+                            persist_err.error.kind(),
+                            format!(
+                                "failed to replace {}: {}; failed to restore previous binary from {}: {restore_err}; backup preserved at {}",
+                                dst_bin.display(),
+                                persist_err.error,
+                                backup_path.display(),
+                                backup_path.display()
+                            ),
+                        ),
+                    }
+                } else {
+                    persist_err.error
+                };
+                return Err(error);
+            }
         }
     }
     #[cfg(unix)]
+    if alias_restore.is_some()
+        && let Err(err) = install_alias_symlink(&bin_dir)
     {
-        let alias_path = bin_dir.join(super::PLUGIN_NAME);
-        let tmp_alias = bin_dir.join(format!(
-            ".agy-fast-alias-{}",
-            crate::utils::fs_utils::random_hex_bytes(8)
-        ));
-        let _ = fs::remove_file(&tmp_alias);
-        let alias_res = std::os::unix::fs::symlink(NATIVE_BIN_NAME, &tmp_alias)
-            .and_then(|()| fs::rename(&tmp_alias, &alias_path));
-        if let Err(err) = alias_res {
-            let _ = fs::remove_file(&tmp_alias);
-            let guard = NativeBinaryRollback {
-                dst_bin,
-                backup_bin,
-                committed: false,
-            };
-            return Err(match guard.rollback() {
-                Ok(()) => err,
-                Err(rollback_err) => io::Error::new(
-                    err.kind(),
-                    format!(
-                        "{err}; additionally failed to restore previous binary: {rollback_err}"
-                    ),
-                ),
-            });
+        if let Some(AliasRestore::File { backup, .. }) = &alias_restore {
+            let _ = fs::remove_file(backup);
         }
+        let guard = NativeBinaryRollback {
+            dst_bin,
+            backup_bin,
+            created_bin,
+            alias_restore: None,
+            committed: false,
+        };
+        return Err(match guard.rollback() {
+            Ok(()) => err,
+            Err(rollback_err) => io::Error::new(
+                err.kind(),
+                format!("{err}; additionally failed to roll back binary: {rollback_err}"),
+            ),
+        });
     }
-    Ok(NativeBinaryRollback {
+    #[cfg(unix)]
+    let guard = NativeBinaryRollback {
         dst_bin,
         backup_bin,
+        created_bin,
+        alias_restore,
         committed: false,
-    })
+    };
+    #[cfg(not(unix))]
+    let guard = NativeBinaryRollback {
+        dst_bin,
+        backup_bin,
+        created_bin,
+        committed: false,
+    };
+    Ok(guard)
 }
 
 pub(crate) fn install_native_binary_atomically(

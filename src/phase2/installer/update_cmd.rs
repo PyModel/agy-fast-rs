@@ -346,6 +346,11 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             check_isolated: sync_isolated,
             check_bin_shims: opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed_shims,
             skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
+            project_dir: if opts.is_project {
+                doctor::project_workspace_from_target(&resolved_dst)
+            } else {
+                None
+            },
             bin_shim_dir: opts.bin_shim_dir.clone(),
             ..doctor::DoctorOptions::default()
         };
