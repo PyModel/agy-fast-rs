@@ -24,7 +24,7 @@ jobs:
     name: Resolve Release Tag
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -33,7 +33,6 @@ jobs:
       publish: ${{ steps.resolve_tag.outputs.publish }}
       tag: ${{ steps.resolve_tag.outputs.tag }}
       version: ${{ steps.resolve_tag.outputs.version }}
-      has_checksums: ${{ steps.resolve_tag.outputs.has_checksums }}
     steps:
       - name: Resolve and verify release tag
         id: resolve_tag
@@ -67,13 +66,12 @@ jobs:
           fi
           VERSION="${BASH_REMATCH[1]}"
 
-          if ! RELEASE_META="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"; then
+          if ! RELEASE_META="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)"; then
             echo "::error::GitHub Release ${TAG} not found in ${GITHUB_REPOSITORY}"
             exit 1
           fi
           IS_DRAFT="$(jq -r '.isDraft' <<<"$RELEASE_META")"
           IS_PRERELEASE="$(jq -r '.isPrerelease' <<<"$RELEASE_META")"
-          HAS_CHECKSUMS="$(jq -r 'any(.assets[]?; .name == "sha256.sum")' <<<"$RELEASE_META")"
 
           if [[ "$IS_DRAFT" == "true" || "$IS_PRERELEASE" == "true" ]]; then
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -89,7 +87,6 @@ jobs:
             echo "publish=true"
             echo "tag=${TAG}"
             echo "version=${VERSION}"
-            echo "has_checksums=${HAS_CHECKSUMS}"
           } >> "$GITHUB_OUTPUT"
 
   thank-contributors:
@@ -148,91 +145,3 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
         run: python3 scripts/notify_release_prs.py
-
-  homebrew-tap:
-    name: Update PyModel/homebrew-tap
-    needs: resolve
-    if: ${{ needs.resolve.outputs.publish == 'true' && needs.resolve.outputs.has_checksums == 'true' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    env:
-      TAG: ${{ needs.resolve.outputs.tag }}
-      VERSION: ${{ needs.resolve.outputs.version }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ env.TAG }}
-          persist-credentials: false
-          path: repo
-
-      - name: Check release bot credentials
-        id: bot_creds
-        env:
-          CLIENT_ID: ${{ vars.RELEASE_BOT_CLIENT_ID }}
-          PRIVATE_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
-        run: |
-          if [[ -n "$CLIENT_ID" && -n "$PRIVATE_KEY" ]]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::RELEASE_BOT_CLIENT_ID / RELEASE_BOT_PRIVATE_KEY unavailable; skipping PyModel/homebrew-tap update for ${TAG}."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Mint pymodel-release-bot token for homebrew-tap
-        id: tap_token
-        if: ${{ steps.bot_creds.outputs.ready == 'true' }}
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
-          owner: PyModel
-          repositories: homebrew-tap
-          permission-contents: write
-
-      - name: Download release sha256.sum
-        if: ${{ steps.tap_token.outputs.token != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/release-sums"
-          gh release download "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "sha256.sum" \
-            --dir "$RUNNER_TEMP/release-sums" \
-            --clobber
-
-      - name: Checkout PyModel/homebrew-tap
-        if: ${{ steps.tap_token.outputs.token != '' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: PyModel/homebrew-tap
-          token: ${{ steps.tap_token.outputs.token }}
-          path: homebrew-tap
-
-      - name: Update and validate Formula/agy-fast-rs.rb
-        if: ${{ steps.tap_token.outputs.token != '' }}
-        run: |
-          python3 repo/scripts/update_homebrew_formula.py \
-            --tag "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --checksums "$RUNNER_TEMP/release-sums/sha256.sum" \
-            --output homebrew-tap/Formula/agy-fast-rs.rb
-          ruby -c homebrew-tap/Formula/agy-fast-rs.rb
-
-      - name: Commit and push formula update
-        if: ${{ steps.tap_token.outputs.token != '' }}
-        run: |
-          cd homebrew-tap
-          git add Formula/agy-fast-rs.rb
-          if git diff --cached --quiet -- Formula/agy-fast-rs.rb; then
-            echo "Formula/agy-fast-rs.rb is already up to date for ${VERSION}"
-            exit 0
-          fi
-          git config user.name "pymodel-release-bot[bot]"
-          git config user.email "pymodel-release-bot[bot]@users.noreply.github.com"
-          git commit -m "agy-fast-rs ${VERSION}"
-          git push origin HEAD:main

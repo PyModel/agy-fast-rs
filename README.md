@@ -36,6 +36,13 @@ Batching multiple searches, edits, outlines, slices, and verification checks int
 curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
 ```
 
+### Homebrew (macOS & Linux)
+
+```sh
+brew install pymodel/tap/agy-fast-rs
+agy-fast install
+```
+
 ### Windows (PowerShell)
 
 ```powershell

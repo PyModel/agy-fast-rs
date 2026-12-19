@@ -9,6 +9,10 @@ hosting = "github"
 create-release = false
 packages = ["agy-fast-rs"]
 installers = ["shell", "powershell", "homebrew"]
+# Formula/agy-fast-rs.rb is published automatically to PyModel/homebrew-tap
+# via .github/workflows/homebrew-tap.yml (workflow_run on Release completion,
+# release: published, and workflow_dispatch) using pymodel-release-bot,
+# preserving custom caveats, agy-fast symlink, and test block.
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

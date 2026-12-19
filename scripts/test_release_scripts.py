@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -169,6 +171,23 @@ class HomebrewFormulaTests(unittest.TestCase):
     def test_missing_archive_raises(self) -> None:
         with self.assertRaises(ValueError):
             brew.render_formula("v0.2.0", {"agy-fast-rs-aarch64-apple-darwin.tar.gz": "a" * 64})
+
+    def test_rendered_formula_passes_ruby_syntax_check(self) -> None:
+        ruby_bin = shutil.which("ruby")
+        if ruby_bin is None:
+            self.skipTest("ruby not installed on PATH")
+        digest = "b" * 64
+        sums = "\n".join(f"{digest}  {name}" for name in brew.REQUIRED_ARCHIVES.values())
+        with tempfile.TemporaryDirectory() as tmp:
+            sum_path = Path(tmp) / "sha256.sum"
+            out_path = Path(tmp) / "Formula" / "agy-fast-rs.rb"
+            sum_path.write_text(sums + "\n", encoding="utf-8")
+            self.assertEqual(
+                brew.main(["--tag", "v0.3.0", "--checksums", str(sum_path), "--output", str(out_path)]),
+                0,
+            )
+            proc = subprocess.run([ruby_bin, "-c", str(out_path)], check=True, capture_output=True, text=True)
+            self.assertIn("Syntax OK", proc.stdout)
 
 
 if __name__ == "__main__":

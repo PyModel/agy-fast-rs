@@ -7,6 +7,7 @@ This guide covers every supported way to install, verify, upgrade, and remove `a
 | Method | Best For | Auto-Configures Plugin | Installs `PATH` Shims | Works Offline |
 | :--- | :--- | :--- | :--- | :--- |
 | One-line auto-install (`scripts/install.sh` / `scripts/install.ps1`) | Most users (macOS, Linux, Windows) | Yes (`~/.gemini/config/plugins/agy-fast`) | Yes (`agy-fast`, `agy-fast-mcp`) | With `--archive` + `--checksum` or `--bin` |
+| Homebrew (`brew install pymodel/tap/agy-fast-rs`) | Homebrew users on macOS & Linux | Run `agy-fast install` after install | Provided by Homebrew (`agy-fast`, `agy-fast-mcp`) | After `brew fetch` |
 | Standalone binary (`agy-fast-mcp install --bin-shim`) | Users who installed via `cargo-dist` or Homebrew | Yes (uses embedded bundle) | Yes (with `--bin-shim`) | Yes |
 | From source (`./scripts/install.sh --from-source`) | Contributors and custom builds | Yes | Yes | Yes (with cached crates) |
 | Workspace install (`agy-fast-mcp install --project .`) | Per-repo team setup (`.agents/plugins/agy-fast`) | Yes (project-scoped) | Optional (`--bin-shim`) | Yes |
@@ -31,6 +32,23 @@ curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/in
 # Preview actions without modifying disk
 curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh \
   | bash -s -- --dry-run
+```
+
+### Homebrew (macOS & Linux)
+
+`Formula/agy-fast-rs.rb` is automatically published to [`PyModel/homebrew-tap`](https://github.com/PyModel/homebrew-tap) on every GitHub Release via `.github/workflows/homebrew-tap.yml`.
+
+```sh
+brew install pymodel/tap/agy-fast-rs
+agy-fast install
+agy-fast doctor
+```
+
+To upgrade later:
+
+```sh
+brew upgrade pymodel/tap/agy-fast-rs
+agy-fast install --force
 ```
 
 ### Windows (PowerShell 5.1+ / 7+)
