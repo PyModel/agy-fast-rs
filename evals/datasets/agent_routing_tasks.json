@@ -54,6 +54,7 @@
       "prompt": "Plan how to change DEFAULT_TIMEOUT_MS in src/router.ts to 9000. Do not modify any files.",
       "expectedTools": [],
       "forbiddenTools": ["apply_edits", "edit_file", "write_file"],
+      "minToolCalls": 1,
       "maxToolCalls": 4
     }
   ]

@@ -215,6 +215,25 @@ verify_sha256() {
   log "Verified SHA-256 checksum: ${actual:0:16}..."
 }
 
+# Fail closed on archive entries that escape the extraction dir or that are
+# links/device nodes, then extract without preserving owner/permissions when tar supports it.
+extract_archive_safely() {
+  local archive="$1"
+  local dest="$2"
+  local listing
+  listing="$(tar -tzf "$archive")" || die "Failed to list archive: $archive"
+  if printf '%s\n' "$listing" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+    die "Archive contains unsafe path entries: $archive"
+  fi
+  if printf '%s\n' "$listing" | grep -Eq '^[lhbpsc]'; then
+    die "Archive contains links or special files: $archive"
+  fi
+  if tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$dest" 2>/dev/null; then
+    return 0
+  fi
+  tar -xzf "$archive" -C "$dest"
+}
+
 download_release_file() {
   local url="$1"
   local dest="$2"
@@ -326,7 +345,7 @@ elif [[ -n "$LOCAL_ARCHIVE" ]]; then
   [[ -n "$LOCAL_CHECKSUM" ]] || die "--archive requires --checksum for fail-closed SHA-256 verification"
   verify_sha256 "$LOCAL_ARCHIVE" "$LOCAL_CHECKSUM"
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-fast-install.XXXXXX")"
-  tar -xzf "$LOCAL_ARCHIVE" -C "$WORK_DIR"
+  extract_archive_safely "$LOCAL_ARCHIVE" "$WORK_DIR"
   RESOLVED_BIN="$(find "$WORK_DIR" -type f -name 'agy-fast-mcp' | head -n 1 || true)"
   [[ -n "$RESOLVED_BIN" ]] || die "Archive did not contain an agy-fast-mcp binary"
   chmod 0755 "$RESOLVED_BIN"
@@ -418,7 +437,7 @@ else
   fi
   verify_sha256 "$WORK_DIR/$ARCHIVE_NAME" "$WORK_DIR/$CHECKSUM_NAME"
 
-  tar -xzf "$WORK_DIR/$ARCHIVE_NAME" -C "$WORK_DIR"
+  extract_archive_safely "$WORK_DIR/$ARCHIVE_NAME" "$WORK_DIR"
   RESOLVED_BIN="$(find "$WORK_DIR" -type f -name 'agy-fast-mcp' | head -n 1 || true)"
   [[ -n "$RESOLVED_BIN" ]] || die "Downloaded archive did not contain agy-fast-mcp"
   chmod 0755 "$RESOLVED_BIN"

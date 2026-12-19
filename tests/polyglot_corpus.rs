@@ -1,0 +1,207 @@
+//! Polyglot corpus regression suite: one fused `batch_search` call must resolve
+//! TS/Node, Go, Python and Rust import/sibling/test graphs, and batched text
+//! queries must keep deterministic order.
+
+use std::fs;
+use std::path::Path;
+
+use agy_fast::tools::batch_search::run_batch_search;
+use serde_json::{Map, Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn write_file(root: &Path, rel: &str, body: &str) -> std::io::Result<()> {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, body)
+}
+
+fn object(value: Value) -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err("expected JSON object".into()),
+    }
+}
+
+fn seed_polyglot_workspace(root: &Path) -> std::io::Result<()> {
+    write_file(
+        root,
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@core/*":["ts/src/core/*"]}}}"#,
+    )?;
+    write_file(root, "package.json", r#"{"name":"poly"}"#)?;
+    write_file(root, "go.mod", "module acme.example/polyglot\n\ngo 1.24\n")?;
+    write_file(root, "pyproject.toml", "[project]\nname = 'poly'\n")?;
+    write_file(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/billing\"]\nresolver = \"2\"\n",
+    )?;
+
+    write_file(
+        root,
+        "ts/src/core/money.ts",
+        "export interface Money { readonly cents: number; }\nexport const addMoney = (a: Money, b: Money): Money => ({ cents: a.cents + b.cents });\n",
+    )?;
+    write_file(
+        root,
+        "ts/src/services/invoice.ts",
+        "import { addMoney, type Money } from '@core/money.js';\nexport const computeInvoiceTotal = (a: Money, b: Money): Money => addMoney(a, b);\n",
+    )?;
+    write_file(
+        root,
+        "ts/src/services/invoice.test.ts",
+        "import { computeInvoiceTotal } from './invoice.js';\nexport const ok = computeInvoiceTotal({ cents: 1 }, { cents: 2 });\n",
+    )?;
+
+    write_file(
+        root,
+        "go/pkg/tax/rate.go",
+        "package tax\n\nfunc RateFor(region string) float64 { return 0.08 }\n",
+    )?;
+    write_file(
+        root,
+        "go/pkg/ledger/entry.go",
+        "package ledger\n\nimport \"acme.example/polyglot/go/pkg/tax\"\n\ntype Entry struct { Amount float64 }\n\nfunc (e Entry) WithTax() float64 { return e.Amount * (1 + tax.RateFor(\"US\")) }\n",
+    )?;
+    write_file(
+        root,
+        "go/pkg/ledger/helper.go",
+        "package ledger\n\nfunc FormatEntry(e Entry) float64 { return e.Amount }\n",
+    )?;
+    write_file(
+        root,
+        "go/pkg/ledger/entry_test.go",
+        "package ledger\n\nfunc TestEntry() { _ = Entry{Amount: 10}.WithTax() }\n",
+    )?;
+
+    write_file(
+        root,
+        "src/billing/__init__.py",
+        "from .pricing import calc_price\n",
+    )?;
+    write_file(
+        root,
+        "src/billing/pricing.py",
+        "def calc_price(base: float, qty: int) -> float:\n    return base * qty\n",
+    )?;
+    write_file(
+        root,
+        "src/billing/checkout.py",
+        "from billing.pricing import calc_price\n\ndef run_checkout(base: float, qty: int) -> float:\n    return calc_price(base, qty)\n",
+    )?;
+    write_file(
+        root,
+        "tests/checkout_test.py",
+        "from billing.checkout import run_checkout\n\ndef test_checkout():\n    assert run_checkout(10.0, 2) == 20.0\n",
+    )?;
+
+    write_file(
+        root,
+        "crates/billing/Cargo.toml",
+        "[package]\nname = \"billing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    write_file(
+        root,
+        "crates/billing/src/tax.rs",
+        "pub fn tax_cents(cents: i64) -> i64 { cents / 10 }\n",
+    )?;
+    write_file(
+        root,
+        "crates/billing/src/engine.rs",
+        "use crate::tax::tax_cents;\n\npub fn total_cents<T: Into<i64>>(amount: T) -> i64 {\n    let base = amount.into();\n    base + tax_cents(base)\n}\n",
+    )?;
+    write_file(
+        root,
+        "crates/billing/src/lib.rs",
+        "pub mod engine;\npub mod tax;\n",
+    )?;
+    write_file(
+        root,
+        "crates/billing/tests/engine_integration.rs",
+        "#[test]\nfn engine_ok() { assert_eq!(billing::engine::total_cents(100), 110); }\n",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn related_resolves_imports_siblings_and_tests_across_four_languages() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    seed_polyglot_workspace(&root)?;
+    let cwd = root.to_string_lossy().into_owned();
+
+    let args = object(json!({
+        "cwd": cwd,
+        "queries": [
+            {"type": "related", "pattern": "ts/src/services/invoice.ts"},
+            {"type": "related", "pattern": "go/pkg/ledger/entry.go"},
+            {"type": "related", "pattern": "src/billing/checkout.py"},
+            {"type": "related", "pattern": "crates/billing/src/engine.rs"}
+        ]
+    }))?;
+    let res = run_batch_search(&args, Path::new(".")).await;
+    assert!(!res.is_error, "batch_search failed: {}", res.text);
+
+    for needle in [
+        "money.ts",
+        "invoice.test.ts",
+        "rate.go",
+        "helper.go",
+        "entry_test.go",
+        "pricing.py",
+        "checkout_test.py",
+        "tax.rs",
+        "engine_integration.rs",
+    ] {
+        assert!(
+            res.text.contains(needle),
+            "related output missing '{needle}':\n{}",
+            res.text
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn batched_text_queries_keep_deterministic_order() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(root.join("src"))?;
+    for idx in 0..8usize {
+        fs::write(
+            root.join(format!("src/mod_{idx}.ts")),
+            format!("export const token_{idx} = 'unique_token_{idx}';\n"),
+        )?;
+    }
+    let cwd = root.to_string_lossy().into_owned();
+    let queries: Vec<Value> = (0..8)
+        .map(|idx| json!({"type": "text", "pattern": format!("unique_token_{idx}"), "path": "src"}))
+        .collect();
+    let args = object(json!({"cwd": cwd, "queries": queries, "maxChars": 8800}))?;
+    let res = run_batch_search(&args, Path::new(".")).await;
+    assert!(!res.is_error, "batch_search failed: {}", res.text);
+
+    let mut last = 0usize;
+    for idx in 0..8usize {
+        let header = format!("## Query {}", idx + 1);
+        let Some(pos) = res.text.find(&header) else {
+            return Err(format!("missing {header} in order:\n{}", res.text).into());
+        };
+        assert!(
+            pos >= last,
+            "query headers out of order at {header}:\n{}",
+            res.text
+        );
+        last = pos;
+        assert!(
+            res.text.contains(&format!("mod_{idx}.ts")),
+            "query {} did not return mod_{idx}.ts:\n{}",
+            idx + 1,
+            res.text
+        );
+    }
+    Ok(())
+}

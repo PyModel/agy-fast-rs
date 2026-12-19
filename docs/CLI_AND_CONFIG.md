@@ -18,7 +18,7 @@
 | Subcommand | Description | Key Flags |
 | :--- | :--- | :--- |
 | `install` | Install or re-install the plugin from local checkout or embedded bundle | `--project [dir]`, `--target <dir>`, `--link`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--quiet` |
-| `update` | Check for newer releases (and apply updates on legacy installs; native pure-Rust installs apply updates via reinstall) | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
+| `update` | Check for newer releases and apply updates (native pure-Rust installs update in place) | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
 | `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
 | `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
 | `mcp-config` | Print a host-ready `mcp_config.json` snippet or host-agnostic routing rules | `--host mcp-only\|json\|generic\|antigravity`, `--tools <list>`, `--profile <preset>`, `--schema-compat standard\|minimal`, `--rules` |
@@ -41,15 +41,19 @@ agy-fast-mcp --cli --help
 
 # Outline files
 agy-fast-mcp --cli outline Cargo.toml src/main.rs
+agy-fast-mcp --cli outline --skeleton src/main.rs
 
-# Run batched search queries
+# Run batched search queries (a query-level "cwd" in batch_search JSON overrides the call cwd for that query)
 agy-fast-mcp --cli search --path src --text "normalize_lexical" --git "status --short"
+agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+"
 
 # Run concurrent checks with compact output
 agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test"
 
-# Apply edits from a JSON file or stdin
+# Apply edits from a JSON file, stdin, or base64 JSON
 agy-fast-mcp --cli edit --from-file edits.json
+agy-fast-mcp --cli edit --path src/main.rs --old "fn a()" --new "fn b()"
+agy-fast-mcp --cli edit --json-b64 eyJlZGl0cyI6W119
 agy-fast-mcp --cli edit --stdin <<'EOF'
 {"edits":[{"path":"example.txt","create":"hello\n"}]}
 EOF
