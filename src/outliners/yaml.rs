@@ -75,14 +75,49 @@ fn prev_char_is_ws(text: &str, idx: usize) -> bool {
         .is_some_and(is_js_whitespace)
 }
 
+fn find_yaml_mapping_colon(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if q == b'"' && b == b'\\' {
+                escape = true;
+            } else if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ' || n == b'\t') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn starts_yaml_block_scalar(line: &str) -> bool {
     let t = line.trim_start();
     if t.is_empty() || t.starts_with('#') {
         return false;
     }
-    let Some((_, value)) = t.split_once(':') else {
+    let Some(colon_idx) = find_yaml_mapping_colon(t) else {
         return false;
     };
+    let value = t.get(colon_idx + 1..).unwrap_or("");
     let mut v = value.trim();
     while let Some(rest) = v.strip_prefix(['&', '!']) {
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());

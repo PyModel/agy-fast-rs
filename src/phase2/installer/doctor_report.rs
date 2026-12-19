@@ -38,8 +38,13 @@ fn process_is_alive(pid: u32) -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn process_is_alive(pid: u32) -> Option<bool> {
+fn snapshot_windows_live_pids() -> Option<HashSet<u32>> {
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::agy_cli::{
+        ChildWaitOutcome, recv_pipe_bounded, spawn_pipe_reader, wait_child_with_timeout,
+    };
 
     let tasklist = std::env::var_os("SystemRoot")
         .map(|root| {
@@ -49,31 +54,81 @@ fn process_is_alive(pid: u32) -> Option<bool> {
         })
         .filter(|path| path.is_file())
         .unwrap_or_else(|| std::path::PathBuf::from("tasklist"));
-    let output = Command::new(tasklist)
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+    let mut child = Command::new(tasklist)
+        .args(["/NH", "/FO", "CSV"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+    let ChildWaitOutcome::Exited(status) =
+        wait_child_with_timeout(&mut child, Duration::from_secs(3))
+    else {
+        return None;
+    };
+    if !status.success() {
         return None;
     }
-    let pid_text = pid.to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(stdout.lines().any(|line| {
-        line.split(',')
+    let stdout_bytes = recv_pipe_bounded(
+        stdout_rx,
+        Instant::now() + Duration::from_millis(500),
+        "tasklist stdout",
+    )
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let mut pids = HashSet::new();
+    for line in stdout.lines() {
+        if let Some(pid) = line
+            .split(',')
             .nth(1)
-            .is_some_and(|field| field.trim().trim_matches('"') == pid_text.as_str())
-    }))
+            .and_then(|field| field.trim().trim_matches('"').parse::<u32>().ok())
+        {
+            pids.insert(pid);
+        }
+    }
+    Some(pids)
+}
+
+#[cfg(windows)]
+enum LivePidCache {
+    Unloaded,
+    Loaded(Option<HashSet<u32>>),
+}
+
+#[cfg(not(windows))]
+enum LivePidCache {
+    Unloaded,
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32, cached_pids: &mut LivePidCache) -> Option<bool> {
+    if let LivePidCache::Unloaded = cached_pids {
+        *cached_pids = LivePidCache::Loaded(snapshot_windows_live_pids());
+    }
+    match cached_pids {
+        LivePidCache::Loaded(Some(pids)) => Some(pids.contains(&pid)),
+        LivePidCache::Unloaded | LivePidCache::Loaded(None) => None,
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive_cached(pid: u32, _cached_pids: &mut LivePidCache) -> Option<bool> {
+    process_is_alive(pid)
+}
+
+#[cfg(windows)]
+fn process_is_alive_cached(pid: u32, cached_pids: &mut LivePidCache) -> Option<bool> {
+    process_is_alive(pid, cached_pids)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn process_is_alive(_pid: u32) -> Option<bool> {
+fn process_is_alive_cached(_pid: u32, _cached_pids: &mut LivePidCache) -> Option<bool> {
     None
 }
 
-fn staging_dir_is_active(pid: u32, created_ms: u64) -> bool {
-    if let Some(alive) = process_is_alive(pid) {
+fn staging_dir_is_active(pid: u32, created_ms: u64, cached_pids: &mut LivePidCache) -> bool {
+    if let Some(alive) = process_is_alive_cached(pid, cached_pids) {
         return alive;
     }
     let now_ms = u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX);
@@ -195,6 +250,7 @@ pub(crate) fn inspect_spill_cache_with_cached_config(
     }
 
     let mut seen_staging = HashSet::new();
+    let mut cached_live_pids = LivePidCache::Unloaded;
     for dir in [&updater_check.safe_dir, &primary_check.safe_dir]
         .into_iter()
         .flatten()
@@ -211,7 +267,7 @@ pub(crate) fn inspect_spill_cache_with_cached_config(
                 let pid = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
                 let created_ms = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok());
                 if let (Some(pid), Some(created_ms)) = (pid, created_ms)
-                    && staging_dir_is_active(pid, created_ms)
+                    && staging_dir_is_active(pid, created_ms, &mut cached_live_pids)
                 {
                     continue;
                 }

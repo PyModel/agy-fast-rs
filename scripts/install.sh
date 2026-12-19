@@ -220,12 +220,12 @@ verify_sha256() {
 extract_archive_safely() {
   local archive="$1"
   local dest="$2"
-  local listing
+  local listing types
   listing="$(tar -tzf "$archive")" || die "Failed to list archive: $archive"
   if printf '%s\n' "$listing" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
     die "Archive contains unsafe path entries: $archive"
   fi
-  types="$(tar -tvzf "$archive")" || die "Failed to inspect archive members: $archive"
+  types="$(LC_ALL=C tar -tvzf "$archive")" || die "Failed to inspect archive members: $archive"
   if printf '%s\n' "$types" | grep -Eq '^[^d-]'; then
     die "Archive contains links or special files: $archive"
   fi

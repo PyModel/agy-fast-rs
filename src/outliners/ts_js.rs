@@ -800,6 +800,7 @@ fn find_arrow_body_end(lines: &[String], arrow_line_idx: usize, col_after_arrow:
 fn class_method_has_body(
     lines: &[String],
     start_idx: usize,
+    start_col: usize,
     max_lookahead: usize,
 ) -> Option<(usize, usize)> {
     let mut seen_paren = false;
@@ -838,7 +839,11 @@ fn class_method_has_body(
         }
 
         let bytes = line.as_bytes();
-        let mut i = 0usize;
+        let mut i = if offset == 0 {
+            start_col.min(bytes.len())
+        } else {
+            0usize
+        };
         let mut quote: Option<u8> = None;
         let mut escape = false;
         let mut last_code_on_line: Option<char> = None;
@@ -1539,9 +1544,9 @@ pub fn extract_ts_js_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                                 });
                                 current_class_last_method_end = end_line;
                             } else {
-                                let probe_line = after_gen.map_or(i, |(ln, _)| ln);
+                                let (probe_line, probe_col) = after_gen.unwrap_or((i, 0));
                                 if let Some((body_line, body_col)) =
-                                    class_method_has_body(lines, probe_line, 10)
+                                    class_method_has_body(lines, probe_line, probe_col, 10)
                                 {
                                     let end_line = find_brace_block_end_from(
                                         lines,

@@ -217,6 +217,23 @@ async fn format_glob_walk_result(
     )
 }
 
+fn glob_matches_candidate(
+    matcher: &regex::Regex,
+    match_basename: bool,
+    full_rel: &str,
+    rel_from_root: &str,
+) -> bool {
+    if matcher.is_match(full_rel) || (rel_from_root != full_rel && matcher.is_match(rel_from_root))
+    {
+        return true;
+    }
+    if match_basename {
+        let base = full_rel.rsplit('/').next().unwrap_or(full_rel);
+        return matcher.is_match(base);
+    }
+    false
+}
+
 pub(crate) async fn run_glob_query(
     query: &SearchQuery,
     search_root: &Path,
@@ -252,8 +269,8 @@ pub(crate) async fn run_glob_query(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&rel);
-        let raw_match = matcher.is_match(&rel) || (match_basename && matcher.is_match(base));
-        if if is_negated { !raw_match } else { raw_match } {
+        let hit = glob_matches_candidate(&matcher, match_basename, &rel, base);
+        if if is_negated { !hit } else { hit } {
             return Ok(rel);
         }
         if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
@@ -302,12 +319,7 @@ pub(crate) async fn run_glob_query(
             } else {
                 format!("{rel_prefix}/{rel_posix}")
             };
-            let mut hit = matcher.is_match(&full_rel)
-                || (!rel_prefix.is_empty() && matcher.is_match(rel_posix));
-            if !hit && match_basename {
-                let base = full_rel.rsplit('/').next().unwrap_or(&full_rel);
-                hit = matcher.is_match(base);
-            }
+            let hit = glob_matches_candidate(&matcher, match_basename, &full_rel, rel_posix);
             if is_negated { !hit } else { hit }
         };
         let unignore = move |dir_name: &str, _rel: &str| -> bool {

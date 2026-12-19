@@ -2144,13 +2144,13 @@ fn find_local_imports_sync(
     if StdInstant::now() >= deadline {
         return (Vec::new(), false);
     }
-    let Ok(meta) = std::fs::metadata(target_abs) else {
+    let Some(canon_target) = std::fs::canonicalize(target_abs)
+        .ok()
+        .filter(|p| is_inside_dir(&ws.cwd, p))
+    else {
         return (Vec::new(), complete);
     };
-    if meta.len() > MAX_FILE_BYTES {
-        return (Vec::new(), complete);
-    }
-    let Ok(buf) = read_regular_file_nofollow_bounded(target_abs, MAX_FILE_BYTES, false) else {
+    let Ok(buf) = read_regular_file_nofollow_bounded(&canon_target, MAX_FILE_BYTES, false) else {
         return (Vec::new(), complete);
     };
     if is_likely_binary(&buf) {

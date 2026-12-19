@@ -768,6 +768,8 @@ fn scan_ts_return_type_braces(
         }
         i += next_char_len(line, i);
     }
+    // A trailing backslash escapes the line terminator itself, not the first char of the next line.
+    lex.escape = false;
     None
 }
 

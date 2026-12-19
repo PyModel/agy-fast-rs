@@ -233,6 +233,7 @@ fn dispatch_inner(args: &[String], parsed_json_mode: &mut Option<bool>) -> Resul
                 check_storage: true,
                 check_hygiene: true,
                 project_dir: opts.is_project.then(|| workspace_dir.clone()),
+                trusted_target_bin: None,
                 workspace_dir,
                 bin_shim_dir: opts.bin_shim_dir.clone(),
                 check_bin_shims: true,

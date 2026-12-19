@@ -808,7 +808,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
   --rules-profile default|compact
-                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
+                                Configure always-on rules/AGENTS.md preset (default ~3.9 KB; compact ~2.7 KB)
   --node-path auto|node|<path>  Pin executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart

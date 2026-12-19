@@ -11,7 +11,7 @@ use super::super::updater::{
 };
 use super::{
     DEFAULT_REPO_URL, InstallerOptions, agy_cli, bundle, config, doctor, install,
-    is_native_mcp_command, mcp_config, path_exists, rules, shims,
+    is_native_mcp_command, mcp_config, native_binary_path, path_exists, rules, shims,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 
@@ -342,15 +342,20 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                 );
             }
         }
+        let project_ws = if opts.is_project {
+            doctor::project_workspace_from_target(&resolved_dst)
+        } else {
+            None
+        };
         let doc_opts = doctor::DoctorOptions {
             check_isolated: sync_isolated,
             check_bin_shims: opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed_shims,
             skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
-            project_dir: if opts.is_project {
-                doctor::project_workspace_from_target(&resolved_dst)
-            } else {
-                None
-            },
+            workspace_dir: project_ws.clone().unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone())
+            }),
+            project_dir: project_ws,
+            trusted_target_bin: Some(native_binary_path(&resolved_dst)),
             bin_shim_dir: opts.bin_shim_dir.clone(),
             ..doctor::DoctorOptions::default()
         };

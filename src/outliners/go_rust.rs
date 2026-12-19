@@ -184,22 +184,18 @@ fn strip_go_line_comment(s: &str) -> &str {
     s
 }
 
-/// Strip Go line and block comments from one line, carrying block-comment depth across lines.
+/// Strip Go line and block comments from one line, carrying block-comment state across lines.
+/// Go block comments do not nest: the first `*/` always closes the comment.
 fn strip_go_comments_line(line: &str, block_depth: &mut usize) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if *block_depth > 0 {
-            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                *block_depth += 1;
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *block_depth = 0;
                 i += 2;
-            } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                *block_depth = block_depth.saturating_sub(1);
-                i += 2;
-                if *block_depth == 0 {
-                    out.push(' ');
-                }
+                out.push(' ');
             } else {
                 i += line
                     .get(i..)

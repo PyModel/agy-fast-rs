@@ -57,6 +57,9 @@ pub struct DoctorOptions {
     pub workspace_dir: PathBuf,
     /// Explicit project workspace scope, only set for project-local installs.
     pub project_dir: Option<PathBuf>,
+    /// Optional freshly installed/updated managed native binary path explicitly trusted by
+    /// `install`/`update` post-checks; must remain `None` in standalone read-only `doctor`.
+    pub trusted_target_bin: Option<PathBuf>,
     pub bin_shim_dir: String,
     pub check_bin_shims: bool,
     pub skip_bin_shims: bool,
@@ -73,6 +76,7 @@ impl Default for DoctorOptions {
             check_hygiene: false,
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             project_dir: None,
+            trusted_target_bin: None,
             bin_shim_dir: String::new(),
             check_bin_shims: false,
             skip_bin_shims: false,
@@ -214,10 +218,11 @@ fn is_project_local_plugin_dir(target_dir: &Path, project_dir: Option<&Path>) ->
 /// executable: the running doctor executable, an owned binary in an independently installed
 /// plugin directory, or a binary in a safe system bin directory. A project-controlled
 /// executable is never trusted merely because the checkout owner owns the file.
-pub(crate) fn is_trusted_native_mcp_executable(
+fn is_trusted_native_mcp_executable_with_allow(
     candidate: &Path,
     target_dir: &Path,
     project_dir: Option<&Path>,
+    trusted_target_bin: Option<&Path>,
 ) -> bool {
     if !is_native_mcp_command(&candidate.to_string_lossy()) || !is_executable_file(candidate) {
         return false;
@@ -233,6 +238,13 @@ pub(crate) fn is_trusted_native_mcp_executable(
     };
     if !meta.is_file() {
         return false;
+    }
+    if let Some(trusted) = trusted_target_bin
+        && let Ok(real_trusted) = fs::canonicalize(trusted)
+        && to_compare_path(&real_candidate) == to_compare_path(&real_trusted)
+        && is_owned_by_current_user(&meta)
+    {
+        return true;
     }
     if matches_running_executable(&real_candidate) {
         return true;
@@ -300,10 +312,11 @@ fn parse_direct_native_hook_executable(cmd_str: &str, target_dir: &Path) -> Opti
     matches_target_bin.then_some(cand)
 }
 
-pub(crate) fn is_trusted_native_hook_command(
+fn is_trusted_native_hook_command_with_allow(
     cmd_str: &str,
     target_dir: &Path,
     project_dir: Option<&Path>,
+    trusted_target_bin: Option<&Path>,
 ) -> bool {
     let trimmed = cmd_str.trim();
     if trimmed.is_empty() {
@@ -331,7 +344,7 @@ pub(crate) fn is_trusted_native_hook_command(
     let Some(cand) = parse_direct_native_hook_executable(trimmed, target_dir) else {
         return false;
     };
-    is_trusted_native_mcp_executable(&cand, target_dir, project_dir)
+    is_trusted_native_mcp_executable_with_allow(&cand, target_dir, project_dir, trusted_target_bin)
 }
 
 fn resolve_embedded_default_hook_executable(target_dir: &Path) -> Option<PathBuf> {
@@ -356,7 +369,8 @@ fn resolve_embedded_default_hook_executable(target_dir: &Path) -> Option<PathBuf
     None
 }
 
-pub(crate) fn run_doctor(
+/// Executes live `doctor` / `status` checks for a plugin installation directory.
+pub fn run_doctor(
     target_dir: &Path,
     quiet: bool,
     opts: &DoctorOptions,
@@ -588,10 +602,11 @@ pub(crate) fn run_doctor_with_agy_probe(
                 "Configured MCP executable not found or not executable: {}",
                 candidate.display()
             ))
-        } else if !is_trusted_native_mcp_executable(
+        } else if !is_trusted_native_mcp_executable_with_allow(
             &candidate,
             target_dir,
             opts.project_dir.as_deref(),
+            opts.trusted_target_bin.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
@@ -619,10 +634,11 @@ pub(crate) fn run_doctor_with_agy_probe(
             McpProbePlan::Error(format!(
                 "Configured MCP executable not found or not executable: {configured_mcp_cmd}"
             ))
-        } else if !is_trusted_native_mcp_executable(
+        } else if !is_trusted_native_mcp_executable_with_allow(
             &cmd_path,
             target_dir,
             opts.project_dir.as_deref(),
+            opts.trusted_target_bin.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{configured_mcp_cmd}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary."
@@ -639,7 +655,12 @@ pub(crate) fn run_doctor_with_agy_probe(
             }
         }
     } else if is_executable_file(&native_bin) {
-        if !is_trusted_native_mcp_executable(&native_bin, target_dir, opts.project_dir.as_deref()) {
+        if !is_trusted_native_mcp_executable_with_allow(
+            &native_bin,
+            target_dir,
+            opts.project_dir.as_deref(),
+            opts.trusted_target_bin.as_deref(),
+        ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP binary '{}' in read-only doctor.",
                 native_bin.display()
@@ -678,8 +699,13 @@ pub(crate) fn run_doctor_with_agy_probe(
         .and_then(Value::as_str);
     let pinned_hook_node = hook_cmd.and_then(mcp_config::extract_pinned_hook_node_path);
     let native_hook_exe = resolved_native_exe.or_else(|| {
-        is_trusted_native_mcp_executable(&native_bin, target_dir, opts.project_dir.as_deref())
-            .then_some(native_bin.clone())
+        is_trusted_native_mcp_executable_with_allow(
+            &native_bin,
+            target_dir,
+            opts.project_dir.as_deref(),
+            opts.trusted_target_bin.as_deref(),
+        )
+        .then_some(native_bin.clone())
     });
 
     let untrusted_hook_error = || {
@@ -700,10 +726,11 @@ pub(crate) fn run_doctor_with_agy_probe(
         if native_hook_exe.is_some() {
             if matches_installed_template {
                 if is_executable_file(&native_bin) {
-                    if is_trusted_native_mcp_executable(
+                    if is_trusted_native_mcp_executable_with_allow(
                         &native_bin,
                         target_dir,
                         opts.project_dir.as_deref(),
+                        opts.trusted_target_bin.as_deref(),
                     ) {
                         HookProbePlan::Executable(native_bin)
                     } else {
@@ -718,10 +745,11 @@ pub(crate) fn run_doctor_with_agy_probe(
             } else if matches_embedded_template {
                 match resolve_embedded_default_hook_executable(target_dir) {
                     Some(exe) => {
-                        if is_trusted_native_mcp_executable(
+                        if is_trusted_native_mcp_executable_with_allow(
                             &exe,
                             target_dir,
                             opts.project_dir.as_deref(),
+                            opts.trusted_target_bin.as_deref(),
                         ) {
                             HookProbePlan::Executable(exe)
                         } else {
@@ -733,17 +761,19 @@ pub(crate) fn run_doctor_with_agy_probe(
                         missing_node: String::new(),
                     },
                 }
-            } else if is_trusted_native_hook_command(
+            } else if is_trusted_native_hook_command_with_allow(
                 cmd_str,
                 target_dir,
                 opts.project_dir.as_deref(),
+                opts.trusted_target_bin.as_deref(),
             ) {
                 match parse_direct_native_hook_executable(trimmed_hook, target_dir) {
                     Some(exe)
-                        if is_trusted_native_mcp_executable(
+                        if is_trusted_native_mcp_executable_with_allow(
                             &exe,
                             target_dir,
                             opts.project_dir.as_deref(),
+                            opts.trusted_target_bin.as_deref(),
                         ) =>
                     {
                         HookProbePlan::Executable(exe)

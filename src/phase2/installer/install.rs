@@ -12,9 +12,9 @@ use serde_json::Value;
 pub use super::update_cmd::run_update;
 use super::{
     InstallerOptions, MAX_LOCAL_RULE_BYTES, OPTIONAL_DOC_FILES, PLUGIN_NAME, RUNTIME_FILES,
-    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config, now_epoch_ms,
-    path_exists, resolve_source_repo_root, rules, shims, to_compare_path,
-    tool_profile_tools_or_default,
+    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config,
+    native_binary_path, now_epoch_ms, path_exists, resolve_source_repo_root, rules, shims,
+    to_compare_path, tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{
     is_native_rust_plugin_install, random_hex_bytes, read_regular_file_nofollow_bounded,
@@ -819,17 +819,21 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let _ = config::persist_config_patch_from_opts(opts, true)?;
 
+    let project_ws = if opts.is_project {
+        doctor::project_workspace_from_target(&resolved_dst)
+    } else {
+        None
+    };
     let doc_opts = doctor::DoctorOptions {
         check_isolated: sync_isolated,
         allow_linked_isolated: opts.use_link,
         check_storage: false,
         check_hygiene: false,
-        workspace_dir: std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone()),
-        project_dir: if opts.is_project {
-            doctor::project_workspace_from_target(&resolved_dst)
-        } else {
-            None
-        },
+        workspace_dir: project_ws
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone())),
+        project_dir: project_ws,
+        trusted_target_bin: Some(native_binary_path(&resolved_dst)),
         bin_shim_dir: opts.bin_shim_dir.clone(),
         check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),

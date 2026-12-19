@@ -215,12 +215,73 @@ pub(crate) fn read_regular_file_nofollow_prefix(
     Ok(buf)
 }
 
+/// Reads a regular file (following symlinks) with a single non-blocking open (`O_NONBLOCK | O_CLOEXEC`
+/// on Unix) and a hard byte cap via `fstat` + `Read::take(max_bytes + 1)`.
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(Error::from)?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+
+    let cap_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(buf)
+}
+
 #[cfg(unix)]
 fn verify_and_chmod_dir_0700(path: &Path) -> bool {
     use rustix::fs::{Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
-        return false;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::ACCESS) => {
+            // Heal a user-owned non-symlink directory missing read permission (e.g., 0o300)
+            // then re-open with O_DIRECTORY | O_NOFOLLOW and verify ownership on the fd.
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() || !is_owned_by_current_user(&meta) {
+                return false;
+            }
+            if rustix::fs::chmod(path, Mode::RWXU).is_err() {
+                return false;
+            }
+            let Ok(reopened) = rustix::fs::open(path, flags, Mode::empty()) else {
+                return false;
+            };
+            reopened
+        }
+        Err(_) => return false,
     };
     let Ok(stat) = rustix::fs::fstat(&fd) else {
         return false;

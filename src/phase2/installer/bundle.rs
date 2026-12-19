@@ -366,13 +366,30 @@ impl RuntimeRollback {
                     Err(err) => failures.push(format!("{}: {err}", dst.display())),
                 },
                 RuntimeBackupEntry::RestoreFile { dst, backup } => {
-                    if let Some(parent) = dst.parent()
-                        && let Err(err) = fs::create_dir_all(parent)
-                    {
-                        failures.push(format!("{}: {err}", dst.display()));
-                        continue;
-                    }
-                    if let Err(err) = fs::copy(&backup, &dst) {
+                    let restore_res = (|| -> io::Result<()> {
+                        let parent = dst.parent().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "missing parent directory for restore target",
+                            )
+                        })?;
+                        fs::create_dir_all(parent)?;
+                        let mut tmp = tempfile::Builder::new()
+                            .prefix(".agy-fast-restore-")
+                            .tempfile_in(parent)?;
+                        let mut src = fs::File::open(&backup)?;
+                        io::copy(&mut src, tmp.as_file_mut())?;
+                        if let Ok(meta) = fs::metadata(&backup) {
+                            let _ = tmp.as_file().set_permissions(meta.permissions());
+                        }
+                        tmp.as_file().sync_all()?;
+                        if tmp.persist(&dst).is_err() {
+                            let _ = fs::remove_file(&dst);
+                            fs::copy(&backup, &dst)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = restore_res {
                         failures.push(format!(
                             "{} restore from {}: {err}",
                             dst.display(),
@@ -381,9 +398,9 @@ impl RuntimeRollback {
                     }
                 }
                 RuntimeBackupEntry::RestoreSymlink { dst, target } => {
-                    let _ = fs::remove_file(&dst);
                     #[cfg(unix)]
                     {
+                        let _ = fs::remove_file(&dst);
                         if let Some(parent) = dst.parent()
                             && let Err(err) = fs::create_dir_all(parent)
                         {
@@ -798,6 +815,27 @@ fn install_alias_symlink(bin_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+struct AliasBackupGuard {
+    restore: Option<AliasRestore>,
+}
+
+#[cfg(unix)]
+impl AliasBackupGuard {
+    fn take(&mut self) -> Option<AliasRestore> {
+        self.restore.take()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AliasBackupGuard {
+    fn drop(&mut self) {
+        if let Some(AliasRestore::File { backup, .. }) = self.restore.take() {
+            let _ = fs::remove_file(backup);
+        }
+    }
+}
+
 /// Swap the native binary atomically while keeping rollback state for the previous
 /// executable and Unix alias.
 pub(crate) fn swap_native_binary_with_backup(
@@ -827,7 +865,9 @@ pub(crate) fn swap_native_binary_with_backup(
         ));
     }
     #[cfg(unix)]
-    let alias_restore = prepare_alias_restore(&bin_dir)?;
+    let mut alias_guard = AliasBackupGuard {
+        restore: prepare_alias_restore(&bin_dir)?,
+    };
     let mut backup_bin: Option<PathBuf> = None;
     let mut created_bin = false;
     if to_compare_path(&src_bin) != to_compare_path(&dst_bin) {
@@ -897,12 +937,10 @@ pub(crate) fn swap_native_binary_with_backup(
         }
     }
     #[cfg(unix)]
-    if alias_restore.is_some()
+    if alias_guard.restore.is_some()
         && let Err(err) = install_alias_symlink(&bin_dir)
     {
-        if let Some(AliasRestore::File { backup, .. }) = &alias_restore {
-            let _ = fs::remove_file(backup);
-        }
+        drop(alias_guard);
         let guard = NativeBinaryRollback {
             dst_bin,
             backup_bin,
@@ -923,7 +961,7 @@ pub(crate) fn swap_native_binary_with_backup(
         dst_bin,
         backup_bin,
         created_bin,
-        alias_restore,
+        alias_restore: alias_guard.take(),
         committed: false,
     };
     #[cfg(not(unix))]

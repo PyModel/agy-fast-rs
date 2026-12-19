@@ -344,6 +344,124 @@ fn compact_sums_bun_skip_counts() {
     assert!(out.contains("3 skipped"), "bun skip count dropped: {out}");
 }
 
+#[test]
+fn go_block_comment_closes_at_first_terminator() {
+    let src = "package p\n\n/* glob pattern /* */\nfunc Visible() {}\n";
+    let syms = extract_symbols("f.go", src);
+    assert!(
+        syms.iter().any(|s| s.name == "Visible"),
+        "Go block comments must not nest: {syms:?}"
+    );
+}
+
+#[test]
+fn ts_multiline_generic_method_overload_does_not_mistake_constraint_for_body() {
+    let src = concat!(
+        "class Box {\n",
+        "  put<\n",
+        "    T extends { a: number }\n",
+        "  >(x: T): void;\n",
+        "  put(x: unknown) {\n",
+        "    return x;\n",
+        "  }\n",
+        "}\n",
+    );
+    let syms = extract_symbols("f.ts", src);
+    let puts: Vec<_> = syms.iter().filter(|s| s.name == "put").collect();
+    assert_eq!(puts.len(), 1, "expected only impl put, got {puts:?}");
+    assert_eq!(puts[0].start_line, 5);
+    assert_eq!(puts[0].end_line, 7);
+}
+
+#[test]
+fn yaml_quoted_key_with_colon_block_scalar_hides_inner_keys() {
+    let src = "\"http://example.com\": |\n  fake_key: 1\nreal_key: 2\n";
+    let syms = extract_symbols("f.yaml", src);
+    assert!(
+        !syms.iter().any(|s| s.name == "fake_key"),
+        "block scalar body under quoted key leaked: {syms:?}"
+    );
+    assert!(
+        syms.iter().any(|s| s.name == "real_key"),
+        "sibling key missing after quoted block scalar: {syms:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_trusts_explicit_upgraded_project_binary_only_when_allowed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path().join("repo");
+    let plugin = project.join(".agents/plugins/agy-fast");
+    std::fs::create_dir_all(plugin.join("bin"))?;
+    std::fs::create_dir_all(plugin.join("rules"))?;
+
+    // Copy real binary and append a harmless trailing byte so its bytes differ from current_exe(),
+    // simulating an upgraded release binary installed by an older `agy-fast` process.
+    let bin_dst = plugin.join("bin/agy-fast-mcp");
+    let mut bin_bytes = std::fs::read(BIN)?;
+    bin_bytes.push(0);
+    std::fs::write(&bin_dst, bin_bytes)?;
+    std::fs::set_permissions(&bin_dst, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.4.0"}"#,
+    )?;
+    std::fs::write(
+        plugin.join("mcp_config.json"),
+        format!(
+            r#"{{"mcpServers":{{"fast":{{"command":"{}","args":[]}}}}}}"#,
+            bin_dst.display()
+        ),
+    )?;
+    let hook_cmd =
+        agy_fast::phase2::installer::bundle::render_installed_native_hook_command(&plugin)?;
+    std::fs::write(
+        plugin.join("hooks.json"),
+        serde_json::json!({
+            "agy-fast-snapshot": {
+                "SessionStart": [{ "type": "command", "command": hook_cmd, "timeout": 5 }]
+            }
+        })
+        .to_string(),
+    )?;
+    std::fs::write(plugin.join("rules/AGENTS.md"), "# rules\n")?;
+
+    // Standalone read-only doctor (trusted_target_bin = None) must refuse the project-local binary.
+    let untrusted_opts = agy_fast::phase2::installer::doctor::DoctorOptions {
+        workspace_dir: project.clone(),
+        project_dir: Some(project.clone()),
+        trusted_target_bin: None,
+        skip_bin_shims: true,
+        ..agy_fast::phase2::installer::doctor::DoctorOptions::default()
+    };
+    let untrusted_res =
+        agy_fast::phase2::installer::doctor::run_doctor(&plugin, true, &untrusted_opts)?;
+    assert!(
+        !untrusted_res.ok,
+        "standalone doctor --project must reject an unverified project-local binary"
+    );
+
+    // Post-update doctor explicitly trusts the binary it just installed.
+    let trusted_opts = agy_fast::phase2::installer::doctor::DoctorOptions {
+        workspace_dir: project.clone(),
+        project_dir: Some(project),
+        trusted_target_bin: Some(bin_dst),
+        skip_bin_shims: true,
+        ..agy_fast::phase2::installer::doctor::DoctorOptions::default()
+    };
+    let trusted_res =
+        agy_fast::phase2::installer::doctor::run_doctor(&plugin, true, &trusted_opts)?;
+    assert!(
+        trusted_res.ok,
+        "post-update doctor must accept the binary it just installed: {:?}",
+        trusted_res.report
+    );
+    Ok(())
+}
+
 proptest! {
     #[cfg(unix)]
     #[test]

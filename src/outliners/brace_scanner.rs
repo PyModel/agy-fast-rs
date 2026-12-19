@@ -170,11 +170,15 @@ pub fn is_regex_start_context(line: &str, slash_idx: usize, line_start: usize) -
     if !is_keyword {
         return false;
     }
-    // Property names such as `obj.await / 2` are values, not keyword operators.
-    if let Some((dot_idx, '.')) = prev_non_ws(line, start, k)
-        && prev_non_ws(line, start, dot_idx).is_none_or(|(_, c)| c != '.')
-    {
-        return false;
+    // Property names such as `obj.await / 2` or `1..await / 2` are values, not keyword operators.
+    // Only reject spread `...await` (three dots) or treat single/numeric-float-property `.` as member access.
+    if let Some((dot_idx, '.')) = prev_non_ws(line, start, k) {
+        let is_spread = prev_non_ws(line, start, dot_idx).is_some_and(|(d2, c2)| {
+            c2 == '.' && prev_non_ws(line, start, d2).is_some_and(|(_, c3)| c3 == '.')
+        });
+        if !is_spread {
+            return false;
+        }
     }
     prev_non_ws(line, start, k).is_none_or(|(_, c)| c != '#')
 }
