@@ -301,6 +301,52 @@ fn oversized_symbol_falls_back_without_hiding_small_neighbor() -> TestResult {
 }
 
 #[tokio::test]
+async fn warm_search_tracks_external_writes_across_metadata_batches() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    for n in 0..521 {
+        fs::write(root.join(format!("{n:03}.txt")), "absent")?;
+    }
+    let red = json!({"type":"text","pattern":"redfox"});
+    let blue = json!({"type":"text","pattern":"blueox"});
+    let fused = args(json!({"queries":[red,blue]}));
+    let cold = run_batch_search(&fused, root).await;
+    assert!(
+        !cold.is_error && !cold.text.contains(".txt"),
+        "{}",
+        cold.text
+    );
+
+    for (path, value) in [
+        ("000.txt", "redfox"),
+        ("260.txt", "blueox"),
+        ("520.txt", "redfox"),
+    ] {
+        fs::write(root.join(path), value)?;
+    }
+    let warm = run_batch_search(&fused, root).await;
+    let hits: Vec<_> = warm
+        .text
+        .lines()
+        .filter(|line| line.contains(".txt"))
+        .collect();
+    assert_eq!(hits, ["000.txt", "520.txt", "260.txt"], "{}", warm.text);
+    fs::write(root.join("520.txt"), "blueox")?;
+    let single = run_batch_search(&args(json!({"queries":[blue]})), root).await;
+    assert_eq!(
+        single
+            .text
+            .lines()
+            .filter(|line| line.contains(".txt"))
+            .collect::<Vec<_>>(),
+        ["260.txt", "520.txt"],
+        "{}",
+        single.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn indexed_and_fused_search_follow_edits_and_ignore_precedence() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -340,6 +386,34 @@ async fn indexed_and_fused_search_follow_edits_and_ignore_precedence() -> TestRe
         changed.text.contains("excluded.txt") && !changed.text.contains("visible.txt"),
         "{}",
         changed.text
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_outline_batch_reloads_changed_files_and_reports_missing_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let request = args(json!({"outlines":["a.py","b.py","c.py"]}));
+    for path in ["a.py", "b.py", "c.py"] {
+        fs::write(root.join(path), "def original():\n    pass\n")?;
+    }
+    let initial = run_read_slices(&request, root);
+    assert_eq!(
+        initial.text.matches("original").count(),
+        3,
+        "{}",
+        initial.text
+    );
+    fs::write(root.join("b.py"), "def changed_name():\n    pass\n")?;
+    fs::remove_file(root.join("c.py"))?;
+    let mixed = run_read_slices(&request, root);
+    assert_eq!(mixed.text.matches("original").count(), 1, "{}", mixed.text);
+    assert!(mixed.text.contains("changed_name"), "{}", mixed.text);
+    assert!(
+        mixed.text.contains("c.py") && mixed.text.contains("ENOENT"),
+        "{}",
+        mixed.text
     );
     Ok(())
 }

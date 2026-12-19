@@ -1,4 +1,14 @@
-# Adopt the search, output and editing optimizations
+# Compare MCP performance with INK-Q/agy-fast
+
+Base: v0.6.0 (`8dd107d`). Reference: INK-Q/agy-fast `572a694` (0.4.0).
+
+- [x] Compare cold startup and interleaved MCP calls on identical offline fixtures. Check results before accepting timings.
+- [x] Reduce repeated search latency without skipping external change detection or changing the wire contract.
+- [x] Compare against both the reference and unmodified release. Report medians, p95, trade-offs and verification.
+
+On macOS arm64, both 60 and 120 rounds passed the result checks. Warm search median latency fell 42–52% against v0.6.0. The 120-round run measured 2.79/7.44 ms (median/p95) for one query and 2.62/5.30 ms for four. First search latency barely changed against v0.6.0. Tail latencies varied between runs. The verification artifact records both runs and all five tools. The workspace gate passed 151 Rust and 12 Python tests.
+
+## Adopt the search, output and editing optimizations
 
 Base: v0.5.0 (`9a560fb`). Keep one Rust crate, Rust 1.88, five MCP tools and the locked dependencies.
 

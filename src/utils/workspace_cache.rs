@@ -248,7 +248,7 @@ pub(crate) fn current_trigram_gen() -> u64 {
 /// Filesystem checks run outside the cache lock.
 pub(crate) async fn query_workspace_trigram_masks(
     root_dir: &Path,
-    rel_paths: &[&str],
+    rel_paths: &[String],
     query_trigrams: &[Option<&[u32]>],
 ) -> (Vec<Option<FileStamp>>, Vec<Option<Vec<bool>>>) {
     let persistent =
@@ -261,15 +261,14 @@ pub(crate) async fn query_workspace_trigram_masks(
         return (Vec::new(), vec![None; query_trigrams.len()]);
     }
     let resolved = resolve_path(&root_dir.to_string_lossy(), None);
-    let paths: Vec<_> = rel_paths.iter().map(|p| (*p).to_owned()).collect();
+    let paths = rel_paths.to_vec();
     let queries: Vec<_> = query_trigrams
         .iter()
         .map(|q| q.map(<[_]>::to_vec))
         .collect();
     tokio::task::spawn_blocking(move || {
-        let refs: Vec<_> = paths.iter().map(String::as_str).collect();
         let tris: Vec<_> = queries.iter().map(Option::as_deref).collect();
-        candidate_masks(&resolved, &refs, &tris)
+        candidate_masks(&resolved, &paths, &tris)
     })
     .await
     .unwrap_or_else(|_| (Vec::new(), vec![None; query_trigrams.len()]))
@@ -277,7 +276,7 @@ pub(crate) async fn query_workspace_trigram_masks(
 
 fn candidate_masks(
     resolved: &Path,
-    rel_paths: &[&str],
+    rel_paths: &[String],
     query_trigrams: &[Option<&[u32]>],
 ) -> (Vec<Option<FileStamp>>, Vec<Option<Vec<bool>>>) {
     let key = norm_cache_path(resolved);
@@ -305,9 +304,9 @@ fn candidate_masks(
             vec![None; query_trigrams.len()],
         );
     }
-    let stamps: Vec<_> = rel_paths
+    let mut stamps: Vec<_> = rel_paths
         .iter()
-        .map(|p| idx.stamps.get(*p).copied())
+        .map(|p| idx.stamps.get(p).copied())
         .collect();
     let mut masks: Vec<Option<Vec<bool>>> = query_trigrams
         .iter()
@@ -317,22 +316,47 @@ fn candidate_masks(
                 return None;
             }
             let candidates = idx.candidate_paths(tris);
-            Some(rel_paths.iter().map(|p| candidates.contains(*p)).collect())
+            Some(rel_paths.iter().map(|p| candidates.contains(p)).collect())
         })
         .collect();
     tcache.insert(key, (rdir, idx, inserted_at));
     drop(tcache);
-    let indexed_mask: Vec<_> = stamps
-        .into_iter()
-        .zip(rel_paths)
-        .map(|(stamp, path)| stamp.filter(|s| Some(*s) == FileStamp::read(&resolved.join(path))))
-        .collect();
+    validate_stamps(resolved, rel_paths, &mut stamps);
     for mask in masks.iter_mut().flatten() {
-        for (candidate, indexed) in mask.iter_mut().zip(&indexed_mask) {
+        for (candidate, indexed) in mask.iter_mut().zip(&stamps) {
             *candidate |= indexed.is_none();
         }
     }
-    (indexed_mask, masks)
+    (stamps, masks)
+}
+
+fn validate_stamps(root: &Path, paths: &[String], stamps: &mut [Option<FileStamp>]) {
+    let validate = |paths: &[String], stamps: &mut [Option<FileStamp>]| {
+        for (path, stamp) in paths.iter().zip(stamps) {
+            if stamp.is_some() && *stamp != FileStamp::read(&root.join(path)) {
+                *stamp = None;
+            }
+        }
+    };
+    // Bound metadata fan-out and keep small searches on the current blocking worker.
+    let workers = (paths.len() / 256).min(6);
+    if workers < 2 {
+        return validate(paths, stamps);
+    }
+    let size = paths.len().div_ceil(workers);
+    let result = std::thread::scope(|scope| {
+        let (first, rest) = paths.split_at(size);
+        let (local, others) = stamps.split_at_mut(size);
+        for (files, batch) in rest.chunks(size).zip(others.chunks_mut(size)) {
+            std::thread::Builder::new().spawn_scoped(scope, move || validate(files, batch))?;
+        }
+        validate(first, local);
+        std::io::Result::Ok(())
+    });
+    if result.is_err() {
+        // A worker could not start. No unchecked stamp can justify skipping a file.
+        validate(paths, stamps);
+    }
 }
 
 /// Records extracted trigrams for freshly read files into the workspace `TrigramIndex`

@@ -149,6 +149,56 @@ pub(crate) fn relative_file(base_cwd: &Path, file: &Path) -> String {
     }
 }
 
+struct ScanTarget {
+    walk_index: usize,
+    path: PathBuf,
+    relative: String,
+    display: String,
+}
+
+fn scan_targets(
+    files: Vec<String>,
+    masks: &[Option<Vec<bool>>],
+    root: &Path,
+    base: &Path,
+    prefix: Option<&str>,
+) -> Vec<ScanTarget> {
+    // Masks use walk order even after sorting the surviving files for display.
+    let mut targets: Vec<_> = files
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            masks.iter().any(|mask| {
+                mask.as_ref()
+                    .and_then(|m| m.get(*i))
+                    .copied()
+                    .unwrap_or(true)
+            })
+        })
+        .map(|(walk_index, relative)| {
+            let path = root.join(&relative);
+            let display = match prefix {
+                Some("") => relative.clone(),
+                Some(dir) => format!("{dir}/{relative}"),
+                None => relative_file(base, &path),
+            };
+            ScanTarget {
+                walk_index,
+                path,
+                relative,
+                display,
+            }
+        })
+        .collect();
+    targets.sort_by(|a, b| cmp_utf16(&a.display, &b.display));
+    targets
+}
+
+fn scan_batches<T>(files: Vec<T>, size: usize) -> impl ExactSizeIterator<Item = Vec<T>> {
+    let mut remaining = files.into_iter();
+    (0..remaining.len().div_ceil(size)).map(move |_| remaining.by_ref().take(size).collect())
+}
+
 pub(crate) fn resolve_file_type_globs(
     file_type: Option<&str>,
 ) -> Result<Option<Vec<String>>, String> {
