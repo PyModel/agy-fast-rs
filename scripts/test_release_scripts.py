@@ -156,7 +156,9 @@ class HomebrewFormulaTests(unittest.TestCase):
         parsed = brew.parse_checksums(sums)
         formula = brew.render_formula("v0.2.0", parsed)
         self.assertIn("class AgyFastRs < Formula", formula)
-        self.assertIn('version "0.2.0"', formula)
+        # Homebrew scans the version from the URL; `brew audit` rejects a repeat.
+        self.assertNotIn('  version "', formula)
+        self.assertIn("releases/download/v0.2.0/", formula)
         self.assertIn('bin.install "agy-fast-mcp"', formula)
         self.assertIn('bin.install_symlink "agy-fast-mcp" => "agy-fast"', formula)
         self.assertIn('shell_output("#{bin}/agy-fast --version")', formula)

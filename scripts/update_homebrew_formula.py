@@ -77,7 +77,6 @@ def render_formula(tag: str, checksums: dict[str, str], repo: str = "PyModel/agy
         "class AgyFastRs < Formula\n"
         '  desc "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity"\n'
         '  homepage "https://pymodel.github.io/agy-fast-rs/"\n'
-        f'  version "{version}"\n'
         '  license "MIT"\n'
         "\n"
         "  on_macos do\n"
