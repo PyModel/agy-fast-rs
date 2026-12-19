@@ -1202,34 +1202,29 @@ pub(crate) async fn run_content_search_in_process(
             });
         };
 
-    for _ in 0..workers {
+    let mut cap_reached = false;
+    let mut chunk_timed_out = false;
+    let mut dispatch_timed_out = false;
+
+    while !dispatch_timed_out && join_set.len() + ready_chunks.len() < workers {
         let Some((idx, batch)) = chunks_iter.next() else {
             break;
         };
         if Instant::now() >= call_deadline {
-            scan_timed_out = true;
-            truncated = true;
+            dispatch_timed_out = true;
             stop_flag.store(true, Ordering::Relaxed);
             break;
         }
         spawn_chunk(&mut join_set, idx, batch);
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        let (chunk_idx, chunk_timed_out, batch_results) =
+    'collect: while let Some(joined) = join_set.join_next().await {
+        let (chunk_idx, this_chunk_timed_out, batch_results) =
             joined.map_err(|e| format!("content scan batch failed: {e}"))?;
-        ready_chunks.insert(chunk_idx, (chunk_timed_out, batch_results));
+        ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
 
         while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
             next_chunk_idx += 1;
-            if truncated {
-                continue;
-            }
-            if timed_out {
-                scan_timed_out = true;
-                truncated = true;
-                stop_flag.store(true, Ordering::Relaxed);
-            }
             for res in batch_results {
                 let item = match res {
                     Ok(Some(v)) => v,
@@ -1243,7 +1238,7 @@ pub(crate) async fn run_content_search_in_process(
                 };
                 if summary {
                     if files.len() == max_results {
-                        truncated = true;
+                        cap_reached = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -1275,7 +1270,7 @@ pub(crate) async fn run_content_search_in_process(
                         ));
                         total_matches += kept.len();
                     }
-                    truncated = true;
+                    cap_reached = true;
                     stop_flag.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -1288,17 +1283,36 @@ pub(crate) async fn run_content_search_in_process(
                     item.encoding,
                 ));
             }
-        }
-
-        if !truncated && let Some((idx, batch)) = chunks_iter.next() {
-            if Instant::now() >= call_deadline {
-                scan_timed_out = true;
-                truncated = true;
+            if cap_reached {
+                join_set.abort_all();
+                break 'collect;
+            }
+            if timed_out {
+                chunk_timed_out = true;
                 stop_flag.store(true, Ordering::Relaxed);
-            } else {
-                spawn_chunk(&mut join_set, idx, batch);
+                join_set.abort_all();
+                break 'collect;
             }
         }
+
+        while !dispatch_timed_out && join_set.len() + ready_chunks.len() < workers {
+            let Some((idx, batch)) = chunks_iter.next() else {
+                break;
+            };
+            if Instant::now() >= call_deadline {
+                dispatch_timed_out = true;
+                stop_flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            spawn_chunk(&mut join_set, idx, batch);
+        }
+    }
+
+    if cap_reached {
+        truncated = true;
+    } else if chunk_timed_out || dispatch_timed_out {
+        scan_timed_out = true;
+        truncated = true;
     }
 
     Ok(ContentSearchResult {

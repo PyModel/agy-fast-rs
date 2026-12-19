@@ -275,8 +275,7 @@ async fn scenario_2_large_outlines_and_utf8(
     let mut ts_src = String::new();
     let mut py_src = String::new();
     let mut rs_src = String::new();
-    let mut ruby_src = String::from("module StressMod\n  class Worker\n");
-    let mut php_src = String::from("<?php\nnamespace App\\Stress;\nclass Worker {\n");
+    let mut go_src = String::from("package stress\n\ntype Worker struct{}\n\n");
     let funcs = (lines_per_file / 10).max(20);
     for i in 0..funcs {
         let _ = writeln!(
@@ -288,21 +287,17 @@ async fn scenario_2_large_outlines_and_utf8(
             "def py_fn_{i}(x: int) -> int:\n    return x + {i}\n"
         );
         let _ = writeln!(rs_src, "pub fn rs_fn_{i}(x: usize) -> usize {{ x + {i} }}");
-        let _ = writeln!(ruby_src, "    def rb_fn_{i}(x)\n      x + {i}\n    end");
         let _ = writeln!(
-            php_src,
-            "    public function php_fn_{i}($x) {{ return $x + {i}; }}"
+            go_src,
+            "func (w *Worker) GoFn{i}(x int) int {{ return x + {i} }}"
         );
     }
-    ruby_src.push_str("  end\nend\n");
-    php_src.push_str("}\n");
     let _ = writeln!(ts_src, "// CJK & emoji boundary: 测试 🚀 日本語");
 
     fs::write(dir.join("big.ts"), ts_src).map_err(|e| format!("s2 write ts: {e}"))?;
     fs::write(dir.join("big.py"), py_src).map_err(|e| format!("s2 write py: {e}"))?;
     fs::write(dir.join("big.rs"), rs_src).map_err(|e| format!("s2 write rs: {e}"))?;
-    fs::write(dir.join("big.rb"), ruby_src).map_err(|e| format!("s2 write rb: {e}"))?;
-    fs::write(dir.join("big.php"), php_src).map_err(|e| format!("s2 write php: {e}"))?;
+    fs::write(dir.join("big.go"), go_src).map_err(|e| format!("s2 write go: {e}"))?;
 
     let start = Instant::now();
     let cwd = dir.to_string_lossy().into_owned();
@@ -317,7 +312,7 @@ async fn scenario_2_large_outlines_and_utf8(
                     "name": "quick_outline",
                     "arguments": {
                         "cwd": cwd,
-                        "paths": ["big.ts", "big.py", "big.rs", "big.rb", "big.php"],
+                        "paths": ["big.ts", "big.go", "big.rs", "big.py"],
                         "mode": "skeleton"
                     }
                 }
@@ -330,7 +325,7 @@ async fn scenario_2_large_outlines_and_utf8(
                     "name": "read_slices",
                     "arguments": {
                         "cwd": cwd,
-                        "symbols": ["big.rb::StressMod::Worker.rb_fn_0", "big.php::Worker.php_fn_0"]
+                        "symbols": ["big.go::Worker.GoFn0", "big.rs::rs_fn_0", "big.ts::fn_0"]
                     }
                 }
             }),
@@ -338,17 +333,19 @@ async fn scenario_2_large_outlines_and_utf8(
     )
     .await?;
     let elapsed = elapsed_ms_u64(start);
-    let ok2 = response_text_for_id(&resps, 2)
-        .is_some_and(|(t, e)| !e && t.contains("big.rb") && t.contains("big.php"));
-    let ok3 = response_text_for_id(&resps, 3)
-        .is_some_and(|(t, e)| !e && t.contains("rb_fn_0") && t.contains("php_fn_0"));
+    let ok2 = response_text_for_id(&resps, 2).is_some_and(|(t, e)| {
+        !e && t.contains("big.go") && t.contains("big.rs") && t.contains("big.ts")
+    });
+    let ok3 = response_text_for_id(&resps, 3).is_some_and(|(t, e)| {
+        !e && t.contains("GoFn0") && t.contains("rs_fn_0") && t.contains("fn_0")
+    });
     Ok(StressScenarioResult {
         id: 2,
         name: "Large multi-language outlines & UTF-8 slices".to_owned(),
         passed: ok2 && ok3,
         elapsed_ms: elapsed,
         detail: format!(
-            "5 languages ({funcs} fns each) skeleton + Ruby/PHP symbol slices in {elapsed}ms"
+            "4 languages ({funcs} fns each) skeleton + Go/Rust/TS symbol slices in {elapsed}ms"
         ),
     })
 }
@@ -375,21 +372,29 @@ async fn scenario_3_batch_apply_edits(
 
     let start = Instant::now();
     let cwd = dir.to_string_lossy().into_owned();
-    let resps = call_mcp_ndjson(
+    // 1. Atomic batch apply with literal `$&` safety (await completion before rollback probe).
+    let resps4 = call_mcp_ndjson(
         server,
-        &[
-            // Atomic batch apply with literal `$&` safety.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {
-                    "name": "apply_edits",
-                    "arguments": { "cwd": cwd, "edits": edits }
-                }
-            }),
-            // Atomic rollback check when second file fails.
-            json!({
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": { "cwd": cwd, "edits": edits }
+            }
+        })],
+    )
+    .await?;
+    let ok4 = response_text_for_id(&resps4, 4).is_some_and(|(_, e)| !e);
+    let applied_file0 = fs::read_to_string(dir.join("file_00.txt")).unwrap_or_default();
+    let first_applied = ok4 && applied_file0.contains("NEW_$&_0");
+
+    // 2. Atomic rollback check: first target matches, second file fails.
+    let ok5 = if first_applied {
+        let resps5 = call_mcp_ndjson(
+            server,
+            &[json!({
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
@@ -403,19 +408,21 @@ async fn scenario_3_batch_apply_edits(
                         ]
                     }
                 }
-            }),
-        ],
-    )
-    .await?;
+            })],
+        )
+        .await?;
+        response_text_for_id(&resps5, 5)
+            .is_some_and(|(t, e)| e && t.contains("file_01.txt") && !t.contains("file_00.txt"))
+    } else {
+        false
+    };
     let elapsed = elapsed_ms_u64(start);
-    let ok4 = response_text_for_id(&resps, 4).is_some_and(|(_, e)| !e);
-    let ok5 = response_text_for_id(&resps, 5).is_some_and(|(_, e)| e);
     let file0 = fs::read_to_string(dir.join("file_00.txt")).unwrap_or_default();
     let preserved = file0.contains("NEW_$&_0") && !file0.contains("SHOULD_ROLLBACK");
     Ok(StressScenarioResult {
         id: 3,
         name: "Atomic batch apply_edits & rollback".to_owned(),
-        passed: ok4 && ok5 && preserved,
+        passed: first_applied && ok5 && preserved,
         elapsed_ms: elapsed,
         detail: format!("{count} atomic writes + literal $& safety + rollback in {elapsed}ms"),
     })
@@ -451,8 +458,14 @@ async fn scenario_4_concurrent_run_checks(
     )
     .await?;
     let elapsed = elapsed_ms_u64(start);
-    let ok = response_text_for_id(&resps, 6)
-        .is_some_and(|(t, e)| !e && t.contains("check-0") && t.contains("check-3"));
+    let ok = response_text_for_id(&resps, 6).is_some_and(|(t, e)| {
+        !e && !t.contains("[FAIL")
+            && !t.contains("FAIL (")
+            && !t.contains("[TIMEOUT")
+            && t.matches("- [PASS ").count() == 4
+            && (0..4)
+                .all(|i| t.contains(&format!("check-{i}")) && t.contains(&format!("check-{i}-ok")))
+    });
     Ok(StressScenarioResult {
         id: 4,
         name: "Concurrent run_checks compaction".to_owned(),

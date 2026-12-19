@@ -8,7 +8,6 @@ pub mod gdscript;
 pub mod go_rust;
 pub mod markup_sfc;
 pub mod python;
-pub mod ruby_php;
 pub mod skeleton;
 pub mod sql;
 pub mod ts_js;
@@ -26,7 +25,6 @@ use markup_sfc::{
     extract_astro_symbols, extract_css_symbols, extract_html_symbols, extract_sfc_symbols,
 };
 use python::extract_python_symbols;
-use ruby_php::{extract_php_symbols, extract_ruby_symbols};
 use sql::extract_sql_symbols;
 use ts_js::extract_ts_js_symbols;
 use yaml::{extract_json_yaml_symbols, extract_markdown_symbols};
@@ -98,8 +96,6 @@ pub fn extract_symbols_from_lines(file_path: &str, lines: &[String]) -> Vec<Symb
         ".astro" => extract_astro_symbols(lines),
         ".css" | ".scss" | ".less" | ".pcss" => extract_css_symbols(lines),
         ".py" | ".pyi" => extract_python_symbols(lines),
-        ".rb" | ".rake" | ".gemspec" => extract_ruby_symbols(lines),
-        ".php" | ".phtml" => extract_php_symbols(lines),
         ".gd" => extract_gdscript_symbols(lines),
         ".go" => extract_go_symbols(lines),
         ".rs" => extract_rust_symbols(lines),

@@ -1272,6 +1272,9 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     let Some(window_opts) = finalize_time_window(&window_state, now_ms) else {
         return 1;
     };
+    if !explicit_targets.is_empty() && !assert_paths_exist(&explicit_targets) {
+        return 1;
+    }
     let mut targets = explicit_targets;
     if use_local || targets.is_empty() {
         targets.extend(

@@ -2,8 +2,8 @@
 //! - Multi-core parallel `batch_search` deterministic ordering & `maxResults` truncation
 //! - MCP tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
 //!   and `notifications/progress` when `_meta.progressToken` is supplied
-//! - Ruby (`.rb`) and PHP (`.php`) symbol outliners
-//! - Native pure-Rust `benchmark stress --scale=quick`, `benchmark suggest`, and `doctor --tune`
+//! - Go, Rust, and TypeScript symbol outliners
+//! - Native pure-Rust `benchmark stress --scale=quick`, `benchmark suggest`, `doctor --tune`, and Windows ARM64 archive candidates
 
 use std::fs;
 use std::process::Command;
@@ -209,6 +209,11 @@ async fn mcp_tools_list_annotations_and_progress_notifications() -> TestResult {
                     Some(true),
                     "{name} should be destructiveHint=true"
                 );
+                assert_eq!(
+                    ann.get("openWorldHint").and_then(Value::as_bool),
+                    Some(true),
+                    "{name} should be openWorldHint=true"
+                );
             }
             other => return Err(format!("unexpected tool {other}").into()),
         }
@@ -239,135 +244,79 @@ async fn mcp_tools_list_annotations_and_progress_notifications() -> TestResult {
 }
 
 #[test]
-fn outliners_extract_ruby_and_php_symbols() -> TestResult {
-    let ruby_src = "\
-MAX_RETRIES = 3
+fn outliners_extract_go_rust_and_typescript_symbols() -> TestResult {
+    let go_src = "\
+package billing
 
-module Billing
-  class Invoice
-    class << self
-      def factory
-        new
-      end
-    end
-
-    def self.build(id)
-      new(id)
-    end
-
-    def greet(name = \"world\")
-      \"hi #{name}\"
-    end
-
-    def quick(x = 1) = x + 1
-
-    def total(tax)
-      if tax > 0
-        100 + tax
-      end
-    end
-  end
-end
-";
-    let rb_syms = extract_symbols("app/billing.rb", ruby_src);
-    let rb_names: Vec<(&str, &str)> = rb_syms
-        .iter()
-        .map(|s| (s.kind.as_str(), s.name.as_str()))
-        .collect();
-    assert!(rb_names.contains(&("const", "MAX_RETRIES")), "{rb_names:?}");
-    assert!(rb_names.contains(&("module", "Billing")), "{rb_names:?}");
-    assert!(
-        rb_names.contains(&("class", "Billing::Invoice")),
-        "{rb_names:?}"
-    );
-    assert!(
-        rb_names.contains(&("method", "Billing::Invoice.self.build")),
-        "{rb_names:?}"
-    );
-    assert!(
-        rb_names.contains(&("method", "Billing::Invoice.greet")),
-        "{rb_names:?}"
-    );
-    assert!(
-        rb_names.contains(&("method", "Billing::Invoice.quick")),
-        "{rb_names:?}"
-    );
-    assert!(
-        rb_names.contains(&("method", "Billing::Invoice.total")),
-        "{rb_names:?}"
-    );
-    let greet_sym = rb_syms
-        .iter()
-        .find(|s| s.name == "Billing::Invoice.greet")
-        .ok_or("missing greet symbol")?;
-    assert!(
-        greet_sym.start_line < greet_sym.end_line,
-        "multi-line method with default arg must span to its end line: {greet_sym:?}"
-    );
-    let quick_sym = rb_syms
-        .iter()
-        .find(|s| s.name == "Billing::Invoice.quick")
-        .ok_or("missing quick symbol")?;
-    assert_eq!(
-        quick_sym.start_line, quick_sym.end_line,
-        "endless method with default arg must stay single-line: {quick_sym:?}"
-    );
-    let invoice_sym = rb_syms
-        .iter()
-        .find(|s| s.name == "Billing::Invoice")
-        .ok_or("missing invoice class")?;
-    assert_eq!(
-        invoice_sym.end_line, 26,
-        "class end_line must not be truncated by class << self or default-arg methods: {invoice_sym:?}"
-    );
-
-    let php_src = "\
-<?php
-namespace App\\Billing;
-
-interface Payable {
-    public function amount(): int;
+type Payable interface {
+    Amount() int
 }
 
-trait Auditable {
-    protected function audit(): void {
+type Invoice struct {
+    Total int
+}
+
+func (i *Invoice) Amount() int {
+    return i.Total
+}
+
+func NewInvoice(total int) *Invoice {
+    return &Invoice{Total: total}
+}
+";
+    let go_syms = extract_symbols("pkg/billing.go", go_src);
+    let go_names: Vec<&str> = go_syms.iter().map(|s| s.name.as_str()).collect();
+    assert!(go_names.contains(&"Payable"), "{go_names:?}");
+    assert!(go_names.contains(&"Invoice"), "{go_names:?}");
+    assert!(go_names.contains(&"Invoice.Amount"), "{go_names:?}");
+    assert!(go_names.contains(&"NewInvoice"), "{go_names:?}");
+
+    let rs_src = "\
+pub enum Status {
+    Open,
+    Closed,
+}
+
+pub struct Invoice {
+    pub total: u64,
+}
+
+impl Invoice {
+    pub fn amount(&self) -> u64 {
+        self.total
     }
 }
 
-enum Status {
-    case Open;
-}
-
-final class Invoice implements Payable {
-    public function amount(): int {
-        return 42;
-    }
-}
-
-function helper_fn(): void {
+pub fn build_invoice(total: u64) -> Invoice {
+    Invoice { total }
 }
 ";
-    let php_syms = extract_symbols("src/Invoice.php", php_src);
-    let php_names: Vec<(&str, &str)> = php_syms
-        .iter()
-        .map(|s| (s.kind.as_str(), s.name.as_str()))
-        .collect();
-    assert!(
-        php_names.contains(&("namespace", "App\\Billing")),
-        "{php_names:?}"
-    );
-    assert!(
-        php_names.contains(&("interface", "Payable")),
-        "{php_names:?}"
-    );
-    assert!(php_names.contains(&("trait", "Auditable")), "{php_names:?}");
-    assert!(php_names.contains(&("enum", "Status")), "{php_names:?}");
-    assert!(php_names.contains(&("class", "Invoice")), "{php_names:?}");
-    assert!(
-        php_names.contains(&("method", "Invoice.amount")),
-        "{php_names:?}"
-    );
-    assert!(php_names.contains(&("fn", "helper_fn")), "{php_names:?}");
+    let rs_syms = extract_symbols("src/billing.rs", rs_src);
+    let rs_names: Vec<&str> = rs_syms.iter().map(|s| s.name.as_str()).collect();
+    assert!(rs_names.contains(&"Status"), "{rs_names:?}");
+    assert!(rs_names.contains(&"Invoice"), "{rs_names:?}");
+    assert!(rs_names.contains(&"build_invoice"), "{rs_names:?}");
+
+    let ts_src = "\
+export interface Payable {
+  amount(): number;
+}
+
+export class Invoice implements Payable {
+  amount(): number {
+    return 42;
+  }
+}
+
+export function helperFn(n: number): number {
+  return n + 1;
+}
+";
+    let ts_syms = extract_symbols("src/invoice.ts", ts_src);
+    let ts_names: Vec<&str> = ts_syms.iter().map(|s| s.name.as_str()).collect();
+    assert!(ts_names.contains(&"Payable"), "{ts_names:?}");
+    assert!(ts_names.contains(&"Invoice"), "{ts_names:?}");
+    assert!(ts_names.contains(&"helperFn"), "{ts_names:?}");
     Ok(())
 }
 
@@ -393,9 +342,10 @@ fn benchmark_stress_quick_and_suggest_work_offline() -> TestResult {
         Some(7)
     );
 
-    // 2. Suggest advisor against synthetic doctor report JSON.
+    // 2. Suggest advisor against synthetic doctor report JSON (including quoted targetDir).
     let synthetic_doctor = json!({
-        "toolLoading": { "acpEagerRisk": true, "mismatch": false },
+        "targetDir": "/tmp/custom \"quoted\" dir",
+        "toolLoading": { "acpEagerRisk": true, "mismatch": true },
         "toolProfile": { "mismatch": false },
         "hostHygiene": {
             "oversizedRules": [{ "label": "AGENTS.md", "bytes": 26000, "truncatedBytes": 2000 }],
@@ -407,11 +357,29 @@ fn benchmark_stress_quick_and_suggest_work_offline() -> TestResult {
     let recs = generate_tuning_recommendations(None, Some(&synthetic_doctor));
     let ids: Vec<&str> = recs.iter().map(|r| r.id.as_str()).collect();
     assert!(ids.contains(&"acp-tool-loading-lazy"), "{ids:?}");
+    assert!(ids.contains(&"sync-tool-config"), "{ids:?}");
     assert!(ids.contains(&"compact-rules-profile"), "{ids:?}");
     assert!(ids.contains(&"enable-spill-cache"), "{ids:?}");
+    for rec in &recs {
+        assert!(
+            rec.command
+                .contains("--target \"/tmp/custom \\\"quoted\\\" dir\""),
+            "expected safely quoted --target in command: {}",
+            rec.command
+        );
+    }
 
-    // 3. CLI `benchmark suggest` on an empty temp transcript dir exits 0 cleanly.
+    // 3. CLI `benchmark suggest` rejects explicit nonexistent paths and succeeds on empty dir.
     let tmp = TempDir::new()?;
+    let missing_path = tmp.path().join("does-not-exist-transcript");
+    let missing_out = Command::new(BIN)
+        .args(["benchmark", "suggest", &missing_path.to_string_lossy()])
+        .output()?;
+    assert!(
+        !missing_out.status.success(),
+        "benchmark suggest must reject explicit nonexistent path"
+    );
+
     let suggest_out = Command::new(BIN)
         .args([
             "benchmark",
@@ -427,5 +395,14 @@ fn benchmark_stress_quick_and_suggest_work_offline() -> TestResult {
     );
     let suggest_json: Value = serde_json::from_slice(&suggest_out.stdout)?;
     assert!(suggest_json.get("recommendations").is_some());
+
+    // 4. Windows ARM64 native updater candidate parity with Prism x86_64 fallback.
+    assert_eq!(
+        agy_fast::phase2::native_update::candidate_release_archive_names_for("windows", "aarch64"),
+        vec![
+            "agy-fast-rs-aarch64-pc-windows-msvc.zip",
+            "agy-fast-rs-x86_64-pc-windows-msvc.zip",
+        ]
+    );
     Ok(())
 }

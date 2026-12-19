@@ -488,7 +488,7 @@ fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> McpToolDefi
             read_only_hint: Some(false),
             destructive_hint: Some(true),
             idempotent_hint: Some(false),
-            open_world_hint: Some(false),
+            open_world_hint: Some(true),
         }),
         meta: None,
     }

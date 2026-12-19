@@ -21,6 +21,45 @@ pub struct TuningRecommendation {
     pub rationale: String,
 }
 
+fn format_target_flag(report: &Value) -> String {
+    let Some(target) = report
+        .get("targetDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let escaped = if cfg!(windows) {
+        let mut out = String::with_capacity(target.len());
+        let mut backslashes = 0usize;
+        for ch in target.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out
+    } else {
+        crate::phase2::installer::escape_posix_double_quoted(target)
+    };
+    format!(" --target \"{escaped}\"")
+}
+
 /// Generate concrete local configuration and routing recommendations from
 /// optional transcript [`BenchmarkMetrics`] and optional `doctor` JSON report.
 #[must_use]
@@ -65,6 +104,7 @@ pub fn generate_tuning_recommendations(
     }
 
     if let Some(report) = doctor_report {
+        let target_flag = format_target_flag(report);
         if report
             .pointer("/toolLoading/acpEagerRisk")
             .and_then(Value::as_bool)
@@ -74,7 +114,7 @@ pub fn generate_tuning_recommendations(
                 id: "acp-tool-loading-lazy".to_owned(),
                 severity: "warn".to_owned(),
                 evidence: "ACP/Desktop profile has eager tool loading risk.".to_owned(),
-                command: "agy-fast config --tool-loading lazy".to_owned(),
+                command: format!("agy-fast config --tool-loading lazy{target_flag}"),
                 rationale: "Switch to lazy tool loading to avoid upfront schema bloat in isolated ACP profiles.".to_owned(),
             });
         }
@@ -93,7 +133,7 @@ pub fn generate_tuning_recommendations(
                 severity: "warn".to_owned(),
                 evidence: "Saved toolLoading/toolProfile differs from installed mcp_config.json."
                     .to_owned(),
-                command: "agy-fast install --force".to_owned(),
+                command: format!("agy-fast install --force{target_flag}"),
                 rationale: "Re-sync installed mcp_config.json with saved preferences.".to_owned(),
             });
         }
@@ -110,7 +150,7 @@ pub fn generate_tuning_recommendations(
                     "{} workspace/global rule file(s) exceed Antigravity's 24,000 B truncation cap.",
                     oversized.len()
                 ),
-                command: "agy-fast config --rules-profile compact".to_owned(),
+                command: format!("agy-fast config --rules-profile compact{target_flag}"),
                 rationale: "Use the compact plugin rules profile and trim oversized workspace rules to avoid silent truncation.".to_owned(),
             });
         }
@@ -127,7 +167,7 @@ pub fn generate_tuning_recommendations(
                     "{} stale MCP schema dir(s) remain from disabled plugins.",
                     stale.len()
                 ),
-                command: "agy-fast doctor --json".to_owned(),
+                command: format!("agy-fast doctor --json{target_flag}"),
                 rationale: "Inspect hostHygiene.staleDisabledMcp and remove unused plugin schema directories manually.".to_owned(),
             });
         }
@@ -141,7 +181,7 @@ pub fn generate_tuning_recommendations(
                 id: "enable-spill-cache".to_owned(),
                 severity: "info".to_owned(),
                 evidence: "Spill cache is currently disabled.".to_owned(),
-                command: "agy-fast config --spill on".to_owned(),
+                command: format!("agy-fast config --spill on{target_flag}"),
                 rationale: "Enabling spill cache preserves full truncated tool output on disk for targeted follow-up reads.".to_owned(),
             });
         }
@@ -164,7 +204,7 @@ pub fn generate_tuning_recommendations(
                 evidence: format!(
                     "Local Antigravity storage tracks {total_bytes} bytes with {stale_sessions} sessions older than 60 days."
                 ),
-                command: "agy-fast doctor --json".to_owned(),
+                command: format!("agy-fast doctor --json{target_flag}"),
                 rationale: "Archive or prune old Antigravity brain sessions manually if disk usage or startup slows down.".to_owned(),
             });
         }
