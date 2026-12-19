@@ -1,6 +1,7 @@
 //! Shared utility modules for `agy-fast`.
 
 pub mod arg_validation;
+pub mod env_flags;
 pub mod error_hydrate;
 pub mod exec_utils;
 pub mod fs_utils;

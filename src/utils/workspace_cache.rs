@@ -134,10 +134,12 @@ pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf], created_a
     let index_paths: Vec<(PathBuf, Option<PathBuf>, bool)> = written_paths
         .iter()
         .filter_map(|p| {
-            let is_ignore_file = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|b| matches!(b, ".gitignore" | ".ignore" | ".rgignore"));
+            let is_ignore_file = p.file_name().and_then(|n| n.to_str()).is_some_and(|b| {
+                matches!(
+                    b,
+                    ".gitignore" | ".ignore" | ".rgignore" | ".antigravityignore"
+                )
+            });
             if !created_any && !is_ignore_file {
                 return None;
             }

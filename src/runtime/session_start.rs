@@ -150,10 +150,13 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     };
 
     let is_subagent = is_subagent_session(payload);
+    let stable_prefix_only =
+        is_subagent || crate::utils::env_flags::env_var_is_truthy("AGY_FAST_STABLE_PREFIX_ONLY");
     let snapshot_opts = SnapshotOptions {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
         git_timeout_ms: Some(800),
+        stable_prefix_only,
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();

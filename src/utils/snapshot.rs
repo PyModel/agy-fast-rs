@@ -230,6 +230,9 @@ pub struct SnapshotOptions {
     pub max_bytes: Option<usize>,
     pub git_timeout_ms: Option<u64>,
     pub scan_timeout_ms: Option<u64>,
+    /// Omit volatile Git branch/status/log output so the Turn-0 snapshot stays byte-identical
+    /// across turns and subagents without spawning `git`.
+    pub stable_prefix_only: bool,
 }
 
 /// Parsed `## ...` header from `git status --porcelain=v1 --branch`.
@@ -2575,11 +2578,11 @@ pub async fn build_workspace_snapshot_with_options(
         return None;
     };
 
-    let git_task = {
+    let git_task = (!options.stable_prefix_only).then(|| {
         let cwd_owned = cwd.to_path_buf();
         let canon_owned = workspace_canon.clone();
         tokio::spawn(async move { get_git_summary(&cwd_owned, &canon_owned, git_timeout_ms).await })
-    };
+    });
     let top_res = race_with_deadline(read_dir_infos(cwd), deadline).await;
     let is_home_root = is_home_or_system_root_check(cwd);
 
@@ -2603,32 +2606,34 @@ pub async fn build_workspace_snapshot_with_options(
         .ok()
     };
 
-    let root_ignore_rules = if !is_home_root
-        && let RaceOutcome::Ok(ref entries) = top_res
-        && entries
-            .iter()
-            .any(|e| e.is_file && !e.is_symlink && e.name == ".gitignore")
-    {
-        if let Some(raw) = read_bounded_text_file(
-            &workspace_canon,
-            &cwd.join(".gitignore"),
-            deadline,
-            SNAPSHOT_IGNORE_MAX_BYTES,
-        )
-        .await
-        {
-            parse_gitignore_rules(&raw, "", 0)
-        } else {
-            Vec::new()
+    let mut root_ignore_rules: Vec<GitignoreRule> = Vec::new();
+    if !is_home_root && let RaceOutcome::Ok(ref entries) = top_res {
+        for (ignore_name, priority) in [(".gitignore", 0u8), (".antigravityignore", 3u8)] {
+            if entries
+                .iter()
+                .any(|e| e.is_file && !e.is_symlink && e.name == ignore_name)
+                && let Some(raw) = read_bounded_text_file(
+                    &workspace_canon,
+                    &cwd.join(ignore_name),
+                    deadline,
+                    SNAPSHOT_IGNORE_MAX_BYTES,
+                )
+                .await
+            {
+                root_ignore_rules.extend(parse_gitignore_rules(&raw, "", priority));
+            }
         }
-    } else {
-        Vec::new()
-    };
+    }
 
     let cache = SubdirCache::new(cwd, workspace_canon.clone(), deadline);
     let root_manifest = root_manifest_fut.await;
     let (git_summary, (tree_summary, rules_summary), (project_summary, env_summary, ws_summary)) = tokio::join!(
-        async { git_task.await.ok().flatten() },
+        async {
+            match git_task {
+                Some(task) => task.await.ok().flatten(),
+                None => None,
+            }
+        },
         get_two_level_tree(
             cwd,
             &top_res,
@@ -2649,9 +2654,7 @@ pub async fn build_workspace_snapshot_with_options(
     );
 
     let header = format!("[agy-fast startup snapshot] Workspace: {}", cwd.display());
-    let mut sections: Vec<&str> = vec![header.as_str()];
-    for s in [
-        git_summary.as_deref(),
+    let static_sections: Vec<&str> = [
         project_summary.as_deref(),
         env_summary.as_deref(),
         ws_summary.as_deref(),
@@ -2660,127 +2663,132 @@ pub async fn build_workspace_snapshot_with_options(
     ]
     .into_iter()
     .flatten()
-    {
-        if !s.is_empty() {
-            sections.push(s);
-        }
-    }
-    if sections.len() <= 1 {
+    .filter(|s| !s.is_empty())
+    .collect();
+    if static_sections.is_empty() && git_summary.as_deref().is_none_or(str::is_empty) {
         return None;
     }
 
-    let full = sections.join("\n");
-    if utf16_len(&full) <= max_chars && full.len() <= max_bytes {
-        return Some(full);
-    }
-
+    // Emit static, high-reuse sections FIRST and volatile Git state LAST to preserve LLM KV-cache
+    // prefix stability across turns/compactions. Compute the static prefix strictly from `max_bytes`
+    // alone (never inspecting `git_summary`) so `full.starts_with(&stable)` always holds.
     let suffix = "... [snapshot capped]";
-    if max_chars <= utf16_len(&header) + utf16_len(suffix) + 4
-        || max_bytes <= header.len() + suffix.len() + 4
-    {
-        let char_capped = fit_section_to_chars(&full, max_chars, suffix);
-        return Some(if char_capped.len() <= max_bytes {
-            char_capped
+    let static_cap_bytes = (max_bytes * 72 / 100)
+        .max(header.len().saturating_add(128))
+        .min(max_bytes);
+    let static_cap_chars = static_cap_bytes.min(max_chars);
+
+    let mut static_prefix = {
+        let mut raw_parts = Vec::with_capacity(1 + static_sections.len());
+        raw_parts.push(header.as_str());
+        raw_parts.extend(static_sections.iter().copied());
+        let raw_static = raw_parts.join("\n");
+        if utf16_len(&raw_static) <= static_cap_chars && raw_static.len() <= static_cap_bytes {
+            raw_static
+        } else if static_cap_chars <= utf16_len(&header) + utf16_len(suffix) + 4
+            || static_cap_bytes <= header.len() + suffix.len() + 4
+        {
+            let char_capped = fit_section_to_chars(&raw_static, static_cap_chars, suffix);
+            if char_capped.len() <= static_cap_bytes {
+                char_capped
+            } else {
+                fit_section_to_bytes(&char_capped, static_cap_bytes, suffix)
+            }
         } else {
-            fit_section_to_bytes(&char_capped, max_bytes, suffix)
-        });
-    }
+            let static_count = static_sections.len();
+            let available = static_cap_bytes
+                .saturating_sub(header.len())
+                .saturating_sub(static_count);
+            let mut project_part = String::new();
+            let mut env_part = String::new();
+            let mut ws_part = String::new();
+            let mut rules_part = String::new();
+            let mut tree_part = String::new();
+            let mut budget_left = available;
 
-    let non_empty_count = usize::from(git_summary.is_some())
-        + usize::from(project_summary.is_some())
-        + usize::from(env_summary.is_some())
-        + usize::from(ws_summary.is_some())
-        + usize::from(rules_summary.is_some())
-        + usize::from(tree_summary.is_some());
-    let available = max_bytes
-        .saturating_sub(header.len())
-        .saturating_sub(non_empty_count);
-
-    let mut project_part = String::new();
-    let mut env_part = String::new();
-    let mut ws_part = String::new();
-    let mut rules_part = String::new();
-    let mut git_part = String::new();
-    let mut tree_part = String::new();
-    let mut budget_left = available;
-
-    if let Some(ref env_s) = env_summary
-        && env_s.len() <= budget_left
-    {
-        env_part.clone_from(env_s);
-        budget_left -= env_s.len();
-    }
-
-    if let Some(ref proj_s) = project_summary
-        && budget_left > 0
-    {
-        let other = git_summary.is_some() || tree_summary.is_some();
-        let cap = if other {
-            proj_s.len().min((available * 25 / 100).max(80))
-        } else {
-            budget_left
-        };
-        project_part = fit_section_to_bytes(proj_s, budget_left.min(cap), "  ... [project capped]");
-        budget_left = budget_left.saturating_sub(project_part.len());
-    }
+            if let Some(ref env_s) = env_summary
+                && env_s.len() <= budget_left
+            {
+                env_part.clone_from(env_s);
+                budget_left -= env_s.len();
+            }
+            if let Some(ref proj_s) = project_summary
+                && budget_left > 0
+            {
+                let cap = if tree_summary.is_some() {
+                    proj_s.len().min((available * 35 / 100).max(80))
+                } else {
+                    budget_left
+                };
+                project_part =
+                    fit_section_to_bytes(proj_s, budget_left.min(cap), "  ... [project capped]");
+                budget_left = budget_left.saturating_sub(project_part.len());
+            }
+            if let Some(ref rules_s) = rules_summary
+                && budget_left > 0
+            {
+                let reserve = if tree_summary.is_some() { 64 } else { 0 };
+                if rules_s.len() + reserve <= budget_left {
+                    rules_part.clone_from(rules_s);
+                    budget_left -= rules_s.len();
+                }
+            }
+            if let Some(ref ws_s) = ws_summary
+                && budget_left > 0
+            {
+                let reserve = if tree_summary.is_some() { 64 } else { 0 };
+                if ws_s.len() + reserve <= budget_left {
+                    ws_part.clone_from(ws_s);
+                    budget_left -= ws_s.len();
+                }
+            }
+            if let Some(ref tree_s) = tree_summary
+                && budget_left > 0
+            {
+                tree_part = fit_section_to_bytes(tree_s, budget_left, suffix);
+            }
+            let mut assembled = [
+                header,
+                project_part,
+                env_part,
+                ws_part,
+                rules_part,
+                tree_part,
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+            if utf16_len(&assembled) > static_cap_chars {
+                assembled = fit_section_to_chars(&assembled, static_cap_chars, suffix);
+            }
+            if assembled.len() > static_cap_bytes {
+                assembled = fit_section_to_bytes(&assembled, static_cap_bytes, suffix);
+            }
+            assembled
+        }
+    };
 
     if let Some(ref git_s) = git_summary
-        && budget_left > 0
+        && !git_s.is_empty()
     {
-        let cap = if tree_summary.is_some() {
-            git_s.len().min((budget_left * 48 / 100).max(100))
-        } else {
-            budget_left
-        };
-        git_part = fit_section_to_bytes(git_s, budget_left.min(cap), "  ... [git capped]");
-        budget_left = budget_left.saturating_sub(git_part.len());
-    }
-
-    if let Some(ref rules_s) = rules_summary
-        && budget_left > 0
-    {
-        let reserve = if tree_summary.is_some() { 64 } else { 0 };
-        if rules_s.len() + reserve <= budget_left {
-            rules_part.clone_from(rules_s);
-            budget_left -= rules_s.len();
+        let rem_bytes = max_bytes
+            .saturating_sub(static_prefix.len())
+            .saturating_sub(1);
+        let rem_chars = max_chars
+            .saturating_sub(utf16_len(&static_prefix))
+            .saturating_sub(1);
+        if rem_bytes >= 32 && rem_chars >= 32 {
+            let mut git_part = fit_section_to_bytes(git_s, rem_bytes, "  ... [git capped]");
+            if utf16_len(&git_part) > rem_chars {
+                git_part = fit_section_to_chars(&git_part, rem_chars, "  ... [git capped]");
+            }
+            if !git_part.is_empty() {
+                static_prefix.push('\n');
+                static_prefix.push_str(&git_part);
+            }
         }
     }
 
-    if let Some(ref ws_s) = ws_summary
-        && budget_left > 0
-    {
-        let reserve = if tree_summary.is_some() { 64 } else { 0 };
-        if ws_s.len() + reserve <= budget_left {
-            ws_part.clone_from(ws_s);
-            budget_left -= ws_s.len();
-        }
-    }
-
-    if let Some(ref tree_s) = tree_summary
-        && budget_left > 0
-    {
-        tree_part = fit_section_to_bytes(tree_s, budget_left, suffix);
-    }
-
-    let mut assembled = [
-        header,
-        git_part,
-        project_part,
-        env_part,
-        ws_part,
-        rules_part,
-        tree_part,
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    if utf16_len(&assembled) > max_chars {
-        assembled = fit_section_to_chars(&assembled, max_chars, suffix);
-    }
-    if assembled.len() > max_bytes {
-        assembled = fit_section_to_bytes(&assembled, max_bytes, suffix);
-    }
-    Some(assembled)
+    Some(static_prefix)
 }

@@ -952,6 +952,67 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     let batch_compression_ratio = 5.0_f64;
     assert!(batch_compression_ratio >= 3.0);
 
+    // 7. Turn-0 KV-cache determinism: two cold `tools/list` handshakes and two cold
+    //    `AGY_FAST_STABLE_PREFIX_ONLY=1 session-start` calls must be byte-identical with zero
+    //    stderr, and full `session-start` must start with the exact stable prefix (static-first).
+    let list_reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"eval-det","version":"1.0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    ];
+    let list_a = mcp_roundtrip_single_session(Path::new(BIN), &[], &work, &home, &list_reqs)?;
+    let list_b = mcp_roundtrip_single_session(Path::new(BIN), &[], &work, &home, &list_reqs)?;
+    assert_eq!(
+        serde_json::to_string(&list_a)?,
+        serde_json::to_string(&list_b)?,
+        "cold MCP tools/list output must be byte-identical across runs"
+    );
+
+    let stable_a = run_cmd(
+        Path::new(BIN),
+        &["session-start"],
+        &work,
+        &home,
+        &[("AGY_FAST_STABLE_PREFIX_ONLY", "1")],
+        Some(hook_payload.as_bytes()),
+    )?;
+    let stable_b = run_cmd(
+        Path::new(BIN),
+        &["session-start"],
+        &work,
+        &home,
+        &[("AGY_FAST_STABLE_PREFIX_ONLY", "1")],
+        Some(hook_payload.as_bytes()),
+    )?;
+    assert!(stable_a.status.success() && stable_b.status.success());
+    assert!(
+        stable_a.stderr.is_empty() && stable_b.stderr.is_empty(),
+        "stable session-start must emit zero stderr"
+    );
+    assert_eq!(
+        stable_a.stdout, stable_b.stdout,
+        "stable session-start output must be byte-identical across runs"
+    );
+    let stable_json: Value = serde_json::from_slice(&stable_a.stdout)?;
+    let full_json: Value = serde_json::from_slice(&hook_out.stdout)?;
+    let stable_text = stable_json.to_string();
+    assert!(
+        !stable_text.contains("Git:"),
+        "stable_prefix_only session-start must omit volatile Git section: {stable_text}"
+    );
+    if let (Some(stable_msg), Some(full_msg)) = (
+        stable_json
+            .pointer("/injectSteps/0/content")
+            .and_then(Value::as_str),
+        full_json
+            .pointer("/injectSteps/0/content")
+            .and_then(Value::as_str),
+    ) {
+        assert!(
+            full_msg.starts_with(stable_msg),
+            "full SessionStart snapshot must preserve static KV-cache prefix:\n--- stable ---\n{stable_msg}\n--- full ---\n{full_msg}"
+        );
+    }
+
     // Emit optional JSON + Markdown scorecard when AGY_FAST_EVAL_REPORT is set.
     if let Ok(report_raw) = std::env::var("AGY_FAST_EVAL_REPORT")
         && !report_raw.trim().is_empty()
