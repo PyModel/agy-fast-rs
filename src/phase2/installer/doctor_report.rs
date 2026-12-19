@@ -63,8 +63,7 @@ fn process_is_alive(pid: u32) -> Option<bool> {
     Some(stdout.lines().any(|line| {
         line.split(',')
             .nth(1)
-            .map(|field| field.trim().trim_matches('"') == pid_text)
-            .unwrap_or(false)
+            .is_some_and(|field| field.trim().trim_matches('"') == pid_text.as_str())
     }))
 }
 
