@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 use crate::utils::output_filter::{
     normalize_terminal_output, truncate_head_tail_with_notice, truncate_with_notice,
@@ -16,19 +16,16 @@ use crate::utils::utf16::{
 
 const MIN_FOLD_RUN_LINES: usize = 4;
 const PROTECTED_TAIL_LINES: usize = 15;
+const MAX_RUSTC_GUTTER_EXTEND_LINES: usize = 32;
+const GO_FAIL_LOOKBACK_LINES: usize = 6;
+const MAX_HEADER_BLANK_GAP: usize = 3;
 
 fn re_is_match(re: &LazyLock<Option<Regex>>, text: &str) -> bool {
     re.as_ref().is_some_and(|r| r.is_match(text))
 }
 
-fn compile_all(patterns: &[&str]) -> Vec<Option<Regex>> {
-    patterns.iter().map(|p| Regex::new(p).ok()).collect()
-}
-
-fn any_re_match(patterns: &[Option<Regex>], text: &str) -> bool {
-    patterns
-        .iter()
-        .any(|opt| opt.as_ref().is_some_and(|r| r.is_match(text)))
+fn re_set_is_match(set: &LazyLock<Option<RegexSet>>, text: &str) -> bool {
+    set.as_ref().is_some_and(|s| s.is_match(text))
 }
 
 static ZERO_INDEXED_ENTITY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -56,9 +53,12 @@ static ERROR_LINE_MAIN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:",
         r"(?-u:\b)(?i-u:err!)",
-        r"|(?-u:\b)(?i-u:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts[0-9]{4}|e[0-9]{4}|cannot find|not found|unexpected|undefined)(?-u:\b)",
+        r"|(?-u:\b)(?i-u:errors?|fail(?:ed|ing|ure|ures)?|exception|traceback|panic(?:s|ked|king)?|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts[0-9]{4}|e[0-9]{4}|cannot find|not found|unexpected|undefined)(?-u:\b)",
         r"|^\s*(?:(?i-u:not ok)(?-u:\b)|[✖✕✘✗×]\s+\S)",
-        r"|(?i-u:caused by:|application failed to start|compilation error)",
+        r"|(?i-u:caused by:|application failed to start|compilation error|warning:\s*data race)",
+        r"|(?:^|\s)\S+\.go:[0-9]+:[0-9]+:",
+        r"|(?:^|\s)\S+:[0-9]+:[0-9]+:\s+[A-Z]{1,4}[0-9]{3,4}(?-u:\b)",
+        r"|(?:^|\s)\S+:[0-9]+:[0-9]+\s+lint/\S+",
         r"|<<<\s*(?i-u:failure|error)",
         r"|找不到符号|符号:|位置:",
         r")",
@@ -76,7 +76,8 @@ static ERROR_BULLET_EXCLUDE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static ROOT_CAUSE_HEADER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:^\s*(?i-u:description|action):",
-        r"|(?i-u:caused by:|application failed to start)",
+        r"|(?i-u:caused by:|application failed to start|warning:\s*data race)",
+        r"|(?i-u:thread)\s+'[^']+'\s+(?i-u:panicked at)",
         r"|⎯\s*(?i-u:failed tests)",
         r"|(?i-u:compilation error)",
         r"|^={3,}\s*(?i-u:failures|errors)\s*={3,}\s*$)",
@@ -86,18 +87,34 @@ static ROOT_CAUSE_HEADER_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static PYTEST_ROOT_CAUSE_LINE_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"^E\s{2,}(?:assert(?-u:\b)|(?:[A-Za-z_][A-Za-z0-9_.]*)?(?:Error|Exception)(?:Group)?(?-u:\b))",
+        r"^E\s{2,}(?:assert(?-u:\b)|Failed:|where(?-u:\b)|[+\-]\s|(?:[A-Za-z_][A-Za-z0-9_.]*)?(?:Error|Exception)(?:Group)?(?-u:\b))",
     )
     .ok()
 });
+
+static RUSTC_GUTTER_START_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:-->\s+\S|[0-9]*\s*\|)").ok());
+
+static RUSTC_GUTTER_CONT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:-->\s+\S|[0-9]*\s*\||=\s*(?:note|help):|(?:note|help):\s|\.\.\.\s*$)").ok()
+});
+
+static GO_FAIL_LINE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*---\s+FAIL:\s+\S").ok());
+
+static GO_BOUNDARY_LINE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:---\s+(?:PASS|FAIL):|===\s+RUN\s)").ok());
 
 static FOLD_DANGER_TOKEN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:",
         r"(?-u:\b)(?i-u:err!)",
-        r"|(?-u:\b)(?i-u:errors?|fail(?:ed|ing|ure|ures)?|warns?|warnings?|exceptions?|tracebacks?|panics?|fatals?|assertions?|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts[0-9]{4}|e[0-9]{4}|cannot find|not found|unexpected|undefined|compilation error|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)(?-u:\b)",
+        r"|(?-u:\b)(?i-u:errors?|fail(?:ed|ing|ure|ures)?|warns?|warnings?|exceptions?|tracebacks?|panic(?:s|ked|king)?|fatals?|assertions?|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts[0-9]{4}|e[0-9]{4}|cannot find|not found|unexpected|undefined|compilation error|killed|sigkill|sigsegv|sigabrt|oom|out of memory|timed out|timeout|refused|denied|permission|unhandled|mismatched|mismatch)(?-u:\b)",
         r"|(?-u:\b)(?i-u:exit)\s+(?i-u:status|code)\s+[1-9][0-9]*(?-u:\b)",
-        r"|(?i-u:caused by:|application failed to start)",
+        r"|(?i-u:caused by:|application failed to start|warning:\s*data race)",
+        r"|(?:^|\s)\S+\.go:[0-9]+:[0-9]+:",
+        r"|(?:^|\s)\S+:[0-9]+:[0-9]+:\s+[A-Z]{1,4}[0-9]{3,4}(?-u:\b)",
+        r"|(?:^|\s)\S+:[0-9]+:[0-9]+\s+lint/\S+",
         r"|<<<\s*(?i-u:failure|error)",
         r"|[✖✕✘✗×]\s+",
         r"|找不到符号|符号:|位置:|错误|失败|异常|警告",
@@ -106,11 +123,12 @@ static FOLD_DANGER_TOKEN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-static JSON_INFO_LOG_PATTERNS: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
-    compile_all(&[
+static JSON_INFO_LOG_PATTERNS: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+    RegexSet::new([
         r#"^\s*\{"level":(?:10|20|30)(?-u:\b)"#,
         r#"^\s*\{[^}]*"(?i-u:level)"\s*:\s*"(?i-u:trace|debug|info)""#,
     ])
+    .ok()
 });
 
 static JSON_INFO_LOG_ERROR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -120,12 +138,13 @@ static JSON_INFO_LOG_ERROR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-static ALWAYS_NOISE_LINE_PATTERNS: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
-    compile_all(&[
+static ALWAYS_NOISE_LINE_PATTERNS: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+    RegexSet::new([
         r"^(?i-u:\[error\])\s*(?:(?i-u:to see the full stack trace|re-run maven using the -x|for more information about the errors)|(?i-u:\[help )[0-9]+\]|->\s*(?i-u:\[help )[0-9]+\])",
         r"^\(node:[0-9]+\)\s*ExperimentalWarning:",
         r"^\(Use `node --trace-warnings",
     ])
+    .ok()
 });
 
 static INVOCATION_BANNER_LINE_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -209,8 +228,8 @@ const PYTEST_DOT_PASS_SRC: &str = r"^\S+\.py\s+\.+(?:\s+\[\s*[0-9]+%\])?$";
 static PYTEST_VERBOSE_PASS_PATTERN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(PYTEST_VERBOSE_PASS_SRC).ok());
 
-static GREEN_BUILD_OR_PASS_PATTERNS: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
-    compile_all(&[
+static GREEN_BUILD_OR_PASS_PATTERNS: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+    RegexSet::new([
         // Vite / Rollup / esbuild / Webpack / bundler banners & asset size lines
         r"^(?i-u:vite|rollup|esbuild|webpack|rspack|parcel|tsup|rolldown)\s+(?i-u:v)?[0-9][A-Za-z0-9_.-]*(?-u:\b)",
         r"^(?i-u:transforming)(?:\.\.\.|\s*\([0-9]+\).*|\s+[0-9]+\s+(?i-u:modules?))?$",
@@ -249,6 +268,7 @@ static GREEN_BUILD_OR_PASS_PATTERNS: LazyLock<Vec<Option<Regex>>> = LazyLock::ne
         r"^>\s+Task\s+:[A-Za-z0-9_:.-]+\s+(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED)\s*$",
         r"^(?i-u:\[info\])\s*(?:---\s+\S|(?i-u:building)\s+\S|(?i-u:compiling)\s+\S|(?i-u:changes detected|nothing to compile)|(?i-u:copying)\s+[0-9]+|(?i-u:using)\s+'[^']+'\s+(?i-u:encoding)|(?i-u:downloading)(?-u:\b)|(?i-u:downloaded)(?-u:\b)|(?i-u:installing)\s+\S|(?i-u:packaging)\s+\S|(?i-u:tests run:)\s*[0-9]+,\s*(?i-u:failures:)\s*0,\s*(?i-u:errors:)\s*0(?-u:\b)|(?i-u:results:)|(?i-u:running)\s+\S|(?i-u:reactor summary|build success|total time:|finished at:)|-+\s*$|$)",
     ])
+    .ok()
 });
 
 // Site 5 rewrite: `/^[✓✔]\s+(?!built\b|done\b|\d+\s+modules?\s+transformed\b)\S/` as 2-regex check.
@@ -260,8 +280,8 @@ static CHECKMARK_BUILD_SUMMARY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         .ok()
 });
 
-static UNAMBIGUOUS_TEST_PASS_OTHER_PATTERNS: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
-    compile_all(&[
+static UNAMBIGUOUS_TEST_PASS_OTHER_PATTERNS: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
+    RegexSet::new([
         r"^---\s+PASS:\s+\S",
         r"^ok\s+[0-9]+\s+-\s+\S",
         r"^ok\t\S",
@@ -270,20 +290,42 @@ static UNAMBIGUOUS_TEST_PASS_OTHER_PATTERNS: LazyLock<Vec<Option<Regex>>> = Lazy
         PYTEST_VERBOSE_PASS_SRC,
         PYTEST_DOT_PASS_SRC,
     ])
+    .ok()
 });
+
+static INDIVIDUAL_PASS_PROOF_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^(?:---\s+PASS:\s+\S|test\s+\S+\s+\.\.\.\s+ok\s*$|ok\t\S)").ok());
 
 static FAIL_GLYPH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[✖✕✘✗×]").ok());
 
 static ZERO_TESTS_RAN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)(?:(?i-u:ran)\s+0\s+(?i-u:tests?)|(?i-u:collected)\s+0\s+(?i-u:items?)|(?i-u:no)\s+(?i-u:tests?)\s+(?i-u:ran|found|executed)|0\s+(?i-u:tests?)\s+(?i-u:ran)|(?i-u:test)\s+(?i-u:files?)\s*:\s*0)(?-u:\b)|^(?:ℹ|#)\s+(?i-u:tests)\s+0$").ok()
+    Regex::new(concat!(
+        r"(?-u:\b)(?:",
+        r"(?i-u:ran|running)\s+0\s+(?i-u:tests?)",
+        r"|(?i-u:test result:)\s+(?i-u:ok)\.\s+0\s+(?i-u:passed)\s*;\s*0\s+(?i-u:failed)",
+        r"|(?i-u:collected)\s+0\s+(?i-u:items?)",
+        r"|(?i-u:no)\s+(?i-u:tests?)\s+(?i-u:ran|found|executed|to run)",
+        r"|0\s+(?i-u:tests?)\s+(?i-u:ran)",
+        r"|(?i-u:test)\s+(?i-u:files?)\s*:\s*0",
+        r")(?-u:\b)",
+        r"|\[(?i-u:no test files)\]",
+        r"|^(?:ℹ|#)\s+(?i-u:tests)\s+0$",
+    ))
+    .ok()
 });
 
 static POSITIVE_TESTS_PASSED_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$").ok()
+    Regex::new(
+        r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$|^\s*[1-9][0-9]*\s+(?i-u:pass)$",
+    )
+    .ok()
 });
 
 static NONZERO_SKIPPED_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)([1-9][0-9]*)\s+(?i-u:skipped|xfailed|todo)(?-u:\b)|^(?:ℹ|#)\s+(?i-u:skipped|todo)\s+([1-9][0-9]*)$").ok()
+    Regex::new(
+        r"(?-u:\b)([1-9][0-9]*)\s+(?i-u:skipped|skip|xfailed|todo)(?-u:\b)|^(?:ℹ|#)\s+(?i-u:skipped|todo)\s+([1-9][0-9]*)$",
+    )
+    .ok()
 });
 
 static EXIT0_WARNING_LINE_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -300,7 +342,7 @@ static EXIT0_TEST_HEADER_LINE_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|
 });
 
 static SKIPPED_WORD_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)(?i-u:skipped|xfailed|todo)(?-u:\b)").ok());
+    LazyLock::new(|| Regex::new(r"(?-u:\b)(?i-u:skipped|skip|xfailed|todo)(?-u:\b)").ok());
 
 // Site 6 rewrite: `(?<![:\d])\b[1-9]\d*\s+warnings?\b` checked via preceding byte.
 static NONZERO_WARNINGS_COUNT_RE: LazyLock<Option<Regex>> =
@@ -476,10 +518,10 @@ fn has_fold_danger_token(line: &str) -> bool {
 }
 
 fn is_failure_noise_line(line: &str) -> bool {
-    if any_re_match(&ALWAYS_NOISE_LINE_PATTERNS, line) {
+    if re_set_is_match(&ALWAYS_NOISE_LINE_PATTERNS, line) {
         return true;
     }
-    if any_re_match(&JSON_INFO_LOG_PATTERNS, line) {
+    if re_set_is_match(&JSON_INFO_LOG_PATTERNS, line) {
         let cleaned = strip_benign_zero_counts(line);
         return !re_is_match(&JSON_INFO_LOG_ERROR_RE, &cleaned);
     }
@@ -525,7 +567,7 @@ fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
     {
         return true;
     }
-    any_re_match(&UNAMBIGUOUS_TEST_PASS_OTHER_PATTERNS, trimmed)
+    re_set_is_match(&UNAMBIGUOUS_TEST_PASS_OTHER_PATTERNS, trimmed)
 }
 
 fn is_green_build_or_pass_line(line: &str) -> bool {
@@ -546,7 +588,7 @@ fn is_green_build_or_pass_line(line: &str) -> bool {
         return false;
     }
 
-    if any_re_match(&GREEN_BUILD_OR_PASS_PATTERNS, trimmed) {
+    if re_set_is_match(&GREEN_BUILD_OR_PASS_PATTERNS, trimmed) {
         return true;
     }
 
@@ -554,7 +596,7 @@ fn is_green_build_or_pass_line(line: &str) -> bool {
         if inner == "Done" {
             return true;
         }
-        return any_re_match(&GREEN_BUILD_OR_PASS_PATTERNS, inner);
+        return re_set_is_match(&GREEN_BUILD_OR_PASS_PATTERNS, inner);
     }
 
     false
@@ -806,26 +848,88 @@ fn compact_long_failure_lines(lines: &[String], max_chars: usize) -> String {
         {
             continue;
         }
-        if is_root_cause_header_line(line) {
-            first_error_line_idx.get_or_insert(i);
-            let from = i.saturating_sub(1);
-            let to = last_possible.min(i + 8);
-            for j in from..=to {
-                keep_indices.insert(j);
+        let is_root = is_root_cause_header_line(line);
+        let is_err = !is_root
+            && (is_error_line(line)
+                || (!mono_inner.is_empty()
+                    && mono_match.is_some_and(|m| {
+                        !m.as_str()
+                            .trim_end_matches(is_js_whitespace)
+                            .chars()
+                            .any(is_js_whitespace)
+                    })
+                    && is_error_line(mono_inner)));
+        if is_root || is_err {
+            let mut from = i.saturating_sub(1);
+            let mut to = last_possible.min(i + if is_root { 8 } else { 3 });
+
+            // Go test failures print assertion/diff lines immediately before `--- FAIL:`.
+            if re_is_match(&GO_FAIL_LINE_RE, line) {
+                let min_back = i.saturating_sub(GO_FAIL_LOOKBACK_LINES);
+                let mut back = i;
+                while back > min_back {
+                    let prev_idx = back - 1;
+                    let prev_line = lines.get(prev_idx).map_or("", String::as_str);
+                    if re_is_match(&GO_BOUNDARY_LINE_RE, prev_line) {
+                        break;
+                    }
+                    back = prev_idx;
+                }
+                from = from.min(back);
             }
-        } else if is_error_line(line)
-            || (!mono_inner.is_empty()
-                && mono_match.is_some_and(|m| {
-                    !m.as_str()
-                        .trim_end_matches(is_js_whitespace)
-                        .chars()
-                        .any(is_js_whitespace)
-                })
-                && is_error_line(mono_inner))
-        {
-            first_error_line_idx.get_or_insert(i);
-            let from = i.saturating_sub(1);
-            let to = last_possible.min(i + 3);
+
+            // Preserve ESLint/Biome file headers separated by blank lines before diagnostics.
+            if i >= 2 && lines.get(i - 1).is_some_and(|l| js_trim(l).is_empty()) {
+                let mut probe = i - 1;
+                let mut blanks = 0usize;
+                while probe > 0
+                    && blanks < MAX_HEADER_BLANK_GAP
+                    && lines.get(probe).is_some_and(|l| js_trim(l).is_empty())
+                {
+                    probe -= 1;
+                    blanks += 1;
+                }
+                if let Some(hdr) = lines.get(probe) {
+                    let hdr_trim = js_trim(hdr);
+                    let looks_like_file_hdr = !hdr_trim.is_empty()
+                        && !hdr.starts_with(char::is_whitespace)
+                        && !is_unambiguous_test_pass_line(hdr_trim)
+                        && (hdr_trim.contains('/')
+                            || hdr_trim.contains('\\')
+                            || hdr_trim.contains('.'));
+                    if looks_like_file_hdr {
+                        from = from.min(probe);
+                    }
+                }
+            }
+
+            // Capture full rustc diagnostic gutter blocks (`-->`, `|`, `= note:`, `= help:`).
+            let has_rustc_gutter = (i + 1..=last_possible.min(i + 2)).any(|k| {
+                lines
+                    .get(k)
+                    .is_some_and(|l| re_is_match(&RUSTC_GUTTER_START_RE, l))
+            });
+            if has_rustc_gutter {
+                let max_gutter = last_possible.min(i + MAX_RUSTC_GUTTER_EXTEND_LINES);
+                let mut g = i + 1;
+                while g <= max_gutter {
+                    let cur = lines.get(g).map_or("", String::as_str);
+                    let is_cont = re_is_match(&RUSTC_GUTTER_CONT_RE, cur)
+                        || (js_trim(cur).is_empty()
+                            && g < max_gutter
+                            && lines
+                                .get(g + 1)
+                                .is_some_and(|nxt| re_is_match(&RUSTC_GUTTER_CONT_RE, nxt)));
+                    if is_cont {
+                        to = to.max(g);
+                        g += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            first_error_line_idx.get_or_insert(if from < i.saturating_sub(1) { from } else { i });
             for j in from..=to {
                 keep_indices.insert(j);
             }
@@ -1216,6 +1320,11 @@ fn extract_exit_zero_signals(lines: &[&str], summary_text: &str) -> Option<Strin
         if is_unambiguous_test_pass_line(inner)
             && !re_is_match(&CHECKMARK_SUMMARY_ALLOW_PATTERN, inner)
         {
+            if re_is_match(&ZERO_TESTS_RAN_PATTERN, inner) {
+                zero_tests_detected = true;
+            } else if re_is_match(&INDIVIDUAL_PASS_PROOF_RE, inner) {
+                positive_tests_passed = true;
+            }
             continue;
         }
 
@@ -1225,16 +1334,16 @@ fn extract_exit_zero_signals(lines: &[&str], summary_text: &str) -> Option<Strin
         if re_is_match(&ZERO_TESTS_RAN_PATTERN, inner) {
             zero_tests_detected = true;
         }
-        if let Some(caps) = NONZERO_SKIPPED_PATTERN
-            .as_ref()
-            .and_then(|re| re.captures(inner))
-            && let Some(n) = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .and_then(|m| m.as_str().parse::<usize>().ok())
-            && n > hidden_skipped_count
-        {
-            hidden_skipped_count = n;
+        if let Some(re) = NONZERO_SKIPPED_PATTERN.as_ref() {
+            for caps in re.captures_iter(inner) {
+                if let Some(n) = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .and_then(|m| m.as_str().parse::<usize>().ok())
+                {
+                    hidden_skipped_count = hidden_skipped_count.saturating_add(n);
+                }
+            }
         }
         if re_is_match(&EXIT0_WARNING_LINE_PATTERN, inner)
             && !re_is_match(&ZERO_WARNINGS_LINE_PATTERN, inner)

@@ -43,7 +43,14 @@ pub fn split_symbol_shorthand_spec(raw: &str) -> Option<SymbolShorthandSpec> {
             (Some(sep_idx), 2)
         }
     } else {
-        (trimmed.rfind('#'), 1)
+        let after_slash = trimmed.rfind(['/', '\\']).map_or(0, |s| s + 1);
+        let first_after_slash = trimmed.get(after_slash..).and_then(|tail| {
+            tail.find('#')
+                .filter(|&rel| rel > 0)
+                .or_else(|| tail.get(1..).and_then(|rest| rest.find('#').map(|r| r + 1)))
+                .map(|rel| after_slash + rel)
+        });
+        (first_after_slash.or_else(|| trimmed.rfind('#')), 1)
     };
 
     let pos = split_at?;

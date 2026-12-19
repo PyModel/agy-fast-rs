@@ -19,11 +19,13 @@ pub fn js_trim(s: &str) -> &str {
 #[inline]
 #[must_use]
 pub fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.encode_utf16().count()
+    let mut len = 0usize;
+    for &b in s.as_bytes() {
+        // Every non-continuation UTF-8 byte starts a scalar (+1); 4-byte leads (>= 0xF0)
+        // encode as a UTF-16 surrogate pair (+1 additional code unit).
+        len += usize::from((b & 0xC0) != 0x80) + usize::from(b >= 0xF0);
     }
+    len
 }
 
 /// Compare two strings in JavaScript UTF-16 code-unit order (`<` / `>`).

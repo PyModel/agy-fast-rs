@@ -93,15 +93,6 @@ pub struct SwarmRulesSyncOptions {
     pub force_enable: bool,
 }
 
-/// Result of [`cleanup_tracked_swarm_rules`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SwarmRulesCleanupResult {
-    pub cleaned_files: usize,
-    pub deleted_files: usize,
-    pub cleaned_excludes: usize,
-    pub remaining_entries: usize,
-}
-
 /// Result of [`upsert_marked_block`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpsertMarkedResult {
@@ -321,7 +312,9 @@ fn read_safe_swarm_rules_flag(env: Option<&HashMap<String, String>>) -> Option<b
     let config_path = real_cache.join("config.json");
     let buf = read_regular_file_nofollow_bounded(&config_path, SWARM_RULES_CONFIG_MAX_BYTES, true)
         .ok()?;
-    let parsed: Value = serde_json::from_slice(&buf).ok()?;
+    let raw = std::str::from_utf8(&buf).ok()?;
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let parsed: Value = serde_json::from_str(stripped).ok()?;
     let obj = parsed.as_object()?;
     parse_swarm_rules_config_value(obj.get("swarmRules")?)
 }
@@ -581,7 +574,7 @@ struct GitRepoInfo {
 }
 
 fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
-    let mut current = resolve_path(&workspace_dir.to_string_lossy(), None);
+    let mut current = canonicalize_dir_sync(workspace_dir);
     for _ in 0..32 {
         let dot_git = current.join(".git");
         match std::fs::symlink_metadata(&dot_git) {
@@ -720,11 +713,18 @@ fn write_file_atomically_sync(file_path: &Path, content: &str) -> std::io::Resul
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let existing_perms = std::fs::symlink_metadata(file_path)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .map(|meta| meta.permissions());
     let mut tmp = TempFileBuilder::new()
         .prefix(&format!(".{base}."))
         .suffix(".tmp")
         .tempfile_in(dir)?;
     tmp.write_all(content.as_bytes())?;
+    if let Some(perms) = existing_perms {
+        let _ = tmp.as_file().set_permissions(perms);
+    }
     tmp.persist(file_path).map(|_| ()).map_err(|e| e.error)
 }
 
@@ -845,76 +845,6 @@ pub async fn ensure_git_info_exclude_entry(
         .flatten()
 }
 
-fn remove_git_info_exclude_entry_sync(exclude_path: &Path, entry: &str) -> bool {
-    if !exclude_path.parent().is_some_and(is_real_dir) || !is_real_file(exclude_path) {
-        return false;
-    }
-    let Ok(bytes) =
-        read_regular_file_nofollow_bounded(exclude_path, SWARM_RULES_TARGET_MAX_BYTES, false)
-    else {
-        return false;
-    };
-    let Ok(existing) = String::from_utf8(bytes) else {
-        return false;
-    };
-    let Some((start, end)) = find_marked_span(
-        &existing,
-        SWARM_RULES_EXCLUDE_START,
-        SWARM_RULES_EXCLUDE_END,
-    ) else {
-        return false;
-    };
-    let body = existing
-        .get(start + SWARM_RULES_EXCLUDE_START.len()..end - SWARM_RULES_EXCLUDE_END.len())
-        .unwrap_or("");
-    let remaining: Vec<String> = body
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != entry)
-        .map(ToOwned::to_owned)
-        .collect();
-    if remaining.is_empty() {
-        let stripped = strip_marked_block(
-            &existing,
-            SWARM_RULES_EXCLUDE_START,
-            SWARM_RULES_EXCLUDE_END,
-        );
-        if stripped.removed
-            && exclude_path.parent().is_some_and(is_real_dir)
-            && is_real_file(exclude_path)
-        {
-            return write_file_atomically_sync(exclude_path, &stripped.content).is_ok();
-        }
-        return false;
-    }
-    let mut block_lines = Vec::with_capacity(remaining.len() + 2);
-    block_lines.push(SWARM_RULES_EXCLUDE_START.to_owned());
-    block_lines.extend(remaining);
-    block_lines.push(SWARM_RULES_EXCLUDE_END.to_owned());
-    let upserted = upsert_marked_block(
-        Some(&existing),
-        &block_lines.join("\n"),
-        SWARM_RULES_EXCLUDE_START,
-        SWARM_RULES_EXCLUDE_END,
-    );
-    if upserted.changed
-        && exclude_path.parent().is_some_and(is_real_dir)
-        && is_real_file(exclude_path)
-    {
-        return write_file_atomically_sync(exclude_path, &upserted.content).is_ok();
-    }
-    false
-}
-
-/// Removes a managed entry from a `.git/info/exclude` file (and removes the block if empty).
-pub async fn remove_git_info_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
-    let ep = exclude_path.to_path_buf();
-    let ent = entry.to_owned();
-    tokio::task::spawn_blocking(move || remove_git_info_exclude_entry_sync(&ep, &ent))
-        .await
-        .unwrap_or(false)
-}
-
 async fn is_safe_swarm_rules_workspace(
     workspace_dir: &Path,
     plugin_dir: &Path,
@@ -1017,7 +947,10 @@ async fn record_tracked_swarm_rule(
         entries: Vec::new(),
     };
     if let Some(raw) = raw_state_opt
-        && let Ok(parsed) = serde_json::from_slice::<SwarmRulesStateFile>(&raw)
+        && let Ok(text) = std::str::from_utf8(&raw)
+        && let Ok(parsed) = serde_json::from_str::<SwarmRulesStateFile>(
+            text.strip_prefix('\u{feff}').unwrap_or(text),
+        )
     {
         state.entries = parsed
             .entries
@@ -1055,8 +988,55 @@ async fn record_tracked_swarm_rule(
     state.entries = filtered;
 
     if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = write_file_atomically_sync(&state_path, &format!("{json}\n"));
+        let payload = format!("{json}\n");
+        let _ =
+            tokio::task::spawn_blocking(move || write_file_atomically_sync(&state_path, &payload))
+                .await;
     }
+}
+
+enum ReadExistingGeminiOutcome {
+    Missing,
+    Loaded(String),
+    SkippedSymlink,
+    SkippedSizeCap,
+    SkippedBinary,
+    Error,
+}
+
+fn read_existing_gemini_sync(gemini_path: &Path) -> ReadExistingGeminiOutcome {
+    match std::fs::symlink_metadata(gemini_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return ReadExistingGeminiOutcome::SkippedSymlink;
+            }
+            if meta.len() > ANTIGRAVITY_RULE_CAP_BYTES {
+                return ReadExistingGeminiOutcome::SkippedSizeCap;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return ReadExistingGeminiOutcome::Missing,
+        Err(_) => return ReadExistingGeminiOutcome::Error,
+    }
+
+    let raw_buf =
+        match read_regular_file_nofollow_bounded(gemini_path, ANTIGRAVITY_RULE_CAP_BYTES, false) {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return ReadExistingGeminiOutcome::Missing;
+            }
+            Err(err) if err.kind() == ErrorKind::InvalidData => {
+                return ReadExistingGeminiOutcome::SkippedSizeCap;
+            }
+            Err(err) if err.kind() == ErrorKind::InvalidInput => {
+                return ReadExistingGeminiOutcome::SkippedSymlink;
+            }
+            Err(_) => return ReadExistingGeminiOutcome::Error,
+        };
+
+    if detect_utf16_bom(&raw_buf).is_some() || memchr::memchr(0, &raw_buf).is_some() {
+        return ReadExistingGeminiOutcome::SkippedBinary;
+    }
+    ReadExistingGeminiOutcome::Loaded(String::from_utf8_lossy(&raw_buf).into_owned())
 }
 
 /// Synchronizes the marked `agy-fast` worker-CLI block into `<workspace>/GEMINI.md`.
@@ -1078,40 +1058,46 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     }
 
     let resolved_ws = resolve_path(&options.workspace_dir.to_string_lossy(), None);
-    let gemini_path = resolved_ws.join("GEMINI.md");
+    let canon_ws = canonicalize_dir_sync(&resolved_ws);
+    let gemini_path = canon_ws.join("GEMINI.md");
 
-    let mut existing_text: Option<String> = None;
-    if let Ok(meta) = tokio::fs::symlink_metadata(&gemini_path).await {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    let gemini_for_read = gemini_path.clone();
+    let read_outcome =
+        tokio::task::spawn_blocking(move || read_existing_gemini_sync(&gemini_for_read))
+            .await
+            .unwrap_or(ReadExistingGeminiOutcome::Error);
+    let existing_text = match read_outcome {
+        ReadExistingGeminiOutcome::Missing => None,
+        ReadExistingGeminiOutcome::Loaded(text) => Some(text),
+        ReadExistingGeminiOutcome::SkippedSymlink => {
             return SwarmRulesSyncResult {
                 status: SwarmRulesSyncStatus::SkippedSymlink,
                 file_path: Some(gemini_path),
                 exclude_updated: false,
             };
         }
-        if meta.len() > ANTIGRAVITY_RULE_CAP_BYTES {
+        ReadExistingGeminiOutcome::SkippedSizeCap => {
             return SwarmRulesSyncResult {
                 status: SwarmRulesSyncStatus::SkippedSizeCap,
                 file_path: Some(gemini_path),
                 exclude_updated: false,
             };
         }
-        let Ok(raw_buf) = tokio::fs::read(&gemini_path).await else {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::Error,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
-        };
-        if detect_utf16_bom(&raw_buf).is_some() || raw_buf.contains(&0) {
+        ReadExistingGeminiOutcome::SkippedBinary => {
             return SwarmRulesSyncResult {
                 status: SwarmRulesSyncStatus::SkippedBinary,
                 file_path: Some(gemini_path),
                 exclude_updated: false,
             };
         }
-        existing_text = Some(String::from_utf8_lossy(&raw_buf).into_owned());
-    }
+        ReadExistingGeminiOutcome::Error => {
+            return SwarmRulesSyncResult {
+                status: SwarmRulesSyncStatus::Error,
+                file_path: Some(gemini_path),
+                exclude_updated: false,
+            };
+        }
+    };
 
     let cli_cmd = resolve_swarm_cli_command(&options.plugin_dir, env);
     let block = render_workspace_swarm_rules_block(&cli_cmd);
@@ -1138,7 +1124,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         };
     }
 
-    let git_info = resolve_git_repo_info(&resolved_ws).await;
+    let git_info = resolve_git_repo_info(&canon_ws).await;
     let mut exclude_path: Option<String> = None;
     let mut exclude_entry: Option<String> = None;
     let mut exclude_updated = false;
@@ -1164,7 +1150,14 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         }
     }
 
-    if write_file_atomically_sync(&gemini_path, &upserted.content).is_err() {
+    let gemini_for_write = gemini_path.clone();
+    let content_for_write = upserted.content;
+    let write_ok = tokio::task::spawn_blocking(move || {
+        write_file_atomically_sync(&gemini_for_write, &content_for_write).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if !write_ok {
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::Error,
             file_path: Some(gemini_path),
@@ -1175,7 +1168,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     let created = existing_text.is_none();
     record_tracked_swarm_rule(
         SwarmRulesTrackedEntry {
-            workspace_dir: resolved_ws.to_string_lossy().into_owned(),
+            workspace_dir: canon_ws.to_string_lossy().into_owned(),
             file_path: gemini_path.to_string_lossy().into_owned(),
             created_file: created,
             exclude_path,
@@ -1199,174 +1192,4 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         file_path: Some(gemini_path),
         exclude_updated,
     }
-}
-
-fn is_expected_gemini_md_path(path: &Path) -> bool {
-    !path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        && path.file_name().and_then(|n| n.to_str()) == Some("GEMINI.md")
-}
-
-fn is_expected_info_exclude_path(path: &Path) -> bool {
-    !path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-        && path.file_name().and_then(|n| n.to_str()) == Some("exclude")
-        && path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            == Some("info")
-}
-
-/// Removes all previously tracked `agy-fast` worker-CLI blocks and their exclude entries.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "callers pass Option::None without hasher turbofish"
-)]
-pub async fn cleanup_tracked_swarm_rules(
-    env: Option<&HashMap<String, String>>,
-) -> SwarmRulesCleanupResult {
-    let mut result = SwarmRulesCleanupResult::default();
-    let Some(resolved) = resolve_cache_paths(env) else {
-        return result;
-    };
-    let loaded = {
-        let strict_dirs = resolved.strict_dirs;
-        let cache_dir = resolved.cache_dir;
-        tokio::task::spawn_blocking(move || {
-            for dir in &strict_dirs {
-                if !verify_real_dir_owned(dir) {
-                    return None;
-                }
-            }
-            if !verify_real_dir_owned(&cache_dir) {
-                return None;
-            }
-            let real_cache = std::fs::canonicalize(&cache_dir).ok()?;
-            if !verify_real_dir_owned(&real_cache) {
-                return None;
-            }
-            let state_path = real_cache.join(SWARM_RULES_STATE_FILENAME);
-            let raw =
-                read_regular_file_nofollow_bounded(&state_path, SWARM_RULES_STATE_MAX_BYTES, true)
-                    .ok()?;
-            Some((real_cache, state_path, raw))
-        })
-        .await
-        .ok()
-        .flatten()
-    };
-    let Some((real_cache, state_path, raw_bytes)) = loaded else {
-        return result;
-    };
-    let Ok(state) = serde_json::from_slice::<SwarmRulesStateFile>(&raw_bytes) else {
-        return result;
-    };
-
-    let mut remaining: Vec<SwarmRulesTrackedEntry> = Vec::new();
-    for entry in state.entries {
-        if entry.file_path.is_empty() || has_unsafe_control_chars(&entry.file_path) {
-            continue;
-        }
-        let fp = PathBuf::from(&entry.file_path);
-        if !is_expected_gemini_md_path(&fp) {
-            continue;
-        }
-        let mut failed = false;
-        let fp_for_read = fp.clone();
-        let read_outcome = tokio::task::spawn_blocking(move || {
-            if !fp_for_read.parent().is_some_and(is_real_dir) || !is_real_file(&fp_for_read) {
-                return None;
-            }
-            let content = read_regular_file_nofollow_bounded(
-                &fp_for_read,
-                SWARM_RULES_TARGET_MAX_BYTES,
-                false,
-            )
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok());
-            Some(content)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(content_opt) = read_outcome {
-            if let Some(content) = content_opt {
-                let stripped =
-                    strip_marked_block(&content, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
-                if stripped.removed {
-                    let fp_for_write = fp.clone();
-                    if entry.created_file && stripped.is_empty {
-                        let deleted = tokio::task::spawn_blocking(move || {
-                            fp_for_write.parent().is_some_and(is_real_dir)
-                                && is_real_file(&fp_for_write)
-                                && std::fs::remove_file(&fp_for_write).is_ok()
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if deleted {
-                            result.deleted_files += 1;
-                        } else {
-                            failed = true;
-                        }
-                    } else {
-                        let next_content = stripped.content;
-                        let written = tokio::task::spawn_blocking(move || {
-                            fp_for_write.parent().is_some_and(is_real_dir)
-                                && is_real_file(&fp_for_write)
-                                && write_file_atomically_sync(&fp_for_write, &next_content).is_ok()
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if written {
-                            result.cleaned_files += 1;
-                        } else {
-                            failed = true;
-                        }
-                    }
-                }
-            } else {
-                failed = true;
-            }
-        }
-        if !failed
-            && let (Some(ex_path), Some(ex_entry)) = (
-                entry.exclude_path.as_deref(),
-                entry.exclude_entry.as_deref(),
-            )
-            && !ex_path.is_empty()
-            && !ex_entry.is_empty()
-            && !has_unsafe_control_chars(ex_path)
-            && is_expected_info_exclude_path(Path::new(ex_path))
-            && remove_git_info_exclude_entry(Path::new(ex_path), ex_entry).await
-        {
-            result.cleaned_excludes += 1;
-        }
-        if failed {
-            remaining.push(entry);
-        }
-    }
-
-    result.remaining_entries = remaining.len();
-    let _ = tokio::task::spawn_blocking(move || {
-        if !verify_real_dir_owned(&real_cache) {
-            return;
-        }
-        if remaining.is_empty() {
-            if is_real_file(&state_path) {
-                let _ = std::fs::remove_file(&state_path);
-            }
-        } else if is_real_file(&state_path)
-            && let Ok(json) = serde_json::to_string_pretty(&SwarmRulesStateFile {
-                version: 1,
-                entries: remaining,
-            })
-        {
-            let _ = write_file_atomically_sync(&state_path, &format!("{json}\n"));
-        }
-    })
-    .await;
-    result
 }

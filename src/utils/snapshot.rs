@@ -81,8 +81,6 @@ static PYPROJECT_PYTEST_EQ_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*pytest\s*=").ok());
 static PYPROJECT_PYTEST_DEP_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?m)["']pytest(?:[\s"'<>=!~;\[]|$)"#).ok());
-static CARGO_WORKSPACE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*\[workspace\]").ok());
 static GO_MOD_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^module\s+(\S+)").ok());
 static SIMPLE_WS_GLOB_RE: LazyLock<Option<Regex>> =
@@ -452,8 +450,9 @@ pub fn detect_oversized_workspace_rule_files_with_limit(
         if Instant::now() >= deadline {
             break;
         }
-        if let Ok(meta) = std::fs::metadata(cwd.join(&rel_path))
+        if let Ok(meta) = std::fs::symlink_metadata(cwd.join(&rel_path))
             && meta.is_file()
+            && !meta.file_type().is_symlink()
             && meta.len() > limit
         {
             results.push((rel_path, meta.len()));
@@ -1811,8 +1810,34 @@ fn format_env_anchor(
 }
 
 fn has_pyproject_tool(raw: &str, tool: &str) -> bool {
-    let pattern = format!(r"(?m)^\s*\[{{1,2}}tool\.{tool}(?:\s*\]|\.)");
-    Regex::new(&pattern).is_ok_and(|r| r.is_match(raw))
+    let needle = format!("tool.{tool}");
+    raw.lines().any(|line| {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix('[') else {
+            return false;
+        };
+        let rest = rest.strip_prefix('[').unwrap_or(rest);
+        let Some(after) = rest.strip_prefix(&needle) else {
+            return false;
+        };
+        after.starts_with(']') || after.starts_with('.') || after.starts_with(char::is_whitespace)
+    })
+}
+
+fn cargo_manifest_declares_workspace_members(raw: &str) -> bool {
+    let mut in_workspace = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('[') {
+            let header = rest.trim_end_matches(']').trim();
+            in_workspace = header == "workspace";
+            continue;
+        }
+        if in_workspace && t.split('=').next().is_some_and(|k| k.trim() == "members") {
+            return true;
+        }
+    }
+    false
 }
 
 async fn detect_manifests_in_dir(
@@ -1836,7 +1861,8 @@ async fn detect_manifests_in_dir(
             SNAPSHOT_MANIFEST_MAX_BYTES,
         )
         .await
-        && let Ok(Value::Object(pkg)) = serde_json::from_str::<Value>(&raw)
+        && let Ok(Value::Object(pkg)) =
+            serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
     {
         let pkg_name = pkg
             .get("name")
@@ -1999,13 +2025,45 @@ async fn detect_manifests_in_dir(
         )
         .await
     {
-        let is_ws = CARGO_WORKSPACE_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(&raw));
+        let is_ws = cargo_manifest_declares_workspace_members(&raw);
         if is_ws {
             hints.push(format!("{prefix}Cargo.toml (workspace)"));
         } else {
             hints.push(format!("{prefix}Cargo.toml"));
+        }
+    }
+
+    if prefix.is_empty() {
+        for name in [
+            "go.work",
+            ".golangci.yml",
+            ".golangci.yaml",
+            "rust-toolchain.toml",
+            "ruff.toml",
+            ".ruff.toml",
+            "pyrightconfig.json",
+            "biome.json",
+            "biome.jsonc",
+            "turbo.json",
+            "nx.json",
+            "justfile",
+            "Justfile",
+        ] {
+            if has_file(name) {
+                hints.push(format!("{prefix}{name}"));
+            }
+        }
+        if known_files.is_some_and(|s| {
+            s.iter().any(|n| {
+                n.starts_with("playwright.config.")
+                    || n.starts_with("vitest.config.")
+                    || n.starts_with("jest.config.")
+            })
+        }) {
+            hints.push(format!("{prefix}test-runner config"));
+        }
+        if dir_path.join(".venv").is_dir() {
+            hints.push(format!("{prefix}.venv"));
         }
     }
 
@@ -2494,7 +2552,7 @@ pub async fn build_workspace_snapshot_with_options(
     options: &SnapshotOptions,
 ) -> Option<String> {
     let max_chars = options.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
-    let max_bytes = options.max_bytes.unwrap_or(max_chars);
+    let max_bytes = options.max_bytes.unwrap_or(max_chars).min(max_chars);
     let git_timeout_ms = options.git_timeout_ms.unwrap_or(DEFAULT_GIT_TIMEOUT_MS);
     let scan_timeout_ms = options
         .scan_timeout_ms
@@ -2515,7 +2573,11 @@ pub async fn build_workspace_snapshot_with_options(
         return None;
     };
 
-    let git_fut = get_git_summary(cwd, &workspace_canon, git_timeout_ms);
+    let git_task = {
+        let cwd_owned = cwd.to_path_buf();
+        let canon_owned = workspace_canon.clone();
+        tokio::spawn(async move { get_git_summary(&cwd_owned, &canon_owned, git_timeout_ms).await })
+    };
     let top_res = race_with_deadline(read_dir_infos(cwd), deadline).await;
     let is_home_root = is_home_or_system_root_check(cwd);
 
@@ -2564,7 +2626,7 @@ pub async fn build_workspace_snapshot_with_options(
     let cache = SubdirCache::new(cwd, workspace_canon.clone(), deadline);
     let root_manifest = root_manifest_fut.await;
     let (git_summary, (tree_summary, rules_summary), (project_summary, env_summary, ws_summary)) = tokio::join!(
-        git_fut,
+        async { git_task.await.ok().flatten() },
         get_two_level_tree(
             cwd,
             &top_res,

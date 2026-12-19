@@ -27,9 +27,18 @@ pub use truncate::{
     truncate_head_tail_with_notice, truncate_with_byte_notice, truncate_with_notice,
 };
 
-/// Matches standard ANSI CSI / OSC escape sequences.
+/// Matches standard ANSI CSI, OSC, DCS/APC/PM/SOS (including unterminated/truncated
+/// sequences at end-of-line/EOF), and single-character escape sequences.
 static ANSI_REGEX: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])").ok()
+    Regex::new(concat!(
+        r"\x1B(?:",
+        r"\[[0-?]*[ -/]*(?:[@-~]|(?m:$))",
+        r"|\][^\x07\x1B\n]*(?:\x07|\x1B\\|\x1B?(?m:$))",
+        r"|[P_^X][^\x07\x1B\n]*(?:\x07|\x1B\\|\x1B?(?m:$))",
+        r"|[@-Z\\-_]",
+        r")",
+    ))
+    .ok()
 });
 
 static LINE_ERASE_CSI_RE: LazyLock<Option<Regex>> =
@@ -39,9 +48,9 @@ static LEADING_CLEAR_TO_EOL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^(?:\x1B\[(?:[0-9;]*m|[01]?G|\?[0-9;]*[hl]))*(?:\x1B\[0?K)+").ok()
 });
 
-/// Strip standard ANSI CSI, OSC, and single-character escape sequences from `text`.
+/// Strip standard ANSI CSI, OSC, DCS/APC/PM/SOS, and single-character escape sequences from `text`.
 pub fn strip_ansi(text: &str) -> String {
-    if !text.contains('\x1B') {
+    if memchr::memchr(b'\x1B', text.as_bytes()).is_none() {
         return text.to_owned();
     }
     ANSI_REGEX.as_ref().map_or_else(
@@ -50,9 +59,28 @@ pub fn strip_ansi(text: &str) -> String {
     )
 }
 
-/// Clean terminal carriage-return progress overwrites and ANSI line-erase sequences
-/// (`\x1b[2K`, `\x1b[K`, `\x1b[0K`) so cleared spinner frames never leak into output.
+fn collapse_backspaces(text: &str) -> String {
+    if memchr::memchr(b'\x08', text.as_bytes()).is_none() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\x08' {
+            out.pop();
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Clean terminal carriage-return progress overwrites, backspace spinner overwrites (`\x08`),
+/// and ANSI line-erase sequences (`\x1b[2K`, `\x1b[K`, `\x1b[0K`) so cleared spinner frames
+/// never leak into output.
 pub fn normalize_terminal_output(raw: &str) -> String {
+    if memchr::memchr3(b'\x1B', b'\r', b'\x08', raw.as_bytes()).is_none() {
+        return raw.trim_end_matches(is_js_whitespace).to_owned();
+    }
     let lf_normalized = raw.replace("\r\n", "\n");
     let mut normalized_lines: Vec<String> = Vec::new();
 
@@ -71,7 +99,8 @@ pub fn normalize_terminal_output(raw: &str) -> String {
         };
 
         if !working.contains('\r') && !had_line_erase {
-            normalized_lines.push(strip_ansi(working));
+            let stripped = strip_ansi(working);
+            normalized_lines.push(collapse_backspaces(&stripped));
             continue;
         }
 
@@ -82,10 +111,10 @@ pub fn normalize_terminal_output(raw: &str) -> String {
                 && let Some(m) = re.find(seg)
             {
                 let rest = seg.get(m.end()..).unwrap_or("");
-                current_frame = strip_ansi(rest);
+                current_frame = collapse_backspaces(&strip_ansi(rest));
                 continue;
             }
-            let clean_seg = strip_ansi(seg);
+            let clean_seg = collapse_backspaces(&strip_ansi(seg));
             if !clean_seg.is_empty() {
                 current_frame = clean_seg;
             }

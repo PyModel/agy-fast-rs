@@ -11,6 +11,7 @@ use crate::utils::fs_utils::{
     resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::strip_ansi;
+use crate::utils::session_workspace::is_same_or_subdir;
 use crate::utils::utf16::{slice_safe_chars, utf16_len};
 
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
@@ -24,6 +25,25 @@ static PAREN_DIAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static COLON_ERR_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:[-*]\s+)?((?:[A-Za-z]:[\\/])?[^:\r\n]+?):([0-9]+)(?::([0-9]+))?(?::|\s+-\s+)\s*(.+)$").ok()
 });
+static RUST_PANIC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?-u:\b)panicked at\s+(?:(?:'[^'\r\n]*'|"[^"\r\n]*"),\s*)?((?:[A-Za-z]:[\\/])?[^\s:\r\n]+?):([0-9]+)(?::[0-9]+)?:?\s*$"#).ok()
+});
+static BIOME_DIAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:[-*]\s+)?((?:[A-Za-z]:[\\/])?[^:\r\n]+?):([0-9]+):([0-9]+)\s+(?:lint/[A-Za-z0-9_/-]+|format|parse|assist/[A-Za-z0-9_/-]+)(?:\s|$)").ok()
+});
+static GO_PANIC_FRAME_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\t((?:[A-Za-z]:[\\/])?[^:\r\n]+?\.go):([0-9]+)(?:\s+\+0x[0-9a-fA-F]+)?\s*$").ok()
+});
+static JS_STACK_PAREN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*at\s+.+\((?:file://)?((?:[A-Za-z]:[\\/])?[^():\r\n]+?):([0-9]+)(?::[0-9]+)?\)\s*$",
+    )
+    .ok()
+});
+static JS_STACK_BARE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\s*at\s+(?:file://)?((?:[A-Za-z]:[\\/])?[^\s():\r\n]+?):([0-9]+)(?::[0-9]+)?\s*$")
+        .ok()
+});
 static PY_TRACE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"^\s*File\s+"([^"\r\n]+)",\s*line\s+([0-9]+)(?-u:\b)"#).ok());
 static PY_TRACE_HEADER_RE: LazyLock<Option<Regex>> =
@@ -31,18 +51,22 @@ static PY_TRACE_HEADER_RE: LazyLock<Option<Regex>> =
 static OMISSION_MARKER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\.\.\.\s+(?:\[truncated:|\()").ok());
 static FRAME_PIPE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:>\s*)?[0-9]+\s*\|\s").ok());
+    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:>\s*)?[0-9]+\s*[|│]\s").ok());
+static FRAME_POINTER_GUTTER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*>\s*[0-9]+\s*[|│]\s").ok());
+static FRAME_UNDERLINE_PIPE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*[|│╵]\s*[\^~]+").ok());
 static FRAME_ARROW_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*-->\s+\S+:[0-9]+:[0-9]+").ok());
 static FRAME_GUTTER_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*[0-9]*\s*\|").ok());
+    LazyLock::new(|| Regex::new(r"(?m)^\s*(?:>\s*)?[0-9]*\s*[|│]").ok());
 static FRAME_TILDE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*[0-9]+\s{2,}\S.*\r?\n\s+~{2,}\s*$").ok());
 static ERR_MSG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:fatal|syntax|type|runtime|parse|compile|build)\s+)?error(?-u:\b)").ok()
 });
 static ERR_CODE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:TS[0-9]{4}|[EF][0-9]{3,4})(?-u:\b)").ok());
+    LazyLock::new(|| Regex::new(r"^(?:TS[0-9]{4}|[A-Z]{1,4}[0-9]{3,4})(?-u:\b)").ok());
 static WARN_MSG_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)^warning(?-u:\b)").ok());
 static WARN_CODE_RE: LazyLock<Option<Regex>> =
@@ -53,26 +77,79 @@ struct CandidateSite {
     line: usize,
 }
 
-fn has_existing_code_frames(text: &str) -> bool {
-    if FRAME_PIPE_RE.as_ref().is_some_and(|r| r.is_match(text)) {
-        return true;
+struct CachedSourceFile {
+    buf: Vec<u8>,
+    effective_end: usize,
+    line_starts: Vec<usize>,
+}
+
+impl CachedSourceFile {
+    fn from_bytes(buf: Vec<u8>) -> Self {
+        let start = if has_utf8_bom(&buf) { 3 } else { 0 };
+        let mut effective_end = buf.len();
+        if effective_end > start && buf.get(effective_end - 1) == Some(&b'\n') {
+            effective_end -= 1;
+        }
+        let mut line_starts = vec![start];
+        if let Some(slice) = buf.get(start..effective_end) {
+            for nl in memchr::memchr_iter(b'\n', slice) {
+                line_starts.push(start + nl + 1);
+            }
+        }
+        Self {
+            buf,
+            effective_end,
+            line_starts,
+        }
     }
+
+    const fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    fn line_cow(&self, one_based_line: usize) -> std::borrow::Cow<'_, str> {
+        let Some(&start) = self.line_starts.get(one_based_line.saturating_sub(1)) else {
+            return std::borrow::Cow::Borrowed("");
+        };
+        let mut end = self
+            .line_starts
+            .get(one_based_line)
+            .map_or(self.effective_end, |&next| next.saturating_sub(1));
+        if end > start && self.buf.get(end - 1) == Some(&b'\r') {
+            end -= 1;
+        }
+        String::from_utf8_lossy(self.buf.get(start..end).unwrap_or(&[]))
+    }
+}
+
+fn has_existing_code_frames(text: &str) -> bool {
     if FRAME_ARROW_RE.as_ref().is_some_and(|r| r.is_match(text))
         && FRAME_GUTTER_RE.as_ref().is_some_and(|r| r.is_match(text))
     {
         return true;
     }
+    if FRAME_PIPE_RE.as_ref().is_some_and(|r| r.is_match(text)) {
+        if FRAME_UNDERLINE_PIPE_RE
+            .as_ref()
+            .is_some_and(|r| r.is_match(text))
+        {
+            return true;
+        }
+        if FRAME_POINTER_GUTTER_RE
+            .as_ref()
+            .is_some_and(|r| r.is_match(text))
+            && FRAME_GUTTER_RE
+                .as_ref()
+                .is_some_and(|r| r.find_iter(text).take(2).count() >= 2)
+        {
+            return true;
+        }
+    }
     FRAME_TILDE_RE.as_ref().is_some_and(|r| r.is_match(text))
 }
 
 fn is_inside_dir(target: &Path, root: &Path) -> bool {
-    let rel = relative_path(root, target);
-    let s = rel.to_string_lossy();
-    if s.is_empty() {
-        return false;
-    }
-    let sep = std::path::MAIN_SEPARATOR;
-    s != ".." && !s.starts_with(&format!("..{sep}")) && !rel.is_absolute()
+    is_same_or_subdir(target, root) && !is_same_or_subdir(root, target)
 }
 
 fn is_sensitive_file(p: &Path) -> bool {
@@ -80,12 +157,19 @@ fn is_sensitive_file(p: &Path) -> bool {
         return false;
     };
     let lower = base.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
-        || lower == ".npmrc"
-        || lower == ".netrc"
+    matches!(
+        lower.as_str(),
+        ".env"
+            | ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | ".pgpass"
+            | ".git-credentials"
+            | "credentials.json"
+    ) || lower.starts_with(".env.")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
         || [".pem", ".key", ".p12", ".pfx"]
             .iter()
             .any(|suffix| lower.ends_with(suffix))
@@ -153,20 +237,62 @@ fn extract_candidate_sites(failure_text: &str) -> Vec<CandidateSite> {
             }
             continue;
         }
+        if let Some(caps) = RUST_PANIC_RE.as_ref().and_then(|r| r.captures(line)) {
+            flush_py(&mut pending_py, &mut errors);
+            if let (Some(p), Some(l)) = (caps.get(1), caps.get(2))
+                && let Some(c) = parse_valid_candidate(p.as_str(), l.as_str())
+            {
+                errors.push(c);
+            }
+            continue;
+        }
+        if let Some(caps) = BIOME_DIAG_RE.as_ref().and_then(|r| r.captures(line)) {
+            flush_py(&mut pending_py, &mut errors);
+            if let (Some(p), Some(l)) = (caps.get(1), caps.get(2))
+                && let Some(c) = parse_valid_candidate(p.as_str(), l.as_str())
+            {
+                errors.push(c);
+            }
+            continue;
+        }
+        if let Some(caps) = GO_PANIC_FRAME_RE.as_ref().and_then(|r| r.captures(line)) {
+            flush_py(&mut pending_py, &mut errors);
+            if let (Some(p), Some(l)) = (caps.get(1), caps.get(2))
+                && let Some(c) = parse_valid_candidate(p.as_str(), l.as_str())
+            {
+                errors.push(c);
+            }
+            continue;
+        }
+        if let Some(caps) = JS_STACK_PAREN_RE
+            .as_ref()
+            .and_then(|r| r.captures(line))
+            .or_else(|| JS_STACK_BARE_RE.as_ref().and_then(|r| r.captures(line)))
+        {
+            flush_py(&mut pending_py, &mut errors);
+            if let (Some(p), Some(l)) = (caps.get(1), caps.get(2))
+                && let Some(c) = parse_valid_candidate(p.as_str(), l.as_str())
+            {
+                errors.push(c);
+            }
+            continue;
+        }
         if let Some(caps) = COLON_ERR_RE.as_ref().and_then(|r| r.captures(line))
             && let (Some(p), Some(l), Some(m)) = (caps.get(1), caps.get(2), caps.get(4))
         {
             let cand_path = p.as_str().trim();
-            let has_col = caps.get(3).is_some();
             let msg = m.as_str().trim();
+            let is_warn_code = WARN_CODE_RE.as_ref().is_some_and(|r| r.is_match(msg));
             let is_err = ERR_MSG_RE.as_ref().is_some_and(|r| r.is_match(msg))
-                || ERR_CODE_RE.as_ref().is_some_and(|r| r.is_match(msg));
-            let is_warn = !is_err
-                && (WARN_MSG_RE.as_ref().is_some_and(|r| r.is_match(msg))
-                    || WARN_CODE_RE.as_ref().is_some_and(|r| r.is_match(msg)));
-            let is_go =
-                !is_err && !is_warn && has_col && cand_path.to_ascii_lowercase().ends_with(".go");
-            if is_err || is_warn || is_go {
+                || (!is_warn_code && ERR_CODE_RE.as_ref().is_some_and(|r| r.is_match(msg)));
+            let is_warn =
+                !is_err && (WARN_MSG_RE.as_ref().is_some_and(|r| r.is_match(msg)) || is_warn_code);
+            let lower_path = cand_path.to_ascii_lowercase();
+            let path_ext = Path::new(&lower_path).extension().and_then(|e| e.to_str());
+            let is_go = !is_err && !is_warn && path_ext == Some("go");
+            let is_pytest_short =
+                !is_err && !is_warn && path_ext == Some("py") && msg.starts_with("in ");
+            if is_err || is_warn || is_go || is_pytest_short {
                 flush_py(&mut pending_py, &mut errors);
                 if let Some(c) = parse_valid_candidate(cand_path, l.as_str()) {
                     if is_warn {
@@ -192,18 +318,23 @@ fn extract_candidate_sites(failure_text: &str) -> Vec<CandidateSite> {
     errors
 }
 
-fn format_snippet(rel_path: &str, lines: &[String], target_line: usize, radius: usize) -> String {
+fn format_snippet(
+    rel_path: &str,
+    file: &CachedSourceFile,
+    target_line: usize,
+    radius: usize,
+) -> String {
     let start = target_line.saturating_sub(radius).max(1);
-    let end = (target_line + radius).min(lines.len());
+    let end = (target_line + radius).min(file.line_count());
     let width = end.to_string().len();
     let mut out = vec![format!("@ {rel_path}:{start}-{end}")];
     for ln in start..=end {
         let marker = if ln == target_line { "> " } else { "  " };
-        let content = lines.get(ln - 1).map_or("", String::as_str);
-        if utf16_len(content) > MAX_SOURCE_LINE_CHARS {
+        let content = file.line_cow(ln);
+        if utf16_len(&content) > MAX_SOURCE_LINE_CHARS {
             out.push(format!(
                 "{marker}{ln:>width$}: {}...",
-                slice_safe_chars(content, MAX_SOURCE_LINE_CHARS - 3)
+                slice_safe_chars(&content, MAX_SOURCE_LINE_CHARS - 3)
             ));
         } else {
             out.push(format!("{marker}{ln:>width$}: {content}"));
@@ -248,7 +379,7 @@ pub fn hydrate_error_context(
     }
 
     let mut real_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-    let mut lines_cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
+    let mut file_cache: HashMap<PathBuf, Option<CachedSourceFile>> = HashMap::new();
     let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
     let mut resolved_sites: Vec<(String, PathBuf, usize)> = Vec::new();
     let mut unmatched_probes = 0usize;
@@ -284,7 +415,7 @@ pub fn hydrate_error_context(
         if seen.contains(&(real_path.clone(), cand.line)) {
             continue;
         }
-        if !lines_cache.contains_key(&real_path) {
+        if !file_cache.contains_key(&real_path) {
             if unmatched_probes >= MAX_PROBES {
                 break;
             }
@@ -296,25 +427,16 @@ pub fn hydrate_error_context(
                             && memchr::memchr(0, buf).is_none()
                             && detect_utf16_bom(buf).is_none()
                     })
-                    .map(|buf| {
-                        let slice = if has_utf8_bom(&buf) {
-                            buf.get(3..).unwrap_or(&[])
-                        } else {
-                            &buf
-                        };
-                        let text = String::from_utf8_lossy(slice).replace("\r\n", "\n");
-                        let trimmed = text.strip_suffix('\n').unwrap_or(&text);
-                        trimmed.split('\n').map(str::to_string).collect::<Vec<_>>()
-                    });
+                    .map(CachedSourceFile::from_bytes);
             if loaded.is_none() {
                 unmatched_probes += 1;
             }
-            lines_cache.insert(real_path.clone(), loaded);
+            file_cache.insert(real_path.clone(), loaded);
         }
-        let Some(Some(file_lines)) = lines_cache.get(&real_path) else {
+        let Some(Some(source_file)) = file_cache.get(&real_path) else {
             continue;
         };
-        if cand.line < 1 || cand.line > file_lines.len() {
+        if cand.line < 1 || cand.line > source_file.line_count() {
             unmatched_probes += 1;
             if unmatched_probes >= MAX_PROBES {
                 break;
@@ -333,7 +455,7 @@ pub fn hydrate_error_context(
     let prefix = "Source context:\n";
     let mut accepted: Vec<String> = Vec::new();
     for (rel, real_path, line) in resolved_sites {
-        let Some(Some(file_lines)) = lines_cache.get(&real_path) else {
+        let Some(Some(source_file)) = file_cache.get(&real_path) else {
             continue;
         };
         let radii: Vec<usize> = if accepted.is_empty() {
@@ -342,7 +464,7 @@ pub fn hydrate_error_context(
             vec![radius]
         };
         for r in radii {
-            let snippet = format_snippet(&rel, file_lines, line, r);
+            let snippet = format_snippet(&rel, source_file, line, r);
             let mut trial = accepted.clone();
             trial.push(snippet.clone());
             let next_text = format!("{prefix}{}", trial.join("\n"));

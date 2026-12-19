@@ -1,10 +1,10 @@
 //! Port of `src/utils/workspace-cache.ts` and `src/utils/path-suggest.ts`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 
@@ -14,6 +14,7 @@ use crate::utils::fs_utils::{
     resolve_path, to_posix_path, walk_files_sync,
 };
 use crate::utils::fuzzy_match::fuzzy_score_path;
+use crate::utils::session_workspace::is_same_or_subdir;
 use crate::utils::utf16::utf16_len;
 
 pub const OUTLINE_CACHE_MAX_ENTRIES: usize = 256;
@@ -45,9 +46,13 @@ pub struct CachedFileIndex {
 
 static OUTLINE_CACHE: LazyLock<Mutex<IndexMap<String, CachedOutlineEntry>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
-static FILE_INDEX_CACHE: LazyLock<Mutex<IndexMap<String, CachedFileIndex>>> =
+static FILE_INDEX_CACHE: LazyLock<Mutex<IndexMap<String, (CachedFileIndex, Instant)>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
 static FILE_INDEX_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -62,23 +67,12 @@ fn norm_cache_path(p: &Path) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-fn norm_inv_path(p: &Path) -> String {
-    let s = resolve_path(&p.to_string_lossy(), None)
-        .to_string_lossy()
-        .into_owned();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        s.to_lowercase()
-    } else {
-        s
-    }
-}
-
 pub(crate) fn get_cached_outline(
     abs_path: &Path,
     fp: FileFingerprint,
 ) -> Option<CachedOutlineEntry> {
     let key = norm_cache_path(abs_path);
-    let mut cache = OUTLINE_CACHE.lock().ok()?;
+    let mut cache = lock_recover(&OUTLINE_CACHE);
     let entry = cache.shift_remove(&key)?;
     if entry.fingerprint.mtime_ms != fp.mtime_ms
         || entry.fingerprint.ctime_ms != fp.ctime_ms
@@ -100,9 +94,7 @@ pub fn set_cached_outline(
     symbols: Vec<SymbolEntry>,
 ) {
     let key = norm_cache_path(abs_path);
-    let Ok(mut cache) = OUTLINE_CACHE.lock() else {
-        return;
-    };
+    let mut cache = lock_recover(&OUTLINE_CACHE);
     cache.shift_remove(&key);
     while cache.len() >= OUTLINE_CACHE_MAX_ENTRIES {
         cache.shift_remove_index(0);
@@ -119,7 +111,8 @@ pub fn set_cached_outline(
 }
 
 pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf], created_any: bool) {
-    if let Ok(mut cache) = OUTLINE_CACHE.lock() {
+    {
+        let mut cache = lock_recover(&OUTLINE_CACHE);
         for p in written_paths {
             let key = norm_cache_path(p);
             cache.shift_remove(&key);
@@ -136,44 +129,54 @@ pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf], created_a
             }
         }
     }
-    for p in written_paths {
-        let is_ignore = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|b| matches!(b, ".gitignore" | ".ignore" | ".rgignore"));
-        if created_any || is_ignore {
-            FILE_INDEX_GEN.fetch_add(1, Ordering::Relaxed);
-            let target = norm_inv_path(p);
-            if let Ok(mut fcache) = FILE_INDEX_CACHE.lock() {
-                let to_drop: Vec<String> = fcache
-                    .iter()
-                    .filter(|(_, entry)| {
-                        let r = norm_inv_path(&entry.root_dir);
-                        let under_r = target == r || target.starts_with(&format!("{r}/"));
-                        let under_real = entry.real_root_dir.as_ref().is_some_and(|rr| {
-                            let s = norm_inv_path(rr);
-                            target == s || target.starts_with(&format!("{s}/"))
-                        });
-                        under_r || under_real
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in to_drop {
-                    fcache.shift_remove(&k);
-                }
-            }
-        }
+
+    let index_paths: Vec<(PathBuf, Option<PathBuf>)> = written_paths
+        .iter()
+        .filter(|p| {
+            created_any
+                || p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|b| matches!(b, ".gitignore" | ".ignore" | ".rgignore"))
+        })
+        .map(|p| {
+            let resolved = resolve_path(&p.to_string_lossy(), None);
+            let canon = std::fs::canonicalize(&resolved).ok();
+            (resolved, canon)
+        })
+        .collect();
+
+    if index_paths.is_empty() {
+        return;
+    }
+
+    FILE_INDEX_GEN.fetch_add(1, Ordering::Relaxed);
+    let mut fcache = lock_recover(&FILE_INDEX_CACHE);
+    let to_drop: Vec<String> = fcache
+        .iter()
+        .filter(|(_, (entry, _))| {
+            index_paths.iter().any(|(resolved, canon)| {
+                let under_r = is_same_or_subdir(resolved, &entry.root_dir)
+                    || canon
+                        .as_ref()
+                        .is_some_and(|tc| is_same_or_subdir(tc, &entry.root_dir));
+                let under_real = entry.real_root_dir.as_ref().is_some_and(|rr| {
+                    is_same_or_subdir(resolved, rr)
+                        || canon.as_ref().is_some_and(|tc| is_same_or_subdir(tc, rr))
+                });
+                under_r || under_real
+            })
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_drop {
+        fcache.shift_remove(&k);
     }
 }
 
 pub fn clear_workspace_caches() {
     FILE_INDEX_GEN.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut c) = OUTLINE_CACHE.lock() {
-        c.clear();
-    }
-    if let Ok(mut c) = FILE_INDEX_CACHE.lock() {
-        c.clear();
-    }
+    lock_recover(&OUTLINE_CACHE).clear();
+    lock_recover(&FILE_INDEX_CACHE).clear();
 }
 
 pub(crate) fn get_or_build_workspace_file_index_sync(
@@ -191,13 +194,15 @@ pub(crate) fn get_or_build_workspace_file_index_sync(
         u8::from(include_hidden),
         u8::from(respect_gitignore)
     );
-    let now = now_ms();
-    if let Ok(mut cache) = FILE_INDEX_CACHE.lock()
-        && let Some(entry) = cache.shift_remove(&key)
-        && now.saturating_sub(entry.created_at_ms) <= FILE_INDEX_CACHE_TTL_MS
+    let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
     {
-        cache.insert(key, entry.clone());
-        return entry;
+        let mut cache = lock_recover(&FILE_INDEX_CACHE);
+        if let Some((entry, inserted_at)) = cache.shift_remove(&key)
+            && inserted_at.elapsed() <= ttl
+        {
+            cache.insert(key, (entry.clone(), inserted_at));
+            return entry;
+        }
     }
     let start_gen = FILE_INDEX_GEN.load(Ordering::Relaxed);
     let real_root = std::fs::canonicalize(&resolved).ok();
@@ -225,6 +230,7 @@ pub(crate) fn get_or_build_workspace_file_index_sync(
             ..WalkOptions::default()
         },
     );
+    let inserted_at = Instant::now();
     let index = CachedFileIndex {
         root_dir: resolved,
         real_root_dir: real_root,
@@ -240,13 +246,13 @@ pub(crate) fn get_or_build_workspace_file_index_sync(
         && !index.timed_out
         && !index.dirs_truncated
         && FILE_INDEX_GEN.load(Ordering::Relaxed) == start_gen
-        && let Ok(mut cache) = FILE_INDEX_CACHE.lock()
     {
+        let mut cache = lock_recover(&FILE_INDEX_CACHE);
         cache.shift_remove(&key);
         while cache.len() >= FILE_INDEX_CACHE_MAX_WORKSPACES {
             cache.shift_remove_index(0);
         }
-        cache.insert(key, index.clone());
+        cache.insert(key, (index.clone(), inserted_at));
     }
     index
 }
@@ -451,8 +457,9 @@ fn score_basename_similarity(query_base: &str, cand_base: &str) -> i64 {
 
 fn is_within_dir(root: &Path, cand: &Path) -> bool {
     let rel = relative_path(root, cand);
-    let s = rel.to_string_lossy();
-    !s.is_empty() && !s.starts_with("..") && !rel.is_absolute()
+    !rel.as_os_str().is_empty()
+        && !rel.is_absolute()
+        && !rel.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 pub(crate) fn suggest_similar_paths_sync(
