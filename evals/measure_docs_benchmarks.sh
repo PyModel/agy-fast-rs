@@ -264,7 +264,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     finally:
         warm.close()
 
-    # 4. Warmed apply_edits (3-file atomic edit + dryRun diff) in an isolated temp workspace
+    # 4. Warmed apply_edits (3-file atomic edit) in an isolated temp workspace
     edit_ws = tmp / "edit-ws"
     (edit_ws / "src").mkdir(parents=True)
     for idx in range(1, 4):
@@ -275,7 +275,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     warm_edit = WarmMcpSession(bin_path, edit_ws, env)
     try:
         apply_edit_samples: list[float] = []
-        for step in range(min(20, samples)):
+        for step in range(samples):
             cur = step + 1
             nxt = step + 2
             ms, _ = warm_edit.call_tool(
@@ -302,7 +302,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
         py_cmd = f"{sys.executable} -c \"import time; time.sleep(0.12); print('ok')\""
         conc_samples: list[float] = []
         seq_samples: list[float] = []
-        for _ in range(5):
+        for _ in range(samples):
             ms_c, _ = warm_edit.call_tool(
                 "run_checks",
                 {
@@ -379,6 +379,10 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     plugin_ver = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
     bin_bytes = bin_path.stat().st_size
 
+    for timings in (cold_samples, hook_samples, batch_search_samples, outline_samples,
+                    slice_samples, apply_edit_samples, conc_samples, seq_samples):
+        if len(timings) != samples:
+            raise RuntimeError(f"Expected {samples} latency samples, got {len(timings)}")
     cold_stats = summarize_ms(cold_samples)
     hook_stats = summarize_ms(hook_samples)
     search_stats = summarize_ms(batch_search_samples)
