@@ -1,11 +1,14 @@
 //! Port of `src/utils/spill.ts`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
@@ -13,6 +16,35 @@ use crate::utils::fs_utils::{
     resolve_path, verify_real_dir_owned,
 };
 use crate::utils::utf16::{slice_utf8_bytes, utf16_len};
+
+static SPILL_SECRET_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?-u:\b)(?:",
+        r"gh[pousr]_[A-Za-z0-9]{20,}",
+        r"|github_pat_[A-Za-z0-9_]{20,}",
+        r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}",
+        r"|AKIA[0-9A-Z]{16}",
+        r"|xox[baprs]-[A-Za-z0-9-]{10,}",
+        r")(?-u:\b)",
+    ))
+    .ok()
+});
+
+static SPILL_BEARER_SECRET_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}").ok());
+
+fn scrub_spill_secrets(raw: &str) -> Cow<'_, str> {
+    let after_tokens = SPILL_SECRET_TOKEN_RE
+        .as_ref()
+        .map_or(Cow::Borrowed(raw), |re| re.replace_all(raw, "[REDACTED]"));
+    match SPILL_BEARER_SECRET_RE.as_ref() {
+        Some(re) => match re.replace_all(&after_tokens, "${1}[REDACTED]") {
+            Cow::Borrowed(_) => after_tokens,
+            Cow::Owned(owned) => Cow::Owned(owned),
+        },
+        None => after_tokens,
+    }
+}
 
 pub const SPILL_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const SPILL_MAX_FILES: usize = 20;
@@ -255,7 +287,9 @@ pub fn cap_spill_content(raw_content: &str, max_bytes: usize) -> CappedSpillPayl
             capped: false,
         };
     }
-    let cap_note = format!("\n... [spill capped at 2 MiB; original {original_bytes} bytes]\n");
+    let limit_label = format_spill_byte_size(limit);
+    let cap_note =
+        format!("\n... [spill capped at {limit_label}; original {original_bytes} bytes]\n");
     if limit <= cap_note.len() {
         let sliced = slice_utf8_bytes(raw_content, limit).to_string();
         let bytes = sliced.len();
@@ -485,7 +519,8 @@ pub fn reserve_spill(options: &ReserveSpillOptions<'_>) -> Option<SpillReservati
         return None;
     }
     let paths = resolve_spill_paths(options.env)?;
-    let capped = cap_spill_content(options.raw_content, SPILL_MAX_FILE_BYTES);
+    let scrubbed = scrub_spill_secrets(options.raw_content);
+    let capped = cap_spill_content(&scrubbed, SPILL_MAX_FILE_BYTES);
     let now_ms = options.now_ms.unwrap_or_else(now_epoch_ms);
     let initial_hex = random_hex_12();
     let cand_name = build_spill_filename(options.tool, now_ms, &initial_hex);
@@ -563,7 +598,8 @@ pub fn write_spill_file(
     }
     let paths = resolve_spill_paths(env)?;
     let real_spill_dir = ensure_safe_spill_dir(&paths)?;
-    let capped = cap_spill_content(raw_content, max_file_bytes.unwrap_or(SPILL_MAX_FILE_BYTES));
+    let scrubbed = scrub_spill_secrets(raw_content);
+    let capped = cap_spill_content(&scrubbed, max_file_bytes.unwrap_or(SPILL_MAX_FILE_BYTES));
     let now_ms = now_epoch_ms();
     let initial_hex = random_hex_12();
     let written_name =

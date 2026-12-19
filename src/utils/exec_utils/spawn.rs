@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -20,8 +20,11 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 #[cfg(unix)]
 const SIGKILL_GRACE_MS: u64 = 400;
+#[cfg(unix)]
+const SHUTDOWN_SIGKILL_GRACE_MS: u64 = 200;
 const SETTLE_FALLBACK_MS: u64 = 1500;
-const CANCEL_POLL_MS: u64 = 20;
+const CANCEL_POLL_MIN_MS: u64 = 2;
+const CANCEL_POLL_MAX_MS: u64 = 10;
 
 const TERMUX_DEFAULT_PREFIX: &str = "/data/data/com.termux/files/usr";
 const TERMUX_DEFAULT_SH: &str = "/data/data/com.termux/files/usr/bin/sh";
@@ -37,12 +40,13 @@ static ACTIVE_CHILD_TREES: LazyLock<Mutex<HashMap<u32, bool>>> =
 static ENRICHED_PATH_CACHE: LazyLock<Mutex<Option<(String, String)>>> =
     LazyLock::new(|| Mutex::new(None));
 
-type RgBinaryCacheEntry = Option<(String, Option<String>)>;
+static CURRENT_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-static RG_BINARY_CACHE: LazyLock<Mutex<RgBinaryCacheEntry>> = LazyLock::new(|| Mutex::new(None));
-
-static RG_AVAILABLE_CACHE: LazyLock<Mutex<Option<(String, bool)>>> =
-    LazyLock::new(|| Mutex::new(None));
+fn cached_current_exe() -> Option<&'static Path> {
+    CURRENT_EXE
+        .get_or_init(|| std::env::current_exe().ok())
+        .as_deref()
+}
 
 #[cfg(unix)]
 pub(crate) fn send_unix_signal(pid: u32, detached: bool, sig: rustix::process::Signal) {
@@ -146,14 +150,18 @@ impl Drop for ChildTreeGuard {
 }
 
 /// Drains the global active-child PID map and terminates every tracked child tree
-/// (`SIGTERM` only on Unix, `taskkill /T /F` on Windows).
+/// (`SIGTERM`, escalating to `SIGKILL` after a short grace period on Unix;
+/// `taskkill /T /F` on Windows).
 pub fn terminate_active_children() {
     let entries: Vec<(u32, bool)> = ACTIVE_CHILD_TREES
         .lock()
         .map(|mut guard| guard.drain().collect())
         .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
 
-    for (pid, detached) in entries {
+    for &(pid, detached) in &entries {
         #[cfg(windows)]
         {
             let _ = detached;
@@ -162,6 +170,42 @@ pub fn terminate_active_children() {
         #[cfg(unix)]
         {
             send_unix_signal(pid, detached, rustix::process::Signal::TERM);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let is_alive = |pid: u32, detached: bool| -> bool {
+            let Ok(raw) = i32::try_from(pid) else {
+                return false;
+            };
+            if raw <= 0 {
+                return false;
+            }
+            let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
+                return false;
+            };
+            if detached && raw > 1 {
+                rustix::process::test_kill_process_group(rpid).is_ok()
+            } else {
+                rustix::process::test_kill_process(rpid).is_ok()
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_SIGKILL_GRACE_MS);
+        while Instant::now() < deadline {
+            if !entries
+                .iter()
+                .any(|&(pid, detached)| is_alive(pid, detached))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &(pid, detached) in &entries {
+            if is_alive(pid, detached) {
+                send_unix_signal(pid, detached, rustix::process::Signal::KILL);
+            }
         }
     }
 }
@@ -236,8 +280,7 @@ fn build_enriched_path(env: &HashMap<String, String>) -> String {
     }
 
     let home = get_home_dir_safe(env);
-    let exe_path = std::env::current_exe()
-        .ok()
+    let exe_path = cached_current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cache_key = format!("{}|{raw_path}|{home}|{exe_path}", std::env::consts::OS);
@@ -294,7 +337,7 @@ fn build_enriched_path(env: &HashMap<String, String>) -> String {
         result.push(dir.to_owned());
     };
 
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = cached_current_exe()
         && let Some(parent) = exe.parent()
     {
         add_dir(&parent.to_string_lossy());
@@ -410,18 +453,41 @@ pub fn build_non_interactive_check_env(
     result
 }
 
+pub(crate) fn resolve_windows_comspec(env: Option<&HashMap<String, String>>) -> String {
+    if let Some(map) = env {
+        if let Some(val) = map.get("ComSpec").filter(|s| !s.trim().is_empty()) {
+            return val.clone();
+        }
+        if let Some(val) = map
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("ComSpec") && !v.trim().is_empty())
+            .map(|(_, v)| v)
+        {
+            return val.clone();
+        }
+    }
+    std::env::var("ComSpec")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            crate::utils::exec_utils::decode::get_windows_system32_binary("cmd.exe")
+                .0
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
 pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        meta.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
-        meta.is_file()
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
 }
 
@@ -459,181 +525,6 @@ pub fn find_binary_in_path_sync(bin_name: &str, path_value: &str) -> Option<Path
         }
     }
     None
-}
-
-fn bundled_ripgrep_candidates(env: &HashMap<String, String>, home: &str) -> Vec<PathBuf> {
-    let rg_name = if cfg!(windows) { "rg.exe" } else { "rg" };
-    let resource_dirs: &[&str] = if cfg!(target_os = "macos") {
-        &["Resources", "resources"]
-    } else {
-        &["resources"]
-    };
-    let rel_suffixes = [
-        PathBuf::from("app/node_modules/@vscode/ripgrep/bin").join(rg_name),
-        PathBuf::from("app/node_modules.asar.unpacked/@vscode/ripgrep/bin").join(rg_name),
-    ];
-
-    let mut app_roots: Vec<PathBuf> = Vec::new();
-    if let Some(ide_root) = env.get("AGY_FAST_IDE_ROOT").map(|s| s.trim())
-        && !ide_root.is_empty()
-    {
-        app_roots.push(PathBuf::from(ide_root));
-    }
-
-    if cfg!(target_os = "macos") {
-        let mut roots = vec![PathBuf::from("/Applications")];
-        if !home.is_empty() {
-            roots.push(PathBuf::from(home).join("Applications"));
-        }
-        for r in roots {
-            for app in [
-                "Antigravity IDE.app",
-                "Antigravity.app",
-                "Visual Studio Code.app",
-                "Cursor.app",
-            ] {
-                app_roots.push(r.join(app).join("Contents"));
-            }
-        }
-    } else if cfg!(windows) {
-        let bases = [
-            env.get("LOCALAPPDATA")
-                .filter(|s| !s.is_empty())
-                .map(|s| PathBuf::from(s).join("Programs")),
-            env.get("ProgramFiles")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-            env.get("ProgramFiles(x86)")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-        ];
-        for base in bases.into_iter().flatten() {
-            for app in [
-                "Antigravity IDE",
-                "Antigravity",
-                "Microsoft VS Code",
-                "cursor",
-            ] {
-                app_roots.push(base.join(app));
-            }
-        }
-    } else {
-        for dir in [
-            "/opt/antigravity-ide",
-            "/usr/share/antigravity-ide",
-            "/opt/Antigravity",
-            "/usr/share/code",
-            "/opt/visual-studio-code",
-            "/usr/share/cursor",
-        ] {
-            app_roots.push(PathBuf::from(dir));
-        }
-    }
-
-    let mut out = Vec::new();
-    for root in &app_roots {
-        for res_dir in resource_dirs {
-            for rel in &rel_suffixes {
-                out.push(root.join(res_dir).join(rel));
-            }
-        }
-    }
-    out
-}
-
-/// Resolves the `rg` executable (`AGY_FAST_RG_PATH` > enriched `PATH` > IDE-bundled).
-#[expect(
-    clippy::implicit_hasher,
-    reason = "callers pass Option::None without hasher turbofish"
-)]
-pub fn resolve_ripgrep_binary(env: Option<&HashMap<String, String>>) -> Option<String> {
-    let owned;
-    let map = if let Some(m) = env {
-        m
-    } else {
-        owned = current_process_env();
-        &owned
-    };
-    let (_, raw_path) = get_env_path_key_and_value(map, cfg!(windows));
-    let home = get_home_dir_safe(map);
-    let cache_key = format!(
-        "{}|{raw_path}|{home}|{}|{}|{}|{}|{}|{}",
-        std::env::consts::OS,
-        map.get("LOCALAPPDATA").map_or("", String::as_str),
-        map.get("ProgramFiles").map_or("", String::as_str),
-        map.get("ProgramFiles(x86)").map_or("", String::as_str),
-        map.get("AGY_FAST_RG_PATH").map_or("", String::as_str),
-        map.get("AGY_FAST_IDE_ROOT").map_or("", String::as_str),
-        map.get("AGY_FAST_DISABLE_BUNDLED_RG")
-            .map_or("", String::as_str),
-    );
-    if let Ok(guard) = RG_BINARY_CACHE.lock()
-        && let Some((k, v)) = guard.as_ref()
-        && *k == cache_key
-    {
-        return v.clone();
-    }
-
-    let explicit = map
-        .get("AGY_FAST_RG_PATH")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let resolved = if let Some(exp) = explicit {
-        let p = Path::new(exp);
-        if is_executable_file_sync(p) {
-            Some(resolve_path(exp, None).to_string_lossy().into_owned())
-        } else {
-            None
-        }
-    } else if raw_path.trim().is_empty() {
-        None
-    } else {
-        let enriched = build_enriched_path(map);
-        find_binary_in_path_sync("rg", &enriched)
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| {
-                if map.get("AGY_FAST_DISABLE_BUNDLED_RG").map(String::as_str) == Some("1") {
-                    return None;
-                }
-                bundled_ripgrep_candidates(map, &home)
-                    .into_iter()
-                    .find(|c| is_executable_file_sync(c))
-                    .map(|p| p.to_string_lossy().into_owned())
-            })
-    };
-
-    if let Ok(mut guard) = RG_BINARY_CACHE.lock() {
-        *guard = Some((cache_key, resolved.clone()));
-    }
-    resolved
-}
-
-/// Checks (with caching) whether `rg --version` succeeds within 2 seconds.
-pub async fn is_ripgrep_available() -> bool {
-    let Some(rg_bin) = resolve_ripgrep_binary(None) else {
-        return false;
-    };
-    if let Ok(guard) = RG_AVAILABLE_CACHE.lock()
-        && let Some((bin, avail)) = guard.as_ref()
-        && *bin == rg_bin
-    {
-        return *avail;
-    }
-    let opts = ExecOptions {
-        cwd: Some(std::env::temp_dir()),
-        timeout_ms: Some(2000),
-        max_output_bytes: Some(4096),
-        env: None,
-        cancel: None,
-    };
-    let res = exec_binary_async(&rg_bin, &["--version".to_owned()], &opts).await;
-    let available = res.error.is_none() && !res.timed_out && res.exit_code == Some(0);
-    if !res.timed_out
-        && let Ok(mut guard) = RG_AVAILABLE_CACHE.lock()
-    {
-        *guard = Some((rg_bin, available));
-    }
-    available
 }
 
 /// Resolves the POSIX `sh` executable path, handling custom Android/Termux `PREFIX`
@@ -720,26 +611,37 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
     let shared_clone = Arc::clone(&shared);
     let handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
+        let mut bytes_collected = 0usize;
+        let mut marked_truncated = false;
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if marked_truncated {
+                        continue;
+                    }
                     let Some(data) = chunk.get(..n) else {
                         break;
                     };
-                    if let Ok(mut guard) = shared_clone.lock() {
-                        if guard.bytes.len() >= max_bytes {
+                    if bytes_collected >= max_bytes {
+                        marked_truncated = true;
+                        if let Ok(mut guard) = shared_clone.lock() {
                             guard.truncated = true;
-                        } else {
-                            let remaining = max_bytes - guard.bytes.len();
-                            if data.len() > remaining {
-                                if let Some(slice) = data.get(..remaining) {
-                                    guard.bytes.extend_from_slice(slice);
-                                }
-                                guard.truncated = true;
-                            } else {
-                                guard.bytes.extend_from_slice(data);
+                        }
+                        continue;
+                    }
+                    let remaining = max_bytes - bytes_collected;
+                    if let Ok(mut guard) = shared_clone.lock() {
+                        if data.len() > remaining {
+                            if let Some(slice) = data.get(..remaining) {
+                                guard.bytes.extend_from_slice(slice);
+                                bytes_collected += slice.len();
                             }
+                            guard.truncated = true;
+                            marked_truncated = true;
+                        } else {
+                            guard.bytes.extend_from_slice(data);
+                            bytes_collected += data.len();
                         }
                     }
                 }
@@ -761,11 +663,13 @@ async fn wait_for_cancel(cancel: Option<&Arc<AtomicBool>>) {
         std::future::pending::<()>().await;
         return;
     };
+    let mut poll_ms = CANCEL_POLL_MIN_MS;
     loop {
         if flag.load(Ordering::Acquire) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(CANCEL_POLL_MS)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(CANCEL_POLL_MAX_MS);
     }
 }
 
@@ -822,11 +726,44 @@ pub(crate) enum ShellMode {
     WindowsCmd,
 }
 
+async fn await_stream_drain(
+    pipe: Option<(Arc<Mutex<StreamBuffer>>, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) -> (Vec<u8>, bool, bool) {
+    match pipe {
+        Some((buf, mut handle)) => {
+            let timed_out = tokio::time::timeout_at(deadline, &mut handle)
+                .await
+                .is_err();
+            if timed_out {
+                handle.abort();
+            }
+            let (bytes, trunc) = take_stream_buffer(&buf);
+            (bytes, trunc, timed_out)
+        }
+        None => (Vec::new(), false, false),
+    }
+}
+
 pub(crate) async fn spawn_and_collect(
     command_or_bin: &str,
     args: &[String],
     shell_mode: ShellMode,
     opts: &ExecOptions,
+) -> ExecResult {
+    let spawn_env = match opts.env.as_ref() {
+        Some(map) => Arc::new(map.clone()),
+        None => Arc::new(build_spawn_env(None)),
+    };
+    spawn_and_collect_with_env(command_or_bin, args, shell_mode, opts, spawn_env).await
+}
+
+pub(crate) async fn spawn_and_collect_with_env(
+    command_or_bin: &str,
+    args: &[String],
+    shell_mode: ShellMode,
+    opts: &ExecOptions,
+    spawn_env: Arc<HashMap<String, String>>,
 ) -> ExecResult {
     if opts
         .cancel
@@ -844,11 +781,6 @@ pub(crate) async fn spawn_and_collect(
         .max(MIN_TIMEOUT_MS);
     let detached = !cfg!(windows);
 
-    let spawn_env = match opts.env.as_ref() {
-        Some(map) => map.clone(),
-        None => build_spawn_env(None),
-    };
-
     let mut cmd = match shell_mode {
         ShellMode::None => {
             let mut c = Command::new(command_or_bin);
@@ -863,18 +795,12 @@ pub(crate) async fn spawn_and_collect(
         }
         #[cfg(windows)]
         ShellMode::WindowsCmd => {
-            let cmd_exe = std::env::var("ComSpec")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    crate::utils::exec_utils::decode::get_windows_system32_binary("cmd.exe")
-                        .0
-                        .to_string_lossy()
-                        .into_owned()
-                });
-            let mut c = Command::new(cmd_exe);
-            c.args(["/d", "/s", "/c", command_or_bin]);
-            c
+            use std::os::windows::process::CommandExt;
+            let cmd_exe = resolve_windows_comspec(Some(&spawn_env));
+            let mut std_cmd = std::process::Command::new(cmd_exe);
+            std_cmd.args(["/d", "/s", "/c"]);
+            std_cmd.raw_arg(format!("\"{command_or_bin}\""));
+            Command::from(std_cmd)
         }
     };
 
@@ -886,7 +812,7 @@ pub(crate) async fn spawn_and_collect(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear()
-        .envs(&spawn_env);
+        .envs(spawn_env.as_ref());
 
     #[cfg(unix)]
     if detached {
@@ -1042,35 +968,14 @@ pub(crate) async fn spawn_and_collect(
 
     let drain_deadline = settle_deadline
         .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(SETTLE_FALLBACK_MS));
-    let mut drain_timed_out = false;
-
-    let (stdout_bytes, stdout_trunc) = match stdout_pipe {
-        Some((buf, mut handle)) => {
-            if tokio::time::timeout_at(drain_deadline, &mut handle)
-                .await
-                .is_err()
-            {
-                drain_timed_out = true;
-                handle.abort();
-            }
-            take_stream_buffer(&buf)
-        }
-        None => (Vec::new(), false),
-    };
-
-    let (stderr_bytes, stderr_trunc) = match stderr_pipe {
-        Some((buf, mut handle)) => {
-            if tokio::time::timeout_at(drain_deadline, &mut handle)
-                .await
-                .is_err()
-            {
-                drain_timed_out = true;
-                handle.abort();
-            }
-            take_stream_buffer(&buf)
-        }
-        None => (Vec::new(), false),
-    };
+    let (
+        (stdout_bytes, stdout_trunc, stdout_drain_timed_out),
+        (stderr_bytes, stderr_trunc, stderr_drain_timed_out),
+    ) = tokio::join!(
+        await_stream_drain(stdout_pipe, drain_deadline),
+        await_stream_drain(stderr_pipe, drain_deadline),
+    );
+    let drain_timed_out = stdout_drain_timed_out || stderr_drain_timed_out;
 
     if drain_timed_out {
         // A background grandchild may still hold stdout/stderr open after the direct child exited.
@@ -1100,6 +1005,178 @@ pub(crate) async fn spawn_and_collect(
     }
 }
 
+#[cfg(not(windows))]
+fn is_posix_shell_builtin_or_keyword(token: &str) -> bool {
+    matches!(
+        token,
+        "." | ":"
+            | "["
+            | "alias"
+            | "bg"
+            | "break"
+            | "builtin"
+            | "case"
+            | "cd"
+            | "command"
+            | "continue"
+            | "declare"
+            | "do"
+            | "done"
+            | "echo"
+            | "elif"
+            | "else"
+            | "enable"
+            | "esac"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "false"
+            | "fc"
+            | "fg"
+            | "fi"
+            | "for"
+            | "function"
+            | "getopts"
+            | "hash"
+            | "help"
+            | "if"
+            | "in"
+            | "jobs"
+            | "kill"
+            | "let"
+            | "local"
+            | "logout"
+            | "mapfile"
+            | "popd"
+            | "printf"
+            | "pushd"
+            | "pwd"
+            | "read"
+            | "readarray"
+            | "readonly"
+            | "return"
+            | "select"
+            | "set"
+            | "shift"
+            | "shopt"
+            | "source"
+            | "suspend"
+            | "test"
+            | "then"
+            | "time"
+            | "times"
+            | "trap"
+            | "true"
+            | "type"
+            | "typeset"
+            | "ulimit"
+            | "umask"
+            | "unalias"
+            | "unset"
+            | "until"
+            | "wait"
+            | "while"
+    )
+}
+
+#[cfg(not(windows))]
+fn try_parse_direct_unix_command(
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&Path>,
+) -> Option<(String, Vec<String>)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for b in trimmed.bytes() {
+        if matches!(
+            b,
+            b'|' | b'&'
+                | b';'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'$'
+                | b'`'
+                | b'\''
+                | b'"'
+                | b'\n'
+                | b'\r'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+                | b'#'
+                | b'~'
+                | b'='
+                | b'%'
+                | b'!'
+                | b'{'
+                | b'}'
+                | b'\\'
+        ) || (b < 0x20 && b != b'\t')
+            || b == 0x7f
+        {
+            return None;
+        }
+    }
+    let mut parts = trimmed.split([' ', '\t']).filter(|s| !s.is_empty());
+    let first = parts.next()?;
+    if is_posix_shell_builtin_or_keyword(first) {
+        return None;
+    }
+    let resolved_bin = if first.contains('/') {
+        let cand = Path::new(first);
+        let full = if cand.is_absolute() {
+            cand.to_path_buf()
+        } else {
+            match cwd {
+                Some(dir) => dir.join(cand),
+                None => std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(cand),
+            }
+        };
+        if !is_executable_file_sync(&full) {
+            return None;
+        }
+        full.to_string_lossy().into_owned()
+    } else {
+        let (_, path_val) = get_env_path_key_and_value(env, false);
+        let resolved_path = if let Some(dir) = cwd {
+            let base_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(dir)
+            };
+            path_val
+                .split(':')
+                .map(|entry| {
+                    let raw = entry.trim().trim_matches('"').trim();
+                    if raw.is_empty() || Path::new(raw).is_absolute() {
+                        entry.to_string()
+                    } else {
+                        base_dir.join(raw).to_string_lossy().into_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(":")
+        } else {
+            path_val
+        };
+        find_binary_in_path_sync(first, &resolved_path)?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let args: Vec<String> = parts.map(ToOwned::to_owned).collect();
+    Some((resolved_bin, args))
+}
+
 /// Executes a binary directly (no shell) and collects bounded stdout/stderr.
 pub async fn exec_binary_async(bin: &str, args: &[String], opts: &ExecOptions) -> ExecResult {
     spawn_and_collect(bin, args, ShellMode::None, opts).await
@@ -1115,19 +1192,64 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
     {
         return aborted_result();
     }
-    let effective_opts = ExecOptions {
-        cwd: opts.cwd.clone(),
-        timeout_ms: opts.timeout_ms,
-        max_output_bytes: opts.max_output_bytes,
-        env: Some(with_non_interactive_git_env(opts.env.as_ref())),
-        cancel: opts.cancel.clone(),
-    };
+    let spawn_env = Arc::new(with_non_interactive_git_env(opts.env.as_ref()));
     #[cfg(windows)]
     {
+        let effective_opts = ExecOptions {
+            cwd: opts.cwd.clone(),
+            timeout_ms: opts.timeout_ms,
+            max_output_bytes: opts.max_output_bytes,
+            env: Some(spawn_env.as_ref().clone()),
+            cancel: opts.cancel.clone(),
+        };
         crate::utils::exec_utils::windows::run_windows_shell_command(command, &effective_opts).await
     }
     #[cfg(not(windows))]
     {
-        spawn_and_collect(command, &[], ShellMode::PosixDefault, &effective_opts).await
+        if let Some((bin, args)) =
+            try_parse_direct_unix_command(command, &spawn_env, opts.cwd.as_deref())
+        {
+            let res = spawn_and_collect_with_env(
+                &bin,
+                &args,
+                ShellMode::None,
+                opts,
+                Arc::clone(&spawn_env),
+            )
+            .await;
+            // Fall back to POSIX shell if direct exec failed with ENOEXEC (e.g. shebang-less script).
+            if res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Exec format error") || e.contains("os error 8"))
+            {
+                return spawn_and_collect_with_env(
+                    command,
+                    &[],
+                    ShellMode::PosixDefault,
+                    opts,
+                    spawn_env,
+                )
+                .await;
+            }
+            return res;
+        }
+        spawn_and_collect_with_env(command, &[], ShellMode::PosixDefault, opts, spawn_env).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(windows))]
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn direct_unix_command_fast_path_filters_shell_syntax_and_builtins() {
+        let env = build_spawn_env(None);
+        assert!(try_parse_direct_unix_command("echo hi", &env, None).is_none());
+        assert!(try_parse_direct_unix_command("FOO=1 env", &env, None).is_none());
+        assert!(try_parse_direct_unix_command("git status | head", &env, None).is_none());
+        assert!(try_parse_direct_unix_command("git status --short", &env, None).is_some());
     }
 }

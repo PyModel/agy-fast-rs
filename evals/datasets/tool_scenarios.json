@@ -91,6 +91,40 @@
       "expectContains": ["pub fn compute_tax", "DEFAULT_TIMEOUT_MS"]
     },
     {
+      "id": "quick_outline_go_generics",
+      "category": "positive",
+      "tool": "quick_outline",
+      "arguments": {
+        "paths": ["src/service.go"],
+        "mode": "outline"
+      },
+      "expectError": false,
+      "expectContains": ["Cache", "Get"]
+    },
+    {
+      "id": "batch_search_go_glob_and_symbol",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "glob", "pattern": "*.go", "path": "src" },
+          { "type": "symbol", "pattern": "Cache", "path": "src" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["src/service.go", "Cache"]
+    },
+    {
+      "id": "read_slices_go_line_range",
+      "category": "positive",
+      "tool": "read_slices",
+      "arguments": {
+        "lineRanges": ["src/service.go:3-7"]
+      },
+      "expectError": false,
+      "expectContains": ["type Cache"]
+    },
+    {
       "id": "apply_edits_dry_run_and_diff",
       "category": "positive",
       "tool": "apply_edits",
@@ -162,11 +196,11 @@
       "category": "positive",
       "tool": "apply_edits",
       "arguments": {
-        "edits": "[{\"path\":\"src/generated_note.txt\",\"hunks\":[{\"target\":\"hello from eval\",\"replacement\":\"hello compat\"}]}]"
+        "edits": "[{\"path\":\"src/compat_note.txt\",\"create\":\"hello compat\\n\"}]"
       },
       "expectError": false,
       "verifyFileContains": [
-        { "path": "src/generated_note.txt", "substring": "hello compat" }
+        { "path": "src/compat_note.txt", "substring": "hello compat" }
       ]
     },
     {
@@ -177,10 +211,8 @@
         "bestEffort": true,
         "edits": [
           {
-            "path": "src/generated_note.txt",
-            "hunks": [
-              { "target": "hello compat", "replacement": "hello best effort" }
-            ]
+            "path": "src/best_effort_note.txt",
+            "create": "hello best effort\n"
           },
           {
             "path": "src/worker.py",
@@ -192,7 +224,7 @@
       },
       "expectError": true,
       "verifyFileContains": [
-        { "path": "src/generated_note.txt", "substring": "hello best effort" }
+        { "path": "src/best_effort_note.txt", "substring": "hello best effort" }
       ]
     },
     {
@@ -202,9 +234,9 @@
       "arguments": {
         "edits": [
           {
-            "path": "src/generated_note.txt",
+            "path": "src/router.ts",
             "hunks": [
-              { "target": "hello best effort", "replacement": "SHOULD_ROLL_BACK" }
+              { "target": "  return ['/health', '/invoice'];", "replacement": "  return ['/health', '/invoice', '/rollback-leak'];" }
             ]
           },
           {
@@ -217,7 +249,10 @@
       },
       "expectError": true,
       "verifyFileContains": [
-        { "path": "src/generated_note.txt", "substring": "hello best effort" }
+        { "path": "src/router.ts", "substring": "  return ['/health', '/invoice'];" }
+      ],
+      "verifyFileNotContains": [
+        { "path": "src/router.ts", "substring": "/rollback-leak" }
       ]
     },
     {
@@ -266,13 +301,14 @@
       "arguments": {
         "outputMode": "compact",
         "failFast": true,
+        "concurrency": 1,
         "commands": [
           { "name": "boom", "command": "echo BOOM_ERR && exit 2" },
           { "name": "ok", "command": "echo OK_AFTER" }
         ]
       },
       "expectError": false,
-      "expectContains": ["1 failed", "FAIL (exit 2)", "boom", "BOOM_ERR"]
+      "expectContains": ["1 failed", "FAIL (exit 2)", "boom", "BOOM_ERR", "[SKIPPED]"]
     },
     {
       "id": "unknown_tool_graceful_jsonrpc_error",

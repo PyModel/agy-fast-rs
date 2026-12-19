@@ -36,11 +36,11 @@ static MD_FENCE_CLOSE_RE: LazyLock<Option<Regex>> =
 static MD_FENCE_OPEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(`{3,}|~{3,})(.*)$").ok());
 static MD_HEADING_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*#*$").ok());
+    LazyLock::new(|| Regex::new(r"^(#{1,6})\s+(.+?)\s*$").ok());
 
 static YAML_KEY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r#"^(?:"((?:[^"\\]|\\.)+)"|'((?:[^']|'')+)'|([A-Za-z0-9_./{}-]+))\s*:(?:\s*(?:#.*)?$|\s+((?s:.*)))$"#,
+        r#"^(?:"((?:[^"\\]|\\.)+)"|'((?:[^']|'')+)'|([A-Za-z0-9_$@./{}-]+))\s*:(?:\s*(?:#.*)?$|\s+((?s:.*)))$"#,
     )
     .ok()
 });
@@ -75,10 +75,86 @@ fn prev_char_is_ws(text: &str, idx: usize) -> bool {
         .is_some_and(is_js_whitespace)
 }
 
+fn find_yaml_mapping_colon(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if q == b'"' && b == b'\\' {
+                escape = true;
+            } else if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1).is_none_or(|&n| n == b' ' || n == b'\t') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_yaml_block_scalar(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.is_empty() || t.starts_with('#') {
+        return false;
+    }
+    let Some(colon_idx) = find_yaml_mapping_colon(t) else {
+        return false;
+    };
+    let value = t.get(colon_idx + 1..).unwrap_or("");
+    let mut v = value.trim();
+    while let Some(rest) = v.strip_prefix(['&', '!']) {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        v = rest.get(end..).unwrap_or("").trim();
+    }
+    let v = v.split(" #").next().unwrap_or(v).trim();
+    let Some(rest) = v.strip_prefix('|').or_else(|| v.strip_prefix('>')) else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest.is_empty()
+        || rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '+' || c == '-')
+}
+
 struct MarkdownHeading {
     level: usize,
     text: String,
     line: usize,
+}
+
+/// Strip optional `CommonMark` closing `#` sequence from an `ATX` heading only when
+/// preceded by whitespace (so `# Learn C#` preserves `C#`, while `# Title ##` -> `Title`).
+fn strip_markdown_closing_hashes(raw: &str) -> &str {
+    let trimmed = js_trim(raw);
+    let without_hashes = trimmed.trim_end_matches('#');
+    if without_hashes.len() < trimmed.len()
+        && without_hashes
+            .chars()
+            .next_back()
+            .is_some_and(is_js_whitespace)
+    {
+        js_trim(without_hashes)
+    } else {
+        trimmed
+    }
 }
 
 #[must_use]
@@ -87,7 +163,46 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut active_fence_char: Option<u8> = None;
     let mut active_fence_len: usize = 0;
 
-    for (i, line) in lines.iter().enumerate() {
+    // Skip YAML frontmatter (`---` on line 0 until closing `---` or `...`) so `#` comments
+    // inside frontmatter are never emitted as Markdown H1 headings. Confirm the block is real
+    // frontmatter: a Markdown fence before the closing delimiter means the opener was a
+    // thematic break, not frontmatter, and delimiters inside fenced examples must not close it.
+    let mut start_line_idx = 0usize;
+    if lines.first().is_some_and(|l| js_trim(l) == "---") {
+        let mut saw_markdown_fence = false;
+        let mut yaml_block_scalar_indent: Option<usize> = None;
+        for (idx, line) in lines.iter().enumerate().skip(1) {
+            let raw_indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let t = js_trim(line);
+            if let Some(base_indent) = yaml_block_scalar_indent {
+                if t.is_empty() || raw_indent > base_indent {
+                    continue;
+                }
+                yaml_block_scalar_indent = None;
+            }
+            if t == "---" || t == "..." {
+                if !saw_markdown_fence {
+                    start_line_idx = idx + 1;
+                }
+                break;
+            }
+            if starts_yaml_block_scalar(line) {
+                yaml_block_scalar_indent = Some(raw_indent);
+                continue;
+            }
+            if let Some(open_match) = re_captures(&MD_FENCE_OPEN_RE, t)
+                && let Some(marker) = open_match.get(1).map(|m| m.as_str())
+            {
+                let info = open_match.get(2).map_or("", |m| m.as_str());
+                let first = marker.as_bytes().first().copied();
+                if first != Some(b'`') || !info.contains('`') {
+                    saw_markdown_fence = true;
+                }
+            }
+        }
+    }
+
+    for (i, line) in lines.iter().enumerate().skip(start_line_idx) {
         let trimmed = js_trim(line);
         if let Some(fence_ch) = active_fence_char {
             if let Some(close_match) = re_captures(&MD_FENCE_CLOSE_RE, trimmed)
@@ -115,11 +230,14 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
         if let Some(cap) = re_captures(&MD_HEADING_RE, line)
             && let (Some(hashes), Some(body)) = (cap.get(1), cap.get(2))
         {
-            headings.push(MarkdownHeading {
-                level: hashes.as_str().len(),
-                text: js_trim(body.as_str()).to_string(),
-                line: i + 1,
-            });
+            let clean = strip_markdown_closing_hashes(body.as_str());
+            if !clean.is_empty() {
+                headings.push(MarkdownHeading {
+                    level: hashes.as_str().len(),
+                    text: clean.to_string(),
+                    line: i + 1,
+                });
+            }
         }
     }
 
@@ -146,40 +264,132 @@ pub fn extract_markdown_symbols(lines: &[String]) -> Vec<SymbolEntry> {
         .collect()
 }
 
+enum JsonKeyScan {
+    Colon(usize),
+    Pending(usize),
+    NotKey,
+}
+
+/// Scan whitespace and JSON5 comments after a root key candidate, stopping at the colon
+/// that confirms it, at trivia that continues onto another line, or at a non-key token.
+fn scan_json_key_trivia(text: &str, mut pos: usize) -> JsonKeyScan {
+    let bytes = text.as_bytes();
+    loop {
+        while let Some(ch) = text.get(pos..).and_then(|s| s.chars().next()) {
+            if !is_js_whitespace(ch) {
+                break;
+            }
+            pos += ch.len_utf8();
+        }
+        if pos >= bytes.len() {
+            return JsonKeyScan::Pending(pos);
+        }
+        if bytes[pos] == b':' {
+            return JsonKeyScan::Colon(pos);
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            return JsonKeyScan::Pending(pos);
+        }
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            let mut end = pos + 2;
+            let mut closed = None;
+            while end < bytes.len() {
+                if bytes[end] == b'*' && bytes.get(end + 1) == Some(&b'/') {
+                    closed = Some(end + 2);
+                    break;
+                }
+                end += 1;
+            }
+            if let Some(next) = closed {
+                pos = next;
+                continue;
+            }
+            return JsonKeyScan::Pending(pos);
+        }
+        return JsonKeyScan::NotKey;
+    }
+}
+
 fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
     let mut symbols: Vec<SymbolEntry> = Vec::new();
-    // Track structural JSON container depth (`{` vs `[`) outside strings so 0-indent,
-    // 2/4-space, and tab-formatted root objects emit exact root keys while root arrays
-    // skip element duplicates.
+    // Track structural JSON container depth (`{` vs `[`) outside strings and JSONC/JSON5
+    // comments so 0-indent, 2/4-space, and tab-formatted root objects emit exact root keys
+    // while root arrays skip element duplicates.
     let mut stack: Vec<u8> = Vec::new();
     let mut active_sym_idx: Option<usize> = None;
-    let mut in_string = false;
+    let mut string_quote: Option<u8> = None;
     let mut escape = false;
+    let mut in_block_comment = false;
+    let mut pending_key: Option<(String, usize)> = None;
 
     for (i, line) in lines.iter().enumerate() {
         let bytes = line.as_bytes();
         let mut c = 0usize;
         while c < bytes.len() {
             let ch = bytes[c];
+            if in_block_comment {
+                if ch == b'*' && bytes.get(c + 1).copied() == Some(b'/') {
+                    in_block_comment = false;
+                    c += 2;
+                } else {
+                    c += if ch < 0x80 { 1 } else { next_char_len(line, c) };
+                }
+                continue;
+            }
             if escape {
                 escape = false;
                 c += next_char_len(line, c);
                 continue;
             }
-            if in_string {
+            if let Some(q) = string_quote {
                 if ch == b'\\' {
                     escape = true;
-                } else if ch == b'"' {
-                    in_string = false;
+                } else if ch == q {
+                    string_quote = None;
                 }
                 c += if ch < 0x80 { 1 } else { next_char_len(line, c) };
                 continue;
             }
-            // JSONC comments
+            // JSONC / JSON5 line and block comments
             if ch == b'/' && bytes.get(c + 1).copied() == Some(b'/') {
                 break;
             }
-            if ch == b'"' {
+            if ch == b'/' && bytes.get(c + 1).copied() == Some(b'*') {
+                in_block_comment = true;
+                c += 2;
+                continue;
+            }
+            if pending_key.is_some() {
+                if let Some(wc) = line.get(c..).and_then(|s| s.chars().next())
+                    && is_js_whitespace(wc)
+                {
+                    c += wc.len_utf8();
+                    continue;
+                }
+                if ch == b':' {
+                    if let Some((key_name, key_line)) = pending_key.take() {
+                        if let Some(idx) = active_sym_idx
+                            && let Some(sym) = symbols.get_mut(idx)
+                        {
+                            sym.end_line = sym.start_line.max(i);
+                        }
+                        let new_idx = symbols.len();
+                        symbols.push(SymbolEntry {
+                            kind: "key".to_string(),
+                            name: key_name,
+                            start_line: key_line,
+                            end_line: key_line,
+                            depth: 0,
+                            detail: None,
+                        });
+                        active_sym_idx = Some(new_idx);
+                    }
+                    c += 1;
+                    continue;
+                }
+                pending_key = None;
+            }
+            if ch == b'"' || ch == b'\'' {
                 if stack.len() == 1 && stack.first().copied() == Some(b'{') {
                     let mut end_quote = c + 1;
                     let mut str_esc = false;
@@ -191,7 +401,7 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                         } else if sc == b'\\' {
                             str_esc = true;
                             end_quote += 1;
-                        } else if sc == b'"' {
+                        } else if sc == ch {
                             break;
                         } else {
                             end_quote += if sc < 0x80 {
@@ -203,40 +413,76 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                     }
                     if end_quote < bytes.len() {
                         let key_name = line.get(c + 1..end_quote).unwrap_or("");
-                        let mut colon_idx = end_quote + 1;
-                        while colon_idx < bytes.len() {
-                            if let Some(wc) = line.get(colon_idx..).and_then(|s| s.chars().next())
-                                && is_js_whitespace(wc)
-                            {
-                                colon_idx += wc.len_utf8();
-                            } else {
-                                break;
+                        match scan_json_key_trivia(line, end_quote + 1) {
+                            JsonKeyScan::Colon(colon_idx) => {
+                                if let Some(idx) = active_sym_idx
+                                    && let Some(sym) = symbols.get_mut(idx)
+                                {
+                                    sym.end_line = sym.start_line.max(i);
+                                }
+                                let new_idx = symbols.len();
+                                symbols.push(SymbolEntry {
+                                    kind: "key".to_string(),
+                                    name: key_name.to_string(),
+                                    start_line: i + 1,
+                                    end_line: i + 1,
+                                    depth: 0,
+                                    detail: None,
+                                });
+                                active_sym_idx = Some(new_idx);
+                                c = colon_idx + 1;
+                                continue;
                             }
-                        }
-                        if bytes.get(colon_idx).copied() == Some(b':') {
-                            if let Some(idx) = active_sym_idx
-                                && let Some(sym) = symbols.get_mut(idx)
-                            {
-                                sym.end_line = sym.start_line.max(i);
+                            JsonKeyScan::Pending(pos) => {
+                                pending_key = Some((key_name.to_string(), i + 1));
+                                c = pos;
+                                continue;
                             }
-                            let new_idx = symbols.len();
-                            symbols.push(SymbolEntry {
-                                kind: "key".to_string(),
-                                name: key_name.to_string(),
-                                start_line: i + 1,
-                                end_line: i + 1,
-                                depth: 0,
-                                detail: None,
-                            });
-                            active_sym_idx = Some(new_idx);
-                            c = colon_idx + 1;
-                            continue;
+                            JsonKeyScan::NotKey => {}
                         }
                     }
                 }
-                in_string = true;
+                string_quote = Some(ch);
                 c += 1;
                 continue;
+            }
+            // JSON5 unquoted root keys (`foo: ...`)
+            if stack.len() == 1
+                && stack.first().copied() == Some(b'{')
+                && (ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$')
+                && active_sym_idx.is_none()
+            {
+                let mut key_end = c + 1;
+                while bytes
+                    .get(key_end)
+                    .copied()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                {
+                    key_end += 1;
+                }
+                match scan_json_key_trivia(line, key_end) {
+                    JsonKeyScan::Colon(colon_idx) => {
+                        let key_name = line.get(c..key_end).unwrap_or("");
+                        let new_idx = symbols.len();
+                        symbols.push(SymbolEntry {
+                            kind: "key".to_string(),
+                            name: key_name.to_string(),
+                            start_line: i + 1,
+                            end_line: i + 1,
+                            depth: 0,
+                            detail: None,
+                        });
+                        active_sym_idx = Some(new_idx);
+                        c = colon_idx + 1;
+                        continue;
+                    }
+                    JsonKeyScan::Pending(pos) => {
+                        pending_key = Some((line.get(c..key_end).unwrap_or("").to_string(), i + 1));
+                        c = pos;
+                        continue;
+                    }
+                    JsonKeyScan::NotKey => {}
+                }
             }
             if ch == b'{' || ch == b'[' {
                 stack.push(ch);
@@ -260,6 +506,11 @@ fn extract_json_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                 sym.end_line = i + 1;
             }
             c += if ch < 0x80 { 1 } else { next_char_len(line, c) };
+        }
+        if escape {
+            // A trailing backslash escapes the line break in a JSON5 string, not the first
+            // character of the next line.
+            escape = false;
         }
     }
 
@@ -564,10 +815,18 @@ pub(crate) fn extract_json_yaml_symbols(lines: &[String], is_json: bool) -> Vec<
             if seq_item_indent.is_none_or(|cur| indent < cur) {
                 seq_item_indent = Some(indent);
             }
-            let seq_rest = after_indent
-                .get(1..)
-                .unwrap_or("")
-                .trim_start_matches(is_js_whitespace);
+            let after_dash = after_indent.get(1..).unwrap_or("");
+            let mut key_indent = indent + 1;
+            for &b in after_dash.as_bytes() {
+                if b == b' ' {
+                    key_indent += 1;
+                } else if b == b'\t' {
+                    key_indent += 2;
+                } else {
+                    break;
+                }
+            }
+            let seq_rest = after_dash.trim_start_matches(is_js_whitespace);
             if re_is_match(&YAML_BLOCK_SCALAR_TAIL_RE, seq_rest) {
                 block_scalar_base_indent = Some(indent);
                 continue;
@@ -575,7 +834,8 @@ pub(crate) fn extract_json_yaml_symbols(lines: &[String], is_json: bool) -> Vec<
             if let Some(seq_key_match) = re_captures(&YAML_KEY_RE, seq_rest) {
                 let seq_tail = js_trim(seq_key_match.get(4).map_or("", |m| m.as_str()));
                 if re_is_match(&YAML_BLOCK_SCALAR_TAIL_RE, seq_tail) {
-                    block_scalar_base_indent = Some(indent);
+                    // Use the mapping key's column so sibling keys at `key_indent` are not swallowed.
+                    block_scalar_base_indent = Some(key_indent);
                     continue;
                 }
                 scan_yaml_value_boundary(seq_tail, &mut flow_state);
@@ -703,6 +963,195 @@ pub(crate) fn extract_json_yaml_symbols(lines: &[String], is_json: bool) -> Vec<
                 }
             }
         }
+    }
+
+    symbols
+}
+
+/// Parse a TOML `[table]` or `[[array.of.tables]]` header line, ignoring trailing `#` comments.
+fn parse_toml_header(trimmed: &str) -> Option<(&'static str, String)> {
+    let (kind, rest, close_pat) = if let Some(after) = trimmed.strip_prefix("[[") {
+        ("array", after, "]]")
+    } else {
+        ("section", trimmed.strip_prefix('[')?, "]")
+    };
+
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    let mut close_idx: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if q == b'"' && b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            return None;
+        }
+        if rest.get(i..).is_some_and(|s| s.starts_with(close_pat)) {
+            close_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let close_pos = close_idx?;
+    let tail = js_trim(rest.get(close_pos + close_pat.len()..).unwrap_or(""));
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return None;
+    }
+    let name = js_trim(rest.get(..close_pos).unwrap_or(""));
+    if name.is_empty() {
+        return None;
+    }
+    Some((kind, name.to_owned()))
+}
+
+fn advance_toml_multiline_state(
+    line: &str,
+    multi_quote: &mut Option<&'static [u8]>,
+    array_depth: &mut usize,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut escape = false;
+    let mut single_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(mq) = *multi_quote {
+            if escape {
+                escape = false;
+                i += 1;
+                continue;
+            }
+            if mq == b"\"\"\"" && b == b'\\' {
+                escape = true;
+                i += 1;
+                continue;
+            }
+            if bytes.get(i..i + 3) == Some(mq) {
+                let quote = mq[0];
+                let mut run = 3usize;
+                while bytes.get(i + run).copied() == Some(quote) {
+                    run += 1;
+                }
+                *multi_quote = None;
+                i += run;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = single_quote {
+            if escape {
+                escape = false;
+            } else if q == b'"' && b == b'\\' {
+                escape = true;
+            } else if b == q {
+                single_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+            *multi_quote = Some(b"\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes.get(i..i + 3) == Some(b"'''") {
+            *multi_quote = Some(b"'''");
+            i += 3;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            single_quote = Some(b);
+        } else if b == b'[' {
+            *array_depth = array_depth.saturating_add(1);
+        } else if b == b']' {
+            *array_depth = array_depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+}
+
+/// Count unquoted `.` separators in a TOML section header to infer nesting depth.
+fn toml_header_depth(name: &str) -> usize {
+    let mut dots = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    for &b in name.as_bytes() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if q == b'"' && b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'.' {
+            dots += 1;
+        }
+    }
+    dots.min(2)
+}
+
+/// Extract `[section]` and `[[array]]` symbols from TOML files (e.g. `Cargo.toml`, `pyproject.toml`).
+#[must_use]
+pub fn extract_toml_symbols(lines: &[String]) -> Vec<SymbolEntry> {
+    let mut headers: Vec<(&'static str, String, usize)> = Vec::new();
+    let mut multi_quote: Option<&'static [u8]> = None;
+    let mut array_depth = 0usize;
+
+    for (i, line) in lines.iter().enumerate() {
+        let was_in_multi = multi_quote.is_some();
+        if !was_in_multi && array_depth == 0 {
+            let trimmed = js_trim(line);
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && let Some((kind, name)) = parse_toml_header(trimmed)
+            {
+                headers.push((kind, name, i + 1));
+                continue;
+            }
+        }
+        advance_toml_multiline_state(line, &mut multi_quote, &mut array_depth);
+    }
+
+    let mut symbols: Vec<SymbolEntry> = Vec::with_capacity(headers.len());
+    for (idx, (kind, name, start_line)) in headers.iter().enumerate() {
+        let raw_end = headers
+            .get(idx + 1)
+            .map_or(lines.len(), |next| next.2.saturating_sub(1));
+        let end_line = trim_trailing_blank_yaml_line(lines, *start_line, raw_end);
+        symbols.push(SymbolEntry {
+            kind: (*kind).to_owned(),
+            name: name.clone(),
+            start_line: *start_line,
+            end_line,
+            depth: toml_header_depth(name),
+            detail: None,
+        });
     }
 
     symbols

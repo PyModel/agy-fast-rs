@@ -63,6 +63,22 @@ fn prev_non_ws(line: &str, start: usize, end: usize) -> Option<(usize, char)> {
     None
 }
 
+/// Return the last non-whitespace character before `end` on the same line without
+/// scanning the entire line prefix.
+#[inline]
+fn prev_non_ws_before_line_start(text: &str, end: usize) -> Option<char> {
+    let prefix = text.get(..end.min(text.len()))?;
+    for ch in prefix.chars().rev() {
+        if ch == '\n' {
+            return None;
+        }
+        if !is_ws_char(ch) {
+            return Some(ch);
+        }
+    }
+    None
+}
+
 /// Return whether a `/` at byte offset `slash_idx` starts a JS/TS regex literal
 /// rather than a division operator.
 #[must_use]
@@ -135,10 +151,36 @@ pub fn is_regex_start_context(line: &str, slash_idx: usize, line_start: usize) -
         k -= 1;
     }
     let word = line.get(k..=j).unwrap_or("");
-    matches!(
+    let is_keyword = matches!(
         word,
-        "return" | "case" | "throw" | "in" | "of" | "typeof" | "void" | "delete" | "new"
-    )
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "of"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "await"
+            | "yield"
+            | "else"
+            | "do"
+    );
+    if !is_keyword {
+        return false;
+    }
+    // Property names such as `obj.await / 2` or `1..await / 2` are values, not keyword operators.
+    // Only reject spread `...await` (three dots) or treat single/numeric-float-property `.` as member access.
+    if let Some((dot_idx, '.')) = prev_non_ws(line, start, k) {
+        let is_spread = prev_non_ws(line, start, dot_idx).is_some_and(|(d2, c2)| {
+            c2 == '.' && prev_non_ws(line, start, d2).is_some_and(|(_, c3)| c3 == '.')
+        });
+        if !is_spread {
+            return false;
+        }
+    }
+    prev_non_ws(line, start, k).is_none_or(|(_, c)| c != '#')
 }
 
 /// Find the closing `/` byte offset of a JS/TS regex literal starting at `open_slash_idx`
@@ -225,6 +267,19 @@ pub fn find_closing_regex_slash_on_line(
             continue;
         }
         if b == b'/' {
+            // AR-22: Reject a JSX closing-tag slash inside a regex candidate opened after `>`
+            // so JSX text like `<span>/</span>` or `<span>/ {x} </span>` does not pair `/`
+            // with `</span>`. Slashes inside regex character classes (e.g. `/[</{]/`) and
+            // other regex content do not precede a JSX tag name and stay valid.
+            if i > 0
+                && bytes.get(i - 1) == Some(&b'<')
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&next| next == b'>' || is_ident_byte(next))
+                && prev_non_ws_before_line_start(text, open_slash_idx).is_some_and(|ch| ch == '>')
+            {
+                return None;
+            }
             return Some(i);
         }
     }
@@ -273,7 +328,15 @@ pub fn is_jsx_self_closing_slash(line: &str, slash_idx: usize, line_start: usize
     {
         return false;
     }
-    bytes.get(slash_idx.saturating_add(2)) != Some(&b'/')
+    let after_gt = slash_idx.saturating_add(2);
+    match bytes.get(after_gt).copied() {
+        None
+        | Some(
+            b' ' | b'\t' | b'\r' | b'\n' | b'<' | b')' | b']' | b',' | b';' | b':' | b'&' | b'|',
+        ) => true,
+        Some(b'}') => bytes.get(after_gt + 1) != Some(&b'/'),
+        Some(_) => false,
+    }
 }
 
 /// Summary of brace/paren/bracket counts and trailing code token found on a single line.
@@ -309,13 +372,27 @@ pub(crate) fn scan_braces_on_line(
     let mut open_bracket = 0usize;
     let mut close_bracket = 0usize;
     let mut paren_depth = state.paren_depth;
+    let mut bracket_depth = state.bracket_depth;
+    let mut angle_depth = if ignore_braces_in_parens_before_open && lang == BraceLang::Js {
+        state.angle_depth
+    } else {
+        0
+    };
     let mut seen_open = already_seen_open;
     let mut in_single = false;
-    let mut in_double = false;
+    let mut in_double = lang == BraceLang::Rust && state.in_double_string;
     let mut escape = false;
     let mut last_code_char: Option<char> = None;
     let mut last_top_open_idx: Option<usize> = None;
     let mut regex_cache: Option<LineRegexCache> = None;
+
+    // Keep `block_comment_depth` and `in_block_comment` synchronized even if a caller
+    // mutated `in_block_comment` directly.
+    if state.in_block_comment && state.block_comment_depth == 0 {
+        state.block_comment_depth = 1;
+    } else if !state.in_block_comment && state.block_comment_depth > 0 {
+        state.block_comment_depth = 0;
+    }
 
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -326,9 +403,15 @@ pub(crate) fn scan_braces_on_line(
         };
         let next_byte = bytes.get(i + ch_len).copied();
 
-        if state.in_block_comment {
+        if state.block_comment_depth > 0 {
+            if lang == BraceLang::Rust && ch == '/' && next_byte == Some(b'*') {
+                state.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
             if ch == '*' && next_byte == Some(b'/') {
-                state.in_block_comment = false;
+                state.block_comment_depth -= 1;
+                state.in_block_comment = state.block_comment_depth > 0;
                 i += 2;
                 continue;
             }
@@ -432,6 +515,7 @@ pub(crate) fn scan_braces_on_line(
         ) && ch == '/'
             && next_byte == Some(b'*')
         {
+            state.block_comment_depth = state.block_comment_depth.saturating_add(1);
             state.in_block_comment = true;
             i += 2;
             continue;
@@ -507,12 +591,23 @@ pub(crate) fn scan_braces_on_line(
             continue;
         }
 
+        let prev_byte = if i > 0 {
+            bytes.get(i - 1).copied()
+        } else {
+            None
+        };
+        let in_header_group = ignore_braces_in_parens_before_open
+            && !seen_open
+            && (paren_depth > 0
+                || (matches!(lang, BraceLang::Go | BraceLang::Rust) && bracket_depth > 0)
+                || (lang == BraceLang::Js && angle_depth > 0));
+
         match ch {
             '{' => {
                 if let Some(top) = state.template_expr_stack.last_mut() {
                     *top += 1;
-                } else if !(ignore_braces_in_parens_before_open && !seen_open && paren_depth > 0) {
-                    if open == close && paren_depth == 0 {
+                } else if !in_header_group {
+                    if open == close && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
                         last_top_open_idx = Some(i);
                     }
                     open += 1;
@@ -528,7 +623,7 @@ pub(crate) fn scan_braces_on_line(
                     } else if let Some(top_mut) = state.template_expr_stack.last_mut() {
                         *top_mut = top - 1;
                     }
-                } else if !(ignore_braces_in_parens_before_open && !seen_open && paren_depth > 0) {
+                } else if !in_header_group {
                     close += 1;
                 }
                 last_code_char = Some('}');
@@ -545,11 +640,35 @@ pub(crate) fn scan_braces_on_line(
             }
             '[' => {
                 open_bracket += 1;
+                bracket_depth += 1;
                 last_code_char = Some('[');
             }
             ']' => {
                 close_bracket += 1;
+                bracket_depth = bracket_depth.saturating_sub(1);
                 last_code_char = Some(']');
+            }
+            '<' if ignore_braces_in_parens_before_open
+                && lang == BraceLang::Js
+                && !seen_open
+                && paren_depth == 0
+                && bracket_depth == 0
+                && prev_byte != Some(b'<')
+                && !matches!(next_byte, Some(b'<' | b'=')) =>
+            {
+                angle_depth += 1;
+                last_code_char = Some('<');
+            }
+            '>' if ignore_braces_in_parens_before_open
+                && lang == BraceLang::Js
+                && !seen_open
+                && paren_depth == 0
+                && bracket_depth == 0
+                && angle_depth > 0
+                && prev_byte != Some(b'=') =>
+            {
+                angle_depth -= 1;
+                last_code_char = Some('>');
             }
             _ if !is_js_whitespace(ch) => {
                 last_code_char = Some(ch);
@@ -561,6 +680,13 @@ pub(crate) fn scan_braces_on_line(
     }
 
     state.paren_depth = paren_depth;
+    state.bracket_depth = bracket_depth;
+    if ignore_braces_in_parens_before_open && lang == BraceLang::Js {
+        state.angle_depth = angle_depth;
+    }
+    if lang == BraceLang::Rust {
+        state.in_double_string = in_double;
+    }
 
     BraceScanResult {
         open,
@@ -575,9 +701,15 @@ pub(crate) fn scan_braces_on_line(
     }
 }
 
-/// Find the 1-based ending line of a brace-delimited block starting at 0-based `start_idx`.
+/// Find the 1-based ending line of a brace-delimited block starting at 0-based `start_idx`
+/// and byte column `start_col` on that first line.
 #[must_use]
-pub fn find_brace_block_end(lines: &[String], start_idx: usize, lang: BraceLang) -> usize {
+pub(crate) fn find_brace_block_end_from(
+    lines: &[String],
+    start_idx: usize,
+    start_col: usize,
+    lang: BraceLang,
+) -> usize {
     let mut depth: isize = 0;
     let mut seen_open = false;
     let mut state = ScanState::default();
@@ -590,11 +722,17 @@ pub fn find_brace_block_end(lines: &[String], start_idx: usize, lang: BraceLang)
         .enumerate()
     {
         let i = start_idx + offset;
+        let slice = if offset == 0 && start_col > 0 {
+            let col = ceil_boundary(line, start_col.min(line.len()));
+            line.get(col..).unwrap_or("")
+        } else {
+            line.as_str()
+        };
         let scan = scan_braces_on_line(
-            line,
+            slice,
             &mut state,
             lang,
-            matches!(lang, BraceLang::Js | BraceLang::Go),
+            matches!(lang, BraceLang::Js | BraceLang::Go | BraceLang::Rust),
             seen_open,
         );
         if scan.open > 0 {
@@ -615,7 +753,12 @@ pub fn find_brace_block_end(lines: &[String], start_idx: usize, lang: BraceLang)
             }
             return i + 1;
         }
-        if !seen_open && state.paren_depth == 0 && scan.ends_with_semi {
+        if !seen_open
+            && state.paren_depth == 0
+            && state.bracket_depth == 0
+            && state.angle_depth == 0
+            && scan.ends_with_semi
+        {
             return i + 1;
         }
         // Multiline signature without opening brace after 40 lines.
@@ -628,4 +771,10 @@ pub fn find_brace_block_end(lines: &[String], start_idx: usize, lang: BraceLang)
     } else {
         start_idx + 1
     }
+}
+
+/// Find the 1-based ending line of a brace-delimited block starting at 0-based `start_idx`.
+#[must_use]
+pub fn find_brace_block_end(lines: &[String], start_idx: usize, lang: BraceLang) -> usize {
+    find_brace_block_end_from(lines, start_idx, 0, lang)
 }

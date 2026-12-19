@@ -6,11 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use regex::Regex;
-use std::sync::LazyLock;
+
+use crate::utils::fs_utils::{home_dir, read_regular_file_nofollow_bounded};
 
 pub type IgnoreRulePriority = u8; // 0, 1, or 2
 
@@ -21,6 +22,7 @@ pub const DEFAULT_MAX_IGNORE_CACHE_ENTRIES: usize = 4096;
 
 const IGNORE_FILENAMES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
 const NON_GIT_IGNORE_FILENAMES: [&str; 2] = [".ignore", ".rgignore"];
+const STACK_PATH_SEGS_CAP: usize = 16;
 
 static GITDIR_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
@@ -44,14 +46,77 @@ enum PatternSegment {
 }
 
 #[derive(Debug, Clone)]
+enum FastMatcher {
+    BasenameExact(String),
+    BasenameSuffix(String),
+    PathExact(String),
+    General,
+}
+
+#[derive(Debug, Clone)]
 pub struct GitignoreRule {
     pub base_dir: String,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
     pub priority: IgnoreRulePriority,
+    base_dir_depth: u16,
+    fast: FastMatcher,
     segments: Vec<PatternSegment>,
     pub raw: String,
+}
+
+fn compute_base_dir_depth(norm_base: &str) -> u16 {
+    if norm_base.is_empty() {
+        1
+    } else {
+        let slashes = norm_base.bytes().filter(|&b| b == b'/').count();
+        u16::try_from(slashes.saturating_add(2)).unwrap_or(u16::MAX)
+    }
+}
+
+fn tokens_to_literal(tokens: &[SegmentCharToken]) -> Option<String> {
+    let mut out = String::with_capacity(tokens.len());
+    for tok in tokens {
+        match tok {
+            SegmentCharToken::Lit(ch) => out.push(*ch),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn build_fast_matcher(anchored: bool, segments: &[PatternSegment]) -> FastMatcher {
+    if !anchored && segments.len() == 1 {
+        if let Some(PatternSegment::Seg(tokens)) = segments.first() {
+            if let Some(lit) = tokens_to_literal(tokens) {
+                return FastMatcher::BasenameExact(lit);
+            }
+            if matches!(tokens.first(), Some(SegmentCharToken::Star))
+                && tokens.len() >= 2
+                && let Some(rest) = tokens.get(1..).and_then(tokens_to_literal)
+            {
+                return FastMatcher::BasenameSuffix(rest);
+            }
+        }
+        return FastMatcher::General;
+    }
+    if anchored && !segments.is_empty() {
+        let mut parts: Vec<String> = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                PatternSegment::Seg(tokens) => {
+                    let Some(lit) = tokens_to_literal(tokens) else {
+                        return FastMatcher::General;
+                    };
+                    parts.push(lit);
+                }
+                PatternSegment::Globstar { .. } => return FastMatcher::General,
+            }
+        }
+        return FastMatcher::PathExact(parts.join("/"));
+    }
+    FastMatcher::General
 }
 
 #[must_use]
@@ -255,7 +320,42 @@ fn match_single_char_token(tok: &SegmentCharToken, ch: char) -> bool {
     }
 }
 
+fn match_segment_ascii(tokens: &[SegmentCharToken], bytes: &[u8]) -> bool {
+    let mut ti = 0usize;
+    let mut si = 0usize;
+    let mut star_ti: Option<usize> = None;
+    let mut star_str_idx = 0usize;
+
+    while let Some(&b) = bytes.get(si) {
+        let ch = char::from(b);
+        if matches!(tokens.get(ti), Some(SegmentCharToken::Star)) {
+            star_ti = Some(ti);
+            ti += 1;
+            star_str_idx = si;
+        } else if let Some(tok) = tokens.get(ti)
+            && match_single_char_token(tok, ch)
+        {
+            ti += 1;
+            si += 1;
+        } else if let Some(st) = star_ti {
+            ti = st + 1;
+            star_str_idx += 1;
+            si = star_str_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while matches!(tokens.get(ti), Some(SegmentCharToken::Star)) {
+        ti += 1;
+    }
+    ti == tokens.len()
+}
+
 fn match_segment(tokens: &[SegmentCharToken], s: &str) -> bool {
+    if s.is_ascii() {
+        return match_segment_ascii(tokens, s.as_bytes());
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut ti = 0usize;
     let mut si = 0usize;
@@ -425,6 +525,8 @@ pub fn parse_gitignore_rules(
         let Some(segments) = compile_pattern_segments(pat, anchored) else {
             continue;
         };
+        let fast = build_fast_matcher(anchored, &segments);
+        let base_dir_depth = compute_base_dir_depth(&norm_base);
 
         rules.push(GitignoreRule {
             base_dir: norm_base.clone(),
@@ -432,6 +534,8 @@ pub fn parse_gitignore_rules(
             dir_only,
             anchored,
             priority,
+            base_dir_depth,
+            fast,
             segments,
             raw: trimmed.to_string(),
         });
@@ -458,6 +562,20 @@ fn test_rule(rule: &GitignoreRule, target_path: &str, is_dir: bool) -> bool {
     if rel.is_empty() {
         return false;
     }
+    match &rule.fast {
+        FastMatcher::BasenameExact(lit) => {
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            return base == lit;
+        }
+        FastMatcher::BasenameSuffix(suffix) => {
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            return base.ends_with(suffix.as_str());
+        }
+        FastMatcher::PathExact(lit) => {
+            return rel == lit;
+        }
+        FastMatcher::General => {}
+    }
     if !rule.anchored && rule.segments.len() == 1 {
         return match rule.segments.first() {
             Some(PatternSegment::Globstar { .. }) => true,
@@ -468,8 +586,24 @@ fn test_rule(rule: &GitignoreRule, target_path: &str, is_dir: bool) -> bool {
             None => false,
         };
     }
-    let path_segs: Vec<&str> = rel.split('/').collect();
-    match_segments(&rule.segments, &path_segs)
+    let mut stack_segs: [&str; STACK_PATH_SEGS_CAP] = [""; STACK_PATH_SEGS_CAP];
+    let mut count = 0usize;
+    let mut overflow = false;
+    for seg in rel.split('/') {
+        if let Some(slot) = stack_segs.get_mut(count) {
+            *slot = seg;
+            count += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if overflow {
+        let path_segs: Vec<&str> = rel.split('/').collect();
+        match_segments(&rule.segments, &path_segs)
+    } else {
+        match_segments(&rule.segments, stack_segs.get(..count).unwrap_or(&[]))
+    }
 }
 
 /// Filesystem entry kind for gitignore matching.
@@ -505,14 +639,14 @@ pub fn is_gitignored(
         &owned_full
     };
     let mut ignored = false;
-    let mut matched_priority: i16 = -1;
+    let mut matched_rank: Option<(IgnoreRulePriority, u16)> = None;
     for rule in rules {
-        let prio = i16::from(rule.priority);
-        if prio < matched_priority {
+        let rank = (rule.priority, rule.base_dir_depth);
+        if matched_rank.is_some_and(|best| rank < best) {
             continue;
         }
         if test_rule(rule, full_rel, is_dir) {
-            matched_priority = prio;
+            matched_rank = Some(rank);
             ignored = !rule.negated;
         }
     }
@@ -567,12 +701,46 @@ fn is_expired(deadline: Option<Instant>) -> bool {
 }
 
 fn read_ignore_file_sync(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_regular_file_nofollow_bounded(path, MAX_IGNORE_FILE_BYTES, false).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn resolve_global_gitignore_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("git").join("ignore"));
+    }
+    home_dir().map(|h| h.join(".config").join("git").join("ignore"))
+}
+
+fn load_global_gitignore_rules_sync(
+    cache: Option<&IgnoreCache>,
+    deadline: Option<Instant>,
+) -> Vec<GitignoreRule> {
+    if is_expired(deadline) {
+        return Vec::new();
+    }
+    let Some(path) = resolve_global_gitignore_path() else {
+        return Vec::new();
+    };
+    let key = format!("{}\0__global__\00", path.display());
+    if let Some(c) = cache
+        && let Some(hit) = c.get(&key)
+    {
+        return hit.to_vec();
+    }
+    let mut rules = match read_ignore_file_sync(&path) {
+        Some(text) => parse_gitignore_rules(&text, "", 0),
+        None => Vec::new(),
+    };
+    for rule in &mut rules {
+        rule.base_dir_depth = 0;
+    }
+    if let Some(c) = cache {
+        c.insert(key, Arc::from(rules.clone()));
+    }
+    rules
 }
 
 #[must_use]
@@ -631,16 +799,22 @@ pub fn load_dir_ignore_rules_sync<S: std::hash::BuildHasher>(
 
 fn resolve_git_exclude_paths_sync(git_root: &Path) -> Vec<PathBuf> {
     let dot_git = git_root.join(".git");
-    let Ok(meta) = std::fs::metadata(&dot_git) else {
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
         return Vec::new();
     };
+    if meta.file_type().is_symlink() {
+        return Vec::new();
+    }
     if meta.is_dir() {
         return vec![dot_git.join("info").join("exclude")];
     }
-    if !meta.is_file() || meta.len() > 8192 {
+    if !meta.is_file() {
         return Vec::new();
     }
-    let Ok(ptr) = std::fs::read_to_string(&dot_git) else {
+    let Ok(ptr_bytes) = read_regular_file_nofollow_bounded(&dot_git, 8192, false) else {
+        return Vec::new();
+    };
+    let Ok(ptr) = std::str::from_utf8(&ptr_bytes) else {
         return Vec::new();
     };
     let Some(re) = GITDIR_RE.as_ref() else {
@@ -655,10 +829,8 @@ fn resolve_git_exclude_paths_sync(git_root: &Path) -> Vec<PathBuf> {
     let git_dir = git_root.join(raw_dir.as_str().trim());
     let mut out = Vec::new();
     let common_file = git_dir.join("commondir");
-    if let Ok(cmeta) = std::fs::metadata(&common_file)
-        && cmeta.is_file()
-        && cmeta.len() <= 8192
-        && let Ok(common_rel) = std::fs::read_to_string(&common_file)
+    if let Ok(common_bytes) = read_regular_file_nofollow_bounded(&common_file, 8192, false)
+        && let Ok(common_rel) = std::str::from_utf8(&common_bytes)
     {
         let trimmed = common_rel.trim();
         if !trimmed.is_empty() {
@@ -712,7 +884,7 @@ pub fn load_ancestor_ignore_context_sync(
 ) -> AncestorIgnoreContext {
     let resolved = std::path::absolute(search_root).unwrap_or_else(|_| search_root.to_path_buf());
     if let Some(git_root) = find_git_root_sync(&resolved, deadline) {
-        let mut rules = Vec::new();
+        let mut rules = load_global_gitignore_rules_sync(cache, deadline);
         for exclude_path in resolve_git_exclude_paths_sync(&git_root) {
             if is_expired(deadline) {
                 break;
@@ -804,7 +976,6 @@ pub fn load_ancestor_ignore_context_sync(
         }
     }
 
-    let _ = Duration::ZERO;
     AncestorIgnoreContext {
         in_git_repo: false,
         root_prefix: String::new(),

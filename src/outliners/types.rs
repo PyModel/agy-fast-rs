@@ -24,9 +24,18 @@ pub enum BraceLang {
 #[derive(Debug, Clone, Default)]
 pub struct ScanState {
     pub in_block_comment: bool,
+    /// Nesting depth for languages with nested `/* /* */ */` block comments (e.g. Rust).
+    /// Always synced with `in_block_comment` (`in_block_comment == (block_comment_depth > 0)`).
+    pub block_comment_depth: usize,
+    /// Persists `"..."` double-quoted string state across lines for `BraceLang::Rust`.
+    pub in_double_string: bool,
     /// Tracks open `{` depth inside `${...}` of nested template strings.
     pub template_expr_stack: Vec<usize>,
     pub in_backtick: bool,
     pub paren_depth: usize,
+    /// Tracks open `[` depth across lines (for header scanning before body `{`).
+    pub bracket_depth: usize,
+    /// Tracks open `<` depth across lines (for TS generic constraints before body `{`).
+    pub angle_depth: usize,
     pub rust_raw_hashes: usize,
 }

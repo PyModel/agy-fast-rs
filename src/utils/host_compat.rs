@@ -3,9 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
@@ -113,35 +111,6 @@ pub const HOST_COMPAT_RULES: &[HostCompatRule] = &[HostCompatRule {
     reason: "Pre-eager Antigravity CLI 1.5.0-1.5.7 loads tools lazily via call_mcp_tool where long native edits arrays can drop to []; JSON array string avoids payload loss",
 }];
 
-static SEMVER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^0-9.])v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:-([0-9A-Za-z.-]+))?(?:$|[^0-9.])").ok()
-});
-static OVERRIDE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^(cli|desktop|app|antigravity|ide|unknown)(?:[@\-/\s](.+))?$").ok()
-});
-static THIRD_PARTY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:claude(?:[-_\s]|$)|cursor(?:[-_\s]|$)|windsurf(?:[-_\s]|$)|vscode(?:[-_\s]|$)|visual[\s_-]+studio[\s_-]+code|codex(?:[-_\s]|$)|zed(?:[-_\s]|$)|cline(?:[-_\s]|$)|roo[-_\s]?code|continue(?:[-_\s]|$)|opencode(?:[-_\s]|$)|aider(?:[-_\s]|$)|goose(?:[-_\s]|$)|jetbrains(?:[-_\s]|$)|neovim(?:[-_\s]|$)|nvim(?:[-_\s]|$)|emacs(?:[-_\s]|$)|mcp[-_\s]?inspector(?:[-_\s]|$))").ok()
-});
-static CLAUDE_CODE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^claude[-_\s]?code$").ok());
-static CLI_NAME_1: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:google[-_\s]?)?antigravity[-_\s]?cli$").ok());
-static CLI_NAME_2: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^agy(?:[-_\s]?cli)?$").ok());
-static IDE_NAME_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:google[-_\s]?)?antigravity[-_\s]?ide$").ok());
-static DESKTOP_NAME_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^(?:google[-_\s]?)?antigravity(?:[-_\s]?(?:2\.0|app|desktop|hub))?$").ok()
-});
-static LS_CLI_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:antigravity[-_\s]?)?cli(?:[-_/@\s]|$)").ok());
-static LS_IDE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:antigravity[-_\s]?)?ide(?:[-_/@\s]|$)").ok());
-static LS_DESK_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:antigravity[-_\s]?)?(?:desktop|app)(?:[-_/@\s]|$)").ok());
-static LS_AGY_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^antigravity(?:[-_/@\s]|$)").ok());
-
 struct ParsedSemver {
     major: u64,
     minor: u64,
@@ -149,21 +118,178 @@ struct ParsedSemver {
     prerelease: Option<String>,
 }
 
-fn parse_semver_parts(raw: &str) -> Option<ParsedSemver> {
-    let caps = SEMVER_RE.as_ref()?.captures(raw.trim())?;
-    let major: u64 = caps.get(1)?.as_str().parse().ok()?;
-    let minor: u64 = caps.get(2)?.as_str().parse().ok()?;
-    let patch: u64 = caps.get(3)?.as_str().parse().ok()?;
-    if major > 999_999 || minor > 999_999 || patch > 999_999 {
+fn strip_opt_sep(s: &str) -> &str {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if matches!(c, '-' | '_') || c.is_whitespace() => chars.as_str(),
+        _ => s,
+    }
+}
+
+fn is_third_party_boundary(s: &str) -> bool {
+    s.is_empty()
+        || s.chars()
+            .next()
+            .is_some_and(|c| matches!(c, '-' | '_') || c.is_whitespace())
+}
+
+fn is_ls_boundary(s: &str) -> bool {
+    s.is_empty()
+        || s.chars()
+            .next()
+            .is_some_and(|c| matches!(c, '-' | '_' | '/' | '@') || c.is_whitespace())
+}
+
+fn is_claude_code_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_prefix("claude")
+        .is_some_and(|rest| strip_opt_sep(rest) == "code")
+}
+
+fn is_third_party_client_name(raw: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "claude",
+        "cursor",
+        "windsurf",
+        "vscode",
+        "codex",
+        "zed",
+        "cline",
+        "continue",
+        "opencode",
+        "aider",
+        "goose",
+        "jetbrains",
+        "neovim",
+        "nvim",
+        "emacs",
+    ];
+    let lower = raw.to_ascii_lowercase();
+    if PREFIXES
+        .iter()
+        .any(|p| lower.strip_prefix(p).is_some_and(is_third_party_boundary))
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("mcp")
+        && strip_opt_sep(rest)
+            .strip_prefix("inspector")
+            .is_some_and(is_third_party_boundary)
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("roo")
+        && strip_opt_sep(rest).starts_with("code")
+    {
+        return true;
+    }
+    if let Some(after_visual) = lower.strip_prefix("visual") {
+        let trimmed1 =
+            after_visual.trim_start_matches(|c: char| matches!(c, '-' | '_') || c.is_whitespace());
+        if trimmed1.len() < after_visual.len()
+            && let Some(after_studio) = trimmed1.strip_prefix("studio")
+        {
+            let trimmed2 = after_studio
+                .trim_start_matches(|c: char| matches!(c, '-' | '_') || c.is_whitespace());
+            if trimmed2.len() < after_studio.len() && trimmed2.starts_with("code") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scan_ascii_digits(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut end = start;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == start {
         return None;
     }
-    let prerelease = caps.get(4).map(|m| m.as_str().to_string());
-    Some(ParsedSemver {
-        major,
-        minor,
-        patch,
-        prerelease,
-    })
+    let text = std::str::from_utf8(bytes.get(start..end)?).ok()?;
+    let val = text.parse::<u64>().ok()?;
+    Some((val, end))
+}
+
+fn parse_semver_parts(raw: &str) -> Option<ParsedSemver> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        if idx > 0
+            && bytes
+                .get(idx - 1)
+                .is_some_and(|&b| b.is_ascii_digit() || b == b'.')
+        {
+            continue;
+        }
+        let digit_start = if ch == 'v' {
+            idx + 1
+        } else if ch.is_ascii_digit() {
+            idx
+        } else {
+            continue;
+        };
+        let Some((major, p1)) = scan_ascii_digits(bytes, digit_start) else {
+            continue;
+        };
+        if bytes.get(p1) != Some(&b'.') {
+            continue;
+        }
+        let Some((minor, p2)) = scan_ascii_digits(bytes, p1 + 1) else {
+            continue;
+        };
+        if bytes.get(p2) != Some(&b'.') {
+            continue;
+        }
+        let Some((patch, mut pos)) = scan_ascii_digits(bytes, p2 + 1) else {
+            continue;
+        };
+        if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+            while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+                pos += 1;
+            }
+        }
+        let prerelease = if bytes.get(pos) == Some(&b'-')
+            && bytes
+                .get(pos + 1)
+                .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            let pre_start = pos + 1;
+            pos = pre_start;
+            while bytes
+                .get(pos)
+                .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                pos += 1;
+            }
+            s.get(pre_start..pos).map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        if bytes
+            .get(pos)
+            .is_some_and(|&b| b.is_ascii_digit() || b == b'.')
+        {
+            continue;
+        }
+        if major > 999_999 || minor > 999_999 || patch > 999_999 {
+            return None;
+        }
+        return Some(ParsedSemver {
+            major,
+            minor,
+            patch,
+            prerelease,
+        });
+    }
+    None
 }
 
 fn format_semver_parts(p: &ParsedSemver) -> String {
@@ -243,15 +369,29 @@ pub fn parse_host_override(raw: Option<&str>) -> Option<(HostSurface, Option<Str
     if trimmed.is_empty() {
         return None;
     }
-    let caps = OVERRIDE_RE.as_ref()?.captures(&trimmed)?;
-    let surface = match caps.get(1)?.as_str() {
+    let (head, version_rest) = match trimmed
+        .char_indices()
+        .find(|&(_, c)| matches!(c, '@' | '-' | '/') || c.is_whitespace())
+    {
+        Some((idx, sep)) => {
+            let head = trimmed.get(..idx)?;
+            let tail = trimmed.get(idx + sep.len_utf8()..)?;
+            if tail.is_empty() || tail.contains('\n') {
+                return None;
+            }
+            (head, Some(tail))
+        }
+        None => (trimmed.as_str(), None),
+    };
+    let surface = match head {
         "cli" => HostSurface::Cli,
         "ide" => HostSurface::Ide,
         "unknown" => HostSurface::Unknown,
-        _ => HostSurface::Desktop,
+        "desktop" | "app" | "antigravity" => HostSurface::Desktop,
+        _ => return None,
     };
-    if let Some(v) = caps.get(2) {
-        let parts = parse_semver_parts(v.as_str())?;
+    if let Some(v) = version_rest {
+        let parts = parse_semver_parts(v)?;
         return Some((surface, Some(format_semver_parts(&parts))));
     }
     Some((surface, None))
@@ -280,11 +420,7 @@ pub fn should_always_load_tools(
             _ => {}
         }
     }
-    client_name.is_some_and(|n| {
-        CLAUDE_CODE_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(n.trim()))
-    })
+    client_name.is_some_and(is_claude_code_name)
 }
 
 fn parse_surface_from_client_name(raw: Option<&str>) -> Option<HostSurface> {
@@ -292,16 +428,30 @@ fn parse_surface_from_client_name(raw: Option<&str>) -> Option<HostSurface> {
     if s.is_empty() || s.starts_with("agy-fast") {
         return None;
     }
-    if CLI_NAME_1.as_ref().is_some_and(|r| r.is_match(&s))
-        || CLI_NAME_2.as_ref().is_some_and(|r| r.is_match(&s))
+    if s == "agy"
+        || s.strip_prefix("agy")
+            .is_some_and(|r| strip_opt_sep(r) == "cli")
     {
         return Some(HostSurface::Cli);
     }
-    if IDE_NAME_RE.as_ref().is_some_and(|r| r.is_match(&s)) {
-        return Some(HostSurface::Ide);
-    }
-    if s == "hub" || DESKTOP_NAME_RE.as_ref().is_some_and(|r| r.is_match(&s)) {
+    if s == "hub" {
         return Some(HostSurface::Desktop);
+    }
+    let rest = s.strip_prefix("google").map_or(s.as_str(), strip_opt_sep);
+    if let Some(after_agy) = rest.strip_prefix("antigravity") {
+        if after_agy.is_empty() {
+            return Some(HostSurface::Desktop);
+        }
+        let tail = strip_opt_sep(after_agy);
+        if tail == "cli" {
+            return Some(HostSurface::Cli);
+        }
+        if tail == "ide" {
+            return Some(HostSurface::Ide);
+        }
+        if matches!(tail, "2.0" | "app" | "desktop" | "hub") {
+            return Some(HostSurface::Desktop);
+        }
     }
     None
 }
@@ -312,14 +462,29 @@ fn parse_ls_version(raw: Option<&str>) -> Option<(Option<HostSurface>, Option<St
         return None;
     }
     let version = parse_semver_parts(trimmed).map(|p| format_semver_parts(&p));
-    if LS_CLI_RE.as_ref().is_some_and(|r| r.is_match(trimmed)) {
+    let lower = trimmed.to_ascii_lowercase();
+    let after_opt_agy = lower
+        .strip_prefix("antigravity")
+        .map_or(lower.as_str(), strip_opt_sep);
+    if after_opt_agy
+        .strip_prefix("cli")
+        .is_some_and(is_ls_boundary)
+    {
         return Some((Some(HostSurface::Cli), version));
     }
-    if LS_IDE_RE.as_ref().is_some_and(|r| r.is_match(trimmed)) {
+    if after_opt_agy
+        .strip_prefix("ide")
+        .is_some_and(is_ls_boundary)
+    {
         return Some((Some(HostSurface::Ide), version));
     }
-    if LS_DESK_RE.as_ref().is_some_and(|r| r.is_match(trimmed))
-        || LS_AGY_RE.as_ref().is_some_and(|r| r.is_match(trimmed))
+    if after_opt_agy
+        .strip_prefix("desktop")
+        .or_else(|| after_opt_agy.strip_prefix("app"))
+        .is_some_and(is_ls_boundary)
+        || lower
+            .strip_prefix("antigravity")
+            .is_some_and(is_ls_boundary)
     {
         return Some((Some(HostSurface::Desktop), version));
     }
@@ -393,7 +558,7 @@ pub fn detect_host_identity(signals: &HostSignals) -> HostIdentity {
 
     if raw_client_name
         .as_deref()
-        .is_some_and(|n| THIRD_PARTY_RE.as_ref().is_some_and(|r| r.is_match(n)))
+        .is_some_and(is_third_party_client_name)
     {
         return HostIdentity {
             surface: HostSurface::Unknown,
@@ -657,4 +822,42 @@ pub fn read_saved_edits_format_sync(
         read_regular_file_nofollow_bounded(&config_path, CACHE_CONFIG_MAX_BYTES, true).ok()?;
     let parsed: Value = serde_json::from_slice(&raw).ok()?;
     parse_edits_format_mode(parsed.get("editsFormat").and_then(Value::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regex_free_host_matchers_preserve_behavior() {
+        let empty_env = HashMap::new();
+        assert_eq!(parse_host_semver("v1.5.7-rc.1"), Some((1, 5, 7)));
+        assert_eq!(parse_host_semver("1.2.3.4"), Some((1, 2, 3)));
+        assert_eq!(
+            parse_host_override(Some("cli@1.5.3")),
+            Some((HostSurface::Cli, Some("1.5.3".to_owned())))
+        );
+        assert!(should_always_load_tools(
+            Some("Claude-Code"),
+            Some(&empty_env)
+        ));
+        assert!(!should_always_load_tools(
+            Some("antigravity-cli"),
+            Some(&empty_env)
+        ));
+        let third = detect_host_identity(&HostSignals {
+            client_name: Some("Visual Studio Code".to_owned()),
+            env: Some(HashMap::new()),
+            ..HostSignals::default()
+        });
+        assert_eq!(third.surface, HostSurface::Unknown);
+        let cli = detect_host_identity(&HostSignals {
+            client_name: Some("google-antigravity-cli".to_owned()),
+            client_version: Some("1.5.4".to_owned()),
+            env: Some(HashMap::new()),
+            ..HostSignals::default()
+        });
+        assert_eq!(cli.surface, HostSurface::Cli);
+        assert_eq!(cli.version.as_deref(), Some("1.5.4"));
+    }
 }

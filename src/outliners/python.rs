@@ -32,7 +32,7 @@ static KW_ARG_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\s*=").ok());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PyQuote {
+pub(crate) enum PyQuote {
     Single,
     Double,
     TripleSingle,
@@ -41,7 +41,7 @@ enum PyQuote {
 
 impl PyQuote {
     #[inline]
-    fn is_triple(self) -> bool {
+    pub(crate) fn is_triple(self) -> bool {
         matches!(self, Self::TripleSingle | Self::TripleDouble)
     }
 
@@ -72,7 +72,7 @@ struct FExprFrame {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PyLexFrame {
+pub(crate) enum PyLexFrame {
     String {
         quote: PyQuote,
         is_fstring: bool,
@@ -81,13 +81,14 @@ enum PyLexFrame {
         brace_depth: usize,
         paren_depth: usize,
     },
+    FormatSpec,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PyStringStart {
-    next_idx: usize,
-    quote: PyQuote,
-    is_fstring: bool,
+pub(crate) struct PyStringStart {
+    pub(crate) next_idx: usize,
+    pub(crate) quote: PyQuote,
+    pub(crate) is_fstring: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -407,7 +408,7 @@ fn extract_python_string_literal(expr: &str) -> Option<String> {
     None
 }
 
-fn match_python_string_start(text: &str, pos: usize) -> Option<PyStringStart> {
+pub(crate) fn match_python_string_start(text: &str, pos: usize) -> Option<PyStringStart> {
     let bytes = text.as_bytes();
     let b = bytes.get(pos).copied()?;
     let mut quote_start: Option<usize> = None;
@@ -472,7 +473,7 @@ fn match_python_string_start(text: &str, pos: usize) -> Option<PyStringStart> {
 
 /// Advance one lexical token inside an active Python string or PEP 701 f-string
 /// interpolation frame. Always advances strictly forward (linear time).
-fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLexFrame>) -> usize {
+pub(crate) fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLexFrame>) -> usize {
     let Some(top_copy) = stack.last().copied() else {
         return text.len();
     };
@@ -538,25 +539,20 @@ fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLexFrame>) ->
                 && ch == ':'
                 && bytes.get(pos + 1) != Some(&b'=')
             {
-                let mut spec_depth = 1usize;
-                let mut next = pos + 1;
-                while next < bytes.len() && spec_depth > 0 {
-                    let Some((sc, sc_len)) = next_char_at(text, next) else {
-                        return text.len();
-                    };
-                    if sc == '\\' && next + 1 < bytes.len() {
-                        next = advance_escape(text, next);
-                        continue;
-                    }
-                    if sc == '{' {
-                        spec_depth += 1;
-                    } else if sc == '}' {
-                        spec_depth -= 1;
-                    }
-                    next += sc_len;
+                if let Some(last) = stack.last_mut() {
+                    *last = PyLexFrame::FormatSpec;
                 }
-                if spec_depth == 0 {
-                    stack.pop();
+                let mut next = pos + 1;
+                // Skip optional `[fill]align` (`<`, `>`, `=`, `^`) so fill char `{` or `}`
+                // (e.g. `f"{x:{<10}"`) never starts a nested replacement field.
+                if let Some((fill_ch, fill_len)) = next_char_at(text, next)
+                    && fill_ch != '}'
+                    && bytes
+                        .get(next + fill_len)
+                        .copied()
+                        .is_some_and(|b| matches!(b, b'<' | b'>' | b'=' | b'^'))
+                {
+                    next += fill_len + 1;
                 }
                 return next;
             }
@@ -602,6 +598,24 @@ fn step_python_lex_frame(text: &str, pos: usize, stack: &mut Vec<PyLexFrame>) ->
                 _ => pos + ch_len,
             }
         }
+        PyLexFrame::FormatSpec => match ch {
+            '{' => {
+                if bytes.get(pos + 1) == Some(&b'{') {
+                    pos + 2
+                } else {
+                    stack.push(PyLexFrame::Expr {
+                        brace_depth: 1,
+                        paren_depth: 0,
+                    });
+                    pos + 1
+                }
+            }
+            '}' => {
+                stack.pop();
+                pos + 1
+            }
+            _ => pos + ch_len,
+        },
     }
 }
 
@@ -1154,9 +1168,20 @@ pub fn extract_python_symbols(lines: &[String]) -> Vec<SymbolEntry> {
                         && ch == ':'
                         && bytes.get(j + 1) != Some(&b'=')
                     {
-                        // Format spec (e.g. f"{x:'>10}" or f"{x:{w}}"): scan to matching `}`.
+                        // Format spec (e.g. f"{x:'>10}", f"{x:{<10}", or f"{x:{w}}"): scan to matching `}`.
                         let mut spec_depth = 1usize;
                         j += 1;
+                        // Skip optional `[fill]align` (`<`, `>`, `=`, `^`) so fill char `{` or `}`
+                        // never locks `f_expr_stack`.
+                        if let Some((fill_ch, fill_len)) = next_char_at(line, j)
+                            && fill_ch != '}'
+                            && bytes
+                                .get(j + fill_len)
+                                .copied()
+                                .is_some_and(|b| matches!(b, b'<' | b'>' | b'=' | b'^'))
+                        {
+                            j += fill_len + 1;
+                        }
                         while j < bytes.len() && spec_depth > 0 {
                             let Some((sc, sc_len)) = next_char_at(line, j) else {
                                 break;
@@ -1354,7 +1379,11 @@ pub fn extract_python_symbols(lines: &[String]) -> Vec<SymbolEntry> {
             }
         }
 
-        let in_class = suite_stack.iter().any(|s| s.kind == "class");
+        let in_class = suite_stack
+            .iter()
+            .rev()
+            .find(|s| matches!(s.kind, "class" | "function" | "method"))
+            .is_some_and(|s| s.kind == "class");
         let final_kind: &'static str = match item.raw_kind {
             PyRawKind::Class => "class",
             PyRawKind::Callable => {

@@ -110,6 +110,19 @@ fn seed_eval_workspace(work: &Path) -> EvalResult {
         work.join("config.yaml"),
         "service: billing-api\nport: 8080\n",
     )?;
+    fs::write(
+        work.join("src/service.go"),
+        concat!(
+            "package service\n\n",
+            "type Cache[K comparable, V any] struct {\n",
+            "\titems map[K]V\n",
+            "}\n\n",
+            "func (c *Cache[K, V]) Get(key K) (V, bool) {\n",
+            "\tv, ok := c.items[key]\n",
+            "\treturn v, ok\n",
+            "}\n",
+        ),
+    )?;
 
     let git_global_cfg = work.parent().unwrap_or(work).join(".eval-gitconfig");
     fs::write(&git_global_cfg, "")?;
@@ -777,6 +790,21 @@ fn eval_pillar2_declarative_tool_scenarios() -> EvalResult {
                 assert!(
                     body.contains(sub),
                     "scenario {id}: file {rel} missing '{sub}'; got:\n{body}"
+                );
+            }
+        }
+        if let Some(checks) = sc.get("verifyFileNotContains").and_then(Value::as_array) {
+            for chk in checks {
+                let rel = chk["path"]
+                    .as_str()
+                    .ok_or("verifyFileNotContains missing path")?;
+                let sub = chk["substring"]
+                    .as_str()
+                    .ok_or("verifyFileNotContains missing substring")?;
+                let body = fs::read_to_string(work.join(rel)).unwrap_or_default();
+                assert!(
+                    !body.contains(sub),
+                    "scenario {id}: file {rel} unexpectedly contains '{sub}'; got:\n{body}"
                 );
             }
         }

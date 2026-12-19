@@ -981,13 +981,14 @@ fn has_overlapping_match(content: &str, target: &str, offset: usize, limit_end: 
         return false;
     }
     let next_start = next_char_boundary(content, offset);
-    if next_start >= limit_end || next_start > content.len() {
+    let bound_end = limit_end.min(offset.saturating_add(target.len().saturating_mul(2)));
+    if next_start >= bound_end || next_start > content.len() {
         return false;
     }
-    let Some(window) = content.get(next_start..limit_end) else {
+    let Some(window) = content.as_bytes().get(next_start..bound_end) else {
         return false;
     };
-    window.contains(target)
+    memchr::memmem::find(window, target.as_bytes()).is_some()
 }
 
 fn split_content_lines(normalized_content: &str) -> Vec<&str> {
@@ -1428,26 +1429,47 @@ pub(super) fn plan_hunks_for_content(
     }
 }
 
-fn build_norm_to_raw_offset_map(raw_content: &str, norm_length: usize) -> Vec<usize> {
-    let mut map = vec![0usize; norm_length + 1];
-    let bytes = raw_content.as_bytes();
-    let mut norm_idx = 0usize;
-    let mut raw_idx = 0usize;
-    while raw_idx < bytes.len() {
-        if let Some(slot) = map.get_mut(norm_idx) {
-            *slot = raw_idx;
-        }
-        norm_idx += 1;
-        if bytes.get(raw_idx) == Some(&b'\r') && bytes.get(raw_idx + 1) == Some(&b'\n') {
-            raw_idx += 2;
-        } else {
-            raw_idx += 1;
+struct NormToRawCursor<'a> {
+    bytes: &'a [u8],
+    norm_pos: usize,
+    raw_pos: usize,
+}
+
+impl<'a> NormToRawCursor<'a> {
+    const fn new(raw_content: &'a str) -> Self {
+        Self {
+            bytes: raw_content.as_bytes(),
+            norm_pos: 0,
+            raw_pos: 0,
         }
     }
-    if let Some(slot) = map.get_mut(norm_idx) {
-        *slot = raw_content.len();
+
+    fn advance_to(&mut self, target_norm: usize) -> usize {
+        while self.norm_pos < target_norm && self.raw_pos < self.bytes.len() {
+            let rem = target_norm - self.norm_pos;
+            let tail = self.bytes.get(self.raw_pos..).unwrap_or(&[]);
+            let search_len = rem.min(tail.len());
+            let window = tail.get(..search_len).unwrap_or(tail);
+            match memchr::memchr(b'\r', window) {
+                None => {
+                    self.raw_pos += search_len;
+                    self.norm_pos += search_len;
+                }
+                Some(dist) => {
+                    self.raw_pos += dist;
+                    self.norm_pos += dist;
+                    if self.bytes.get(self.raw_pos + 1) == Some(&b'\n') {
+                        self.raw_pos += 2;
+                        self.norm_pos += 1;
+                    } else {
+                        self.raw_pos += 1;
+                        self.norm_pos += 1;
+                    }
+                }
+            }
+        }
+        self.raw_pos.min(self.bytes.len())
     }
-    map
 }
 
 fn detect_local_span_eol(
@@ -1502,22 +1524,15 @@ fn detect_local_span_eol(
 
 pub(super) fn apply_spans_preserving_mixed_eol(
     raw_content: &str,
-    norm_length: usize,
     spans: &[MatchSpan],
     fallback_eol: &'static str,
 ) -> String {
-    let norm_to_raw = build_norm_to_raw_offset_map(raw_content, norm_length);
+    let mut cursor = NormToRawCursor::new(raw_content);
     let mut out = String::with_capacity(raw_content.len());
     let mut raw_cursor = 0usize;
     for span in spans {
-        let raw_start = norm_to_raw
-            .get(span.start)
-            .copied()
-            .unwrap_or(raw_content.len());
-        let raw_end = norm_to_raw
-            .get(span.end)
-            .copied()
-            .unwrap_or(raw_content.len());
+        let raw_start = cursor.advance_to(span.start);
+        let raw_end = cursor.advance_to(span.end);
         if let Some(prefix) = raw_content.get(raw_cursor..raw_start) {
             out.push_str(prefix);
         }

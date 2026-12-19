@@ -1,10 +1,10 @@
 {
   "schemaVersion": "1.0",
-  "generatedAtUtc": "2026-12-18T20:45:47Z",
+  "generatedAtUtc": "2026-12-19T18:37:26Z",
   "project": {
     "name": "agy-fast-rs",
-    "version": "0.1.0",
-    "gitSha": "c51b89531423",
+    "version": "0.4.0",
+    "gitSha": "a02186991bc1",
     "repository": "https://github.com/PyModel/agy-fast-rs"
   },
   "environment": {
@@ -12,80 +12,80 @@
     "cpu": "Apple M5 Max",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "profile": "release (lto=thin, codegen-units=1, strip=symbols)",
-    "binaryBytes": 8230960,
-    "binaryMb": 7.85,
+    "binaryBytes": 8887568,
+    "binaryMb": 8.48,
     "samplesPerLatencyMetric": 25
   },
   "latency": {
     "coldStartInitializeAndList": {
-      "minMs": 6.21,
-      "p50Ms": 7.53,
-      "p95Ms": 10.29,
-      "meanMs": 8.17
+      "minMs": 3.2,
+      "p50Ms": 3.59,
+      "p95Ms": 8.15,
+      "meanMs": 19.99
     },
     "sessionStartHook": {
-      "minMs": 18.43,
-      "p50Ms": 24.0,
-      "p95Ms": 47.61,
-      "meanMs": 26.21,
-      "payloadBytes": 1474
+      "minMs": 10.32,
+      "p50Ms": 11.04,
+      "p95Ms": 12.4,
+      "meanMs": 11.18,
+      "payloadBytes": 1553
     },
     "warmBatchSearch5Queries": {
-      "minMs": 10.49,
-      "p50Ms": 12.05,
-      "p95Ms": 22.93,
-      "meanMs": 13.54
+      "minMs": 7.34,
+      "p50Ms": 7.71,
+      "p95Ms": 8.23,
+      "meanMs": 7.75
     },
     "warmQuickOutline6Files": {
-      "minMs": 1.56,
-      "p50Ms": 2.11,
-      "p95Ms": 2.96,
-      "meanMs": 2.25
+      "minMs": 1.69,
+      "p50Ms": 1.79,
+      "p95Ms": 1.91,
+      "meanMs": 1.85
     },
     "warmReadSlices2Symbols": {
-      "minMs": 0.29,
-      "p50Ms": 0.73,
-      "p95Ms": 1.53,
-      "meanMs": 0.77
+      "minMs": 0.24,
+      "p50Ms": 0.26,
+      "p95Ms": 0.33,
+      "meanMs": 0.3
     },
     "warmApplyEdits3Files": {
-      "minMs": 0.61,
-      "p50Ms": 0.92,
-      "p95Ms": 2.08,
-      "meanMs": 1.36
+      "minMs": 0.52,
+      "p50Ms": 0.57,
+      "p95Ms": 0.62,
+      "meanMs": 0.58
     },
     "runChecks3Concurrent": {
-      "minMs": 145.2,
-      "p50Ms": 151.51,
-      "p95Ms": 153.46,
-      "meanMs": 150.62
+      "minMs": 143.42,
+      "p50Ms": 146.53,
+      "p95Ms": 147.09,
+      "meanMs": 145.98
     },
     "runChecks3Sequential": {
-      "minMs": 442.59,
-      "p50Ms": 444.6,
-      "p95Ms": 454.88,
-      "meanMs": 447.53
+      "minMs": 422.46,
+      "p50Ms": 431.91,
+      "p95Ms": 433.69,
+      "meanMs": 430.59
     },
-    "runChecksConcurrencySpeedup": 2.93
+    "runChecksConcurrencySpeedup": 2.95
   },
   "contextCompression": {
     "quickOutline6RustFiles": {
       "fileCount": 6,
-      "rawBytes": 165511,
-      "rawEstTokens": 41378,
-      "batchedBytes": 8251,
-      "batchedEstTokens": 2063,
-      "reductionRatio": 20.06,
-      "tokensSavedPct": 95.0
+      "rawBytes": 219752,
+      "rawEstTokens": 54938,
+      "batchedBytes": 8429,
+      "batchedEstTokens": 2108,
+      "reductionRatio": 26.07,
+      "tokensSavedPct": 96.2
     },
     "readSlices2Symbols": {
       "fileCount": 2,
-      "rawBytes": 34344,
-      "rawEstTokens": 8586,
-      "batchedBytes": 7922,
-      "batchedEstTokens": 1981,
-      "reductionRatio": 4.34,
-      "tokensSavedPct": 76.9
+      "rawBytes": 68652,
+      "rawEstTokens": 17163,
+      "batchedBytes": 8470,
+      "batchedEstTokens": 2118,
+      "reductionRatio": 8.11,
+      "tokensSavedPct": 87.7
     },
     "batchSearchRoundTrips": {
       "queriesInOneCall": 5,
@@ -97,34 +97,34 @@
     "inlineResponseCapBytes": 8800,
     "schemas": {
       "fullStandard": {
-        "bytes": 5409,
-        "estTokens": 1353,
+        "bytes": 6097,
+        "estTokens": 1525,
         "toolCount": 5
       },
       "fullMinimalCompat": {
-        "bytes": 4883,
-        "estTokens": 1221,
+        "bytes": 5571,
+        "estTokens": 1393,
         "toolCount": 5
       },
       "minimalProfile": {
-        "bytes": 3668,
-        "estTokens": 917,
+        "bytes": 4077,
+        "estTokens": 1020,
         "toolCount": 3
       },
       "readonlyProfile": {
-        "bytes": 2968,
-        "estTokens": 742,
+        "bytes": 3386,
+        "estTokens": 847,
         "toolCount": 3
       }
     },
     "rules": {
       "default": {
-        "bytes": 8071,
-        "estTokens": 2018
+        "bytes": 3953,
+        "estTokens": 989
       },
       "compact": {
-        "bytes": 2580,
-        "estTokens": 645
+        "bytes": 2731,
+        "estTokens": 683
       }
     }
   },
@@ -138,8 +138,8 @@
         "label": "Explore module (6 outlines + 4 searches)",
         "serialCalls": 10,
         "batchedCalls": 2,
-        "batchedLocalExecMs": 14.16,
-        "serialLocalExecMs": 33.29,
+        "batchedLocalExecMs": 9.5,
+        "serialLocalExecMs": 21.96,
         "toolsUsed": "quick_outline + batch_search"
       },
       {
@@ -147,8 +147,8 @@
         "label": "Multi-file refactor (4 edits + verify)",
         "serialCalls": 5,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 120.92,
-        "serialLocalExecMs": 121.84,
+        "batchedLocalExecMs": 120.57,
+        "serialLocalExecMs": 121.14,
         "toolsUsed": "apply_edits(verify)"
       },
       {
@@ -156,8 +156,8 @@
         "label": "Pre-PR verification (4 checks)",
         "serialCalls": 4,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 151.51,
-        "serialLocalExecMs": 591.32,
+        "batchedLocalExecMs": 146.53,
+        "serialLocalExecMs": 574.44,
         "toolsUsed": "run_checks(compact)"
       },
       {
@@ -165,8 +165,8 @@
         "label": "Cross-repo hunt (8 text/regex/git queries)",
         "serialCalls": 8,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 16.87,
-        "serialLocalExecMs": 54.23,
+        "batchedLocalExecMs": 10.79,
+        "serialLocalExecMs": 34.7,
         "toolsUsed": "batch_search"
       }
     ]

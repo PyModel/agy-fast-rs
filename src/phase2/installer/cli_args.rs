@@ -490,6 +490,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
         } else if a == "--project" {
             if let Some(next) = args.get(i + 1)
                 && !next.starts_with('-')
+                && !(positional.is_empty() && KNOWN_COMMANDS.contains(&next.as_str()))
             {
                 if next.trim().is_empty() {
                     return Err(String::from("Missing directory path after --project"));
@@ -533,6 +534,12 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
         opts.command.clone_from(cmd);
     }
 
+    if !project_dir.is_empty() && !target_dir_raw.is_empty() {
+        return Err(String::from(
+            "Cannot combine --project with --target or --dir; specify one or the other.",
+        ));
+    }
+
     opts.is_custom_target = !target_dir_raw.is_empty();
     opts.is_project = !project_dir.is_empty();
     opts.target_dir = if !target_dir_raw.is_empty() {
@@ -555,6 +562,11 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
         return Err(format!(
             "Unknown command: {}. Run with --help for usage.",
             opts.command
+        ));
+    }
+    if opts.is_project && opts.is_custom_target {
+        return Err(String::from(
+            "Cannot combine --project with --target or --dir; specify one or the other.",
         ));
     }
 
@@ -796,7 +808,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
   --rules-profile default|compact
-                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
+                                Configure always-on rules/AGENTS.md preset (default ~3.9 KB; compact ~2.7 KB)
   --node-path auto|node|<path>  Pin executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart

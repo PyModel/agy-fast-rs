@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant as StdInstant};
 
 use indexmap::IndexMap;
 use regex::{Regex, RegexBuilder};
+use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -13,7 +15,8 @@ use crate::outliners::{SymbolEntry, extract_symbols_from_lines};
 use crate::utils::exec_utils::{ExecOptions, exec_binary_async};
 use crate::utils::fs_utils::{
     DEFAULT_IGNORE_DIRS, DecodeTextBufferOptions, decode_text_buffer, fingerprint_from_meta,
-    is_likely_binary, relative_path, resolve_path, to_posix_path,
+    is_likely_binary, read_regular_file_nofollow_bounded, relative_path, resolve_path,
+    to_posix_path,
 };
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, slice_safe_chars, utf16_len};
 use crate::utils::workspace_cache::{
@@ -29,6 +32,8 @@ pub const MAX_ENCLOSING_FILES: usize = 20;
 pub const MAX_ENCLOSING_CONCURRENCY: usize = 6;
 const MAX_ENC_LINES: usize = 40;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AUX_CONFIG_BYTES: u64 = 512 * 1024;
+const MAX_GO_PACKAGE_PROBE_BYTES: u64 = 256 * 1024;
 const SYMBOL_SCAN_CAP: usize = 200;
 const SYMBOL_CAP_NO_DEFS_NOTE: &str = "[note: 200-match cap reached with 0 definitions found — narrow path/glob to locate definitions]";
 
@@ -114,24 +119,43 @@ static IMPORT_LINE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 });
 
 static PY_FROM_REL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+([^\n#]+)").ok()
+    Regex::new(r"(?m)^[ \t]*from\s+(\.+)([A-Za-z0-9_.]*)\s+import\s+(\([^)]*\)|[^\n#]+)").ok()
 });
+static PY_FROM_ABS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(\([^)]*\)|[^\n#]+)").ok()
+});
+static PY_IMPORT_ABS_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*import\s+([^\n#]+)").ok());
 static PY_IDENT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").ok());
 static PY_AS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\s+as\s+").ok());
 static PY_FROM_LINE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^from\s+\.+[A-Za-z0-9_.]*\s+import\s+").ok());
-static REL_FROM_SPEC_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)from\s+['\x22](\.[^'\x22]+)['\x22]").ok());
-static REL_IMPORT_SIDE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*import\s+['\x22](\.[^'\x22]+)['\x22]").ok());
-static REL_CALL_SPEC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)(?:import|require)\s*\(\s*['\x22](\.[^'\x22]+)['\x22]\s*\)").ok()
+static ANY_FROM_SPEC_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?-u:\b)from\s+['\x22]([^'\x22]+)['\x22]").ok());
+static ANY_IMPORT_SIDE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*import\s+['\x22]([^'\x22]+)['\x22]").ok());
+static ANY_CALL_SPEC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?-u:\b)(?:import|require)\s*\(\s*['\x22]([^'\x22]+)['\x22]\s*\)").ok()
 });
 static REL_AT_IMPORT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^[ \t]*@import\s+['\x22](\.[^'\x22]+)['\x22]").ok());
 static C_INCLUDE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?m)^[ \t]*#include\s+"([^"]+)""#).ok());
+static GO_PACKAGE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*package\s+([A-Za-z_][A-Za-z0-9_]*)").ok());
+static GO_SINGLE_IMPORT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?m)^[ \t]*import\s+(?:[A-Za-z_.\x20\t]+\s+)?"([^"]+)""#).ok());
+static GO_IMPORT_BLOCK_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*import\s*\((.*?)\)").ok());
+static GO_QUOTED_PATH_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""([^"]+)""#).ok());
+static RUST_MOD_DECL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").ok()
+});
+static RUST_USE_STMT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);").ok());
+
 static QUOTED_REL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"['\x22](\.[^'\x22]+)['\x22]").ok());
 static QUOTED_ANY_RE: LazyLock<Option<Regex>> =
@@ -992,6 +1016,10 @@ struct DedupEntry {
     bucket: Option<SymbolBucket>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "section builder mirrors the batch search result contract"
+)]
 pub(crate) async fn build_enclosing_section(
     header: String,
     base_cwd: &Path,
@@ -1000,6 +1028,7 @@ pub(crate) async fn build_enclosing_section(
     scan_truncated: bool,
     budget_exceeded: bool,
     use_outline_cache: bool,
+    remaining_ms: u64,
 ) -> RenderedSmartSection {
     let classifier = symbol_mode.map(|sm| SymbolClassifier::new(sm.symbol, sm.case_sensitive));
     let mut unique_files: Vec<(String, usize, usize)> = Vec::new();
@@ -1036,14 +1065,21 @@ pub(crate) async fn build_enclosing_section(
 
     let sem = Arc::new(Semaphore::new(MAX_ENCLOSING_CONCURRENCY));
     let mut join_set = JoinSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
+    let mut enclosing_timed_out = false;
     for (file, _, _) in to_inspect {
+        if tokio::time::Instant::now() >= deadline {
+            enclosing_timed_out = true;
+            break;
+        }
         let abs = resolve_path(&file, Some(base_cwd));
         let sem_clone = Arc::clone(&sem);
         join_set.spawn(async move {
-            let Ok(_permit) = sem_clone.acquire_owned().await else {
+            let Ok(permit) = sem_clone.acquire_owned().await else {
                 return (file, None);
             };
             let loaded = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 load_file_outline_sync(&abs, use_outline_cache)
             })
             .await
@@ -1054,9 +1090,18 @@ pub(crate) async fn build_enclosing_section(
     }
 
     let mut file_data: HashMap<String, LoadedFileOutline> = HashMap::new();
-    while let Some(res) = join_set.join_next().await {
-        if let Ok((file, Some(data))) = res {
-            file_data.insert(file, data);
+    loop {
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(Ok((file, Some(data))))) => {
+                file_data.insert(file, data);
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                enclosing_timed_out = true;
+                join_set.abort_all();
+                break;
+            }
         }
     }
 
@@ -1159,7 +1204,7 @@ pub(crate) async fn build_enclosing_section(
         om_non_test,
         om_test,
         scan_truncated,
-        budget_exceeded,
+        budget_exceeded || enclosing_timed_out,
         lead_note,
         enclosing_cap_note,
     )
@@ -1405,19 +1450,8 @@ fn esm_alternatives(ext: &str) -> &'static [&'static str] {
     }
 }
 
-fn resolve_local_import_sync(spec: &str, from_dir: &Path, cwd: &Path) -> Option<PathBuf> {
-    let trimmed = js_trim(spec);
-    let cleaned = QUERY_HASH_RE.as_ref().map_or_else(
-        || trimmed.to_string(),
-        |re| re.replace(trimmed, "").into_owned(),
-    );
-    if cleaned.is_empty() {
-        return None;
-    }
-    let base = resolve_path(&cleaned, Some(from_dir));
-    if !is_inside_dir(cwd, &base) {
-        return None;
-    }
+fn extension_candidates(base: &Path) -> Vec<PathBuf> {
+    let base = base.to_path_buf();
     let mut cands = vec![base.clone()];
     let ext = base
         .extension()
@@ -1440,8 +1474,581 @@ fn resolve_local_import_sync(spec: &str, from_dir: &Path, cwd: &Path) -> Option<
         cands.push(base.join(idx));
     }
     cands
+}
+
+#[derive(Clone)]
+struct ImportWorkspace {
+    cwd: PathBuf,
+    canon_cwd: PathBuf,
+}
+
+impl ImportWorkspace {
+    fn new(cwd: &Path) -> Self {
+        let cwd = cwd.to_path_buf();
+        let canon_cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        Self { cwd, canon_cwd }
+    }
+
+    fn contained_existing(&self, cand: &Path) -> Option<PathBuf> {
+        if !is_inside_dir(&self.cwd, cand) {
+            return None;
+        }
+        let real = std::fs::canonicalize(cand).ok()?;
+        if !is_inside_dir(&self.canon_cwd, &real) {
+            return None;
+        }
+        Some(cand.to_path_buf())
+    }
+
+    fn contained_dir(&self, dir: &Path) -> Option<PathBuf> {
+        if !is_inside_dir(&self.cwd, dir) {
+            return None;
+        }
+        let real = std::fs::canonicalize(dir).ok()?;
+        if !is_inside_dir(&self.canon_cwd, &real) {
+            return None;
+        }
+        std::fs::metadata(&real)
+            .ok()?
+            .is_dir()
+            .then(|| dir.to_path_buf())
+    }
+
+    fn contained_regular_file(&self, cand: &Path) -> Option<PathBuf> {
+        self.contained_existing(cand)?;
+        std::fs::metadata(cand)
+            .ok()?
+            .is_file()
+            .then(|| cand.to_path_buf())
+    }
+}
+
+fn first_existing_inside(cands: Vec<PathBuf>, ws: &ImportWorkspace) -> Option<PathBuf> {
+    cands.into_iter().find(|c| {
+        ws.contained_existing(c).is_some() && std::fs::metadata(c).is_ok_and(|m| m.is_file())
+    })
+}
+
+fn resolve_existing_candidate(base: &Path, ws: &ImportWorkspace) -> Option<PathBuf> {
+    if !is_inside_dir(&ws.cwd, base) {
+        return None;
+    }
+    first_existing_inside(extension_candidates(base), ws)
+}
+
+fn resolve_local_import_sync(spec: &str, from_dir: &Path, ws: &ImportWorkspace) -> Option<PathBuf> {
+    let trimmed = js_trim(spec);
+    let cleaned = QUERY_HASH_RE.as_ref().map_or_else(
+        || trimmed.to_string(),
+        |re| re.replace(trimmed, "").into_owned(),
+    );
+    if cleaned.is_empty() {
+        return None;
+    }
+    resolve_existing_candidate(&resolve_path(&cleaned, Some(from_dir)), ws)
+}
+
+/// Finds `name` in `start_dir` or its ancestors, stopping at the workspace root.
+fn find_ancestor_manifest(start_dir: &Path, ws: &ImportWorkspace, name: &str) -> Option<PathBuf> {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        let cand = dir.join(name);
+        if ws.contained_existing(&cand).is_some() && cand.is_file() {
+            return Some(cand);
+        }
+        if dir == ws.cwd || dir == ws.canon_cwd {
+            break;
+        }
+        cur = dir.parent().filter(|p| is_inside_dir(&ws.cwd, p));
+    }
+    None
+}
+
+fn strip_jsonc_trailing_commas(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if let Some(quote) = in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_string = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let mut lookahead = chars.clone();
+            loop {
+                match lookahead.next() {
+                    Some(c) if c.is_whitespace() => {}
+                    Some('}' | ']') => break,
+                    _ => {
+                        out.push(',');
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_jsonc_value(raw: &str) -> Option<Value> {
+    let cleaned = strip_comments_preserving_strings(raw, false);
+    let cleaned = strip_jsonc_trailing_commas(&cleaned);
+    serde_json::from_str(&cleaned).ok()
+}
+
+struct TsAliasConfig {
+    cfg_dir: PathBuf,
+    base_url: Option<PathBuf>,
+    paths: Vec<(String, Vec<String>)>,
+}
+
+fn load_ts_alias_config(from_dir: &Path, ws: &ImportWorkspace) -> Option<TsAliasConfig> {
+    let cfg_path = find_ancestor_manifest(from_dir, ws, "tsconfig.json")
+        .or_else(|| find_ancestor_manifest(from_dir, ws, "jsconfig.json"))?;
+    ws.contained_existing(&cfg_path)?;
+    let cfg_dir = cfg_path.parent()?.to_path_buf();
+    let bytes = read_regular_file_nofollow_bounded(&cfg_path, MAX_AUX_CONFIG_BYTES, false).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let value = parse_jsonc_value(&raw)?;
+    let compiler = value.get("compilerOptions");
+    let base_url = compiler
+        .and_then(|c| c.get("baseUrl"))
+        .and_then(Value::as_str)
+        .map(|b| cfg_dir.join(b));
+    let mut paths: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(obj) = compiler
+        .and_then(|c| c.get("paths"))
+        .and_then(Value::as_object)
+    {
+        for (alias, subs_val) in obj {
+            let subs: Vec<String> = subs_val
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if !subs.is_empty() {
+                paths.push((alias.clone(), subs));
+            }
+        }
+    }
+    Some(TsAliasConfig {
+        cfg_dir,
+        base_url,
+        paths,
+    })
+}
+
+/// Resolves a bare (non-relative) TS/JS specifier through a preloaded
+/// `tsconfig.json`/`jsconfig.json` `compilerOptions.baseUrl` and `compilerOptions.paths`.
+fn resolve_ts_alias_specifier(
+    spec: &str,
+    config: Option<&TsAliasConfig>,
+    ws: &ImportWorkspace,
+) -> Option<PathBuf> {
+    if spec.starts_with('.') || spec.starts_with('/') {
+        return None;
+    }
+    let config = config?;
+    let root = config
+        .base_url
+        .clone()
+        .unwrap_or_else(|| config.cfg_dir.clone());
+    for (alias, subs) in &config.paths {
+        if alias.contains('*') || alias != spec {
+            continue;
+        }
+        for sub in subs {
+            let mapped = sub.replace('*', "");
+            if let Some(hit) = resolve_existing_candidate(&root.join(mapped), ws) {
+                return Some(hit);
+            }
+        }
+    }
+    for (alias, subs) in &config.paths {
+        let Some(star) = alias.find('*') else {
+            continue;
+        };
+        let (pre, post_raw) = alias.split_at(star);
+        let post = post_raw.get(1..).unwrap_or("");
+        if !spec.starts_with(pre)
+            || !spec.ends_with(post)
+            || spec.len() < pre.len().saturating_add(post.len())
+        {
+            continue;
+        }
+        let middle = spec.get(pre.len()..spec.len() - post.len()).unwrap_or("");
+        for sub in subs {
+            let mapped = sub.replace('*', middle);
+            if let Some(hit) = resolve_existing_candidate(&root.join(mapped), ws) {
+                return Some(hit);
+            }
+        }
+    }
+    if let Some(base) = config.base_url.as_ref()
+        && let Some(hit) = resolve_existing_candidate(&base.join(spec), ws)
+    {
+        return Some(hit);
+    }
+    None
+}
+
+/// Finds the nearest `go.mod` module root and module path.
+fn find_go_module(start_dir: &Path, ws: &ImportWorkspace) -> Option<(PathBuf, String)> {
+    let go_mod = find_ancestor_manifest(start_dir, ws, "go.mod")?;
+    ws.contained_existing(&go_mod)?;
+    let bytes = read_regular_file_nofollow_bounded(&go_mod, MAX_AUX_CONFIG_BYTES, false).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let module = raw.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("module ")
+            .map(|rest| rest.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+    })?;
+    Some((go_mod.parent()?.to_path_buf(), module))
+}
+
+fn go_files_in_dir(dir: &Path, deadline: StdInstant, complete: &mut bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        if StdInstant::now() >= deadline {
+            *complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("go"))
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by_key(|p| to_posix_path(p));
+    files
+}
+
+fn go_package_name(path: &Path, ws: &ImportWorkspace) -> Option<String> {
+    ws.contained_existing(path)?;
+    let bytes =
+        crate::utils::fs_utils::read_regular_file_nofollow_prefix(path, MAX_GO_PACKAGE_PROBE_BYTES)
+            .ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let caps = GO_PACKAGE_RE.as_ref()?.captures(&raw)?;
+    Some(caps.get(1)?.as_str().to_string())
+}
+
+/// Resolves a Go import path against preloaded `go.mod` module metadata.
+fn resolve_go_import(
+    import_path: &str,
+    module_info: Option<&(PathBuf, String)>,
+    ws: &ImportWorkspace,
+    deadline: StdInstant,
+    complete: &mut bool,
+) -> Vec<PathBuf> {
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
+    let Some((root, module)) = module_info else {
+        return Vec::new();
+    };
+    let rel = if import_path == module {
+        ""
+    } else {
+        let prefix = format!("{module}/");
+        match import_path.strip_prefix(&prefix) {
+            Some(rest) => rest,
+            None => return Vec::new(),
+        }
+    };
+    let dir = if rel.is_empty() {
+        root.clone()
+    } else {
+        root.join(rel)
+    };
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
+    let Some(dir) = ws.contained_dir(&dir) else {
+        return Vec::new();
+    };
+    if StdInstant::now() >= deadline {
+        *complete = false;
+        return Vec::new();
+    }
+    go_files_in_dir(&dir, deadline, complete)
+}
+
+fn extract_go_import_paths(content: &str) -> Vec<String> {
+    let mut paths = IndexMap::<String, ()>::new();
+    if let Some(re) = GO_SINGLE_IMPORT_RE.as_ref() {
+        for caps in re.captures_iter(content) {
+            if let Some(m) = caps.get(1) {
+                paths.insert(m.as_str().to_string(), ());
+            }
+        }
+    }
+    if let (Some(block_re), Some(path_re)) =
+        (GO_IMPORT_BLOCK_RE.as_ref(), GO_QUOTED_PATH_RE.as_ref())
+    {
+        for block in block_re.captures_iter(content) {
+            let Some(body) = block.get(1) else {
+                continue;
+            };
+            for caps in path_re.captures_iter(body.as_str()) {
+                if let Some(m) = caps.get(1) {
+                    paths.insert(m.as_str().to_string(), ());
+                }
+            }
+        }
+    }
+    paths.into_keys().collect()
+}
+
+/// Resolves a dotted Python module against the workspace root and common source layouts.
+fn resolve_python_module(spec: &str, ws: &ImportWorkspace) -> Option<PathBuf> {
+    let cleaned = js_trim(spec);
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        return None;
+    }
+    let rel = cleaned.replace('.', "/");
+    for root in [
+        ws.cwd.clone(),
+        ws.cwd.join("src"),
+        ws.cwd.join("lib"),
+        ws.cwd.join("app"),
+        ws.cwd.join("pkg"),
+    ] {
+        let base = root.join(&rel);
+        for cand in [base.with_extension("py"), base.join("__init__.py")] {
+            if ws.contained_regular_file(&cand).is_some() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn extract_python_absolute_modules(content: &str) -> Vec<String> {
+    let mut mods = IndexMap::<String, ()>::new();
+    if let Some(re) = PY_FROM_ABS_RE.as_ref() {
+        for caps in re.captures_iter(content) {
+            if let Some(m) = caps.get(1) {
+                mods.insert(m.as_str().to_string(), ());
+            }
+        }
+    }
+    if let Some(re) = PY_IMPORT_ABS_RE.as_ref() {
+        for caps in re.captures_iter(content) {
+            let Some(list) = caps.get(1) else {
+                continue;
+            };
+            for part in list.as_str().split(',') {
+                let first = PY_AS_RE
+                    .as_ref()
+                    .and_then(|as_re| as_re.split(js_trim(part)).next())
+                    .unwrap_or("");
+                let id = js_trim(first);
+                if id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    mods.insert(id.to_string(), ());
+                }
+            }
+        }
+    }
+    mods.into_keys().collect()
+}
+
+fn rust_module_dir(target_abs: &Path) -> PathBuf {
+    let parent = target_abs.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target_abs
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if matches!(stem, "lib" | "main" | "mod") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    }
+}
+
+fn rust_crate_src_root(target_abs: &Path, ws: &ImportWorkspace) -> Option<PathBuf> {
+    let mut cur = target_abs.parent();
+    while let Some(dir) = cur {
+        if !is_inside_dir(&ws.cwd, dir) && !is_inside_dir(&ws.canon_cwd, dir) {
+            break;
+        }
+        if dir.join("Cargo.toml").is_file() {
+            ws.contained_dir(dir)?;
+            let src = dir.join("src");
+            if src.is_dir() {
+                return ws.contained_dir(&src);
+            }
+            return ws.contained_dir(dir);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_rust_mod_decl(target_abs: &Path, name: &str, ws: &ImportWorkspace) -> Option<PathBuf> {
+    let dir = rust_module_dir(target_abs);
+    [
+        dir.join(format!("{name}.rs")),
+        dir.join(name).join("mod.rs"),
+    ]
+    .into_iter()
+    .find(|c| ws.contained_existing(c).is_some() && c.is_file())
+}
+
+fn split_top_level_rust_use_items(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let item = js_trim(inner.get(start..idx).unwrap_or(""));
+                if !item.is_empty() {
+                    items.push(item.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = js_trim(inner.get(start..).unwrap_or(""));
+    if !tail.is_empty() {
+        items.push(tail.to_string());
+    }
+    items
+}
+
+fn expand_rust_use_branches(stmt: &str) -> Vec<String> {
+    fn expand_use(prefix: &str, stmt: &str, out: &mut Vec<String>, depth: usize) {
+        let trimmed = js_trim(stmt);
+        if trimmed.is_empty() {
+            return;
+        }
+        if depth > 8 {
+            out.push(if prefix.is_empty() {
+                trimmed.to_string()
+            } else {
+                format!("{prefix}::{trimmed}")
+            });
+            return;
+        }
+        if let Some(open) = trimmed.find('{') {
+            let head = js_trim(trimmed.get(..open).unwrap_or(""));
+            let head = head.strip_suffix("::").unwrap_or(head);
+            let combined_prefix = match (prefix.is_empty(), head.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => head.to_string(),
+                (false, true) => prefix.to_string(),
+                (false, false) => format!("{prefix}::{head}"),
+            };
+            let close = trimmed.rfind('}').unwrap_or(trimmed.len());
+            let inner = trimmed.get(open + 1..close).unwrap_or("");
+            for item in split_top_level_rust_use_items(inner) {
+                expand_use(&combined_prefix, &item, out, depth + 1);
+            }
+            return;
+        }
+        let base = js_trim(trimmed.split(" as ").next().unwrap_or(trimmed));
+        if base.is_empty() {
+            return;
+        }
+        if base == "self" {
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
+            return;
+        }
+        if prefix.is_empty() {
+            out.push(base.to_string());
+        } else if let Some(rest) = base.strip_prefix("self::") {
+            out.push(format!("{prefix}::{rest}"));
+        } else {
+            out.push(format!("{prefix}::{base}"));
+        }
+    }
+    let mut out = Vec::new();
+    expand_use("", stmt, &mut out, 0);
+    if out.is_empty() {
+        out.push(stmt.to_string());
+    }
+    out
+}
+
+fn resolve_rust_use_stmt(target_abs: &Path, stmt: &str, ws: &ImportWorkspace) -> Vec<PathBuf> {
+    let head = stmt.split('{').next().unwrap_or(stmt);
+    let head = head.split(" as ").next().unwrap_or(head);
+    let segs: Vec<&str> = head
+        .split("::")
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(first) = segs.first().copied() else {
+        return Vec::new();
+    };
+    let (mut base, rest) = match first {
+        "crate" => match rust_crate_src_root(target_abs, ws) {
+            Some(root) => (root, segs.get(1..).unwrap_or(&[])),
+            None => return Vec::new(),
+        },
+        "self" => (rust_module_dir(target_abs), segs.get(1..).unwrap_or(&[])),
+        "super" => match rust_module_dir(target_abs).parent() {
+            Some(parent) => (parent.to_path_buf(), segs.get(1..).unwrap_or(&[])),
+            None => return Vec::new(),
+        },
+        _ => match rust_crate_src_root(target_abs, ws) {
+            Some(root) => (root, segs.as_slice()),
+            None => return Vec::new(),
+        },
+    };
+    let mut found = Vec::new();
+    for seg in rest {
+        if !is_inside_dir(&ws.cwd, &base) && !is_inside_dir(&ws.canon_cwd, &base) {
+            break;
+        }
+        let hit = [
+            base.join(format!("{seg}.rs")),
+            base.join(seg).join("mod.rs"),
+        ]
         .into_iter()
-        .find(|c| is_inside_dir(cwd, c) && std::fs::metadata(c).is_ok_and(|m| m.is_file()))
+        .find(|c| ws.contained_existing(c).is_some() && c.is_file());
+        if let Some(file) = hit {
+            found.push(file);
+        }
+        base = base.join(seg);
+    }
+    found
 }
 
 fn extract_relative_specifiers(content: &str, ext: &str) -> Vec<String> {
@@ -1480,9 +2087,9 @@ fn extract_relative_specifiers(content: &str, ext: &str) -> Vec<String> {
 
     let clean = strip_comments_preserving_strings(content, JS_TS_EXTS.contains(&ext));
     for re in [
-        &*REL_FROM_SPEC_RE,
-        &*REL_IMPORT_SIDE_RE,
-        &*REL_CALL_SPEC_RE,
+        &*ANY_FROM_SPEC_RE,
+        &*ANY_IMPORT_SIDE_RE,
+        &*ANY_CALL_SPEC_RE,
         &*REL_AT_IMPORT_RE,
     ]
     .into_iter()
@@ -1511,37 +2118,189 @@ fn extract_relative_specifiers(content: &str, ext: &str) -> Vec<String> {
     specs.into_keys().collect()
 }
 
-fn find_local_imports_sync(target_abs: &Path, cwd: &Path) -> Vec<String> {
-    let Ok(meta) = std::fs::metadata(target_abs) else {
-        return Vec::new();
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return Vec::new();
+fn extract_any_module_specifiers(content: &str) -> Vec<String> {
+    let clean = strip_comments_preserving_strings(content, true);
+    let mut specs = IndexMap::<String, ()>::new();
+    for re in [&*ANY_FROM_SPEC_RE, &*ANY_IMPORT_SIDE_RE, &*ANY_CALL_SPEC_RE]
+        .into_iter()
+        .flatten()
+    {
+        for caps in re.captures_iter(&clean) {
+            if let Some(m) = caps.get(1) {
+                specs.insert(m.as_str().to_string(), ());
+            }
+        }
     }
-    let Ok(buf) = std::fs::read(target_abs) else {
-        return Vec::new();
+    specs.into_keys().collect()
+}
+
+fn find_local_imports_sync(
+    target_abs: &Path,
+    cwd: &Path,
+    deadline: StdInstant,
+) -> (Vec<String>, bool) {
+    let ws = ImportWorkspace::new(cwd);
+    let mut complete = true;
+    if StdInstant::now() >= deadline {
+        return (Vec::new(), false);
+    }
+    let Some(canon_target) = std::fs::canonicalize(target_abs)
+        .ok()
+        .filter(|p| is_inside_dir(&ws.canon_cwd, p))
+    else {
+        return (Vec::new(), complete);
+    };
+    let Ok(buf) = read_regular_file_nofollow_bounded(&canon_target, MAX_FILE_BYTES, false) else {
+        return (Vec::new(), complete);
     };
     if is_likely_binary(&buf) {
-        return Vec::new();
+        return (Vec::new(), complete);
     }
     let content = String::from_utf8_lossy(&buf);
     let ext = target_abs
         .extension()
         .and_then(|e| e.to_str())
         .map_or_else(String::new, |e| format!(".{}", e.to_ascii_lowercase()));
-    let specs = extract_relative_specifiers(&content, &ext);
-    let from_dir = target_abs.parent().unwrap_or(cwd);
+    let is_js_ts = JS_TS_EXTS.contains(&ext.as_str());
+    let specs = if is_js_ts {
+        extract_any_module_specifiers(&content)
+    } else {
+        extract_relative_specifiers(&content, &ext)
+    };
+    let from_dir = target_abs.parent().unwrap_or(&ws.cwd);
     let mut resolved = HashSet::new();
-    for s in specs {
-        if let Some(p) = resolve_local_import_sync(&s, from_dir, cwd)
+    for s in &specs {
+        if StdInstant::now() >= deadline {
+            complete = false;
+            break;
+        }
+        if is_js_ts && !s.starts_with('.') {
+            continue;
+        }
+        if let Some(p) = resolve_local_import_sync(s, from_dir, &ws)
             && p != target_abs
         {
-            resolved.insert(to_posix_path(&relative_path(cwd, &p)));
+            resolved.insert(to_posix_path(&relative_path(&ws.cwd, &p)));
         }
     }
+
+    let mut extra: Vec<PathBuf> = Vec::new();
+    match ext.as_str() {
+        ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" => {
+            let ts_config = if StdInstant::now() < deadline {
+                load_ts_alias_config(from_dir, &ws)
+            } else {
+                complete = false;
+                None
+            };
+            for s in &specs {
+                if StdInstant::now() >= deadline {
+                    complete = false;
+                    break;
+                }
+                if s.starts_with('.') || s.starts_with('/') {
+                    continue;
+                }
+                if let Some(p) = resolve_ts_alias_specifier(s, ts_config.as_ref(), &ws) {
+                    extra.push(p);
+                }
+            }
+        }
+        ".go" => {
+            let go_module = if StdInstant::now() < deadline {
+                find_go_module(from_dir, &ws)
+            } else {
+                complete = false;
+                None
+            };
+            for import_path in extract_go_import_paths(&content) {
+                if StdInstant::now() >= deadline {
+                    complete = false;
+                    break;
+                }
+                extra.extend(resolve_go_import(
+                    &import_path,
+                    go_module.as_ref(),
+                    &ws,
+                    deadline,
+                    &mut complete,
+                ));
+            }
+            if let Some(dir) = target_abs.parent() {
+                if StdInstant::now() >= deadline {
+                    complete = false;
+                } else if ws.contained_dir(dir).is_some()
+                    && let Some(pkg) = go_package_name(target_abs, &ws)
+                {
+                    let files = go_files_in_dir(dir, deadline, &mut complete);
+                    for f in files {
+                        if StdInstant::now() >= deadline {
+                            complete = false;
+                            break;
+                        }
+                        if f != target_abs
+                            && go_package_name(&f, &ws).as_deref() == Some(pkg.as_str())
+                        {
+                            extra.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        ".py" | ".pyi" => {
+            for module in extract_python_absolute_modules(&content) {
+                if StdInstant::now() >= deadline {
+                    complete = false;
+                    break;
+                }
+                if let Some(p) = resolve_python_module(&module, &ws) {
+                    extra.push(p);
+                }
+            }
+        }
+        ".rs" => {
+            if let Some(re) = RUST_MOD_DECL_RE.as_ref() {
+                for caps in re.captures_iter(&content) {
+                    if StdInstant::now() >= deadline {
+                        complete = false;
+                        break;
+                    }
+                    if let Some(name) = caps.get(1)
+                        && let Some(p) = resolve_rust_mod_decl(target_abs, name.as_str(), &ws)
+                    {
+                        extra.push(p);
+                    }
+                }
+            }
+            if let Some(re) = RUST_USE_STMT_RE.as_ref() {
+                for caps in re.captures_iter(&content) {
+                    if StdInstant::now() >= deadline {
+                        complete = false;
+                        break;
+                    }
+                    if let Some(stmt) = caps.get(1) {
+                        for branch in expand_rust_use_branches(stmt.as_str()) {
+                            if StdInstant::now() >= deadline {
+                                complete = false;
+                                break;
+                            }
+                            extra.extend(resolve_rust_use_stmt(target_abs, &branch, &ws));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for p in extra {
+        if p != target_abs {
+            resolved.insert(to_posix_path(&relative_path(&ws.cwd, &p)));
+        }
+    }
+
     let mut list: Vec<String> = resolved.into_iter().collect();
     list.sort_by(|a, b| cmp_utf16(a, b));
-    list
+    (list, complete)
 }
 
 async fn find_reverse_importers(
@@ -1596,6 +2355,7 @@ async fn find_reverse_importers(
     let cwd_owned = cwd.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
+        let ws = ImportWorkspace::new(&cwd_owned);
         let mut importers = HashSet::new();
         for fm in files {
             if fm.file == rel_owned {
@@ -1624,7 +2384,7 @@ async fn find_reverse_importers(
                     .unwrap_or_default();
                 if !rel_specs.is_empty() {
                     if rel_specs.iter().any(|sp| {
-                        resolve_local_import_sync(sp, from_dir, &cwd_owned)
+                        resolve_local_import_sync(sp, from_dir, &ws)
                             .is_some_and(|p| p == target_owned)
                     }) {
                         importers.insert(fm.file.clone());
@@ -1635,7 +2395,7 @@ async fn find_reverse_importers(
                 if PY_FROM_LINE_RE.as_ref().is_some_and(|re| re.is_match(t)) {
                     let py_specs = extract_relative_specifiers(t, ".py");
                     if py_specs.iter().any(|sp| {
-                        resolve_local_import_sync(sp, from_dir, &cwd_owned)
+                        resolve_local_import_sync(sp, from_dir, &ws)
                             .is_some_and(|p| p == target_owned)
                     }) {
                         importers.insert(fm.file.clone());
@@ -1681,11 +2441,18 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
         return Vec::new();
     }
     let esc = regex::escape(stem);
-    let Ok(std_re) = RegexBuilder::new(&format!(
-        r"^(?:{esc}\.(?:test|spec)\.[^.]+|test_{esc}\.py|{esc}_test\.go)$"
-    ))
-    .case_insensitive(true)
-    .build() else {
+    let common_alts =
+        format!(r"{esc}\.(?:test|spec)\.[^.]+|test_{esc}\.py|{esc}_test\.py|{esc}_test\.go");
+    let Ok(std_re) = RegexBuilder::new(&format!(r"^(?:{common_alts})$"))
+        .case_insensitive(true)
+        .build()
+    else {
+        return Vec::new();
+    };
+    let Ok(test_dir_re) = RegexBuilder::new(&format!(r"^(?:{common_alts}|{esc}[^/]*\.rs)$"))
+        .case_insensitive(true)
+        .build()
+    else {
         return Vec::new();
     };
     let Ok(dunder_re) = RegexBuilder::new(&format!(r"^{esc}(?:\.(?:test|spec))?\.[^.]+$"))
@@ -1693,6 +2460,10 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
         .build()
     else {
         return Vec::new();
+    };
+    let is_test_dir = |d: &str| -> bool {
+        d.split('/')
+            .any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs"))
     };
     let stripped = STRIP_SRC_PREFIX_RE
         .as_ref()
@@ -1722,6 +2493,18 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
             add(format!("{root}/{dir}"), is_dunder);
         }
     }
+    let ws = ImportWorkspace::new(cwd);
+    if let Some(crate_root) = find_ancestor_manifest(&ws.cwd.join(dir), &ws, "Cargo.toml")
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        let rel = to_posix_path(&relative_path(cwd, &crate_root));
+        let tests_dir = if rel.is_empty() {
+            "tests".to_string()
+        } else {
+            format!("{rel}/tests")
+        };
+        add(tests_dir, false);
+    }
 
     let mut found: HashSet<String> = HashSet::new();
     let mut scan = |rel_dir: &str, re: &Regex| -> Vec<String> {
@@ -1730,6 +2513,9 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
         } else {
             resolve_path(rel_dir, Some(cwd))
         };
+        if ws.contained_dir(&abs_dir).is_none() {
+            return Vec::new();
+        }
         let Ok(entries) = std::fs::read_dir(abs_dir) else {
             return Vec::new();
         };
@@ -1760,7 +2546,13 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
 
     let mut extra: Vec<String> = Vec::new();
     for (d, &is_dunder) in &dirs {
-        let re = if is_dunder { &dunder_re } else { &std_re };
+        let re = if is_dunder {
+            &dunder_re
+        } else if is_test_dir(d) {
+            &test_dir_re
+        } else {
+            &std_re
+        };
         for sub in scan(d, re) {
             if !dirs.contains_key(&sub) && extra.len() < 12 {
                 extra.push(sub);
@@ -1768,7 +2560,12 @@ fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
         }
     }
     for d in extra {
-        scan(&d, &std_re);
+        let re = if is_test_dir(&d) {
+            &test_dir_re
+        } else {
+            &std_re
+        };
+        scan(&d, re);
     }
 
     let mut list: Vec<String> = found.into_iter().collect();
@@ -1817,9 +2614,12 @@ async fn find_git_cochanges(rel_target: &str, cwd: &Path, remaining_ms: u64) -> 
         ])
         .map(str::to_string)
         .collect();
+    if remaining_ms == 0 {
+        return Vec::new();
+    }
     let opts = ExecOptions {
         cwd: Some(cwd.to_path_buf()),
-        timeout_ms: Some(remaining_ms.clamp(250, 1_500)),
+        timeout_ms: Some(remaining_ms.min(1_500)),
         max_output_bytes: Some(512 * 1024),
         env: Some(non_interactive_git_env()),
         cancel: None,
@@ -1933,10 +2733,12 @@ pub(crate) async fn run_related_query(
 
     let rel_target = to_posix_path(&relative_path(&cwd, &target_abs));
     let remaining_ms = budget.remaining_ms();
+    let imports_deadline = StdInstant::now() + Duration::from_millis(remaining_ms);
 
     let ta1 = target_abs.clone();
     let cwd1 = cwd.clone();
-    let imports_fut = tokio::task::spawn_blocking(move || find_local_imports_sync(&ta1, &cwd1));
+    let imports_fut =
+        tokio::task::spawn_blocking(move || find_local_imports_sync(&ta1, &cwd1, imports_deadline));
 
     let rt3 = rel_target.clone();
     let cwd3 = cwd.clone();
@@ -1955,7 +2757,7 @@ pub(crate) async fn run_related_query(
         tests_fut,
         find_git_cochanges(&rel_target, &cwd, remaining_ms),
     );
-    let imports = imports_res.unwrap_or_default();
+    let (imports, imports_complete) = imports_res.unwrap_or((Vec::new(), false));
     let tests = tests_res.unwrap_or_default();
 
     let secs: Vec<(&'static str, Vec<String>)> = vec![
@@ -1971,13 +2773,22 @@ pub(crate) async fn run_related_query(
             let mut out = vec![header.clone()];
             for (i, (label, items)) in secs.iter().enumerate() {
                 if items.is_empty() {
-                    out.push(format!("{label} (none)"));
+                    if i == 0 && !imports_complete {
+                        out.push(format!("{label} (incomplete - scan budget reached)"));
+                    } else {
+                        out.push(format!("{label} (none)"));
+                    }
                     continue;
                 }
                 let take_n = cnts.get(i).copied().unwrap_or(0);
                 out.push((*label).to_string());
                 for item in items.iter().take(take_n) {
                     out.push(format!("  {item}"));
+                }
+                if i == 0 && !imports_complete {
+                    out.push(String::from(
+                        "  ... (import scan incomplete - scan budget reached)",
+                    ));
                 }
                 if items.len() > take_n {
                     out.push(format!("  ... (+{} more)", items.len() - take_n));

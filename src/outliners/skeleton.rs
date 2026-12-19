@@ -8,6 +8,7 @@ use regex::{Captures, Regex};
 use crate::utils::utf16::{is_js_whitespace, js_trim, slice_safe_chars, utf16_len};
 
 use super::brace_scanner::scan_braces_on_line;
+use super::python::{PyLexFrame, match_python_string_start, step_python_lex_frame};
 use super::types::{BraceLang, ScanState, SymbolEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,86 +303,53 @@ pub fn format_standard_outline_section(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PyTriple {
-    Double,
-    Single,
-}
-
-impl PyTriple {
-    const fn marker(self) -> &'static [u8] {
-        match self {
-            Self::Double => b"\"\"\"",
-            Self::Single => b"'''",
-        }
-    }
-}
-
-fn advance_python_triple_quote(line: &str, active_triple: Option<PyTriple>) -> Option<PyTriple> {
-    let mut active = active_triple;
+fn advance_python_lex_line(line: &str, stack: &mut Vec<PyLexFrame>) {
     let bytes = line.as_bytes();
     let mut j = 0usize;
+    let mut backslash_eol = false;
 
     while j < bytes.len() {
-        if let Some(tq) = active {
-            if bytes[j] == b'\\' {
-                j += 1;
-                if j < bytes.len() {
-                    j += next_char_len(line, j);
-                }
-                continue;
-            }
-            if bytes.get(j..j + 3) == Some(tq.marker()) {
-                active = None;
-                j += 3;
-                continue;
-            }
-            j += if bytes[j] < 0x80 {
-                1
-            } else {
-                next_char_len(line, j)
-            };
-        } else {
-            let ch = bytes[j];
-            if ch == b'#' {
+        if !stack.is_empty() {
+            if let Some(PyLexFrame::String { quote, .. }) = stack.last().copied()
+                && !quote.is_triple()
+                && bytes[j] == b'\\'
+                && j + 1 >= bytes.len()
+            {
+                backslash_eol = true;
                 break;
             }
-            if bytes.get(j..j + 3) == Some(b"\"\"\"") {
-                active = Some(PyTriple::Double);
-                j += 3;
-                continue;
-            }
-            if bytes.get(j..j + 3) == Some(b"'''") {
-                active = Some(PyTriple::Single);
-                j += 3;
-                continue;
-            }
-            if ch == b'"' || ch == b'\'' {
+            let next = step_python_lex_frame(line, j, stack);
+            if next <= j {
                 j += 1;
-                while j < bytes.len() && bytes[j] != ch {
-                    if bytes[j] == b'\\' {
-                        j += 1;
-                        if j < bytes.len() {
-                            j += next_char_len(line, j);
-                        }
-                    } else {
-                        j += if bytes[j] < 0x80 {
-                            1
-                        } else {
-                            next_char_len(line, j)
-                        };
-                    }
-                }
-                if j < bytes.len() {
-                    j += 1;
-                }
-                continue;
+            } else {
+                j = next;
             }
-            j += if ch < 0x80 { 1 } else { next_char_len(line, j) };
+            continue;
         }
+        let ch = bytes[j];
+        if ch == b'#' {
+            break;
+        }
+        if let Some(str_start) = match_python_string_start(line, j) {
+            stack.push(PyLexFrame::String {
+                quote: str_start.quote,
+                is_fstring: str_start.is_fstring,
+            });
+            j = str_start.next_idx;
+            continue;
+        }
+        j += if ch < 0x80 { 1 } else { next_char_len(line, j) };
     }
 
-    active
+    // Single-line string without trailing backslash does not span lines in Python.
+    if !backslash_eol {
+        while matches!(
+            stack.last(),
+            Some(PyLexFrame::String { quote, .. }) if !quote.is_triple()
+        ) {
+            stack.pop();
+        }
+    }
 }
 
 fn collapse_import_until<F>(
@@ -421,20 +389,23 @@ fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String>
     let mut imports: Vec<String> = Vec::new();
     let mut state = ScanState::default();
     let b_lang = skeleton_brace_lang(lang);
-    let mut py_triple: Option<PyTriple> = None;
+    let mut py_lex_stack: Vec<PyLexFrame> = Vec::new();
 
     let mut i = 0usize;
     while i < lines.len() {
         let line = &lines[i];
         if lang == SkeletonLang::Py {
-            let was_in_triple = py_triple.is_some();
-            py_triple = advance_python_triple_quote(line, py_triple);
-            if was_in_triple {
+            let was_in_lex = !py_lex_stack.is_empty();
+            advance_python_lex_line(line, &mut py_lex_stack);
+            if was_in_lex {
                 i += 1;
                 continue;
             }
         } else {
-            let skip = state.in_block_comment || state.in_backtick || state.rust_raw_hashes > 0;
+            let skip = state.in_block_comment
+                || state.in_backtick
+                || state.in_double_string
+                || state.rust_raw_hashes > 0;
             let _ = scan_braces_on_line(line, &mut state, b_lang, false, false);
             if skip {
                 i += 1;
@@ -474,16 +445,23 @@ fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String>
             }
         } else if lang == SkeletonLang::Go {
             if re_is_match(&GO_IMPORT_BLOCK_RE, t) {
-                let mut j = i + 1;
-                while j < lines.len() && !js_trim(&lines[j]).starts_with(')') {
-                    let stripped = re_strip_first(&LINE_COMMENT_RE, js_trim(&lines[j]));
-                    let spec = js_trim(&stripped);
-                    if spec.contains('"') {
-                        imports.push(cap_skeleton_line(&format!("import {spec}"), 140));
+                let mut import_scan_state = ScanState::default();
+                let import_scan =
+                    scan_braces_on_line(line, &mut import_scan_state, BraceLang::Go, false, false);
+                if import_scan.close_paren > 0 {
+                    imports.push(cap_skeleton_line(t, 140));
+                } else {
+                    let mut j = i + 1;
+                    while j < lines.len() && !js_trim(&lines[j]).starts_with(')') {
+                        let stripped = re_strip_first(&LINE_COMMENT_RE, js_trim(&lines[j]));
+                        let spec = js_trim(&stripped);
+                        if spec.contains('"') {
+                            imports.push(cap_skeleton_line(&format!("import {spec}"), 140));
+                        }
+                        j += 1;
                     }
-                    j += 1;
+                    i = j.min(lines.len().saturating_sub(1));
                 }
-                i = j.min(lines.len().saturating_sub(1));
             } else if re_is_match(&GO_IMPORT_SINGLE_RE, t) {
                 imports.push(cap_skeleton_line(t, 140));
             }
@@ -513,19 +491,97 @@ fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String>
     imports
 }
 
+fn is_single_line_attr_or_decorator(trimmed: &str, lang: SkeletonLang) -> bool {
+    match lang {
+        SkeletonLang::Rust => trimmed.starts_with("#["),
+        SkeletonLang::Ts | SkeletonLang::Py => trimmed.starts_with('@'),
+        SkeletonLang::Clike => trimmed.starts_with('@') || trimmed.starts_with('['),
+        SkeletonLang::Go => false,
+    }
+}
+
+/// Walk backwards from `start_idx - 1` past any attached attribute (`#[...]`, `[Attr]`)
+/// or decorator (`@Dec(...)`) lines so doc comments above attributes are preserved.
+fn find_doc_anchor_idx(
+    lines: &[String],
+    start_idx: usize,
+    min_idx: usize,
+    lang: SkeletonLang,
+) -> Option<usize> {
+    if start_idx == 0 || start_idx > lines.len() {
+        return None;
+    }
+    let mut idx = start_idx - 1;
+    let mut skipped = 0usize;
+    while idx >= min_idx && skipped < 24 {
+        let t = js_trim(&lines[idx]);
+        if is_single_line_attr_or_decorator(t, lang) {
+            skipped += 1;
+            if idx == min_idx {
+                return None;
+            }
+            idx -= 1;
+            continue;
+        }
+        let (close_ch, open_ch) =
+            if matches!(lang, SkeletonLang::Rust | SkeletonLang::Clike) && t.ends_with(']') {
+                (b']', b'[')
+            } else if matches!(
+                lang,
+                SkeletonLang::Ts | SkeletonLang::Py | SkeletonLang::Clike
+            ) && t.ends_with(')')
+            {
+                (b')', b'(')
+            } else {
+                break;
+            };
+        let mut depth: isize = 0;
+        let mut found_open: Option<usize> = None;
+        let lower = min_idx.max(idx.saturating_sub(15));
+        for k in (lower..=idx).rev() {
+            for &b in lines[k].as_bytes().iter().rev() {
+                if b == close_ch {
+                    depth += 1;
+                } else if b == open_ch {
+                    depth -= 1;
+                }
+            }
+            if depth <= 0 {
+                let kt = js_trim(&lines[k]);
+                let valid_opener = if open_ch == b'[' {
+                    (lang == SkeletonLang::Rust && kt.starts_with("#["))
+                        || (lang == SkeletonLang::Clike && kt.starts_with('['))
+                } else {
+                    kt.starts_with('@')
+                };
+                if valid_opener {
+                    found_open = Some(k);
+                }
+                break;
+            }
+        }
+        if let Some(open_k) = found_open {
+            skipped += idx - open_k + 1;
+            if open_k == min_idx {
+                return None;
+            }
+            idx = open_k - 1;
+            continue;
+        }
+        break;
+    }
+    (idx >= min_idx).then_some(idx)
+}
+
 fn extract_preceding_doc(
     lines: &[String],
     start_idx: usize,
     min_idx: usize,
     lang: SkeletonLang,
 ) -> Vec<String> {
-    if start_idx == 0 || start_idx > lines.len() {
+    let Some(prev_idx) = find_doc_anchor_idx(lines, start_idx, min_idx, lang) else {
         return Vec::new();
-    }
-    let prev_idx = start_idx - 1;
-    if prev_idx < min_idx {
-        return Vec::new();
-    }
+    };
     let prev_trim = js_trim(&lines[prev_idx]);
     if prev_trim.is_empty() {
         return Vec::new();
@@ -610,6 +666,113 @@ struct CollapsedHeader {
     header_end_line: usize,
 }
 
+#[derive(Default)]
+struct TsReturnLex {
+    block_comment_depth: usize,
+    quote: Option<u8>,
+    escape: bool,
+    in_backtick: bool,
+    template_expr_stack: Vec<usize>,
+}
+
+/// Advance a TS multi-line object return-type brace depth across `line`, returning
+/// `Some(open_idx)` if the return type closes on this line and a subsequent `{`
+/// opens the function body on the same line (e.g. `} {`).
+fn scan_ts_return_type_braces(
+    line: &str,
+    depth: &mut usize,
+    lex: &mut TsReturnLex,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if lex.block_comment_depth > 0 {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                lex.block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += next_char_len(line, i);
+            }
+            continue;
+        }
+        if lex.escape {
+            lex.escape = false;
+            i += next_char_len(line, i);
+            continue;
+        }
+        if let Some(q) = lex.quote {
+            if b == b'\\' {
+                lex.escape = true;
+            } else if b == q {
+                lex.quote = None;
+            }
+            i += next_char_len(line, i);
+            continue;
+        }
+        if lex.in_backtick {
+            if b == b'\\' {
+                lex.escape = true;
+                i += 1;
+            } else if b == b'`' {
+                lex.in_backtick = false;
+                i += 1;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                lex.in_backtick = false;
+                lex.template_expr_stack.push(0);
+                i += 2;
+            } else {
+                i += next_char_len(line, i);
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            lex.block_comment_depth += 1;
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            lex.quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            lex.in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if let Some(top) = lex.template_expr_stack.last_mut() {
+            if b == b'{' {
+                *top += 1;
+            } else if b == b'}' {
+                if *top == 0 {
+                    lex.template_expr_stack.pop();
+                    lex.in_backtick = true;
+                } else {
+                    *top -= 1;
+                }
+            }
+            i += next_char_len(line, i);
+            continue;
+        }
+        if b == b'{' {
+            if *depth == 0 {
+                return Some(i);
+            }
+            *depth += 1;
+        } else if b == b'}' {
+            *depth = depth.saturating_sub(1);
+        }
+        i += next_char_len(line, i);
+    }
+    // A trailing backslash escapes the line terminator itself, not the first char of the next line.
+    lex.escape = false;
+    None
+}
+
 fn collapse_brace_callable(
     lines: &[String],
     start_line: usize,
@@ -628,20 +791,69 @@ fn collapse_brace_callable(
     let b_lang = skeleton_brace_lang(lang);
     let mut state = ScanState::default();
     let mut sig_lines: Vec<String> = Vec::new();
-    let max_idx = end_idx.min(start_idx.saturating_add(5));
+    let mut ts_ret_type_depth = 0usize;
+    let mut ts_lex = TsReturnLex::default();
+    let mut max_idx = end_idx.min(start_idx.saturating_add(5));
+    let hard_max_idx = end_idx.min(start_idx.saturating_add(16));
 
-    for (offset, line) in lines
-        .get(start_idx..=max_idx)
-        .unwrap_or(&[])
-        .iter()
-        .enumerate()
-    {
-        let i = start_idx + offset;
+    let mut i = start_idx;
+    while i <= max_idx {
+        let Some(line) = lines.get(i) else {
+            break;
+        };
+        if ts_ret_type_depth > 0 {
+            let body_open = scan_ts_return_type_braces(line, &mut ts_ret_type_depth, &mut ts_lex);
+            let _ = scan_braces_on_line(line, &mut state, b_lang, true, false);
+            if let Some(open_idx) = body_open {
+                let before = js_trim_end(line.get(..open_idx).unwrap_or(""));
+                let suffix = format!("{{ ... }} // L{start_line}-L{end_line}");
+                if !js_trim(before).is_empty() {
+                    sig_lines.push(format!("{before} {suffix}"));
+                } else if let Some(prev) = sig_lines.last_mut() {
+                    *prev = format!("{} {suffix}", js_trim_end(prev));
+                } else {
+                    sig_lines.push(format!("{}{suffix}", leading_ws(line)));
+                }
+                return CollapsedHeader {
+                    out_lines: sig_lines,
+                    header_end_line: i + 1,
+                };
+            }
+            sig_lines.push(line.clone());
+            if i == end_idx {
+                return CollapsedHeader {
+                    out_lines: sig_lines,
+                    header_end_line: i + 1,
+                };
+            }
+            i += 1;
+            continue;
+        }
+
         let scan = scan_braces_on_line(line, &mut state, b_lang, true, false);
         if scan.open > scan.close
             && let Some(open_idx) = scan.last_top_open_idx
         {
             let before = js_trim_end(line.get(..open_idx).unwrap_or(""));
+            // TS multi-line object return type (`): {` / `): Foo | {` / `): Foo & {`)
+            // opens a return type object, not the function body.
+            if lang == SkeletonLang::Ts
+                && !is_container
+                && (before.ends_with(':') || before.ends_with('|') || before.ends_with('&'))
+            {
+                ts_ret_type_depth = scan.open - scan.close;
+                ts_lex = TsReturnLex {
+                    block_comment_depth: state.block_comment_depth,
+                    quote: None,
+                    escape: false,
+                    in_backtick: state.in_backtick,
+                    template_expr_stack: state.template_expr_stack.clone(),
+                };
+                max_idx = hard_max_idx;
+                sig_lines.push(line.clone());
+                i += 1;
+                continue;
+            }
             let suffix = if is_container {
                 "{".to_string()
             } else {
@@ -670,6 +882,7 @@ fn collapse_brace_callable(
                 header_end_line: i + 1,
             };
         }
+        i += 1;
     }
 
     if let Some(last_mut) = sig_lines.last_mut() {
@@ -694,27 +907,93 @@ fn collapse_brace_callable(
     }
 }
 
-#[derive(Clone, Copy)]
-enum PyQuote {
-    Single,
-    Double,
-    TripleSingle,
-    TripleDouble,
-}
-
-impl PyQuote {
-    const fn is_single_char(self) -> bool {
-        matches!(self, Self::Single | Self::Double)
-    }
-
-    const fn marker(self) -> &'static [u8] {
-        match self {
-            Self::Single => b"'",
-            Self::Double => b"\"",
-            Self::TripleSingle => b"'''",
-            Self::TripleDouble => b"\"\"\"",
+fn collect_python_decorators(lines: &[String], start_idx: usize, def_idx: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = start_idx;
+    while i < def_idx && out.len() < 2 {
+        let Some(line) = lines.get(i) else {
+            break;
+        };
+        if !js_trim(line).starts_with('@') {
+            i += 1;
+            continue;
         }
+        // Track brackets and Python strings across multi-line decorators.
+        let mut depth = 0usize;
+        let mut lex_stack: Vec<PyLexFrame> = Vec::new();
+        let mut dec_lines: Vec<&str> = Vec::new();
+        let mut j = i;
+        while j < def_idx {
+            let cur = lines.get(j).map_or("", String::as_str);
+            dec_lines.push(cur);
+            let bytes = cur.as_bytes();
+            let mut k = 0usize;
+            let mut backslash_eol = false;
+            while k < bytes.len() {
+                if !lex_stack.is_empty() {
+                    if let Some(PyLexFrame::String { quote, .. }) = lex_stack.last().copied()
+                        && !quote.is_triple()
+                        && bytes[k] == b'\\'
+                        && k + 1 >= bytes.len()
+                    {
+                        backslash_eol = true;
+                        break;
+                    }
+                    let next = step_python_lex_frame(cur, k, &mut lex_stack);
+                    k = if next <= k { k + 1 } else { next };
+                    continue;
+                }
+                let ch = bytes[k];
+                if ch == b'#' {
+                    break;
+                }
+                if let Some(str_start) = match_python_string_start(cur, k) {
+                    lex_stack.push(PyLexFrame::String {
+                        quote: str_start.quote,
+                        is_fstring: str_start.is_fstring,
+                    });
+                    k = str_start.next_idx;
+                    continue;
+                }
+                if matches!(ch, b'(' | b'[' | b'{') {
+                    depth += 1;
+                } else if matches!(ch, b')' | b']' | b'}') {
+                    depth = depth.saturating_sub(1);
+                }
+                k += if ch < 0x80 { 1 } else { next_char_len(cur, k) };
+            }
+            if !backslash_eol {
+                while matches!(
+                    lex_stack.last(),
+                    Some(PyLexFrame::String { quote, .. }) if !quote.is_triple()
+                ) {
+                    lex_stack.pop();
+                }
+            }
+            j += 1;
+            if depth == 0 && lex_stack.is_empty() && !backslash_eol {
+                break;
+            }
+        }
+        if dec_lines.len() == 1 {
+            out.push(line.clone());
+        } else {
+            let ind = leading_ws(line);
+            let joined = dec_lines
+                .iter()
+                .map(|l| js_trim(l))
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let collapsed = WS_RUN_RE.as_ref().map_or_else(
+                || joined.clone(),
+                |r| r.replace_all(&joined, " ").into_owned(),
+            );
+            out.push(cap_skeleton_line(&format!("{ind}{collapsed}"), 140));
+        }
+        i = j;
     }
+    out
 }
 
 fn collapse_python_callable(
@@ -732,7 +1011,7 @@ fn collapse_python_callable(
     let start_idx = start_line - 1;
     let end_idx = (lines.len() - 1).min(end_line.saturating_sub(1));
     let mut def_idx = start_idx;
-    let search_end = end_idx.min(start_idx.saturating_add(12));
+    let search_end = end_idx.min(start_idx.saturating_add(24));
     for (offset, line) in lines
         .get(start_idx..=search_end)
         .unwrap_or(&[])
@@ -745,18 +1024,10 @@ fn collapse_python_callable(
         }
     }
 
-    let mut out_lines: Vec<String> = Vec::new();
-    for line in lines.get(start_idx..def_idx).unwrap_or(&[]) {
-        if out_lines.len() >= 2 {
-            break;
-        }
-        if js_trim(line).starts_with('@') {
-            out_lines.push(line.clone());
-        }
-    }
+    let mut out_lines = collect_python_decorators(lines, start_idx, def_idx);
 
     let mut bracket_depth = 0usize;
-    let mut quote: Option<PyQuote> = None;
+    let mut lex_stack: Vec<PyLexFrame> = Vec::new();
     let max_idx = end_idx.min(def_idx.saturating_add(5));
 
     for (offset, line) in lines
@@ -769,66 +1040,52 @@ fn collapse_python_callable(
         let bytes = line.as_bytes();
         let mut colon_pos: Option<usize> = None;
         let mut j = 0usize;
+        let mut backslash_eol = false;
 
         while j < bytes.len() {
-            if let Some(q) = quote {
-                if bytes[j] == b'\\' {
-                    j += 1;
-                    if j < bytes.len() {
-                        j += next_char_len(line, j);
-                    }
-                    continue;
-                }
-                let m = q.marker();
-                if bytes.get(j..j + m.len()) == Some(m) {
-                    j += m.len();
-                    quote = None;
-                    continue;
-                }
-                j += if bytes[j] < 0x80 {
-                    1
-                } else {
-                    next_char_len(line, j)
-                };
-            } else {
-                let ch = bytes[j];
-                if ch == b'#' {
+            if !lex_stack.is_empty() {
+                if let Some(PyLexFrame::String { quote, .. }) = lex_stack.last().copied()
+                    && !quote.is_triple()
+                    && bytes[j] == b'\\'
+                    && j + 1 >= bytes.len()
+                {
+                    backslash_eol = true;
                     break;
                 }
-                if bytes.get(j..j + 3) == Some(b"\"\"\"") {
-                    quote = Some(PyQuote::TripleDouble);
-                    j += 3;
-                    continue;
-                }
-                if bytes.get(j..j + 3) == Some(b"'''") {
-                    quote = Some(PyQuote::TripleSingle);
-                    j += 3;
-                    continue;
-                }
-                if ch == b'"' {
-                    quote = Some(PyQuote::Double);
-                    j += 1;
-                    continue;
-                }
-                if ch == b'\'' {
-                    quote = Some(PyQuote::Single);
-                    j += 1;
-                    continue;
-                }
-                if matches!(ch, b'(' | b'[' | b'{') {
-                    bracket_depth += 1;
-                } else if matches!(ch, b')' | b']' | b'}') {
-                    bracket_depth = bracket_depth.saturating_sub(1);
-                } else if ch == b':' && bracket_depth == 0 {
-                    colon_pos = Some(j);
-                    break;
-                }
-                j += if ch < 0x80 { 1 } else { next_char_len(line, j) };
+                let next = step_python_lex_frame(line, j, &mut lex_stack);
+                j = if next <= j { j + 1 } else { next };
+                continue;
             }
+            let ch = bytes[j];
+            if ch == b'#' {
+                break;
+            }
+            if let Some(str_start) = match_python_string_start(line, j) {
+                lex_stack.push(PyLexFrame::String {
+                    quote: str_start.quote,
+                    is_fstring: str_start.is_fstring,
+                });
+                j = str_start.next_idx;
+                continue;
+            }
+            if matches!(ch, b'(' | b'[' | b'{') {
+                bracket_depth += 1;
+            } else if matches!(ch, b')' | b']' | b'}') {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            } else if ch == b':' && bracket_depth == 0 {
+                colon_pos = Some(j);
+                break;
+            }
+            j += if ch < 0x80 { 1 } else { next_char_len(line, j) };
         }
 
-        if quote.is_some_and(PyQuote::is_single_char) {
-            quote = None;
+        if !backslash_eol {
+            while matches!(
+                lex_stack.last(),
+                Some(PyLexFrame::String { quote, .. }) if !quote.is_triple()
+            ) {
+                lex_stack.pop();
+            }
         }
         if let Some(cp) = colon_pos {
             let prefix = js_trim_end(line.get(..=cp).unwrap_or(""));
@@ -1101,35 +1358,39 @@ fn scan_class_member_fields(
     class_indent: usize,
 ) -> Vec<ClassField> {
     let mut fields: Vec<ClassField> = Vec::new();
-    let in_child = |ln: usize| {
-        children
-            .iter()
-            .any(|c| ln >= c.start_line && ln <= c.end_line)
-    };
+    let mut child_cursor = 0usize;
 
     if lang == SkeletonLang::Py {
         let mut member_ind: Option<usize> = None;
         let max_ln = class_end_line.min(lines.len());
         let mut ln = header_end_line.saturating_add(1);
         while ln <= max_ln && fields.len() < 12 {
-            if !in_child(ln) {
-                let raw = &lines[ln - 1];
-                let t = js_trim(raw);
-                if !t.is_empty()
-                    && utf16_len(t) <= 300
-                    && !t.starts_with('#')
-                    && !t.starts_with("\"\"\"")
-                    && !t.starts_with("'''")
-                {
-                    let ind = indent_width_4(raw);
-                    if ind > class_indent {
-                        let target = *member_ind.get_or_insert(ind);
-                        if ind == target && is_python_class_field_line(t) {
-                            fields.push(ClassField {
-                                line: ln,
-                                text: cap_skeleton_line(raw, 140),
-                            });
-                        }
+            while children.get(child_cursor).is_some_and(|c| c.end_line < ln) {
+                child_cursor += 1;
+            }
+            if let Some(child) = children.get(child_cursor)
+                && ln >= child.start_line
+                && ln <= child.end_line
+            {
+                ln = child.end_line.saturating_add(1);
+                continue;
+            }
+            let raw = &lines[ln - 1];
+            let t = js_trim(raw);
+            if !t.is_empty()
+                && utf16_len(t) <= 300
+                && !t.starts_with('#')
+                && !t.starts_with("\"\"\"")
+                && !t.starts_with("'''")
+            {
+                let ind = indent_width_4(raw);
+                if ind > class_indent {
+                    let target = *member_ind.get_or_insert(ind);
+                    if ind == target && is_python_class_field_line(t) {
+                        fields.push(ClassField {
+                            line: ln,
+                            text: cap_skeleton_line(raw, 140),
+                        });
                     }
                 }
             }
@@ -1144,17 +1405,28 @@ fn scan_class_member_fields(
     let max_ln_excl = class_end_line.min(lines.len() + 1);
     let mut ln = header_end_line.saturating_add(1);
     while ln < max_ln_excl && fields.len() < 12 {
-        let raw = &lines[ln - 1];
-        if in_child(ln) {
+        while children.get(child_cursor).is_some_and(|c| c.end_line < ln) {
+            child_cursor += 1;
+        }
+        if let Some(child) = children.get(child_cursor)
+            && ln >= child.start_line
+            && ln <= child.end_line
+        {
             depth = 0;
             state.in_block_comment = false;
+            state.block_comment_depth = 0;
+            state.in_double_string = false;
             state.in_backtick = false;
             state.rust_raw_hashes = 0;
-            ln += 1;
+            ln = child.end_line.saturating_add(1);
             continue;
         }
-        let skip =
-            state.in_block_comment || state.in_backtick || state.rust_raw_hashes > 0 || depth > 0;
+        let raw = &lines[ln - 1];
+        let skip = state.in_block_comment
+            || state.in_backtick
+            || state.in_double_string
+            || state.rust_raw_hashes > 0
+            || depth > 0;
         let scan = scan_braces_on_line(raw, &mut state, b_lang, false, false);
         depth = depth.saturating_add(scan.open).saturating_sub(scan.close);
         if skip || scan.open > scan.close {
@@ -1230,6 +1502,24 @@ fn scan_top_level_exported_consts(lines: &[String], existing: &[SymbolEntry]) ->
     let mut extras: Vec<SymbolEntry> = Vec::new();
     let mut state = ScanState::default();
 
+    // Build merged, sorted covered-line intervals so membership checks are O(1) amortized.
+    let mut raw_ranges: Vec<(usize, usize)> = existing
+        .iter()
+        .map(|s| (s.start_line, s.end_line))
+        .collect();
+    raw_ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+    for (s, e) in raw_ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let mut range_cursor = 0usize;
+
     for (i, line) in lines.iter().enumerate() {
         let skip = state.in_block_comment || state.in_backtick;
         let _ = scan_braces_on_line(line, &mut state, BraceLang::Js, false, false);
@@ -1246,9 +1536,15 @@ fn scan_top_level_exported_consts(lines: &[String], existing: &[SymbolEntry]) ->
             continue;
         }
         let start_line = i + 1;
-        if existing
-            .iter()
-            .any(|s| start_line >= s.start_line && start_line <= s.end_line)
+        while merged
+            .get(range_cursor)
+            .is_some_and(|&(_, e)| e < start_line)
+        {
+            range_cursor += 1;
+        }
+        if merged
+            .get(range_cursor)
+            .is_some_and(|&(s, e)| start_line >= s && start_line <= e)
         {
             continue;
         }
@@ -1456,9 +1752,11 @@ pub fn build_skeleton_section(
         } else if SKELETON_CONTAINER_KINDS.contains(&sym.kind.as_str()) {
             let mut children: Vec<&SymbolEntry> = Vec::new();
             let mut c_end = sym.start_line;
-            for (c_idx, c) in all.iter().enumerate() {
-                if c_idx != sym_idx
-                    && c.start_line > sym.start_line
+            for c in all.get(sym_idx + 1..).unwrap_or(&[]) {
+                if c.start_line > sym.end_line {
+                    break;
+                }
+                if c.start_line > sym.start_line
                     && c.end_line <= sym.end_line
                     && c.start_line > c_end
                 {

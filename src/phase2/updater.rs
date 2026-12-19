@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,8 +29,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::utils::fs_utils::{
-    home_dir, is_native_rust_plugin_install, random_hex_bytes, read_regular_file_nofollow_bounded,
-    resolve_path,
+    HARDENED_GIT_CONFIG_ARGS, create_strict_dir_0700, home_dir, is_native_rust_plugin_install,
+    random_hex_bytes, read_regular_file_nofollow_bounded, resolve_path,
 };
 use crate::utils::host_compat::compare_host_semver;
 use crate::utils::rules_profile::{
@@ -470,6 +470,35 @@ fn read_bounded_response_body(resp: ureq::Response, max_bytes: usize) -> Result<
     String::from_utf8(buf).map_err(|err| err.to_string())
 }
 
+/// Shared `ureq::Agent` cache keyed by per-request timeout, preserving connection and TLS
+/// session reuse while bounding the connect phase by the same budget as the request.
+static SHARED_UREQ_AGENTS: LazyLock<Mutex<BTreeMap<u64, Arc<ureq::Agent>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn shared_ureq_agent(timeout_ms: u64) -> Arc<ureq::Agent> {
+    if let Ok(guard) = SHARED_UREQ_AGENTS.lock()
+        && let Some(agent) = guard.get(&timeout_ms)
+    {
+        return Arc::clone(agent);
+    }
+    let built = Arc::new(
+        ureq::AgentBuilder::new()
+            .https_only(true)
+            .redirects(0)
+            .timeout_connect(Duration::from_millis(timeout_ms))
+            .build(),
+    );
+    if let Ok(mut guard) = SHARED_UREQ_AGENTS.lock() {
+        Arc::clone(
+            guard
+                .entry(timeout_ms)
+                .or_insert_with(|| Arc::clone(&built)),
+        )
+    } else {
+        built
+    }
+}
+
 /// Default `ureq`-backed HTTP client (TLS via rustls, zero OpenSSL).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UreqHttpClient;
@@ -482,12 +511,7 @@ impl HttpClient for UreqHttpClient {
         timeout_ms: u64,
     ) -> Result<HttpResponse, String> {
         let timeout = Duration::from_millis(timeout_ms);
-        let agent = ureq::AgentBuilder::new()
-            .https_only(true)
-            .timeout_connect(timeout)
-            .timeout(timeout)
-            .redirects(0)
-            .build();
+        let agent = shared_ureq_agent(timeout_ms);
         let mut current_url = validate_redirect_url(url, ALLOWED_GITHUB_ASSET_HOSTS)?;
         let initial_host = parse_https_host(&current_url).unwrap_or_default();
         let mut body_cap = response_body_cap_for_url(&current_url);
@@ -495,7 +519,7 @@ impl HttpClient for UreqHttpClient {
         for hop in 0..=MAX_HTTP_REDIRECTS {
             let current_host = parse_https_host(&current_url).unwrap_or_default();
             let cross_host = !current_host.eq_ignore_ascii_case(&initial_host);
-            let mut req = agent.get(&current_url);
+            let mut req = agent.get(&current_url).timeout(timeout);
             for &(key, val) in headers {
                 if cross_host
                     && (key.eq_ignore_ascii_case("authorization")
@@ -548,19 +572,14 @@ impl HttpClient for UreqHttpClient {
         max_bytes: usize,
     ) -> Result<HttpBytesResponse, String> {
         let timeout = Duration::from_millis(timeout_ms);
-        let agent = ureq::AgentBuilder::new()
-            .https_only(true)
-            .timeout_connect(timeout)
-            .timeout(timeout)
-            .redirects(0)
-            .build();
+        let agent = shared_ureq_agent(timeout_ms);
         let mut current_url = validate_redirect_url(url, ALLOWED_GITHUB_ASSET_HOSTS)?;
         let initial_host = parse_https_host(&current_url).unwrap_or_default();
 
         for hop in 0..=MAX_HTTP_REDIRECTS {
             let current_host = parse_https_host(&current_url).unwrap_or_default();
             let cross_host = !current_host.eq_ignore_ascii_case(&initial_host);
-            let mut req = agent.get(&current_url);
+            let mut req = agent.get(&current_url).timeout(timeout);
             for &(key, val) in headers {
                 if cross_host
                     && (key.eq_ignore_ascii_case("authorization")
@@ -1559,31 +1578,158 @@ pub fn parse_tool_profile(raw: &str) -> Option<ToolProfile> {
     }
 }
 
-fn read_json_object<T: for<'de> Deserialize<'de>>(file_path: &Path) -> Option<T> {
-    let raw = fs::read_to_string(file_path).ok()?;
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let val: Value = serde_json::from_str(stripped).ok()?;
-    if !val.is_object() {
-        return None;
+const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
+
+fn read_json_map_nofollow(
+    file_path: &Path,
+    require_current_user: bool,
+) -> Option<serde_json::Map<String, Value>> {
+    let bytes =
+        read_regular_file_nofollow_bounded(file_path, MAX_UPDATER_JSON_BYTES, require_current_user)
+            .ok()?;
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    match serde_json::from_str::<Value>(stripped).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
     }
-    serde_json::from_value(val).ok()
 }
 
-fn write_bytes_atomically(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn read_json_object<T: for<'de> Deserialize<'de>>(file_path: &Path) -> Option<T> {
+    let map = read_json_map_nofollow(file_path, false)?;
+    serde_json::from_value(Value::Object(map)).ok()
+}
+
+fn read_staged_json_map(file_path: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    let bytes = read_regular_file_nofollow_bounded(file_path, MAX_STAGED_FILE_BYTES, false)
+        .map_err(|err| format!("Failed to read {}: {err}", file_path.display()))?;
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|err| format!("Invalid UTF-8 in {}: {err}", file_path.display()))?;
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    match serde_json::from_str::<Value>(stripped)
+        .map_err(|err| format!("Invalid JSON in {}: {err}", file_path.display()))?
+    {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!(
+            "{} must contain a JSON object",
+            file_path.display()
+        )),
+    }
+}
+
+fn parse_updater_config_per_key(map: &serde_json::Map<String, Value>) -> UpdaterConfig {
+    let opt_str = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
+    UpdaterConfig {
+        auto_update: map
+            .get("autoUpdate")
+            .filter(|v| v.is_string() || v.is_boolean())
+            .cloned(),
+        check_interval_hours: map
+            .get("checkIntervalHours")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite()),
+        channel: opt_str("channel"),
+        repo_url: opt_str("repoUrl"),
+        edits_format: opt_str("editsFormat"),
+        tool_loading: opt_str("toolLoading"),
+        tool_profile: opt_str("toolProfile"),
+        rules_profile: opt_str("rulesProfile"),
+        node_path: opt_str("nodePath"),
+    }
+}
+
+fn parse_update_state_per_key(map: &serde_json::Map<String, Value>) -> UpdateState {
+    let opt_str = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
+    let available_install_kind = map
+        .get("availableInstallKind")
+        .and_then(|v| serde_json::from_value::<InstallKind>(v.clone()).ok());
+    let known_tag_commits = map
+        .get("knownTagCommits")
+        .and_then(Value::as_object)
+        .map(|obj| {
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), s.to_string());
+                }
+            }
+            out
+        });
+    UpdateState {
+        last_check_at: opt_str("lastCheckAt"),
+        last_check_attempt_at: opt_str("lastCheckAttemptAt"),
+        latest_version: opt_str("latestVersion"),
+        latest_ref: opt_str("latestRef"),
+        available_version: opt_str("availableVersion"),
+        available_ref: opt_str("availableRef"),
+        available_commit: opt_str("availableCommit"),
+        available_release_url: opt_str("availableReleaseUrl"),
+        available_install_kind,
+        available_reason: opt_str("availableReason"),
+        skipped_version: opt_str("skippedVersion"),
+        last_applied_version: opt_str("lastAppliedVersion"),
+        last_applied_from: opt_str("lastAppliedFrom"),
+        last_applied_at: opt_str("lastAppliedAt"),
+        last_applied_commit: opt_str("lastAppliedCommit"),
+        notified_applied_version: opt_str("notifiedAppliedVersion"),
+        notified_available_version: opt_str("notifiedAvailableVersion"),
+        notified_available_commit: opt_str("notifiedAvailableCommit"),
+        known_tag_commits,
+        last_error: opt_str("lastError"),
+    }
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {
+    create_strict_dir_0700(dir, &[dir.to_path_buf()]).ok_or_else(|| {
+        format!(
+            "Refusing to access unsafe or non-owned cache directory: {}",
+            dir.display()
+        )
+    })
+}
+
+fn write_bytes_atomically_inner(
+    file_path: &Path,
+    bytes: &[u8],
+    private_cache: bool,
+) -> Result<(), String> {
     let parent = file_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    if private_cache {
+        let _ = ensure_private_cache_dir(parent)?;
+    } else {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(file_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to overwrite symlinked file: {}",
+            file_path.display()
+        ));
+    }
     let mut tmp = tempfile::Builder::new()
         .prefix(".agy-tmp-")
         .tempfile_in(parent)
         .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    if private_cache {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
     tmp.write_all(bytes).map_err(|err| err.to_string())?;
     tmp.flush().map_err(|err| err.to_string())?;
     tmp.persist(file_path)
         .map_err(|err| err.error.to_string())?;
     Ok(())
+}
+
+fn write_bytes_atomically(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomically_inner(file_path, bytes, false)
 }
 
 fn write_text_atomically(file_path: &Path, content: &str) -> Result<(), String> {
@@ -1596,10 +1742,24 @@ fn write_json_atomically<T: Serialize>(file_path: &Path, data: &T) -> Result<(),
     write_text_atomically(file_path, &text)
 }
 
+fn write_private_json_atomically<T: Serialize>(file_path: &Path, data: &T) -> Result<(), String> {
+    let mut text = serde_json::to_string_pretty(data).map_err(|err| err.to_string())?;
+    text.push('\n');
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_UPDATER_JSON_BYTES {
+        return Err(format!(
+            "Refusing to write {}: serialized JSON exceeds {MAX_UPDATER_JSON_BYTES} bytes",
+            file_path.display()
+        ));
+    }
+    write_bytes_atomically_inner(file_path, text.as_bytes(), true)
+}
+
 #[must_use]
 pub fn read_updater_config(env: &EnvMap) -> UpdaterConfig {
     let paths = get_updater_paths(env, None);
-    read_json_object(&paths.config_file).unwrap_or_default()
+    read_json_map_nofollow(&paths.config_file, true)
+        .map(|m| parse_updater_config_per_key(&m))
+        .unwrap_or_default()
 }
 
 pub fn write_updater_config(
@@ -1608,7 +1768,7 @@ pub fn write_updater_config(
 ) -> Result<UpdaterConfig, String> {
     let paths = get_updater_paths(env, None);
     let mut existing: serde_json::Map<String, Value> =
-        read_json_object(&paths.config_file).unwrap_or_default();
+        read_json_map_nofollow(&paths.config_file, true).unwrap_or_default();
     for (k, v) in patch {
         if v.is_null() {
             existing.remove(k);
@@ -1616,14 +1776,16 @@ pub fn write_updater_config(
             existing.insert(k.clone(), v.clone());
         }
     }
-    write_json_atomically(&paths.config_file, &existing)?;
-    Ok(serde_json::from_value(Value::Object(existing)).unwrap_or_default())
+    write_private_json_atomically(&paths.config_file, &existing)?;
+    Ok(parse_updater_config_per_key(&existing))
 }
 
 #[must_use]
 pub fn read_update_state(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdateState {
     let paths = get_updater_paths(env, plugin_dir);
-    read_json_object(&paths.state_file).unwrap_or_default()
+    read_json_map_nofollow(&paths.state_file, true)
+        .map(|m| parse_update_state_per_key(&m))
+        .unwrap_or_default()
 }
 
 pub fn write_update_state(
@@ -1632,9 +1794,11 @@ pub fn write_update_state(
     plugin_dir: Option<&Path>,
 ) -> Result<UpdateState, String> {
     let paths = get_updater_paths(env, plugin_dir);
-    let mut merged = read_json_object::<UpdateState>(&paths.state_file).unwrap_or_default();
+    let mut merged = read_json_map_nofollow(&paths.state_file, true)
+        .map(|m| parse_update_state_per_key(&m))
+        .unwrap_or_default();
     patch.apply_to(&mut merged);
-    write_json_atomically(&paths.state_file, &merged)?;
+    write_private_json_atomically(&paths.state_file, &merged)?;
     Ok(merged)
 }
 
@@ -1842,9 +2006,7 @@ pub fn apply_tool_loading_to_mcp_config(
     node_command: Option<&str>,
 ) -> Result<bool, String> {
     let mcp_path = plugin_dir.join("mcp_config.json");
-    let Some(mut cfg) = read_json_object::<serde_json::Map<String, Value>>(&mcp_path) else {
-        return Ok(false);
-    };
+    let mut cfg = read_staged_json_map(&mcp_path)?;
     let Some(servers) = cfg.get_mut("mcpServers").and_then(Value::as_object_mut) else {
         return Ok(false);
     };
@@ -1912,9 +2074,7 @@ pub fn apply_node_command_to_hooks_config(
         return Ok(false);
     }
     let hooks_path = plugin_dir.join("hooks.json");
-    let Some(mut cfg) = read_json_object::<serde_json::Map<String, Value>>(&hooks_path) else {
-        return Ok(false);
-    };
+    let mut cfg = read_staged_json_map(&hooks_path)?;
     let Some(snapshot) = cfg
         .get_mut("agy-fast-snapshot")
         .and_then(Value::as_object_mut)
@@ -2070,6 +2230,10 @@ pub fn should_trigger_background_check(state: &UpdateState, now_ms: i64, interva
     true
 }
 
+fn versions_equivalent(a: &str, b: &str) -> bool {
+    a == b || compare_semver(a, b) == Ordering::Equal
+}
+
 pub fn consume_snapshot_update_notice(
     plugin_dir: &Path,
     current_version: &str,
@@ -2080,9 +2244,12 @@ pub fn consume_snapshot_update_notice(
     if let (Some(applied), Some(from)) = (
         state.last_applied_version.as_deref(),
         state.last_applied_from.as_deref(),
-    ) && applied == current_version
-        && from != current_version
-        && state.notified_applied_version.as_deref() != Some(current_version)
+    ) && versions_equivalent(applied, current_version)
+        && !versions_equivalent(from, current_version)
+        && !state
+            .notified_applied_version
+            .as_deref()
+            .is_some_and(|notified| versions_equivalent(notified, current_version))
     {
         let _ = write_update_state(
             UpdateStatePatch {
@@ -2117,8 +2284,14 @@ pub fn consume_snapshot_update_notice(
     if let Some(ver) = state.available_version.as_deref()
         && compare_semver(ver, current_version) == Ordering::Greater
     {
-        if state.skipped_version.as_deref() == Some(ver)
-            || state.notified_available_version.as_deref() == Some(ver)
+        if state
+            .skipped_version
+            .as_deref()
+            .is_some_and(|skipped| versions_equivalent(skipped, ver))
+            || state
+                .notified_available_version
+                .as_deref()
+                .is_some_and(|notified| versions_equivalent(notified, ver))
         {
             return None;
         }
@@ -2281,26 +2454,17 @@ pub(crate) fn exec_binary_with_timeout(
     let stdout_rx = spawn_bounded_pipe_reader(child.stdout.take());
     let stderr_rx = spawn_bounded_pipe_reader(child.stderr.take());
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+    let exit_code = match super::installer::agy_cli::wait_child_with_timeout(
+        &mut child,
+        Duration::from_millis(timeout_ms),
+    ) {
+        super::installer::agy_cli::ChildWaitOutcome::Exited(status) => status.code(),
+        super::installer::agy_cli::ChildWaitOutcome::TimedOut => {
+            timed_out = true;
+            None
         }
+        super::installer::agy_cli::ChildWaitOutcome::Error(_) => None,
     };
 
     let join_deadline = Instant::now() + PIPE_JOIN_TIMEOUT;
@@ -2317,6 +2481,25 @@ pub(crate) fn exec_binary_with_timeout(
         timed_out,
         error: None,
     }
+}
+
+fn exec_hardened_git_with_timeout(
+    git_args: &[&str],
+    cwd: &Path,
+    timeout_ms: u64,
+    env: &EnvMap,
+) -> ExecResult {
+    let mut full_args: Vec<&str> =
+        Vec::with_capacity(HARDENED_GIT_CONFIG_ARGS.len() + 4 + git_args.len());
+    full_args.extend_from_slice(HARDENED_GIT_CONFIG_ARGS);
+    full_args.extend_from_slice(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    full_args.extend_from_slice(git_args);
+    exec_binary_with_timeout("git", &full_args, cwd, timeout_ms, env)
 }
 
 #[must_use]
@@ -2338,13 +2521,8 @@ pub fn detect_install_kind(plugin_dir: &Path, env: &EnvMap) -> InstallKind {
 
     if resolved.join(".git").exists() {
         let git_env = non_interactive_git_env(env);
-        let status_res = exec_binary_with_timeout(
-            "git",
-            &["status", "--porcelain"],
-            &resolved,
-            4_000,
-            &git_env,
-        );
+        let status_res =
+            exec_hardened_git_with_timeout(&["status", "--porcelain"], &resolved, 4_000, &git_env);
         if status_res.error.is_some()
             || status_res.timed_out
             || status_res.exit_code != Some(0)
@@ -2488,8 +2666,7 @@ pub fn fetch_latest_remote_version(
 
     if channel == UpdateChannel::Release {
         let mut confirmed_untagged = false;
-        let tags_res = exec_binary_with_timeout(
-            "git",
+        let tags_res = exec_hardened_git_with_timeout(
             &["ls-remote", "--tags", "--", &safe_repo_url],
             &tmp_dir,
             timeout_ms,
@@ -2626,8 +2803,7 @@ pub fn fetch_latest_remote_version(
 
     let mut head_err = String::new();
     if !git_unavailable_or_failed {
-        let head_res = exec_binary_with_timeout(
-            "git",
+        let head_res = exec_hardened_git_with_timeout(
             &["ls-remote", "--", &safe_repo_url, "refs/heads/main", "HEAD"],
             &tmp_dir,
             timeout_ms,
@@ -2752,25 +2928,10 @@ pub(crate) fn run_mcp_smoke_check(
 
     let stdout_rx = spawn_bounded_pipe_reader(child.stdout.take());
 
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let ok_exit = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
-            }
-        }
-    };
+    let ok_exit = matches!(
+        super::installer::agy_cli::wait_child_with_timeout(&mut child, Duration::from_secs(6)),
+        super::installer::agy_cli::ChildWaitOutcome::Exited(status) if status.success()
+    );
 
     let stdout = stdout_rx
         .recv_timeout(PIPE_JOIN_TIMEOUT)
@@ -2968,12 +3129,19 @@ impl Drop for UpdateLockGuard {
     }
 }
 
-fn acquire_update_lock(lock_path: &Path) -> Option<UpdateLockGuard> {
-    if let Some(parent) = lock_path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return None;
+fn acquire_update_lock_checked(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
+    if let Some(parent) = lock_path.parent() {
+        ensure_private_cache_dir(parent)?;
     }
+    Ok(acquire_update_lock_after_validation(lock_path))
+}
+
+#[cfg(test)]
+fn acquire_update_lock(lock_path: &Path) -> Option<UpdateLockGuard> {
+    acquire_update_lock_checked(lock_path).ok().flatten()
+}
+
+fn acquire_update_lock_after_validation(lock_path: &Path) -> Option<UpdateLockGuard> {
     let pid = std::process::id();
     let token = format!("{pid}-{}-{}", now_epoch_ms(), random_hex_bytes(16));
 
@@ -3117,21 +3285,40 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         };
     }
 
-    let Some(lock_guard) = acquire_update_lock(&paths.lock_file) else {
-        return UpdateRunResult {
-            status: UpdateRunStatus::SkippedLocked,
-            current_version,
-            latest_version: None,
-            latest_ref: None,
-            commit_sha: None,
-            release_url: None,
-            compare_url: None,
-            checksum_verified: None,
-            published_at: None,
-            install_kind,
-            message: "Another update check is already in progress.".to_string(),
-            error: None,
-        };
+    let lock_guard = match acquire_update_lock_checked(&paths.lock_file) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            return UpdateRunResult {
+                status: UpdateRunStatus::SkippedLocked,
+                current_version,
+                latest_version: None,
+                latest_ref: None,
+                commit_sha: None,
+                release_url: None,
+                compare_url: None,
+                checksum_verified: None,
+                published_at: None,
+                install_kind,
+                message: "Another update check is already in progress.".to_string(),
+                error: None,
+            };
+        }
+        Err(err) => {
+            return UpdateRunResult {
+                status: UpdateRunStatus::Error,
+                current_version,
+                latest_version: None,
+                latest_ref: None,
+                commit_sha: None,
+                release_url: None,
+                compare_url: None,
+                checksum_verified: None,
+                published_at: None,
+                install_kind,
+                message: format!("Cannot acquire update lock: {err}"),
+                error: Some(err),
+            };
+        }
     };
 
     let timestamp = now_iso();
@@ -3159,9 +3346,8 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
     {
         let _ = fs::remove_dir_all(dir);
     }
-    drop(lock_guard);
 
-    match outcome {
+    let final_result = match outcome {
         Ok(res) => res,
         Err(err_msg) => {
             let truncated: String = err_msg.chars().take(300).collect();
@@ -3189,7 +3375,9 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 error: Some(err_msg),
             }
         }
-    }
+    };
+    drop(lock_guard);
+    final_result
 }
 
 #[expect(
@@ -3450,7 +3638,7 @@ fn run_plugin_update_inner(
             .cache_dir
             .join(format!("staging-{}-{}", std::process::id(), now_epoch_ms()));
     *staging_dir_out = Some(staging_dir.clone());
-    fs::create_dir_all(&paths.cache_dir).map_err(|err| err.to_string())?;
+    let _ = ensure_private_cache_dir(&paths.cache_dir)?;
     let git_env = non_interactive_git_env(env);
     let safe_repo_url = validate_repo_url(repo_url)?;
     let staging_str = staging_dir.to_string_lossy().into_owned();
@@ -3485,8 +3673,7 @@ fn run_plugin_update_inner(
         ]
     };
 
-    let clone_res = exec_binary_with_timeout(
-        "git",
+    let clone_res = exec_hardened_git_with_timeout(
         &clone_args,
         &paths.cache_dir,
         timeout_ms.max(30_000),
@@ -3504,7 +3691,7 @@ fn run_plugin_update_inner(
     }
 
     let head_rev =
-        exec_binary_with_timeout("git", &["rev-parse", "HEAD"], &staging_dir, 5_000, &git_env);
+        exec_hardened_git_with_timeout(&["rev-parse", "HEAD"], &staging_dir, 5_000, &git_env);
     let staged_commit_sha =
         if head_rev.error.is_none() && !head_rev.timed_out && head_rev.exit_code == Some(0) {
             normalize_commit_sha(Some(&head_rev.stdout))
@@ -3656,8 +3843,7 @@ fn run_plugin_update_inner(
     }
 
     if install_kind == InstallKind::GitClone {
-        let fetch_res = exec_binary_with_timeout(
-            "git",
+        let fetch_res = exec_hardened_git_with_timeout(
             &["fetch", "--depth", "1", &staging_str, "HEAD"],
             plugin_dir,
             timeout_ms.max(20_000),
@@ -3675,8 +3861,7 @@ fn run_plugin_update_inner(
                 "git fetch failed in plugin clone".to_string()
             });
         }
-        let checkout_res = exec_binary_with_timeout(
-            "git",
+        let checkout_res = exec_hardened_git_with_timeout(
             &["checkout", "-q", "FETCH_HEAD"],
             plugin_dir,
             10_000,
@@ -3753,11 +3938,9 @@ fn run_plugin_update_inner(
             last_applied_at: Some(Some(timestamp.to_string())),
             last_applied_commit: Some(effective_commit_sha.clone()),
             known_tag_commits: Some(final_known_tags),
-            notified_applied_version: Some(if opts.background {
-                None
-            } else {
-                Some(staged_check.version.clone())
-            }),
+            // Keep the SessionStart reload reminder pending; the direct updater command does
+            // not deliver reload guidance on its own.
+            notified_applied_version: Some(None),
             last_error: Some(None),
             ..UpdateStatePatch::default()
         },
