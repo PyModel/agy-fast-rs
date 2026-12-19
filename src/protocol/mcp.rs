@@ -1551,14 +1551,25 @@ async fn execute_tool_call(
     }
 
     let response = match (call.handler)(call.args).await {
-        Ok(res) => json!({
-            "jsonrpc": "2.0",
-            "id": call.id,
-            "result": {
-                "content": [{ "type": "text", "text": res.text }],
-                "isError": res.is_error,
-            },
-        }),
+        Ok(res) => {
+            // Keep serialized JSON-RPC wire payload bounded even when text contains dense quotes,
+            // backslashes, or newlines, while closing any Markdown fence left open by clamping.
+            const MCP_TOOL_WIRE_MAX_BYTES: usize = 16_384;
+            const MCP_TOOL_ENVELOPE_OVERHEAD: usize = 192;
+            let text = crate::utils::output_filter::clamp_text_to_wire_bytes(
+                &res.text,
+                MCP_TOOL_WIRE_MAX_BYTES,
+                MCP_TOOL_ENVELOPE_OVERHEAD,
+            );
+            json!({
+                "jsonrpc": "2.0",
+                "id": call.id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": res.is_error,
+                },
+            })
+        }
         Err(message) => json!({
             "jsonrpc": "2.0",
             "id": call.id,

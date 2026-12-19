@@ -597,6 +597,84 @@ pub fn resolve_posix_shell_option<S: std::hash::BuildHasher>(
     "/bin/sh".to_owned()
 }
 
+const TAIL_RING_CAPACITY: usize = 16 * 1024;
+const TAIL_RING_MIN_MAX_BYTES: usize = 4 * 1024;
+
+/// Fixed-capacity lazy circular buffer retaining the true tail of oversized command streams.
+#[derive(Debug, Default)]
+struct TailRing {
+    capacity: usize,
+    buffer: Vec<u8>,
+    cursor: usize,
+    len: usize,
+    total_pushed: u64,
+}
+
+impl TailRing {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            buffer: Vec::new(),
+            cursor: 0,
+            len: 0,
+            total_pushed: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total_pushed = self
+            .total_pushed
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.capacity == 0 {
+            return;
+        }
+        if self.buffer.is_empty() {
+            self.buffer = vec![0u8; self.capacity];
+        }
+        if bytes.len() >= self.capacity {
+            if let Some(tail) = bytes.get(bytes.len() - self.capacity..)
+                && let Some(dst) = self.buffer.get_mut(..self.capacity)
+            {
+                dst.copy_from_slice(tail);
+            }
+            self.cursor = 0;
+            self.len = self.capacity;
+            return;
+        }
+        let first = bytes.len().min(self.capacity - self.cursor);
+        if let (Some(dst), Some(src)) = (
+            self.buffer.get_mut(self.cursor..self.cursor + first),
+            bytes.get(..first),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        let rem = bytes.len() - first;
+        if rem > 0
+            && let (Some(dst), Some(src)) = (self.buffer.get_mut(..rem), bytes.get(first..))
+        {
+            dst.copy_from_slice(src);
+        }
+        self.cursor = (self.cursor + bytes.len()) % self.capacity;
+        self.len = (self.len + bytes.len()).min(self.capacity);
+    }
+
+    fn take_tail(&self) -> Vec<u8> {
+        if self.len == 0 {
+            return Vec::new();
+        }
+        if self.len < self.capacity {
+            return self.buffer.get(..self.len).unwrap_or(&[]).to_vec();
+        }
+        let mut out = Vec::with_capacity(self.capacity);
+        out.extend_from_slice(self.buffer.get(self.cursor..self.capacity).unwrap_or(&[]));
+        out.extend_from_slice(self.buffer.get(..self.cursor).unwrap_or(&[]));
+        out
+    }
+}
+
 #[derive(Debug, Default)]
 struct StreamBuffer {
     bytes: Vec<u8>,
@@ -609,33 +687,46 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
 ) -> (Arc<Mutex<StreamBuffer>>, tokio::task::JoinHandle<()>) {
     let shared = Arc::new(Mutex::new(StreamBuffer::default()));
     let shared_clone = Arc::clone(&shared);
+    let tail_cap = if max_bytes >= TAIL_RING_MIN_MAX_BYTES {
+        TAIL_RING_CAPACITY.min(max_bytes / 4)
+    } else {
+        0
+    };
+    let head_cap = max_bytes.saturating_sub(tail_cap.saturating_add(64));
     let handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         let mut bytes_collected = 0usize;
         let mut marked_truncated = false;
+        let mut tail_ring = TailRing::new(tail_cap);
+        let cap_limit = if tail_cap > 0 { head_cap } else { max_bytes };
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if marked_truncated {
-                        continue;
-                    }
                     let Some(data) = chunk.get(..n) else {
                         break;
                     };
-                    if bytes_collected >= max_bytes {
+                    if marked_truncated {
+                        tail_ring.push(data);
+                        continue;
+                    }
+                    if bytes_collected >= cap_limit {
                         marked_truncated = true;
+                        tail_ring.push(data);
                         if let Ok(mut guard) = shared_clone.lock() {
                             guard.truncated = true;
                         }
                         continue;
                     }
-                    let remaining = max_bytes - bytes_collected;
+                    let remaining = cap_limit - bytes_collected;
                     if let Ok(mut guard) = shared_clone.lock() {
                         if data.len() > remaining {
                             if let Some(slice) = data.get(..remaining) {
                                 guard.bytes.extend_from_slice(slice);
                                 bytes_collected += slice.len();
+                            }
+                            if let Some(overflow) = data.get(remaining..) {
+                                tail_ring.push(overflow);
                             }
                             guard.truncated = true;
                             marked_truncated = true;
@@ -645,6 +736,19 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
                         }
                     }
                 }
+            }
+        }
+        if marked_truncated && tail_ring.len > 0 {
+            let tail = tail_ring.take_tail();
+            let omitted = tail_ring
+                .total_pushed
+                .saturating_sub(u64::try_from(tail.len()).unwrap_or(u64::MAX));
+            if let Ok(mut guard) = shared_clone.lock() {
+                if omitted > 0 {
+                    let notice = format!("\n... [truncated {omitted} middle bytes] ...\n");
+                    guard.bytes.extend_from_slice(notice.as_bytes());
+                }
+                guard.bytes.extend_from_slice(&tail);
             }
         }
     });
