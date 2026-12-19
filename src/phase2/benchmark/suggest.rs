@@ -21,43 +21,31 @@ pub struct TuningRecommendation {
     pub rationale: String,
 }
 
+/// Format a shell-safe `--target` flag for the given platform.
+///
+/// On Windows, uses PowerShell single-quoted literal syntax (`'...'` with `'` doubled to `''`)
+/// so `$var` and backtick expressions are not expanded by PowerShell.
+/// On Unix, uses POSIX double-quoted escaping.
+#[must_use]
+pub fn format_target_flag_for_platform(target: &str, is_windows: bool) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_windows {
+        let escaped = trimmed.replace('\'', "''");
+        format!(" --target '{escaped}'")
+    } else {
+        let escaped = crate::phase2::installer::escape_posix_double_quoted(trimmed);
+        format!(" --target \"{escaped}\"")
+    }
+}
+
 fn format_target_flag(report: &Value) -> String {
-    let Some(target) = report
-        .get("targetDir")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(target) = report.get("targetDir").and_then(Value::as_str) else {
         return String::new();
     };
-    let escaped = if cfg!(windows) {
-        let mut out = String::with_capacity(target.len());
-        let mut backslashes = 0usize;
-        for ch in target.chars() {
-            if ch == '\\' {
-                backslashes += 1;
-            } else if ch == '"' {
-                for _ in 0..=(backslashes * 2) {
-                    out.push('\\');
-                }
-                out.push('"');
-                backslashes = 0;
-            } else {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
-                out.push(ch);
-                backslashes = 0;
-            }
-        }
-        for _ in 0..(backslashes * 2) {
-            out.push('\\');
-        }
-        out
-    } else {
-        crate::phase2::installer::escape_posix_double_quoted(target)
-    };
-    format!(" --target \"{escaped}\"")
+    format_target_flag_for_platform(target, cfg!(windows))
 }
 
 /// Generate concrete local configuration and routing recommendations from
@@ -222,6 +210,9 @@ pub fn format_recommendations_markdown(recs: &[TuningRecommendation]) -> String 
         );
     }
     let mut out = String::from("# agy-fast Tuning Advisor\n\n");
+    if recs.iter().any(|r| r.command.contains(" --target '")) {
+        out.push_str("_Note: `--target '...'` commands use PowerShell literal quoting._\n\n");
+    }
     for (idx, r) in recs.iter().enumerate() {
         let _ = writeln!(
             out,

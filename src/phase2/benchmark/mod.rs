@@ -1303,10 +1303,11 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
         }
     };
     warn_skipped_files(&opts.skipped_files);
+    let sessions_analyzed = metrics.as_ref().map_or(0, |m| m.sessions);
     let recs = suggest::generate_tuning_recommendations(metrics.as_ref(), None);
     if as_json {
         let payload = serde_json::json!({
-            "sessionsAnalyzed": metrics.as_ref().map_or(0, |m| m.sessions),
+            "sessionsAnalyzed": sessions_analyzed,
             "recommendations": recs,
         });
         match serde_json::to_string_pretty(&payload) {
@@ -1316,6 +1317,10 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
                 return 1;
             }
         }
+    } else if sessions_analyzed == 0 {
+        println!(
+            "# agy-fast Tuning Advisor\n\nNo matching sessions analyzed. Pass an explicit transcript path, use --local, or adjust --days / --since / --until (or run `agy-fast doctor --tune` for live config checks)."
+        );
     } else {
         print!("{}", suggest::format_recommendations_markdown(&recs));
     }

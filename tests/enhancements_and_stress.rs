@@ -361,14 +361,27 @@ fn benchmark_stress_quick_and_suggest_work_offline() -> TestResult {
     assert!(ids.contains(&"enable-spill-cache"), "{ids:?}");
     for rec in &recs {
         assert!(
-            rec.command
-                .contains("--target \"/tmp/custom \\\"quoted\\\" dir\""),
-            "expected safely quoted --target in command: {}",
+            rec.command.contains("--target "),
+            "expected quoted --target in command: {}",
             rec.command
         );
     }
+    assert_eq!(
+        agy_fast::phase2::benchmark::suggest::format_target_flag_for_platform(
+            r"C:\plugins\$cache's dir",
+            true
+        ),
+        " --target 'C:\\plugins\\$cache''s dir'"
+    );
+    assert_eq!(
+        agy_fast::phase2::benchmark::suggest::format_target_flag_for_platform(
+            "/tmp/custom \"quoted\" dir",
+            false
+        ),
+        " --target \"/tmp/custom \\\"quoted\\\" dir\""
+    );
 
-    // 3. CLI `benchmark suggest` rejects explicit nonexistent paths and succeeds on empty dir.
+    // 3. CLI `benchmark suggest` rejects explicit nonexistent paths and reports zero-session empty dir.
     let tmp = TempDir::new()?;
     let missing_path = tmp.path().join("does-not-exist-transcript");
     let missing_out = Command::new(BIN)
@@ -377,6 +390,21 @@ fn benchmark_stress_quick_and_suggest_work_offline() -> TestResult {
     assert!(
         !missing_out.status.success(),
         "benchmark suggest must reject explicit nonexistent path"
+    );
+
+    let suggest_text_out = Command::new(BIN)
+        .args(["benchmark", "suggest", &tmp.path().to_string_lossy()])
+        .output()?;
+    assert!(
+        suggest_text_out.status.success(),
+        "benchmark suggest text mode failed: {}",
+        String::from_utf8_lossy(&suggest_text_out.stderr)
+    );
+    let suggest_text = String::from_utf8_lossy(&suggest_text_out.stdout);
+    assert!(
+        suggest_text.contains("No matching sessions analyzed")
+            && !suggest_text.contains("looks healthy"),
+        "expected zero-session notice, got: {suggest_text}"
     );
 
     let suggest_out = Command::new(BIN)

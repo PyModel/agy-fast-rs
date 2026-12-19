@@ -23,7 +23,7 @@ On non-standard Android app prefixes (e.g., `PREFIX=/data/user/0/com.agy/files/u
 
 ## 3. Preserving Local Rule Overrides
 
-Place Termux-specific agent routing rules in the installed plugin directory at `~/.gemini/config/plugins/agy-fast/rules/AGENTS.local.md` (preserved across plugin updates; for source checkouts, `rules/*.local.md` is also ignored by `.gitignore`) with the YAML frontmatter required by Antigravity:
+Place Termux-specific agent routing rules in the installed plugin directory at `~/.gemini/config/plugins/agy-fast/rules/AGENTS.local.md` (for source checkouts, `rules/*.local.md` is also ignored by `.gitignore`) with the YAML frontmatter required by Antigravity. Automatic preservation during plugin updates applies to a readable regular file no larger than 256 KiB; back up symlinks or larger files before updating:
 
 ```markdown
 ---

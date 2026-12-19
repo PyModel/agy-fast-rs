@@ -1218,7 +1218,18 @@ pub(crate) async fn run_content_search_in_process(
         spawn_chunk(&mut join_set, idx, batch);
     }
 
-    'collect: while let Some(joined) = join_set.join_next().await {
+    let tokio_deadline = tokio::time::Instant::from_std(call_deadline);
+    'collect: while !join_set.is_empty() {
+        let joined = match tokio::time::timeout_at(tokio_deadline, join_set.join_next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                dispatch_timed_out = true;
+                stop_flag.store(true, Ordering::Relaxed);
+                join_set.abort_all();
+                break;
+            }
+        };
         let (chunk_idx, this_chunk_timed_out, batch_results) =
             joined.map_err(|e| format!("content scan batch failed: {e}"))?;
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
