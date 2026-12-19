@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-fast",
   "displayName": "agy-fast",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity with batched search, atomic multi-hunk edits, symbol-aware slice reading, concurrent checks, and fast session snapshots.",
   "logo": "assets/logo.svg",
   "author": {
