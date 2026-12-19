@@ -60,6 +60,10 @@
       code: "curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash",
       note: "Downloads the SHA-256-verified release binary, installs into ~/.gemini/config/plugins/agy-fast, creates managed PATH shims, enables via agy, and runs doctor.",
     },
+    homebrew: {
+      code: "brew install pymodel/tap/agy-fast-rs\nagy-fast install",
+      note: "Installs agy-fast-mcp and agy-fast from PyModel/homebrew-tap (auto-published on every release), then configures the Antigravity plugin bundle.",
+    },
     windows: {
       code: 'powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.ps1 | iex"\n# Or add shims to User PATH:\n.\\scripts\\install.ps1 -AddToPath',
       note: "Verifies SHA-256 with Get-FileHash before extraction, writes Windows cmd.exe SessionStart hooks, and creates managed .cmd shims.",
