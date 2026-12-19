@@ -10,3 +10,4 @@ target/
 *.log
 *.node.bak
 evals/reports/
+rules/*.local.md

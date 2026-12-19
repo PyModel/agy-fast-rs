@@ -37,10 +37,10 @@ const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "plugin.json",
 ];
 
-/// Return candidate `cargo-dist` release archive filenames for the current host OS and arch.
+/// Return candidate `cargo-dist` release archive filenames for a target `(os, arch)` pair.
 #[must_use]
-pub fn candidate_release_archive_names() -> Vec<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+pub fn candidate_release_archive_names_for(os: &str, arch: &str) -> Vec<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => vec!["agy-fast-rs-aarch64-apple-darwin.tar.gz"],
         ("macos", "x86_64") => vec!["agy-fast-rs-x86_64-apple-darwin.tar.gz"],
         ("linux", "aarch64") => vec![
@@ -51,9 +51,19 @@ pub fn candidate_release_archive_names() -> Vec<&'static str> {
             "agy-fast-rs-x86_64-unknown-linux-musl.tar.gz",
             "agy-fast-rs-x86_64-unknown-linux-gnu.tar.gz",
         ],
+        ("windows", "aarch64") => vec![
+            "agy-fast-rs-aarch64-pc-windows-msvc.zip",
+            "agy-fast-rs-x86_64-pc-windows-msvc.zip",
+        ],
         ("windows", "x86_64") => vec!["agy-fast-rs-x86_64-pc-windows-msvc.zip"],
         _ => Vec::new(),
     }
+}
+
+/// Return candidate `cargo-dist` release archive filenames for the current host OS and arch.
+#[must_use]
+pub fn candidate_release_archive_names() -> Vec<&'static str> {
+    candidate_release_archive_names_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Parse a `sha256.sum` or `<archive>.sha256` manifest strictly into `filename -> lowercase_hex`.

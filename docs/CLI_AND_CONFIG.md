@@ -69,8 +69,31 @@ EOF
 | `AGY_FAST_SCHEMA_COMPAT` | Override schema compatibility mode (`standard` or `minimal`) |
 | `AGY_FAST_TOOLS` | Comma-separated subset of MCP tools to expose |
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | Set to `1` to opt out of `apply_edits` workspace-boundary enforcement |
-| `AGY_FAST_RG_PATH` | Explicit path to `rg` executable for search acceleration |
-| `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd` shims |
+| `AGY_FAST_RG_PATH` | Explicit path to `rg` executable (optional; built-in pure-Rust multi-core search engine is active by default) |
+| `AGY_FAST_PLUGIN_SOURCE` | Set to `embedded` to force installing from the binary's compile-time embedded bundle |
+| `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd`/`.ps1` shims |
+
+## Stress Benchmark & Tuning Advisor
+
+Run the offline 7-scenario pure-Rust stress & concurrency torture suite:
+
+```sh
+agy-fast-mcp benchmark stress --scale=standard
+agy-fast-mcp benchmark stress --scale=quick --json
+```
+
+Generate local, evidence-backed configuration recommendations from Antigravity transcripts or `doctor`:
+
+```sh
+agy-fast-mcp benchmark suggest --local --days 7
+agy-fast doctor --tune
+```
+
+## MCP Protocol Capabilities
+
+- **Tool annotations (`tools/list`):** Advertises `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` on all 5 tools (`batch_search`, `read_slices`, and `quick_outline` are marked read-only and idempotent).
+- **Progress notifications:** When a client supplies `params._meta.progressToken` on `tools/call`, the server emits `notifications/progress` start and completion frames using the active framing mode (`NDJSON` or `Content-Length`).
+- **Workspace roots:** Supports lazy `roots/list` workspace discovery.
 
 ## Plugin Manifest Contracts
 

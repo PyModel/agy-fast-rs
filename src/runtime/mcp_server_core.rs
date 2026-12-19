@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{Map, Value, json};
 
 use crate::protocol::mcp::{
-    McpInitializeInfo, McpServerOptions, McpStdioServer, McpToolDefinition,
+    McpInitializeInfo, McpServerOptions, McpStdioServer, McpToolAnnotations, McpToolDefinition,
     McpToolDefinitionProvider, McpToolFuture, McpToolHandler, McpToolResult,
 };
 use crate::utils::fs_utils::resolve_path;
@@ -483,6 +483,13 @@ fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> McpToolDefi
             },
             "required": ["edits"]
         })),
+        annotations: Some(McpToolAnnotations {
+            title: Some("Apply Batched Edits".to_owned()),
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(true),
+        }),
         meta: None,
     }
 }
@@ -529,6 +536,13 @@ fn build_batch_search_tool_definition() -> McpToolDefinition {
             },
             "required": ["queries"]
         })),
+        annotations: Some(McpToolAnnotations {
+            title: Some("Batched Workspace Search".to_owned()),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }),
         meta: None,
     }
 }
@@ -580,6 +594,13 @@ fn build_read_slices_tool_definition() -> McpToolDefinition {
                 "maxChars": { "type": "integer", "minimum": 1000, "maximum": 8800 }
             }
         })),
+        annotations: Some(McpToolAnnotations {
+            title: Some("Read Symbol Slices & Outlines".to_owned()),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }),
         meta: None,
     }
 }
@@ -603,6 +624,13 @@ fn build_quick_outline_tool_definition() -> McpToolDefinition {
             },
             "required": ["paths"]
         })),
+        annotations: Some(McpToolAnnotations {
+            title: Some("Quick Symbol Outline".to_owned()),
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }),
         meta: None,
     }
 }
@@ -648,6 +676,13 @@ fn build_run_checks_tool_definition() -> McpToolDefinition {
             },
             "required": ["commands"]
         })),
+        annotations: Some(McpToolAnnotations {
+            title: Some("Run Concurrent Checks".to_owned()),
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(true),
+        }),
         meta: None,
     }
 }

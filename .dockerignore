@@ -1,0 +1,9 @@
+.git
+.github
+target
+site
+evals
+tests
+scripts/__pycache__
+*.log
+.DS_Store

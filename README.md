@@ -99,6 +99,7 @@ Run the 4-pillar deterministic evaluation suite and live `agy plugin validate` c
 
 - **How-To Guides**
   - [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) — macOS/Linux/Windows auto-install, Antigravity App/IDE/`agy` CLI/ACP setup, upgrades, rollback, and uninstall
+  - [Termux Compatibility Guide](https://github.com/PyModel/agy-fast-rs/blob/main/docs/TERMUX.md) — running pure-Rust `agy-fast-rs` on Android Termux
   - [Troubleshooting Runbook](docs/TROUBLESHOOTING.md) — macOS `launchd` `PATH`, Windows `cmd.exe`/file locks, `agy plugin validate`, ACP eager mode, and local rule hygiene
 - **Reference**
   - [CLI, MCP Tools, and Configuration Reference](docs/CLI_AND_CONFIG.md) — binary modes, installer flags, MCP tools, environment variables, and manifest contracts
