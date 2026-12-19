@@ -15,15 +15,22 @@ use crate::utils::fs_utils::{
     WalkOptions, decode_text_buffer, glob_to_regex, is_likely_binary, read_regular_file_bounded,
     relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
+use crate::utils::trigram::{
+    extract_conservative_regex_trigrams, extract_literal_query_trigrams, extract_unique_trigrams,
+};
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
-use crate::utils::workspace_cache::get_or_build_content_file_index_sync;
+use crate::utils::workspace_cache::{
+    current_trigram_gen, get_or_build_content_file_index_sync, query_workspace_trigram_masks,
+    record_workspace_trigrams,
+};
 
 use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
 
 pub const MAX_CONTEXT_LINES: usize = 20;
 const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 type ChunkScanResults = Vec<Result<Option<ScannedFile>, bool>>;
-type ChunkTaskOutput = (usize, bool, ChunkScanResults);
+type NewlyIndexedTrigrams = Vec<(String, Option<Vec<u32>>)>;
+type ChunkTaskOutput = (usize, bool, ChunkScanResults, NewlyIndexedTrigrams);
 pub(crate) const PERMISSION_DENIED_WARNING: &str =
     "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
 
@@ -842,6 +849,7 @@ struct ScanPlan {
     multiline: bool,
     output_mode: OutputMode,
     per_file_cap: usize,
+    required_trigrams: Option<Vec<u32>>,
 }
 
 fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan, String> {
@@ -882,6 +890,19 @@ fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan,
         } else {
             None
         };
+    let required_trigrams = if multiline {
+        None
+    } else if query.query_type == SearchQueryType::Text {
+        if query.pattern.contains(['\n', '\r']) {
+            None
+        } else {
+            extract_literal_query_trigrams(&query.pattern, case_sensitive)
+        }
+    } else if query.query_type == SearchQueryType::Regex {
+        extract_conservative_regex_trigrams(&compiled_source, case_sensitive)
+    } else {
+        None
+    };
 
     Ok(ScanPlan {
         regex,
@@ -894,6 +915,7 @@ fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan,
         multiline,
         output_mode: query.output_mode,
         per_file_cap,
+        required_trigrams,
     })
 }
 
@@ -1080,10 +1102,18 @@ fn scan_single_file(
     abs_file: &Path,
     rel_file: String,
     plan: &ScanPlan,
+    rel_for_trigram: Option<String>,
+    newly_indexed: &mut NewlyIndexedTrigrams,
 ) -> Result<Option<ScannedFile>, bool> {
     let Some(buf) = read_scannable_file_bytes(abs_file)? else {
+        if let Some(rel_key) = rel_for_trigram {
+            newly_indexed.push((rel_key, Some(Vec::new())));
+        }
         return Ok(None);
     };
+    if let Some(rel_key) = rel_for_trigram {
+        newly_indexed.push((rel_key, extract_unique_trigrams(&buf)));
+    }
     let mut decoded_slot = LazyDecodedBuffer::Unloaded;
     Ok(scan_file_bytes(
         abs_file,
@@ -1159,10 +1189,11 @@ pub(crate) async fn run_content_search_in_process(
     let mut discovery_budget_exceeded = false;
     let mut permission_denied_count = 0usize;
 
-    let target_files: Vec<(PathBuf, String)> = if is_file_target {
+    let trigram_gen = current_trigram_gen();
+    let target_files: Vec<(PathBuf, Option<String>, String)> = if is_file_target {
         let rel = relative_file(base_cwd, search_root);
         if glob_matches_file(&rel, true) {
-            vec![(search_root.to_path_buf(), rel)]
+            vec![(search_root.to_path_buf(), None, rel)]
         } else {
             Vec::new()
         }
@@ -1212,6 +1243,7 @@ pub(crate) async fn run_content_search_in_process(
         let cwd_owned = base_cwd.to_path_buf();
         let dir_cache = budget.dir_cache.clone();
         let ignore_cache = budget.ignore_cache.clone();
+        let walk_cache = budget.walk_cache.clone();
         let max_dirs = budget.walk_max_dirs;
         let gmf = Arc::clone(&glob_matches_file);
 
@@ -1224,17 +1256,32 @@ pub(crate) async fn run_content_search_in_process(
                 }
             };
             if can_use_index_cache {
-                let mut res = get_or_build_content_file_index_sync(
-                    &root_owned,
-                    include_hidden,
-                    true,
-                    &cwd_owned,
-                    8000,
-                    max_dirs,
-                    walk_remaining_ms,
-                    dir_cache.as_deref(),
-                    ignore_cache.as_deref(),
-                );
+                let mut res = match walk_cache.as_deref() {
+                    Some(wc) => wc.get_or_walk(&root_owned, include_hidden, || {
+                        get_or_build_content_file_index_sync(
+                            &root_owned,
+                            include_hidden,
+                            true,
+                            &cwd_owned,
+                            8000,
+                            max_dirs,
+                            walk_remaining_ms,
+                            dir_cache.as_deref(),
+                            ignore_cache.as_deref(),
+                        )
+                    }),
+                    None => get_or_build_content_file_index_sync(
+                        &root_owned,
+                        include_hidden,
+                        true,
+                        &cwd_owned,
+                        8000,
+                        max_dirs,
+                        walk_remaining_ms,
+                        dir_cache.as_deref(),
+                        ignore_cache.as_deref(),
+                    ),
+                };
                 if !(res.truncated && has_narrowing_filter) {
                     res.files.retain(|rel| filter(rel));
                     return res;
@@ -1268,25 +1315,46 @@ pub(crate) async fn run_content_search_in_process(
         }
         permission_denied_count += walked.permission_denied_count;
 
-        let mut list: Vec<(PathBuf, String)> = walked
+        let mut raw_list: Vec<(PathBuf, String, String)> = walked
             .files
             .into_iter()
             .map(|rel| {
                 let abs = search_root.join(&rel);
                 let display_rel = if use_fast_prefix {
                     if root_rel.is_empty() {
-                        rel
+                        rel.clone()
                     } else {
                         format!("{root_rel}/{rel}")
                     }
                 } else {
                     relative_file(base_cwd, &abs)
                 };
-                (abs, display_rel)
+                (abs, rel, display_rel)
             })
             .collect();
-        list.sort_by(|a, b| cmp_utf16(&a.1, &b.1));
-        list
+        raw_list.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
+
+        let rel_refs: Vec<&str> = raw_list.iter().map(|(_, r, _)| r.as_str()).collect();
+        let (indexed_mask, mut masks) = query_workspace_trigram_masks(
+            search_root,
+            &rel_refs,
+            &[plan.required_trigrams.as_deref()],
+        );
+        let cand_mask = masks.pop().flatten();
+        raw_list
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, (abs, rel_from_root, display_rel))| {
+                if cand_mask
+                    .as_ref()
+                    .is_some_and(|m| !m.get(i).copied().unwrap_or(true))
+                {
+                    return None;
+                }
+                let need_index = !indexed_mask.get(i).copied().unwrap_or(false);
+                Some((abs, need_index.then_some(rel_from_root), display_rel))
+            })
+            .collect()
     };
 
     let mut files: Vec<FileMatches> = Vec::new();
@@ -1294,8 +1362,10 @@ pub(crate) async fn run_content_search_in_process(
     let mut truncated = false;
     let mut any_file_truncated = false;
     let mut scan_timed_out = false;
+    let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
-    let chunks: Vec<Vec<(PathBuf, String)>> = target_files.chunks(16).map(<[_]>::to_vec).collect();
+    let chunks: Vec<Vec<(PathBuf, Option<String>, String)>> =
+        target_files.chunks(16).map(<[_]>::to_vec).collect();
     let total_chunks = chunks.len();
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 8))
@@ -1309,26 +1379,34 @@ pub(crate) async fn run_content_search_in_process(
     let mut ready_chunks: BTreeMap<usize, (bool, ChunkScanResults)> = BTreeMap::new();
     let mut next_chunk_idx = 0usize;
 
-    let spawn_chunk =
-        |js: &mut JoinSet<ChunkTaskOutput>, idx: usize, batch: Vec<(PathBuf, String)>| {
-            let plan_clone = Arc::clone(&plan);
-            let stop_clone = Arc::clone(&stop_flag);
-            js.spawn_blocking(move || {
-                let mut timed_out = false;
-                let mut results = Vec::with_capacity(batch.len());
-                for (abs, rel) in batch {
-                    if stop_clone.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if Instant::now() >= call_deadline {
-                        timed_out = true;
-                        break;
-                    }
-                    results.push(scan_single_file(&abs, rel, &plan_clone));
+    let spawn_chunk = |js: &mut JoinSet<ChunkTaskOutput>,
+                       idx: usize,
+                       batch: Vec<(PathBuf, Option<String>, String)>| {
+        let plan_clone = Arc::clone(&plan);
+        let stop_clone = Arc::clone(&stop_flag);
+        js.spawn_blocking(move || {
+            let mut timed_out = false;
+            let mut results = Vec::with_capacity(batch.len());
+            let mut chunk_trigrams: NewlyIndexedTrigrams = Vec::new();
+            for (abs, rel_for_trigram, rel) in batch {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
                 }
-                (idx, timed_out, results)
-            });
-        };
+                if Instant::now() >= call_deadline {
+                    timed_out = true;
+                    break;
+                }
+                results.push(scan_single_file(
+                    &abs,
+                    rel,
+                    &plan_clone,
+                    rel_for_trigram,
+                    &mut chunk_trigrams,
+                ));
+            }
+            (idx, timed_out, results, chunk_trigrams)
+        });
+    };
 
     let mut cap_reached = false;
     let mut chunk_timed_out = false;
@@ -1358,13 +1436,16 @@ pub(crate) async fn run_content_search_in_process(
                 break;
             }
         };
-        let (chunk_idx, this_chunk_timed_out, batch_results) = match joined {
+        let (chunk_idx, this_chunk_timed_out, batch_results, chunk_trigrams) = match joined {
             Ok(value) => value,
             Err(e) => {
                 stop_flag.store(true, Ordering::Relaxed);
                 return Err(format!("content scan batch failed: {e}"));
             }
         };
+        if !chunk_trigrams.is_empty() {
+            newly_indexed_all.extend(chunk_trigrams);
+        }
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
 
         while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
@@ -1452,6 +1533,10 @@ pub(crate) async fn run_content_search_in_process(
         }
     }
 
+    if !newly_indexed_all.is_empty() && !is_file_target {
+        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all);
+    }
+
     if cap_reached {
         truncated = true;
     } else if chunk_timed_out || dispatch_timed_out {
@@ -1530,9 +1615,9 @@ impl FusedCollector {
     }
 }
 
-type FusedFileEntry = (PathBuf, String, String);
+type FusedFileEntry = (usize, bool, PathBuf, String, String);
 type FusedChunkHits = Vec<(usize, Result<ScannedFile, bool>)>;
-type FusedChunkOutput = (usize, bool, FusedChunkHits);
+type FusedChunkOutput = (usize, bool, FusedChunkHits, NewlyIndexedTrigrams);
 
 /// Returns `true` when a directory-targeted `Text`/`Regex`/`Symbol` query can safely join a
 /// fused single-walk + single-read batch without changing gitignore-override semantics.
@@ -1648,10 +1733,24 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let cwd_owned = base_cwd.to_path_buf();
     let dir_cache = budget.dir_cache.clone();
     let ignore_cache = budget.ignore_cache.clone();
+    let walk_cache = budget.walk_cache.clone();
     let max_dirs = budget.walk_max_dirs;
 
-    let walked = match tokio::task::spawn_blocking(move || {
-        get_or_build_content_file_index_sync(
+    let walked = match tokio::task::spawn_blocking(move || match walk_cache.as_deref() {
+        Some(wc) => wc.get_or_walk(&root_owned, include_hidden, || {
+            get_or_build_content_file_index_sync(
+                &root_owned,
+                include_hidden,
+                true,
+                &cwd_owned,
+                8000,
+                max_dirs,
+                walk_remaining_ms,
+                dir_cache.as_deref(),
+                ignore_cache.as_deref(),
+            )
+        }),
+        None => get_or_build_content_file_index_sync(
             &root_owned,
             include_hidden,
             true,
@@ -1661,7 +1760,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
             walk_remaining_ms,
             dir_cache.as_deref(),
             ignore_cache.as_deref(),
-        )
+        ),
     })
     .await
     {
@@ -1720,7 +1819,8 @@ pub(crate) async fn run_fused_content_searches_in_process(
             .collect();
     }
 
-    let mut target_files: Vec<FusedFileEntry> = walked
+    let trigram_gen = current_trigram_gen();
+    let mut raw_target_files: Vec<(PathBuf, String, String)> = walked
         .files
         .into_iter()
         .map(|rel| {
@@ -1737,7 +1837,35 @@ pub(crate) async fn run_fused_content_searches_in_process(
             (abs, rel, display_rel)
         })
         .collect();
-    target_files.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
+    raw_target_files.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
+
+    let rel_refs: Vec<&str> = raw_target_files
+        .iter()
+        .map(|(_, r, _)| r.as_str())
+        .collect();
+    let spec_tris: Vec<Option<&[u32]>> = specs
+        .iter()
+        .map(|s| s.plan.required_trigrams.as_deref())
+        .collect();
+    let (indexed_mask, spec_masks) =
+        query_workspace_trigram_masks(search_root, &rel_refs, &spec_tris);
+    let target_files: Vec<FusedFileEntry> = raw_target_files
+        .into_iter()
+        .enumerate()
+        .filter_map(|(file_idx, (abs, rel, display_rel))| {
+            // Skip files pruned by EVERY spec in the fused batch without ever enqueueing them!
+            let any_spec_might_match = spec_masks.iter().any(|m| {
+                m.as_ref()
+                    .is_none_or(|mask| mask.get(file_idx).copied().unwrap_or(true))
+            });
+            if !any_spec_might_match {
+                return None;
+            }
+            let is_indexed = indexed_mask.get(file_idx).copied().unwrap_or(false);
+            Some((file_idx, is_indexed, abs, rel, display_rel))
+        })
+        .collect();
+    let spec_masks_arc = Arc::new(spec_masks);
 
     let specs_arc = Arc::new(specs);
     let active_queries = Arc::new(AtomicUsize::new(specs_arc.len()));
@@ -1754,18 +1882,21 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let mut chunks_iter = chunks.into_iter().enumerate();
     let mut ready_chunks: BTreeMap<usize, (bool, FusedChunkHits)> = BTreeMap::new();
     let mut next_chunk_idx = 0usize;
+    let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
     let spawn_chunk = |js: &mut JoinSet<FusedChunkOutput>,
                        idx: usize,
                        batch: Vec<FusedFileEntry>| {
         let specs_clone = Arc::clone(&specs_arc);
+        let masks_clone = Arc::clone(&spec_masks_arc);
         let active_clone = Arc::clone(&active_queries);
         let stop_clone = Arc::clone(&global_stop);
         js.spawn_blocking(move || {
             let mut timed_out = false;
             let mut hits: FusedChunkHits = Vec::new();
+            let mut chunk_trigrams: NewlyIndexedTrigrams = Vec::new();
             let mut wanted: Vec<usize> = Vec::with_capacity(specs_clone.len());
-            for (abs, rel_from_root, display_rel) in batch {
+            for (file_idx, is_indexed, abs, rel_from_root, display_rel) in batch {
                 if stop_clone.load(Ordering::Relaxed) || active_clone.load(Ordering::Relaxed) == 0 {
                     break;
                 }
@@ -1775,7 +1906,12 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 }
                 wanted.clear();
                 for (si, spec) in specs_clone.iter().enumerate() {
-                    if !spec.stop_flag.load(Ordering::Relaxed) && spec.matches_file(&rel_from_root)
+                    if !spec.stop_flag.load(Ordering::Relaxed)
+                        && masks_clone
+                            .get(si)
+                            .and_then(Option::as_ref)
+                            .is_none_or(|m| m.get(file_idx).copied().unwrap_or(true))
+                        && spec.matches_file(&rel_from_root)
                     {
                         wanted.push(si);
                     }
@@ -1785,7 +1921,12 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 }
                 let buf = match read_scannable_file_bytes(&abs) {
                     Ok(Some(b)) => b,
-                    Ok(None) => continue,
+                    Ok(None) => {
+                        if !is_indexed {
+                            chunk_trigrams.push((rel_from_root, Some(Vec::new())));
+                        }
+                        continue;
+                    }
                     Err(is_perm) => {
                         if is_perm {
                             for &si in &wanted {
@@ -1795,6 +1936,9 @@ pub(crate) async fn run_fused_content_searches_in_process(
                         continue;
                     }
                 };
+                if !is_indexed {
+                    chunk_trigrams.push((rel_from_root, extract_unique_trigrams(&buf)));
+                }
                 let mut decoded_slot = LazyDecodedBuffer::Unloaded;
                 for &si in &wanted {
                     let Some(spec) = specs_clone.get(si) else {
@@ -1814,7 +1958,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
                     }
                 }
             }
-            (idx, timed_out, hits)
+            (idx, timed_out, hits, chunk_trigrams)
         });
     };
 
@@ -1849,7 +1993,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 break;
             }
         };
-        let (chunk_idx, this_chunk_timed_out, batch_hits) = match joined {
+        let (chunk_idx, this_chunk_timed_out, batch_hits, chunk_trigrams) = match joined {
             Ok(value) => value,
             Err(e) => {
                 global_stop.store(true, Ordering::Relaxed);
@@ -1858,6 +2002,9 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 break;
             }
         };
+        if !chunk_trigrams.is_empty() {
+            newly_indexed_all.extend(chunk_trigrams);
+        }
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_hits));
 
         while let Some((timed_out, batch_hits)) = ready_chunks.remove(&next_chunk_idx) {
@@ -1956,6 +2103,10 @@ pub(crate) async fn run_fused_content_searches_in_process(
             }
             spawn_chunk(&mut join_set, idx, batch);
         }
+    }
+
+    if !newly_indexed_all.is_empty() {
+        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all);
     }
 
     for (spec, mut col) in specs_arc.iter().zip(collectors) {

@@ -8,7 +8,7 @@ pub mod smart;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -20,7 +20,7 @@ use crate::utils::arg_validation::{
     CorruptedItem, EXAMPLE_BATCH_SEARCH, ParsedArrayResult, format_corrupted_array_error,
     is_plain_object, parse_maybe_json_array, with_validation_example,
 };
-use crate::utils::fs_utils::{DirCache, resolve_path};
+use crate::utils::fs_utils::{DirCache, WalkResult, resolve_path};
 use crate::utils::gitignore::{DEFAULT_MAX_IGNORE_CACHE_ENTRIES, IgnoreCache};
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
@@ -98,6 +98,36 @@ pub struct SearchQuery {
     pub max_results: Option<Value>,
 }
 
+type BatchWalkKey = (PathBuf, bool);
+type BatchWalkCell = Arc<OnceLock<WalkResult>>;
+
+/// Single-flight per-call directory walk cache coalescing concurrent walks targeting the same
+/// `(root, include_hidden)` across parallel queries within one `batch_search` invocation.
+#[derive(Default)]
+pub(crate) struct BatchWalkCache {
+    entries: Mutex<HashMap<BatchWalkKey, BatchWalkCell>>,
+}
+
+impl BatchWalkCache {
+    pub(crate) fn get_or_walk<F>(&self, root: &Path, include_hidden: bool, walk_fn: F) -> WalkResult
+    where
+        F: FnOnce() -> WalkResult,
+    {
+        let cell = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                guard
+                    .entry((root.to_path_buf(), include_hidden))
+                    .or_insert_with(|| Arc::new(OnceLock::new())),
+            )
+        };
+        cell.get_or_init(walk_fn).clone()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct QueryBudgetContext {
     pub call_deadline: Instant,
@@ -105,6 +135,7 @@ pub(crate) struct QueryBudgetContext {
     pub walk_max_dirs: usize,
     pub dir_cache: Option<Arc<DirCache>>,
     pub ignore_cache: Option<Arc<IgnoreCache>>,
+    pub walk_cache: Option<Arc<BatchWalkCache>>,
 }
 
 impl QueryBudgetContext {
@@ -864,6 +895,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
             .then(|| Arc::new(DirCache::new(DEFAULT_DIR_CACHE_MAX_ENTRIES))),
         ignore_cache: (walk_query_count >= 1)
             .then(|| Arc::new(IgnoreCache::new(DEFAULT_MAX_IGNORE_CACHE_ENTRIES))),
+        walk_cache: (walk_query_count >= 2).then(|| Arc::new(BatchWalkCache::default())),
     };
 
     let q_len = query_maps.len();

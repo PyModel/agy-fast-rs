@@ -16,6 +16,7 @@ use crate::utils::fs_utils::{
 use crate::utils::fuzzy_match::fuzzy_score_path;
 use crate::utils::gitignore::IgnoreCache;
 use crate::utils::session_workspace::is_same_or_subdir;
+use crate::utils::trigram::WorkspaceTrigramIndex;
 use crate::utils::utf16::utf16_len;
 
 pub const OUTLINE_CACHE_MAX_ENTRIES: usize = 256;
@@ -45,11 +46,16 @@ pub struct CachedFileIndex {
     pub created_at_ms: u64,
 }
 
+type TrigramCacheEntry = (PathBuf, WorkspaceTrigramIndex, Instant);
+
 static OUTLINE_CACHE: LazyLock<Mutex<IndexMap<String, CachedOutlineEntry>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
 static FILE_INDEX_CACHE: LazyLock<Mutex<IndexMap<String, (CachedFileIndex, Instant)>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
+static TRIGRAM_CACHE: LazyLock<Mutex<IndexMap<String, TrigramCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(IndexMap::new()));
 static FILE_INDEX_GEN: AtomicU64 = AtomicU64::new(0);
+static TRIGRAM_CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -131,6 +137,35 @@ pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf], created_a
         }
     }
 
+    // Invalidate per-file trigram postings for EVERY written path (contents changed!).
+    if !written_paths.is_empty() {
+        let resolved_writes: Vec<(PathBuf, Option<PathBuf>)> = written_paths
+            .iter()
+            .map(|p| {
+                let resolved = resolve_path(&p.to_string_lossy(), None);
+                let canon = std::fs::canonicalize(&resolved).ok();
+                (resolved, canon)
+            })
+            .collect();
+        let mut tcache = lock_recover(&TRIGRAM_CACHE);
+        TRIGRAM_CACHE_GEN.fetch_add(1, Ordering::Release);
+        for (_, (root_dir, idx, _)) in tcache.iter_mut() {
+            let root_canon = std::fs::canonicalize(root_dir.as_path()).ok();
+            for (resolved, canon) in &resolved_writes {
+                if is_same_or_subdir(resolved, root_dir) {
+                    let rel = to_posix_path(&relative_path(root_dir, resolved));
+                    idx.invalidate_path(&rel);
+                }
+                if let (Some(rc), Some(tc)) = (root_canon.as_ref(), canon.as_ref())
+                    && is_same_or_subdir(tc, rc)
+                {
+                    let rel = to_posix_path(&relative_path(rc, tc));
+                    idx.invalidate_path(&rel);
+                }
+            }
+        }
+    }
+
     let index_paths: Vec<(PathBuf, Option<PathBuf>, bool)> = written_paths
         .iter()
         .filter_map(|p| {
@@ -195,6 +230,92 @@ pub fn clear_workspace_caches() {
     let mut fcache = lock_recover(&FILE_INDEX_CACHE);
     FILE_INDEX_GEN.fetch_add(1, Ordering::Release);
     fcache.clear();
+    let mut tcache = lock_recover(&TRIGRAM_CACHE);
+    TRIGRAM_CACHE_GEN.fetch_add(1, Ordering::Release);
+    tcache.clear();
+}
+
+/// Returns the current monotonic trigram cache generation before starting a file scan.
+pub(crate) fn current_trigram_gen() -> u64 {
+    TRIGRAM_CACHE_GEN.load(Ordering::Acquire)
+}
+
+/// Snapshot of which `rel_paths` are already present in the warm per-workspace `TrigramIndex`,
+/// plus optional candidate masks for one or more queries (`None` for queries that cannot prune).
+/// Locks `TRIGRAM_CACHE` only once for the entire batch!
+pub(crate) fn query_workspace_trigram_masks(
+    root_dir: &Path,
+    rel_paths: &[&str],
+    query_trigrams: &[Option<&[u32]>],
+) -> (Vec<bool>, Vec<Option<Vec<bool>>>) {
+    let resolved = resolve_path(&root_dir.to_string_lossy(), None);
+    let key = norm_cache_path(&resolved);
+    let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
+    let mut tcache = lock_recover(&TRIGRAM_CACHE);
+    let Some((rdir, idx, inserted_at)) = tcache.shift_remove(&key) else {
+        return (
+            vec![false; rel_paths.len()],
+            vec![None; query_trigrams.len()],
+        );
+    };
+    if inserted_at.elapsed() > ttl {
+        return (
+            vec![false; rel_paths.len()],
+            vec![None; query_trigrams.len()],
+        );
+    }
+    let indexed_mask: Vec<bool> = rel_paths.iter().map(|p| idx.contains_path(p)).collect();
+    let masks: Vec<Option<Vec<bool>>> = query_trigrams
+        .iter()
+        .map(|maybe_tris| {
+            let tris = (*maybe_tris)?;
+            if tris.is_empty() {
+                return None;
+            }
+            let candidates = idx.candidate_paths(tris);
+            Some(
+                rel_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        !indexed_mask.get(i).copied().unwrap_or(false) || candidates.contains(*p)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    tcache.insert(key, (rdir, idx, inserted_at));
+    (indexed_mask, masks)
+}
+
+/// Records extracted trigrams for freshly read files into the workspace `TrigramIndex`
+/// if no concurrent write invalidated `TRIGRAM_CACHE_GEN` since `start_gen`.
+pub(crate) fn record_workspace_trigrams(
+    root_dir: &Path,
+    start_gen: u64,
+    batch: Vec<(String, Option<Vec<u32>>)>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let resolved = resolve_path(&root_dir.to_string_lossy(), None);
+    let key = norm_cache_path(&resolved);
+    let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
+    let mut tcache = lock_recover(&TRIGRAM_CACHE);
+    if TRIGRAM_CACHE_GEN.load(Ordering::Acquire) != start_gen {
+        return;
+    }
+    let (rdir, mut idx, inserted_at) = match tcache.shift_remove(&key) {
+        Some((r, i, ts)) if ts.elapsed() <= ttl => (r, i, ts),
+        _ => (resolved, WorkspaceTrigramIndex::default(), Instant::now()),
+    };
+    for (rel_path, maybe_tris) in batch {
+        idx.upsert_file(rel_path, maybe_tris);
+    }
+    while tcache.len() >= FILE_INDEX_CACHE_MAX_WORKSPACES {
+        tcache.shift_remove_index(0);
+    }
+    tcache.insert(key, (rdir, idx, inserted_at));
 }
 
 pub(crate) fn get_or_build_workspace_file_index_sync(
