@@ -9,29 +9,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* guard edits and validate cached search results ([abbca52](https://github.com/PyModel/agy-fast-rs/commit/abbca52b8815cb8fdaee23d86e1de67cf750f8ca))
-* speed up repeated searches and guard multi-file edits ([efb3ef0](https://github.com/PyModel/agy-fast-rs/commit/efb3ef0851cb6006218b2216c9630fb0e651fce4))
+* guard edits and validate cached search results ([abbca52](https://github.com/PyModel/agy-fast-rs/commit/abbca52b8815cb8fdaee23d86e1de67cf750f8ca)) by @elkaix
+* speed up repeated searches and guard multi-file edits ([efb3ef0](https://github.com/PyModel/agy-fast-rs/commit/efb3ef0851cb6006218b2216c9630fb0e651fce4)) by @elkaix
 
 
 ### Bug Fixes
 
-* **edits:** close Windows write handles before verification ([87e4abc](https://github.com/PyModel/agy-fast-rs/commit/87e4abc607494e5a2a0b571325f82286fe557d88))
-* **edits:** pass the optional directory identity by value ([3aadd66](https://github.com/PyModel/agy-fast-rs/commit/3aadd664ea8f73a204b336d2ad73279cce739335))
-* **evals:** measure the reported sample count for each latency ([3116edf](https://github.com/PyModel/agy-fast-rs/commit/3116edff624a2eaeb81c44b16261f6e78712848d))
-* protect verification rollback and recheck indexed search results ([1d43e1f](https://github.com/PyModel/agy-fast-rs/commit/1d43e1f7417b207386dff3084c71f9c1270dc814))
-* **snapshot:** handle unlimited byte budgets without overflow ([71b6d1e](https://github.com/PyModel/agy-fast-rs/commit/71b6d1efdea83e8e0ece57704a927a11efdcf966))
+* **edits:** close Windows write handles before verification ([87e4abc](https://github.com/PyModel/agy-fast-rs/commit/87e4abc607494e5a2a0b571325f82286fe557d88)) by @elkaix
+* **edits:** pass the optional directory identity by value ([3aadd66](https://github.com/PyModel/agy-fast-rs/commit/3aadd664ea8f73a204b336d2ad73279cce739335)) by @elkaix
+* **evals:** measure the reported sample count for each latency ([3116edf](https://github.com/PyModel/agy-fast-rs/commit/3116edff624a2eaeb81c44b16261f6e78712848d)) by @elkaix
+* protect verification rollback and recheck indexed search results ([1d43e1f](https://github.com/PyModel/agy-fast-rs/commit/1d43e1f7417b207386dff3084c71f9c1270dc814)) by @elkaix
+* **snapshot:** handle unlimited byte budgets without overflow ([71b6d1e](https://github.com/PyModel/agy-fast-rs/commit/71b6d1efdea83e8e0ece57704a927a11efdcf966)) by @elkaix
 
 
 ### Performance Improvements
 
-* **output:** compact logs and bound serialized MCP responses ([e9eba39](https://github.com/PyModel/agy-fast-rs/commit/e9eba3916fcde488b45c4d99da21e13a96260440))
-* **search:** index trigrams and share concurrent directory walks ([6a5fae6](https://github.com/PyModel/agy-fast-rs/commit/6a5fae664c4d51417a47014e01f86f04208b0897))
-* **snapshot:** put stable context first and honor ignore rules ([595ac36](https://github.com/PyModel/agy-fast-rs/commit/595ac360b8be2575799c4b4c3326a1a567ab2c30))
+* **output:** compact logs and bound serialized MCP responses ([e9eba39](https://github.com/PyModel/agy-fast-rs/commit/e9eba3916fcde488b45c4d99da21e13a96260440)) by @elkaix
+* **search:** index trigrams and share concurrent directory walks ([6a5fae6](https://github.com/PyModel/agy-fast-rs/commit/6a5fae664c4d51417a47014e01f86f04208b0897)) by @elkaix
+* **snapshot:** put stable context first and honor ignore rules ([595ac36](https://github.com/PyModel/agy-fast-rs/commit/595ac360b8be2575799c4b4c3326a1a567ab2c30)) by @elkaix
 
 
 ### Documentation
 
-* record release benchmarks and adoption checks ([71350a1](https://github.com/PyModel/agy-fast-rs/commit/71350a170414e200165b3425976e8479d52fc3e9))
+* record release benchmarks and adoption checks ([71350a1](https://github.com/PyModel/agy-fast-rs/commit/71350a170414e200165b3425976e8479d52fc3e9)) by @elkaix
 
 ## [0.5.0](https://github.com/PyModel/agy-fast-rs/compare/v0.4.0...v0.5.0) (2026-12-19)
 
