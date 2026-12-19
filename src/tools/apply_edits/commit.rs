@@ -435,7 +435,10 @@ fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
     }
 }
 
-fn same_directory(path: &Path, original: &DirectoryIdentity) -> bool {
+fn same_directory(path: &Path, original: Option<&DirectoryIdentity>) -> bool {
+    let Some(original) = original else {
+        return false;
+    };
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -567,7 +570,7 @@ fn restore_writes<'a>(writes: impl Iterator<Item = &'a PlannedWrite>) -> Vec<Str
 
 fn cleanup_directories(receipt: &Receipt, rollback_failures: &mut Vec<String>) {
     for (d, original) in receipt.dirs.iter().rev() {
-        if !original.as_ref().is_some_and(|id| same_directory(d, id)) {
+        if !same_directory(d, original.as_ref()) {
             rollback_failures.push(format!(
                 "{}: directory changed during verification",
                 d.display()

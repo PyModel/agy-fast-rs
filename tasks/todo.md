@@ -12,6 +12,8 @@ The initial review covered 27 threads (28 findings), ten additional comments and
 
 Record verification, the new release comparison and thread status against the pushed commit in the PR artifact.
 
+Windows Clippy rejected the borrowed creation timestamp on `1d43e1f`. Pass the optional identity to the directory check by value. Keep the Unix file handle open through cleanup and skip removal when identity is unavailable.
+
 ## Adoption checklist
 
 - [x] Check stable hook bytes and prefix, ignore precedence, terminal normalization, wire limits and command tails.
