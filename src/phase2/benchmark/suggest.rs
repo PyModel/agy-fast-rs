@@ -37,7 +37,7 @@ fn format_target_flag(report: &Value) -> String {
             if ch == '\\' {
                 backslashes += 1;
             } else if ch == '"' {
-                for _ in 0..(backslashes * 2 + 1) {
+                for _ in 0..=(backslashes * 2) {
                     out.push('\\');
                 }
                 out.push('"');
