@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -12,9 +12,9 @@ use serde_json::Value;
 pub use super::update_cmd::run_update;
 use super::{
     InstallerOptions, MAX_LOCAL_RULE_BYTES, OPTIONAL_DOC_FILES, PLUGIN_NAME, RUNTIME_FILES,
-    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config, now_epoch_ms,
-    path_exists, resolve_source_repo_root, rules, shims, to_compare_path,
-    tool_profile_tools_or_default,
+    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config,
+    native_binary_path, now_epoch_ms, path_exists, resolve_source_repo_root, rules, shims,
+    to_compare_path, tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{
     is_native_rust_plugin_install, random_hex_bytes, read_regular_file_nofollow_bounded,
@@ -52,10 +52,24 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn is_locked_error(err: &io::Error) -> bool {
-    matches!(err.kind(), io::ErrorKind::PermissionDenied)
-        || err
-            .raw_os_error()
-            .is_some_and(|code| code == 16 || code == 1 || code == 5 || code == 32)
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        err.raw_os_error()
+            .is_some_and(|code| matches!(code, 5 | 32 | 33))
+    }
+    #[cfg(unix)]
+    {
+        let busy = rustix::io::Errno::BUSY.raw_os_error();
+        let txtbsy = rustix::io::Errno::TXTBSY.raw_os_error();
+        err.raw_os_error()
+            .is_some_and(|code| code == busy || code == txtbsy)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 fn format_locked_target_error(target_path: &Path, err: &io::Error) -> String {
@@ -201,27 +215,49 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
     }
     to_copy.push("plugin.json");
 
-    let pid = std::process::id();
-    for (seq, rel) in to_copy.into_iter().enumerate() {
-        if rel == "plugin.json" {
-            bundle::install_native_binary_atomically(Some(src_root), dst_root)?;
-        }
+    // Stage and validate all runtime assets before touching live files or the binary.
+    let parent = dst_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".agy-fast-sync-")
+        .tempdir_in(parent)?;
+    for rel in &to_copy {
         let src = src_root.join(rel);
-        let dst = dst_root.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        let dst = stage.path().join(rel);
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir)?;
         }
-        let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
-        if let Err(e) = fs::copy(&src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if fs::rename(&tmp, &dst).is_err() {
-            let copy_res = fs::copy(&tmp, &dst);
-            let _ = fs::remove_file(&tmp);
-            copy_res?;
+        fs::copy(&src, &dst)?;
+    }
+    bundle::validate_sync_destination_layout(dst_root, &to_copy)?;
+
+    let guard = bundle::swap_native_binary_with_backup(Some(src_root), dst_root)?;
+    let backup_root = stage.path().join(".agy-fast-orig");
+    let mut runtime_rollback = bundle::RuntimeRollback::new();
+    let pid = std::process::id();
+    let mut seq = 0usize;
+    for rel in &to_copy {
+        if let Err(write_err) = bundle::write_staged_runtime_file(
+            stage.path(),
+            dst_root,
+            rel,
+            pid,
+            &mut seq,
+            &backup_root,
+            &mut runtime_rollback,
+        ) {
+            let runtime_res = runtime_rollback.rollback();
+            let binary_res = guard.rollback();
+            return Err(bundle::combine_rollback_results(
+                write_err,
+                runtime_res,
+                binary_res,
+            ));
         }
     }
+    guard.commit();
     Ok(())
 }
 
@@ -603,10 +639,16 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         ));
     }
 
-    let eff_tool_loading = config::resolve_effective_tool_loading(&opts.tool_loading);
-    let eff_tool_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-    let eff_rules_profile = config::resolve_effective_rules_profile(&opts.rules_profile);
-    let eff_node_path = config::resolve_effective_node_path(&opts.node_path);
+    let prefs = config::resolve_install_prefs(
+        &opts.tool_loading,
+        &opts.tool_profile,
+        &opts.rules_profile,
+        &opts.node_path,
+    );
+    let eff_tool_loading = prefs.tool_loading;
+    let eff_tool_profile = prefs.tool_profile;
+    let eff_rules_profile = prefs.rules_profile;
+    let eff_node_path = prefs.node_path;
     let effective_cmd: Option<&str> = if eff_node_path == "auto" {
         None
     } else {
@@ -777,19 +819,34 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let _ = config::persist_config_patch_from_opts(opts, true)?;
 
+    let project_ws = if opts.is_project {
+        doctor::project_workspace_from_target(&resolved_dst)
+    } else {
+        None
+    };
+    let managed_bin = (!opts.use_link).then(|| native_binary_path(&resolved_dst));
+    let managed_bin_sha256 = managed_bin
+        .as_deref()
+        .and_then(doctor::compute_regular_file_sha256_hex);
     let doc_opts = doctor::DoctorOptions {
         check_isolated: sync_isolated,
         allow_linked_isolated: opts.use_link,
         check_storage: false,
         check_hygiene: false,
-        workspace_dir: std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone()),
+        workspace_dir: project_ws
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone())),
+        project_dir: project_ws,
+        trusted_target_bin: managed_bin,
+        trusted_target_sha256: managed_bin_sha256,
         bin_shim_dir: opts.bin_shim_dir.clone(),
         check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
         json: false,
         tune: false,
     };
-    let outcome = doctor::run_doctor(&resolved_dst, opts.quiet, &doc_opts)?;
+    let outcome =
+        doctor::run_doctor_with_agy_probe(&resolved_dst, opts.quiet, &doc_opts, Some(agy_probe))?;
     if !outcome.ok {
         return Err(String::from("Post-install health check failed."));
     }

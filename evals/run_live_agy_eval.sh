@@ -201,7 +201,10 @@ for task in tasks:
         expected_ok = all(t in unique_observed for t in task.get("expectedTools", []))
         forbidden_ok = all(t not in unique_observed for t in task.get("forbiddenTools", []))
         max_calls = task.get("maxToolCalls")
-        call_count_ok = (max_calls is None) or (len(observed_calls) <= max_calls)
+        min_calls = task.get("minToolCalls")
+        call_count_ok = ((max_calls is None) or (len(observed_calls) <= max_calls)) and (
+            (min_calls is None) or (len(observed_calls) >= min_calls)
+        )
         passed = proc.returncode == 0 and expected_ok and forbidden_ok and call_count_ok
         trial_passes.append({
             "trial": k,

@@ -1,9 +1,10 @@
 //! Port of `src/tools/read-slices.ts` (`quick_outline` and `read_slices`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::ErrorKind;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -20,13 +21,15 @@ use crate::utils::arg_validation::{
     parse_maybe_json_array, parse_maybe_string_or_json_array, with_validation_example,
 };
 use crate::utils::fs_utils::{
-    FileFingerprint, TextFileEncoding, fingerprint_from_meta, read_text_file_sync, relative_path,
-    resolve_path, to_posix_path,
+    DecodeTextBufferOptions, FileFingerprint, TextFileEncoding, decode_text_buffer,
+    fingerprint_from_meta, relative_path, resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, fit_sections_to_byte_budget,
 };
-use crate::utils::symbol_shorthand::split_symbol_shorthand_spec;
+use crate::utils::symbol_shorthand::{
+    split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
+};
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
     format_did_you_mean_suffix_sync, get_cached_outline, set_cached_outline,
@@ -47,6 +50,9 @@ static RE_IMPL_FOR: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?s)\s+for\s+(.+)$").ok());
 static RE_IMPL_REF_PREFIX: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:&(?:\s*'[A-Za-z_]\w*)?(?:\s+mut\b)?\s*)+").ok());
+static RE_GO_RECEIVER_QUERY: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"^\(\s*(?:[A-Za-z_]\w*\s+)?\*?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\.(.+)$").ok()
+});
 
 /// Outline rendering mode for `quick_outline` and internal `read_slices` calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,8 +594,10 @@ fn parse_symbol_shorthand(
     raw: &str,
     label: &str,
     slice_format_error: &mut Option<String>,
+    base_cwd: &Path,
 ) -> Option<SymbolSliceRequest> {
-    let Some(split) = split_symbol_shorthand_spec(raw) else {
+    let candidates = split_symbol_shorthand_candidates(raw);
+    if candidates.is_empty() {
         if slice_format_error.is_none() {
             *slice_format_error = Some(with_validation_example(
                 &format!(
@@ -600,6 +608,34 @@ fn parse_symbol_shorthand(
             ));
         }
         return None;
+    }
+    let split = if candidates.len() == 1 {
+        candidates.first().cloned()?
+    } else {
+        let existing: Vec<_> = candidates
+            .iter()
+            .filter(|cand| {
+                let path = resolve_path(&cand.file_path, Some(base_cwd));
+                std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+            })
+            .cloned()
+            .collect();
+        match existing.len() {
+            1 => existing.into_iter().next()?,
+            0 => split_symbol_shorthand_spec(raw).or_else(|| candidates.first().cloned())?,
+            _ => {
+                if slice_format_error.is_none() {
+                    *slice_format_error = Some(with_validation_example(
+                        &format!(
+                            "Error: {label} is ambiguous because multiple candidate files exist (got {}); use explicit 'path::sym1,sym2' or {{ path, names }}.",
+                            json_stringify(&Value::String(raw.to_string()))
+                        ),
+                        EXAMPLE_READ_SLICES_SYMBOLS,
+                    ));
+                }
+                return None;
+            }
+        }
     };
     let names: Vec<String> = split
         .names_part
@@ -625,43 +661,88 @@ fn parse_symbol_shorthand(
     })
 }
 
-fn normalize_container_name(kind: &str, raw_name: &str) -> String {
-    let mut name = js_trim(raw_name).to_string();
-    if kind == "impl" {
-        if name.starts_with('<') {
-            let mut angle = 0usize;
-            for (byte_idx, ch) in name.char_indices() {
-                if ch == '<' {
-                    angle += 1;
-                } else if ch == '>' {
-                    angle = angle.saturating_sub(1);
-                    if angle == 0 {
-                        name =
-                            js_trim(name.get(byte_idx + ch.len_utf8()..).unwrap_or("")).to_string();
-                        break;
-                    }
-                }
+fn strip_leading_angle_generics(raw: &str) -> &str {
+    let trimmed = js_trim(raw);
+    if !trimmed.starts_with('<') {
+        return trimmed;
+    }
+    let mut angle = 0usize;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch == '<' {
+            angle += 1;
+        } else if ch == '>' {
+            angle = angle.saturating_sub(1);
+            if angle == 0 {
+                return js_trim(trimmed.get(byte_idx + ch.len_utf8()..).unwrap_or(""));
             }
         }
+    }
+    trimmed
+}
+
+fn strip_trailing_angle_generics(raw: &str) -> &str {
+    let trimmed = js_trim(raw);
+    if let Some(lt_idx) = trimmed.find('<')
+        && lt_idx > 0
+    {
+        js_trim(trimmed.get(..lt_idx).unwrap_or(""))
+    } else {
+        trimmed
+    }
+}
+
+fn strip_impl_ref_and_generics(raw: &str) -> String {
+    let mut s = js_trim(raw).to_string();
+    if let Some(re) = RE_IMPL_REF_PREFIX.as_ref() {
+        s = js_trim(&re.replace(&s, "")).to_string();
+    }
+    strip_trailing_angle_generics(&s).to_string()
+}
+
+fn extract_container_names(kind: &str, raw_name: &str) -> Vec<String> {
+    let mut name = js_trim(raw_name).to_string();
+    let mut names: Vec<String> = Vec::new();
+    let mut push_with_last_seg = |cand: String| {
+        if cand.is_empty() {
+            return;
+        }
+        let last_seg = cand
+            .rsplit("::")
+            .next()
+            .filter(|seg| !seg.is_empty() && *seg != cand.as_str())
+            .map(str::to_string);
+        if !names.contains(&cand) {
+            names.push(cand);
+        }
+        if let Some(seg) = last_seg
+            && !names.contains(&seg)
+        {
+            names.push(seg);
+        }
+    };
+
+    if kind == "impl" {
+        name = strip_leading_angle_generics(&name).to_string();
         if let Some(re) = RE_IMPL_WHERE.as_ref() {
             name = js_trim(&re.replace(&name, "")).to_string();
         }
         if let Some(re) = RE_IMPL_FOR.as_ref()
+            && let Some(m) = re.find(&name)
             && let Some(caps) = re.captures(&name)
-            && let Some(m) = caps.get(1)
+            && let Some(ty_m) = caps.get(1)
         {
-            name = js_trim(m.as_str()).to_string();
+            let trait_part = js_trim(name.get(..m.start()).unwrap_or(""));
+            let type_part = strip_impl_ref_and_generics(ty_m.as_str());
+            push_with_last_seg(type_part);
+            let trait_clean = strip_impl_ref_and_generics(trait_part);
+            push_with_last_seg(trait_clean);
+            return names;
         }
-        if let Some(re) = RE_IMPL_REF_PREFIX.as_ref() {
-            name = js_trim(&re.replace(&name, "")).to_string();
-        }
+        push_with_last_seg(strip_impl_ref_and_generics(&name));
+        return names;
     }
-    if let Some(lt_idx) = name.find('<')
-        && lt_idx > 0
-    {
-        name = js_trim(name.get(..lt_idx).unwrap_or("")).to_string();
-    }
-    name
+    push_with_last_seg(strip_trailing_angle_generics(&name).to_string());
+    names
 }
 
 fn is_container_symbol_kind(kind: &str) -> bool {
@@ -673,6 +754,54 @@ fn is_container_symbol_kind(kind: &str) -> bool {
 
 fn normalize_qualified_sep(name: &str) -> String {
     name.replace("::", ".")
+}
+
+fn normalize_symbol_query(raw: &str) -> String {
+    let trimmed = js_trim(raw);
+    if let Some(re) = RE_GO_RECEIVER_QUERY.as_ref()
+        && let Some(caps) = re.captures(trimmed)
+        && let (Some(recv), Some(method)) = (caps.get(1), caps.get(2))
+    {
+        return format!("{}.{}", recv.as_str(), js_trim(method.as_str()));
+    }
+    if let Some(rest) = trimmed.strip_prefix('*')
+        && rest.contains('.')
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let lead_word = n_bytes.first().is_some_and(|&b| is_ascii_word_byte(b));
+    let trail_word = n_bytes.last().is_some_and(|&b| is_ascii_word_byte(b));
+    let mut start = 0usize;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(needle)) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let lead_ok =
+            !lead_word || pos == 0 || h_bytes.get(pos - 1).is_none_or(|&b| !is_ascii_word_byte(b));
+        let trail_ok = !trail_word
+            || end >= h_bytes.len()
+            || h_bytes.get(end).is_none_or(|&b| !is_ascii_word_byte(b));
+        if lead_ok && trail_ok {
+            return true;
+        }
+        start = pos + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
 }
 
 fn is_stable_outline_read(abs_path: &Path, before: FileFingerprint, raw_bytes: usize) -> bool {
@@ -707,43 +836,270 @@ fn format_io_stat_error(err: &std::io::Error, abs_path: &Path) -> (String, bool)
     }
 }
 
+fn open_file_for_slice_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 struct LoadedFile {
     lines: Vec<String>,
+    total_lines: usize,
     raw_bytes: usize,
     encoding: TextFileEncoding,
     fingerprint: FileFingerprint,
 }
 
-fn load_file_lines<'a>(
-    cache: &'a mut HashMap<PathBuf, LoadedFile>,
+fn read_text_file_bounded_single_open(
     abs_path: &Path,
-) -> Result<&'a LoadedFile, (String, bool)> {
-    if !cache.contains_key(abs_path) {
-        if let Err(err) = std::fs::metadata(abs_path) {
-            return Err(format_io_stat_error(&err, abs_path));
+    max_bytes: u64,
+    stop_after_line: Option<usize>,
+) -> Result<LoadedFile, (String, bool)> {
+    let file = open_file_for_slice_read(abs_path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            format_io_stat_error(&err, abs_path)
+        } else if std::fs::metadata(abs_path).is_ok_and(|m| !m.is_file()) {
+            (format!("Not a regular file: {}", abs_path.display()), false)
+        } else {
+            format_io_stat_error(&err, abs_path)
         }
-        let data = read_text_file_sync(abs_path, DEFAULT_MAX_FILE_BYTES, true, true)
-            .map_err(|msg| (msg, false))?;
-        let lines: Vec<String> = data
-            .content
-            .replace("\r\n", "\n")
-            .split('\n')
-            .map(String::from)
-            .collect();
-        let entry = LoadedFile {
-            lines,
-            raw_bytes: data.raw_buffer.len(),
-            encoding: data.encoding,
-            fingerprint: data.fingerprint,
-        };
-        cache.insert(abs_path.to_path_buf(), entry);
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format_io_stat_error(&err, abs_path))?;
+    if !meta.is_file() {
+        return Err((format!("Not a regular file: {}", abs_path.display()), false));
     }
-    cache.get(abs_path).ok_or_else(|| {
-        (
-            format!("Failed to load file: {}", abs_path.display()),
+    if meta.len() > max_bytes {
+        return Err((
+            format!(
+                "File exceeds maximum size ({} bytes > {max_bytes} bytes): {}",
+                meta.len(),
+                abs_path.display()
+            ),
             false,
-        )
+        ));
+    }
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| (format!("{err}: {}", abs_path.display()), false))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err((
+            format!(
+                "File exceeds maximum size ({} bytes > {max_bytes} bytes): {}",
+                buf.len(),
+                abs_path.display()
+            ),
+            false,
+        ));
+    }
+    let label = abs_path.display().to_string();
+    let decoded = decode_text_buffer(
+        &buf,
+        &DecodeTextBufferOptions {
+            decode_utf16: true,
+            allow_legacy_encoding: true,
+            file_path: Some(&label),
+        },
+    )
+    .map_err(|msg| (msg, false))?;
+
+    let content_bytes = decoded.content.as_bytes();
+    let total_lines = memchr::memchr_iter(b'\n', content_bytes).count() + 1;
+    let mut split = decoded.content.split('\n').peekable();
+    let mut lines: Vec<String> = Vec::new();
+    while stop_after_line.is_none_or(|cap| lines.len() < cap) {
+        let Some(segment) = split.next() else {
+            break;
+        };
+        let terminated_by_lf = split.peek().is_some();
+        let line = if terminated_by_lf {
+            segment.strip_suffix('\r').unwrap_or(segment)
+        } else {
+            segment
+        };
+        lines.push(line.to_string());
+    }
+    Ok(LoadedFile {
+        lines,
+        total_lines,
+        raw_bytes: buf.len(),
+        encoding: decoded.encoding,
+        fingerprint: fingerprint_from_meta(&meta),
     })
+}
+
+enum PreloadedFile {
+    CachedOutline {
+        line_count: usize,
+        encoding: TextFileEncoding,
+        symbols: Vec<SymbolEntry>,
+    },
+    Loaded {
+        file: LoadedFile,
+        symbols: Option<Vec<SymbolEntry>>,
+    },
+}
+
+struct FileLoadPlan {
+    abs_path: PathBuf,
+    needs_outline_cache_only: bool,
+    needs_full_lines: bool,
+    needs_symbols: bool,
+    max_slice_end: Option<usize>,
+}
+
+type PreloadSlot = Option<(PathBuf, Result<PreloadedFile, (String, bool)>)>;
+
+fn ensure_plan<'a>(
+    map: &'a mut HashMap<PathBuf, FileLoadPlan>,
+    order: &mut Vec<PathBuf>,
+    abs_path: PathBuf,
+) -> &'a mut FileLoadPlan {
+    map.entry(abs_path.clone()).or_insert_with(|| {
+        order.push(abs_path.clone());
+        FileLoadPlan {
+            abs_path,
+            needs_outline_cache_only: false,
+            needs_full_lines: false,
+            needs_symbols: false,
+            max_slice_end: None,
+        }
+    })
+}
+
+fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
+    if plan.needs_outline_cache_only {
+        match std::fs::metadata(&plan.abs_path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err((
+                        format!("Not a regular file: {}", plan.abs_path.display()),
+                        false,
+                    ));
+                }
+                let fp = fingerprint_from_meta(&meta);
+                if let Some(cached) = get_cached_outline(&plan.abs_path, fp) {
+                    return Ok(PreloadedFile::CachedOutline {
+                        line_count: cached.line_count,
+                        encoding: cached.encoding,
+                        symbols: cached.symbols,
+                    });
+                }
+            }
+            Err(err) => return Err(format_io_stat_error(&err, &plan.abs_path)),
+        }
+    }
+
+    let stop_after = if plan.needs_full_lines || plan.needs_symbols {
+        None
+    } else {
+        plan.max_slice_end
+    };
+    let loaded =
+        read_text_file_bounded_single_open(&plan.abs_path, DEFAULT_MAX_FILE_BYTES, stop_after)?;
+    let symbols = if plan.needs_symbols {
+        let abs_str = plan.abs_path.to_string_lossy();
+        let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
+        let cached = if !plan.needs_outline_cache_only && stable {
+            get_cached_outline(&plan.abs_path, loaded.fingerprint).map(|c| c.symbols)
+        } else {
+            None
+        };
+        let extracted = if let Some(s) = cached {
+            s
+        } else {
+            let s = extract_symbols_from_lines(&abs_str, &loaded.lines);
+            if stable {
+                set_cached_outline(
+                    &plan.abs_path,
+                    loaded.fingerprint,
+                    loaded.total_lines,
+                    loaded.encoding,
+                    s.clone(),
+                );
+            }
+            s
+        };
+        Some(extracted)
+    } else {
+        None
+    };
+
+    Ok(PreloadedFile::Loaded {
+        file: loaded,
+        symbols,
+    })
+}
+
+fn preload_unique_files(
+    plans: Vec<FileLoadPlan>,
+) -> HashMap<PathBuf, Result<PreloadedFile, (String, bool)>> {
+    if plans.len() <= 1 {
+        let mut map = HashMap::with_capacity(plans.len());
+        for plan in plans {
+            let res = execute_file_load_plan(&plan);
+            map.insert(plan.abs_path, res);
+        }
+        return map;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(2, 8)
+        .min(plans.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut results: Vec<PreloadSlot> = (0..plans.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let plans_ref = &plans;
+            let cursor = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::AcqRel);
+                    let Some(plan) = plans_ref.get(idx) else {
+                        break;
+                    };
+                    let res = execute_file_load_plan(plan);
+                    local.push((idx, plan.abs_path.clone(), res));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (idx, path, res) in local {
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = Some((path, res));
+                    }
+                }
+            }
+        }
+    });
+
+    let mut map = HashMap::with_capacity(plans.len());
+    for (idx, item) in results.into_iter().enumerate() {
+        if let Some((path, res)) = item {
+            map.insert(path, res);
+        } else if let Some(plan) = plans.get(idx) {
+            let res = execute_file_load_plan(plan);
+            map.insert(plan.abs_path.clone(), res);
+        }
+    }
+    map
 }
 
 fn format_encoding_tag(encoding: TextFileEncoding) -> &'static str {
@@ -860,10 +1216,104 @@ fn f64_to_i64_sat(v: f64) -> i64 {
 struct QualifiedSym<'a> {
     sym: &'a SymbolEntry,
     qualified_name: String,
-    immediate_name: String,
-    qualified_norm: String,
-    immediate_norm: String,
-    raw_norm: String,
+    exact_names: Vec<String>,
+    exact_names_lower: Vec<String>,
+}
+
+fn build_qualified_symbols<'a>(all_symbols: &'a [SymbolEntry]) -> Vec<QualifiedSym<'a>> {
+    let mut qualified: Vec<QualifiedSym<'a>> = Vec::with_capacity(all_symbols.len());
+    // Each entry: (primary_name, all_names_for_container, end_line, depth)
+    let mut container_stack: Vec<(String, Vec<String>, usize, usize)> = Vec::new();
+
+    for sym in all_symbols {
+        while let Some(&(_, _, end_line, depth)) = container_stack.last() {
+            if end_line < sym.start_line || depth >= sym.depth {
+                container_stack.pop();
+            } else {
+                break;
+            }
+        }
+        let immediate_parent = container_stack
+            .last()
+            .map_or("", |(name, _, _, _)| name.as_str());
+        let full_chain = container_stack
+            .iter()
+            .map(|(name, _, _, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let already_prefixed = !immediate_parent.is_empty()
+            && (sym
+                .name
+                .strip_prefix(immediate_parent)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("::")));
+        let qualified_name = if already_prefixed || full_chain.is_empty() {
+            sym.name.clone()
+        } else {
+            format!("{full_chain}.{}", sym.name)
+        };
+        let immediate_name = if already_prefixed || immediate_parent.is_empty() {
+            sym.name.clone()
+        } else {
+            format!("{immediate_parent}.{}", sym.name)
+        };
+
+        let mut exact_names: Vec<String> = Vec::with_capacity(8);
+        let mut push_name = |cand: String| {
+            if cand.is_empty() {
+                return;
+            }
+            let norm = normalize_qualified_sep(&cand);
+            if !exact_names.contains(&cand) {
+                exact_names.push(cand);
+            }
+            if !exact_names.contains(&norm) {
+                exact_names.push(norm);
+            }
+        };
+        push_name(qualified_name.clone());
+        push_name(immediate_name);
+        push_name(sym.name.clone());
+
+        // Support trailing segment matching (e.g. Go `Server.Handle` -> `Handle`, Rust `foo::Bar` -> `Bar`).
+        if let Some((_, tail)) = sym.name.rsplit_once('.')
+            && !tail.is_empty()
+        {
+            push_name(tail.to_string());
+        }
+        if let Some((_, tail)) = sym.name.rsplit_once("::")
+            && !tail.is_empty()
+        {
+            push_name(tail.to_string());
+        }
+
+        // Support Rust `impl Trait for Type` (both `Trait::method` and `Type::method` and last path segments).
+        if let Some((_, parent_aliases, _, _)) = container_stack.last() {
+            for alias in parent_aliases {
+                push_name(format!("{alias}.{}", sym.name));
+                if let Some((_, tail)) = sym.name.rsplit_once("::")
+                    && !tail.is_empty()
+                {
+                    push_name(format!("{alias}.{tail}"));
+                }
+            }
+        }
+
+        let exact_names_lower = exact_names.iter().map(|s| s.to_lowercase()).collect();
+        qualified.push(QualifiedSym {
+            sym,
+            qualified_name,
+            exact_names,
+            exact_names_lower,
+        });
+
+        if is_container_symbol_kind(&sym.kind) {
+            let cnames = extract_container_names(&sym.kind, &sym.name);
+            if let Some(primary) = cnames.first().cloned() {
+                container_stack.push((primary, cnames, sym.end_line, sym.depth));
+            }
+        }
+    }
+    qualified
 }
 
 fn run_read_slices_sync(
@@ -875,6 +1325,10 @@ fn run_read_slices_sync(
     let raw_slices = args.get("slices");
     let raw_line_ranges = args.get("lineRanges");
     let raw_symbols = args.get("symbols");
+    let base_cwd = match args.get("cwd").and_then(Value::as_str) {
+        Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
+        _ => resolve_path(&default_cwd.to_string_lossy(), None),
+    };
 
     let has_non_null_selector = raw_outlines.is_some_and(|v| !v.is_null())
         || raw_slices.is_some_and(|v| !v.is_null())
@@ -1159,6 +1613,7 @@ fn run_read_slices_sync(
                             s,
                             &format!("symbols[{i}]"),
                             &mut slice_format_error,
+                            &base_cwd,
                         ) {
                             normalized.push(parsed);
                         }
@@ -1328,10 +1783,6 @@ fn run_read_slices_sync(
         };
     }
 
-    let base_cwd = match args.get("cwd").and_then(Value::as_str) {
-        Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
-        _ => resolve_path(&default_cwd.to_string_lossy(), None),
-    };
     let raw_max_chars = args
         .get("maxChars")
         .filter(|v| !v.is_null())
@@ -1360,9 +1811,102 @@ fn run_read_slices_sync(
     };
     let max_bytes = DEFAULT_INLINE_MAX_BYTES;
 
-    let mut file_cache: HashMap<PathBuf, LoadedFile> = HashMap::new();
     let mut remaining_suggest_hints = 5usize;
     let mut section_entries: Vec<RenderedSection> = Vec::new();
+
+    // Build parallel preload plan for all unique files across outlines, slices, and symbol requests.
+    let mut plan_order: Vec<PathBuf> = Vec::new();
+    let mut plan_map: HashMap<PathBuf, FileLoadPlan> = HashMap::new();
+
+    for raw_path in &outlines {
+        let abs_path = resolve_path(raw_path, Some(&base_cwd));
+        let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
+        entry.needs_symbols = true;
+        if outline_mode == OutlineMode::Skeleton {
+            entry.needs_full_lines = true;
+        } else {
+            entry.needs_outline_cache_only = true;
+        }
+    }
+
+    for req in &slices {
+        let (path_str, raw_ranges): (&str, Vec<Option<(Value, Value)>>) = match req {
+            RawSliceRequest::Parsed { path, ranges } => {
+                let mapped = ranges
+                    .iter()
+                    .map(|&(a, b)| {
+                        let va = serde_json::Number::from_f64(a)
+                            .map_or(Value::String("NaN".to_string()), Value::Number);
+                        let vb = serde_json::Number::from_f64(b)
+                            .map_or(Value::String("NaN".to_string()), Value::Number);
+                        Some((va, vb))
+                    })
+                    .collect();
+                (path.as_str(), mapped)
+            }
+            RawSliceRequest::RawObject(obj) => {
+                let Some(ps) = obj.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(Value::Array(arr)) = obj.get("ranges") else {
+                    continue;
+                };
+                if js_trim(ps).is_empty() || arr.is_empty() {
+                    continue;
+                }
+                let mapped = arr
+                    .iter()
+                    .map(|r| match r {
+                        Value::Array(pair) if pair.len() >= 2 => {
+                            let a = pair.first().cloned().unwrap_or(Value::Null);
+                            let b = pair.get(1).cloned().unwrap_or(Value::Null);
+                            Some((a, b))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (ps, mapped)
+            }
+        };
+        if js_trim(path_str).is_empty() || raw_ranges.is_empty() {
+            continue;
+        }
+        let abs_path = resolve_path(path_str, Some(&base_cwd));
+        let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
+        entry.needs_outline_cache_only = false;
+        let mut req_max_end = 0usize;
+        for pair in raw_ranges.into_iter().flatten() {
+            let sf = js_to_f64(&pair.0).trunc();
+            let ef = js_to_f64(&pair.1).trunc();
+            if sf.is_finite() && ef.is_finite() {
+                let rs = f64_to_i64_sat(sf);
+                let re = f64_to_i64_sat(ef);
+                if re >= 1 && rs <= re {
+                    let end_u = usize::try_from(re).unwrap_or(usize::MAX);
+                    req_max_end = req_max_end.max(end_u);
+                }
+            }
+        }
+        entry.max_slice_end = Some(
+            entry
+                .max_slice_end
+                .map_or(req_max_end, |prev| prev.max(req_max_end)),
+        );
+    }
+
+    for req in &symbol_requests {
+        let abs_path = resolve_path(&req.path, Some(&base_cwd));
+        let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
+        entry.needs_outline_cache_only = false;
+        entry.needs_full_lines = true;
+        entry.needs_symbols = true;
+    }
+
+    let plans: Vec<FileLoadPlan> = plan_order
+        .into_iter()
+        .filter_map(|p| plan_map.remove(&p))
+        .collect();
+    let preloaded = preload_unique_files(plans);
 
     // Process outlines
     for raw_path in &outlines {
@@ -1373,96 +1917,46 @@ fn run_read_slices_sync(
             OutlineMode::Outline => "Outline",
         };
 
-        let mut checked_outline_cache = false;
-        let mut early_section: Option<RenderedSection> = None;
-        if outline_mode == OutlineMode::Outline && !file_cache.contains_key(&abs_path) {
-            checked_outline_cache = true;
-            match std::fs::metadata(&abs_path) {
-                Ok(meta) => {
-                    if meta.is_file() {
-                        let fp = fingerprint_from_meta(&meta);
-                        if let Some(cached) = get_cached_outline(&abs_path, fp) {
-                            let built = format_standard_outline_section(
-                                &rel_path,
-                                cached.line_count,
-                                cached.symbols,
-                                format_encoding_tag(cached.encoding),
-                            );
-                            early_section = Some(RenderedSection::from_built(built));
-                        }
-                    } else {
-                        early_section = Some(RenderedSection::Error {
-                            full_text: format!(
-                                "## {heading}: {rel_path}\nERROR: Not a regular file: {}",
-                                abs_path.display()
-                            ),
-                        });
-                    }
-                }
-                Err(err) => {
-                    let (msg, is_enoent) = format_io_stat_error(&err, &abs_path);
-                    let hint = if is_enoent && remaining_suggest_hints > 0 {
-                        remaining_suggest_hints -= 1;
-                        format_did_you_mean_suffix_sync(&abs_path, &base_cwd, false)
-                    } else {
-                        String::new()
-                    };
-                    early_section = Some(RenderedSection::Error {
-                        full_text: format!("## {heading}: {rel_path}\nERROR: {msg}{hint}"),
-                    });
-                }
+        match preloaded.get(&abs_path) {
+            Some(Ok(PreloadedFile::CachedOutline {
+                line_count,
+                encoding,
+                symbols,
+            })) => {
+                let built = format_standard_outline_section(
+                    &rel_path,
+                    *line_count,
+                    symbols.clone(),
+                    format_encoding_tag(*encoding),
+                );
+                section_entries.push(RenderedSection::from_built(built));
             }
-        }
-        if let Some(sec) = early_section {
-            section_entries.push(sec);
-            continue;
-        }
-
-        match load_file_lines(&mut file_cache, &abs_path) {
-            Ok(loaded) => {
+            Some(Ok(PreloadedFile::Loaded { file, symbols })) => {
                 let abs_str = abs_path.to_string_lossy();
-                let stable =
-                    is_stable_outline_read(&abs_path, loaded.fingerprint, loaded.raw_bytes);
-                let cached_symbols = if !checked_outline_cache && stable {
-                    get_cached_outline(&abs_path, loaded.fingerprint).map(|c| c.symbols)
-                } else {
-                    None
-                };
-                let symbols = if let Some(s) = cached_symbols {
-                    s
-                } else {
-                    let extracted = extract_symbols_from_lines(&abs_str, &loaded.lines);
-                    if stable {
-                        set_cached_outline(
-                            &abs_path,
-                            loaded.fingerprint,
-                            loaded.lines.len(),
-                            loaded.encoding,
-                            extracted.clone(),
-                        );
-                    }
-                    extracted
-                };
-                let encoding_tag = format_encoding_tag(loaded.encoding);
+                let syms = symbols.as_deref().map_or_else(
+                    || extract_symbols_from_lines(&abs_str, &file.lines),
+                    ToOwned::to_owned,
+                );
+                let encoding_tag = format_encoding_tag(file.encoding);
                 let built = match outline_mode {
                     OutlineMode::Skeleton => build_skeleton_section(
                         &rel_path,
                         &abs_str,
-                        &loaded.lines,
-                        &symbols,
+                        &file.lines,
+                        &syms,
                         encoding_tag,
                     ),
                     OutlineMode::Outline => format_standard_outline_section(
                         &rel_path,
-                        loaded.lines.len(),
-                        symbols,
+                        file.total_lines,
+                        syms,
                         encoding_tag,
                     ),
                 };
                 section_entries.push(RenderedSection::from_built(built));
             }
-            Err((msg, is_enoent)) => {
-                let hint = if is_enoent && remaining_suggest_hints > 0 {
+            Some(Err((msg, is_enoent))) => {
+                let hint = if *is_enoent && remaining_suggest_hints > 0 {
                     remaining_suggest_hints -= 1;
                     format_did_you_mean_suffix_sync(&abs_path, &base_cwd, false)
                 } else {
@@ -1470,6 +1964,14 @@ fn run_read_slices_sync(
                 };
                 section_entries.push(RenderedSection::Error {
                     full_text: format!("## {heading}: {rel_path}\nERROR: {msg}{hint}"),
+                });
+            }
+            None => {
+                section_entries.push(RenderedSection::Error {
+                    full_text: format!(
+                        "## {heading}: {rel_path}\nERROR: Failed to load file: {}",
+                        abs_path.display()
+                    ),
                 });
             }
         }
@@ -1557,12 +2059,13 @@ fn run_read_slices_sync(
             continue;
         }
 
-        match load_file_lines(&mut file_cache, &abs_path) {
-            Ok(loaded) => {
-                let total_lines = loaded.lines.len();
+        match preloaded.get(&abs_path) {
+            Some(Ok(PreloadedFile::Loaded { file: loaded, .. })) => {
+                let total_lines = loaded.total_lines;
                 let total_lines_i = i64::try_from(total_lines).unwrap_or(i64::MAX);
                 let mut blocks: Vec<String> = Vec::new();
                 let mut has_valid_range = false;
+                let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
                 for range_opt in raw_ranges {
                     let Some((va, vb)) = range_opt else {
@@ -1581,6 +2084,21 @@ fn run_read_slices_sync(
                     }
                     let raw_start = f64_to_i64_sat(raw_start_f);
                     let raw_end = f64_to_i64_sat(raw_end_f);
+                    if raw_start > raw_end {
+                        blocks.push(format!(
+                            "ERROR: startLine ({}) > endLine ({})",
+                            format_f64_trunc_for_display(raw_start_f),
+                            format_f64_trunc_for_display(raw_end_f)
+                        ));
+                        continue;
+                    }
+                    if raw_end < 1 {
+                        blocks.push(format!(
+                            "ERROR: endLine ({}) must be >= 1",
+                            format_f64_trunc_for_display(raw_end_f)
+                        ));
+                        continue;
+                    }
                     let start = raw_start.max(1);
                     let end = total_lines_i.min(raw_end);
                     if start > total_lines_i {
@@ -1592,25 +2110,71 @@ fn run_read_slices_sync(
                         ));
                         continue;
                     }
-                    if end < start {
-                        blocks.push(format!(
-                            "ERROR: startLine ({}) > endLine ({})",
-                            format_f64_trunc_for_display(raw_start_f),
-                            format_f64_trunc_for_display(raw_end_f)
-                        ));
-                        continue;
-                    }
                     has_valid_range = true;
                     let start_u = usize::try_from(start).unwrap_or(1);
                     let end_u = usize::try_from(end).unwrap_or(1);
-                    let width = end_u.to_string().len();
-                    let mut snippet = Vec::with_capacity(end_u - start_u + 2);
-                    snippet.push(format!("--- L{start_u}-L{end_u} (of {total_lines}) ---"));
-                    for ln in start_u..=end_u {
-                        let line_text = loaded.lines.get(ln - 1).map_or("", String::as_str);
-                        snippet.push(format!("{ln:>width$}: {line_text}"));
+
+                    // Deduplicate lines already emitted by earlier overlapping ranges in this slice
+                    // request using an ordered interval index (no rescan of all earlier ranges).
+                    let mut uncovered: Vec<(usize, usize)> = Vec::new();
+                    let mut cursor = start_u;
+                    if let Some((_, &pe)) = emitted_intervals.range(..=start_u).next_back()
+                        && pe >= cursor
+                    {
+                        cursor = pe.saturating_add(1);
                     }
-                    blocks.push(snippet.join("\n"));
+                    if cursor <= end_u {
+                        for (&is, &ie) in emitted_intervals.range(cursor..) {
+                            if is > end_u {
+                                break;
+                            }
+                            if is > cursor {
+                                uncovered.push((cursor, is - 1));
+                            }
+                            if ie >= end_u {
+                                cursor = end_u.saturating_add(1);
+                                break;
+                            }
+                            cursor = cursor.max(ie.saturating_add(1));
+                        }
+                    }
+                    if cursor <= end_u {
+                        uncovered.push((cursor, end_u));
+                    }
+
+                    if uncovered.is_empty() {
+                        blocks.push(format!("--- L{start_u}-L{end_u} (already shown above) ---"));
+                        continue;
+                    }
+
+                    for &(us, ue) in &uncovered {
+                        let width = ue.to_string().len();
+                        let mut snippet = Vec::with_capacity(ue - us + 2);
+                        snippet.push(format!("--- L{us}-L{ue} (of {total_lines}) ---"));
+                        for ln in us..=ue {
+                            let line_text = loaded.lines.get(ln - 1).map_or("", String::as_str);
+                            snippet.push(format!("{ln:>width$}: {line_text}"));
+                        }
+                        blocks.push(snippet.join("\n"));
+                    }
+
+                    let mut new_start = start_u;
+                    let mut new_end = end_u;
+                    if let Some((&ps, &pe)) = emitted_intervals.range(..=new_start).next_back()
+                        && pe.saturating_add(1) >= new_start
+                    {
+                        new_start = ps;
+                        new_end = new_end.max(pe);
+                        emitted_intervals.remove(&ps);
+                    }
+                    while let Some((&ns, &ne)) = emitted_intervals.range(new_start..).next() {
+                        if ns > new_end.saturating_add(1) {
+                            break;
+                        }
+                        new_end = new_end.max(ne);
+                        emitted_intervals.remove(&ns);
+                    }
+                    emitted_intervals.insert(new_start, new_end);
                 }
 
                 let full_text = format!(
@@ -1624,8 +2188,8 @@ fn run_read_slices_sync(
                     section_entries.push(RenderedSection::Error { full_text });
                 }
             }
-            Err((msg, is_enoent)) => {
-                let hint = if is_enoent && remaining_suggest_hints > 0 {
+            Some(Err((msg, is_enoent))) => {
+                let hint = if *is_enoent && remaining_suggest_hints > 0 {
                     remaining_suggest_hints -= 1;
                     format_did_you_mean_suffix_sync(&abs_path, &base_cwd, false)
                 } else {
@@ -1633,6 +2197,14 @@ fn run_read_slices_sync(
                 };
                 section_entries.push(RenderedSection::Error {
                     full_text: format!("## Slice: {rel_path}\nERROR: {msg}{hint}"),
+                });
+            }
+            _ => {
+                section_entries.push(RenderedSection::Error {
+                    full_text: format!(
+                        "## Slice: {rel_path}\nERROR: Failed to load file: {}",
+                        abs_path.display()
+                    ),
                 });
             }
         }
@@ -1643,111 +2215,48 @@ fn run_read_slices_sync(
         let abs_path = resolve_path(&req.path, Some(&base_cwd));
         let rel_path = rel_display_path(&base_cwd, &abs_path);
 
-        match load_file_lines(&mut file_cache, &abs_path) {
-            Ok(loaded) => {
-                let total_lines = loaded.lines.len();
+        match preloaded.get(&abs_path) {
+            Some(Ok(PreloadedFile::Loaded {
+                file: loaded,
+                symbols,
+            })) => {
+                let total_lines = loaded.total_lines;
                 let abs_str = abs_path.to_string_lossy();
-                let stable =
-                    is_stable_outline_read(&abs_path, loaded.fingerprint, loaded.raw_bytes);
-                let cached_symbols = if stable {
-                    get_cached_outline(&abs_path, loaded.fingerprint).map(|c| c.symbols)
-                } else {
-                    None
-                };
-                let all_symbols = if let Some(s) = cached_symbols {
+                let owned_syms;
+                let all_symbols: &[SymbolEntry] = if let Some(s) = symbols.as_deref() {
                     s
                 } else {
-                    let extracted = extract_symbols_from_lines(&abs_str, &loaded.lines);
-                    if stable {
-                        set_cached_outline(
-                            &abs_path,
-                            loaded.fingerprint,
-                            total_lines,
-                            loaded.encoding,
-                            extracted.clone(),
-                        );
-                    }
-                    extracted
+                    owned_syms = extract_symbols_from_lines(&abs_str, &loaded.lines);
+                    &owned_syms
                 };
 
-                let mut qualified: Vec<QualifiedSym<'_>> = Vec::with_capacity(all_symbols.len());
-                let mut container_stack: Vec<(String, usize, usize)> = Vec::new();
-                for sym in &all_symbols {
-                    while let Some(&(_, end_line, depth)) = container_stack.last() {
-                        if end_line < sym.start_line || depth >= sym.depth {
-                            container_stack.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    let immediate_parent = container_stack
-                        .last()
-                        .map_or("", |(name, _, _)| name.as_str());
-                    let full_chain = container_stack
-                        .iter()
-                        .map(|(name, _, _)| name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    let already_prefixed = !immediate_parent.is_empty()
-                        && (sym
-                            .name
-                            .strip_prefix(immediate_parent)
-                            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("::")));
-                    let qualified_name = if already_prefixed || full_chain.is_empty() {
-                        sym.name.clone()
-                    } else {
-                        format!("{full_chain}.{}", sym.name)
-                    };
-                    let immediate_name = if already_prefixed || immediate_parent.is_empty() {
-                        sym.name.clone()
-                    } else {
-                        format!("{immediate_parent}.{}", sym.name)
-                    };
-                    qualified.push(QualifiedSym {
-                        sym,
-                        qualified_norm: normalize_qualified_sep(&qualified_name),
-                        immediate_norm: normalize_qualified_sep(&immediate_name),
-                        raw_norm: normalize_qualified_sep(&sym.name),
-                        qualified_name,
-                        immediate_name,
-                    });
-                    if is_container_symbol_kind(&sym.kind) {
-                        let container_name = normalize_container_name(&sym.kind, &sym.name);
-                        if !container_name.is_empty() {
-                            container_stack.push((container_name, sym.end_line, sym.depth));
-                        }
-                    }
-                }
+                let qualified = build_qualified_symbols(all_symbols);
 
                 let mut blocks: Vec<String> = Vec::new();
                 let mut has_symbol_hit = false;
+                let mut emitted_spans: HashSet<(usize, usize)> = HashSet::new();
                 for raw_query in &req.names {
-                    let q = js_trim(raw_query);
-                    let q_norm = normalize_qualified_sep(q);
-                    let q_lower = q.to_lowercase();
+                    let q_raw = js_trim(raw_query);
+                    let q_normalized = normalize_symbol_query(q_raw);
+                    let q_norm = normalize_qualified_sep(&q_normalized);
+                    let q_lower = q_normalized.to_lowercase();
                     let q_norm_lower = q_norm.to_lowercase();
 
                     let mut hits: Vec<&QualifiedSym<'_>> = qualified
                         .iter()
                         .filter(|it| {
-                            it.qualified_name == q
-                                || it.immediate_name == q
-                                || it.sym.name == q
-                                || it.qualified_norm == q_norm
-                                || it.immediate_norm == q_norm
-                                || it.raw_norm == q_norm
+                            it.exact_names
+                                .iter()
+                                .any(|n| n == q_raw || n == &q_normalized || n == &q_norm)
                         })
                         .collect();
                     if hits.is_empty() {
                         hits = qualified
                             .iter()
                             .filter(|it| {
-                                it.qualified_name.to_lowercase() == q_lower
-                                    || it.immediate_name.to_lowercase() == q_lower
-                                    || it.sym.name.to_lowercase() == q_lower
-                                    || it.qualified_norm.to_lowercase() == q_norm_lower
-                                    || it.immediate_norm.to_lowercase() == q_norm_lower
-                                    || it.raw_norm.to_lowercase() == q_norm_lower
+                                it.exact_names_lower
+                                    .iter()
+                                    .any(|n| n == &q_lower || n == &q_norm_lower)
                             })
                             .collect();
                     }
@@ -1755,10 +2264,9 @@ fn run_read_slices_sync(
                         hits = qualified
                             .iter()
                             .filter(|it| {
-                                it.sym
-                                    .detail
-                                    .as_deref()
-                                    .is_some_and(|d| d.to_lowercase().contains(&q_lower))
+                                it.sym.detail.as_deref().is_some_and(|d| {
+                                    contains_word_bounded(&d.to_lowercase(), &q_lower)
+                                })
                             })
                             .collect();
                     }
@@ -1772,21 +2280,31 @@ fn run_read_slices_sync(
                             .join(", ");
                         let avail = if sample.is_empty() { "(none)" } else { &sample };
                         blocks.push(format!(
-                            "--- Symbol '{q}' NOT FOUND ---\nAvailable symbols: {avail}"
+                            "--- Symbol '{q_raw}' NOT FOUND ---\nAvailable symbols: {avail}"
                         ));
                         continue;
                     }
+
+                    // Prioritize multi-line definitions over single-line overload declarations.
+                    hits.sort_by_key(|it| u8::from(it.sym.end_line <= it.sym.start_line));
 
                     has_symbol_hit = true;
                     let shown_count = hits.len().min(3);
                     for hit in hits.iter().take(shown_count) {
                         let start = hit.sym.start_line.max(1);
                         let end = total_lines.min(hit.sym.end_line);
-                        let width = end.to_string().len();
                         let detail_tag = match hit.sym.detail.as_deref() {
                             Some(d) if !d.is_empty() => format!(" {d}"),
                             _ => String::new(),
                         };
+                        if !emitted_spans.insert((start, end)) {
+                            blocks.push(format!(
+                                "--- [{}] {}{detail_tag} L{start}-L{end} (already shown above) ---",
+                                hit.sym.kind, hit.qualified_name
+                            ));
+                            continue;
+                        }
+                        let width = end.to_string().len();
                         let mut snippet = Vec::with_capacity(end.saturating_sub(start) + 2);
                         snippet.push(format!(
                             "--- [{}] {}{detail_tag} L{start}-L{end} (of {total_lines}) ---",
@@ -1802,7 +2320,7 @@ fn run_read_slices_sync(
                     }
                     if hits.len() > shown_count {
                         blocks.push(format!(
-                            "... (+{} more matches for '{q}')",
+                            "... (+{} more matches for '{q_raw}')",
                             hits.len() - shown_count
                         ));
                     }
@@ -1819,8 +2337,8 @@ fn run_read_slices_sync(
                     section_entries.push(RenderedSection::Error { full_text });
                 }
             }
-            Err((msg, is_enoent)) => {
-                let hint = if is_enoent && remaining_suggest_hints > 0 {
+            Some(Err((msg, is_enoent))) => {
+                let hint = if *is_enoent && remaining_suggest_hints > 0 {
                     remaining_suggest_hints -= 1;
                     format_did_you_mean_suffix_sync(&abs_path, &base_cwd, false)
                 } else {
@@ -1828,6 +2346,14 @@ fn run_read_slices_sync(
                 };
                 section_entries.push(RenderedSection::Error {
                     full_text: format!("## Symbols: {rel_path}\nERROR: {msg}{hint}"),
+                });
+            }
+            _ => {
+                section_entries.push(RenderedSection::Error {
+                    full_text: format!(
+                        "## Symbols: {rel_path}\nERROR: Failed to load file: {}",
+                        abs_path.display()
+                    ),
                 });
             }
         }

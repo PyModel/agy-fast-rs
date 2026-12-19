@@ -36,14 +36,30 @@ mkdir -p "$(dirname "$REPORT_JSON")"
 cd "$REPO_ROOT"
 
 echo "==> Running deterministic eval suite (Pillars 1-3)..."
-AGY_FAST_EVAL_REPORT="$REPORT_JSON" \
-  cargo test --test eval_suite --locked -- --nocapture
+EVAL_LOG="$(mktemp "${TMPDIR:-/tmp}/agy-fast-eval-log.XXXXXX")"
+if ! AGY_FAST_EVAL_REPORT="$REPORT_JSON" \
+  cargo test --test eval_suite --locked -- --nocapture 2>&1 | tee "$EVAL_LOG"; then
+  rm -f "$EVAL_LOG"
+  exit 1
+fi
+
+for required_test in \
+  eval_pillar1_manifest_autoinstall_and_agy_integration \
+  eval_pillar2_declarative_tool_scenarios \
+  eval_pillar3_performance_token_budgets_and_compression; do
+  if ! grep -q "$required_test" "$EVAL_LOG"; then
+    echo "ERROR: eval suite ran without $required_test; refusing to score unrun pillars" >&2
+    rm -f "$EVAL_LOG"
+    exit 1
+  fi
+done
 
 AGY_TEMP_DIR=""
 cleanup() {
   if [[ -n "$AGY_TEMP_DIR" && -d "$AGY_TEMP_DIR" ]]; then
     rm -rf "$AGY_TEMP_DIR"
   fi
+  rm -f "${EVAL_LOG:-}"
 }
 trap cleanup EXIT
 
@@ -109,6 +125,8 @@ from pathlib import Path
 p = Path(sys.argv[1])
 data = json.loads(p.read_text(encoding="utf-8"))
 pillars = data.setdefault("pillars", {})
+# Reached only after the whole eval_suite binary exited 0 with all three
+# pillar tests present in the log, so these are observed results, not guesses.
 pillars["pillar1_integration"] = "PASS"
 pillars["pillar2_tool_scenarios"] = "PASS"
 p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

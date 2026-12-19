@@ -66,11 +66,31 @@ pub fn canonicalize_dir_sync(dir_path: &Path) -> PathBuf {
     std::fs::canonicalize(&resolved).unwrap_or(resolved)
 }
 
+fn strip_verbatim_prefix_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 #[must_use]
 pub fn is_same_or_subdir(candidate: &Path, root: &Path) -> bool {
     let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
-    let cand_str = normalize_lexical(candidate).to_string_lossy().into_owned();
-    let root_str = normalize_lexical(root).to_string_lossy().into_owned();
+    let cand_clean = strip_verbatim_prefix_path(candidate);
+    let root_clean = strip_verbatim_prefix_path(root);
+    let cand_str = normalize_lexical(&cand_clean)
+        .to_string_lossy()
+        .into_owned();
+    let root_str = normalize_lexical(&root_clean)
+        .to_string_lossy()
+        .into_owned();
     let (nc, nr) = if case_insensitive {
         (cand_str.to_lowercase(), root_str.to_lowercase())
     } else {
@@ -98,7 +118,11 @@ pub fn is_installed_plugin_path(dir_path: &Path) -> bool {
     reason = "callers pass Option::None without hasher turbofish"
 )]
 pub fn resolve_home_from_env(env: Option<&HashMap<String, String>>) -> Option<PathBuf> {
-    let candidates = [env_get(env, "HOME"), env_get(env, "USERPROFILE")];
+    let candidates = if cfg!(windows) {
+        [env_get(env, "USERPROFILE"), env_get(env, "HOME")]
+    } else {
+        [env_get(env, "HOME"), env_get(env, "USERPROFILE")]
+    };
     for cand in candidates.into_iter().flatten() {
         let t = cand.trim();
         if !t.is_empty() && is_full_absolute_path(t) {
@@ -127,6 +151,11 @@ pub fn is_home_or_system_root(dir_path: &Path, env: Option<&HashMap<String, Stri
     false
 }
 
+fn is_plugin_dev_checkout(dir: &Path) -> bool {
+    dir.join("src").join("mcp-server.ts").exists()
+        || (dir.join("Cargo.toml").exists() && dir.join("src").join("main.rs").exists())
+}
+
 #[must_use]
 pub(crate) fn detect_plugin_install_dir(
     candidate_dir: &Path,
@@ -151,7 +180,7 @@ pub(crate) fn detect_plugin_install_dir(
             if !allow_linked_dev_checkout {
                 return Some(trimmed.to_string());
             }
-            let is_dev = canon_env.join("src").join("mcp-server.ts").exists();
+            let is_dev = is_plugin_dev_checkout(&canon_env);
             if !is_dev
                 || is_same_or_subdir(&resolved_candidate, &resolved_env)
                 || is_installed_plugin_path(&resolved_candidate)
@@ -164,8 +193,8 @@ pub(crate) fn detect_plugin_install_dir(
     let resolved_script = resolve_path(&script_plugin_root.to_string_lossy(), None);
     let canon_script = canonicalize_dir_sync(&resolved_script);
     if is_same_or_subdir(&canon_candidate, &canon_script) {
-        let is_runtime_only = canon_script.join("plugin.json").exists()
-            && !canon_script.join("src").join("mcp-server.ts").exists();
+        let is_runtime_only =
+            canon_script.join("plugin.json").exists() && !is_plugin_dev_checkout(&canon_script);
         if is_installed_plugin_path(&resolved_candidate)
             || is_installed_plugin_path(&canon_script)
             || is_runtime_only

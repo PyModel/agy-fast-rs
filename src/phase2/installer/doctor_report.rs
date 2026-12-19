@@ -19,13 +19,131 @@ use super::{
 static SPILL_FILENAME_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$").ok());
 static STAGING_DIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^staging-\d+-\d+$").ok());
+    LazyLock::new(|| Regex::new(r"^staging-(?:native-)?(\d+)-(\d+)$").ok());
 static SAFE_TRIGGER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,24}$").ok());
+const STAGING_ACTIVE_GRACE_MS: u64 = 30 * 60 * 1000;
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> Option<bool> {
+    let raw = i32::try_from(pid).ok()?;
+    if raw <= 0 {
+        return Some(false);
+    }
+    let rpid = rustix::process::Pid::from_raw(raw)?;
+    match rustix::process::test_kill_process(rpid) {
+        Err(rustix::io::Errno::SRCH) => Some(false),
+        Ok(()) | Err(_) => Some(true),
+    }
+}
+
+#[cfg(windows)]
+fn snapshot_windows_live_pids() -> Option<HashSet<u32>> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::agy_cli::{
+        ChildWaitOutcome, recv_pipe_bounded, spawn_pipe_reader, wait_child_with_timeout,
+    };
+
+    let tasklist = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("tasklist.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("tasklist"));
+    let mut child = Command::new(tasklist)
+        .args(["/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+    let ChildWaitOutcome::Exited(status) =
+        wait_child_with_timeout(&mut child, Duration::from_secs(3))
+    else {
+        return None;
+    };
+    if !status.success() {
+        return None;
+    }
+    let stdout_bytes = recv_pipe_bounded(
+        stdout_rx,
+        Instant::now() + Duration::from_millis(500),
+        "tasklist stdout",
+    )
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let mut pids = HashSet::new();
+    for line in stdout.lines() {
+        if let Some(pid) = line
+            .split(',')
+            .nth(1)
+            .and_then(|field| field.trim().trim_matches('"').parse::<u32>().ok())
+        {
+            pids.insert(pid);
+        }
+    }
+    Some(pids)
+}
+
+#[cfg(windows)]
+enum LivePidCache {
+    Unloaded,
+    Loaded(Option<HashSet<u32>>),
+}
+
+#[cfg(not(windows))]
+enum LivePidCache {
+    Unloaded,
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32, cached_pids: &mut LivePidCache) -> Option<bool> {
+    if let LivePidCache::Unloaded = cached_pids {
+        *cached_pids = LivePidCache::Loaded(snapshot_windows_live_pids());
+    }
+    match cached_pids {
+        LivePidCache::Loaded(Some(pids)) => Some(pids.contains(&pid)),
+        LivePidCache::Unloaded | LivePidCache::Loaded(None) => None,
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive_cached(pid: u32, _cached_pids: &mut LivePidCache) -> Option<bool> {
+    process_is_alive(pid)
+}
+
+#[cfg(windows)]
+fn process_is_alive_cached(pid: u32, cached_pids: &mut LivePidCache) -> Option<bool> {
+    process_is_alive(pid, cached_pids)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_alive_cached(_pid: u32, _cached_pids: &mut LivePidCache) -> Option<bool> {
+    None
+}
+
+fn staging_dir_is_active(pid: u32, created_ms: u64, cached_pids: &mut LivePidCache) -> bool {
+    if let Some(alive) = process_is_alive_cached(pid, cached_pids) {
+        return alive;
+    }
+    let now_ms = u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX);
+    now_ms.saturating_sub(created_ms) < STAGING_ACTIVE_GRACE_MS
+}
 
 /// Inspect the private spill-cache directory and report counts, size, and safety status.
 #[must_use]
 pub fn inspect_spill_cache() -> Value {
+    inspect_spill_cache_with_cached_config(None)
+}
+
+pub(crate) fn inspect_spill_cache_with_cached_config(
+    _cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
+) -> Value {
     let paths = config::resolve_spill_cache_paths();
     let raw_env = std::env::var("AGY_FAST_SPILL")
         .ok()
@@ -91,6 +209,12 @@ pub fn inspect_spill_cache() -> Value {
         chk
     };
 
+    let read_cfg_for_safe_dir = |dir: &Path| {
+        config::read_safe_cache_config_json(dir, false)
+            .ok()
+            .flatten()
+    };
+
     if let Some(ref raw) = raw_env {
         enabled = !matches!(
             raw.to_ascii_lowercase().as_str(),
@@ -102,7 +226,7 @@ pub fn inspect_spill_cache() -> Value {
         let primary_val = primary_check
             .safe_dir
             .as_deref()
-            .and_then(|d| config::read_safe_cache_config_json(d, false).ok().flatten())
+            .and_then(&read_cfg_for_safe_dir)
             .and_then(|c| c.get("spill").and_then(config::parse_spill_value));
         if let Some(val) = primary_val {
             enabled = val;
@@ -116,9 +240,7 @@ pub fn inspect_spill_cache() -> Value {
                 .as_ref()
                 .is_some_and(|pdir| to_compare_path(udir) == to_compare_path(pdir));
             if !same_real
-                && let Some(val) = config::read_safe_cache_config_json(udir, false)
-                    .ok()
-                    .flatten()
+                && let Some(val) = read_cfg_for_safe_dir(udir)
                     .and_then(|c| c.get("spill").and_then(config::parse_spill_value))
             {
                 enabled = val;
@@ -128,6 +250,7 @@ pub fn inspect_spill_cache() -> Value {
     }
 
     let mut seen_staging = HashSet::new();
+    let mut cached_live_pids = LivePidCache::Unloaded;
     for dir in [&updater_check.safe_dir, &primary_check.safe_dir]
         .into_iter()
         .flatten()
@@ -138,8 +261,17 @@ pub fn inspect_spill_cache() -> Value {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten().take(SPILL_SCAN_MAX_ENTRIES) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if STAGING_DIR_RE.as_ref().is_some_and(|re| re.is_match(&name))
-                    && let Some(st) = lstat_safe(&dir.join(&name))
+                let Some(caps) = STAGING_DIR_RE.as_ref().and_then(|re| re.captures(&name)) else {
+                    continue;
+                };
+                let pid = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok());
+                let created_ms = caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok());
+                if let (Some(pid), Some(created_ms)) = (pid, created_ms)
+                    && staging_dir_is_active(pid, created_ms, &mut cached_live_pids)
+                {
+                    continue;
+                }
+                if let Some(st) = lstat_safe(&dir.join(&name))
                     && is_safe_owned_entry(&st, "dir")
                 {
                     orphaned_staging += 1;

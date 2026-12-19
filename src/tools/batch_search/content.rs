@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -11,11 +11,12 @@ use regex::{Regex, RegexBuilder};
 use tokio::task::JoinSet;
 
 use crate::utils::fs_utils::{
-    DEFAULT_IGNORE_DIR_LIST, DecodeTextBufferOptions, TextFileEncoding, WalkOptions,
-    decode_text_buffer, glob_to_regex, is_likely_binary, relative_path, resolve_path,
-    to_posix_path, walk_files_sync,
+    DEFAULT_IGNORE_DIR_LIST, DecodeTextBufferOptions, DecodedTextBuffer, TextFileEncoding,
+    WalkOptions, decode_text_buffer, glob_to_regex, is_likely_binary, read_regular_file_bounded,
+    relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
+use crate::utils::workspace_cache::get_or_build_content_file_index_sync;
 
 use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
 
@@ -78,7 +79,7 @@ static GLOB_DOT_SLASH_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(^|[,{])(?:\./)+").ok());
 
 static REGEX_UNSAFE_WHOLE_FILE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\(\?<?[=!]|\(\?[a-z]*-[a-z]*m").ok());
+    LazyLock::new(|| Regex::new(r"\(\?<?[=!]|\(\?[A-Za-z]*-[A-Za-z]*m|\\[Az]").ok());
 
 #[derive(Debug, Clone)]
 pub struct SearchLine {
@@ -543,14 +544,34 @@ fn glob_targets_sourcemaps(glob: &str) -> bool {
 }
 
 pub(crate) fn glob_targets_dir(glob: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
     let replaced = glob.replace('\\', "/");
     let normalized = GLOB_DOT_SLASH_RE.as_ref().map_or_else(
         || replaced.clone(),
         |re| re.replace_all(&replaced, "$1").into_owned(),
     );
-    let escaped = regex::escape(dir);
-    let pat = format!(r"(?:^|[/,{{]){escaped}(?:$|[/}},])");
-    Regex::new(&pat).is_ok_and(|re| re.is_match(&normalized))
+    // Segment match equivalent to `(?:^|[/,{])dir(?:$|[/},])` without compiling a regex per directory.
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = normalized.get(search_from..).and_then(|s| s.find(dir)) {
+        let idx = search_from.saturating_add(rel_idx);
+        let before = normalized.get(..idx).and_then(|s| s.chars().next_back());
+        let after = normalized
+            .get(idx.saturating_add(dir.len())..)
+            .and_then(|s| s.chars().next());
+        let before_ok = before.is_none_or(|c| matches!(c, '/' | ',' | '{'));
+        let after_ok = after.is_none_or(|c| matches!(c, '/' | '}' | ','));
+        if before_ok && after_ok {
+            return true;
+        }
+        let advance = normalized
+            .get(idx..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        search_from = idx.saturating_add(advance);
+    }
+    false
 }
 
 pub(crate) fn resolve_noise_exclude_flags(
@@ -592,26 +613,36 @@ pub(crate) fn is_noise_excluded_basename(basename: &str, flags: NoiseExcludeFlag
     false
 }
 
-fn split_lines_like_js(content: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut start = 0usize;
+/// Zero-allocation borrowed line iterator matching `split_lines_like_js`:
+/// strips `\r` only immediately before `\n` and drops only a trailing empty slice after a final `\n`.
+fn iter_lines_like_js(content: &str) -> impl Iterator<Item = &str> {
     let bytes = content.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            let end = if i > start && bytes.get(i - 1).copied() == Some(b'\r') {
-                i - 1
-            } else {
-                i
-            };
-            lines.push(content.get(start..end).unwrap_or("").to_string());
-            start = i + 1;
+    let mut start = 0usize;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-    }
-    lines.push(content.get(start..).unwrap_or("").to_string());
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+        if let Some(rel_nl) = memchr::memchr(b'\n', bytes.get(start..).unwrap_or(&[])) {
+            let nl = start + rel_nl;
+            let end = if nl > start && bytes.get(nl - 1).copied() == Some(b'\r') {
+                nl - 1
+            } else {
+                nl
+            };
+            let line = content.get(start..end).unwrap_or("");
+            start = nl + 1;
+            Some(line)
+        } else {
+            done = true;
+            let tail = content.get(start..).unwrap_or("");
+            if tail.is_empty() { None } else { Some(tail) }
+        }
+    })
+}
+
+fn split_lines_like_js(content: &str) -> Vec<String> {
+    iter_lines_like_js(content).map(str::to_string).collect()
 }
 
 fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
@@ -804,65 +835,160 @@ struct ScanPlan {
     regex: Regex,
     whole_file_regex: Option<Regex>,
     regex_has_dollar: bool,
-    literal_bytes: Option<Vec<u8>>,
+    literal_finder: Option<memmem::Finder<'static>>,
+    can_raw_fmatch_fast_path: bool,
     pattern_is_ascii: bool,
     can_text_ci_precheck: bool,
     multiline: bool,
     output_mode: OutputMode,
-    max_results: usize,
     per_file_cap: usize,
 }
 
-fn scan_single_file(
+fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan, String> {
+    let case_sensitive = query.case_sensitive != Some(false);
+    let multiline = query.multiline == Some(true);
+    let (regex, compiled_source) =
+        compile_search_regex(query.query_type, &query.pattern, case_sensitive, multiline)?;
+
+    let can_buf_precheck = query.query_type == SearchQueryType::Text
+        && case_sensitive
+        && !multiline
+        && !query.pattern.is_empty()
+        && !query.pattern.contains('\u{FFFD}');
+    let literal_finder =
+        can_buf_precheck.then(|| memmem::Finder::new(query.pattern.as_bytes()).into_owned());
+    // Raw-byte FilesWithMatches fast path is only sound when a raw match guarantees a single-line
+    // decoded match (no CR/LF crossing line boundaries and no BOM stripped during UTF-8 decoding).
+    let can_raw_fmatch_fast_path =
+        literal_finder.is_some() && !query.pattern.contains(['\n', '\r', '\u{FEFF}']);
+    let pattern_is_ascii = query.pattern.is_ascii();
+    let can_text_ci_precheck = query.query_type == SearchQueryType::Text
+        && !case_sensitive
+        && !multiline
+        && !query.pattern.is_empty();
+    let regex_has_dollar =
+        query.query_type == SearchQueryType::Regex && query.pattern.contains('$');
+    let regex_unsafe = query.query_type == SearchQueryType::Regex
+        && REGEX_UNSAFE_WHOLE_FILE_RE
+            .as_ref()
+            .is_some_and(|re| re.is_match(&query.pattern));
+    let whole_file_regex =
+        if query.query_type == SearchQueryType::Regex && !multiline && !regex_unsafe {
+            RegexBuilder::new(&compiled_source)
+                .case_insensitive(!case_sensitive)
+                .multi_line(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+
+    Ok(ScanPlan {
+        regex,
+        whole_file_regex,
+        regex_has_dollar,
+        literal_finder,
+        can_raw_fmatch_fast_path,
+        pattern_is_ascii,
+        can_text_ci_precheck,
+        multiline,
+        output_mode: query.output_mode,
+        per_file_cap,
+    })
+}
+
+fn read_scannable_file_bytes(abs_file: &Path) -> Result<Option<Vec<u8>>, bool> {
+    match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
+        Ok(buf) => {
+            if is_likely_binary(&buf) {
+                Ok(None)
+            } else {
+                Ok(Some(buf))
+            }
+        }
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => Ok(None),
+            std::io::ErrorKind::PermissionDenied => Err(true),
+            _ => Err(false),
+        },
+    }
+}
+
+enum LazyDecodedBuffer {
+    Unloaded,
+    Failed,
+    Decoded(DecodedTextBuffer),
+}
+
+impl LazyDecodedBuffer {
+    fn get_or_decode(&mut self, abs_file: &Path, buf: &[u8]) -> Option<&DecodedTextBuffer> {
+        if matches!(self, Self::Unloaded) {
+            let label = abs_file.display().to_string();
+            *self = match decode_text_buffer(
+                buf,
+                &DecodeTextBufferOptions {
+                    decode_utf16: false,
+                    allow_legacy_encoding: true,
+                    file_path: Some(&label),
+                },
+            ) {
+                Ok(decoded) => Self::Decoded(decoded),
+                Err(_) => Self::Failed,
+            };
+        }
+        match self {
+            Self::Decoded(d) => Some(d),
+            Self::Unloaded | Self::Failed => None,
+        }
+    }
+}
+
+fn scan_file_bytes(
     abs_file: &Path,
     rel_file: String,
+    buf: &[u8],
+    decoded_slot: &mut LazyDecodedBuffer,
     plan: &ScanPlan,
-) -> Result<Option<ScannedFile>, bool> {
-    let meta = match std::fs::metadata(abs_file) {
-        Ok(m) => m,
-        Err(err) => {
-            return Err(err.kind() == std::io::ErrorKind::PermissionDenied);
-        }
-    };
-    if meta.len() > MAX_CONTENT_FILE_BYTES {
-        return Ok(None);
-    }
-    let buf = match std::fs::read(abs_file) {
-        Ok(b) => b,
-        Err(err) => {
-            return Err(err.kind() == std::io::ErrorKind::PermissionDenied);
-        }
-    };
-    if is_likely_binary(&buf) {
-        return Ok(None);
-    }
-    if let Some(needle) = &plan.literal_bytes
-        && memmem::find(&buf, needle).is_none()
-        && (plan.pattern_is_ascii || std::str::from_utf8(&buf).is_ok())
+) -> Option<ScannedFile> {
+    if let Some(ref finder) = plan.literal_finder
+        && finder.find(buf).is_none()
+        && (plan.pattern_is_ascii || std::str::from_utf8(buf).is_ok())
     {
-        return Ok(None);
+        return None;
     }
 
-    let label = abs_file.display().to_string();
-    let Ok(decoded) = decode_text_buffer(
-        &buf,
-        &DecodeTextBufferOptions {
-            decode_utf16: false,
-            allow_legacy_encoding: true,
-            file_path: Some(&label),
-        },
-    ) else {
-        return Ok(None);
-    };
+    // Ultra-fast path for FilesWithMatches + safe single-line literal text:
+    // if UTF-8 is valid (no GB18030 needed) and the needle is already present in `buf`,
+    // we do not need to copy/decode or split lines at all.
+    if plan.output_mode == OutputMode::FilesWithMatches
+        && !plan.multiline
+        && plan.can_raw_fmatch_fast_path
+        && std::str::from_utf8(buf).is_ok()
+    {
+        return Some(ScannedFile {
+            rel_file,
+            lines: Vec::new(),
+            matched_lines: vec![MatchedLineInfo {
+                line_index: 0,
+                match_start: Some(0),
+                match_end: Some(0),
+            }],
+            count: 1,
+            file_truncated: false,
+            encoding: TextFileEncoding::Utf8,
+        });
+    }
+
+    let decoded = decoded_slot.get_or_decode(abs_file, buf)?;
     let content = &decoded.content;
     if plan.can_text_ci_precheck && !plan.regex.is_match(content) {
-        return Ok(None);
+        return None;
     }
     if let Some(wfr) = &plan.whole_file_regex
-        && (!plan.regex_has_dollar || memchr::memchr(b'\r', &buf).is_none())
+        && (!plan.regex_has_dollar || memchr::memchr(b'\r', buf).is_none())
         && !wfr.is_match(content)
     {
-        return Ok(None);
+        return None;
     }
 
     let summary = matches!(
@@ -882,62 +1008,90 @@ fn scan_single_file(
             }
         }
     } else if plan.multiline {
-        matched_lines = multiline_match_lines(content, &plan.regex, plan.max_results + 1);
+        let cap = plan.per_file_cap.max(1);
+        matched_lines = multiline_match_lines(content, &plan.regex, cap.saturating_add(1));
+        if matched_lines.len() > cap {
+            matched_lines.truncate(cap);
+            file_truncated = true;
+        }
         count = matched_lines.len();
         if count > 0 {
             lines = split_lines_like_js(content);
         }
-    } else {
-        lines = split_lines_like_js(content);
-        let finder = plan.literal_bytes.as_deref().map(memmem::Finder::new);
-        for (idx, line) in lines.iter().enumerate() {
-            let hit: Option<(usize, usize)> = if let Some(ref f) = finder {
-                f.find(line.as_bytes()).map(|start| {
-                    let end = start + f.needle().len();
-                    (start, end)
-                })
-            } else if summary {
-                plan.regex.is_match(line).then_some((0, 0))
+    } else if summary {
+        // Zero-allocation line scan over `&str` slices matching `split_lines_like_js` exactly.
+        for line in iter_lines_like_js(content) {
+            let matched = if let Some(ref f) = plan.literal_finder {
+                f.find(line.as_bytes()).is_some()
             } else {
-                plan.regex.find(line).map(|m| (m.start(), m.end()))
+                plan.regex.is_match(line)
             };
-            if let Some((start_b, end_b)) = hit {
-                if !summary && matched_lines.len() >= plan.per_file_cap {
-                    file_truncated = true;
-                    break;
-                }
-                let (ms, me) = if summary {
-                    (Some(0), Some(0))
-                } else {
-                    (
-                        Some(utf16_len(line.get(..start_b).unwrap_or(""))),
-                        Some(utf16_len(line.get(..end_b).unwrap_or(""))),
-                    )
-                };
-                matched_lines.push(MatchedLineInfo {
-                    line_index: idx,
-                    match_start: ms,
-                    match_end: me,
-                });
+            if matched {
+                count += 1;
                 if plan.output_mode == OutputMode::FilesWithMatches {
                     break;
                 }
             }
         }
+    } else {
+        for (idx, line) in iter_lines_like_js(content).enumerate() {
+            let hit: Option<(usize, usize)> = if let Some(ref f) = plan.literal_finder {
+                f.find(line.as_bytes()).map(|start| {
+                    let end = start + f.needle().len();
+                    (start, end)
+                })
+            } else {
+                plan.regex.find(line).map(|m| (m.start(), m.end()))
+            };
+            if let Some((start_b, end_b)) = hit {
+                if matched_lines.len() >= plan.per_file_cap {
+                    file_truncated = true;
+                    break;
+                }
+                let ms = Some(utf16_len(line.get(..start_b).unwrap_or("")));
+                let me = Some(utf16_len(line.get(..end_b).unwrap_or("")));
+                matched_lines.push(MatchedLineInfo {
+                    line_index: idx,
+                    match_start: ms,
+                    match_end: me,
+                });
+            }
+        }
         count = matched_lines.len();
+        if count > 0 {
+            lines = split_lines_like_js(content);
+        }
     }
 
     if count == 0 {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(ScannedFile {
+    Some(ScannedFile {
         rel_file,
         lines: if summary { Vec::new() } else { lines },
         matched_lines,
         count,
         file_truncated,
         encoding: decoded.encoding,
-    }))
+    })
+}
+
+fn scan_single_file(
+    abs_file: &Path,
+    rel_file: String,
+    plan: &ScanPlan,
+) -> Result<Option<ScannedFile>, bool> {
+    let Some(buf) = read_scannable_file_bytes(abs_file)? else {
+        return Ok(None);
+    };
+    let mut decoded_slot = LazyDecodedBuffer::Unloaded;
+    Ok(scan_file_bytes(
+        abs_file,
+        rel_file,
+        &buf,
+        &mut decoded_slot,
+        plan,
+    ))
 }
 
 pub(crate) async fn run_content_search_in_process(
@@ -948,11 +1102,6 @@ pub(crate) async fn run_content_search_in_process(
 ) -> Result<ContentSearchResult, String> {
     let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
     let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
-    let case_sensitive = query.case_sensitive != Some(false);
-    let multiline = query.multiline == Some(true);
-    let (regex, compiled_source) =
-        compile_search_regex(query.query_type, &query.pattern, case_sensitive, multiline)?;
-
     let summary = matches!(
         query.output_mode,
         OutputMode::Count | OutputMode::FilesWithMatches
@@ -1004,6 +1153,7 @@ pub(crate) async fn run_content_search_in_process(
     } else {
         max_results.min(50)
     };
+    let plan = Arc::new(build_scan_plan(query, per_file_cap)?);
 
     let mut discovery_truncated = false;
     let mut discovery_budget_exceeded = false;
@@ -1056,6 +1206,8 @@ pub(crate) async fn run_content_search_in_process(
             String::new()
         };
         let has_positive_glob = positive_glob.is_some();
+        let has_narrowing_filter = query.file_type.is_some() || query.glob.is_some();
+        let can_use_index_cache = !has_positive_glob && ignore_dirs.is_none();
         let root_owned = search_root.to_path_buf();
         let cwd_owned = base_cwd.to_path_buf();
         let dir_cache = budget.dir_cache.clone();
@@ -1071,6 +1223,23 @@ pub(crate) async fn run_content_search_in_process(
                     gmf(&format!("{glob_prefix}{rel_posix}"), false)
                 }
             };
+            if can_use_index_cache {
+                let mut res = get_or_build_content_file_index_sync(
+                    &root_owned,
+                    include_hidden,
+                    true,
+                    &cwd_owned,
+                    8000,
+                    max_dirs,
+                    walk_remaining_ms,
+                    dir_cache.as_deref(),
+                    ignore_cache.as_deref(),
+                );
+                if !(res.truncated && has_narrowing_filter) {
+                    res.files.retain(|rel| filter(rel));
+                    return res;
+                }
+            }
             walk_files_sync(
                 &root_owned,
                 &WalkOptions {
@@ -1119,47 +1288,6 @@ pub(crate) async fn run_content_search_in_process(
         list.sort_by(|a, b| cmp_utf16(&a.1, &b.1));
         list
     };
-
-    let can_buf_precheck = query.query_type == SearchQueryType::Text
-        && case_sensitive
-        && !multiline
-        && !query.pattern.is_empty()
-        && !query.pattern.contains('\u{FFFD}');
-    let literal_bytes = can_buf_precheck.then(|| query.pattern.as_bytes().to_vec());
-    let pattern_is_ascii = query.pattern.is_ascii();
-    let can_text_ci_precheck = query.query_type == SearchQueryType::Text
-        && !case_sensitive
-        && !multiline
-        && !query.pattern.is_empty();
-    let regex_has_dollar =
-        query.query_type == SearchQueryType::Regex && query.pattern.contains('$');
-    let regex_unsafe = query.query_type == SearchQueryType::Regex
-        && REGEX_UNSAFE_WHOLE_FILE_RE
-            .as_ref()
-            .is_some_and(|re| re.is_match(&query.pattern));
-    let whole_file_regex =
-        if query.query_type == SearchQueryType::Regex && !multiline && !regex_unsafe {
-            RegexBuilder::new(&compiled_source)
-                .case_insensitive(!case_sensitive)
-                .multi_line(true)
-                .build()
-                .ok()
-        } else {
-            None
-        };
-
-    let plan = Arc::new(ScanPlan {
-        regex,
-        whole_file_regex,
-        regex_has_dollar,
-        literal_bytes,
-        pattern_is_ascii,
-        can_text_ci_precheck,
-        multiline,
-        output_mode: query.output_mode,
-        max_results,
-        per_file_cap,
-    });
 
     let mut files: Vec<FileMatches> = Vec::new();
     let mut total_matches = 0usize;
@@ -1230,8 +1358,13 @@ pub(crate) async fn run_content_search_in_process(
                 break;
             }
         };
-        let (chunk_idx, this_chunk_timed_out, batch_results) =
-            joined.map_err(|e| format!("content scan batch failed: {e}"))?;
+        let (chunk_idx, this_chunk_timed_out, batch_results) = match joined {
+            Ok(value) => value,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                return Err(format!("content scan batch failed: {e}"));
+            }
+        };
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
 
         while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
@@ -1333,4 +1466,524 @@ pub(crate) async fn run_content_search_in_process(
         budget_exceeded: discovery_budget_exceeded || scan_timed_out,
         permission_denied: permission_denied_count > 0,
     })
+}
+
+struct FusedQuerySpec {
+    slot: usize,
+    max_results: usize,
+    context_lines: usize,
+    summary: bool,
+    matches_type: FileTypeMatcher,
+    noise_flags: NoiseExcludeFlags,
+    glob_regex: Option<Regex>,
+    glob_negated: bool,
+    raw_glob_has_slash: bool,
+    glob_prefix: String,
+    plan: ScanPlan,
+    stop_flag: AtomicBool,
+}
+
+impl FusedQuerySpec {
+    fn matches_file(&self, rel_from_root: &str) -> bool {
+        let candidate = if self.glob_prefix.is_empty() {
+            std::borrow::Cow::Borrowed(rel_from_root)
+        } else {
+            std::borrow::Cow::Owned(format!("{}{rel_from_root}", self.glob_prefix))
+        };
+        if !self.matches_type.matches_rel(&candidate) {
+            return false;
+        }
+        let base = candidate.rsplit('/').next().unwrap_or(&candidate);
+        if is_noise_excluded_basename(base, self.noise_flags) {
+            return false;
+        }
+        let Some(ref re) = self.glob_regex else {
+            return true;
+        };
+        let mut matched = re.is_match(&candidate);
+        if !matched && !self.raw_glob_has_slash {
+            matched = re.is_match(base);
+        }
+        if self.glob_negated { !matched } else { matched }
+    }
+}
+
+struct FusedCollector {
+    files: Vec<FileMatches>,
+    total_matches: usize,
+    truncated: bool,
+    any_file_truncated: bool,
+    cap_reached: bool,
+    permission_denied_count: usize,
+}
+
+impl FusedCollector {
+    const fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            total_matches: 0,
+            truncated: false,
+            any_file_truncated: false,
+            cap_reached: false,
+            permission_denied_count: 0,
+        }
+    }
+}
+
+type FusedFileEntry = (PathBuf, String, String);
+type FusedChunkHits = Vec<(usize, Result<ScannedFile, bool>)>;
+type FusedChunkOutput = (usize, bool, FusedChunkHits);
+
+/// Returns `true` when a directory-targeted `Text`/`Regex`/`Symbol` query can safely join a
+/// fused single-walk + single-read batch without changing gitignore-override semantics.
+pub(crate) fn is_fusable_directory_content_query(query: &SearchQuery) -> bool {
+    let has_positive_glob = query
+        .glob
+        .as_deref()
+        .is_some_and(|g| !g.is_empty() && !g.starts_with('!'));
+    !has_positive_glob
+}
+
+/// Runs multiple directory-targeted content queries sharing `(search_root, include_hidden)`
+/// using ONE shared file walk (`FILE_INDEX_CACHE`-backed) and ONE bounded read per file.
+pub(crate) async fn run_fused_content_searches_in_process(
+    queries: &[SearchQuery],
+    search_root: &Path,
+    base_cwd: &Path,
+    include_hidden: bool,
+    budget: &QueryBudgetContext,
+) -> Vec<Result<ContentSearchResult, String>> {
+    let q_count = queries.len();
+    let mut results: Vec<Option<Result<ContentSearchResult, String>>> =
+        (0..q_count).map(|_| None).collect();
+
+    let root_rel = to_posix_path(&relative_path(base_cwd, search_root));
+    let use_fast_prefix =
+        root_rel.is_empty() || (!root_rel.starts_with("..") && !Path::new(&root_rel).is_absolute());
+
+    let mut specs: Vec<FusedQuerySpec> = Vec::with_capacity(q_count);
+    for (slot, query) in queries.iter().enumerate() {
+        let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
+        let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
+        let summary = matches!(
+            query.output_mode,
+            OutputMode::Count | OutputMode::FilesWithMatches
+        );
+        let per_file_cap = max_results.min(50);
+
+        let compiled = (|| -> Result<FusedQuerySpec, String> {
+            let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
+            let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
+            let glob_negated = query.glob.as_deref().is_some_and(|g| g.starts_with('!'));
+            let raw_glob = query
+                .glob
+                .as_deref()
+                .map(|g| g.strip_prefix('!').unwrap_or(g));
+            let glob_regex = match raw_glob {
+                Some(g) => Some(glob_to_regex(g)?),
+                None => None,
+            };
+            let positive_glob = if glob_negated { None } else { raw_glob };
+            let noise_flags = resolve_noise_exclude_flags(positive_glob, type_globs.as_deref());
+            let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+            let glob_prefix = if use_fast_prefix && !root_rel.is_empty() && raw_glob_has_slash {
+                format!("{root_rel}/")
+            } else {
+                String::new()
+            };
+            let plan = build_scan_plan(query, per_file_cap)?;
+            Ok(FusedQuerySpec {
+                slot,
+                max_results,
+                context_lines,
+                summary,
+                matches_type,
+                noise_flags,
+                glob_regex,
+                glob_negated,
+                raw_glob_has_slash,
+                glob_prefix,
+                plan,
+                stop_flag: AtomicBool::new(false),
+            })
+        })();
+
+        match compiled {
+            Ok(spec) => specs.push(spec),
+            Err(err) => {
+                if let Some(entry) = results.get_mut(slot) {
+                    *entry = Some(Err(err));
+                }
+            }
+        }
+    }
+
+    if specs.is_empty() {
+        return results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(String::from("fused content query missing result"))))
+            .collect();
+    }
+
+    let walk_remaining_ms = budget.effective_walk_timeout_ms();
+    if walk_remaining_ms == 0 {
+        for spec in &specs {
+            if let Some(entry) = results.get_mut(spec.slot) {
+                *entry = Some(Ok(ContentSearchResult {
+                    files: Vec::new(),
+                    total_matches: 0,
+                    truncated: true,
+                    budget_exceeded: true,
+                    permission_denied: false,
+                }));
+            }
+        }
+        return results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(String::from("fused content query missing result"))))
+            .collect();
+    }
+
+    let root_owned = search_root.to_path_buf();
+    let cwd_owned = base_cwd.to_path_buf();
+    let dir_cache = budget.dir_cache.clone();
+    let ignore_cache = budget.ignore_cache.clone();
+    let max_dirs = budget.walk_max_dirs;
+
+    let walked = match tokio::task::spawn_blocking(move || {
+        get_or_build_content_file_index_sync(
+            &root_owned,
+            include_hidden,
+            true,
+            &cwd_owned,
+            8000,
+            max_dirs,
+            walk_remaining_ms,
+            dir_cache.as_deref(),
+            ignore_cache.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            let msg = format!("content walk task failed: {e}");
+            for spec in &specs {
+                if let Some(entry) = results.get_mut(spec.slot) {
+                    *entry = Some(Err(msg.clone()));
+                }
+            }
+            return results
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(msg.clone())))
+                .collect();
+        }
+    };
+
+    let discovery_truncated = walked.truncated;
+    let discovery_budget_exceeded = walked.timed_out || walked.dirs_truncated;
+    let walk_perm_denied = walked.permission_denied_count;
+
+    // If the shared unfiltered walk hit the 8,000-file cap, queries with narrowing `fileType` or
+    // `glob` filters might have had their matching files crowded out by unrelated files.
+    // Re-run only those narrowed queries through the filtered walk path so recall is preserved.
+    let mut deferred_narrowed: Vec<usize> = Vec::new();
+    if discovery_truncated {
+        let mut kept_specs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let slot = spec.slot;
+            let has_narrowing = queries
+                .get(slot)
+                .is_some_and(|q| q.file_type.is_some() || q.glob.is_some());
+            if has_narrowing {
+                deferred_narrowed.push(slot);
+            } else {
+                kept_specs.push(spec);
+            }
+        }
+        specs = kept_specs;
+    }
+
+    for slot in deferred_narrowed {
+        if let Some(q) = queries.get(slot) {
+            let res = run_content_search_in_process(q, search_root, base_cwd, budget).await;
+            if let Some(entry) = results.get_mut(slot) {
+                *entry = Some(res);
+            }
+        }
+    }
+
+    if specs.is_empty() {
+        return results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(String::from("fused content query missing result"))))
+            .collect();
+    }
+
+    let mut target_files: Vec<FusedFileEntry> = walked
+        .files
+        .into_iter()
+        .map(|rel| {
+            let abs = search_root.join(&rel);
+            let display_rel = if use_fast_prefix {
+                if root_rel.is_empty() {
+                    rel.clone()
+                } else {
+                    format!("{root_rel}/{rel}")
+                }
+            } else {
+                relative_file(base_cwd, &abs)
+            };
+            (abs, rel, display_rel)
+        })
+        .collect();
+    target_files.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
+
+    let specs_arc = Arc::new(specs);
+    let active_queries = Arc::new(AtomicUsize::new(specs_arc.len()));
+    let global_stop = Arc::new(AtomicBool::new(false));
+    let call_deadline = budget.call_deadline;
+
+    let chunks: Vec<Vec<FusedFileEntry>> = target_files.chunks(32).map(<[_]>::to_vec).collect();
+    let total_chunks = chunks.len();
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(total_chunks.max(1));
+
+    let mut join_set: JoinSet<FusedChunkOutput> = JoinSet::new();
+    let mut chunks_iter = chunks.into_iter().enumerate();
+    let mut ready_chunks: BTreeMap<usize, (bool, FusedChunkHits)> = BTreeMap::new();
+    let mut next_chunk_idx = 0usize;
+
+    let spawn_chunk = |js: &mut JoinSet<FusedChunkOutput>,
+                       idx: usize,
+                       batch: Vec<FusedFileEntry>| {
+        let specs_clone = Arc::clone(&specs_arc);
+        let active_clone = Arc::clone(&active_queries);
+        let stop_clone = Arc::clone(&global_stop);
+        js.spawn_blocking(move || {
+            let mut timed_out = false;
+            let mut hits: FusedChunkHits = Vec::new();
+            let mut wanted: Vec<usize> = Vec::with_capacity(specs_clone.len());
+            for (abs, rel_from_root, display_rel) in batch {
+                if stop_clone.load(Ordering::Relaxed) || active_clone.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                if Instant::now() >= call_deadline {
+                    timed_out = true;
+                    break;
+                }
+                wanted.clear();
+                for (si, spec) in specs_clone.iter().enumerate() {
+                    if !spec.stop_flag.load(Ordering::Relaxed) && spec.matches_file(&rel_from_root)
+                    {
+                        wanted.push(si);
+                    }
+                }
+                if wanted.is_empty() {
+                    continue;
+                }
+                let buf = match read_scannable_file_bytes(&abs) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(is_perm) => {
+                        if is_perm {
+                            for &si in &wanted {
+                                hits.push((si, Err(true)));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let mut decoded_slot = LazyDecodedBuffer::Unloaded;
+                for &si in &wanted {
+                    let Some(spec) = specs_clone.get(si) else {
+                        continue;
+                    };
+                    if spec.stop_flag.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Some(scanned) = scan_file_bytes(
+                        &abs,
+                        display_rel.clone(),
+                        &buf,
+                        &mut decoded_slot,
+                        &spec.plan,
+                    ) {
+                        hits.push((si, Ok(scanned)));
+                    }
+                }
+            }
+            (idx, timed_out, hits)
+        });
+    };
+
+    let mut collectors: Vec<FusedCollector> = (0..specs_arc.len())
+        .map(|_| FusedCollector::new())
+        .collect();
+    let mut chunk_timed_out = false;
+    let mut dispatch_timed_out = false;
+    let mut worker_error: Option<String> = None;
+
+    while !dispatch_timed_out && join_set.len() + ready_chunks.len() < workers {
+        let Some((idx, batch)) = chunks_iter.next() else {
+            break;
+        };
+        if Instant::now() >= call_deadline {
+            dispatch_timed_out = true;
+            global_stop.store(true, Ordering::Relaxed);
+            break;
+        }
+        spawn_chunk(&mut join_set, idx, batch);
+    }
+
+    let tokio_deadline = tokio::time::Instant::from_std(call_deadline);
+    'collect: while !join_set.is_empty() {
+        let joined = match tokio::time::timeout_at(tokio_deadline, join_set.join_next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => break,
+            Err(_) => {
+                dispatch_timed_out = true;
+                global_stop.store(true, Ordering::Relaxed);
+                join_set.abort_all();
+                break;
+            }
+        };
+        let (chunk_idx, this_chunk_timed_out, batch_hits) = match joined {
+            Ok(value) => value,
+            Err(e) => {
+                global_stop.store(true, Ordering::Relaxed);
+                join_set.abort_all();
+                worker_error = Some(format!("content scan batch failed: {e}"));
+                break;
+            }
+        };
+        ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_hits));
+
+        while let Some((timed_out, batch_hits)) = ready_chunks.remove(&next_chunk_idx) {
+            next_chunk_idx += 1;
+            for (si, item_res) in batch_hits {
+                let (Some(spec), Some(col)) = (specs_arc.get(si), collectors.get_mut(si)) else {
+                    continue;
+                };
+                if col.cap_reached {
+                    continue;
+                }
+                let item = match item_res {
+                    Ok(v) => v,
+                    Err(is_perm) => {
+                        if is_perm {
+                            col.permission_denied_count += 1;
+                        }
+                        continue;
+                    }
+                };
+                if spec.summary {
+                    if col.files.len() == spec.max_results {
+                        col.cap_reached = true;
+                        if !spec.stop_flag.swap(true, Ordering::Relaxed) {
+                            active_queries.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    col.files.push(FileMatches {
+                        file: item.rel_file,
+                        lines: Vec::new(),
+                        count: Some(item.count),
+                        encoding: if item.encoding == TextFileEncoding::Gb18030 {
+                            Some(item.encoding)
+                        } else {
+                            None
+                        },
+                    });
+                    continue;
+                }
+                if item.file_truncated {
+                    col.any_file_truncated = true;
+                }
+                if col.total_matches + item.matched_lines.len() > spec.max_results {
+                    let remaining = spec.max_results.saturating_sub(col.total_matches);
+                    if remaining > 0 {
+                        let kept = item.matched_lines.get(..remaining).unwrap_or(&[]);
+                        col.files.push(build_file_matches(
+                            item.rel_file,
+                            &item.lines,
+                            kept,
+                            spec.context_lines,
+                            item.encoding,
+                        ));
+                        col.total_matches += kept.len();
+                    }
+                    col.cap_reached = true;
+                    if !spec.stop_flag.swap(true, Ordering::Relaxed) {
+                        active_queries.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                col.total_matches += item.matched_lines.len();
+                col.files.push(build_file_matches(
+                    item.rel_file,
+                    &item.lines,
+                    &item.matched_lines,
+                    spec.context_lines,
+                    item.encoding,
+                ));
+            }
+            if active_queries.load(Ordering::Relaxed) == 0 {
+                global_stop.store(true, Ordering::Relaxed);
+                join_set.abort_all();
+                break 'collect;
+            }
+            if timed_out {
+                chunk_timed_out = true;
+                global_stop.store(true, Ordering::Relaxed);
+                join_set.abort_all();
+                break 'collect;
+            }
+        }
+
+        while !dispatch_timed_out
+            && !global_stop.load(Ordering::Relaxed)
+            && join_set.len() + ready_chunks.len() < workers
+        {
+            let Some((idx, batch)) = chunks_iter.next() else {
+                break;
+            };
+            if Instant::now() >= call_deadline {
+                dispatch_timed_out = true;
+                global_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            spawn_chunk(&mut join_set, idx, batch);
+        }
+    }
+
+    for (spec, mut col) in specs_arc.iter().zip(collectors) {
+        let out = if let Some(ref err_msg) = worker_error {
+            Err(err_msg.clone())
+        } else {
+            let mut scan_timed_out = false;
+            if col.cap_reached {
+                col.truncated = true;
+            } else if chunk_timed_out || dispatch_timed_out {
+                scan_timed_out = true;
+                col.truncated = true;
+            }
+            Ok(ContentSearchResult {
+                files: col.files,
+                total_matches: col.total_matches,
+                truncated: col.truncated || col.any_file_truncated || discovery_truncated,
+                budget_exceeded: discovery_budget_exceeded || scan_timed_out,
+                permission_denied: (col.permission_denied_count + walk_perm_denied) > 0,
+            })
+        };
+        if let Some(entry) = results.get_mut(spec.slot) {
+            *entry = Some(out);
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(String::from("fused content query missing result"))))
+        .collect()
 }

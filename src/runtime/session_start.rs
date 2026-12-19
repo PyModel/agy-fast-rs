@@ -1,6 +1,7 @@
 //! Port of `src/session-start.ts` — `SessionStart` hook entrypoint.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -32,6 +33,12 @@ const MAX_STDIN_BYTES: usize = 256 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 1500;
 const DEFAULT_STDIN_TIMEOUT_MS: u64 = 1500;
 
+static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_stdin_read_timed_out() -> bool {
+    STDIN_READ_TIMED_OUT.swap(false, Ordering::AcqRel)
+}
+
 fn ends_with_close_brace(buf: &[u8]) -> bool {
     for &b in buf.iter().rev() {
         if matches!(b, 0x20 | 0x09 | 0x0a | 0x0d) {
@@ -42,16 +49,20 @@ fn ends_with_close_brace(buf: &[u8]) -> bool {
     false
 }
 
-fn has_complete_json_object(buf: &[u8]) -> bool {
+fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(buf);
     let trimmed = js_trim(&text);
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return false;
+        return None;
     }
-    matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(val @ Value::Object(_)) => Some(val),
+        _ => None,
+    }
 }
 
-async fn read_stdin_with_timeout(timeout_ms: u64) -> String {
+async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<Value> {
+    STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
     let mut stdin = tokio::io::stdin();
     let mut collected = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -64,6 +75,7 @@ async fn read_stdin_with_timeout(timeout_ms: u64) -> String {
         }
         let now = Instant::now();
         if now >= deadline {
+            STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
             break;
         }
         let wait = deadline.saturating_duration_since(now);
@@ -72,7 +84,11 @@ async fn read_stdin_with_timeout(timeout_ms: u64) -> String {
             break;
         };
         match tokio::time::timeout(wait, stdin.read(slice)).await {
-            Ok(Ok(0) | Err(_)) | Err(_) => break,
+            Ok(Ok(0) | Err(_)) => break,
+            Err(_) => {
+                STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+                break;
+            }
             Ok(Ok(n)) => {
                 let Some(got) = slice.get(..n) else {
                     break;
@@ -83,14 +99,21 @@ async fn read_stdin_with_timeout(timeout_ms: u64) -> String {
                 }
                 // Return immediately once a complete JSON object arrives instead of waiting
                 // the full timeout when a host keeps stdin open without EOF.
-                if ends_with_close_brace(got) && has_complete_json_object(&collected) {
-                    break;
+                if ends_with_close_brace(got)
+                    && let Some(parsed) = parse_complete_json_object(&collected)
+                {
+                    return Some(parsed);
                 }
             }
         }
     }
 
-    String::from_utf8_lossy(&collected).into_owned()
+    let raw_full = String::from_utf8_lossy(&collected);
+    let raw = js_trim(&raw_full);
+    if raw.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(raw).ok()
 }
 
 fn write_payload(payload: &str) {
@@ -110,24 +133,23 @@ fn pick_str_field(payload: &Value, primary: &str, alias: &str) -> Option<String>
 /// Run the `SessionStart` hook, printing a single JSON line to stdout and failing
 /// open with `{}` on any missing/invalid input or internal error.
 pub async fn run_session_start() -> u8 {
-    let raw_full = read_stdin_with_timeout(DEFAULT_STDIN_TIMEOUT_MS).await;
-    let raw = js_trim(&raw_full);
-    if raw.is_empty() {
-        write_payload("{}\n");
-        return 0;
-    }
+    let payload = read_stdin_payload_with_timeout(DEFAULT_STDIN_TIMEOUT_MS).await;
+    run_session_start_with_payload(payload.as_ref()).await
+}
 
-    let Ok(payload) = serde_json::from_str::<Value>(raw) else {
+async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
+    let Some(payload) = payload_opt else {
         write_payload("{}\n");
         return 0;
     };
 
     let plugin_dir = default_plugin_root();
-    let Some(workspace_dir) = resolve_session_workspace_dir(&payload, &plugin_dir, None) else {
+    let Some(workspace_dir) = resolve_session_workspace_dir(payload, &plugin_dir, None) else {
         write_payload("{}\n");
         return 0;
     };
 
+    let is_subagent = is_subagent_session(payload);
     let snapshot_opts = SnapshotOptions {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
@@ -135,33 +157,10 @@ pub async fn run_session_start() -> u8 {
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
-    let (snapshot_opt, oversized_rule_res) = tokio::join!(
-        build_workspace_snapshot_with_options(&workspace_dir, &snapshot_opts),
-        tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
-    );
-    let oversized_rule_files = oversized_rule_res.unwrap_or_default();
-
-    let Some(snapshot) = snapshot_opt.filter(|s| !s.is_empty()) else {
-        write_payload("{}\n");
-        return 0;
-    };
-
-    let is_subagent = is_subagent_session(&payload);
-    if !is_subagent {
-        let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
-            workspace_dir: workspace_dir.clone(),
-            plugin_dir: plugin_dir.clone(),
-            env: None,
-            force_enable: false,
-        })
-        .await;
-    }
-
-    let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
-
-    let update_notice: Option<String> = if is_subagent {
-        None
-    } else {
+    let updater_prep_fut = async {
+        if is_subagent {
+            return None;
+        }
         let updater_plugin_dir = plugin_dir.clone();
         tokio::task::spawn_blocking(move || {
             let env = current_env();
@@ -171,8 +170,6 @@ pub async fn run_session_start() -> u8 {
             }
             let current_version = read_installed_version(&updater_plugin_dir);
             let state = read_update_state(&env, Some(&updater_plugin_dir));
-            let notice =
-                consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env);
             let now = Timestamp::now();
             let now_ms = now.as_millisecond();
             let interval_ms = i64::try_from(settings.check_interval_ms).unwrap_or(i64::MAX);
@@ -188,24 +185,60 @@ pub async fn run_session_start() -> u8 {
                 );
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
-            notice
+            Some((updater_plugin_dir, env, current_version))
         })
         .await
         .ok()
         .flatten()
     };
 
-    let config_edits_format = read_saved_edits_format_sync(None);
+    let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res) = tokio::join!(
+        build_workspace_snapshot_with_options(&workspace_dir, &snapshot_opts),
+        tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
+        updater_prep_fut,
+        tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
+    );
+    let oversized_rule_files = oversized_rule_res.unwrap_or_default();
+    let config_edits_format = config_edits_res.ok().flatten();
+
+    let Some(snapshot) = snapshot_opt.filter(|s| !s.is_empty()) else {
+        write_payload("{}\n");
+        return 0;
+    };
+
+    let update_notice = if let Some((updater_plugin_dir, env, current_version)) = updater_prep {
+        tokio::task::spawn_blocking(move || {
+            consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    if !is_subagent {
+        let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+            workspace_dir: workspace_dir.clone(),
+            plugin_dir: plugin_dir.clone(),
+            env: None,
+            force_enable: false,
+        })
+        .await;
+    }
+
+    let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
+
     let host_compat = resolve_host_compat(&HostSignals {
         client_name: None,
         client_version: None,
-        transcript_path: pick_str_field(&payload, "transcriptPath", "transcript_path"),
+        transcript_path: pick_str_field(payload, "transcriptPath", "transcript_path"),
         artifact_directory_path: pick_str_field(
-            &payload,
+            payload,
             "artifactDirectoryPath",
             "artifact_directory_path",
         ),
-        model_name: pick_str_field(&payload, "modelName", "model_name"),
+        model_name: pick_str_field(payload, "modelName", "model_name"),
         env: None,
         config_edits_format: config_edits_format.map(|m| edits_format_mode_str(m).to_owned()),
     });

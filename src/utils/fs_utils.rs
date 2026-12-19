@@ -98,12 +98,12 @@ pub(crate) const HARDENED_GIT_CONFIG_ARGS: &[&str] = &[
     "grep.fallbackToNoIndex=false",
 ];
 
-/// Returns `true` when `meta` is owned by the current effective/real user on Unix.
+/// Returns `true` when `meta` is owned by the current effective user on Unix.
 pub(crate) fn is_owned_by_current_user(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        meta.uid() == rustix::process::getuid().as_raw()
+        meta.uid() == rustix::process::geteuid().as_raw()
     }
     #[cfg(not(unix))]
     {
@@ -179,6 +179,119 @@ pub(crate) fn read_regular_file_nofollow_bounded(
     Ok(buf)
 }
 
+/// Reads at most `max_bytes` from the start of a regular file without following symlinks.
+pub(crate) fn read_regular_file_nofollow_prefix(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(Error::from)?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            let smeta = std::fs::symlink_metadata(path)?;
+            if smeta.file_type().is_symlink() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to follow symlink",
+                ));
+            }
+            std::fs::File::open(path)?
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Reads a regular file (following symlinks) with a single non-blocking open (`O_NONBLOCK | O_CLOEXEC`
+/// on Unix) and a hard byte cap via `fstat` + `Read::take(max_bytes + 1)`.
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(Error::from)?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+
+    let cap_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn verify_and_chmod_dir_0700(path: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::ACCESS) => {
+            // Heal a user-owned non-symlink directory missing read permission (e.g., 0o300)
+            // then re-open with O_DIRECTORY | O_NOFOLLOW and verify ownership on the fd.
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() || !is_owned_by_current_user(&meta) {
+                return false;
+            }
+            if rustix::fs::chmod(path, Mode::RWXU).is_err() {
+                return false;
+            }
+            let Ok(reopened) = rustix::fs::open(path, flags, Mode::empty()) else {
+                return false;
+            };
+            reopened
+        }
+        Err(_) => return false,
+    };
+    let Ok(stat) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return false;
+    }
+    rustix::fs::fchmod(&fd, Mode::RWXU).is_ok()
+}
+
 /// Verifies existing `strict_ancestors` are non-symlink owned directories before creating
 /// missing components of `target_dir` step-wise with mode `0o700` on Unix. Fails closed on
 /// permission or symlink errors and returns the canonicalized directory path.
@@ -245,18 +358,19 @@ pub(crate) fn create_strict_dir_0700(
                         Err(_) => return None,
                     }
                 }
-                if !verify_real_dir_owned(&cur) {
-                    return None;
-                }
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    if inside_strict
-                        && std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))
-                            .is_err()
-                    {
+                    if inside_strict {
+                        if !verify_and_chmod_dir_0700(&cur) {
+                            return None;
+                        }
+                    } else if !verify_real_dir_owned(&cur) {
                         return None;
                     }
+                }
+                #[cfg(not(unix))]
+                if !verify_real_dir_owned(&cur) {
+                    return None;
                 }
                 inside_strict = true;
             }
@@ -264,15 +378,13 @@ pub(crate) fn create_strict_dir_0700(
         }
     }
 
-    if !verify_real_dir_owned(&target_norm) {
+    #[cfg(unix)]
+    if !verify_and_chmod_dir_0700(&target_norm) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&target_norm, std::fs::Permissions::from_mode(0o700)).is_err() {
-            return None;
-        }
+    #[cfg(not(unix))]
+    if !verify_real_dir_owned(&target_norm) {
+        return None;
     }
     std::fs::canonicalize(&target_norm)
         .ok()
@@ -348,8 +460,9 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     stack.pop();
                 }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                None | Some(Component::ParentDir) => {
+                Some(Component::RootDir) => {}
+                Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)) => {}
+                None | Some(Component::ParentDir | Component::Prefix(_)) => {
                     stack.push(Component::ParentDir);
                 }
                 Some(Component::CurDir) => {
@@ -631,6 +744,86 @@ pub fn decode_text_buffer(
     ))
 }
 
+fn decode_text_vec(
+    mut buf: Vec<u8>,
+    options: &DecodeTextBufferOptions<'_>,
+) -> Result<DecodedTextBuffer, String> {
+    let label = options.file_path.unwrap_or("<buffer>");
+    let utf16_bom = detect_utf16_bom(&buf);
+    if let Some(bom) = utf16_bom
+        && !options.decode_utf16
+    {
+        return Err(format!(
+            "UTF-16 encoded file is not supported (convert to UTF-8 first): {label} [{}]",
+            bom.label()
+        ));
+    }
+    if utf16_bom.is_none() && is_likely_binary(&buf) {
+        return Err(format!("Binary file cannot be read as text: {label}"));
+    }
+    if let Some(bom) = utf16_bom {
+        let content = decode_utf16_payload(buf.get(2..).unwrap_or(&[]), bom, label)?;
+        return Ok(DecodedTextBuffer {
+            content,
+            encoding: match bom {
+                Utf16Bom::Le => TextFileEncoding::Utf16Le,
+                Utf16Bom::Be => TextFileEncoding::Utf16Be,
+            },
+            has_bom: false,
+        });
+    }
+
+    let has_bom = has_utf8_bom(&buf);
+    if !has_bom {
+        match String::from_utf8(buf) {
+            Ok(content) => {
+                return Ok(DecodedTextBuffer {
+                    content,
+                    encoding: TextFileEncoding::Utf8,
+                    has_bom: false,
+                });
+            }
+            Err(err) => {
+                buf = err.into_bytes();
+            }
+        }
+    } else if std::str::from_utf8(buf.get(3..).unwrap_or(&[])).is_ok() {
+        buf.drain(..3);
+        if let Ok(content) = String::from_utf8(buf) {
+            return Ok(DecodedTextBuffer {
+                content,
+                encoding: TextFileEncoding::Utf8,
+                has_bom: true,
+            });
+        }
+        return Err(format!(
+            "File is not valid UTF-8 (convert to UTF-8 first): {label}"
+        ));
+    }
+
+    if !options.allow_legacy_encoding {
+        if try_decode_gb18030_buffer(&buf).is_some() {
+            return Err(format!(
+                "File is not valid UTF-8 (detected gb18030 / legacy encoding; convert to UTF-8 first): {label}"
+            ));
+        }
+        return Err(format!(
+            "File is not valid UTF-8 (convert to UTF-8 first): {label}"
+        ));
+    }
+
+    if let Some(decoded) = try_decode_gb18030_buffer(&buf) {
+        return Ok(DecodedTextBuffer {
+            content: decoded,
+            encoding: TextFileEncoding::Gb18030,
+            has_bom: false,
+        });
+    }
+    Err(format!(
+        "File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): {label}"
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileFingerprint {
     pub mtime_ms: u128,
@@ -649,15 +842,24 @@ fn system_time_ms(t: std::io::Result<SystemTime>) -> u128 {
 #[must_use]
 pub fn fingerprint_from_meta(meta: &std::fs::Metadata) -> FileFingerprint {
     #[cfg(unix)]
-    let (ino, dev) = {
+    let (ino, dev, ctime_ms) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.ino(), meta.dev())
+        let secs = meta.ctime();
+        let nsecs = meta.ctime_nsec();
+        let ms = if secs >= 0 {
+            let sec_ms = u128::try_from(secs).unwrap_or(0).saturating_mul(1000);
+            let nsec_ms = u128::try_from(nsecs.max(0)).unwrap_or(0) / 1_000_000;
+            sec_ms.saturating_add(nsec_ms)
+        } else {
+            0
+        };
+        (meta.ino(), meta.dev(), ms)
     };
     #[cfg(not(unix))]
-    let (ino, dev) = (0u64, 0u64);
+    let (ino, dev, ctime_ms) = (0u64, 0u64, system_time_ms(meta.created()));
     FileFingerprint {
         mtime_ms: system_time_ms(meta.modified()),
-        ctime_ms: system_time_ms(meta.created()),
+        ctime_ms,
         size: meta.len(),
         ino,
         dev,
@@ -683,8 +885,40 @@ pub(crate) fn read_text_file_sync(
     decode_utf16: bool,
     allow_legacy_encoding: bool,
 ) -> Result<TextFileContent, String> {
+    read_text_file_sync_with_options(
+        file_path,
+        max_bytes,
+        decode_utf16,
+        allow_legacy_encoding,
+        true,
+    )
+}
+
+pub(crate) fn read_text_file_sync_with_options(
+    file_path: &Path,
+    max_bytes: u64,
+    decode_utf16: bool,
+    allow_legacy_encoding: bool,
+    keep_raw_buffer: bool,
+) -> Result<TextFileContent, String> {
+    use std::io::Read;
+
     let label = file_path.display().to_string();
-    let meta = std::fs::metadata(file_path).map_err(|e| format!("{e}: {label}"))?;
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(file_path, flags, Mode::empty())
+                .map_err(|e| format!("{}: {label}", std::io::Error::from(e)))?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::File::open(file_path).map_err(|e| format!("{e}: {label}"))?
+        }
+    };
+    let meta = file.metadata().map_err(|e| format!("{e}: {label}"))?;
     if !meta.is_file() {
         return Err(format!("Not a regular file: {label}"));
     }
@@ -694,25 +928,39 @@ pub(crate) fn read_text_file_sync(
             meta.len()
         ));
     }
-    let buf = std::fs::read(file_path).map_err(|e| format!("{e}: {label}"))?;
-    let decoded = decode_text_buffer(
-        &buf,
-        &DecodeTextBufferOptions {
-            decode_utf16,
-            allow_legacy_encoding,
-            file_path: Some(&label),
-        },
-    )?;
+    let cap_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}: {label}"))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "File exceeds maximum size ({} bytes > {max_bytes} bytes): {label}",
+            buf.len()
+        ));
+    }
+    let read_size = u64::try_from(buf.len()).unwrap_or(meta.len());
+    let decode_opts = DecodeTextBufferOptions {
+        decode_utf16,
+        allow_legacy_encoding,
+        file_path: Some(&label),
+    };
+    let (decoded, raw_buffer) = if keep_raw_buffer {
+        let decoded = decode_text_buffer(&buf, &decode_opts)?;
+        (decoded, buf)
+    } else {
+        let decoded = decode_text_vec(buf, &decode_opts)?;
+        (decoded, Vec::new())
+    };
     let bytes = decoded.content.as_bytes();
     let mut crlf_count = 0usize;
     let mut lf_only_count = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            if i > 0 && bytes.get(i - 1).copied() == Some(b'\r') {
-                crlf_count += 1;
-            } else {
-                lf_only_count += 1;
-            }
+    for nl_idx in memchr::memchr_iter(b'\n', bytes) {
+        if nl_idx > 0 && bytes.get(nl_idx - 1).copied() == Some(b'\r') {
+            crlf_count += 1;
+        } else {
+            lf_only_count += 1;
         }
     }
     let eol = if crlf_count > lf_only_count {
@@ -734,9 +982,9 @@ pub(crate) fn read_text_file_sync(
         eol,
         mixed_eol,
         has_bom: decoded.has_bom,
-        size: meta.len(),
+        size: read_size,
         mode,
-        raw_buffer: buf,
+        raw_buffer,
         fingerprint: fingerprint_from_meta(&meta),
     })
 }
@@ -828,7 +1076,33 @@ fn collapse_stars(s: &str) -> String {
     out
 }
 
-fn compile_glob_body(normalized: &str) -> String {
+const MAX_GLOB_BRACE_DEPTH: usize = 16;
+
+fn escape_glob_char_class_inner(rest: &str) -> String {
+    let chars: Vec<char> = rest.chars().collect();
+    let mut out = String::with_capacity(rest.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '\\' | ']' | '[' | '&' | '~' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '-' => {
+                let at_edge = idx == 0 || idx + 1 == chars.len();
+                let repeated = (idx > 0 && chars.get(idx - 1) == Some(&'-'))
+                    || chars.get(idx + 1) == Some(&'-');
+                if at_edge || repeated {
+                    out.push('\\');
+                }
+                out.push('-');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn compile_glob_body(normalized: &str, depth: usize) -> Result<String, String> {
     let chars: Vec<char> = normalized.chars().collect();
     let mut re = String::new();
     let mut i = 0usize;
@@ -859,7 +1133,7 @@ fn compile_glob_body(normalized: &str) -> String {
                 } else {
                     (false, raw_inner.as_str())
                 };
-                let escaped = rest.replace('\\', "\\\\").replace(']', "\\]");
+                let escaped = escape_glob_char_class_inner(rest);
                 if negated {
                     // Rewrite TS `(?!/)[^{inner}]` without lookahead.
                     re.push_str("[^/");
@@ -877,15 +1151,19 @@ fn compile_glob_body(normalized: &str) -> String {
             }
         } else if ch == '{' {
             if let Some(close) = find_matching_brace(&chars, i) {
+                if depth >= MAX_GLOB_BRACE_DEPTH {
+                    return Err(format!(
+                        "Glob brace nesting exceeds maximum depth of {MAX_GLOB_BRACE_DEPTH}"
+                    ));
+                }
                 let inner: String = chars.get(i + 1..close).unwrap_or(&[]).iter().collect();
                 let parts = split_brace_alternatives(&inner);
-                let sub = parts
-                    .iter()
-                    .map(|p| compile_glob_body(&collapse_stars(p)))
-                    .collect::<Vec<_>>()
-                    .join("|");
+                let mut compiled = Vec::with_capacity(parts.len());
+                for part in &parts {
+                    compiled.push(compile_glob_body(&collapse_stars(part), depth + 1)?);
+                }
                 re.push_str("(?:");
-                re.push_str(&sub);
+                re.push_str(&compiled.join("|"));
                 re.push(')');
                 i = close + 1;
             } else {
@@ -901,14 +1179,16 @@ fn compile_glob_body(normalized: &str) -> String {
             i += 1;
         }
     }
-    re
+    Ok(re)
 }
 
 pub fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
     let trimmed = pattern.trim().replace('\\', "/");
     let no_dot = trimmed.strip_prefix("./").unwrap_or(&trimmed);
     let normalized = collapse_stars(no_dot);
-    let full = format!("^{}$", compile_glob_body(&normalized));
+    let body = compile_glob_body(&normalized, 0)
+        .map_err(|e| format!("Invalid glob pattern '{pattern}': {e}"))?;
+    let full = format!("^{body}$");
     Regex::new(&full).map_err(|e| format!("Invalid glob pattern '{pattern}': {e}"))
 }
 
@@ -920,10 +1200,18 @@ pub struct WalkDirEntry {
     pub is_symlink: bool,
 }
 
-#[derive(Debug, Default)]
+const DEFAULT_DIR_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug)]
 pub struct DirCache {
     inner: Mutex<HashMap<PathBuf, Option<Arc<[WalkDirEntry]>>>>,
     max_entries: usize,
+}
+
+impl Default for DirCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_DIR_CACHE_MAX_ENTRIES)
+    }
 }
 
 impl DirCache {
@@ -1276,4 +1564,35 @@ pub fn walk_files_sync(root_dir: &Path, opts: &WalkOptions<'_>) -> WalkResult {
     };
     state.visit(&resolved_root, "", 0, &initial_rules, initial_mode);
     state.result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_char_class_and_brace_depth_limits() {
+        let re = glob_to_regex("a[x[]b");
+        assert!(re.is_ok(), "expected a[x[]b to compile: {re:?}");
+        if let Ok(r) = re {
+            assert!(r.is_match("a[b"));
+            assert!(r.is_match("axb"));
+            assert!(!r.is_match("ab"));
+        }
+        assert!(glob_to_regex("a[a--z]b").is_ok());
+        assert!(glob_to_regex("a[a&&b]b").is_ok());
+        assert!(glob_to_regex("a[a~~b]b").is_ok());
+
+        let ok_nested = format!("{}x{}", "{".repeat(16), "}".repeat(16));
+        assert!(glob_to_regex(&ok_nested).is_ok());
+        let too_deep = format!("{}x{}", "{".repeat(17), "}".repeat(17));
+        assert!(glob_to_regex(&too_deep).is_err());
+    }
+
+    #[test]
+    fn dir_cache_default_accepts_entries() {
+        let cache = DirCache::default();
+        cache.insert(PathBuf::from("/tmp/a"), None);
+        assert!(cache.get(Path::new("/tmp/a")).is_some());
+    }
 }

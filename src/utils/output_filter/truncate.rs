@@ -310,17 +310,18 @@ pub fn fit_sections_to_budget<S: AsRef<str>>(
         TruncateMode::Head => truncate_with_notice,
     };
 
-    let joined = join_sections(sections, separator);
-    if utf16_len(&joined) <= max_chars {
-        return joined;
+    let sep_total = utf16_len(separator).saturating_mul(sections.len().saturating_sub(1));
+    let sizes: Vec<usize> = sections.iter().map(|s| utf16_len(s.as_ref())).collect();
+    let total_utf16 = sizes.iter().copied().fold(sep_total, usize::saturating_add);
+    if total_utf16 <= max_chars {
+        return join_sections(sections, separator);
     }
 
-    let sep_total = utf16_len(separator).saturating_mul(sections.len().saturating_sub(1));
     if sep_total >= max_chars {
+        let joined = join_sections(sections, separator);
         return truncate_char(&joined, max_chars);
     }
 
-    let sizes: Vec<usize> = sections.iter().map(|s| utf16_len(s.as_ref())).collect();
     let budgets = compute_water_fill_budgets(&sizes, max_chars - sep_total);
 
     let fitted_sections: Vec<String> = sections

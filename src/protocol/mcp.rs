@@ -4,6 +4,7 @@
 //! `Content-Length` / `Content-Type` LSP-style header framing, batch arrays,
 //! notifications, registration-ordered tool definitions, and lazy `roots/list`.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,8 +14,8 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, mpsc};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
 use crate::utils::utf16::js_trim;
 
@@ -34,7 +35,10 @@ const MAX_HEADER_BYTES: usize = 16_384;
 const READ_CHUNK_BYTES: usize = 16_384;
 const MAX_BATCH_SIZE: usize = 64;
 const MAX_CONCURRENT_TOOLS: usize = 16;
+const MAX_PENDING_TOOL_CALLS: usize = 128;
 const OUTGOING_CHANNEL_CAPACITY: usize = 256;
+const BUFFER_COMPACT_THRESHOLD: usize = 65_536;
+const BUFFER_SHRINK_THRESHOLD: usize = 256 * 1024;
 
 /// Optional MCP tool behavioral annotations (`tools/list`, MCP 2025-03-26+).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,6 +175,8 @@ struct ServerState {
     last_applied_roots_seq: u64,
     pending_roots: IndexMap<String, PendingRoots>,
     known_roots_ids: IndexMap<String, u64>,
+    tool_call_seq: u64,
+    active_tool_calls: HashMap<String, (u64, AbortHandle)>,
 }
 
 impl ServerState {
@@ -216,6 +222,7 @@ struct ServerInner {
     state: Mutex<ServerState>,
     roots_notify: Notify,
     tool_semaphore: Arc<Semaphore>,
+    pending_tool_semaphore: Arc<Semaphore>,
 }
 
 struct PendingToolCall {
@@ -225,6 +232,60 @@ struct PendingToolCall {
     wait_roots_seq: Option<u64>,
     progress_token: Option<Value>,
     use_content_length: bool,
+    _pending_permit: OwnedSemaphorePermit,
+}
+
+struct AbortOnDrop<T> {
+    handle: JoinHandle<T>,
+}
+
+impl<T> AbortOnDrop<T> {
+    const fn new(handle: JoinHandle<T>) -> Self {
+        Self { handle }
+    }
+
+    fn abort_handle(&self) -> AbortHandle {
+        self.handle.abort_handle()
+    }
+
+    async fn join(mut self) -> Result<T, JoinError> {
+        (&mut self.handle).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+struct ActiveCallGuard {
+    inner: Arc<ServerInner>,
+    key: Option<String>,
+    seq: u64,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.key {
+            let mut state = lock_state(&self.inner.state);
+            if state
+                .active_tool_calls
+                .get(key)
+                .is_some_and(|(s, _)| *s == self.seq)
+            {
+                state.active_tool_calls.remove(key);
+            }
+        }
+    }
+}
+
+fn request_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
 }
 
 enum PreparedDispatch {
@@ -314,6 +375,7 @@ impl McpStdioServer {
                 state: Mutex::new(ServerState::default()),
                 roots_notify: Notify::new(),
                 tool_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS)),
+                pending_tool_semaphore: Arc::new(Semaphore::new(MAX_PENDING_TOOL_CALLS)),
             }),
         }
     }
@@ -373,7 +435,7 @@ impl McpStdioServer {
         let inner = Arc::clone(&self.inner);
         {
             let read_fut = async move {
-                let mut buffer: Vec<u8> = Vec::new();
+                let mut buffer = FrameBuffer::default();
                 let mut framing = FramingState::default();
                 let mut chunk = vec![0u8; READ_CHUNK_BYTES];
                 let mut join_set: JoinSet<()> = JoinSet::new();
@@ -436,24 +498,26 @@ impl McpStdioServer {
             };
 
             let write_fut = async move {
+                use std::io::Write as _;
+                let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
                 while let Some(frame) = out_rx.recv().await {
+                    frame_buf.clear();
                     let Ok(serialized) = serde_json::to_string(&frame.payload) else {
                         continue;
                     };
-                    let write_res = if frame.use_content_length {
-                        let header = format!("Content-Length: {}\r\n\r\n", serialized.len());
-                        match output.write_all(header.as_bytes()).await {
-                            Ok(()) => output.write_all(serialized.as_bytes()).await,
-                            Err(err) => Err(err),
-                        }
+                    if frame.use_content_length {
+                        let _ = write!(frame_buf, "Content-Length: {}\r\n\r\n", serialized.len());
+                        frame_buf.extend_from_slice(serialized.as_bytes());
                     } else {
-                        match output.write_all(serialized.as_bytes()).await {
-                            Ok(()) => output.write_all(b"\n").await,
-                            Err(err) => Err(err),
-                        }
-                    };
-                    if write_res.is_err() || output.flush().await.is_err() {
+                        frame_buf.extend_from_slice(serialized.as_bytes());
+                        frame_buf.push(b'\n');
+                    }
+                    if output.write_all(&frame_buf).await.is_err() || output.flush().await.is_err()
+                    {
                         break;
+                    }
+                    if frame_buf.capacity() > BUFFER_SHRINK_THRESHOLD {
+                        frame_buf.shrink_to(READ_CHUNK_BYTES * 4);
                     }
                 }
                 out_rx.close();
@@ -475,6 +539,9 @@ impl McpStdioServer {
             state.stdin_ended = true;
             state.out_tx = None;
             state.settle_all_pending_roots();
+            for (_, (_, handle)) in state.active_tool_calls.drain() {
+                handle.abort();
+            }
         }
         self.inner.roots_notify.notify_waiters();
     }
@@ -493,6 +560,63 @@ fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     obj.insert("id".to_owned(), id);
     obj.insert("error".to_owned(), Value::Object(err));
     Value::Object(obj)
+}
+
+#[derive(Default)]
+struct FrameBuffer {
+    bytes: Vec<u8>,
+    offset: usize,
+    scan_pos: usize,
+}
+
+impl FrameBuffer {
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.get(self.offset..).unwrap_or(b"")
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset >= self.bytes.len()
+    }
+
+    fn extend_from_slice(&mut self, slice: &[u8]) {
+        self.bytes.extend_from_slice(slice);
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.offset = self.offset.saturating_add(n).min(self.bytes.len());
+        self.scan_pos = self.offset;
+        if self.offset >= self.bytes.len() {
+            self.clear();
+        } else if self.offset >= BUFFER_COMPACT_THRESHOLD && self.offset >= self.bytes.len() / 2 {
+            self.bytes.drain(..self.offset);
+            self.offset = 0;
+            self.scan_pos = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.offset = 0;
+        self.scan_pos = 0;
+        if self.bytes.capacity() > BUFFER_SHRINK_THRESHOLD {
+            self.bytes.shrink_to(READ_CHUNK_BYTES * 4);
+        }
+    }
+
+    fn find_newline_incremental(&mut self) -> Option<usize> {
+        let start = self.scan_pos.max(self.offset);
+        let tail = self.bytes.get(start..).unwrap_or(b"");
+        if let Some(rel) = memchr::memchr(b'\n', tail) {
+            Some((start - self.offset) + rel)
+        } else {
+            self.scan_pos = self.bytes.len();
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -576,7 +700,7 @@ fn parse_single_content_length(header_bytes: &[u8]) -> Result<usize, ContentLeng
 
 async fn drain_buffer(
     inner: &Arc<ServerInner>,
-    buffer: &mut Vec<u8>,
+    buffer: &mut FrameBuffer,
     framing: &mut FramingState,
     out_tx: &mpsc::Sender<OutgoingFrame>,
     join_set: &mut JoinSet<()>,
@@ -596,15 +720,15 @@ async fn drain_buffer(
 
         if framing.discarding_content_bytes > 0 {
             let drop_len = framing.discarding_content_bytes.min(buffer.len());
-            buffer.drain(..drop_len);
+            buffer.consume(drop_len);
             framing.discarding_content_bytes -= drop_len;
             continue;
         }
 
         if framing.discarding_oversized_line {
-            if let Some(nl_idx) = memchr::memchr(b'\n', buffer) {
+            if let Some(nl_idx) = memchr::memchr(b'\n', buffer.as_slice()) {
                 framing.discarding_oversized_line = false;
-                buffer.drain(..=nl_idx);
+                buffer.consume(nl_idx + 1);
                 continue;
             }
             buffer.clear();
@@ -612,26 +736,28 @@ async fn drain_buffer(
         }
 
         // Trim leading blank lines / CR / LF.
-        let mut offset = 0usize;
-        while matches!(buffer.get(offset), Some(b'\n' | b'\r')) {
-            offset += 1;
-        }
-        if offset > 0 {
-            buffer.drain(..offset);
+        let lead_skip = buffer
+            .as_slice()
+            .iter()
+            .take_while(|&&b| matches!(b, b'\n' | b'\r'))
+            .count();
+        if lead_skip > 0 {
+            buffer.consume(lead_skip);
             if buffer.is_empty() {
                 break;
             }
         }
 
         // Check for optional Content-Length / Content-Type LSP-style header framing.
-        let probe = buffer.get(..buffer.len().min(16)).unwrap_or(b"");
+        let data = buffer.as_slice();
+        let probe = data.get(..data.len().min(16)).unwrap_or(b"");
         if starts_with_ignore_ascii_case(probe, b"content-length:")
             || starts_with_ignore_ascii_case(probe, b"content-type:")
         {
-            let scan_len = buffer.len().min(MAX_HEADER_BYTES);
-            let header_scan = buffer.get(..scan_len).unwrap_or(b"");
+            let scan_len = data.len().min(MAX_HEADER_BYTES);
+            let header_scan = data.get(..scan_len).unwrap_or(b"");
             let Some((sep_idx, sep_len)) = find_header_separator(header_scan) else {
-                if buffer.len() >= MAX_HEADER_BYTES {
+                if data.len() >= MAX_HEADER_BYTES {
                     send_frame(
                         out_tx,
                         jsonrpc_error(Value::Null, -32600, "Invalid Request: header too large"),
@@ -644,7 +770,7 @@ async fn drain_buffer(
                 break;
             };
 
-            let header_bytes = buffer.get(..sep_idx).unwrap_or(b"");
+            let header_bytes = data.get(..sep_idx).unwrap_or(b"");
             let content_length = match parse_single_content_length(header_bytes) {
                 Ok(n) => n,
                 Err(ContentLengthError::Invalid) => {
@@ -691,7 +817,7 @@ async fn drain_buffer(
                     true,
                 )
                 .await;
-                buffer.drain(..body_start);
+                buffer.consume(body_start);
                 framing.discarding_content_bytes = content_length;
                 continue;
             }
@@ -711,24 +837,24 @@ async fn drain_buffer(
                 buffer.clear();
                 break;
             };
-            if buffer.len() < body_end {
+            if data.len() < body_end {
                 break;
             }
 
             let body_text =
-                String::from_utf8_lossy(buffer.get(body_start..body_end).unwrap_or(b""))
-                    .into_owned();
-            buffer.drain(..body_end);
+                String::from_utf8_lossy(data.get(body_start..body_end).unwrap_or(b"")).into_owned();
+            buffer.consume(body_end);
             dispatch_raw_json(inner, &body_text, true, out_tx, join_set).await;
             continue;
         }
 
-        // Standard MCP stdio newline-delimited JSON framing.
-        let Some(nl_idx) = memchr::memchr(b'\n', buffer) else {
-            let pending_len = if buffer.last() == Some(&b'\r') {
-                buffer.len().saturating_sub(1)
+        // Standard MCP stdio newline-delimited JSON framing (incremental scan cursor).
+        let Some(nl_idx) = buffer.find_newline_incremental() else {
+            let slice = buffer.as_slice();
+            let pending_len = if slice.last() == Some(&b'\r') {
+                slice.len().saturating_sub(1)
             } else {
-                buffer.len()
+                slice.len()
             };
             if pending_len > max_frame_bytes {
                 send_frame(
@@ -747,7 +873,8 @@ async fn drain_buffer(
             break;
         };
 
-        let line_len = if nl_idx > 0 && buffer.get(nl_idx - 1) == Some(&b'\r') {
+        let slice = buffer.as_slice();
+        let line_len = if nl_idx > 0 && slice.get(nl_idx - 1) == Some(&b'\r') {
             nl_idx - 1
         } else {
             nl_idx
@@ -763,12 +890,12 @@ async fn drain_buffer(
                 false,
             )
             .await;
-            buffer.drain(..=nl_idx);
+            buffer.consume(nl_idx + 1);
             continue;
         }
 
-        let line_raw = String::from_utf8_lossy(buffer.get(..nl_idx).unwrap_or(b"")).into_owned();
-        buffer.drain(..=nl_idx);
+        let line_raw = String::from_utf8_lossy(slice.get(..nl_idx).unwrap_or(b"")).into_owned();
+        buffer.consume(nl_idx + 1);
         let trimmed = js_trim(&line_raw);
         if !trimmed.is_empty() {
             dispatch_raw_json(inner, trimmed, false, out_tx, join_set).await;
@@ -778,7 +905,7 @@ async fn drain_buffer(
 
 async fn handle_input_closed(
     inner: &Arc<ServerInner>,
-    buffer: &mut Vec<u8>,
+    buffer: &mut FrameBuffer,
     framing: &mut FramingState,
     flush_trailing: bool,
     out_tx: &mpsc::Sender<OutgoingFrame>,
@@ -790,7 +917,7 @@ async fn handle_input_closed(
     framing.discarding_oversized_line = false;
     framing.discarding_content_bytes = 0;
     let remaining = if flush_trailing && !was_discarding && !buffer.is_empty() {
-        js_trim(&String::from_utf8_lossy(buffer)).to_owned()
+        js_trim(&String::from_utf8_lossy(buffer.as_slice())).to_owned()
     } else {
         String::new()
     };
@@ -815,6 +942,37 @@ async fn handle_input_closed(
     }
 }
 
+fn spawn_tracked_tool_call(
+    inner: &Arc<ServerInner>,
+    call: PendingToolCall,
+    out_tx: mpsc::Sender<OutgoingFrame>,
+) -> AbortOnDrop<Value> {
+    let key = request_id_key(&call.id);
+    let mut state = lock_state(&inner.state);
+    state.tool_call_seq = state.tool_call_seq.saturating_add(1);
+    let seq = state.tool_call_seq;
+    let task_inner = Arc::clone(inner);
+    let guard_key = key.clone();
+    let handle = tokio::spawn(async move {
+        let _active_guard = ActiveCallGuard {
+            inner: Arc::clone(&task_inner),
+            key: guard_key,
+            seq,
+        };
+        let Ok(_permit) = task_inner.tool_semaphore.acquire().await else {
+            return jsonrpc_error(call.id, -32603, "Internal error");
+        };
+        execute_tool_call(&task_inner, call, Some(&out_tx)).await
+    });
+    let abort_guard = AbortOnDrop::new(handle);
+    if let Some(k) = key {
+        state
+            .active_tool_calls
+            .insert(k, (seq, abort_guard.abort_handle()));
+    }
+    abort_guard
+}
+
 async fn dispatch_raw_json(
     inner: &Arc<ServerInner>,
     json_text: &str,
@@ -822,7 +980,8 @@ async fn dispatch_raw_json(
     out_tx: &mpsc::Sender<OutgoingFrame>,
     join_set: &mut JoinSet<()>,
 ) {
-    let Ok(parsed) = serde_json::from_str::<Value>(json_text) else {
+    let clean_json = json_text.strip_prefix('\u{feff}').unwrap_or(json_text);
+    let Ok(parsed) = serde_json::from_str::<Value>(clean_json) else {
         send_frame(
             out_tx,
             jsonrpc_error(Value::Null, -32700, "Parse error"),
@@ -891,41 +1050,30 @@ async fn dispatch_raw_json(
             let _ = out_tx.send(frame).await;
         }
 
-        let inner_clone = Arc::clone(inner);
-        let tx_clone = out_tx.clone();
-        join_set.spawn(async move {
-            let mut slots: Vec<Option<Value>> = Vec::with_capacity(prepared.len());
-            let mut pending_tasks: Vec<(usize, Value, JoinHandle<Value>)> = Vec::new();
-
-            for (idx, entry) in prepared.into_iter().enumerate() {
-                match entry {
-                    PreparedDispatch::Ready(resp) => slots.push(resp),
-                    PreparedDispatch::Pending(call) => {
-                        slots.push(None);
-                        let call_id = call.id.clone();
-                        let task_inner = Arc::clone(&inner_clone);
-                        let task_tx = tx_clone.clone();
-                        pending_tasks.push((
-                            idx,
-                            call_id,
-                            tokio::spawn(async move {
-                                let Ok(_permit) = task_inner.tool_semaphore.acquire().await else {
-                                    return jsonrpc_error(call.id, -32603, "Internal error");
-                                };
-                                execute_tool_call(&task_inner, call, Some(&task_tx)).await
-                            }),
-                        ));
-                    }
+        let mut slots: Vec<Option<Value>> = Vec::with_capacity(prepared.len());
+        let mut pending_tasks: Vec<(usize, Value, AbortOnDrop<Value>)> = Vec::new();
+        for (idx, entry) in prepared.into_iter().enumerate() {
+            match entry {
+                PreparedDispatch::Ready(resp) => slots.push(resp),
+                PreparedDispatch::Pending(call) => {
+                    slots.push(None);
+                    let call_id = call.id.clone();
+                    let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
+                    pending_tasks.push((idx, call_id, guard));
                 }
             }
+        }
 
-            for (idx, call_id, handle) in pending_tasks {
-                let resp = match handle.await {
-                    Ok(resp) => resp,
-                    Err(_) => jsonrpc_error(call_id, -32603, "Internal error"),
+        let tx_clone = out_tx.clone();
+        join_set.spawn(async move {
+            for (idx, call_id, guard) in pending_tasks {
+                let resp = match guard.join().await {
+                    Ok(resp) => Some(resp),
+                    Err(err) if err.is_cancelled() => None,
+                    Err(_) => Some(jsonrpc_error(call_id, -32603, "Internal error")),
                 };
                 if let Some(slot) = slots.get_mut(idx) {
-                    *slot = Some(resp);
+                    *slot = resp;
                 }
             }
 
@@ -951,22 +1099,21 @@ async fn dispatch_raw_json(
                 let _ = out_tx.send(frame).await;
             }
             let call_id = call.id.clone();
-            let inner_clone = Arc::clone(inner);
+            let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
             let tx_clone = out_tx.clone();
             join_set.spawn(async move {
-                let task_tx = tx_clone.clone();
-                let resp = match tokio::spawn(async move {
-                    let Ok(_permit) = inner_clone.tool_semaphore.acquire().await else {
-                        return jsonrpc_error(call.id, -32603, "Internal error");
-                    };
-                    execute_tool_call(&inner_clone, call, Some(&task_tx)).await
-                })
-                .await
-                {
-                    Ok(resp) => resp,
-                    Err(_) => jsonrpc_error(call_id, -32603, "Internal error"),
-                };
-                send_frame(&tx_clone, resp, use_content_length).await;
+                match guard.join().await {
+                    Ok(resp) => send_frame(&tx_clone, resp, use_content_length).await,
+                    Err(err) if err.is_cancelled() => {}
+                    Err(_) => {
+                        send_frame(
+                            &tx_clone,
+                            jsonrpc_error(call_id, -32603, "Internal error"),
+                            use_content_length,
+                        )
+                        .await;
+                    }
+                }
             });
         }
     }
@@ -1036,6 +1183,9 @@ fn prepare_message(
     }
 
     if method.is_empty() {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return PreparedDispatch::Ready(None);
+        }
         return PreparedDispatch::Ready(Some(jsonrpc_error(
             id,
             -32600,
@@ -1049,6 +1199,20 @@ fn prepare_message(
             let mut state = lock_state(&inner.state);
             if state.client_supports_roots {
                 state.roots_dirty = true;
+            }
+        } else if method == "notifications/cancelled" {
+            let cancel_id = obj
+                .get("params")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("requestId"));
+            if let Some(key) = cancel_id.and_then(request_id_key) {
+                let handle = {
+                    let mut state = lock_state(&inner.state);
+                    state.active_tool_calls.remove(&key).map(|(_, h)| h)
+                };
+                if let Some(h) = handle {
+                    h.abort();
+                }
             }
         }
         return PreparedDispatch::Ready(None);
@@ -1195,7 +1359,8 @@ fn prepare_tool_call(
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
         Some(Value::String(raw_str)) if js_trim(raw_str).starts_with('{') => {
-            match serde_json::from_str::<Value>(raw_str) {
+            let trimmed_str = js_trim(raw_str);
+            match serde_json::from_str::<Value>(trimmed_str) {
                 Ok(Value::Object(map)) => map,
                 Ok(_) => {
                     return PreparedDispatch::Ready(Some(jsonrpc_error(
@@ -1232,6 +1397,14 @@ fn prepare_tool_call(
                 ),
             )));
         }
+    };
+
+    let Ok(pending_permit) = Arc::clone(&inner.pending_tool_semaphore).try_acquire_owned() else {
+        return PreparedDispatch::Ready(Some(jsonrpc_error(
+            id,
+            -32000,
+            format!("Server busy: too many pending tool calls (limit {MAX_PENDING_TOOL_CALLS})"),
+        )));
     };
 
     let should_request = inner
@@ -1277,6 +1450,7 @@ fn prepare_tool_call(
         wait_roots_seq,
         progress_token,
         use_content_length,
+        _pending_permit: pending_permit,
     })
 }
 
@@ -1449,6 +1623,9 @@ fn file_url_to_path(uri: &str) -> Option<String> {
         return None;
     };
 
+    if authority.bytes().any(|b| b == 0) {
+        return None;
+    }
     let is_local = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
     #[cfg(not(windows))]
     if !is_local {
@@ -1460,11 +1637,14 @@ fn file_url_to_path(uri: &str) -> Option<String> {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = *bytes.get(i)?;
+        if b == 0 {
+            return None;
+        }
         if b == b'%' {
             let hi = decode_hex_nibble(*bytes.get(i + 1)?)?;
             let lo = decode_hex_nibble(*bytes.get(i + 2)?)?;
             let val = (hi << 4) | lo;
-            if val == b'/' {
+            if val == 0 || val == b'/' {
                 return None;
             }
             #[cfg(windows)]
@@ -1483,20 +1663,256 @@ fn file_url_to_path(uri: &str) -> Option<String> {
     #[cfg(windows)]
     {
         if !is_local {
+            if authority.is_empty()
+                || authority.bytes().any(|b| {
+                    b.is_ascii_control()
+                        || b.is_ascii_whitespace()
+                        || matches!(b, b'/' | b'\\' | b':' | b'%')
+                })
+            {
+                return None;
+            }
+            let share_rest = path.strip_prefix('/')?;
+            if share_rest.is_empty() || share_rest.starts_with(['/', '\\']) {
+                return None;
+            }
             return Some(format!("\\\\{authority}{}", path.replace('/', "\\")));
         }
         let pbytes = path.as_bytes();
-        let trimmed = if pbytes.len() >= 3
+        let trimmed = if pbytes.len() >= 4
             && pbytes.first() == Some(&b'/')
             && pbytes.get(1).is_some_and(u8::is_ascii_alphabetic)
             && pbytes.get(2) == Some(&b':')
+            && pbytes.get(3) == Some(&b'/')
         {
             path.get(1..).unwrap_or(&path)
         } else {
-            &path
+            return None;
         };
         Some(trimmed.replace('/', "\\"))
     }
     #[cfg(not(windows))]
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn file_url_to_path_rejects_nul_bytes() {
+        assert!(file_url_to_path("file:///tmp/a%00b").is_none());
+        assert!(file_url_to_path("file:///tmp/a\0b").is_none());
+        #[cfg(windows)]
+        assert!(file_url_to_path("file:///C:/tmp/normal").is_some());
+        #[cfg(not(windows))]
+        assert!(file_url_to_path("file:///tmp/normal").is_some());
+    }
+
+    #[tokio::test]
+    async fn content_length_framing_survives_prescribed_split_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+        struct ChunkedReader {
+            chunks: VecDeque<Vec<u8>>,
+        }
+
+        impl AsyncRead for ChunkedReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                if let Some(mut chunk) = this.chunks.pop_front() {
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        let rest = chunk.split_off(take);
+                        this.chunks.push_front(rest);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let server = McpStdioServer::new(McpServerOptions {
+            name: "split-reads".to_owned(),
+            version: "0.1.0".to_owned(),
+            ..McpServerOptions::default()
+        });
+        let requests = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"zap","version":"1"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        ];
+        let frames: Vec<Vec<u8>> = requests
+            .iter()
+            .map(|req| {
+                let body = req.to_string();
+                let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+                frame.extend_from_slice(body.as_bytes());
+                frame
+            })
+            .collect();
+        let first = frames.first().ok_or("missing first frame")?;
+        let second = frames.get(1).ok_or("missing second frame")?;
+        let first_header_end = first
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(first.len(), |pos| pos + 4);
+        let first_body_mid = first_header_end + (first.len().saturating_sub(first_header_end) / 2);
+        let second_header_end = second
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(second.len(), |pos| pos + 4);
+        let second_split = second_header_end.saturating_sub(2);
+        let second_body_prefix = (second_header_end + 3).min(second.len());
+        let chunks = vec![
+            first[..5.min(first.len())].to_vec(),
+            first[5.min(first.len())..first_header_end].to_vec(),
+            first[first_header_end..first_body_mid].to_vec(),
+            first[first_body_mid..].to_vec(),
+            second[..second_split].to_vec(),
+            second[second_split..second_body_prefix].to_vec(),
+            second[second_body_prefix..].to_vec(),
+        ];
+        let reader = ChunkedReader {
+            chunks: chunks.into_iter().filter(|c| !c.is_empty()).collect(),
+        };
+        let (out_tx, mut out_rx) = tokio::io::duplex(64 * 1024);
+        let listen = tokio::spawn(async move {
+            server.listen(reader, out_tx).await;
+        });
+        let mut output = Vec::new();
+        out_rx.read_to_end(&mut output).await?;
+        listen.await?;
+
+        let text = String::from_utf8(output)?;
+        let mut ids = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(header_end) = rest.find("\r\n\r\n") {
+            let header = rest.get(..header_end).unwrap_or("");
+            let len: usize = header
+                .strip_prefix("Content-Length:")
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            let body_start = header_end + 4;
+            let body = rest.get(body_start..body_start + len).unwrap_or("");
+            if let Ok(value) = serde_json::from_str::<Value>(body) {
+                ids.push(value.get("id").and_then(Value::as_i64));
+            }
+            rest = rest.get(body_start + len..).unwrap_or("");
+        }
+        assert_eq!(ids, vec![Some(1), Some(2)], "responses: {text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignores_late_responses_and_accepts_bom_arguments() {
+        let server = McpStdioServer::new(McpServerOptions {
+            name: "test".to_owned(),
+            version: "0.1.0".to_owned(),
+            ..McpServerOptions::default()
+        });
+        server.register_tool(
+            McpToolDefinitionProvider::Static(McpToolDefinition {
+                name: "echo".to_owned(),
+                description: "Echo".to_owned(),
+                input_schema: Map::new(),
+                annotations: None,
+                meta: None,
+            }),
+            Arc::new(|args| {
+                Box::pin(async move {
+                    Ok(McpToolResult {
+                        text: args
+                            .get("msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        is_error: false,
+                    })
+                })
+            }),
+        );
+
+        let late = json!({"jsonrpc": "2.0", "id": 99, "result": {"ok": true}});
+        assert!(
+            server
+                .handle_message(late, McpFraming::Ndjson)
+                .await
+                .is_none()
+        );
+
+        let bom_call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "echo", "arguments": "\u{feff}{\"msg\":\"hi\"}"}
+        });
+        let resp = server.handle_message(bom_call, McpFraming::Ndjson).await;
+        assert!(resp.is_some_and(|v| v.to_string().contains("hi")));
+    }
+
+    #[tokio::test]
+    async fn notifications_cancelled_aborts_in_flight_tool() {
+        let server = McpStdioServer::new(McpServerOptions {
+            name: "cancel-test".to_owned(),
+            version: "0.1.0".to_owned(),
+            ..McpServerOptions::default()
+        });
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_c = Arc::clone(&started);
+        let dropped_c = Arc::clone(&dropped);
+        server.register_tool(
+            McpToolDefinitionProvider::Static(McpToolDefinition {
+                name: "slow".to_owned(),
+                description: "Slow".to_owned(),
+                input_schema: Map::new(),
+                annotations: None,
+                meta: None,
+            }),
+            Arc::new(move |_| {
+                let s = Arc::clone(&started_c);
+                let d = Arc::clone(&dropped_c);
+                Box::pin(async move {
+                    struct DropFlag(Arc<AtomicBool>);
+                    impl Drop for DropFlag {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = DropFlag(d);
+                    s.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(McpToolResult::default())
+                })
+            }),
+        );
+
+        let (mut in_tx, in_rx) = tokio::io::duplex(4096);
+        let (out_tx, _out_rx) = tokio::io::duplex(4096);
+        let srv = server.clone();
+        let listen_handle = tokio::spawn(async move {
+            srv.listen(in_rx, out_tx).await;
+        });
+
+        let _ = in_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"slow\"}}\n")
+            .await;
+        started.notified().await;
+        let _ = in_tx
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":42}}\n")
+            .await;
+        drop(in_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), listen_handle).await;
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }

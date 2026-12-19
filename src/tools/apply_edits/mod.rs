@@ -24,13 +24,14 @@ use crate::utils::exec_utils::{
     ExecOptions, build_non_interactive_check_env, run_shell_command_async,
 };
 use crate::utils::fs_utils::{
-    detect_utf16_bom, has_utf8_bom, is_likely_binary, read_regular_file_nofollow_bounded,
-    read_text_file_sync, relative_path, resolve_path, to_posix_path,
+    DecodeTextBufferOptions, decode_text_buffer, detect_utf16_bom, has_utf8_bom, is_likely_binary,
+    read_regular_file_nofollow_bounded, read_text_file_sync, relative_path, resolve_path,
+    to_posix_path,
 };
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, FormatCompactCommandOutputParams, TruncateMode,
-    fit_sections_to_byte_budget, format_compact_command_output, strip_ansi,
-    truncate_with_byte_notice,
+    fit_sections_to_byte_budget, normalize_terminal_output, prepare_compact_command_output,
+    render_prepared_compact_command_output, truncate_with_byte_notice,
 };
 use crate::utils::spill::{ReserveSpillOptions, SpillToolName, reserve_spill};
 use crate::utils::utf16::{js_trim, slice_utf8_bytes, slice_utf8_bytes_tail, utf16_len};
@@ -480,6 +481,78 @@ fn restore_symlink(_target: &Path, _link_path: &Path) -> Result<(), std::io::Err
     ))
 }
 
+fn write_bytes_with_fallback(
+    target: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    allow_replace_symlink: bool,
+    no_clobber: bool,
+    disallow_dir_set: Option<&HashSet<PathBuf>>,
+    on_started_mutation: &mut dyn FnMut(),
+) -> Result<(), std::io::Error> {
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = write_staged_temp_file(dir, bytes, mode)?;
+    if no_clobber {
+        return match tmp_path.persist_noclobber(target) {
+            Ok(()) => {
+                on_started_mutation();
+                Ok(())
+            }
+            Err(err) => {
+                let kind = err.error.kind();
+                let message = if kind == ErrorKind::AlreadyExists {
+                    format!(
+                        "Edit conflict: {} appeared after planning; re-read and retry",
+                        target.display()
+                    )
+                } else {
+                    err.error.to_string()
+                };
+                drop(err);
+                Err(std::io::Error::new(kind, message))
+            }
+        };
+    }
+    if let Err(persist_err) = tmp_path.persist(target) {
+        let rename_err = persist_err.error;
+        drop(persist_err.path);
+        if disallow_dir_set.is_some_and(|s| s.contains(target)) {
+            return Err(rename_err);
+        }
+        if allow_replace_symlink {
+            match fs::remove_file(target) {
+                Ok(()) => on_started_mutation(),
+                Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => {}
+                Err(rm_err) => return Err(rm_err),
+            }
+        } else {
+            match fs::symlink_metadata(target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "refusing to overwrite unexpected symlink on rename fallback",
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut file = open_write_nofollow(target, mode)?;
+        on_started_mutation();
+        file.write_all(bytes)?;
+        if let Some(m) = mode {
+            let _ = apply_file_mode(&file, m);
+        }
+    } else {
+        on_started_mutation();
+    }
+    Ok(())
+}
+
 fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
     let mut written: Vec<usize> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -502,49 +575,21 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
                 }
             }
             fs::create_dir_all(dir)?;
-            let tmp_path =
-                write_staged_temp_file(dir, plan.new_content.as_bytes(), plan.original_mode)?;
-
-            if let Err(persist_err) = tmp_path.persist(target) {
-                let rename_err = persist_err.error;
-                drop(persist_err.path);
-                if created_dir_set.contains(target) {
-                    return Err(rename_err);
-                }
-                let mut pushed = false;
-                if plan.original_symlink_target.is_some() {
-                    match fs::remove_file(target) {
-                        Ok(()) => {
-                            written.push(idx);
-                            pushed = true;
-                        }
-                        Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => {}
-                        Err(rm_err) => return Err(rm_err),
+            let mut pushed = false;
+            write_bytes_with_fallback(
+                target,
+                plan.new_content.as_bytes(),
+                plan.original_mode,
+                plan.original_symlink_target.is_some(),
+                plan.created,
+                Some(&created_dir_set),
+                &mut || {
+                    if !pushed {
+                        written.push(idx);
+                        pushed = true;
                     }
-                } else {
-                    match fs::symlink_metadata(target) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(std::io::Error::new(
-                                ErrorKind::InvalidInput,
-                                "refusing to overwrite unexpected symlink on rename fallback",
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-                let mut file = open_write_nofollow(target, plan.original_mode)?;
-                if !pushed {
-                    written.push(idx);
-                }
-                file.write_all(plan.new_content.as_bytes())?;
-                if let Some(mode) = plan.original_mode {
-                    let _ = apply_file_mode(&file, mode);
-                }
-            } else {
-                written.push(idx);
-            }
+                },
+            )?;
         }
         Ok(())
     })();
@@ -565,12 +610,15 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
                 restore_symlink(sym_target, target)
             } else if item.existed {
                 if let Some(ref orig_buf) = item.original_buffer {
-                    let dir = target
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    write_staged_temp_file(dir, orig_buf, item.original_mode)
-                        .and_then(|tmp| tmp.persist(target).map_err(|err| err.error))
+                    write_bytes_with_fallback(
+                        target,
+                        orig_buf,
+                        item.original_mode,
+                        false,
+                        false,
+                        None,
+                        &mut || {},
+                    )
                 } else {
                     Ok(())
                 }
@@ -610,9 +658,6 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<(), String> {
 
 fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<(), String> {
     for plan in plans {
-        if plan.is_no_op {
-            continue;
-        }
         let target = &plan.write_target_path;
         let current = match fs::symlink_metadata(target) {
             Ok(meta) => Some(meta),
@@ -649,32 +694,32 @@ fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<(), String> {
 }
 
 async fn commit_planned_writes(plans: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>, String> {
-    let _guard = PENDING_EDIT_COMMIT.lock().await;
-    let plans = tokio::task::spawn_blocking(move || {
+    let guard = PENDING_EDIT_COMMIT.lock().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         commit_planned_writes_sync(&plans)?;
+
+        let mut affected_paths: Vec<PathBuf> = Vec::new();
+        let mut created_any = false;
+        for plan in &plans {
+            if plan.is_no_op {
+                continue;
+            }
+            affected_paths.push(plan.abs_path.clone());
+            if plan.write_target_path != plan.abs_path {
+                affected_paths.push(plan.write_target_path.clone());
+            }
+            if plan.created {
+                created_any = true;
+            }
+        }
+        if !affected_paths.is_empty() {
+            invalidate_caches_after_write(&affected_paths, created_any);
+        }
         Ok::<Vec<PlannedWrite>, String>(plans)
     })
     .await
-    .map_err(|err| format!("Write failed (commit task panicked or cancelled): {err}"))??;
-
-    let mut affected_paths: Vec<PathBuf> = Vec::new();
-    let mut created_any = false;
-    for plan in &plans {
-        if plan.is_no_op {
-            continue;
-        }
-        affected_paths.push(plan.abs_path.clone());
-        if plan.write_target_path != plan.abs_path {
-            affected_paths.push(plan.write_target_path.clone());
-        }
-        if plan.created {
-            created_any = true;
-        }
-    }
-    if !affected_paths.is_empty() {
-        invalidate_caches_after_write(&affected_paths, created_any);
-    }
-    Ok(plans)
+    .map_err(|err| format!("Write failed (commit task panicked or cancelled): {err}"))?
 }
 
 fn resolve_hunk_field_with_aliases<'a>(
@@ -733,15 +778,19 @@ fn normalize_edit_hunk(raw_hunk: &Map<String, Value>) -> Result<NormalizedHunk, 
             None
         }
     };
+    let replace_all = match raw_hunk.get("replaceAll").filter(|v| !v.is_null()) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            errors.push("'replaceAll' must be a boolean".to_string());
+            false
+        }
+    };
     if !errors.is_empty() {
         return Err(errors);
     }
     let start_line = raw_hunk.get("startLine").filter(|v| !v.is_null()).cloned();
     let end_line = raw_hunk.get("endLine").filter(|v| !v.is_null()).cloned();
-    let replace_all = raw_hunk
-        .get("replaceAll")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     Ok(NormalizedHunk {
         target,
         replacement,
@@ -1028,27 +1077,6 @@ fn format_exit_failure_label(exit_code: Option<i32>, signal: Option<&str>) -> St
     }
 }
 
-fn normalize_terminal_output(raw: &str) -> String {
-    let cleaned = raw
-        .replace("\x1b[2K", "\r")
-        .replace("\x1b[0K", "")
-        .replace("\x1b[K", "");
-    let stripped = strip_ansi(&cleaned);
-    let mut out_lines: Vec<String> = Vec::new();
-    for raw_line in stripped.replace("\r\n", "\n").split('\n') {
-        if raw_line.contains('\r') {
-            let final_seg = raw_line
-                .split('\r')
-                .rfind(|seg| !seg.is_empty())
-                .unwrap_or("");
-            out_lines.push(final_seg.to_string());
-        } else {
-            out_lines.push(raw_line.to_string());
-        }
-    }
-    out_lines.join("\n")
-}
-
 fn truncate_head_tail_with_byte_notice(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
@@ -1080,6 +1108,7 @@ struct NormalizedFileEdit {
     create: Option<String>,
     overwrite: Option<bool>,
     hunk_alias_errors: Vec<(usize, String)>,
+    entry_errors: Vec<String>,
 }
 
 struct MergedFileEdit {
@@ -1168,7 +1197,20 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             continue;
         };
         let normalized_create = entry_obj.get("create").filter(|v| !v.is_null());
-        let normalized_overwrite = entry_obj.get("overwrite").and_then(Value::as_bool);
+        let mut entry_errors: Vec<String> = Vec::new();
+        if let Some(raw_create) = normalized_create
+            && !raw_create.is_string()
+        {
+            entry_errors.push("'create' must be a string".to_string());
+        }
+        let normalized_overwrite = match entry_obj.get("overwrite").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                entry_errors.push("'overwrite' must be a boolean".to_string());
+                None
+            }
+        };
         let raw_hunks = entry_obj.get("hunks");
         let ignore_strict_null_hunks = raw_hunks.is_some_and(Value::is_null)
             && normalized_create.is_some_and(Value::is_string);
@@ -1249,6 +1291,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             create: effective_create,
             overwrite: normalized_overwrite,
             hunk_alias_errors,
+            entry_errors,
         });
     }
 
@@ -1330,21 +1373,76 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
 
-    let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = match args.get("dryRun").filter(|v| !v.is_null()) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return McpToolResult {
+                text: with_validation_example(
+                    "Validation failed (0 files modified):\n- 'dryRun' must be a boolean.",
+                    EXAMPLE_APPLY_EDITS,
+                ),
+                is_error: true,
+            };
+        }
+    };
+    let best_effort = match args.get("bestEffort").filter(|v| !v.is_null()) {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return McpToolResult {
+                text: with_validation_example(
+                    "Validation failed (0 files modified):\n- 'bestEffort' must be a boolean.",
+                    EXAMPLE_APPLY_EDITS,
+                ),
+                is_error: true,
+            };
+        }
+    };
     let base_cwd = match args.get("cwd").and_then(Value::as_str) {
         Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
         _ => resolve_path(&default_cwd.to_string_lossy(), None),
     };
+    match tokio::fs::metadata(&base_cwd).await {
+        Ok(st) if st.is_dir() => {}
+        Ok(_) => {
+            return McpToolResult {
+                text: format!(
+                    "Validation failed (0 files modified):\n- 'cwd' is not a directory: {}",
+                    base_cwd.display()
+                ),
+                is_error: true,
+            };
+        }
+        Err(_) => {
+            return McpToolResult {
+                text: format!(
+                    "Validation failed (0 files modified):\n- 'cwd' directory does not exist: {}",
+                    base_cwd.display()
+                ),
+                is_error: true,
+            };
+        }
+    }
     let allow_outside_cwd = is_outside_cwd_write_allowed();
-    let canonical_base_cwd = canonicalize_target_path(&base_cwd);
+    let canonical_base_cwd = {
+        let cwd_for_canon = base_cwd.clone();
+        tokio::task::spawn_blocking(move || canonicalize_target_path(&cwd_for_canon))
+            .await
+            .unwrap_or_else(|_| base_cwd.clone())
+    };
 
-    if !dry_run
-        && let Some(ref v_spec) = validated_verify
+    if let Some(ref v_spec) = validated_verify
         && let Some(ref v_cwd_str) = v_spec.cwd
         && !v_cwd_str.is_empty()
     {
         let resolved_verify_cwd = resolve_path(v_cwd_str, Some(&base_cwd));
-        let canonical_verify_cwd = canonicalize_target_path(&resolved_verify_cwd);
+        let canonical_verify_cwd = {
+            let v_for_canon = resolved_verify_cwd.clone();
+            tokio::task::spawn_blocking(move || canonicalize_target_path(&v_for_canon))
+                .await
+                .unwrap_or_else(|_| resolved_verify_cwd.clone())
+        };
         if !allow_outside_cwd
             && (!is_path_within_dir(&resolved_verify_cwd, &base_cwd)
                 || !is_path_within_dir(&canonical_verify_cwd, &canonical_base_cwd))
@@ -1357,7 +1455,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 is_error: true,
             };
         }
-        match fs::metadata(&resolved_verify_cwd) {
+        match tokio::fs::metadata(&resolved_verify_cwd).await {
             Ok(st) if st.is_dir() => {}
             Ok(_) => {
                 return McpToolResult {
@@ -1378,124 +1476,184 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     }
 
-    // Merge entries targeting the same resolved file
-    let mut merged_by_path: IndexMap<PathBuf, MergedFileEdit> = IndexMap::new();
-    let mut errors: Vec<String> = Vec::new();
+    let base_cwd_plan = base_cwd.clone();
+    let canonical_base_cwd_plan = canonical_base_cwd.clone();
+    let plan_res = tokio::task::spawn_blocking(move || {
+        let mut merged_by_path: IndexMap<PathBuf, MergedFileEdit> = IndexMap::new();
+        let mut validation_errors: Vec<String> = Vec::new();
 
-    for (i, entry) in normalized_edits.into_iter().enumerate() {
-        let Some(ref path_str) = entry.path else {
-            errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
-            for (h_idx, msg) in entry.hunk_alias_errors {
-                errors.push(format!("edits[{i}] hunk #{}: {msg}", h_idx + 1));
+        for (i, entry) in normalized_edits.into_iter().enumerate() {
+            let Some(ref path_str) = entry.path else {
+                validation_errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
+                for msg in entry.entry_errors {
+                    validation_errors.push(format!("edits[{i}]: {msg}"));
+                }
+                for (h_idx, msg) in entry.hunk_alias_errors {
+                    validation_errors.push(format!("edits[{i}] hunk #{}: {msg}", h_idx + 1));
+                }
+                continue;
+            };
+            if js_trim(path_str).is_empty() {
+                validation_errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
+                for msg in entry.entry_errors {
+                    validation_errors.push(format!("edits[{i}]: {msg}"));
+                }
+                for (h_idx, msg) in entry.hunk_alias_errors {
+                    validation_errors.push(format!("edits[{i}] hunk #{}: {msg}", h_idx + 1));
+                }
+                continue;
             }
-            continue;
-        };
-        if js_trim(path_str).is_empty() {
-            errors.push(format!("edits[{i}]: 'path' must be a non-empty string"));
-            for (h_idx, msg) in entry.hunk_alias_errors {
-                errors.push(format!("edits[{i}] hunk #{}: {msg}", h_idx + 1));
+
+            let abs_path = resolve_path(path_str, Some(&base_cwd_plan));
+            let write_target_path = canonicalize_target_path(&abs_path);
+            let rel_path = rel_display_path(&base_cwd_plan, &abs_path);
+
+            if !entry.entry_errors.is_empty() {
+                for msg in entry.entry_errors {
+                    validation_errors.push(format!("{rel_path}: {msg}"));
+                }
+                continue;
             }
-            continue;
-        }
-
-        let abs_path = resolve_path(path_str, Some(&base_cwd));
-        let write_target_path = canonicalize_target_path(&abs_path);
-        let rel_path = rel_display_path(&base_cwd, &abs_path);
-
-        if !entry.hunk_alias_errors.is_empty() {
-            for (h_idx, msg) in entry.hunk_alias_errors {
-                errors.push(format!("{rel_path} hunk #{}: {msg}", h_idx + 1));
+            if !entry.hunk_alias_errors.is_empty() {
+                for (h_idx, msg) in entry.hunk_alias_errors {
+                    validation_errors.push(format!("{rel_path} hunk #{}: {msg}", h_idx + 1));
+                }
+                continue;
             }
-            continue;
-        }
-        if !allow_outside_cwd
-            && (!is_path_within_dir(&abs_path, &base_cwd)
-                || !is_path_within_dir(&write_target_path, &canonical_base_cwd))
-        {
-            errors.push(format!(
-                "{rel_path}: refusing to write outside workspace cwd ({}). Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace writes are intentional",
-                base_cwd.display()
-            ));
-            continue;
-        }
-        if is_git_internal_path(&abs_path.to_string_lossy())
-            || is_git_internal_path(&write_target_path.to_string_lossy())
-        {
-            errors.push(format!(
-                "{rel_path}: refusing to modify Git internal metadata path (.git)"
-            ));
-            continue;
-        }
-
-        let has_create = entry.create.is_some();
-        let has_hunks = entry.hunks.as_ref().is_some_and(|h| !h.is_empty());
-        if !has_create && !has_hunks {
-            errors.push(format!(
-                "{rel_path}: must specify either non-empty 'hunks' or 'create'"
-            ));
-            continue;
-        }
-        if has_create && has_hunks {
-            errors.push(format!(
-                "{rel_path}: cannot specify both 'create' and 'hunks' on the same entry"
-            ));
-            continue;
-        }
-
-        if let Some(existing) = merged_by_path.get_mut(&write_target_path) {
-            if has_create || existing.create.is_some() {
-                errors.push(format!(
-                    "{rel_path}: duplicate entries cannot mix 'create' with other edits"
+            if !allow_outside_cwd
+                && (!is_path_within_dir(&abs_path, &base_cwd_plan)
+                    || !is_path_within_dir(&write_target_path, &canonical_base_cwd_plan))
+            {
+                validation_errors.push(format!(
+                    "{rel_path}: refusing to write outside workspace cwd ({}). Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace writes are intentional",
+                    base_cwd_plan.display()
                 ));
                 continue;
             }
-            if let Some(new_hunks) = entry.hunks {
-                existing.hunks.extend(new_hunks);
+            if is_git_internal_path(&abs_path.to_string_lossy())
+                || is_git_internal_path(&write_target_path.to_string_lossy())
+            {
+                validation_errors.push(format!(
+                    "{rel_path}: refusing to modify Git internal metadata path (.git)"
+                ));
+                continue;
             }
-        } else {
-            merged_by_path.insert(
-                write_target_path.clone(),
-                MergedFileEdit {
-                    abs_path,
-                    write_target_path,
-                    rel_path,
-                    create: entry.create,
-                    overwrite: entry.overwrite.unwrap_or(false),
-                    hunks: entry.hunks.unwrap_or_default(),
-                },
-            );
+
+            let has_create = entry.create.is_some();
+            let has_hunks = entry.hunks.as_ref().is_some_and(|h| !h.is_empty());
+            if !has_create && !has_hunks {
+                validation_errors.push(format!(
+                    "{rel_path}: must specify either non-empty 'hunks' or 'create'"
+                ));
+                continue;
+            }
+            if has_create && has_hunks {
+                validation_errors.push(format!(
+                    "{rel_path}: cannot specify both 'create' and 'hunks' on the same entry"
+                ));
+                continue;
+            }
+
+            let merge_key = write_target_path.clone();
+
+            if let Some(existing) = merged_by_path.get_mut(&merge_key) {
+                if has_create || existing.create.is_some() {
+                    validation_errors.push(format!(
+                        "{rel_path}: duplicate entries cannot mix 'create' with other edits"
+                    ));
+                    continue;
+                }
+                if let Some(new_hunks) = entry.hunks {
+                    existing.hunks.extend(new_hunks);
+                }
+            } else {
+                merged_by_path.insert(
+                    merge_key,
+                    MergedFileEdit {
+                        abs_path,
+                        write_target_path,
+                        rel_path,
+                        create: entry.create,
+                        overwrite: entry.overwrite.unwrap_or(false),
+                        hunks: entry.hunks.unwrap_or_default(),
+                    },
+                );
+            }
         }
-    }
 
-    if !errors.is_empty() {
-        let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
-        let formatted = format_error_bullets_within_bytes(
-            "Validation failed (0 files modified):",
-            &errors,
-            DEFAULT_INLINE_MAX_BYTES.saturating_sub(example_suffix.len()),
-        );
-        return McpToolResult {
-            text: with_validation_example(&formatted, EXAMPLE_APPLY_EDITS),
-            is_error: true,
-        };
-    }
+        if !validation_errors.is_empty() {
+            return (Vec::new(), validation_errors, true, 0usize);
+        }
 
-    // Phase 1: validate and plan every file in memory
-    let mut plans: Vec<PlannedWrite> = Vec::new();
-    for item in merged_by_path.values() {
-        if let Some(ref create_text) = item.create {
-            let mut exists = false;
-            let mut original_buffer: Option<Vec<u8>> = None;
-            let mut original_mode: Option<u32> = None;
-            let mut original_symlink_target: Option<PathBuf> = None;
+        // Phase 1: validate and plan every file in memory
+        let mut plans: Vec<PlannedWrite> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for item in merged_by_path.values() {
+            if let Some(ref create_text) = item.create {
+                let mut exists = false;
+                let mut original_buffer: Option<Vec<u8>> = None;
+                let mut original_mode: Option<u32> = None;
+                let mut original_symlink_target: Option<PathBuf> = None;
 
-            match fs::symlink_metadata(&item.write_target_path) {
-                Ok(lst) if lst.file_type().is_symlink() => {
-                    match fs::metadata(&item.write_target_path) {
+                match fs::symlink_metadata(&item.write_target_path) {
+                    Ok(lst) if lst.file_type().is_symlink() => {
+                        match fs::metadata(&item.write_target_path) {
+                            Ok(st) => {
+                                if st.is_dir() {
+                                    errors.push(format!(
+                                        "{}: target path is a directory",
+                                        item.rel_path
+                                    ));
+                                    continue;
+                                }
+                                exists = true;
+                                if !item.overwrite {
+                                    errors.push(format!(
+                                        "{}: file already exists (set overwrite: true to replace it)",
+                                        item.rel_path
+                                    ));
+                                    continue;
+                                }
+                                original_mode = Some(metadata_mode(&st));
+                                match read_overwrite_original(
+                                    &item.write_target_path,
+                                    st.len(),
+                                    &item.rel_path,
+                                ) {
+                                    Ok(buf) => original_buffer = Some(buf),
+                                    Err(err) => {
+                                        errors.push(err);
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(stat_err) if stat_err.kind() == ErrorKind::NotFound => {
+                                exists = true;
+                                if !item.overwrite {
+                                    errors.push(format!(
+                                        "{}: dangling symlink already exists (set overwrite: true to replace it)",
+                                        item.rel_path
+                                    ));
+                                    continue;
+                                }
+                                match fs::read_link(&item.write_target_path) {
+                                    Ok(target) => original_symlink_target = Some(target),
+                                    Err(e) => {
+                                        errors.push(format!("{}: {e}", item.rel_path));
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(stat_err) => {
+                                errors.push(format!("{}: {stat_err}", item.rel_path));
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(_) => match fs::metadata(&item.write_target_path) {
                         Ok(st) => {
                             if st.is_dir() {
-                                errors
-                                    .push(format!("{}: target path is a directory", item.rel_path));
+                                errors.push(format!("{}: target path is a directory", item.rel_path));
                                 continue;
                             }
                             exists = true;
@@ -1519,230 +1677,219 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                                 }
                             }
                         }
-                        Err(stat_err) if stat_err.kind() == ErrorKind::NotFound => {
-                            exists = true;
-                            if !item.overwrite {
-                                errors.push(format!(
-                                    "{}: dangling symlink already exists (set overwrite: true to replace it)",
-                                    item.rel_path
-                                ));
-                                continue;
-                            }
-                            match fs::read_link(&item.write_target_path) {
-                                Ok(target) => original_symlink_target = Some(target),
-                                Err(e) => {
-                                    errors.push(format!("{}: {e}", item.rel_path));
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(stat_err) => {
-                            errors.push(format!("{}: {stat_err}", item.rel_path));
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", item.rel_path));
                             continue;
                         }
-                    }
-                }
-                Ok(_) => match fs::metadata(&item.write_target_path) {
-                    Ok(st) => {
-                        if st.is_dir() {
-                            errors.push(format!("{}: target path is a directory", item.rel_path));
-                            continue;
-                        }
-                        exists = true;
-                        if !item.overwrite {
-                            errors.push(format!(
-                                "{}: file already exists (set overwrite: true to replace it)",
-                                item.rel_path
-                            ));
-                            continue;
-                        }
-                        original_mode = Some(metadata_mode(&st));
-                        match read_overwrite_original(
-                            &item.write_target_path,
-                            st.len(),
-                            &item.rel_path,
-                        ) {
-                            Ok(buf) => original_buffer = Some(buf),
-                            Err(err) => {
-                                errors.push(err);
-                                continue;
-                            }
-                        }
-                    }
+                    },
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => {
                         errors.push(format!("{}: {e}", item.rel_path));
                         continue;
                     }
-                },
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => {
-                    errors.push(format!("{}: {e}", item.rel_path));
-                    continue;
                 }
+
+                let original_had_bom = original_buffer.as_deref().is_some_and(has_utf8_bom);
+                let old_lines = original_buffer.as_deref().map_or(0, |buf| {
+                    if let Ok(decoded) = decode_text_buffer(
+                        buf,
+                        &DecodeTextBufferOptions {
+                            decode_utf16: false,
+                            allow_legacy_encoding: true,
+                            file_path: Some(&item.rel_path),
+                        },
+                    ) {
+                        count_lines(&decoded.content)
+                    } else {
+                        let payload = if original_had_bom {
+                            buf.get(3..).unwrap_or(&[])
+                        } else {
+                            buf
+                        };
+                        count_lines(&String::from_utf8_lossy(payload))
+                    }
+                });
+                let new_content = if original_had_bom && !create_text.starts_with('\u{feff}') {
+                    format!("\u{feff}{create_text}")
+                } else {
+                    create_text.clone()
+                };
+                let is_no_op = exists
+                    && original_symlink_target.is_none()
+                    && original_buffer.as_deref() == Some(new_content.as_bytes());
+                let create_body = create_text.strip_prefix('\u{feff}').unwrap_or(create_text);
+                let new_lines = count_lines(create_body);
+                let diff_text = if include_diff && !is_no_op {
+                    let norm_body = create_body.replace("\r\n", "\n");
+                    let d = build_compact_diff_for_create(
+                        &item.rel_path,
+                        original_buffer.as_deref(),
+                        &norm_body,
+                        exists,
+                    );
+                    (!d.is_empty()).then_some(d)
+                } else {
+                    None
+                };
+                let line_delta = if is_no_op {
+                    0
+                } else {
+                    isize::try_from(new_lines).unwrap_or(0)
+                        - isize::try_from(old_lines).unwrap_or(0)
+                };
+                plans.push(PlannedWrite {
+                    abs_path: item.abs_path.clone(),
+                    write_target_path: item.write_target_path.clone(),
+                    rel_path: item.rel_path.clone(),
+                    existed: exists,
+                    original_buffer,
+                    original_mode,
+                    original_symlink_target,
+                    new_content,
+                    hunk_count: 1,
+                    line_delta,
+                    created: !exists,
+                    is_no_op,
+                    shifted_hunks: Vec::new(),
+                    diff_text,
+                });
+                continue;
             }
 
-            let original_had_bom = original_buffer.as_deref().is_some_and(has_utf8_bom);
-            let old_lines = original_buffer.as_deref().map_or(0, |buf| {
-                let payload = if original_had_bom {
-                    buf.get(3..).unwrap_or(&[])
+            // Existing file hunks
+            if let Err(err) = fs::metadata(&item.write_target_path) {
+                let (msg, is_enoent) = format_io_stat_error(&err, &item.write_target_path);
+                let hint = if is_enoent {
+                    format_did_you_mean_suffix_sync(&item.abs_path, &base_cwd_plan, false)
                 } else {
-                    buf
+                    String::new()
                 };
-                count_lines(&String::from_utf8_lossy(payload))
-            });
-            let new_content = if original_had_bom && !create_text.starts_with('\u{feff}') {
-                format!("\u{feff}{create_text}")
-            } else {
-                create_text.clone()
+                errors.push(format!("{}: {msg}{hint}", item.rel_path));
+                continue;
+            }
+            let file_data = match read_text_file_sync(
+                &item.write_target_path,
+                DEFAULT_MAX_FILE_BYTES,
+                false,
+                false,
+            ) {
+                Ok(d) => d,
+                Err(msg) => {
+                    if msg.starts_with("File is not valid UTF-8 (detected gb18030") {
+                        errors.push(format!(
+                            "{}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
+                            item.rel_path
+                        ));
+                    } else if msg.starts_with("File is not valid UTF-8") {
+                        errors.push(format!(
+                            "{}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
+                            item.rel_path
+                        ));
+                    } else {
+                        errors.push(format!("{}: {msg}", item.rel_path));
+                    }
+                    continue;
+                }
             };
-            let create_body = create_text.strip_prefix('\u{feff}').unwrap_or(create_text);
-            let new_lines = count_lines(create_body);
-            let diff_text = if include_diff {
-                let norm_body = create_body.replace("\r\n", "\n");
-                let d = build_compact_diff_for_create(
+            if std::str::from_utf8(&file_data.raw_buffer).is_err() {
+                errors.push(format!(
+                    "{}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
+                    item.rel_path
+                ));
+                continue;
+            }
+
+            let normalized_original = file_data.content.replace("\r\n", "\n");
+            let planned =
+                plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path);
+            if !planned.errors.is_empty() {
+                errors.extend(planned.errors);
+                continue;
+            }
+
+            let normalized_unchanged = planned.new_normalized == normalized_original;
+            let mut new_content = String::new();
+            let mut is_no_op = normalized_unchanged;
+            if !normalized_unchanged {
+                let final_content = if file_data.mixed_eol {
+                    apply_spans_preserving_mixed_eol(
+                        &file_data.content,
+                        &planned.spans,
+                        file_data.eol,
+                    )
+                } else if file_data.eol == "\r\n" {
+                    planned.new_normalized.replace('\n', "\r\n")
+                } else {
+                    planned.new_normalized.clone()
+                };
+                new_content = if file_data.has_bom && !final_content.starts_with('\u{feff}') {
+                    format!("\u{feff}{final_content}")
+                } else {
+                    final_content
+                };
+                is_no_op = new_content.as_bytes() == file_data.raw_buffer.as_slice();
+            }
+
+            let line_delta = if normalized_unchanged {
+                0
+            } else {
+                isize::try_from(count_lines(&planned.new_normalized)).unwrap_or(0)
+                    - isize::try_from(count_lines(&normalized_original)).unwrap_or(0)
+            };
+            let diff_text = if include_diff && !is_no_op {
+                let d = build_compact_diff_for_hunk_plans(
                     &item.rel_path,
-                    original_buffer.as_deref(),
-                    &norm_body,
-                    exists,
+                    &normalized_original,
+                    &planned.spans,
                 );
                 (!d.is_empty()).then_some(d)
             } else {
                 None
             };
-            let line_delta =
-                isize::try_from(new_lines).unwrap_or(0) - isize::try_from(old_lines).unwrap_or(0);
+
             plans.push(PlannedWrite {
                 abs_path: item.abs_path.clone(),
                 write_target_path: item.write_target_path.clone(),
                 rel_path: item.rel_path.clone(),
-                existed: exists,
-                original_buffer,
-                original_mode,
-                original_symlink_target,
+                existed: true,
+                original_buffer: Some(file_data.raw_buffer),
+                original_mode: Some(file_data.mode),
+                original_symlink_target: None,
                 new_content,
-                hunk_count: 1,
+                hunk_count: planned.applied_matches,
                 line_delta,
-                created: !exists,
-                is_no_op: false,
-                shifted_hunks: Vec::new(),
+                created: false,
+                is_no_op,
+                shifted_hunks: planned.shifted_hunks,
                 diff_text,
             });
-            continue;
         }
+        (plans, errors, false, merged_by_path.len())
+    })
+    .await;
 
-        // Existing file hunks
-        if let Err(err) = fs::metadata(&item.write_target_path) {
-            let (msg, is_enoent) = format_io_stat_error(&err, &item.write_target_path);
-            let hint = if is_enoent {
-                format_did_you_mean_suffix_sync(&item.abs_path, &base_cwd, false)
-            } else {
-                String::new()
+    let (mut plans, errors, is_validation_err, total_merged_files) = match plan_res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            return McpToolResult {
+                text: format!("Edit planning failed (0 files modified): {err}"),
+                is_error: true,
             };
-            errors.push(format!("{}: {msg}{hint}", item.rel_path));
-            continue;
         }
-        let file_data = match read_text_file_sync(
-            &item.write_target_path,
-            DEFAULT_MAX_FILE_BYTES,
-            false,
-            false,
-        ) {
-            Ok(d) => d,
-            Err(msg) => {
-                if msg.starts_with("File is not valid UTF-8 (detected gb18030") {
-                    errors.push(format!(
-                        "{}: File is not valid UTF-8 (detected gb18030 / legacy encoding); refusing to modify to prevent silent encoding corruption (convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
-                        item.rel_path
-                    ));
-                } else if msg.starts_with("File is not valid UTF-8") {
-                    errors.push(format!(
-                        "{}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
-                        item.rel_path
-                    ));
-                } else {
-                    errors.push(format!("{}: {msg}", item.rel_path));
-                }
-                continue;
-            }
+    };
+
+    if is_validation_err {
+        let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
+        let formatted = format_error_bullets_within_bytes(
+            "Validation failed (0 files modified):",
+            &errors,
+            DEFAULT_INLINE_MAX_BYTES.saturating_sub(example_suffix.len()),
+        );
+        return McpToolResult {
+            text: with_validation_example(&formatted, EXAMPLE_APPLY_EDITS),
+            is_error: true,
         };
-        if std::str::from_utf8(&file_data.raw_buffer).is_err() {
-            errors.push(format!(
-                "{}: file is not valid UTF-8 (hunk edits would corrupt non-UTF-8 bytes; convert to UTF-8 first or rewrite the whole file with create + overwrite: true)",
-                item.rel_path
-            ));
-            continue;
-        }
-
-        let normalized_original = file_data.content.replace("\r\n", "\n");
-        let planned = plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path);
-        if !planned.errors.is_empty() {
-            errors.extend(planned.errors);
-            continue;
-        }
-
-        let normalized_unchanged = planned.new_normalized == normalized_original;
-        let mut new_content = String::new();
-        let mut is_no_op = normalized_unchanged;
-        if !normalized_unchanged {
-            let final_content = if file_data.mixed_eol {
-                apply_spans_preserving_mixed_eol(
-                    &file_data.content,
-                    normalized_original.len(),
-                    &planned.spans,
-                    file_data.eol,
-                )
-            } else if file_data.eol == "\r\n" {
-                planned.new_normalized.replace('\n', "\r\n")
-            } else {
-                planned.new_normalized.clone()
-            };
-            new_content = if file_data.has_bom && !final_content.starts_with('\u{feff}') {
-                format!("\u{feff}{final_content}")
-            } else {
-                final_content
-            };
-            is_no_op = new_content.as_bytes() == file_data.raw_buffer.as_slice();
-        }
-
-        let line_delta = if normalized_unchanged {
-            0
-        } else {
-            isize::try_from(count_lines(&planned.new_normalized)).unwrap_or(0)
-                - isize::try_from(count_lines(&normalized_original)).unwrap_or(0)
-        };
-        let diff_text = if include_diff && !is_no_op {
-            let d = build_compact_diff_for_hunk_plans(
-                &item.rel_path,
-                &normalized_original,
-                &planned.spans,
-            );
-            (!d.is_empty()).then_some(d)
-        } else {
-            None
-        };
-
-        plans.push(PlannedWrite {
-            abs_path: item.abs_path.clone(),
-            write_target_path: item.write_target_path.clone(),
-            rel_path: item.rel_path.clone(),
-            existed: true,
-            original_buffer: Some(file_data.raw_buffer),
-            original_mode: Some(file_data.mode),
-            original_symlink_target: None,
-            new_content,
-            hunk_count: planned.applied_matches,
-            line_delta,
-            created: false,
-            is_no_op,
-            shifted_hunks: planned.shifted_hunks,
-            diff_text,
-        });
     }
-
-    let best_effort = args
-        .get("bestEffort")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
 
     if !errors.is_empty() && (!best_effort || plans.is_empty()) {
         let heading = if best_effort {
@@ -1820,7 +1967,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     let written_count = plans.len().saturating_sub(no_op_count);
 
     if best_effort && !errors.is_empty() {
-        let total_files = merged_by_path.len();
+        let total_files = total_merged_files;
         let failed_file_count = total_files.saturating_sub(plans.len()).max(1);
         let unchanged_suffix = if no_op_count > 0 {
             format!(", {no_op_count} unchanged")
@@ -1930,7 +2077,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             res.duration_ms, verify_spec.command
         );
 
-        let full_compact = format_compact_command_output(&FormatCompactCommandOutputParams {
+        let prepared_compact = prepare_compact_command_output(&FormatCompactCommandOutputParams {
             stdout: res.stdout.clone(),
             stderr: res.stderr.clone(),
             exit_code: res.exit_code.map(i64::from),
@@ -1939,6 +2086,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             error: res.error.clone(),
             max_chars: usize::MAX / 4,
         });
+        let full_compact =
+            render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
 
         let verify_scoped_header = if status == "PASS" {
             header.clone()
@@ -1963,15 +2112,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             |body_char_limit: usize, body_byte_limit: usize, total_byte_limit: usize| {
                 let mut target_chars = body_char_limit.min(body_byte_limit);
                 let mut formatted =
-                    format_compact_command_output(&FormatCompactCommandOutputParams {
-                        stdout: res.stdout.clone(),
-                        stderr: res.stderr.clone(),
-                        exit_code: res.exit_code.map(i64::from),
-                        signal: res.signal.clone(),
-                        timed_out: res.timed_out,
-                        error: res.error.clone(),
-                        max_chars: target_chars,
-                    });
+                    render_prepared_compact_command_output(&prepared_compact, target_chars).text;
                 let mut verify_truncated =
                     formatted != full_compact || utf16_len(&full_compact) > target_chars;
                 for _ in 0..4 {
@@ -1990,15 +2131,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                         * 0.94)
                         .floor() as usize;
                     target_chars = next_chars.max(64);
-                    formatted = format_compact_command_output(&FormatCompactCommandOutputParams {
-                        stdout: res.stdout.clone(),
-                        stderr: res.stderr.clone(),
-                        exit_code: res.exit_code.map(i64::from),
-                        signal: res.signal.clone(),
-                        timed_out: res.timed_out,
-                        error: res.error.clone(),
-                        max_chars: target_chars,
-                    });
+                    formatted =
+                        render_prepared_compact_command_output(&prepared_compact, target_chars)
+                            .text;
                     if formatted != full_compact {
                         verify_truncated = true;
                     }
@@ -2064,24 +2199,31 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 "Verify [{status} in {}ms] `{}`:\n{raw_verify_body}\n",
                 res.duration_ms, verify_spec.command
             );
-            if let Some(mut reservation) = reserve_spill(&ReserveSpillOptions {
-                tool: SpillToolName::ApplyEdits,
-                raw_content: &raw_verify_spill,
-                total_max_chars: max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
-                total_max_bytes: DEFAULT_INLINE_MAX_BYTES,
-                available_body_chars: max_verify_chars,
-                available_body_bytes: max_verify_body_bytes,
-                min_body_chars: Some(240),
-                min_body_bytes: Some(240),
-                max_footer_share: None,
-                env: None,
-                now_ms: None,
-            }) && let Some(footer) = reservation.commit()
-            {
+            let spill_res = tokio::task::spawn_blocking(move || {
+                let mut reservation = reserve_spill(&ReserveSpillOptions {
+                    tool: SpillToolName::ApplyEdits,
+                    raw_content: &raw_verify_spill,
+                    total_max_chars: max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
+                    total_max_bytes: DEFAULT_INLINE_MAX_BYTES,
+                    available_body_chars: max_verify_chars,
+                    available_body_bytes: max_verify_body_bytes,
+                    min_body_chars: Some(240),
+                    min_body_bytes: Some(240),
+                    max_footer_share: None,
+                    env: None,
+                    now_ms: None,
+                })?;
+                let footer = reservation.commit()?;
+                Some((reservation.footer_chars, reservation.footer_bytes, footer))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((footer_chars, footer_bytes, footer)) = spill_res {
                 let (red_text, red_applied, red_body, _) = render_verify_response(
-                    max_verify_chars.saturating_sub(reservation.footer_chars),
-                    max_verify_body_bytes.saturating_sub(reservation.footer_bytes),
-                    DEFAULT_INLINE_MAX_BYTES.saturating_sub(reservation.footer_bytes),
+                    max_verify_chars.saturating_sub(footer_chars),
+                    max_verify_body_bytes.saturating_sub(footer_bytes),
+                    DEFAULT_INLINE_MAX_BYTES.saturating_sub(footer_bytes),
                 );
                 if red_text.len() + footer.len() <= DEFAULT_INLINE_MAX_BYTES {
                     final_text = red_text;
@@ -2096,18 +2238,28 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             let spill_bytes = spill_footer.len();
             let leftover_bytes =
                 DEFAULT_INLINE_MAX_BYTES.saturating_sub(final_text.len() + spill_bytes + 2);
-            if leftover_bytes >= 140
-                && let Some(hydrated) = hydrate_error_context(
-                    &verify_body,
-                    &verify_cwd,
-                    1200.min(leftover_bytes),
-                    Some(leftover_bytes),
-                    None,
-                    None,
-                )
-                && final_text.len() + 2 + hydrated.len() + spill_bytes <= DEFAULT_INLINE_MAX_BYTES
-            {
-                final_text = format!("{final_text}\n\n{hydrated}");
+            if leftover_bytes >= 140 {
+                let body_for_hydrate = verify_body.clone();
+                let cwd_for_hydrate = verify_cwd.clone();
+                let hydrated = tokio::task::spawn_blocking(move || {
+                    hydrate_error_context(
+                        &body_for_hydrate,
+                        &cwd_for_hydrate,
+                        1200.min(leftover_bytes),
+                        Some(leftover_bytes),
+                        None,
+                        None,
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(hydrated) = hydrated
+                    && final_text.len() + 2 + hydrated.len() + spill_bytes
+                        <= DEFAULT_INLINE_MAX_BYTES
+                {
+                    final_text = format!("{final_text}\n\n{hydrated}");
+                }
             }
         }
 

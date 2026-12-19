@@ -19,7 +19,7 @@
 | Pillar | Runner | Mode | What It Proves |
 | :--- | :--- | :--- | :--- |
 | **1. Integration & Protocol Conformance** | `tests/eval_suite.rs` (`eval_pillar1_*`) | Offline, CI-gated | Antigravity v1 `plugin.json` schema, embedded standalone auto-install, concrete `mcp_config.json` command (no `${PLUGIN_ROOT}`), live OS-native `hooks.json` execution (`sh` / `cmd.exe`), `AGENTS.local.md` preservation, bin-shim lifecycle, mocked `agy` CLI (`enable`/`disable`/`list --json`/`validate --strict`), `scripts/install.sh` SHA-256 verification (positive + tampered fail-closed), NDJSON & `Content-Length` MCP framing |
-| **2. Declarative Tool Correctness & Safety** | `tests/eval_suite.rs` (`eval_pillar2_*`) + `evals/datasets/tool_scenarios.json` | Offline, CI-gated | ~20 positive and negative scenarios across all 5 MCP tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`), workspace containment, atomic rollback on ambiguous hunk, read-only `git` enforcement, 8.8 KB spill truncation, malformed input resilience |
+| **2. Declarative Tool Correctness & Safety** | `tests/eval_suite.rs` (`eval_pillar2_*`) + `evals/datasets/tool_scenarios.json` | Offline, CI-gated | Positive and negative scenarios across all 5 MCP tools (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`) over TS/Go/Python/Rust/YAML fixtures, workspace containment, atomic rollback on ambiguous hunk, read-only `git` enforcement, 8.8 KB spill truncation, malformed input resilience |
 | **3. Performance, Token Budgets & Compression** | `tests/eval_suite.rs` (`eval_pillar3_*`) | Offline, CI-gated | Cold-start latency, warmed steady-state `p50`/`p95` latency, `SessionStart` latency & bytes, `tools/list` schema token footprint (`full`/`readonly`/`minimal` × `standard`/`minimal`), `rules/AGENTS.md` `< 24,000 B` cap (`default` and `compact`), and batch call-compression ratio (`>= 3x`) |
 | **4. Live `agy` CLI Routing & Transcript Eval** | `evals/run_live_agy_eval.sh` + `evals/datasets/agent_routing_tasks.json` | Opt-in, requires authenticated `agy` | End-to-end tool selection precision/recall, negative routing discipline (single `read_file`, Plan Mode safety), `pass@1`, `pass@k`, `pass^k`, and transcript efficiency via `agy-fast-mcp benchmark` |
 
@@ -32,7 +32,7 @@
 ```
 
 This script:
-1. Runs `tests/eval_suite.rs` with `AGY_FAST_EVAL_REPORT` enabled to generate JSON and Markdown scorecards under `evals/reports/` (gitignored).
+1. Runs `tests/eval_suite.rs` with `AGY_FAST_EVAL_REPORT` enabled to generate JSON and Markdown scorecards under `evals/reports/` (gitignored). It only scores Pillars 1–2 as `PASS` after the whole suite exits 0 and all three pillar tests appear in the captured log.
 2. If `agy` CLI is installed, runs:
    - `agy plugin validate --json .` (filtering only the documented multi-tool root `AGENTS.md` warning).
    - A fresh embedded auto-install into a temporary `HOME` followed by `agy plugin validate --strict <temp_plugin_dir>` (asserting **0 errors and 0 warnings**).
