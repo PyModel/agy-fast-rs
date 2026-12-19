@@ -265,7 +265,10 @@ async fn related_resolves_imports_for_in_workspace_symlink() -> TestResult {
     seed_polyglot_workspace(&root)?;
     let link = root.join("ts/src/services/invoice_link.ts");
     symlink(root.join("ts/src/services/invoice.ts"), &link)?;
-    let cwd = root.to_string_lossy().into_owned();
+    // Also exercise a symlinked workspace root (mirrors macOS `/var -> /private/var`).
+    let ws_link = tmp.path().join("ws_link");
+    symlink(&root, &ws_link)?;
+    let cwd = ws_link.to_string_lossy().into_owned();
 
     let args = object(json!({
         "cwd": cwd,

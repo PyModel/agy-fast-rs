@@ -2146,7 +2146,7 @@ fn find_local_imports_sync(
     }
     let Some(canon_target) = std::fs::canonicalize(target_abs)
         .ok()
-        .filter(|p| is_inside_dir(&ws.cwd, p))
+        .filter(|p| is_inside_dir(&ws.canon_cwd, p))
     else {
         return (Vec::new(), complete);
     };
