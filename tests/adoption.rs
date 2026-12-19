@@ -16,6 +16,16 @@ fn args(value: Value) -> Map<String, Value> {
 }
 
 #[tokio::test]
+async fn snapshot_accepts_unlimited_byte_budget() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("visible.txt"), "item")?;
+    let snapshot =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp.path(), usize::MAX).await?;
+    assert!(snapshot.contains("visible.txt"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn revisions_guard_mixed_eol_edits_and_overwrite() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("lib.rs");

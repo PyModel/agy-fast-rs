@@ -692,7 +692,7 @@ pub(crate) async fn build_session_snapshot(
     // prefix stability across turns/compactions. Compute the static prefix strictly from `max_bytes`
     // alone (never inspecting `git_summary`) so `full.starts_with(&stable)` always holds.
     let suffix = "... [snapshot capped]";
-    let static_cap_bytes = (max_bytes * 72 / 100)
+    let static_cap_bytes = (max_bytes.saturating_mul(72) / 100)
         .max(header.len().saturating_add(128))
         .min(max_bytes);
     let static_cap_chars = static_cap_bytes.min(max_chars);
@@ -735,7 +735,9 @@ pub(crate) async fn build_session_snapshot(
                 && budget_left > 0
             {
                 let cap = if tree_summary.is_some() {
-                    proj_s.len().min((available * 35 / 100).max(80))
+                    proj_s
+                        .len()
+                        .min((available.saturating_mul(35) / 100).max(80))
                 } else {
                     budget_left
                 };
