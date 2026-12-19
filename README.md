@@ -8,22 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/PyModel/agy-fast-rs/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/agy-fast-rs/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
-  <a href="https://pymodel.github.io/agy-fast-rs/"><img src="https://img.shields.io/badge/Docs%20%26%20Benchmarks-GitHub%20Pages-1A88FF?style=flat-square&logo=githubpages&logoColor=white" alt="Docs & Benchmarks" /></a>
-  <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/total?style=flat-square&logo=github&logoColor=white&label=Downloads&color=1A88FF" alt="Downloads" /></a>
-  <a href="https://github.com/PyModel/agy-fast-rs/releases/latest"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/latest/total?style=flat-square&logo=github&logoColor=white&label=Latest%20Downloads&color=0EA5E9" alt="Latest Release Downloads" /></a>
-  <a href="https://github.com/PyModel/homebrew-tap"><img src="https://img.shields.io/badge/Homebrew-pymodel%2Ftap%2Fagy--fast--rs-FBB040?style=flat-square&logo=homebrew&logoColor=black" alt="Homebrew: pymodel/tap/agy-fast-rs" /></a>
-  <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/v/release/PyModel/agy-fast-rs?include_prereleases&style=flat-square&logo=github&logoColor=white&label=Release&color=0F172A" alt="Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/PyModel/agy-fast-rs?style=flat-square&label=License&color=22C55E" alt="License: MIT" /></a>
-  <a href="https://github.com/PyModel/agy-fast-rs/stargazers"><img src="https://img.shields.io/github/stars/PyModel/agy-fast-rs?style=flat-square&logo=github&logoColor=white&label=Stars&color=F59E0B" alt="GitHub Stars" /></a>
-</p>
-
-<p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.88%2B%20%7C%20Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.88+ Edition 2024" /></a>
+  <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/total?style=flat-square&logo=github&logoColor=white&label=Release%20Downloads&color=1A88FF" alt="Release Downloads" /></a>
   <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Google%20Antigravity-App%20%7C%20IDE%20%7C%20agy%20CLI-1A88FF?style=flat-square&logo=google&logoColor=white" alt="Google Antigravity & agy CLI" /></a>
-  <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Gemini%204-Neon-00E5FF?style=flat-square&logo=googlegemini&logoColor=black" alt="Gemini 4 Neon" /></a>
-  <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Gemini%204-Carbon-334155?style=flat-square&logo=googlegemini&logoColor=white" alt="Gemini 4 Carbon" /></a>
-  <a href="docs/CLI_AND_CONFIG.md"><img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0%20stdio-6366F1?style=flat-square" alt="MCP JSON-RPC 2.0 stdio" /></a>
-  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Zero-Node.js%20%7C%20OpenSSL%20%7C%20unsafe-0F151A?style=flat-square" alt="Zero Node.js, OpenSSL, unsafe" /></a>
 </p>
 
 A single-binary, pure-Rust MCP server, CLI accelerator, and self-contained Antigravity plugin (`agy-fast-mcp`) maintained by Elkaix — PyModel LLC.
