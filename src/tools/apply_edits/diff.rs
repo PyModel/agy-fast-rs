@@ -1,7 +1,7 @@
 //! Compact unified diff generation and byte-budget packing for `apply_edits`.
 //! Port of the diff logic from `src/tools/apply-edits.ts`.
 
-use crate::utils::fs_utils::has_utf8_bom;
+use crate::utils::fs_utils::{DecodeTextBufferOptions, decode_text_buffer, has_utf8_bom};
 
 use super::hunks::{MatchSpan, compute_line_starts, offset_to_line};
 
@@ -480,12 +480,23 @@ pub(super) fn build_compact_diff_for_create(
     }
 
     let orig_buf = original_buffer.unwrap_or(&[]);
-    let payload = if has_utf8_bom(orig_buf) {
-        orig_buf.get(3..).unwrap_or(&[])
+    let raw_old = if let Ok(decoded) = decode_text_buffer(
+        orig_buf,
+        &DecodeTextBufferOptions {
+            decode_utf16: false,
+            allow_legacy_encoding: true,
+            file_path: Some(rel_path),
+        },
+    ) {
+        decoded.content
     } else {
-        orig_buf
+        let payload = if has_utf8_bom(orig_buf) {
+            orig_buf.get(3..).unwrap_or(&[])
+        } else {
+            orig_buf
+        };
+        String::from_utf8_lossy(payload).into_owned()
     };
-    let raw_old = String::from_utf8_lossy(payload);
     let norm_old = raw_old.replace("\r\n", "\n");
     let (old_lines, old_trailing_nl) = split_diff_lines(&norm_old);
     let ops = compute_line_diff_ops(&old_lines, &new_lines, 0, 0);
@@ -558,8 +569,8 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
         if last_body_end > 0 {
             let valid_slice = candidate_lines.get(..last_body_end).unwrap_or(&[]);
             kept.extend(valid_slice.iter().copied());
-            break;
         }
+        break;
     }
 
     if kept.is_empty() {

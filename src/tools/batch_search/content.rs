@@ -78,7 +78,7 @@ static GLOB_DOT_SLASH_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(^|[,{])(?:\./)+").ok());
 
 static REGEX_UNSAFE_WHOLE_FILE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\(\?<?[=!]|\(\?[a-z]*-[a-z]*m").ok());
+    LazyLock::new(|| Regex::new(r"\(\?<?[=!]|\(\?[A-Za-z]*-[A-Za-z]*m|\\[Az]").ok());
 
 #[derive(Debug, Clone)]
 pub struct SearchLine {
@@ -543,14 +543,34 @@ fn glob_targets_sourcemaps(glob: &str) -> bool {
 }
 
 pub(crate) fn glob_targets_dir(glob: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
     let replaced = glob.replace('\\', "/");
     let normalized = GLOB_DOT_SLASH_RE.as_ref().map_or_else(
         || replaced.clone(),
         |re| re.replace_all(&replaced, "$1").into_owned(),
     );
-    let escaped = regex::escape(dir);
-    let pat = format!(r"(?:^|[/,{{]){escaped}(?:$|[/}},])");
-    Regex::new(&pat).is_ok_and(|re| re.is_match(&normalized))
+    // Segment match equivalent to `(?:^|[/,{])dir(?:$|[/},])` without compiling a regex per directory.
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = normalized.get(search_from..).and_then(|s| s.find(dir)) {
+        let idx = search_from.saturating_add(rel_idx);
+        let before = normalized.get(..idx).and_then(|s| s.chars().next_back());
+        let after = normalized
+            .get(idx.saturating_add(dir.len())..)
+            .and_then(|s| s.chars().next());
+        let before_ok = before.is_none_or(|c| matches!(c, '/' | ',' | '{'));
+        let after_ok = after.is_none_or(|c| matches!(c, '/' | '}' | ','));
+        if before_ok && after_ok {
+            return true;
+        }
+        let advance = normalized
+            .get(idx..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        search_from = idx.saturating_add(advance);
+    }
+    false
 }
 
 pub(crate) fn resolve_noise_exclude_flags(
@@ -809,7 +829,6 @@ struct ScanPlan {
     can_text_ci_precheck: bool,
     multiline: bool,
     output_mode: OutputMode,
-    max_results: usize,
     per_file_cap: usize,
 }
 
@@ -882,7 +901,12 @@ fn scan_single_file(
             }
         }
     } else if plan.multiline {
-        matched_lines = multiline_match_lines(content, &plan.regex, plan.max_results + 1);
+        let cap = plan.per_file_cap.max(1);
+        matched_lines = multiline_match_lines(content, &plan.regex, cap.saturating_add(1));
+        if matched_lines.len() > cap {
+            matched_lines.truncate(cap);
+            file_truncated = true;
+        }
         count = matched_lines.len();
         if count > 0 {
             lines = split_lines_like_js(content);
@@ -1157,7 +1181,6 @@ pub(crate) async fn run_content_search_in_process(
         can_text_ci_precheck,
         multiline,
         output_mode: query.output_mode,
-        max_results,
         per_file_cap,
     });
 
@@ -1230,8 +1253,13 @@ pub(crate) async fn run_content_search_in_process(
                 break;
             }
         };
-        let (chunk_idx, this_chunk_timed_out, batch_results) =
-            joined.map_err(|e| format!("content scan batch failed: {e}"))?;
+        let (chunk_idx, this_chunk_timed_out, batch_results) = match joined {
+            Ok(value) => value,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                return Err(format!("content scan batch failed: {e}"));
+            }
+        };
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
 
         while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {

@@ -581,6 +581,7 @@ async fn execute_single_query(
                     res.truncated,
                     res.budget_exceeded,
                     true,
+                    budget.remaining_ms(),
                 )
                 .await;
                 return ExecutedQuerySection {
@@ -810,14 +811,38 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     }
 
     let mut ordered_opt: Vec<Option<ExecutedQuerySection>> = (0..q_len).map(|_| None).collect();
+    let mut worker_errors: Vec<String> = Vec::new();
     while let Some(res) = join_set.join_next().await {
-        if let Ok((idx, sec)) = res
-            && let Some(slot) = ordered_opt.get_mut(idx)
-        {
-            *slot = Some(sec);
+        match res {
+            Ok((idx, sec)) => {
+                if let Some(slot) = ordered_opt.get_mut(idx) {
+                    *slot = Some(sec);
+                }
+            }
+            Err(join_err) => worker_errors.push(format!("query task failed: {join_err}")),
         }
     }
-    let executed: Vec<ExecutedQuerySection> = ordered_opt.into_iter().flatten().collect();
+    let fallback_err = if worker_errors.is_empty() {
+        "query task exited without producing a result".to_string()
+    } else {
+        worker_errors.join("; ")
+    };
+    let executed: Vec<ExecutedQuerySection> = ordered_opt
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                let header = format!("## Query {}", idx + 1);
+                ExecutedQuerySection {
+                    text: format!("{header}\nError: {fallback_err}"),
+                    header,
+                    schema_error: false,
+                    custom_fit: None,
+                    content_result: None,
+                }
+            })
+        })
+        .collect();
 
     let separator = "\n\n";
     let raw_sections: Vec<String> = executed.iter().map(|e| e.text.clone()).collect();

@@ -161,12 +161,14 @@ pub(crate) fn non_interactive_git_env() -> HashMap<String, String> {
 pub fn tokenize_args(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut has_token = false;
     let mut quote: Option<char> = None;
     let mut escape = false;
 
     for ch in input.chars() {
         if escape {
             current.push(ch);
+            has_token = true;
             escape = false;
             continue;
         }
@@ -184,21 +186,27 @@ pub fn tokenize_args(input: &str) -> Result<Vec<String>, String> {
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            has_token = true;
             continue;
         }
         if is_js_whitespace(ch) {
-            if !current.is_empty() {
+            if has_token {
                 tokens.push(std::mem::take(&mut current));
+                has_token = false;
             }
             continue;
         }
         current.push(ch);
+        has_token = true;
     }
 
     if quote.is_some() {
         return Err("Unterminated quote in git query".to_string());
     }
-    if !current.is_empty() {
+    if escape {
+        return Err("Trailing escape backslash in git query".to_string());
+    }
+    if has_token {
         tokens.push(current);
     }
     Ok(tokens)
@@ -571,16 +579,24 @@ pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> 
     }
 
     let rest = tokens.get(1..).unwrap_or(&[]);
+    let mut after_double_dash = false;
     for arg in rest {
         if matches!(arg.as_str(), "&&" | "||" | ";" | "|") {
             return Err(format!(
                 "Shell operator '{arg}' is not supported in git queries; split chained commands into separate batch_search queries"
             ));
         }
+        if after_double_dash {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
         let flag_name = flag_name_of(arg);
-        let is_grep_count_short_flag =
-            subcmd == "grep" && arg.starts_with("-c") && !arg.contains('=');
-        if !is_grep_count_short_flag
+        let is_allowed_c_flag = (subcmd == "grep" && arg.starts_with("-c") && !arg.contains('='))
+            || (subcmd == "ls-files" && arg == "-c");
+        if !is_allowed_c_flag
             && (FORBIDDEN_GIT_GLOBAL_FLAGS.contains(&flag_name)
                 || arg.starts_with("--output=")
                 || flag_name == "--ext"
@@ -595,6 +611,18 @@ pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> 
     }
 
     match subcmd.as_str() {
+        "diff" => {
+            for arg in rest {
+                if arg == "--" {
+                    break;
+                }
+                if arg.starts_with("--") && flag_name_of(arg) == "--no-index" {
+                    return Err(format!(
+                        "Flag '{arg}' is not allowed in read-only git diff query"
+                    ));
+                }
+            }
+        }
         "status" => validate_status_args(rest)?,
         "branch" => validate_branch_args(rest)?,
         "tag" => validate_tag_args(rest)?,

@@ -975,17 +975,47 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
     }
 
     let mut outcomes_opt: Vec<Option<CheckRunOutcome>> = (0..total_cmds).map(|_| None).collect();
+    let mut worker_errors: Vec<String> = Vec::new();
     while let Some(res) = join_set.join_next().await {
-        if let Ok(batch) = res {
-            for item in batch {
-                let i = item.spec.index;
-                if let Some(slot) = outcomes_opt.get_mut(i) {
-                    *slot = Some(item);
+        match res {
+            Ok(batch) => {
+                for item in batch {
+                    let i = item.spec.index;
+                    if let Some(slot) = outcomes_opt.get_mut(i) {
+                        *slot = Some(item);
+                    }
                 }
+            }
+            Err(join_err) => {
+                worker_errors.push(format!("check worker task failed: {join_err}"));
             }
         }
     }
-    let outcomes: Vec<CheckRunOutcome> = outcomes_opt.into_iter().flatten().collect();
+    let fallback_err = if worker_errors.is_empty() {
+        "check worker task exited without producing an outcome".to_string()
+    } else {
+        worker_errors.join("; ")
+    };
+    let outcomes: Vec<CheckRunOutcome> = outcomes_opt
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            if let Some(outcome) = slot {
+                return Some(outcome);
+            }
+            let spec = specs_arc.get(idx)?.clone();
+            Some(CheckRunOutcome {
+                spec,
+                result: Some(ExecResult {
+                    error: Some(fallback_err.clone()),
+                    ..ExecResult::default()
+                }),
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            })
+        })
+        .collect();
     let wall_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(0);
 
     let passed_count = outcomes.iter().filter(|o| o.passed).count();

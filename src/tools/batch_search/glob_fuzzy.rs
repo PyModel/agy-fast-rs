@@ -130,33 +130,39 @@ async fn format_glob_walk_result(
     note_prefix: Option<&str>,
 ) -> String {
     let rel_prefix = to_posix_path(&relative_path(base_cwd, search_root));
-    let mut sorted_files = walked.files.clone();
-    sorted_files.sort_by(|a, b| cmp_utf16(a, b));
-    if sort_by == Some("mtime") {
+    let sorted_files: Vec<String> = if sort_by == Some("mtime") {
         let root_owned = search_root.to_path_buf();
-        let files_for_stat = sorted_files.clone();
-        let mtimes: HashMap<String, Option<i128>> = tokio::task::spawn_blocking(move || {
-            let mut map = HashMap::with_capacity(files_for_stat.len());
-            for file in files_for_stat {
-                let mt = lstat_mtime_ns(&root_owned.join(&file));
-                map.insert(file, mt);
-            }
-            map
+        let files_owned = walked.files.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut with_mtime: Vec<(String, Option<i128>)> = files_owned
+                .into_iter()
+                .map(|file| {
+                    let mt = lstat_mtime_ns(&root_owned.join(&file));
+                    (file, mt)
+                })
+                .collect();
+            with_mtime.sort_by(|a, b| {
+                let ord = match (a.1, b.1) {
+                    (Some(va), Some(vb)) => vb.cmp(&va),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                };
+                ord.then_with(|| cmp_utf16(&a.0, &b.0))
+            });
+            with_mtime.into_iter().map(|(f, _)| f).collect()
         })
         .await
-        .unwrap_or_default();
-        sorted_files.sort_by(|a, b| {
-            let ma = mtimes.get(a).copied().flatten();
-            let mb = mtimes.get(b).copied().flatten();
-            let ord = match (ma, mb) {
-                (Some(va), Some(vb)) => vb.cmp(&va),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            };
-            ord.then_with(|| cmp_utf16(a, b))
-        });
-    }
+        .unwrap_or_else(|_| {
+            let mut fallback = walked.files.clone();
+            fallback.sort_by(|a, b| cmp_utf16(a, b));
+            fallback
+        })
+    } else {
+        let mut files = walked.files.clone();
+        files.sort_by(|a, b| cmp_utf16(a, b));
+        files
+    };
 
     let items: Vec<String> = sorted_files
         .iter()
@@ -221,10 +227,20 @@ pub(crate) async fn run_glob_query(
     let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 300, 80);
     let trimmed = js_trim(&query.pattern);
     let pattern = if trimmed.is_empty() { "**/*" } else { trimmed };
-    let matcher = glob_to_regex(pattern)?;
+    let is_negated = pattern.starts_with('!');
+    let effective_pattern = if is_negated {
+        let stripped = pattern.strip_prefix('!').unwrap_or(pattern);
+        if stripped.is_empty() {
+            return Err("Negated glob pattern must not be empty".to_string());
+        }
+        stripped
+    } else {
+        pattern
+    };
+    let matcher = glob_to_regex(effective_pattern)?;
     let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
     let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
-    let match_basename = !pattern.contains('/');
+    let match_basename = !effective_pattern.contains('/');
     let include_hidden = should_include_hidden(search_root, base_cwd, &[Some(pattern)]);
 
     if is_file_target {
@@ -236,10 +252,11 @@ pub(crate) async fn run_glob_query(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&rel);
-        if matcher.is_match(&rel) || (match_basename && matcher.is_match(base)) {
+        let raw_match = matcher.is_match(&rel) || (match_basename && matcher.is_match(base));
+        if if is_negated { !raw_match } else { raw_match } {
             return Ok(rel);
         }
-        if let Some(fallback) = build_glob_fallback_plan(pattern) {
+        if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
             return Ok(if (fallback.match_fn)(&rel, base) {
                 format!("{}\n{rel}", fallback.matched_note)
             } else {
@@ -257,9 +274,9 @@ pub(crate) async fn run_glob_query(
     }
 
     let scan_limit = (max_results + 1).max(2000);
-    let pattern_owned = pattern.to_string();
-    let is_negated = pattern.starts_with('!');
-    let literal_override = !match_basename && !pattern.contains(['*', '?', '[', '{', '}']);
+    let pattern_owned = effective_pattern.to_string();
+    let literal_override =
+        !is_negated && !match_basename && !effective_pattern.contains(['*', '?', '[', '{', '}']);
     let root_owned = search_root.to_path_buf();
     let cwd_owned = base_cwd.to_path_buf();
     let dir_cache = budget.dir_cache.clone();
@@ -274,14 +291,12 @@ pub(crate) async fn run_glob_query(
             if !mt_clone.matches_rel(rel_posix) {
                 return false;
             }
-            if matcher.is_match(rel_posix) {
-                return true;
-            }
-            if match_basename {
+            let mut hit = matcher.is_match(rel_posix);
+            if !hit && match_basename {
                 let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-                return matcher.is_match(base);
+                hit = matcher.is_match(base);
             }
-            false
+            if is_negated { !hit } else { hit }
         };
         let unignore = move |dir_name: &str, _rel: &str| -> bool {
             glob_targets_dir(&pat_for_unignore, dir_name)
@@ -325,7 +340,7 @@ pub(crate) async fn run_glob_query(
         );
     }
 
-    if let Some(fallback) = build_glob_fallback_plan(&pattern_owned) {
+    if !is_negated && let Some(fallback) = build_glob_fallback_plan(&pattern_owned) {
         let fallback_remaining_ms = budget.effective_walk_timeout_ms();
         if fallback_remaining_ms == 0 {
             return Ok(
