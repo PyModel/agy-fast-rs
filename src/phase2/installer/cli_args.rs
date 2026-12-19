@@ -47,6 +47,7 @@ pub struct InstallerOptions {
     pub print_rules: bool,
     pub bin_shim: bool,
     pub bin_shim_dir: String,
+    pub tune: bool,
 }
 
 impl Default for InstallerOptions {
@@ -87,6 +88,7 @@ impl Default for InstallerOptions {
             print_rules: false,
             bin_shim: false,
             bin_shim_dir: String::new(),
+            tune: false,
         }
     }
 }
@@ -197,6 +199,8 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
             opts.print_rules = true;
         } else if a == "--bin-shim" {
             opts.bin_shim = true;
+        } else if a == "--tune" {
+            opts.tune = true;
         } else if match_flag(a, "--skip-version") {
             let (value, next_idx) = consume_flag_value(
                 args,
@@ -732,6 +736,11 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
             "--json is only supported with the 'doctor', 'status', or 'config' commands.",
         ));
     }
+    if opts.tune && !matches!(cmd, "doctor" | "status") {
+        return Err(String::from(
+            "--tune is only supported with the 'doctor' or 'status' commands.",
+        ));
+    }
     if (opts.bin_shim || !opts.bin_shim_dir.is_empty())
         && !matches!(
             cmd,
@@ -793,6 +802,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
+  --tune                        (doctor, status) Include local tuning recommendations
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args

@@ -227,6 +227,7 @@ fn dispatch_inner(args: &[String], parsed_json_mode: &mut Option<bool>) -> Resul
                 check_bin_shims: true,
                 skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
                 json: opts.json,
+                tune: opts.tune,
             };
             let outcome = doctor::run_doctor(&opts.target_dir, opts.quiet, &doc_opts)?;
             Ok(u8::from(!outcome.ok))

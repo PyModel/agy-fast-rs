@@ -505,6 +505,8 @@ pub(crate) struct DoctorTextContext<'a> {
     pub local_storage: Option<&'a Value>,
     pub context_hygiene: Option<&'a Value>,
     pub check_storage: bool,
+    pub tuning_recommendations:
+        Option<&'a [crate::phase2::benchmark::suggest::TuningRecommendation]>,
 }
 
 pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
@@ -883,5 +885,18 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
             String::new()
         };
         println!("  - Swarm brief : agy-fast swarm-brief{flag}");
+    }
+    if let Some(recs) = ctx.tuning_recommendations {
+        if recs.is_empty() {
+            println!("  - Tuning      : OK (no config recommendations)");
+        } else {
+            println!("  - Tuning      : {} recommendation(s):", recs.len());
+            for rec in recs {
+                println!(
+                    "      [{}] {} -> {} ({})",
+                    rec.severity, rec.id, rec.command, rec.evidence
+                );
+            }
+        }
     }
 }

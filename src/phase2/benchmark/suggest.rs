@@ -1,0 +1,198 @@
+//! Self-reinforcing local tuning advisor (`agy-fast-mcp benchmark suggest` / `agy-fast doctor --tune`).
+//!
+//! Derives concrete, copy-pasteable configuration and workflow recommendations strictly from
+//! local Antigravity transcripts and `doctor` diagnostics (100% offline, zero cloud upload).
+
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::core::{BenchmarkMetrics, evaluate_benchmark_diagnostics};
+
+/// Actionable tuning recommendation backed by local evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TuningRecommendation {
+    pub id: String,
+    pub severity: String,
+    pub evidence: String,
+    pub command: String,
+    pub rationale: String,
+}
+
+/// Generate concrete local configuration and routing recommendations from
+/// optional transcript [`BenchmarkMetrics`] and optional `doctor` JSON report.
+#[must_use]
+pub fn generate_tuning_recommendations(
+    metrics: Option<&BenchmarkMetrics>,
+    doctor_report: Option<&Value>,
+) -> Vec<TuningRecommendation> {
+    let mut recs: Vec<TuningRecommendation> = Vec::new();
+
+    if let Some(m) = metrics {
+        for diag in evaluate_benchmark_diagnostics(m, None) {
+            let (command, rationale) = match diag.code {
+                "redundant-edit-file" => (
+                    "agy-fast config --rules-profile default".to_owned(),
+                    "Keep multi-file edit batching rules active so consecutive edits collapse into one apply_edits call.".to_owned(),
+                ),
+                "run-checks-full-overuse" => (
+                    "agy-fast config --spill on".to_owned(),
+                    "Omit outputMode (defaults to compact) on build/test checks and enable spill cache for verbose logs.".to_owned(),
+                ),
+                "run-checks-single-cmd" => (
+                    "agy-fast doctor".to_owned(),
+                    "Route single shell commands to built-in run_command and reserve run_checks for >=2 concurrent checks.".to_owned(),
+                ),
+                "swarm-low-coverage" => (
+                    "agy-fast config --swarm-rules on".to_owned(),
+                    "Enable swarm worker routing guidance so subagents and swarm workers use agy-fast-mcp --cli.".to_owned(),
+                ),
+                _ => (
+                    "agy-fast doctor".to_owned(),
+                    "Review local routing rules and tool configuration.".to_owned(),
+                ),
+            };
+            recs.push(TuningRecommendation {
+                id: diag.code.to_owned(),
+                severity: diag.severity.to_owned(),
+                evidence: diag.message,
+                command,
+                rationale,
+            });
+        }
+    }
+
+    if let Some(report) = doctor_report {
+        if report
+            .pointer("/toolLoading/acpEagerRisk")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            recs.push(TuningRecommendation {
+                id: "acp-tool-loading-lazy".to_owned(),
+                severity: "warn".to_owned(),
+                evidence: "ACP/Desktop profile has eager tool loading risk.".to_owned(),
+                command: "agy-fast config --tool-loading lazy".to_owned(),
+                rationale: "Switch to lazy tool loading to avoid upfront schema bloat in isolated ACP profiles.".to_owned(),
+            });
+        }
+
+        if report
+            .pointer("/toolLoading/mismatch")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || report
+                .pointer("/toolProfile/mismatch")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            recs.push(TuningRecommendation {
+                id: "sync-tool-config".to_owned(),
+                severity: "warn".to_owned(),
+                evidence: "Saved toolLoading/toolProfile differs from installed mcp_config.json."
+                    .to_owned(),
+                command: "agy-fast install --force".to_owned(),
+                rationale: "Re-sync installed mcp_config.json with saved preferences.".to_owned(),
+            });
+        }
+
+        if let Some(oversized) = report
+            .pointer("/hostHygiene/oversizedRules")
+            .and_then(Value::as_array)
+            && !oversized.is_empty()
+        {
+            recs.push(TuningRecommendation {
+                id: "compact-rules-profile".to_owned(),
+                severity: "warn".to_owned(),
+                evidence: format!(
+                    "{} workspace/global rule file(s) exceed Antigravity's 24,000 B truncation cap.",
+                    oversized.len()
+                ),
+                command: "agy-fast config --rules-profile compact".to_owned(),
+                rationale: "Use the compact plugin rules profile and trim oversized workspace rules to avoid silent truncation.".to_owned(),
+            });
+        }
+
+        if let Some(stale) = report
+            .pointer("/hostHygiene/staleDisabledMcp")
+            .and_then(Value::as_array)
+            && !stale.is_empty()
+        {
+            recs.push(TuningRecommendation {
+                id: "clean-disabled-mcp-schemas".to_owned(),
+                severity: "info".to_owned(),
+                evidence: format!(
+                    "{} stale MCP schema dir(s) remain from disabled plugins.",
+                    stale.len()
+                ),
+                command: "agy-fast doctor --json".to_owned(),
+                rationale: "Inspect hostHygiene.staleDisabledMcp and remove unused plugin schema directories manually.".to_owned(),
+            });
+        }
+
+        if report
+            .pointer("/spillCache/enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            recs.push(TuningRecommendation {
+                id: "enable-spill-cache".to_owned(),
+                severity: "info".to_owned(),
+                evidence: "Spill cache is currently disabled.".to_owned(),
+                command: "agy-fast config --spill on".to_owned(),
+                rationale: "Enabling spill cache preserves full truncated tool output on disk for targeted follow-up reads.".to_owned(),
+            });
+        }
+
+        let total_bytes = report
+            .pointer("/localStorage/totalTrackedBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let stale_sessions = report
+            .pointer("/localStorage/staleSessions60d")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if total_bytes >= crate::phase2::installer::hygiene::STORAGE_WARN_BYTES
+            || usize::try_from(stale_sessions).unwrap_or(usize::MAX)
+                >= crate::phase2::installer::hygiene::STORAGE_WARN_STALE_SESSIONS
+        {
+            recs.push(TuningRecommendation {
+                id: "prune-old-storage".to_owned(),
+                severity: "info".to_owned(),
+                evidence: format!(
+                    "Local Antigravity storage tracks {total_bytes} bytes with {stale_sessions} sessions older than 60 days."
+                ),
+                command: "agy-fast doctor --json".to_owned(),
+                rationale: "Archive or prune old Antigravity brain sessions manually if disk usage or startup slows down.".to_owned(),
+            });
+        }
+    }
+
+    recs
+}
+
+/// Format tuning recommendations as a concise Markdown list.
+#[must_use]
+pub fn format_recommendations_markdown(recs: &[TuningRecommendation]) -> String {
+    if recs.is_empty() {
+        return String::from(
+            "# agy-fast Tuning Advisor\n\nNo tuning issues detected. Your current configuration looks healthy.\n",
+        );
+    }
+    let mut out = String::from("# agy-fast Tuning Advisor\n\n");
+    for (idx, r) in recs.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{}. **[{}]** `{}` — {}\n   - Suggested command: `{}`\n   - Why: {}",
+            idx + 1,
+            r.severity,
+            r.id,
+            r.evidence,
+            r.command,
+            r.rationale
+        );
+    }
+    out
+}

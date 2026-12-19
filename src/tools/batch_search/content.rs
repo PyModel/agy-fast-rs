@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use memchr::memmem;
 use regex::{Regex, RegexBuilder};
+use tokio::task::JoinSet;
 
 use crate::utils::fs_utils::{
     DEFAULT_IGNORE_DIR_LIST, DecodeTextBufferOptions, TextFileEncoding, WalkOptions,
@@ -19,6 +21,8 @@ use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_
 
 pub const MAX_CONTEXT_LINES: usize = 20;
 const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+type ChunkScanResults = Vec<Result<Option<ScannedFile>, bool>>;
+type ChunkTaskOutput = (usize, bool, ChunkScanResults);
 pub(crate) const PERMISSION_DENIED_WARNING: &str =
     "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
 
@@ -1163,81 +1167,137 @@ pub(crate) async fn run_content_search_in_process(
     let mut any_file_truncated = false;
     let mut scan_timed_out = false;
 
-    for chunk in target_files.chunks(16) {
-        if truncated {
+    let chunks: Vec<Vec<(PathBuf, String)>> = target_files.chunks(16).map(<[_]>::to_vec).collect();
+    let total_chunks = chunks.len();
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(total_chunks.max(1));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let call_deadline = budget.call_deadline;
+
+    let mut join_set: JoinSet<ChunkTaskOutput> = JoinSet::new();
+    let mut chunks_iter = chunks.into_iter().enumerate();
+    let mut ready_chunks: BTreeMap<usize, (bool, ChunkScanResults)> = BTreeMap::new();
+    let mut next_chunk_idx = 0usize;
+
+    let spawn_chunk =
+        |js: &mut JoinSet<ChunkTaskOutput>, idx: usize, batch: Vec<(PathBuf, String)>| {
+            let plan_clone = Arc::clone(&plan);
+            let stop_clone = Arc::clone(&stop_flag);
+            js.spawn_blocking(move || {
+                let mut timed_out = false;
+                let mut results = Vec::with_capacity(batch.len());
+                for (abs, rel) in batch {
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if Instant::now() >= call_deadline {
+                        timed_out = true;
+                        break;
+                    }
+                    results.push(scan_single_file(&abs, rel, &plan_clone));
+                }
+                (idx, timed_out, results)
+            });
+        };
+
+    for _ in 0..workers {
+        let Some((idx, batch)) = chunks_iter.next() else {
             break;
-        }
-        if Instant::now() >= budget.call_deadline {
+        };
+        if Instant::now() >= call_deadline {
             scan_timed_out = true;
             truncated = true;
+            stop_flag.store(true, Ordering::Relaxed);
             break;
         }
-        let batch: Vec<(PathBuf, String)> = chunk.to_vec();
-        let plan_clone = Arc::clone(&plan);
-        let batch_results = tokio::task::spawn_blocking(move || {
-            batch
-                .into_iter()
-                .map(|(abs, rel)| scan_single_file(&abs, rel, &plan_clone))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(|e| format!("content scan batch failed: {e}"))?;
+        spawn_chunk(&mut join_set, idx, batch);
+    }
 
-        for res in batch_results {
-            let item = match res {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(is_perm) => {
-                    if is_perm {
-                        permission_denied_count += 1;
-                    }
-                    continue;
-                }
-            };
-            if summary {
-                if files.len() == max_results {
-                    truncated = true;
-                    break;
-                }
-                files.push(FileMatches {
-                    file: item.rel_file,
-                    lines: Vec::new(),
-                    count: Some(item.count),
-                    encoding: if item.encoding == TextFileEncoding::Gb18030 {
-                        Some(item.encoding)
-                    } else {
-                        None
-                    },
-                });
+    while let Some(joined) = join_set.join_next().await {
+        let (chunk_idx, chunk_timed_out, batch_results) =
+            joined.map_err(|e| format!("content scan batch failed: {e}"))?;
+        ready_chunks.insert(chunk_idx, (chunk_timed_out, batch_results));
+
+        while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
+            next_chunk_idx += 1;
+            if truncated {
                 continue;
             }
-            if item.file_truncated {
-                any_file_truncated = true;
-            }
-            if total_matches + item.matched_lines.len() > max_results {
-                let remaining = max_results.saturating_sub(total_matches);
-                if remaining > 0 {
-                    let kept = item.matched_lines.get(..remaining).unwrap_or(&[]);
-                    files.push(build_file_matches(
-                        item.rel_file,
-                        &item.lines,
-                        kept,
-                        context_lines,
-                        item.encoding,
-                    ));
-                    total_matches += kept.len();
-                }
+            if timed_out {
+                scan_timed_out = true;
                 truncated = true;
-                break;
+                stop_flag.store(true, Ordering::Relaxed);
             }
-            total_matches += item.matched_lines.len();
-            files.push(build_file_matches(
-                item.rel_file,
-                &item.lines,
-                &item.matched_lines,
-                context_lines,
-                item.encoding,
-            ));
+            for res in batch_results {
+                let item = match res {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    Err(is_perm) => {
+                        if is_perm {
+                            permission_denied_count += 1;
+                        }
+                        continue;
+                    }
+                };
+                if summary {
+                    if files.len() == max_results {
+                        truncated = true;
+                        stop_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    files.push(FileMatches {
+                        file: item.rel_file,
+                        lines: Vec::new(),
+                        count: Some(item.count),
+                        encoding: if item.encoding == TextFileEncoding::Gb18030 {
+                            Some(item.encoding)
+                        } else {
+                            None
+                        },
+                    });
+                    continue;
+                }
+                if item.file_truncated {
+                    any_file_truncated = true;
+                }
+                if total_matches + item.matched_lines.len() > max_results {
+                    let remaining = max_results.saturating_sub(total_matches);
+                    if remaining > 0 {
+                        let kept = item.matched_lines.get(..remaining).unwrap_or(&[]);
+                        files.push(build_file_matches(
+                            item.rel_file,
+                            &item.lines,
+                            kept,
+                            context_lines,
+                            item.encoding,
+                        ));
+                        total_matches += kept.len();
+                    }
+                    truncated = true;
+                    stop_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                total_matches += item.matched_lines.len();
+                files.push(build_file_matches(
+                    item.rel_file,
+                    &item.lines,
+                    &item.matched_lines,
+                    context_lines,
+                    item.encoding,
+                ));
+            }
+        }
+
+        if !truncated && let Some((idx, batch)) = chunks_iter.next() {
+            if Instant::now() >= call_deadline {
+                scan_timed_out = true;
+                truncated = true;
+                stop_flag.store(true, Ordering::Relaxed);
+            } else {
+                spawn_chunk(&mut join_set, idx, batch);
+            }
         }
     }
 

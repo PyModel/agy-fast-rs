@@ -354,6 +354,7 @@ async fn mcp_protocol_handles_ndjson_content_length_batch_and_errors() -> TestRe
                 "properties": { "msg": { "type": "string" } },
                 "required": ["msg"]
             }))?,
+            annotations: None,
             meta: None,
         }),
         Arc::new(|args| {

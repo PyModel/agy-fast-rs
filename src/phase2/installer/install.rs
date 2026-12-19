@@ -787,6 +787,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
         json: false,
+        tune: false,
     };
     let outcome = doctor::run_doctor(&resolved_dst, opts.quiet, &doc_opts)?;
     if !outcome.ok {

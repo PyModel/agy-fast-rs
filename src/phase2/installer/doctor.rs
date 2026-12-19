@@ -38,6 +38,7 @@ pub struct DoctorOptions {
     pub check_bin_shims: bool,
     pub skip_bin_shims: bool,
     pub json: bool,
+    pub tune: bool,
 }
 
 impl Default for DoctorOptions {
@@ -52,6 +53,7 @@ impl Default for DoctorOptions {
             check_bin_shims: false,
             skip_bin_shims: false,
             json: false,
+            tune: false,
         }
     }
 }
@@ -857,6 +859,19 @@ pub(crate) fn run_doctor(
         local_rules.clone().unwrap_or(Value::Null),
     );
 
+    let tuning_recommendations = if opts.tune {
+        let report_val = Value::Object(report.clone());
+        let recs = crate::phase2::benchmark::suggest::generate_tuning_recommendations(
+            None,
+            Some(&report_val),
+        );
+        let recs_json = serde_json::to_value(&recs).unwrap_or_else(|_| Value::Array(Vec::new()));
+        report.insert(String::from("tuningRecommendations"), recs_json);
+        Some(recs)
+    } else {
+        None
+    };
+
     if emit_json {
         emit_if_json(&report)?;
         return Ok(DoctorOutcome { ok, report });
@@ -914,6 +929,7 @@ pub(crate) fn run_doctor(
         local_storage: local_storage.as_ref(),
         context_hygiene: host_hygiene.as_ref(),
         check_storage: opts.check_storage,
+        tuning_recommendations: tuning_recommendations.as_deref(),
     });
 
     Ok(DoctorOutcome { ok, report })

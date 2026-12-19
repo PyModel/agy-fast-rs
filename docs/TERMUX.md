@@ -1,0 +1,32 @@
+# Termux Compatibility Guide
+
+Notes for running pure-Rust `agy-fast-rs` in Termux on Android with Google Antigravity CLI (`agy`).
+
+## 1. Prerequisites
+
+`agy-fast-rs` has zero Node.js and zero OpenSSL dependencies, and includes a built-in pure-Rust multi-core search engine (no external `rg` binary required).
+
+Install Rust and Git via Termux packages to build from source:
+
+```bash
+pkg install rust git
+git clone https://github.com/PyModel/agy-fast-rs.git
+cd agy-fast-rs
+./scripts/install.sh --from-source
+```
+
+## 2. Shell Command Execution (`run_checks`)
+
+In Antigravity CLI on Termux, built-in `run_command` can fail with `fork/exec .../agy.real: invalid argument`. Route non-interactive shell checks through `agy-fast`'s `run_checks` (`outputMode: "compact"`), keeping `timeoutSec <= 45` per command.
+
+On non-standard Android app prefixes (e.g., `PREFIX=/data/user/0/com.agy/files/usr` where `/data/data/com.termux/files/usr/bin/sh` does not exist), `run_checks` and `apply_edits(verify)` automatically resolve `$PREFIX/bin/sh` (falling back to `sh` on `PATH`, `/bin/sh`, or `/system/bin/sh`).
+
+## 3. Preserving Local Rule Overrides
+
+Place Termux-specific agent routing rules in `rules/AGENTS.local.md` (gitignored and preserved across plugin updates) with the YAML frontmatter required by Antigravity:
+
+```markdown
+---
+trigger: always_on
+---
+```

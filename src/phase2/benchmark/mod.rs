@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod core;
+pub mod stress;
+pub mod suggest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -813,6 +815,8 @@ fn print_usage() {
         "  agy-fast benchmark analyze --local [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--split-usage] [--json]",
         "  agy-fast benchmark compare --before <path> --after <path> [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
         "  agy-fast benchmark compare --surfaces [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
+        "  agy-fast benchmark stress [--scale=quick|standard|heavy] [--json]",
+        "  agy-fast benchmark suggest [--local | <path...>] [--recent <N>] [--since <TIME>] [--until <TIME>] [--days <N>] [--json]",
         "",
         "Options:",
         "  --local         Scan local Antigravity brain dirs (Desktop 2.0, CLI, IDE, and ACP)",
@@ -1165,6 +1169,156 @@ fn run_compare(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     0
 }
 
+fn run_stress(args: &[String]) -> u8 {
+    let mut scale = stress::StressScale::Standard;
+    let mut as_json = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args.get(i).map_or("", String::as_str);
+        if a == "--json" {
+            as_json = true;
+            i += 1;
+        } else if let Some(val) = a.strip_prefix("--scale=") {
+            let Some(parsed) = stress::StressScale::parse(val) else {
+                eprintln!(
+                    "Error: invalid --scale value '{val}' (expected: quick | standard | heavy)"
+                );
+                return 1;
+            };
+            scale = parsed;
+            i += 1;
+        } else if a == "--scale" {
+            let Some(val) = args.get(i + 1).map(String::as_str) else {
+                eprintln!("Error: --scale requires quick | standard | heavy");
+                return 1;
+            };
+            let Some(parsed) = stress::StressScale::parse(val) else {
+                eprintln!(
+                    "Error: invalid --scale value '{val}' (expected: quick | standard | heavy)"
+                );
+                return 1;
+            };
+            scale = parsed;
+            i += 2;
+        } else {
+            eprintln!("Error: unknown option for benchmark stress: {a}");
+            return 1;
+        }
+    }
+    match stress::run_stress_benchmark(scale) {
+        Ok(report) => {
+            if as_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        return 1;
+                    }
+                }
+            } else {
+                print!("{}", stress::format_stress_markdown(&report));
+            }
+            u8::from(!report.passed)
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            1
+        }
+    }
+}
+
+fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
+    let mut explicit_targets: Vec<String> = Vec::new();
+    let mut use_local = false;
+    let mut as_json = false;
+    let mut after_double_dash = false;
+    let mut window_state = SharedWindowState::default();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args.get(i).map_or("", String::as_str);
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a == "--json" {
+            as_json = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a == "--local" {
+            use_local = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') {
+            match try_consume_shared_window_flag(args, i, &mut window_state, now_ms) {
+                ConsumeWindowFlagResult::Error => return 1,
+                ConsumeWindowFlagResult::Consumed(next_idx) => {
+                    i = next_idx + 1;
+                    continue;
+                }
+                ConsumeWindowFlagResult::Unmatched => {
+                    eprintln!("Error: unknown option for benchmark suggest: {a}");
+                    return 1;
+                }
+            }
+        }
+        explicit_targets.push(a.to_owned());
+        i += 1;
+    }
+
+    let Some(window_opts) = finalize_time_window(&window_state, now_ms) else {
+        return 1;
+    };
+    let mut targets = explicit_targets;
+    if use_local || targets.is_empty() {
+        targets.extend(
+            discover_local_brain_dirs(env)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned()),
+        );
+    }
+
+    let mut opts = AnalyzeOptions {
+        recent: window_opts.recent,
+        since_ms: window_opts.since_ms,
+        until_ms: window_opts.until_ms,
+        concurrency: None,
+        skipped_files: Vec::new(),
+    };
+    let metrics = if targets.is_empty() {
+        None
+    } else {
+        match analyze_paths(&targets, &mut opts) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return 1;
+            }
+        }
+    };
+    warn_skipped_files(&opts.skipped_files);
+    let recs = suggest::generate_tuning_recommendations(metrics.as_ref(), None);
+    if as_json {
+        let payload = serde_json::json!({
+            "sessionsAnalyzed": metrics.as_ref().map_or(0, |m| m.sessions),
+            "recommendations": recs,
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", suggest::format_recommendations_markdown(&recs));
+    }
+    0
+}
+
 pub fn run_benchmark_cli(args: &[String]) -> u8 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -1176,6 +1330,8 @@ pub fn run_benchmark_cli(args: &[String]) -> u8 {
     match args.first().map(String::as_str) {
         Some("analyze") => run_analyze(args, now_ms, &env),
         Some("compare") => run_compare(args, now_ms, &env),
+        Some("stress") => run_stress(args),
+        Some("suggest") => run_suggest(args, now_ms, &env),
         _ => {
             print_usage();
             1

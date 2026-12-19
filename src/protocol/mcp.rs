@@ -36,6 +36,22 @@ const MAX_BATCH_SIZE: usize = 64;
 const MAX_CONCURRENT_TOOLS: usize = 16;
 const OUTGOING_CHANNEL_CAPACITY: usize = 256;
 
+/// Optional MCP tool behavioral annotations (`tools/list`, MCP 2025-03-26+).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
 /// Tool schema advertised by `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,11 +59,17 @@ pub struct McpToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<McpToolAnnotations>,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Map<String, Value>>,
 }
 
 /// Static or lazily evaluated tool definition provider.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Static variant holds a single tool schema registered once at server startup"
+)]
 #[derive(Clone)]
 pub enum McpToolDefinitionProvider {
     Static(McpToolDefinition),
@@ -201,6 +223,8 @@ struct PendingToolCall {
     handler: McpToolHandler,
     args: Map<String, Value>,
     wait_roots_seq: Option<u64>,
+    progress_token: Option<Value>,
+    use_content_length: bool,
 }
 
 enum PreparedDispatch {
@@ -326,7 +350,9 @@ impl McpStdioServer {
         }
         match prepared {
             PreparedDispatch::Ready(resp) => resp,
-            PreparedDispatch::Pending(call) => Some(execute_tool_call(&self.inner, call).await),
+            PreparedDispatch::Pending(call) => {
+                Some(execute_tool_call(&self.inner, call, None).await)
+            }
         }
     }
 
@@ -878,6 +904,7 @@ async fn dispatch_raw_json(
                         slots.push(None);
                         let call_id = call.id.clone();
                         let task_inner = Arc::clone(&inner_clone);
+                        let task_tx = tx_clone.clone();
                         pending_tasks.push((
                             idx,
                             call_id,
@@ -885,7 +912,7 @@ async fn dispatch_raw_json(
                                 let Ok(_permit) = task_inner.tool_semaphore.acquire().await else {
                                     return jsonrpc_error(call.id, -32603, "Internal error");
                                 };
-                                execute_tool_call(&task_inner, call).await
+                                execute_tool_call(&task_inner, call, Some(&task_tx)).await
                             }),
                         ));
                     }
@@ -927,11 +954,12 @@ async fn dispatch_raw_json(
             let inner_clone = Arc::clone(inner);
             let tx_clone = out_tx.clone();
             join_set.spawn(async move {
+                let task_tx = tx_clone.clone();
                 let resp = match tokio::spawn(async move {
                     let Ok(_permit) = inner_clone.tool_semaphore.acquire().await else {
                         return jsonrpc_error(call.id, -32603, "Internal error");
                     };
-                    execute_tool_call(&inner_clone, call).await
+                    execute_tool_call(&inner_clone, call, Some(&task_tx)).await
                 })
                 .await
                 {
@@ -1235,11 +1263,20 @@ fn prepare_tool_call(
         None
     };
 
+    let progress_token = params
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+        .and_then(|meta| meta.get("progressToken"))
+        .filter(|tok| matches!(tok, Value::String(_) | Value::Number(_)))
+        .cloned();
+
     PreparedDispatch::Pending(PendingToolCall {
         id,
         handler,
         args,
         wait_roots_seq,
+        progress_token,
+        use_content_length,
     })
 }
 
@@ -1303,12 +1340,43 @@ async fn wait_for_roots(inner: &ServerInner, min_seq: u64) {
     }
 }
 
-async fn execute_tool_call(inner: &ServerInner, call: PendingToolCall) -> Value {
+async fn emit_progress_notification(
+    out_tx: &mpsc::Sender<OutgoingFrame>,
+    token: &Value,
+    progress: u64,
+    total: u64,
+    use_content_length: bool,
+) {
+    send_frame(
+        out_tx,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress,
+                "total": total,
+            },
+        }),
+        use_content_length,
+    )
+    .await;
+}
+
+async fn execute_tool_call(
+    inner: &ServerInner,
+    call: PendingToolCall,
+    out_tx: Option<&mpsc::Sender<OutgoingFrame>>,
+) -> Value {
     if let Some(min_seq) = call.wait_roots_seq {
         wait_for_roots(inner, min_seq).await;
     }
 
-    match (call.handler)(call.args).await {
+    if let (Some(tx), Some(token)) = (out_tx, call.progress_token.as_ref()) {
+        emit_progress_notification(tx, token, 0, 1, call.use_content_length).await;
+    }
+
+    let response = match (call.handler)(call.args).await {
         Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": call.id,
@@ -1325,7 +1393,13 @@ async fn execute_tool_call(inner: &ServerInner, call: PendingToolCall) -> Value 
                 "isError": true,
             },
         }),
+    };
+
+    if let (Some(tx), Some(token)) = (out_tx, call.progress_token.as_ref()) {
+        emit_progress_notification(tx, token, 1, 1, call.use_content_length).await;
     }
+
+    response
 }
 
 fn receive_roots(inner: &ServerInner, result: Option<&Value>) {

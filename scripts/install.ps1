@@ -145,6 +145,23 @@ function Find-LatestTagWithAssets {
     return ""
 }
 
+function Get-WindowsTargetTriple {
+    $arch = ""
+    try {
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    } catch {
+        if ($env:PROCESSOR_ARCHITEW6432) {
+            $arch = $env:PROCESSOR_ARCHITEW6432
+        } elseif ($env:PROCESSOR_ARCHITECTURE) {
+            $arch = $env:PROCESSOR_ARCHITECTURE
+        }
+    }
+    if ($arch -match '^(?i)arm64$') {
+        return "aarch64-pc-windows-msvc"
+    }
+    return "x86_64-pc-windows-msvc"
+}
+
 function Resolve-ShimDir {
     param([string]$InputDir)
     $trimmed = if ($InputDir) { $InputDir.Trim() } else { "" }
@@ -243,7 +260,7 @@ try {
         $resolvedBin = $found.FullName
         $useEmbeddedBundle = $true
     } else {
-        $triple = "x86_64-pc-windows-msvc"
+        $triple = Get-WindowsTargetTriple
         $archiveName = "agy-fast-rs-$triple.zip"
         $checksumName = "$archiveName.sha256"
         $tag = ""
@@ -270,6 +287,17 @@ try {
 
         Write-Info "Downloading $archiveName ($Version) from $Repo..."
         $httpCode = Download-ReleaseFile -Uri $archiveUrl -OutFile $archivePath
+        if ($httpCode -eq 404 -and $triple -eq "aarch64-pc-windows-msvc") {
+            Write-Info "Windows ARM64 archive not published for $Version; falling back to x86_64-pc-windows-msvc (Prism-compatible)..."
+            $triple = "x86_64-pc-windows-msvc"
+            $archiveName = "agy-fast-rs-$triple.zip"
+            $checksumName = "$archiveName.sha256"
+            $archiveUrl = "$baseUrl/$archiveName"
+            $checksumUrl = "$baseUrl/$checksumName"
+            $archivePath = Join-Path $workDir $archiveName
+            $checksumPath = Join-Path $workDir $checksumName
+            $httpCode = Download-ReleaseFile -Uri $archiveUrl -OutFile $archivePath
+        }
         if ($httpCode -eq 404 -and $Version -eq "latest") {
             $fallbackTag = Find-LatestTagWithAssets -RepoName $Repo -ArchiveName $archiveName -ChecksumName $checksumName
             if ($fallbackTag) {

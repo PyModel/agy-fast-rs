@@ -371,6 +371,7 @@ async fn s9_mcp_single_and_batch_panics_return_internal_error() -> TestResult {
             name: "boom".to_owned(),
             description: "Panics".to_owned(),
             input_schema: Map::new(),
+            annotations: None,
             meta: None,
         }),
         Arc::new(|_args| {
@@ -420,6 +421,7 @@ async fn s10_and_s11_mcp_content_length_smuggling_and_batch_cap() -> TestResult 
             name: "ping".to_owned(),
             description: "Ping".to_owned(),
             input_schema: Map::new(),
+            annotations: None,
             meta: None,
         }),
         Arc::new(move |_| {
