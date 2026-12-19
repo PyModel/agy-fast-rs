@@ -510,7 +510,7 @@ pub(super) fn render_slices(
                         };
                         if !emitted_spans.insert((start, end)) {
                             blocks.push(format!(
-                                "--- [{}] {}{detail_tag} L{start}-L{end} (already shown above) ---",
+                                "--- [{}] {}{detail_tag} L{start}-L{end} (see earlier match) ---",
                                 hit.sym.kind, hit.qualified_name
                             ));
                             continue;
@@ -521,9 +521,16 @@ pub(super) fn render_slices(
                             let signature = first
                                 .split_once('{')
                                 .map_or(first, |(head, _)| head.trim_end());
+                            let prefix =
+                                if rel_path.starts_with(crate::utils::utf16::is_js_whitespace) {
+                                    "./"
+                                } else {
+                                    ""
+                                };
+                            let preview = crate::utils::utf16::slice_utf8_bytes(signature, 240);
                             signatures.insert(blocks.len(), format!(
-                                "--- [{}] {} [skeleton] L{start}-L{end} ---\n{signature} …\nlineRanges: {rel_path}:{start}-{end}",
-                                hit.sym.kind, hit.qualified_name
+                                "--- [{}] [skeleton] ---\nlineRanges: {prefix}{rel_path}:{start}-{end}\n{preview} …",
+                                hit.sym.kind
                             ));
                         }
                         let mut snippet = Vec::with_capacity(end.saturating_sub(start) + 2);
@@ -782,7 +789,17 @@ fn fit_symbols(
 ) -> String {
     let mut remaining_chars = utf16_len(&text);
     let mut remaining_bytes = text.len();
-    alternatives.sort_by_key(|(range, short)| std::cmp::Reverse(range.len() - short.len()));
+    let char_deficit = remaining_chars.saturating_sub(chars);
+    let byte_deficit = remaining_bytes.saturating_sub(bytes);
+    alternatives.sort_by_cached_key(|(range, short)| {
+        let units =
+            utf16_len(text.get(range.clone()).unwrap_or_default()).saturating_sub(utf16_len(short));
+        let saved = range.len() - short.len();
+        std::cmp::Reverse((
+            units >= char_deficit && saved >= byte_deficit,
+            if char_deficit > 0 { units } else { saved },
+        ))
+    });
     let mut selected = Vec::new();
     for (range, short) in alternatives {
         if remaining_chars <= chars && remaining_bytes <= bytes {

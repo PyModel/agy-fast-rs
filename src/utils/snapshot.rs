@@ -31,7 +31,7 @@ pub const ANTIGRAVITY_RULE_FILE_MAX_BYTES: u64 = 24_000;
 const DEFAULT_MAX_CHARS: usize = 1500;
 const DEFAULT_GIT_TIMEOUT_MS: u64 = 800;
 const GIT_STATUS_TRACKED_FALLBACK_MAX_MS: u64 = 350;
-const SNAPSHOT_IGNORE_MAX_BYTES: u64 = 64 * 1024;
+const SNAPSHOT_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_MANIFEST_MAX_BYTES: u64 = 256 * 1024;
 const SNAPSHOT_GIT_META_MAX_BYTES: u64 = 8 * 1024;
 const MAX_NESTED_RULE_ANCHOR_CHARS: usize = 120;
@@ -566,14 +566,16 @@ pub async fn build_workspace_snapshot_with_options(
     cwd: &Path,
     options: &SnapshotOptions,
 ) -> Option<String> {
-    build_session_snapshot(cwd, options, false).await
+    build_session_snapshot(cwd, options, false)
+        .await
+        .map(|(text, _)| text)
 }
 
 pub(crate) async fn build_session_snapshot(
     cwd: &Path,
     options: &SnapshotOptions,
     stable_prefix_only: bool,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     let max_chars = options.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
     let max_bytes = options.max_bytes.unwrap_or(max_chars).min(max_chars);
     let git_timeout_ms = options.git_timeout_ms.unwrap_or(DEFAULT_GIT_TIMEOUT_MS);
@@ -635,7 +637,7 @@ pub(crate) async fn build_session_snapshot(
                     &workspace_canon,
                     &cwd.join(ignore_name),
                     deadline,
-                    SNAPSHOT_IGNORE_MAX_BYTES,
+                    crate::utils::gitignore::MAX_IGNORE_FILE_BYTES,
                 )
                 .await
             {
@@ -790,6 +792,11 @@ pub(crate) async fn build_session_snapshot(
         }
     };
 
+    let stable_len = if static_sections.is_empty() {
+        0
+    } else {
+        static_prefix.len()
+    };
     if let Some(ref git_s) = git_summary
         && !git_s.is_empty()
     {
@@ -811,7 +818,7 @@ pub(crate) async fn build_session_snapshot(
         }
     }
 
-    Some(static_prefix)
+    Some((static_prefix, stable_len))
 }
 
 mod git;

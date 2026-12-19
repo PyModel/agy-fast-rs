@@ -5,6 +5,9 @@ set -euo pipefail
 base=${GITHUB_BASE_REF:-main}
 if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
   base=${PUSH_BASE:?Missing previous commit}
+  if [[ $base =~ ^[0-9a-f]{40}$ ]] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+    git fetch --no-tags origin "$base"
+  fi
 elif git rev-parse --verify --quiet "origin/$base" >/dev/null; then
   base="origin/$base"
 fi

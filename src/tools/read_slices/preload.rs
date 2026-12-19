@@ -138,7 +138,12 @@ fn read_text_file_bounded_single_open(
         lines.push(line.to_string());
     }
     Ok(LoadedFile {
-        revision: if need_revision {
+        revision: if matches!(
+            decoded.encoding,
+            TextFileEncoding::Utf16Le | TextFileEncoding::Utf16Be
+        ) {
+            " [read-only]".to_owned()
+        } else if need_revision {
             format!(
                 " [rev:{}]",
                 crate::utils::revision::content_rev(&decoded.content)

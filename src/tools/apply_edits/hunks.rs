@@ -768,7 +768,12 @@ pub(super) fn apply_spans_preserving_mixed_eol(
         for segment in replacement.split_inclusive('\n') {
             if let Some(body) = segment.strip_suffix('\n') {
                 out.push_str(body);
-                out.push_str(endings.at(line));
+                // Keep a literal CR distinct from the newline on the next normalized read.
+                out.push_str(if out.ends_with('\r') {
+                    "\r\n"
+                } else {
+                    endings.at(line)
+                });
                 line = (line + 1).min(next_line);
             } else {
                 out.push_str(segment);

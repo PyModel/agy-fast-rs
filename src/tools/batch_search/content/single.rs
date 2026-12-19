@@ -238,7 +238,7 @@ pub(crate) async fn run_content_search_in_process(
                 {
                     return None;
                 }
-                let need_index = !indexed_mask.get(i).copied().unwrap_or(false);
+                let need_index = matches!(indexed_mask.get(i), Some(None));
                 Some((abs, need_index.then_some(rel_from_root), display_rel))
             })
             .collect()
@@ -249,7 +249,7 @@ pub(crate) async fn run_content_search_in_process(
     let mut truncated = false;
     let mut any_file_truncated = false;
     let mut scan_timed_out = false;
-    let mut postings_left = crate::utils::trigram::MAX_POSTINGS;
+    let postings_left = Arc::new(super::AtomicUsize::new(crate::utils::trigram::MAX_POSTINGS));
     let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
     let chunks: Vec<Vec<(PathBuf, Option<String>, String)>> =
@@ -271,6 +271,7 @@ pub(crate) async fn run_content_search_in_process(
                        idx: usize,
                        batch: Vec<(PathBuf, Option<String>, String)>| {
         let plan_clone = Arc::clone(&plan);
+        let remaining = Arc::clone(&postings_left);
         let stop_clone = Arc::clone(&stop_flag);
         js.spawn_blocking(move || {
             let mut timed_out = false;
@@ -289,6 +290,7 @@ pub(crate) async fn run_content_search_in_process(
                     rel,
                     &plan_clone,
                     rel_for_trigram,
+                    &remaining,
                     &mut chunk_trigrams,
                 ));
             }
@@ -331,7 +333,7 @@ pub(crate) async fn run_content_search_in_process(
                 return Err(format!("content scan batch failed: {e}"));
             }
         };
-        super::collect_postings(&mut newly_indexed_all, chunk_trigrams, &mut postings_left);
+        newly_indexed_all.extend(chunk_trigrams);
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
 
         while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
@@ -420,7 +422,7 @@ pub(crate) async fn run_content_search_in_process(
     }
 
     if !newly_indexed_all.is_empty() && !is_file_target {
-        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all).await;
+        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all, call_deadline).await;
     }
 
     if cap_reached {

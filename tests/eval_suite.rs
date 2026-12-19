@@ -43,6 +43,8 @@ fn isolated_cmd(bin: &Path, args: &[&str], cwd: &Path, home: &Path) -> Command {
         .env_remove("AGY_FAST_EDITS_FORMAT")
         .env_remove("AGY_FAST_SPILL")
         .env_remove("AGY_FAST_SWARM_RULES")
+        .env_remove("ANTIGRAVITY_LS_VERSION")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("AGY_FAST_HOST");
     cmd.env_remove("AGY_FAST_STABLE_PREFIX_ONLY")
         .env_remove("AGY_FAST_INDEX_DISK_CACHE");
@@ -429,6 +431,7 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     let p95_ms = samples_us.get(p95_idx).copied().unwrap_or(0) / 1000;
 
     // 3. SessionStart hook latency & bytes.
+    fs::write(work.join("AGENTS.md"), "x".repeat(24_001))?;
     let hook_t0 = Instant::now();
     let hook_payload = json!({ "cwd": work_str }).to_string();
     let hook_out = run_cmd(
@@ -543,11 +546,6 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     );
     let stable_json: Value = serde_json::from_slice(&stable_a.stdout)?;
     let full_json: Value = serde_json::from_slice(&hook_out.stdout)?;
-    let stable_text = stable_json.to_string();
-    assert!(
-        !stable_text.contains("Git:"),
-        "stable_prefix_only session-start must omit volatile Git section: {stable_text}"
-    );
     assert_eq!(
         Sha256::digest(&stable_a.stdout),
         Sha256::digest(&stable_b.stdout)
@@ -561,7 +559,9 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
         .pointer(pointer)
         .and_then(Value::as_str)
         .ok_or("missing full snapshot")?;
-    assert!(!stable_msg.is_empty() && full_msg.contains("Git: branch"));
+    let has_git = |s: &str| s.lines().any(|l| l.starts_with("Git: branch "));
+    assert!(stable_msg.contains("[agy-fast rule-limit]") && !has_git(stable_msg));
+    assert!(has_git(full_msg), "{full_msg}");
     let child = json!({"cwd":work_str, "conversationId":"child","parentConversationId":"root"});
     let subagent = run_cmd(
         Path::new(BIN),
@@ -580,6 +580,24 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     assert!(
         full_msg.starts_with(stable_msg),
         "stable: {stable_msg}\nfull: {full_msg}"
+    );
+    let hidden = work.join("hidden-only");
+    fs::create_dir_all(hidden.join(".agent/rules"))?;
+    fs::write(hidden.join(".agent/rules/large.md"), "x".repeat(24_001))?;
+    let warning = run_cmd(
+        Path::new(BIN),
+        &["session-start"],
+        &hidden,
+        &home,
+        &[("AGY_FAST_STABLE_PREFIX_ONLY", "1")],
+        Some(json!({"cwd":hidden}).to_string().as_bytes()),
+    )?;
+    let warning: Value = serde_json::from_slice(&warning.stdout)?;
+    assert!(
+        warning
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("[agy-fast rule-limit]"))
     );
 
     // Emit optional JSON + Markdown scorecard when AGY_FAST_EVAL_REPORT is set.

@@ -35,11 +35,21 @@
 
 ### Editing and search options
 
+Check the writer before relying on edit safeguards. Confirm `tools/list` advertises `expectedRev` and `rollbackOnVerifyFail` on the connected server. For CLI replay, use a binary built from a revision that supports both options. Check again after a fallback or downgrade. Older writers can silently ignore these fields. UTF-16 reads are read-only and omit the revision.
+
 - Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request.
 - Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations.
 - Set `rollbackOnVerifyFail: true` with `verify` to restore original bytes and remove new files after a failed check. This option excludes `bestEffort`. Rollback skips files whose contents changed during verification and reports incomplete recovery. Side effects of the command itself remain. Without this option, failed checks leave edits in place.
 - Search walks and snapshot layouts give `.antigravityignore` priority over `.rgignore`, `.ignore`, and `.gitignore`. Explicit positive search globs can override ignore rules. Ignore files are not access controls.
-- The built-in search engine checks file metadata before pruning indexed paths. It scans candidates and unsupported patterns directly. External directory and ignore changes can take up to five seconds to appear. `apply_edits` invalidates affected caches on writes.
+- On Unix, the built-in search engine checks file metadata before pruning indexed paths. It scans candidates and unsupported patterns directly. Other platforms use direct scans because file timestamps alone cannot detect every rewrite. External directory and ignore changes can take up to five seconds to appear. `apply_edits` invalidates affected caches on writes.
+
+### Recovery and transport limits
+
+After a guarded commit starts, cancelling the MCP reply leaves verification and recovery running. Keep the server running until recovery finishes. Process exit loses in-memory originals. Rollback checks file contents and identity, moves the current file aside, rechecks it, then restores without overwriting a new save. A conflict can leave a `.agy-recovery-*` directory beside the target. Inspect its `saved` file before retrying.
+
+Use an exclusive workspace for rollback. Unix checks device and inode with open handles. Other platforms use creation times, which can collide or be preserved. Rollback refuses dangling-link overwrites on those platforms. Filesystems cannot guarantee recovery against writes through an already-open handle, concurrent parent directory replacement or a race during empty-directory removal.
+
+MCP rejects tool calls before execution if the empty success response exceeds 16,384 serialized bytes. Errors echo the exact request ID, even when the ID prevents a minimal error from fitting.
 
 ## CLI Examples
 

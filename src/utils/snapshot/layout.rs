@@ -2,9 +2,9 @@ use super::{
     DEFAULT_IGNORE_DIRS_LOWER, DirEntryInfo, GitignoreRule, HashMap, HashSet,
     MAX_NESTED_RULE_ANCHOR_CHARS, MAX_NESTED_RULE_ITEMS, Mutex, Path, PathBuf, RaceOutcome,
     SNAPSHOT_ALWAYS_SKIP_DIRS, SNAPSHOT_COLLAPSE_DIRS_LOWER, SNAPSHOT_HOME_ROOT_SKIP_DIRS,
-    SNAPSHOT_IGNORE_MAX_BYTES, SNAPSHOT_PRIORITY_SUBDIRS, SNAPSHOT_SKIP_FILES, is_gitignored,
-    nested_rule_priority, parse_gitignore_rules, race_with_deadline, read_bounded_text_file,
-    read_dir_infos, slice_safe_chars, slice_utf8_bytes, utf16_len,
+    SNAPSHOT_PRIORITY_SUBDIRS, SNAPSHOT_SKIP_FILES, is_gitignored, nested_rule_priority,
+    parse_gitignore_rules, race_with_deadline, read_bounded_text_file, read_dir_infos,
+    slice_safe_chars, slice_utf8_bytes, utf16_len,
 };
 
 // --- Layout & filtering helpers ---
@@ -282,7 +282,7 @@ pub(super) async fn get_two_level_tree(
                     &cache.workspace_canon,
                     &workspace_dir.join(&entry.name).join(name),
                     deadline,
-                    SNAPSHOT_IGNORE_MAX_BYTES,
+                    crate::utils::gitignore::MAX_IGNORE_FILE_BYTES,
                 )
                 .await
             {

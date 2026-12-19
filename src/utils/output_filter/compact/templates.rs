@@ -1,7 +1,4 @@
-use super::{
-    Cow, ERROR_LINE_MAIN_RE, LazyLock, PROTECTED_TAIL_LINES, Regex, is_root_cause_header_line,
-    re_is_match,
-};
+use super::{Cow, LazyLock, PROTECTED_TAIL_LINES, Regex, is_root_cause_header_line, re_is_match};
 
 static TEMPLATE_TS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?-u:\b)\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?-u:\b)|(?-u:\b)\d{2}:\d{2}:\d{2}(?:\.\d+)?(?-u:\b)").ok()
@@ -54,9 +51,21 @@ fn is_protected_from_template_fold(line: &str) -> bool {
     {
         return true;
     }
+    let without_time = TEMPLATE_TS_RE
+        .as_ref()
+        .map_or(Cow::Borrowed(trimmed), |r| r.replace_all(trimmed, " "));
     is_root_cause_header_line(trimmed)
-        || re_is_match(&TEMPLATE_SOURCE_PATH_RE, trimmed)
-        || re_is_match(&ERROR_LINE_MAIN_RE, trimmed)
+        || re_is_match(&TEMPLATE_SOURCE_PATH_RE, &without_time)
+        || super::classification::matches_error_line_pattern(trimmed)
+}
+
+fn saves_space(omitted: &[String], marker: &str) -> bool {
+    // The marker is ASCII, so saving UTF-16 units also saves at least as many bytes.
+    omitted
+        .iter()
+        .map(|s| crate::utils::utf16::utf16_len(s) + 1)
+        .sum::<usize>()
+        > marker.len() + 1
 }
 
 /// Linear repetitive log template folder: normalizes volatile tokens (`<TS>`, `<UUID>`, `<HEX>`,
@@ -107,13 +116,7 @@ pub fn fold_repetitive_log_templates(lines: Vec<String>) -> (Vec<String>, usize)
             let omitted = run_len - 1;
             let first_line = lines.get(i).map_or("", String::as_str);
             let marker = format!("... (folded {omitted} similar lines)");
-            let orig_bytes: usize = lines
-                .get(i..single_end)
-                .unwrap_or(&[])
-                .iter()
-                .map(|l| l.len() + 1)
-                .sum();
-            if first_line.len() + 1 + marker.len() + 1 < orig_bytes {
+            if saves_space(&lines[i + 1..single_end], &marker) {
                 out.push(first_line.to_owned());
                 out.push(marker);
                 folded_count += omitted;
@@ -158,19 +161,7 @@ pub fn fold_repetitive_log_templates(lines: Vec<String>) -> (Vec<String>, usize)
                 "... (folded {} repeated {period}-line blocks; {omitted_lines} lines)",
                 reps - 1
             );
-            let first_bytes: usize = lines
-                .get(i..i + period)
-                .unwrap_or(&[])
-                .iter()
-                .map(|l| l.len() + 1)
-                .sum();
-            let orig_bytes: usize = lines
-                .get(i..i + total_lines)
-                .unwrap_or(&[])
-                .iter()
-                .map(|l| l.len() + 1)
-                .sum();
-            if first_bytes + marker.len() + 1 < orig_bytes {
+            if saves_space(&lines[i + period..i + total_lines], &marker) {
                 out.extend_from_slice(lines.get(i..i + period).unwrap_or(&[]));
                 out.push(marker);
                 folded_count += omitted_lines;

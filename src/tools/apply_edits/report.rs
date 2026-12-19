@@ -3,6 +3,46 @@ use super::{
     truncate_with_byte_notice,
 };
 
+pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<String> {
+    plans
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            let id = if numbered {
+                format!("#{} ", index + 1)
+            } else {
+                String::new()
+            };
+            if p.is_no_op {
+                return format!(
+                    "- {id}{}: unchanged (no-op: replacement identical to target)",
+                    p.rel_path
+                );
+            }
+            let shifted_note = if p.shifted_hunks.is_empty() {
+                String::new()
+            } else {
+                format!("; auto-shifted {}", p.shifted_hunks.join(", "))
+            };
+            let action = if p.created {
+                "created".to_string()
+            } else {
+                let plural = if p.hunk_count == 1 { "" } else { "es" };
+                format!("updated ({} match{plural}{shifted_note})", p.hunk_count)
+            };
+            let hint = if p.api_impact {
+                " [api-impact] check callers"
+            } else {
+                ""
+            };
+            format!(
+                "- {id}{}: {action}, lines {:+}{hint}",
+                p.rel_path, p.line_delta
+            )
+        })
+        .collect()
+}
+
 pub(super) fn format_error_bullets_within_bytes(
     heading: &str,
     errors: &[String],

@@ -250,16 +250,15 @@ pub(crate) async fn query_workspace_trigram_masks(
     root_dir: &Path,
     rel_paths: &[&str],
     query_trigrams: &[Option<&[u32]>],
-) -> (Vec<bool>, Vec<Option<Vec<bool>>>) {
+) -> (Vec<Option<FileStamp>>, Vec<Option<Vec<bool>>>) {
     let persistent =
         cfg!(unix) && crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE");
-    if (!persistent && std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli"))
+    // Without Unix change times, a same-size overwrite can restore every available stamp field.
+    if !cfg!(unix)
+        || (!persistent && std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli"))
         || query_trigrams.iter().all(Option::is_none)
     {
-        return (
-            vec![true; rel_paths.len()],
-            vec![None; query_trigrams.len()],
-        );
+        return (Vec::new(), vec![None; query_trigrams.len()]);
     }
     let resolved = resolve_path(&root_dir.to_string_lossy(), None);
     let paths: Vec<_> = rel_paths.iter().map(|p| (*p).to_owned()).collect();
@@ -273,19 +272,14 @@ pub(crate) async fn query_workspace_trigram_masks(
         candidate_masks(&resolved, &refs, &tris)
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            vec![true; rel_paths.len()],
-            vec![None; query_trigrams.len()],
-        )
-    })
+    .unwrap_or_else(|_| (Vec::new(), vec![None; query_trigrams.len()]))
 }
 
 fn candidate_masks(
     resolved: &Path,
     rel_paths: &[&str],
     query_trigrams: &[Option<&[u32]>],
-) -> (Vec<bool>, Vec<Option<Vec<bool>>>) {
+) -> (Vec<Option<FileStamp>>, Vec<Option<Vec<bool>>>) {
     let key = norm_cache_path(resolved);
     let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
     #[cfg(unix)]
@@ -301,13 +295,13 @@ fn candidate_masks(
     let mut tcache = lock_recover(&TRIGRAM_CACHE);
     let Some((rdir, idx, inserted_at)) = tcache.shift_remove(&key) else {
         return (
-            vec![false; rel_paths.len()],
+            vec![None; rel_paths.len()],
             vec![None; query_trigrams.len()],
         );
     };
     if inserted_at.elapsed() > ttl {
         return (
-            vec![false; rel_paths.len()],
+            vec![None; rel_paths.len()],
             vec![None; query_trigrams.len()],
         );
     }
@@ -328,14 +322,14 @@ fn candidate_masks(
         .collect();
     tcache.insert(key, (rdir, idx, inserted_at));
     drop(tcache);
-    let indexed_mask: Vec<bool> = stamps
-        .iter()
+    let indexed_mask: Vec<_> = stamps
+        .into_iter()
         .zip(rel_paths)
-        .map(|(stamp, path)| stamp.is_some() && *stamp == FileStamp::read(&resolved.join(path)))
+        .map(|(stamp, path)| stamp.filter(|s| Some(*s) == FileStamp::read(&resolved.join(path))))
         .collect();
     for mask in masks.iter_mut().flatten() {
         for (candidate, indexed) in mask.iter_mut().zip(&indexed_mask) {
-            *candidate |= !indexed;
+            *candidate |= indexed.is_none();
         }
     }
     (indexed_mask, masks)
@@ -347,20 +341,27 @@ pub(crate) async fn record_workspace_trigrams(
     root_dir: &Path,
     start_gen: u64,
     batch: PostingBatch,
+    deadline: Instant,
 ) {
+    if Instant::now() >= deadline {
+        return;
+    }
     let root = root_dir.to_path_buf();
     // Cache failure only costs a future scan. Never discard exact results.
-    let _ = tokio::task::spawn_blocking(move || {
+    let publication = tokio::task::spawn_blocking(move || {
+        if Instant::now() >= deadline {
+            return;
+        }
+        insert_postings(&root, start_gen, batch);
         #[cfg(unix)]
         if crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE")
             && current_trigram_gen() == start_gen
             && let Some(cache) = catalog::location(&root)
         {
-            cache.save(&batch);
+            cache.save_workspace(&root, start_gen);
         }
-        insert_postings(&root, start_gen, batch);
-    })
-    .await;
+    });
+    let _ = tokio::time::timeout_at(deadline.into(), publication).await;
 }
 
 fn insert_postings(root_dir: &Path, start_gen: u64, batch: PostingBatch) {

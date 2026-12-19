@@ -3,9 +3,10 @@ use super::{
     MatchedLineInfo, NewlyIndexedTrigrams, OutputMode, Path, REGEX_UNSAFE_WHOLE_FILE_RE, Regex,
     RegexBuilder, SearchLine, SearchQuery, SearchQueryType, TextFileEncoding,
     analyze_rg_identity_escapes, decode_text_buffer, extract_conservative_regex_trigrams,
-    extract_literal_query_trigrams, extract_unique_trigrams, is_likely_binary, memmem,
-    read_regular_file_bounded, utf16_len,
+    extract_literal_query_trigrams, is_likely_binary, memmem, read_regular_file_bounded, utf16_len,
 };
+use crate::utils::trigram::{FileStamp, extract_with_limit};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Zero-allocation borrowed line iterator matching `split_lines_like_js`:
 /// strips `\r` only immediately before `\n` and drops only a trailing empty slice after a final `\n`.
@@ -312,35 +313,89 @@ pub(super) fn build_scan_plan(
 pub(super) fn read_scannable_file_bytes(
     abs_file: &Path,
     rel: Option<String>,
+    indexed: Option<FileStamp>,
+    remaining: &AtomicUsize,
     batch: &mut NewlyIndexedTrigrams,
-) -> Result<Option<Vec<u8>>, bool> {
-    use crate::utils::trigram::FileStamp;
-    let before = rel.as_ref().and_then(|_| FileStamp::read(abs_file));
-    match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
-        Ok(buf) => {
-            if is_likely_binary(&buf) {
-                Ok(None)
-            } else {
-                if let (Some(key), Some(stamp)) = (rel, before)
-                    && FileStamp::read(abs_file) == Some(stamp)
-                {
-                    batch.push((key, stamp, extract_unique_trigrams(&buf)));
+) -> Result<Option<(Vec<u8>, bool)>, bool> {
+    let (buf, file, meta) = match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
+        Ok(data) => data,
+        Err(err) => {
+            return match err.kind() {
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => Ok(None),
+                std::io::ErrorKind::PermissionDenied => Err(true),
+                _ => Err(false),
+            };
+        }
+    };
+    if is_likely_binary(&buf) {
+        return Ok(None);
+    }
+    let mut budget = remaining.load(Ordering::Relaxed);
+    if (indexed.is_some() || (rel.is_some() && budget > 0))
+        && let Some(stamp) = FileStamp::from_metadata(&meta)
+        && file
+            .metadata()
+            .ok()
+            .and_then(|m| FileStamp::from_metadata(&m))
+            == Some(stamp)
+    {
+        if indexed == Some(stamp) {
+            return Ok(Some((buf, true)));
+        }
+        if budget > 0
+            && let Some(key) = rel
+            && FileStamp::read(abs_file) == Some(stamp)
+            && let Some(tris) = extract_with_limit(&buf, budget)
+        {
+            while let Some(left) = budget.checked_sub(tris.len()) {
+                match remaining.compare_exchange_weak(
+                    budget,
+                    left,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        batch.push((key, stamp, Some(tris)));
+                        break;
+                    }
+                    Err(current) => budget = current,
                 }
-                Ok(Some(buf))
             }
         }
-        Err(err) => match err.kind() {
-            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => Ok(None),
-            std::io::ErrorKind::PermissionDenied => Err(true),
-            _ => Err(false),
-        },
     }
+    Ok(Some((buf, false)))
 }
 
 pub(super) enum LazyDecodedBuffer {
     Unloaded,
     Failed,
     Decoded(DecodedTextBuffer),
+}
+
+#[cfg(unix)]
+#[test]
+fn opened_file_must_match_mask_and_fit_posting_budget() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("data");
+    std::fs::write(&file, "bar")?;
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500);
+    std::fs::File::open(&file)?.set_modified(modified)?;
+    let old = FileStamp::read(&file).ok_or_else(|| std::io::Error::other("stamp"))?;
+    std::fs::write(&file, "bar foo")?;
+    std::fs::File::open(&file)?.set_modified(modified)?;
+    let mut batch = Vec::new();
+    for budget in [0, 1, 5] {
+        let result = read_scannable_file_bytes(
+            &file,
+            Some("data".into()),
+            Some(old),
+            &AtomicUsize::new(budget),
+            &mut batch,
+        );
+        assert_eq!(result, Ok(Some((b"bar foo".to_vec(), false))));
+        assert_eq!(batch.len(), usize::from(budget == 5));
+    }
+    Ok(())
 }
 
 impl LazyDecodedBuffer {
@@ -504,9 +559,12 @@ pub(super) fn scan_single_file(
     rel_file: String,
     plan: &ScanPlan,
     rel_for_trigram: Option<String>,
+    remaining: &AtomicUsize,
     newly_indexed: &mut NewlyIndexedTrigrams,
 ) -> Result<Option<ScannedFile>, bool> {
-    let Some(buf) = read_scannable_file_bytes(abs_file, rel_for_trigram, newly_indexed)? else {
+    let Some((buf, _)) =
+        read_scannable_file_bytes(abs_file, rel_for_trigram, None, remaining, newly_indexed)?
+    else {
         return Ok(None);
     };
     let mut decoded_slot = LazyDecodedBuffer::Unloaded;

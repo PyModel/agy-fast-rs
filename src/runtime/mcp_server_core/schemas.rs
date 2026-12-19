@@ -76,7 +76,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
                 "edits": edits_schema,
                 "dryRun": { "type": "boolean" },
                 "bestEffort": { "type": "boolean" },
-                "rollbackOnVerifyFail": { "type": "boolean", "description": "Restore unchanged writes if verify fails. Incompatible with bestEffort." },
+                "rollbackOnVerifyFail": { "type": "boolean", "description": "Restore unchanged writes if verify fails. True requires verify and excludes bestEffort." },
                 "diff": { "type": "boolean" },
                 "verify": { "type": "string" },
                 "verifyTimeoutSec": {

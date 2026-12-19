@@ -70,6 +70,7 @@ fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
         // terminated by BEL (`\x07`) or ST (`ESC \`), or truncated at `\n` / trailing `ESC` / EOF.
         b']' | b'P' | b'_' | b'^' | b'X' => {
             let mut i = 2usize;
+            let mut newline = None;
             while let Some(&b) = bytes.get(i) {
                 if b == 0x07 {
                     return Some(i + 1);
@@ -79,16 +80,16 @@ fn match_ansi_escape_len(bytes: &[u8]) -> Option<usize> {
                         return Some(i + 2);
                     }
                     if i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'\n') {
-                        return Some(i + 1);
+                        return Some(newline.unwrap_or(i + 1));
                     }
-                    return Some(i);
+                    return Some(newline.unwrap_or(i));
                 }
                 if b == b'\n' {
-                    return Some(i);
+                    newline.get_or_insert(i);
                 }
                 i += 1;
             }
-            Some(i)
+            Some(newline.unwrap_or(i))
         }
         // 2-byte ESC sequences: ESC [@-Z\\-_]
         0x40..=0x5A | 0x5C..=0x5F => Some(2),

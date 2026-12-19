@@ -562,405 +562,387 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         };
     }
 
-    // Phase 2: write valid planned files (unless dryRun)
-    let mut created_dirs = Vec::new();
-    if !dry_run {
-        match commit_planned_writes(plans).await {
-            Ok(committed) => (plans, created_dirs) = committed,
-            Err(err_msg) => {
-                return McpToolResult {
-                    text: truncate_with_byte_notice(&err_msg, DEFAULT_INLINE_MAX_BYTES),
-                    is_error: true,
-                };
+    let verify_timeout = parse_optional_f64(args.get("verifyTimeoutSec").filter(|v| !v.is_null()));
+    let raw_max_verify_chars = args
+        .get("maxVerifyChars")
+        .filter(|v| !v.is_null())
+        .map_or(4000.0, js_to_f64);
+    // Once a guarded commit starts, cancellation may drop the reply but must not drop recovery.
+    let operation = async move {
+        let mut receipt = commit::Receipt::default();
+        if !dry_run {
+            match commit_planned_writes(plans, rollback).await {
+                Ok(committed) => (plans, receipt) = committed,
+                Err(err_msg) => {
+                    return McpToolResult {
+                        text: truncate_with_byte_notice(&err_msg, DEFAULT_INLINE_MAX_BYTES),
+                        is_error: true,
+                    };
+                }
             }
         }
-    }
 
-    let summary_lines: Vec<String> = plans
-        .iter()
-        .map(|p| {
-            if p.is_no_op {
-                return format!(
-                    "- {}: unchanged (no-op: replacement identical to target)",
-                    p.rel_path
-                );
-            }
-            let delta_str = if p.line_delta >= 0 {
-                format!("+{}", p.line_delta)
+        let summary_lines = report::summarize(&plans, rollback);
+
+        let no_op_count = plans.iter().filter(|p| p.is_no_op).count();
+        let written_count = plans.len().saturating_sub(no_op_count);
+
+        if best_effort && !errors.is_empty() {
+            let total_files = total_merged_files;
+            let failed_file_count = total_files.saturating_sub(plans.len()).max(1);
+            let unchanged_suffix = if no_op_count > 0 {
+                format!(", {no_op_count} unchanged")
             } else {
-                p.line_delta.to_string()
-            };
-            let shifted_note = if p.shifted_hunks.is_empty() {
                 String::new()
-            } else {
-                format!("; auto-shifted {}", p.shifted_hunks.join(", "))
             };
-            let action = if p.created {
-                "created".to_string()
+            let partial_header = if dry_run {
+                format!(
+                    "Partial dry-run ({}/{total_files} file(s) valid; {failed_file_count} file(s) failed):",
+                    plans.len()
+                )
             } else {
-                let plural = if p.hunk_count == 1 { "" } else { "es" };
-                format!("updated ({} match{plural}{shifted_note})", p.hunk_count)
+                format!(
+                    "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
+                )
             };
-            let hint = if p.api_impact {
-                " [api-impact] check callers"
-            } else {
-                ""
+            let applied_paths: Vec<&str> = plans.iter().map(|p| p.rel_path.as_str()).collect();
+            return McpToolResult {
+                text: format_best_effort_partial_result(
+                    &partial_header,
+                    &errors,
+                    &summary_lines,
+                    &applied_paths,
+                    no_op_count,
+                    dry_run,
+                    !dry_run && validated_verify.is_some(),
+                    DEFAULT_INLINE_MAX_BYTES,
+                ),
+                is_error: true,
             };
-            format!("- {}: {action}, lines {delta_str}{hint}", p.rel_path)
-        })
-        .collect();
+        }
 
-    let no_op_count = plans.iter().filter(|p| p.is_no_op).count();
-    let written_count = plans.len().saturating_sub(no_op_count);
-
-    if best_effort && !errors.is_empty() {
-        let total_files = total_merged_files;
-        let failed_file_count = total_files.saturating_sub(plans.len()).max(1);
-        let unchanged_suffix = if no_op_count > 0 {
-            format!(", {no_op_count} unchanged")
-        } else {
-            String::new()
-        };
-        let partial_header = if dry_run {
+        let header = if dry_run {
             format!(
-                "Partial dry-run ({}/{total_files} file(s) valid; {failed_file_count} file(s) failed):",
+                "Dry run validated {} file(s) (0 files modified):",
                 plans.len()
             )
+        } else if no_op_count > 0 {
+            format!("Applied edits to {written_count} file(s) ({no_op_count} unchanged):")
         } else {
-            format!(
-                "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
-            )
+            format!("Applied edits to {} file(s):", plans.len())
         };
-        let applied_paths: Vec<&str> = plans.iter().map(|p| p.rel_path.as_str()).collect();
-        return McpToolResult {
-            text: format_best_effort_partial_result(
-                &partial_header,
-                &errors,
-                &summary_lines,
-                &applied_paths,
-                no_op_count,
-                dry_run,
-                !dry_run && validated_verify.is_some(),
-                DEFAULT_INLINE_MAX_BYTES,
-            ),
-            is_error: true,
-        };
-    }
+        let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
 
-    let header = if dry_run {
-        format!(
-            "Dry run validated {} file(s) (0 files modified):",
-            plans.len()
-        )
-    } else if no_op_count > 0 {
-        format!("Applied edits to {written_count} file(s) ({no_op_count} unchanged):")
-    } else {
-        format!("Applied edits to {} file(s):", plans.len())
-    };
-    let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
-
-    // Phase 3: optional inline verify
-    if !dry_run && let Some(ref verify_spec) = validated_verify {
-        let verify_cwd = match verify_spec.cwd.as_deref() {
-            Some(c) if !c.is_empty() => resolve_path(c, Some(&base_cwd)),
-            _ => base_cwd.clone(),
-        };
-        let raw_timeout_sec = verify_spec
-            .timeout_sec
-            .or_else(|| parse_optional_f64(args.get("verifyTimeoutSec").filter(|v| !v.is_null())))
-            .unwrap_or(60.0);
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to [1, MCP_CALL_BUDGET_SEC]"
-        )]
-        let timeout_sec = raw_timeout_sec
-            .trunc()
-            .clamp(1.0, MCP_CALL_BUDGET_SEC as f64) as u64;
-        let timeout_ms = timeout_sec * 1000;
-
-        let raw_max_verify_chars = args
-            .get("maxVerifyChars")
-            .filter(|v| !v.is_null())
-            .map_or(4000.0, js_to_f64);
-        let max_verify_chars = if raw_max_verify_chars.is_finite() {
+        // Phase 3: optional inline verify
+        if !dry_run && let Some(ref verify_spec) = validated_verify {
+            let verify_cwd = match verify_spec.cwd.as_deref() {
+                Some(c) if !c.is_empty() => resolve_path(c, Some(&base_cwd)),
+                _ => base_cwd.clone(),
+            };
+            let raw_timeout_sec = verify_spec.timeout_sec.or(verify_timeout).unwrap_or(60.0);
             #[expect(
+                clippy::cast_precision_loss,
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "clamped to [300, 7500]"
+                reason = "clamped to [1, MCP_CALL_BUDGET_SEC]"
             )]
-            {
-                raw_max_verify_chars.trunc().clamp(300.0, 7500.0) as usize
-            }
-        } else {
-            4000
-        };
+            let timeout_sec = raw_timeout_sec
+                .trunc()
+                .clamp(1.0, MCP_CALL_BUDGET_SEC as f64) as u64;
+            let timeout_ms = timeout_sec * 1000;
 
-        let verify_env = build_non_interactive_check_env(None);
-        let exec_opts = ExecOptions {
-            cwd: Some(verify_cwd.clone()),
-            timeout_ms: Some(timeout_ms),
-            max_output_bytes: None,
-            env: Some(verify_env),
-            cancel: None,
-        };
-        let res = run_shell_command_async(&verify_spec.command, &exec_opts).await;
-
-        let status = if res.timed_out {
-            "TIMEOUT".to_string()
-        } else if res.error.is_some() {
-            "ERROR".to_string()
-        } else if res.exit_code == Some(0) {
-            "PASS".to_string()
-        } else {
-            format!(
-                "FAIL ({})",
-                format_exit_failure_label(res.exit_code, res.signal.as_deref())
-            )
-        };
-        let verify_prefix = format!(
-            "\n\nVerify [{status} in {}ms] `{}`:\n",
-            res.duration_ms, verify_spec.command
-        );
-
-        let prepared_compact = prepare_compact_command_output(&FormatCompactCommandOutputParams {
-            stdout: res.stdout.clone(),
-            stderr: res.stderr.clone(),
-            exit_code: res.exit_code.map(i64::from),
-            signal: res.signal.clone(),
-            timed_out: res.timed_out,
-            error: res.error.clone(),
-            max_chars: usize::MAX / 4,
-        });
-        let full_compact =
-            render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
-
-        let rolled_back = rollback && status != "PASS";
-        let verify_scoped_header = if rolled_back {
-            let outcome =
-                commit::rollback_verified_edits(std::mem::take(&mut plans), created_dirs).await;
-            format!("[VERIFY {status}] {outcome}\nAttempted edits:")
-        } else if status == "PASS" {
-            header.clone()
-        } else {
-            format!("{header} [VERIFY {status} — fix before proceeding]")
-        };
-        let verify_applied_full = format!("{verify_scoped_header}\n{}", summary_lines.join("\n"));
-        let min_applied = format!(
-            "{verify_scoped_header} ({}; list omitted to preserve verify diagnostics)",
-            format_applied_summary_compact(summary_lines.len(), no_op_count, false)
-        );
-        let reserved_for_applied = if status == "PASS" {
-            applied_full.len().min(DEFAULT_INLINE_MAX_BYTES - 512)
-        } else {
-            verify_applied_full.len().min(min_applied.len())
-        };
-        let max_verify_body_bytes = DEFAULT_INLINE_MAX_BYTES
-            .saturating_sub(reserved_for_applied + verify_prefix.len())
-            .max(256);
-
-        let render_verify_response =
-            |body_char_limit: usize, body_byte_limit: usize, total_byte_limit: usize| {
-                let mut target_chars = body_char_limit.min(body_byte_limit);
-                let mut formatted =
-                    render_prepared_compact_command_output(&prepared_compact, target_chars).text;
-                let mut verify_truncated =
-                    formatted != full_compact || utf16_len(&full_compact) > target_chars;
-                for _ in 0..4 {
-                    let actual_bytes = formatted.len();
-                    if actual_bytes <= body_byte_limit || target_chars <= 64 {
-                        break;
-                    }
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "iterative proportional shrink for UTF-8 byte budget"
-                    )]
-                    let next_chars = ((target_chars as f64)
-                        * (body_byte_limit as f64 / actual_bytes as f64)
-                        * 0.94)
-                        .floor() as usize;
-                    target_chars = next_chars.max(64);
-                    formatted =
-                        render_prepared_compact_command_output(&prepared_compact, target_chars)
-                            .text;
-                    if formatted != full_compact {
-                        verify_truncated = true;
-                    }
+            let max_verify_chars = if raw_max_verify_chars.is_finite() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to [300, 7500]"
+                )]
+                {
+                    raw_max_verify_chars.trunc().clamp(300.0, 7500.0) as usize
                 }
-                if formatted.len() > body_byte_limit {
-                    formatted = truncate_head_tail_with_byte_notice(&formatted, body_byte_limit);
-                    verify_truncated = true;
-                }
-                let verify_section = format!("{verify_prefix}{formatted}");
-                let remaining_applied_bytes = total_byte_limit
-                    .saturating_sub(verify_section.len())
-                    .max(64);
-                let applied_section = compact_summary_lines_to_bytes(
-                    &verify_scoped_header,
-                    &summary_lines,
-                    no_op_count,
-                    remaining_applied_bytes,
-                );
-                let combined = format!("{applied_section}{verify_section}");
-                if combined.len() <= total_byte_limit {
-                    (combined, applied_section, formatted, verify_truncated)
-                } else {
-                    (
-                        truncate_with_byte_notice(&combined, total_byte_limit),
-                        applied_section,
-                        formatted,
-                        true,
-                    )
-                }
-            };
-
-        let (mut final_text, mut applied_section, mut verify_body, initial_truncated) =
-            render_verify_response(
-                max_verify_chars,
-                max_verify_body_bytes,
-                DEFAULT_INLINE_MAX_BYTES,
-            );
-        let mut spill_footer = String::new();
-
-        if initial_truncated {
-            let raw_out = normalize_terminal_output(&res.stdout);
-            let raw_err = normalize_terminal_output(&res.stderr);
-            let raw_combined = match (raw_out.is_empty(), raw_err.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => raw_out,
-                (true, false) => raw_err,
-                (false, false) => format!("{raw_out}\n{raw_err}"),
-            };
-            let raw_verify_body = if let Some(ref e) = res.error {
-                format!("spawn error: {e}")
-            } else if res.timed_out {
-                if raw_combined.is_empty() {
-                    "TIMED OUT (no output)".to_string()
-                } else {
-                    format!("TIMED OUT\n{raw_combined}")
-                }
-            } else if raw_combined.is_empty() {
-                "(no output)".to_string()
             } else {
-                raw_combined
+                4000
             };
-            let raw_verify_spill = format!(
-                "Verify [{status} in {}ms] `{}`:\n{raw_verify_body}\n",
+
+            let verify_env = build_non_interactive_check_env(None);
+            let exec_opts = ExecOptions {
+                cwd: Some(verify_cwd.clone()),
+                timeout_ms: Some(timeout_ms),
+                max_output_bytes: None,
+                env: Some(verify_env),
+                cancel: None,
+            };
+            let res = run_shell_command_async(&verify_spec.command, &exec_opts).await;
+
+            let status = if res.timed_out {
+                "TIMEOUT".to_string()
+            } else if res.error.is_some() {
+                "ERROR".to_string()
+            } else if res.exit_code == Some(0) {
+                "PASS".to_string()
+            } else {
+                format!(
+                    "FAIL ({})",
+                    format_exit_failure_label(res.exit_code, res.signal.as_deref())
+                )
+            };
+            let verify_prefix = format!(
+                "\n\nVerify [{status} in {}ms] `{}`:\n",
                 res.duration_ms, verify_spec.command
             );
-            let spill_res = tokio::task::spawn_blocking(move || {
-                let mut reservation = reserve_spill(&ReserveSpillOptions {
-                    tool: SpillToolName::ApplyEdits,
-                    raw_content: &raw_verify_spill,
-                    total_max_chars: max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
-                    total_max_bytes: DEFAULT_INLINE_MAX_BYTES,
-                    available_body_chars: max_verify_chars,
-                    available_body_bytes: max_verify_body_bytes,
-                    min_body_chars: Some(240),
-                    min_body_bytes: Some(240),
-                    max_footer_share: None,
-                    env: None,
-                    now_ms: None,
-                })?;
-                let footer = reservation.commit()?;
-                Some((reservation.footer_chars, reservation.footer_bytes, footer))
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some((footer_chars, footer_bytes, footer)) = spill_res {
-                let (red_text, red_applied, red_body, _) = render_verify_response(
-                    max_verify_chars.saturating_sub(footer_chars),
-                    max_verify_body_bytes.saturating_sub(footer_bytes),
-                    DEFAULT_INLINE_MAX_BYTES.saturating_sub(footer_bytes),
-                );
-                if red_text.len() + footer.len() <= DEFAULT_INLINE_MAX_BYTES {
-                    final_text = red_text;
-                    applied_section = red_applied;
-                    verify_body = red_body;
-                    spill_footer = footer;
-                }
-            }
-        }
 
-        if status.starts_with("FAIL") {
-            let spill_bytes = spill_footer.len();
-            let leftover_bytes =
-                DEFAULT_INLINE_MAX_BYTES.saturating_sub(final_text.len() + spill_bytes + 2);
-            if leftover_bytes >= 140 {
-                let body_for_hydrate = verify_body.clone();
-                let cwd_for_hydrate = verify_cwd.clone();
-                let hydrated = tokio::task::spawn_blocking(move || {
-                    hydrate_error_context(
-                        &body_for_hydrate,
-                        &cwd_for_hydrate,
-                        1200.min(leftover_bytes),
-                        Some(leftover_bytes),
-                        None,
-                        None,
-                    )
+            let prepared_compact =
+                prepare_compact_command_output(&FormatCompactCommandOutputParams {
+                    stdout: res.stdout.clone(),
+                    stderr: res.stderr.clone(),
+                    exit_code: res.exit_code.map(i64::from),
+                    signal: res.signal.clone(),
+                    timed_out: res.timed_out,
+                    error: res.error.clone(),
+                    max_chars: usize::MAX / 4,
+                });
+            let full_compact =
+                render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
+
+            let rolled_back = rollback && status != "PASS";
+            let verify_scoped_header = if rolled_back {
+                let outcome =
+                    commit::rollback_verified_edits(std::mem::take(&mut plans), receipt).await;
+                format!("[VERIFY {status}] {outcome}\nAttempted edits:")
+            } else if status == "PASS" {
+                header.clone()
+            } else {
+                format!("{header} [VERIFY {status} — fix before proceeding]")
+            };
+            let verify_applied_full =
+                format!("{verify_scoped_header}\n{}", summary_lines.join("\n"));
+            let min_applied = format!(
+                "{verify_scoped_header} ({}; list omitted to preserve verify diagnostics)",
+                format_applied_summary_compact(summary_lines.len(), no_op_count, false)
+            );
+            let reserved_for_applied = if status == "PASS" {
+                applied_full.len().min(DEFAULT_INLINE_MAX_BYTES - 512)
+            } else {
+                verify_applied_full.len().min(min_applied.len())
+            };
+            let max_verify_body_bytes = DEFAULT_INLINE_MAX_BYTES
+                .saturating_sub(reserved_for_applied + verify_prefix.len())
+                .max(256);
+
+            let render_verify_response =
+                |body_char_limit: usize, body_byte_limit: usize, total_byte_limit: usize| {
+                    let mut target_chars = body_char_limit.min(body_byte_limit);
+                    let mut formatted =
+                        render_prepared_compact_command_output(&prepared_compact, target_chars)
+                            .text;
+                    let mut verify_truncated =
+                        formatted != full_compact || utf16_len(&full_compact) > target_chars;
+                    for _ in 0..4 {
+                        let actual_bytes = formatted.len();
+                        if actual_bytes <= body_byte_limit || target_chars <= 64 {
+                            break;
+                        }
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "iterative proportional shrink for UTF-8 byte budget"
+                        )]
+                        let next_chars = ((target_chars as f64)
+                            * (body_byte_limit as f64 / actual_bytes as f64)
+                            * 0.94)
+                            .floor() as usize;
+                        target_chars = next_chars.max(64);
+                        formatted =
+                            render_prepared_compact_command_output(&prepared_compact, target_chars)
+                                .text;
+                        if formatted != full_compact {
+                            verify_truncated = true;
+                        }
+                    }
+                    if formatted.len() > body_byte_limit {
+                        formatted =
+                            truncate_head_tail_with_byte_notice(&formatted, body_byte_limit);
+                        verify_truncated = true;
+                    }
+                    let verify_section = format!("{verify_prefix}{formatted}");
+                    let remaining_applied_bytes = total_byte_limit
+                        .saturating_sub(verify_section.len())
+                        .max(64);
+                    let applied_section = compact_summary_lines_to_bytes(
+                        &verify_scoped_header,
+                        &summary_lines,
+                        no_op_count,
+                        remaining_applied_bytes,
+                    );
+                    let combined = format!("{applied_section}{verify_section}");
+                    if combined.len() <= total_byte_limit {
+                        (combined, applied_section, formatted, verify_truncated)
+                    } else {
+                        (
+                            truncate_with_byte_notice(&combined, total_byte_limit),
+                            applied_section,
+                            formatted,
+                            true,
+                        )
+                    }
+                };
+
+            let (mut final_text, mut applied_section, mut verify_body, initial_truncated) =
+                render_verify_response(
+                    max_verify_chars,
+                    max_verify_body_bytes,
+                    DEFAULT_INLINE_MAX_BYTES,
+                );
+            let mut spill_footer = String::new();
+
+            if initial_truncated {
+                let raw_out = normalize_terminal_output(&res.stdout);
+                let raw_err = normalize_terminal_output(&res.stderr);
+                let raw_combined = match (raw_out.is_empty(), raw_err.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => raw_out,
+                    (true, false) => raw_err,
+                    (false, false) => format!("{raw_out}\n{raw_err}"),
+                };
+                let raw_verify_body = if let Some(ref e) = res.error {
+                    format!("spawn error: {e}")
+                } else if res.timed_out {
+                    if raw_combined.is_empty() {
+                        "TIMED OUT (no output)".to_string()
+                    } else {
+                        format!("TIMED OUT\n{raw_combined}")
+                    }
+                } else if raw_combined.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    raw_combined
+                };
+                let raw_verify_spill = format!(
+                    "Verify [{status} in {}ms] `{}`:\n{raw_verify_body}\n",
+                    res.duration_ms, verify_spec.command
+                );
+                let spill_res = tokio::task::spawn_blocking(move || {
+                    let mut reservation = reserve_spill(&ReserveSpillOptions {
+                        tool: SpillToolName::ApplyEdits,
+                        raw_content: &raw_verify_spill,
+                        total_max_chars: max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
+                        total_max_bytes: DEFAULT_INLINE_MAX_BYTES,
+                        available_body_chars: max_verify_chars,
+                        available_body_bytes: max_verify_body_bytes,
+                        min_body_chars: Some(240),
+                        min_body_bytes: Some(240),
+                        max_footer_share: None,
+                        env: None,
+                        now_ms: None,
+                    })?;
+                    let footer = reservation.commit()?;
+                    Some((reservation.footer_chars, reservation.footer_bytes, footer))
                 })
                 .await
                 .ok()
                 .flatten();
-                if let Some(hydrated) = hydrated
-                    && final_text.len() + 2 + hydrated.len() + spill_bytes
-                        <= DEFAULT_INLINE_MAX_BYTES
-                {
-                    final_text = format!("{final_text}\n\n{hydrated}");
+                if let Some((footer_chars, footer_bytes, footer)) = spill_res {
+                    let (red_text, red_applied, red_body, _) = render_verify_response(
+                        max_verify_chars.saturating_sub(footer_chars),
+                        max_verify_body_bytes.saturating_sub(footer_bytes),
+                        DEFAULT_INLINE_MAX_BYTES.saturating_sub(footer_bytes),
+                    );
+                    if red_text.len() + footer.len() <= DEFAULT_INLINE_MAX_BYTES {
+                        final_text = red_text;
+                        applied_section = red_applied;
+                        verify_body = red_body;
+                        spill_footer = footer;
+                    }
                 }
             }
+
+            if status.starts_with("FAIL") {
+                let spill_bytes = spill_footer.len();
+                let leftover_bytes =
+                    DEFAULT_INLINE_MAX_BYTES.saturating_sub(final_text.len() + spill_bytes + 2);
+                if leftover_bytes >= 140 {
+                    let body_for_hydrate = verify_body.clone();
+                    let cwd_for_hydrate = verify_cwd.clone();
+                    let hydrated = tokio::task::spawn_blocking(move || {
+                        hydrate_error_context(
+                            &body_for_hydrate,
+                            &cwd_for_hydrate,
+                            1200.min(leftover_bytes),
+                            Some(leftover_bytes),
+                            None,
+                            None,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(hydrated) = hydrated
+                        && final_text.len() + 2 + hydrated.len() + spill_bytes
+                            <= DEFAULT_INLINE_MAX_BYTES
+                    {
+                        final_text = format!("{final_text}\n\n{hydrated}");
+                    }
+                }
+            }
+
+            if include_diff && status == "PASS" && applied_section == applied_full {
+                let diff_blocks: Vec<&str> = plans
+                    .iter()
+                    .filter_map(|p| p.diff_text.as_deref())
+                    .collect();
+                if !diff_blocks.is_empty() {
+                    let remaining = DEFAULT_INLINE_MAX_BYTES
+                        .saturating_sub(final_text.len() + spill_footer.len() + 2);
+                    let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
+                    if !packed_diff.is_empty() {
+                        final_text = format!("{final_text}\n\n{packed_diff}");
+                    }
+                }
+            }
+
+            let text = if spill_footer.is_empty() {
+                final_text
+            } else {
+                format!("{final_text}{spill_footer}")
+            };
+            return McpToolResult {
+                text,
+                is_error: rolled_back,
+            };
         }
 
-        if include_diff && status == "PASS" && applied_section == applied_full {
+        if include_diff {
             let diff_blocks: Vec<&str> = plans
                 .iter()
                 .filter_map(|p| p.diff_text.as_deref())
                 .collect();
-            if !diff_blocks.is_empty() {
-                let remaining = DEFAULT_INLINE_MAX_BYTES
-                    .saturating_sub(final_text.len() + spill_footer.len() + 2);
+            if !diff_blocks.is_empty() && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
+                let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
                 let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
                 if !packed_diff.is_empty() {
-                    final_text = format!("{final_text}\n\n{packed_diff}");
+                    return McpToolResult {
+                        text: format!("{applied_full}\n\n{packed_diff}"),
+                        is_error: false,
+                    };
                 }
             }
         }
 
-        let text = if spill_footer.is_empty() {
-            final_text
-        } else {
-            format!("{final_text}{spill_footer}")
-        };
-        return McpToolResult {
-            text,
-            is_error: rolled_back,
-        };
-    }
-
-    if include_diff {
-        let diff_blocks: Vec<&str> = plans
-            .iter()
-            .filter_map(|p| p.diff_text.as_deref())
-            .collect();
-        if !diff_blocks.is_empty() && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
-            let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
-            let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
-            if !packed_diff.is_empty() {
-                return McpToolResult {
-                    text: format!("{applied_full}\n\n{packed_diff}"),
-                    is_error: false,
-                };
-            }
+        McpToolResult {
+            text: truncate_with_byte_notice(&applied_full, DEFAULT_INLINE_MAX_BYTES),
+            is_error: false,
         }
-    }
-
-    McpToolResult {
-        text: truncate_with_byte_notice(&applied_full, DEFAULT_INLINE_MAX_BYTES),
-        is_error: false,
+    };
+    if rollback && !dry_run {
+        tokio::spawn(operation)
+            .await
+            .unwrap_or_else(|err| McpToolResult {
+                text: format!("Edit interrupted; inspect files before retrying: {err}"),
+                is_error: true,
+            })
+    } else {
+        operation.await
     }
 }
 

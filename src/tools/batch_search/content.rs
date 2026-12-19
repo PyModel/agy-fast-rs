@@ -15,9 +15,7 @@ use crate::utils::fs_utils::{
     WalkOptions, decode_text_buffer, glob_to_regex, is_likely_binary, read_regular_file_bounded,
     relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
-use crate::utils::trigram::{
-    extract_conservative_regex_trigrams, extract_literal_query_trigrams, extract_unique_trigrams,
-};
+use crate::utils::trigram::{extract_conservative_regex_trigrams, extract_literal_query_trigrams};
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
 use crate::utils::workspace_cache::{
     current_trigram_gen, get_or_build_content_file_index_sync, query_workspace_trigram_masks,
@@ -32,19 +30,6 @@ type ChunkScanResults = Vec<Result<Option<ScannedFile>, bool>>;
 type NewlyIndexedTrigrams = crate::utils::workspace_cache::PostingBatch;
 type ChunkTaskOutput = (usize, bool, ChunkScanResults, NewlyIndexedTrigrams);
 
-fn collect_postings(
-    batch: &mut NewlyIndexedTrigrams,
-    chunk: NewlyIndexedTrigrams,
-    remaining: &mut usize,
-) {
-    for entry in chunk {
-        let count = entry.2.as_ref().map_or(0, Vec::len);
-        if count <= *remaining {
-            *remaining -= count;
-            batch.push(entry);
-        }
-    }
-}
 pub(crate) const PERMISSION_DENIED_WARNING: &str =
     "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
 

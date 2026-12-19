@@ -262,8 +262,8 @@ fn write_staged_temp_file(
     dir: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-) -> Result<tempfile::TempPath, std::io::Error> {
-    let named = tempfile::Builder::new()
+) -> Result<tempfile::NamedTempFile, std::io::Error> {
+    let mut named = tempfile::Builder::new()
         .prefix(".agy-edit-")
         .make_in(dir, |path| {
             let mut opts = fs::OpenOptions::new();
@@ -275,15 +275,11 @@ fn write_staged_temp_file(
             }
             opts.open(path)
         })?;
-    let (file, temp_path) = named.into_parts();
-    {
-        let mut file = file;
-        file.write_all(bytes)?;
-        if let Some(m) = mode {
-            apply_file_mode(&file, m)?;
-        }
+    named.write_all(bytes)?;
+    if let Some(m) = mode {
+        apply_file_mode(named.as_file(), m)?;
     }
-    Ok(temp_path)
+    Ok(named)
 }
 
 fn open_write_nofollow(path: &Path, mode: Option<u32>) -> Result<File, std::io::Error> {
@@ -334,7 +330,7 @@ fn write_bytes_with_fallback(
     no_clobber: bool,
     disallow_dir_set: Option<&HashSet<PathBuf>>,
     on_started_mutation: &mut dyn FnMut(),
-) -> Result<(), std::io::Error> {
+) -> Result<File, std::io::Error> {
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -342,9 +338,9 @@ fn write_bytes_with_fallback(
     let tmp_path = write_staged_temp_file(dir, bytes, mode)?;
     if no_clobber {
         return match tmp_path.persist_noclobber(target) {
-            Ok(()) => {
+            Ok(file) => {
                 on_started_mutation();
-                Ok(())
+                Ok(file)
             }
             Err(err) => {
                 let kind = err.error.kind();
@@ -361,46 +357,104 @@ fn write_bytes_with_fallback(
             }
         };
     }
-    if let Err(persist_err) = tmp_path.persist(target) {
-        let rename_err = persist_err.error;
-        drop(persist_err.path);
-        if disallow_dir_set.is_some_and(|s| s.contains(target)) {
-            return Err(rename_err);
+    let persist_err = match tmp_path.persist(target) {
+        Ok(file) => {
+            on_started_mutation();
+            return Ok(file);
         }
-        if allow_replace_symlink {
-            match fs::remove_file(target) {
-                Ok(()) => on_started_mutation(),
-                Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => {}
-                Err(rm_err) => return Err(rm_err),
-            }
-        } else {
-            match fs::symlink_metadata(target) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "refusing to overwrite unexpected symlink on rename fallback",
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let mut file = open_write_nofollow(target, mode)?;
-        on_started_mutation();
-        file.write_all(bytes)?;
-        if let Some(m) = mode {
-            let _ = apply_file_mode(&file, m);
+        Err(err) => err,
+    };
+    let rename_err = persist_err.error;
+    drop(persist_err.file);
+    if disallow_dir_set.is_some_and(|s| s.contains(target)) {
+        return Err(rename_err);
+    }
+    if allow_replace_symlink {
+        match fs::remove_file(target) {
+            Ok(()) => on_started_mutation(),
+            Err(rm_err) if rm_err.kind() == ErrorKind::NotFound => {}
+            Err(rm_err) => return Err(rm_err),
         }
     } else {
-        on_started_mutation();
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to overwrite unexpected symlink on rename fallback",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(())
+    let mut file = open_write_nofollow(target, mode)?;
+    on_started_mutation();
+    file.write_all(bytes)?;
+    if let Some(m) = mode {
+        let _ = apply_file_mode(&file, m);
+    }
+    Ok(file)
 }
 
-fn write_planned_files(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
+#[derive(Default)]
+pub(super) struct Receipt {
+    files: Vec<(usize, File)>,
+    dirs: Vec<(PathBuf, Option<DirectoryIdentity>)>,
+}
+
+#[cfg(unix)]
+type DirectoryIdentity = File;
+#[cfg(not(unix))]
+type DirectoryIdentity = std::time::SystemTime;
+
+#[cfg(unix)]
+fn same_file(original: &File, current: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    original
+        .metadata()
+        .is_ok_and(|m| m.dev() == current.dev() && m.ino() == current.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(original: &File, current: &fs::Metadata) -> bool {
+    original
+        .metadata()
+        .and_then(|m| m.created())
+        .is_ok_and(|created| current.created().ok() == Some(created))
+}
+
+fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+    #[cfg(unix)]
+    {
+        File::open(path).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::symlink_metadata(path).ok()?.created().ok()
+    }
+}
+
+fn same_directory(path: &Path, original: &DirectoryIdentity) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || canonicalize_target_path(path) != path {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        same_file(original, &meta)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.created().ok() == Some(*original)
+    }
+}
+
+fn write_planned_files(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt, String> {
     let mut written: Vec<usize> = Vec::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let mut receipt = Receipt::default();
     let mut created_dir_set: HashSet<PathBuf> = HashSet::new();
 
     let write_res: Result<(), std::io::Error> = (|| {
@@ -417,7 +471,8 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
                 match fs::create_dir(&d) {
                     Ok(()) => {
                         created_dir_set.insert(d.clone());
-                        created_dirs.push(d);
+                        let identity = directory_identity(&d);
+                        receipt.dirs.push((d, identity));
                     }
                     Err(e) if e.kind() == ErrorKind::AlreadyExists && d.is_dir() => {}
                     Err(e) => return Err(e),
@@ -429,7 +484,7 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
                 ));
             }
             let mut pushed = false;
-            write_bytes_with_fallback(
+            let file = write_bytes_with_fallback(
                 target,
                 plan.new_content.as_bytes(),
                 plan.original_mode,
@@ -443,19 +498,22 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
                     }
                 },
             )?;
+            if rollback {
+                receipt.files.push((idx, file));
+            }
         }
         Ok(())
     })();
 
     let Err(err) = write_res else {
-        return Ok(created_dirs);
+        return Ok(receipt);
     };
 
-    let mut failures = restore_writes(
-        written.iter().rev().filter_map(|&idx| plans.get(idx)),
-        &created_dirs,
-        false,
-    );
+    let mut failures = restore_writes(written.iter().rev().map(|&idx| &plans[idx]));
+    cleanup_directories(&receipt, &mut failures);
+    if !written.is_empty() || !receipt.dirs.is_empty() {
+        invalidate_plans(plans);
+    }
     if !failures.is_empty() {
         failures.insert(0, format!("Original write error: {err}"));
         return Err(format_error_bullets_within_bytes(
@@ -467,27 +525,15 @@ fn write_planned_files(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
     Err(format!("Write failed (changes rolled back): {err}"))
 }
 
-fn restore_writes<'a>(
-    writes: impl Iterator<Item = &'a PlannedWrite>,
-    created_dirs: &[PathBuf],
-    after_verify: bool,
-) -> Vec<String> {
+fn restore_writes<'a>(writes: impl Iterator<Item = &'a PlannedWrite>) -> Vec<String> {
     let mut rollback_failures: Vec<String> = Vec::new();
     for item in writes {
         let target = &item.write_target_path;
-        if after_verify
-            && (canonicalize_target_path(target) != *target
-                || !matches_bytes(target, item.new_content.as_bytes()))
-        {
-            rollback_failures.push(format!(
-                "{}: changed during verification; left untouched",
-                item.rel_path
-            ));
-            continue;
-        }
         let rb_res: Result<(), std::io::Error> =
             if let Some(ref sym_target) = item.original_symlink_target {
-                let _ = fs::remove_file(target);
+                if cfg!(unix) {
+                    let _ = fs::remove_file(target);
+                }
                 restore_symlink(sym_target, target)
             } else if item.existed {
                 if let Some(ref orig_buf) = item.original_buffer {
@@ -500,6 +546,7 @@ fn restore_writes<'a>(
                         None,
                         &mut || {},
                     )
+                    .map(drop)
                 } else {
                     Ok(())
                 }
@@ -515,8 +562,12 @@ fn restore_writes<'a>(
         }
     }
 
-    for d in created_dirs.iter().rev() {
-        if after_verify && canonicalize_target_path(d) != *d {
+    rollback_failures
+}
+
+fn cleanup_directories(receipt: &Receipt, rollback_failures: &mut Vec<String>) {
+    for (d, original) in receipt.dirs.iter().rev() {
+        if !original.as_ref().is_some_and(|id| same_directory(d, id)) {
             rollback_failures.push(format!(
                 "{}: directory changed during verification",
                 d.display()
@@ -529,18 +580,70 @@ fn restore_writes<'a>(
             rollback_failures.push(format!("{}: {cleanup_err}", d.display()));
         }
     }
-
-    rollback_failures
 }
 
-pub(super) async fn rollback_verified_edits(
-    plans: Vec<PlannedWrite>,
-    dirs: Vec<PathBuf>,
-) -> String {
+fn restore_verified(item: &PlannedWrite, original: &File) -> std::io::Result<()> {
+    let target = &item.write_target_path;
+    let dir = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent"))?;
+    let unchanged = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && same_file(original, &m))
+            && matches_bytes(path, item.new_content.as_bytes())
+    };
+    if canonicalize_target_path(target) != *target || !unchanged(target) {
+        return Err(std::io::Error::other(
+            "changed during verification; left untouched",
+        ));
+    }
+    let staged = item
+        .original_buffer
+        .as_deref()
+        .map(|bytes| write_staged_temp_file(dir, bytes, item.original_mode))
+        .transpose()?;
+    // Claim the path before checking it again. Never overwrite a concurrent save.
+    let hold = tempfile::Builder::new()
+        .prefix(".agy-recovery-")
+        .tempdir_in(dir)?;
+    let saved = hold.path().join("saved");
+    fs::rename(target, &saved)?;
+    let recovery = hold.keep();
+    let result = if !unchanged(&saved) {
+        Err(std::io::Error::other("changed during recovery"))
+    } else if let Some(link) = &item.original_symlink_target {
+        restore_symlink(link, target)
+    } else if let Some(file) = staged {
+        file.persist_noclobber(target)
+            .map(drop)
+            .map_err(|err| err.error)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = &result
+        && fs::hard_link(&saved, target).is_err()
+    {
+        return Err(std::io::Error::other(format!(
+            "{err}; retained at {}",
+            saved.display()
+        )));
+    }
+    fs::remove_file(&saved)?;
+    fs::remove_dir(recovery)?;
+    result
+}
+
+pub(super) async fn rollback_verified_edits(plans: Vec<PlannedWrite>, receipt: Receipt) -> String {
     let guard = PENDING_EDIT_COMMIT.lock().await;
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let failures = restore_writes(plans.iter().rev().filter(|p| !p.is_no_op), &dirs, true);
+        let mut failures = Vec::new();
+        for (index, file) in receipt.files.iter().rev() {
+            let item = &plans[*index];
+            if let Err(err) = restore_verified(item, file) {
+                failures.push(format!("#{} skipped: {err}: {}", index + 1, item.rel_path));
+            }
+        }
+        cleanup_directories(&receipt, &mut failures);
         invalidate_plans(&plans);
         if failures.is_empty() {
             "Changes rolled back.".to_owned()
@@ -552,8 +655,11 @@ pub(super) async fn rollback_verified_edits(
     .unwrap_or_else(|e| format!("Rollback incomplete: {e}"))
 }
 
-fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, String> {
+fn commit_planned_writes_sync(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt, String> {
     for plan in plans {
+        if cfg!(not(unix)) && rollback && plan.original_symlink_target.is_some() {
+            return Err("Verification rollback cannot restore a dangling symlink on this platform (0 files modified)".to_owned());
+        }
         let target = &plan.write_target_path;
         let current = match fs::symlink_metadata(target) {
             Ok(meta) => Some(meta),
@@ -595,16 +701,17 @@ fn commit_planned_writes_sync(plans: &[PlannedWrite]) -> Result<Vec<PathBuf>, St
         }
     }
 
-    write_planned_files(plans)
+    write_planned_files(plans, rollback)
 }
 
 pub(super) async fn commit_planned_writes(
     plans: Vec<PlannedWrite>,
-) -> Result<(Vec<PlannedWrite>, Vec<PathBuf>), String> {
+    rollback: bool,
+) -> Result<(Vec<PlannedWrite>, Receipt), String> {
     let guard = PENDING_EDIT_COMMIT.lock().await;
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let dirs = commit_planned_writes_sync(&plans)?;
+        let dirs = commit_planned_writes_sync(&plans, rollback)?;
         invalidate_plans(&plans);
         Ok((plans, dirs))
     })

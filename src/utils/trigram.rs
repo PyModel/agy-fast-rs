@@ -18,7 +18,10 @@ pub(crate) struct FileStamp {
 
 impl FileStamp {
     pub(crate) fn read(path: &std::path::Path) -> Option<Self> {
-        let meta = path.metadata().ok()?;
+        Self::from_metadata(&path.metadata().ok()?)
+    }
+
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         let modified = meta.modified().ok()?;
         if !meta.is_file()
             || modified
@@ -30,10 +33,10 @@ impl FileStamp {
             return None;
         }
         Some(Self {
-            identity: crate::utils::fs_utils::fingerprint_from_meta(&meta),
+            identity: crate::utils::fs_utils::fingerprint_from_meta(meta),
             modified,
             #[cfg(unix)]
-            change_nsec: std::os::unix::fs::MetadataExt::ctime_nsec(&meta),
+            change_nsec: std::os::unix::fs::MetadataExt::ctime_nsec(meta),
         })
     }
 }
@@ -201,6 +204,10 @@ thread_local! {
 /// matching (`U+017F` `'ſ'` -> `'s'`, `U+212A` `'K'` -> `'k'`), keeping those files in overflow.
 #[must_use]
 pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
+    extract_with_limit(bytes, MAX_TRIGRAMS_PER_FILE)
+}
+
+pub(crate) fn extract_with_limit(bytes: &[u8], limit: usize) -> Option<Vec<u32>> {
     // Non-UTF-8 (e.g. GB18030) files stay in overflow so legacy-encoded searches remain 100% sound.
     if std::str::from_utf8(bytes).is_err() {
         return None;
@@ -232,7 +239,7 @@ pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
             }
             let tri = pack_trigram(a, b, c);
             if table.insert(tri) {
-                if tris.len() >= MAX_TRIGRAMS_PER_FILE {
+                if tris.len() >= limit.min(MAX_TRIGRAMS_PER_FILE) {
                     return None;
                 }
                 tris.push(tri);
@@ -321,6 +328,17 @@ impl Default for WorkspaceTrigramIndex {
 }
 
 impl WorkspaceTrigramIndex {
+    #[cfg(unix)]
+    pub(crate) fn snapshot(&self) -> crate::utils::workspace_cache::PostingBatch {
+        self.stamps
+            .iter()
+            .filter_map(|(path, stamp)| {
+                let id = self.path_to_id.get(path)?;
+                Some((path.clone(), *stamp, self.file_trigrams.get(id).cloned()))
+            })
+            .collect()
+    }
+
     #[inline]
     fn shard_idx(tri: u32) -> usize {
         (trigram_hash(tri) >> (u32::BITS - POSTING_SHARDS.ilog2())) as usize
@@ -335,13 +353,18 @@ impl WorkspaceTrigramIndex {
     /// Inserts or replaces a file's trigrams. Passing `None` records the file in `overflow_files`
     /// so it is conservatively included in every query result.
     pub fn upsert_file(&mut self, rel_path: String, maybe_tris: Option<Vec<u32>>) {
-        if self.posting_count + maybe_tris.as_ref().map_or(0, Vec::len) > MAX_POSTINGS
-            || self.next_id as usize >= crate::utils::workspace_cache::FILE_INDEX_MAX_FILES
+        let existing = self.path_to_id.get(&rel_path).copied();
+        let replaced = existing
+            .and_then(|id| self.file_trigrams.get(&id))
+            .map_or(0, Vec::len);
+        if self.posting_count - replaced + maybe_tris.as_ref().map_or(0, Vec::len) > MAX_POSTINGS
+            || (existing.is_none()
+                && self.next_id as usize >= crate::utils::workspace_cache::FILE_INDEX_MAX_FILES)
         {
             self.invalidate_path(&rel_path);
             return;
         }
-        let file_id = if let Some(&existing_id) = self.path_to_id.get(&rel_path) {
+        let file_id = if let Some(existing_id) = existing {
             self.remove_postings(existing_id);
             existing_id
         } else {
@@ -519,6 +542,14 @@ mod tests {
         let mut idx = WorkspaceTrigramIndex::default();
         idx.upsert_file("item".into(), extract_unique_trigrams(b"old"));
         idx.stamps.insert("item".into(), stamp);
+        idx.posting_count = MAX_POSTINGS;
+        idx.upsert_file("item".into(), extract_unique_trigrams(b"new"));
+        assert!(
+            idx.candidate_paths(&[pack_trigram(b'n', b'e', b'w')])
+                .contains("item")
+        );
+        assert_eq!(idx.posting_count, MAX_POSTINGS);
+        idx.posting_count = 1;
         idx.upsert_file("item".into(), Some(vec![0; MAX_POSTINGS + 1]));
         assert!(!idx.stamps.contains_key("item"));
         assert!(!idx.contains_path("item"));

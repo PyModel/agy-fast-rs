@@ -515,19 +515,41 @@ pub fn clamp_text_to_wire_bytes(
     }
 
     let notice_extra = json_string_encoded_len(WIRE_NOTICE).saturating_sub(2);
-    // Reserve space for a closing fence (`\n``` `) if truncation cuts inside a fenced block.
-    let fence_reserve = 10usize;
-    if text_json_budget > notice_extra + fence_reserve + 16 {
-        let prefix_budget = text_json_budget.saturating_sub(notice_extra + fence_reserve);
+    if text_json_budget > notice_extra + 2 {
+        let prefix_budget = text_json_budget - notice_extra;
         let mut prefix = slice_prefix_for_json_budget(text, prefix_budget);
         if let Some(last_nl) = prefix.rfind('\n')
             && last_nl.saturating_mul(10) > prefix.len().saturating_mul(6)
         {
             prefix = prefix.get(..last_nl).unwrap_or(prefix);
         }
+        let mut close = FenceTracker::scan(prefix).closing_fence();
+        if let Some(fence) = &close
+            && json_string_encoded_len(prefix) + 2 + fence.len() > prefix_budget
+        {
+            let shorter =
+                slice_prefix_for_json_budget(prefix, prefix_budget.saturating_sub(2 + fence.len()));
+            if FenceTracker::scan(shorter).closing_fence() == close {
+                prefix = shorter;
+            } else {
+                // The opener itself no longer fits. Retain everything before it.
+                let mut tracker = FenceTracker::new();
+                let mut safe_end = 0;
+                let mut end = 0;
+                for line in prefix.split_inclusive('\n') {
+                    tracker.feed_line(line);
+                    end += line.len();
+                    if !tracker.is_open() {
+                        safe_end = end;
+                    }
+                }
+                prefix = &prefix[..safe_end];
+                close = None;
+            }
+        }
         let mut out = String::with_capacity(prefix.len() + 48);
         out.push_str(prefix);
-        if let Some(close) = FenceTracker::scan(prefix).closing_fence() {
+        if let Some(close) = close {
             out.push('\n');
             out.push_str(&close);
         }

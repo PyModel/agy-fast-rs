@@ -292,6 +292,7 @@ impl TailRing {
 struct StreamBuffer {
     bytes: Vec<u8>,
     truncated: bool,
+    tail: TailRing,
 }
 
 fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
@@ -299,18 +300,19 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
     max_bytes: usize,
     keep_tail: bool,
 ) -> (Arc<Mutex<StreamBuffer>>, tokio::task::JoinHandle<()>) {
-    let shared = Arc::new(Mutex::new(StreamBuffer::default()));
-    let shared_clone = Arc::clone(&shared);
     let tail_cap = if keep_tail && max_bytes >= TAIL_RING_MIN_MAX_BYTES {
         TAIL_RING_CAPACITY.min(max_bytes / 4)
     } else {
         0
     };
     let head_cap = max_bytes.saturating_sub(tail_cap.saturating_add(64));
+    let shared = Arc::new(Mutex::new(StreamBuffer {
+        tail: TailRing::new(tail_cap),
+        ..StreamBuffer::default()
+    }));
+    let shared_clone = Arc::clone(&shared);
     let handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
-        let mut marked_truncated = false;
-        let mut tail_ring = TailRing::new(tail_cap);
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
@@ -318,22 +320,26 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
                     let Some(data) = chunk.get(..n) else {
                         break;
                     };
-                    if marked_truncated {
-                        tail_ring.push(data);
-                        continue;
-                    }
                     if let Ok(mut guard) = shared_clone.lock() {
+                        if guard.truncated {
+                            guard.tail.push(data);
+                            continue;
+                        }
                         let remaining = max_bytes.saturating_sub(guard.bytes.len());
                         if data.len() > remaining {
                             let (kept, overflow) = data.split_at(remaining);
                             guard.bytes.extend_from_slice(kept);
                             if tail_cap > 0 {
-                                tail_ring.push(guard.bytes.get(head_cap..).unwrap_or_default());
-                                guard.bytes.truncate(head_cap);
-                                tail_ring.push(overflow);
+                                let StreamBuffer { bytes, tail, .. } = &mut *guard;
+                                let end = super::decode::strip_trailing_incomplete_utf8(
+                                    &bytes[..head_cap],
+                                )
+                                .len();
+                                tail.push(&bytes[end..]);
+                                bytes.truncate(end);
+                                tail.push(overflow);
                             }
                             guard.truncated = true;
-                            marked_truncated = true;
                         } else {
                             guard.bytes.extend_from_slice(data);
                         }
@@ -341,28 +347,35 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
                 }
             }
         }
-        if marked_truncated && tail_ring.len > 0 {
-            let tail = tail_ring.take_tail();
-            let omitted = tail_ring
-                .total_pushed
-                .saturating_sub(u64::try_from(tail.len()).unwrap_or(u64::MAX));
-            if let Ok(mut guard) = shared_clone.lock() {
-                if omitted > 0 {
-                    let notice = format!("\n... [truncated {omitted} middle bytes] ...\n");
-                    guard.bytes.extend_from_slice(notice.as_bytes());
-                }
-                guard.bytes.extend_from_slice(&tail);
-            }
-        }
     });
     (shared, handle)
 }
 
 fn take_stream_buffer(shared: &Arc<Mutex<StreamBuffer>>) -> (Vec<u8>, bool) {
-    shared
+    let StreamBuffer {
+        mut bytes,
+        truncated,
+        tail,
+    } = shared
         .lock()
-        .map(|mut guard| (std::mem::take(&mut guard.bytes), guard.truncated))
-        .unwrap_or_default()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    if tail.len > 0 {
+        let suffix = tail.take_tail();
+        let skip = suffix
+            .iter()
+            .take(3)
+            .take_while(|&&b| b & 0xc0 == 0x80)
+            .count();
+        let omitted = tail
+            .total_pushed
+            .saturating_sub((suffix.len() - skip) as u64);
+        bytes.extend_from_slice(
+            format!("\n... [truncated {omitted} middle bytes] ...\n").as_bytes(),
+        );
+        bytes.extend_from_slice(&suffix[skip..]);
+    }
+    (bytes, truncated)
 }
 
 async fn wait_for_cancel(cancel: Option<&Arc<AtomicBool>>) {
@@ -948,43 +961,7 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
 }
 
 #[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn drain_preserves_exact_limit_and_last_diagnostics() -> Result<(), tokio::task::JoinError>
-    {
-        for len in [4095, 4096, 4097, 35_000] {
-            let input = format!("{}FINAL", "x".repeat(len - 5));
-            let reader = std::io::Cursor::new(input.clone().into_bytes());
-            let (probe, handle) = super::spawn_drain_task(reader.clone(), 4096, false);
-            handle.await?;
-            let (prefix, truncated) = super::take_stream_buffer(&probe);
-            assert_eq!(truncated, len > 4096);
-            assert_eq!(prefix, &input.as_bytes()[..len.min(4096)]);
-            let (shared, handle) = super::spawn_drain_task(reader, 4096, true);
-            handle.await?;
-            let (bytes, truncated) = super::take_stream_buffer(&shared);
-            assert_eq!(truncated, len > 4096);
-            assert!(bytes.len() <= 4096 && bytes.ends_with(b"FINAL"));
-            if !truncated {
-                assert_eq!(bytes, input.as_bytes());
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    use super::*;
-
-    #[cfg(not(windows))]
-    #[test]
-    fn direct_unix_command_fast_path_filters_shell_syntax_and_builtins() {
-        let env = build_spawn_env(None);
-        assert!(try_parse_direct_unix_command("echo hi", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("FOO=1 env", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("git status | head", &env, None).is_none());
-        assert!(try_parse_direct_unix_command("git status --short", &env, None).is_some());
-    }
-}
+mod tests;
 
 mod environment;
 #[cfg(not(windows))]

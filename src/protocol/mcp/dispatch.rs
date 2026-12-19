@@ -217,6 +217,24 @@ pub(super) fn prepare_message(
     }
 }
 
+const TOOL_WIRE_LIMIT: usize = 16_384;
+
+fn oversized_call_error(id: &Value) -> Option<Value> {
+    static EMPTY_SUCCESS: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| tool_response(&json!(""), "", false).to_string().len() - 2);
+    let raw = id.as_str()?;
+    if crate::utils::output_filter::json_string_encoded_len(raw) + *EMPTY_SUCCESS <= TOOL_WIRE_LIMIT
+    {
+        return None;
+    }
+    // Echo the ID even when the smallest possible JSON-RPC error exceeds the budget.
+    let mut error = jsonrpc_error(id.clone(), -32600, "ID too long");
+    if error.to_string().len() > TOOL_WIRE_LIMIT {
+        error["error"]["message"] = json!("");
+    }
+    Some(error)
+}
+
 fn prepare_tool_call(
     inner: &Arc<ServerInner>,
     id: Value,
@@ -224,6 +242,9 @@ fn prepare_tool_call(
     use_content_length: bool,
     outgoing_roots: &mut Vec<OutgoingFrame>,
 ) -> PreparedDispatch {
+    if let Some(error) = oversized_call_error(&id) {
+        return PreparedDispatch::Ready(Some(error));
+    }
     let name = params
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
@@ -450,7 +471,6 @@ pub(super) async fn execute_tool_call(
 }
 
 fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
-    const LIMIT: usize = 16_384;
     let mut response = json!({
         "jsonrpc": "2.0", "id": id,
         "result": {"content": [{"type": "text", "text": ""}], "isError": is_error}
@@ -458,7 +478,7 @@ fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
     // JSON-RPC requires an exact ID echo, even when the ID alone exceeds the text budget.
     let overhead = response.to_string().len().saturating_sub(2);
     response["result"]["content"][0]["text"] = Value::String(
-        crate::utils::output_filter::clamp_text_to_wire_bytes(text, LIMIT, overhead),
+        crate::utils::output_filter::clamp_text_to_wire_bytes(text, TOOL_WIRE_LIMIT, overhead),
     );
     response
 }
@@ -466,10 +486,22 @@ fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
 #[test]
 fn result_budget_counts_escaped_ids_and_closes_fences() {
     use crate::utils::output_filter::FenceTracker;
+    for size in [16_300, 17_000] {
+        let id = json!("x".repeat(size));
+        let error = oversized_call_error(&id).unwrap_or_default();
+        assert_eq!(error["id"], id);
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error.to_string().len() <= TOOL_WIRE_LIMIT, size == 16_300);
+    }
     let id = json!("\"\\\n".repeat(1200));
+    assert!(oversized_call_error(&id).is_none());
     for error in [true, false] {
         for width in [3, 20, 9100] {
-            let body = format!("{}rs\n{}", "`".repeat(width), "😀\n\"\0".repeat(5000));
+            let body = format!(
+                "diagnostic\n{}rs\n{}",
+                "`".repeat(width),
+                "😀\n\"\0".repeat(5000)
+            );
             let response = tool_response(&id, &body, error);
             assert_eq!(response["id"], id);
             assert_eq!(response["result"]["isError"], error);
@@ -478,6 +510,7 @@ fn result_budget_counts_escaped_ids_and_closes_fences() {
                 .as_str()
                 .unwrap_or_default();
             assert!(text.contains("truncated"));
+            assert!(text.starts_with("diagnostic"));
             assert!(FenceTracker::scan(text).closing_fence().is_none());
         }
     }

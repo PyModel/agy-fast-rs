@@ -29,7 +29,11 @@ impl Catalog {
         let root = root.canonicalize().ok()?;
         if !verify_real_dir_owned(base)
             || base.metadata().ok()?.mode() & 0o077 != 0
-            || base.canonicalize().ok()?.starts_with(&root)
+            || base
+                .canonicalize()
+                .ok()?
+                .join("index-cache")
+                .starts_with(&root)
         {
             return None;
         }
@@ -63,7 +67,19 @@ impl Catalog {
         Some(entries)
     }
 
-    pub(super) fn save(&self, entries: &PostingBatch) -> Option<()> {
+    pub(super) fn save_workspace(&self, root: &Path, generation: u64) -> Option<()> {
+        // Take snapshots in publication order, outside the critical section for edits.
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writer = super::lock_recover(&WRITER);
+        let key = super::norm_cache_path(&super::resolve_path(&root.to_string_lossy(), None));
+        let entries = super::lock_recover(&super::TRIGRAM_CACHE)
+            .get(&key)?
+            .1
+            .snapshot();
+        self.save(&entries, generation)
+    }
+
+    fn save(&self, entries: &PostingBatch, generation: u64) -> Option<()> {
         let mut data = self.root_hash.to_vec();
         serde_json::to_writer(&mut data, entries).ok()?;
         if data.len() as u64 + 32 > MAX_BYTES {
@@ -72,6 +88,10 @@ impl Catalog {
         let mut file = tempfile::NamedTempFile::new_in(self.path.parent()?).ok()?;
         file.write_all(&Sha256::digest(&data)).ok()?;
         file.write_all(&data).ok()?;
+        let _guard = super::lock_recover(&super::TRIGRAM_CACHE);
+        if super::current_trigram_gen() != generation {
+            return None;
+        }
         file.persist(&self.path).ok()?;
         Some(())
     }
@@ -87,13 +107,17 @@ fn catalog_rejects_corruption_symlinks_and_in_tree_storage()
     fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700))?;
     assert!(Catalog::new(base.path(), base.path()).is_none());
     let cache = Catalog::new(base.path(), root.path()).ok_or("missing catalog")?;
+    assert!(Catalog::new(base.path(), &base.path().join("index-cache")).is_none());
     let source = root.path().join("source.rs");
     fs::write(&source, "abc")?;
     fs::File::open(&source)?
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500))?;
     let stamp = super::FileStamp::read(&source).ok_or("missing stamp")?;
     let batch = vec![("source.rs".to_owned(), stamp, Some(vec![42]))];
-    cache.save(&batch).ok_or("cache write")?;
+    cache
+        .save(&batch, super::current_trigram_gen())
+        .ok_or("cache write")?;
+    assert!(cache.save(&Vec::new(), u64::MAX).is_none());
     assert_eq!(cache.load(), Some(batch));
     let mut data = fs::read(&cache.path)?;
     data[0] ^= 1;

@@ -19,9 +19,29 @@ fn args(value: Value) -> Map<String, Value> {
 async fn snapshot_accepts_unlimited_byte_budget() -> TestResult {
     let tmp = tempfile::tempdir()?;
     fs::write(tmp.path().join("visible.txt"), "item")?;
+    fs::write(tmp.path().join("generated.txt"), "item")?;
+    fs::write(
+        tmp.path().join(".antigravityignore"),
+        format!("#{}\ngenerated.txt\n", "x".repeat(70_000)),
+    )?;
     let snapshot =
         agy_fast::utils::snapshot::build_workspace_snapshot(tmp.path(), usize::MAX).await?;
     assert!(snapshot.contains("visible.txt"));
+    assert!(!snapshot.contains("generated.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_endings_keep_literal_carriage_returns() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("text.txt");
+    fs::write(&path, "a\nb\r\nc\r\nz")?;
+    let request = args(json!({"edits":[{"path":"text.txt","hunks":[
+        {"target":"a\nb\nc","replacement":"\r\r\n"}
+    ]}]}));
+    let edit = run_apply_edits(&request, tmp.path()).await;
+    assert!(!edit.is_error, "{}", edit.text);
+    assert_eq!(fs::read_to_string(path)?, "\r\r\n\r\nz");
     Ok(())
 }
 
@@ -147,6 +167,116 @@ async fn verify_restores_original_and_deletes_only_unchanged_creations() -> Test
 }
 
 #[test]
+fn utf16_ranges_are_read_only() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("wide.txt"), b"\xff\xfew\0i\0d\0e\0")?;
+    let request = args(json!({"lineRanges":["wide.txt:1-1"]}));
+    let result = run_read_slices(&request, tmp.path());
+    assert!(
+        result.text.contains("wide")
+            && result.text.contains("[read-only]")
+            && !result.text.contains("[rev:"),
+        "{}",
+        result.text
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_skips_identical_replacements() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let request = args(json!({"edits":[{"path":"item","create":"planned"}],
+        "verify":"mv item first && printf planned > item && exit 1","rollbackOnVerifyFail":true}));
+    let result = run_apply_edits(&request, tmp.path()).await;
+    assert!(
+        result.is_error && result.text.contains("#1 skipped") && result.text.contains("#1 item"),
+        "{}",
+        result.text
+    );
+    assert_eq!(fs::read_to_string(tmp.path().join("item"))?, "planned");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_reply_during_verify_still_recovers() -> TestResult {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir()?;
+    let cwd = tmp.path().to_owned();
+    fs::write(cwd.join("item"), "old")?;
+    let reply = tokio::spawn(async move {
+        let request = args(
+            json!({"edits":[{"path":"item","create":"new","overwrite":true}],
+            "verify":{"command":"touch ready; while [ ! -e finish ]; do sleep 0.02; done; exit 1","timeoutSec":8},
+            "rollbackOnVerifyFail":true}),
+        );
+        run_apply_edits(&request, &cwd).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tmp.path().join("ready").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    reply.abort();
+    assert!(reply.await.is_err_and(|err| err.is_cancelled()));
+    assert_eq!(fs::read_to_string(tmp.path().join("item"))?, "new");
+    fs::write(tmp.path().join("finish"), "")?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read_to_string(tmp.path().join("item")).as_deref().ok() != Some("old") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn long_signature_keeps_replay_range_and_leading_space() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join(" example.rs"),
+        format!(
+            "pub fn huge({}: i32) {{\n    compute();\n}}\n",
+            "x".repeat(1100)
+        ),
+    )?;
+    let request =
+        args(json!({"symbols":["./ example.rs::huge"],"maxChars":1000,"skeletonFallback":true}));
+    let result = run_read_slices(&request, tmp.path());
+    assert!(
+        result.text.contains("lineRanges: ./ example.rs:1-3"),
+        "{}",
+        result.text
+    );
+    fs::write(tmp.path().join("example.rs"), "wrong file")?;
+    let replay = args(json!({"lineRanges":["./ example.rs:1-3"]}));
+    assert!(
+        run_read_slices(&replay, tmp.path())
+            .text
+            .contains("compute();")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_keeps_recreated_directory() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let request = args(json!({"edits":[{"path":"new/item.txt","create":"planned"}],
+        "verify":"mv new saved && mkdir new && exit 1","rollbackOnVerifyFail":true}));
+    let result = run_apply_edits(&request, tmp.path()).await;
+    assert!(result.is_error && result.text.contains("Rollback incomplete"));
+    assert!(tmp.path().join("new").is_dir());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("saved/item.txt"))?,
+        "planned"
+    );
+    Ok(())
+}
+
+#[test]
 fn oversized_symbol_falls_back_without_hiding_small_neighbor() -> TestResult {
     let tmp = tempfile::tempdir()?;
     fs::write(
@@ -245,6 +375,14 @@ fn disk_index_rescans_external_changes_across_processes() -> TestResult {
         .next()
         .ok_or("no catalog")??;
     assert_eq!(slot.metadata()?.permissions().mode() & 0o077, 0);
+    let second = root.join("next.txt");
+    fs::write(&second, "second")?;
+    fs::File::open(&second)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500))?;
+    assert!(!search()?.contains("next.txt"));
+    let catalog = fs::read(slot.path())?;
+    let entries: Vec<Value> = serde_json::from_slice(&catalog[64..])?;
+    assert_eq!(entries.len(), 2);
     fs::write(file, "needle")?;
     assert!(search()?.contains("item.txt"));
     assert!(search()?.contains("item.txt"));
@@ -253,6 +391,14 @@ fn disk_index_rescans_external_changes_across_processes() -> TestResult {
 
 #[test]
 fn terminal_frames_and_template_folding_preserve_diagnostics() {
+    use agy_fast::utils::output_filter::strip_ansi;
+    for end in ["\x07", "\x1b\\"] {
+        assert_eq!(
+            strip_ansi(&format!("before\x1b]title\ncontinued{end}after")),
+            "beforeafter"
+        );
+    }
+    assert_eq!(strip_ansi("before\x1b]title\nafter"), "before\nafter");
     let raw = "spinner\r\x1b[31m\x1b[0K\n✓ ok\r\nx\u{8}done\x1b[0m";
     assert_eq!(normalize_terminal_output(raw), "✓ ok\ndone");
     let mut lines: Vec<_> = (0..50)
@@ -262,4 +408,34 @@ fn terminal_frames_and_template_folding_preserve_diagnostics() {
     let (output, count) = fold_repetitive_log_templates(lines.clone());
     assert!(count > 0 && output.contains(&lines[11]));
     assert!(output.ends_with(&lines[lines.len() - 15..]));
+}
+
+#[test]
+fn template_folding_distinguishes_timestamps_and_diagnostics() {
+    let fold = |head: Vec<String>| {
+        let mut lines = head;
+        lines.extend((0..15).map(|i| format!("line {i}")));
+        fold_repetitive_log_templates(lines).1
+    };
+    assert_eq!(fold(vec!["処理中".to_owned(); 4]), 0);
+    assert_eq!(
+        fold((0..4).map(|i| format!("● callback returns {i}")).collect()),
+        0
+    );
+    assert_eq!(
+        fold(
+            (0..5)
+                .map(|i| format!("12:34:5{i} processing records"))
+                .collect()
+        ),
+        4
+    );
+    assert_eq!(
+        fold(
+            (0..5)
+                .map(|i| format!("12:34:5{i} processing worker.rs:34:56"))
+                .collect()
+        ),
+        0
+    );
 }

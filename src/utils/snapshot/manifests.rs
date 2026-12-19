@@ -2,7 +2,7 @@ use super::{
     DirEntryInfo, GO_MOD_RE, GitignoreRule, HashMap, HashSet, IndexSet, MAKEFILE_TARGET_RE,
     MANIFEST_SKIP_SUBDIRS_LOWER, MAX_ENV_ANCHOR_CHARS, MAX_WORKSPACE_ANCHOR_BYTES, Map,
     PKG_SCOPE_RE, POM_ARTIFACT_RE, POM_PARENT_RE, PYPROJECT_PYTEST_DEP_RE, PYPROJECT_PYTEST_EQ_RE,
-    Path, RaceOutcome, SIMPLE_WS_GLOB_RE, SNAPSHOT_IGNORE_MAX_BYTES, SNAPSHOT_MANIFEST_MAX_BYTES,
+    Path, RaceOutcome, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES, SNAPSHOT_MANIFEST_MAX_BYTES,
     SubdirCache, VERIFY_SCRIPT_PRIORITY, Value, WORD_JEST_RE, WORD_MOCHA_RE, WORD_NODE_TEST_RE,
     WORD_PYTEST_RE, WORD_VITEST_RE, is_gitignored, is_regular_workspace_file,
     is_strictly_inside_dir, parse_gitignore_rules, parse_pnpm_workspace_packages,
@@ -544,7 +544,7 @@ pub(super) async fn detect_manifests_in_dir(
             workspace_canon,
             &dir_path.join("pnpm-workspace.yaml"),
             deadline,
-            SNAPSHOT_IGNORE_MAX_BYTES,
+            SNAPSHOT_CONFIG_MAX_BYTES,
         )
         .await
     {
@@ -560,7 +560,7 @@ pub(super) async fn detect_manifests_in_dir(
                 workspace_canon,
                 &dir_path.join(cfg_name),
                 deadline,
-                SNAPSHOT_IGNORE_MAX_BYTES,
+                SNAPSHOT_CONFIG_MAX_BYTES,
             )
             .await
                 && let Some(parsed) = parse_snapshot_jsonc(&raw)

@@ -28,13 +28,19 @@ fn is_valid_trailing_zero_suffix(rest: &str) -> bool {
     re_is_match(&BENIGN_TRAILING_KEYWORD_RE, trimmed)
 }
 
+#[test]
+fn benign_counts_accept_unicode_separators() {
+    for line in ["no error", "no\u{a0}error"] {
+        assert_eq!(strip_benign_zero_counts(line).trim(), "");
+    }
+}
+
 fn contains_ascii_no_word(line: &str) -> bool {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i + 2 < bytes.len() {
         if bytes[i].eq_ignore_ascii_case(&b'n')
             && bytes[i + 1].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 2].is_ascii_whitespace()
             && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
         {
             return true;

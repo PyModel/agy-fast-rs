@@ -72,7 +72,13 @@ impl FusedCollector {
     }
 }
 
-type FusedFileEntry = (usize, bool, PathBuf, String, String);
+type FusedFileEntry = (
+    usize,
+    Option<crate::utils::trigram::FileStamp>,
+    PathBuf,
+    String,
+    String,
+);
 type FusedChunkHits = Vec<(usize, Result<ScannedFile, bool>)>;
 type FusedChunkOutput = (usize, bool, FusedChunkHits, NewlyIndexedTrigrams);
 
@@ -318,8 +324,8 @@ pub(crate) async fn run_fused_content_searches_in_process(
             if !any_spec_might_match {
                 return None;
             }
-            let is_indexed = indexed_mask.get(file_idx).copied().unwrap_or(false);
-            Some((file_idx, is_indexed, abs, rel, display_rel))
+            let stamp = indexed_mask.get(file_idx).copied().flatten();
+            Some((file_idx, stamp, abs, rel, display_rel))
         })
         .collect();
     let spec_masks_arc = Arc::new(spec_masks);
@@ -339,13 +345,15 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let mut chunks_iter = chunks.into_iter().enumerate();
     let mut ready_chunks: BTreeMap<usize, (bool, FusedChunkHits)> = BTreeMap::new();
     let mut next_chunk_idx = 0usize;
-    let mut postings_left = crate::utils::trigram::MAX_POSTINGS;
+    let postings_left = Arc::new(AtomicUsize::new(crate::utils::trigram::MAX_POSTINGS));
+    let indexing = !indexed_mask.is_empty();
     let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
     let spawn_chunk = |js: &mut JoinSet<FusedChunkOutput>,
                        idx: usize,
                        batch: Vec<FusedFileEntry>| {
         let specs_clone = Arc::clone(&specs_arc);
+        let remaining = Arc::clone(&postings_left);
         let masks_clone = Arc::clone(&spec_masks_arc);
         let active_clone = Arc::clone(&active_queries);
         let stop_clone = Arc::clone(&global_stop);
@@ -354,7 +362,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
             let mut hits: FusedChunkHits = Vec::new();
             let mut chunk_trigrams: NewlyIndexedTrigrams = Vec::new();
             let mut wanted: Vec<usize> = Vec::with_capacity(specs_clone.len());
-            for (file_idx, is_indexed, abs, rel_from_root, display_rel) in batch {
+            for (file_idx, stamp, abs, rel_from_root, display_rel) in batch {
                 if stop_clone.load(Ordering::Relaxed) || active_clone.load(Ordering::Relaxed) == 0 {
                     break;
                 }
@@ -364,12 +372,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 }
                 wanted.clear();
                 for (si, spec) in specs_clone.iter().enumerate() {
-                    if !spec.stop_flag.load(Ordering::Relaxed)
-                        && masks_clone
-                            .get(si)
-                            .and_then(Option::as_ref)
-                            .is_none_or(|m| m.get(file_idx).copied().unwrap_or(true))
-                        && spec.matches_file(&rel_from_root)
+                    if !spec.stop_flag.load(Ordering::Relaxed) && spec.matches_file(&rel_from_root)
                     {
                         wanted.push(si);
                     }
@@ -377,9 +380,11 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 if wanted.is_empty() {
                     continue;
                 }
-                let buf = match read_scannable_file_bytes(
+                let (buf, mask_valid) = match read_scannable_file_bytes(
                     &abs,
-                    (!is_indexed).then_some(rel_from_root),
+                    indexing.then_some(rel_from_root),
+                    stamp,
+                    &remaining,
                     &mut chunk_trigrams,
                 ) {
                     Ok(Some(b)) => b,
@@ -398,7 +403,14 @@ pub(crate) async fn run_fused_content_searches_in_process(
                     let Some(spec) = specs_clone.get(si) else {
                         continue;
                     };
-                    if spec.stop_flag.load(Ordering::Relaxed) {
+                    if spec.stop_flag.load(Ordering::Relaxed)
+                        || (mask_valid
+                            && masks_clone
+                                .get(si)
+                                .and_then(Option::as_ref)
+                                .and_then(|m| m.get(file_idx))
+                                == Some(&false))
+                    {
                         continue;
                     }
                     if let Some(scanned) = scan_file_bytes(
@@ -456,7 +468,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 break;
             }
         };
-        super::collect_postings(&mut newly_indexed_all, chunk_trigrams, &mut postings_left);
+        newly_indexed_all.extend(chunk_trigrams);
         ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_hits));
 
         while let Some((timed_out, batch_hits)) = ready_chunks.remove(&next_chunk_idx) {
@@ -558,7 +570,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
     }
 
     if !newly_indexed_all.is_empty() {
-        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all).await;
+        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all, call_deadline).await;
     }
 
     for (spec, mut col) in specs_arc.iter().zip(collectors) {

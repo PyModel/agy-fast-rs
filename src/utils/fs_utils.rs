@@ -216,7 +216,10 @@ pub(crate) fn read_regular_file_nofollow_prefix(
 
 /// Reads a regular file (following symlinks) with a single non-blocking open (`O_NONBLOCK | O_CLOEXEC`
 /// on Unix) and a hard byte cap via `fstat` + `Read::take(max_bytes + 1)`.
-pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<(Vec<u8>, std::fs::File, std::fs::Metadata)> {
     use std::io::{Error, ErrorKind, Read};
 
     let file = {
@@ -247,14 +250,14 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io:
     let cap_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap_hint);
     let limit = max_bytes.saturating_add(1);
-    file.take(limit).read_to_end(&mut buf)?;
+    (&file).take(limit).read_to_end(&mut buf)?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "file exceeds maximum allowed size",
         ));
     }
-    Ok(buf)
+    Ok((buf, file, meta))
 }
 
 #[cfg(unix)]

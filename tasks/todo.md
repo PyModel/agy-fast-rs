@@ -2,6 +2,18 @@
 
 Base: v0.5.0 (`9a560fb`). Keep one Rust crate, Rust 1.88, five MCP tools and the locked dependencies.
 
+## PR #19 review
+
+- [x] Protect rollback ownership, cancellation, recovery and diagnostics. Document writer compatibility.
+- [x] Recheck search stamps, deadlines, catalog publication and posting limits.
+- [x] Exercise startup, previews, command capture, wire limits, log filters and the push comparison.
+
+The initial review covered 27 threads (28 findings), ten additional comments and three architecture findings. A local stdio check cancelled a guarded edit during verification and confirmed recovery. Oversized plain and escaped IDs returned errors without writing files. A temporary Git repository confirmed the push check could fetch a missing previous tip and reject oversized source.
+
+Record verification, the new release comparison and thread status against the pushed commit in the PR artifact.
+
+## Adoption checklist
+
 - [x] Check stable hook bytes and prefix, ignore precedence, terminal normalization, wire limits and command tails.
 - [x] Compare indexed results with exact scans, including external edits, fallback paths and concurrent walks.
 - [x] Preserve mixed line endings. Check revisions, safe commit and opt-in rollback, signature hints and oversized symbols.
