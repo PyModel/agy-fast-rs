@@ -824,6 +824,10 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     } else {
         None
     };
+    let managed_bin = (!opts.use_link).then(|| native_binary_path(&resolved_dst));
+    let managed_bin_sha256 = managed_bin
+        .as_deref()
+        .and_then(doctor::compute_regular_file_sha256_hex);
     let doc_opts = doctor::DoctorOptions {
         check_isolated: sync_isolated,
         allow_linked_isolated: opts.use_link,
@@ -833,7 +837,8 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone())),
         project_dir: project_ws,
-        trusted_target_bin: Some(native_binary_path(&resolved_dst)),
+        trusted_target_bin: managed_bin,
+        trusted_target_sha256: managed_bin_sha256,
         bin_shim_dir: opts.bin_shim_dir.clone(),
         check_bin_shims: want_shims,
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),

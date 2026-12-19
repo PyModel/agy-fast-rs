@@ -297,7 +297,8 @@ async fn negated_glob_matches_consistently_on_file_and_dir_targets() -> TestResu
         "cwd": cwd,
         "queries": [
             {"type": "glob", "path": "src/a.ts", "pattern": "!a.ts"},
-            {"type": "glob", "path": "src", "pattern": "!a.ts"}
+            {"type": "glob", "path": "src", "pattern": "!a.ts"},
+            {"type": "glob", "path": "src/b.ts", "pattern": "!{private/a.ts,b.ts}"}
         ]
     }))?;
     let res = run_batch_search(&args, Path::new(".")).await;
@@ -309,7 +310,34 @@ async fn negated_glob_matches_consistently_on_file_and_dir_targets() -> TestResu
     );
     assert!(
         res.text.contains("src/b.ts"),
-        "dir walk should keep src/b.ts: {}",
+        "dir walk and slash-containing pattern should keep src/b.ts: {}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_multiline_fast_path_and_line_iterator_match_decoded_lines() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join("src/lines.txt"), "a\nb\n")?;
+    fs::write(root.join("src/crlf.txt"), "x\r\n")?;
+    let cwd = root.to_string_lossy().into_owned();
+
+    let args = object(json!({
+        "cwd": cwd,
+        "queries": [
+            {"type": "text", "pattern": "a\nb", "outputMode": "files_with_matches"},
+            {"type": "text", "pattern": "a\nb", "outputMode": "count"},
+            {"type": "regex", "pattern": "^$", "path": "src/crlf.txt", "outputMode": "count"}
+        ]
+    }))?;
+    let res = run_batch_search(&args, Path::new(".")).await;
+    assert!(!res.is_error, "line parity query failed: {}", res.text);
+    assert!(
+        !res.text.contains("lines.txt") && !res.text.contains("crlf.txt: 1"),
+        "non-multiline newline literal or trailing CRLF matched unexpectedly:\n{}",
         res.text
     );
     Ok(())

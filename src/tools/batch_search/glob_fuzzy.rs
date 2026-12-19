@@ -269,7 +269,7 @@ pub(crate) async fn run_glob_query(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&rel);
-        let hit = glob_matches_candidate(&matcher, match_basename, &rel, base);
+        let hit = glob_matches_candidate(&matcher, match_basename, &rel, &rel);
         if if is_negated { !hit } else { hit } {
             return Ok(rel);
         }

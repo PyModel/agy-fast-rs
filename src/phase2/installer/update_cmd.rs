@@ -347,6 +347,8 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         } else {
             None
         };
+        let managed_bin = native_binary_path(&resolved_dst);
+        let managed_bin_sha256 = doctor::compute_regular_file_sha256_hex(&managed_bin);
         let doc_opts = doctor::DoctorOptions {
             check_isolated: sync_isolated,
             check_bin_shims: opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed_shims,
@@ -355,7 +357,8 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                 std::env::current_dir().unwrap_or_else(|_| resolved_dst.clone())
             }),
             project_dir: project_ws,
-            trusted_target_bin: Some(native_binary_path(&resolved_dst)),
+            trusted_target_bin: Some(managed_bin),
+            trusted_target_sha256: managed_bin_sha256,
             bin_shim_dir: opts.bin_shim_dir.clone(),
             ..doctor::DoctorOptions::default()
         };

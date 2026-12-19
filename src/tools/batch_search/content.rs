@@ -613,26 +613,36 @@ pub(crate) fn is_noise_excluded_basename(basename: &str, flags: NoiseExcludeFlag
     false
 }
 
-fn split_lines_like_js(content: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut start = 0usize;
+/// Zero-allocation borrowed line iterator matching `split_lines_like_js`:
+/// strips `\r` only immediately before `\n` and drops only a trailing empty slice after a final `\n`.
+fn iter_lines_like_js(content: &str) -> impl Iterator<Item = &str> {
     let bytes = content.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            let end = if i > start && bytes.get(i - 1).copied() == Some(b'\r') {
-                i - 1
-            } else {
-                i
-            };
-            lines.push(content.get(start..end).unwrap_or("").to_string());
-            start = i + 1;
+    let mut start = 0usize;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-    }
-    lines.push(content.get(start..).unwrap_or("").to_string());
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+        if let Some(rel_nl) = memchr::memchr(b'\n', bytes.get(start..).unwrap_or(&[])) {
+            let nl = start + rel_nl;
+            let end = if nl > start && bytes.get(nl - 1).copied() == Some(b'\r') {
+                nl - 1
+            } else {
+                nl
+            };
+            let line = content.get(start..end).unwrap_or("");
+            start = nl + 1;
+            Some(line)
+        } else {
+            done = true;
+            let tail = content.get(start..).unwrap_or("");
+            if tail.is_empty() { None } else { Some(tail) }
+        }
+    })
+}
+
+fn split_lines_like_js(content: &str) -> Vec<String> {
+    iter_lines_like_js(content).map(str::to_string).collect()
 }
 
 fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
@@ -826,6 +836,7 @@ struct ScanPlan {
     whole_file_regex: Option<Regex>,
     regex_has_dollar: bool,
     literal_finder: Option<memmem::Finder<'static>>,
+    can_raw_fmatch_fast_path: bool,
     pattern_is_ascii: bool,
     can_text_ci_precheck: bool,
     multiline: bool,
@@ -846,6 +857,10 @@ fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan,
         && !query.pattern.contains('\u{FFFD}');
     let literal_finder =
         can_buf_precheck.then(|| memmem::Finder::new(query.pattern.as_bytes()).into_owned());
+    // Raw-byte FilesWithMatches fast path is only sound when a raw match guarantees a single-line
+    // decoded match (no CR/LF crossing line boundaries and no BOM stripped during UTF-8 decoding).
+    let can_raw_fmatch_fast_path =
+        literal_finder.is_some() && !query.pattern.contains(['\n', '\r', '\u{FEFF}']);
     let pattern_is_ascii = query.pattern.is_ascii();
     let can_text_ci_precheck = query.query_type == SearchQueryType::Text
         && !case_sensitive
@@ -873,6 +888,7 @@ fn build_scan_plan(query: &SearchQuery, per_file_cap: usize) -> Result<ScanPlan,
         whole_file_regex,
         regex_has_dollar,
         literal_finder,
+        can_raw_fmatch_fast_path,
         pattern_is_ascii,
         can_text_ci_precheck,
         multiline,
@@ -941,12 +957,12 @@ fn scan_file_bytes(
         return None;
     }
 
-    // Ultra-fast path for FilesWithMatches + literal case-sensitive single-line text:
+    // Ultra-fast path for FilesWithMatches + safe single-line literal text:
     // if UTF-8 is valid (no GB18030 needed) and the needle is already present in `buf`,
     // we do not need to copy/decode or split lines at all.
     if plan.output_mode == OutputMode::FilesWithMatches
         && !plan.multiline
-        && plan.literal_finder.is_some()
+        && plan.can_raw_fmatch_fast_path
         && std::str::from_utf8(buf).is_ok()
     {
         return Some(ScannedFile {
@@ -1003,9 +1019,8 @@ fn scan_file_bytes(
             lines = split_lines_like_js(content);
         }
     } else if summary {
-        // Zero-allocation line scan over `&str` slices for `count` and `files_with_matches`.
-        for raw_line in content.split('\n') {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        // Zero-allocation line scan over `&str` slices matching `split_lines_like_js` exactly.
+        for line in iter_lines_like_js(content) {
             let matched = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).is_some()
             } else {
@@ -1019,8 +1034,7 @@ fn scan_file_bytes(
             }
         }
     } else {
-        for (idx, raw_line) in content.split('\n').enumerate() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for (idx, line) in iter_lines_like_js(content).enumerate() {
             let hit: Option<(usize, usize)> = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).map(|start| {
                     let end = start + f.needle().len();
@@ -1192,6 +1206,7 @@ pub(crate) async fn run_content_search_in_process(
             String::new()
         };
         let has_positive_glob = positive_glob.is_some();
+        let has_narrowing_filter = query.file_type.is_some() || query.glob.is_some();
         let can_use_index_cache = !has_positive_glob && ignore_dirs.is_none();
         let root_owned = search_root.to_path_buf();
         let cwd_owned = base_cwd.to_path_buf();
@@ -1220,28 +1235,29 @@ pub(crate) async fn run_content_search_in_process(
                     dir_cache.as_deref(),
                     ignore_cache.as_deref(),
                 );
-                res.files.retain(|rel| filter(rel));
-                res
-            } else {
-                walk_files_sync(
-                    &root_owned,
-                    &WalkOptions {
-                        max_files: 8000,
-                        include_hidden,
-                        ignore_dirs: ignore_dirs.as_ref(),
-                        file_filter: Some(&filter),
-                        file_filter_overrides_ignore: has_positive_glob,
-                        require_git_for_gitignore: true,
-                        timeout_ms: Some(walk_remaining_ms),
-                        max_dirs: Some(max_dirs),
-                        dir_cache: dir_cache.as_deref(),
-                        respect_gitignore: true,
-                        ignore_cache: ignore_cache.as_deref(),
-                        ignore_boundary_root: Some(&cwd_owned),
-                        ..WalkOptions::default()
-                    },
-                )
+                if !(res.truncated && has_narrowing_filter) {
+                    res.files.retain(|rel| filter(rel));
+                    return res;
+                }
             }
+            walk_files_sync(
+                &root_owned,
+                &WalkOptions {
+                    max_files: 8000,
+                    include_hidden,
+                    ignore_dirs: ignore_dirs.as_ref(),
+                    file_filter: Some(&filter),
+                    file_filter_overrides_ignore: has_positive_glob,
+                    require_git_for_gitignore: true,
+                    timeout_ms: Some(walk_remaining_ms),
+                    max_dirs: Some(max_dirs),
+                    dir_cache: dir_cache.as_deref(),
+                    respect_gitignore: true,
+                    ignore_cache: ignore_cache.as_deref(),
+                    ignore_boundary_root: Some(&cwd_owned),
+                    ..WalkOptions::default()
+                },
+            )
         })
         .await
         .map_err(|e| format!("content walk task failed: {e}"))?;
@@ -1667,6 +1683,42 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let discovery_truncated = walked.truncated;
     let discovery_budget_exceeded = walked.timed_out || walked.dirs_truncated;
     let walk_perm_denied = walked.permission_denied_count;
+
+    // If the shared unfiltered walk hit the 8,000-file cap, queries with narrowing `fileType` or
+    // `glob` filters might have had their matching files crowded out by unrelated files.
+    // Re-run only those narrowed queries through the filtered walk path so recall is preserved.
+    let mut deferred_narrowed: Vec<usize> = Vec::new();
+    if discovery_truncated {
+        let mut kept_specs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let slot = spec.slot;
+            let has_narrowing = queries
+                .get(slot)
+                .is_some_and(|q| q.file_type.is_some() || q.glob.is_some());
+            if has_narrowing {
+                deferred_narrowed.push(slot);
+            } else {
+                kept_specs.push(spec);
+            }
+        }
+        specs = kept_specs;
+    }
+
+    for slot in deferred_narrowed {
+        if let Some(q) = queries.get(slot) {
+            let res = run_content_search_in_process(q, search_root, base_cwd, budget).await;
+            if let Some(entry) = results.get_mut(slot) {
+                *entry = Some(res);
+            }
+        }
+    }
+
+    if specs.is_empty() {
+        return results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(String::from("fused content query missing result"))))
+            .collect();
+    }
 
     let mut target_files: Vec<FusedFileEntry> = walked
         .files

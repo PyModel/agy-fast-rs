@@ -444,11 +444,28 @@ fn doctor_trusts_explicit_upgraded_project_binary_only_when_allowed() -> TestRes
         "standalone doctor --project must reject an unverified project-local binary"
     );
 
+    // Post-update doctor with a mismatched SHA-256 pin must refuse a swapped binary.
+    let bad_pin_opts = agy_fast::phase2::installer::doctor::DoctorOptions {
+        workspace_dir: project.clone(),
+        project_dir: Some(project.clone()),
+        trusted_target_bin: Some(bin_dst.clone()),
+        trusted_target_sha256: Some("0".repeat(64)),
+        skip_bin_shims: true,
+        ..agy_fast::phase2::installer::doctor::DoctorOptions::default()
+    };
+    let bad_pin_res =
+        agy_fast::phase2::installer::doctor::run_doctor(&plugin, true, &bad_pin_opts)?;
+    assert!(
+        !bad_pin_res.ok,
+        "mismatched SHA-256 pin must reject a swapped binary"
+    );
+
     // Post-update doctor explicitly trusts the binary it just installed.
     let trusted_opts = agy_fast::phase2::installer::doctor::DoctorOptions {
         workspace_dir: project.clone(),
         project_dir: Some(project),
         trusted_target_bin: Some(bin_dst),
+        trusted_target_sha256: None,
         skip_bin_shims: true,
         ..agy_fast::phase2::installer::doctor::DoctorOptions::default()
     };

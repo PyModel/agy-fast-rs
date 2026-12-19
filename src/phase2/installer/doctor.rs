@@ -10,6 +10,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use sha2::{Digest, Sha256};
+
 pub use super::agy_cli::{
     IsolatedProfile, discover_isolated_plugin_dirs, inspect_isolated_plugin_dir,
 };
@@ -60,6 +62,9 @@ pub struct DoctorOptions {
     /// Optional freshly installed/updated managed native binary path explicitly trusted by
     /// `install`/`update` post-checks; must remain `None` in standalone read-only `doctor`.
     pub trusted_target_bin: Option<PathBuf>,
+    /// Optional SHA-256 hex digest pinning `trusted_target_bin` against TOCTOU swaps between
+    /// installation/update and post-check verification.
+    pub trusted_target_sha256: Option<String>,
     pub bin_shim_dir: String,
     pub check_bin_shims: bool,
     pub skip_bin_shims: bool,
@@ -77,6 +82,7 @@ impl Default for DoctorOptions {
             workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             project_dir: None,
             trusted_target_bin: None,
+            trusted_target_sha256: None,
             bin_shim_dir: String::new(),
             check_bin_shims: false,
             skip_bin_shims: false,
@@ -218,11 +224,32 @@ fn is_project_local_plugin_dir(target_dir: &Path, project_dir: Option<&Path>) ->
 /// executable: the running doctor executable, an owned binary in an independently installed
 /// plugin directory, or a binary in a safe system bin directory. A project-controlled
 /// executable is never trusted merely because the checkout owner owns the file.
+/// Computes the lowercase SHA-256 hex digest of a non-symlink regular file.
+pub(crate) fn compute_regular_file_sha256_hex(path: &Path) -> Option<String> {
+    let smeta = fs::symlink_metadata(path).ok()?;
+    if smeta.file_type().is_symlink() || !smeta.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or(&[]));
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 fn is_trusted_native_mcp_executable_with_allow(
     candidate: &Path,
     target_dir: &Path,
     project_dir: Option<&Path>,
     trusted_target_bin: Option<&Path>,
+    trusted_target_sha256: Option<&str>,
 ) -> bool {
     if !is_native_mcp_command(&candidate.to_string_lossy()) || !is_executable_file(candidate) {
         return false;
@@ -240,9 +267,20 @@ fn is_trusted_native_mcp_executable_with_allow(
         return false;
     }
     if let Some(trusted) = trusted_target_bin
+        && let Ok(trusted_smeta) = fs::symlink_metadata(trusted)
+        && !trusted_smeta.file_type().is_symlink()
+        && trusted_smeta.is_file()
         && let Ok(real_trusted) = fs::canonicalize(trusted)
+        && let Ok(real_bin_dir) = fs::canonicalize(target_dir.join("bin"))
+        && real_trusted
+            .parent()
+            .is_some_and(|p| to_compare_path(p) == to_compare_path(&real_bin_dir))
         && to_compare_path(&real_candidate) == to_compare_path(&real_trusted)
         && is_owned_by_current_user(&meta)
+        && trusted_target_sha256.is_none_or(|expected| {
+            compute_regular_file_sha256_hex(&real_candidate)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
     {
         return true;
     }
@@ -317,6 +355,7 @@ fn is_trusted_native_hook_command_with_allow(
     target_dir: &Path,
     project_dir: Option<&Path>,
     trusted_target_bin: Option<&Path>,
+    trusted_target_sha256: Option<&str>,
 ) -> bool {
     let trimmed = cmd_str.trim();
     if trimmed.is_empty() {
@@ -344,7 +383,13 @@ fn is_trusted_native_hook_command_with_allow(
     let Some(cand) = parse_direct_native_hook_executable(trimmed, target_dir) else {
         return false;
     };
-    is_trusted_native_mcp_executable_with_allow(&cand, target_dir, project_dir, trusted_target_bin)
+    is_trusted_native_mcp_executable_with_allow(
+        &cand,
+        target_dir,
+        project_dir,
+        trusted_target_bin,
+        trusted_target_sha256,
+    )
 }
 
 fn resolve_embedded_default_hook_executable(target_dir: &Path) -> Option<PathBuf> {
@@ -607,6 +652,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             target_dir,
             opts.project_dir.as_deref(),
             opts.trusted_target_bin.as_deref(),
+            opts.trusted_target_sha256.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
@@ -639,6 +685,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             target_dir,
             opts.project_dir.as_deref(),
             opts.trusted_target_bin.as_deref(),
+            opts.trusted_target_sha256.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP command '{configured_mcp_cmd}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary."
@@ -660,6 +707,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             target_dir,
             opts.project_dir.as_deref(),
             opts.trusted_target_bin.as_deref(),
+            opts.trusted_target_sha256.as_deref(),
         ) {
             McpProbePlan::Error(format!(
                 "Refusing to execute untrusted MCP binary '{}' in read-only doctor.",
@@ -704,6 +752,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             target_dir,
             opts.project_dir.as_deref(),
             opts.trusted_target_bin.as_deref(),
+            opts.trusted_target_sha256.as_deref(),
         )
         .then_some(native_bin.clone())
     });
@@ -731,6 +780,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                         target_dir,
                         opts.project_dir.as_deref(),
                         opts.trusted_target_bin.as_deref(),
+                        opts.trusted_target_sha256.as_deref(),
                     ) {
                         HookProbePlan::Executable(native_bin)
                     } else {
@@ -750,6 +800,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                             target_dir,
                             opts.project_dir.as_deref(),
                             opts.trusted_target_bin.as_deref(),
+                            opts.trusted_target_sha256.as_deref(),
                         ) {
                             HookProbePlan::Executable(exe)
                         } else {
@@ -766,6 +817,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                 target_dir,
                 opts.project_dir.as_deref(),
                 opts.trusted_target_bin.as_deref(),
+                opts.trusted_target_sha256.as_deref(),
             ) {
                 match parse_direct_native_hook_executable(trimmed_hook, target_dir) {
                     Some(exe)
@@ -774,6 +826,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                             target_dir,
                             opts.project_dir.as_deref(),
                             opts.trusted_target_bin.as_deref(),
+                            opts.trusted_target_sha256.as_deref(),
                         ) =>
                     {
                         HookProbePlan::Executable(exe)
