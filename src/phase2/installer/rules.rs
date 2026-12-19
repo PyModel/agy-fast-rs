@@ -757,6 +757,12 @@ fn remove_managed_git_info_exclude_entry(exclude_path: &Path, entry: &str) -> bo
 }
 
 pub fn inspect_swarm_rules_status() -> Value {
+    inspect_swarm_rules_status_with_cached_config(None)
+}
+
+pub(crate) fn inspect_swarm_rules_status_with_cached_config(
+    cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
+) -> Value {
     let paths = config::resolve_spill_cache_paths();
     let raw_env = std::env::var("AGY_FAST_SWARM_RULES")
         .ok()
@@ -814,6 +820,17 @@ pub fn inspect_swarm_rules_status() -> Value {
         config::verify_safe_cache_dir(&updater_cache_dir, &owned)
     };
 
+    let read_cfg_for_safe_dir = |dir: &Path| {
+        if let Some((cached_dir, cached_map)) = cached_safe_cfg
+            && to_compare_path(dir) == to_compare_path(cached_dir)
+        {
+            return cached_map.cloned();
+        }
+        config::read_safe_cache_config_json(dir, false)
+            .ok()
+            .flatten()
+    };
+
     if let Some(ref raw) = raw_env
         && let Some(parsed) = config::parse_swarm_rules_flag_value(raw)
     {
@@ -824,7 +841,7 @@ pub fn inspect_swarm_rules_status() -> Value {
         let primary_val = primary_check
             .safe_dir
             .as_deref()
-            .and_then(|d| config::read_safe_cache_config_json(d, false).ok().flatten())
+            .and_then(&read_cfg_for_safe_dir)
             .and_then(|c| {
                 c.get("swarmRules")
                     .and_then(config::parse_swarm_rules_value)
@@ -837,7 +854,7 @@ pub fn inspect_swarm_rules_status() -> Value {
             && let Some(val) = updater_check
                 .safe_dir
                 .as_deref()
-                .and_then(|d| config::read_safe_cache_config_json(d, false).ok().flatten())
+                .and_then(&read_cfg_for_safe_dir)
                 .and_then(|c| {
                     c.get("swarmRules")
                         .and_then(config::parse_swarm_rules_value)

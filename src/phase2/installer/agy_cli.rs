@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,38 @@ struct CmdOutput {
     stderr: String,
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<Vec<u8>> {
+/// Outcome of waiting for a child process under a bounded timeout.
+#[derive(Debug)]
+pub(crate) enum ChildWaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Error(std::io::Error),
+}
+
+/// Waits for `child` up to `timeout`, killing it on timeout or wait error.
+pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> ChildWaitOutcome {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildWaitOutcome::Exited(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ChildWaitOutcome::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWaitOutcome::Error(e);
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -78,7 +109,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<Vec<u8
     rx
 }
 
-fn recv_pipe_bounded(
+pub(crate) fn recv_pipe_bounded(
     rx: Option<mpsc::Receiver<Vec<u8>>>,
     deadline: Instant,
     label: &str,
@@ -516,23 +547,13 @@ pub(crate) fn verify_mcp_binary_live(
         }
     }
 
-    let deadline = Instant::now() + AGY_CMD_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(String::from("MCP server smoke test timed out after 5s"));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for MCP server: {e}"));
-            }
+    let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {
+        ChildWaitOutcome::Exited(st) => st,
+        ChildWaitOutcome::TimedOut => {
+            return Err(String::from("MCP server smoke test timed out after 5s"));
+        }
+        ChildWaitOutcome::Error(e) => {
+            return Err(format!("Failed waiting for MCP server: {e}"));
         }
     };
 
@@ -573,10 +594,37 @@ pub(crate) fn verify_mcp_binary_live(
             status.code()
         ));
     }
-    let init_resp: Value = serde_json::from_str(lines.first().copied().unwrap_or(""))
-        .map_err(|e| format!("Invalid MCP initialize JSON: {e}"))?;
-    let list_resp: Value = serde_json::from_str(lines.get(1).copied().unwrap_or(""))
-        .map_err(|e| format!("Invalid MCP tools/list JSON: {e}"))?;
+    let mut init_resp: Option<Value> = None;
+    let mut list_resp: Option<Value> = None;
+    let mut call_resp: Option<Value> = None;
+    let mut first_parse_err: Option<String> = None;
+    for line in &lines {
+        match serde_json::from_str::<Value>(line) {
+            Ok(val) => match val.get("id").and_then(Value::as_i64) {
+                Some(1) => init_resp = Some(val),
+                Some(2) => list_resp = Some(val),
+                Some(3) => call_resp = Some(val),
+                _ => {}
+            },
+            Err(e) => {
+                if first_parse_err.is_none() {
+                    first_parse_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    let init_resp = init_resp.ok_or_else(|| {
+        first_parse_err.as_deref().map_or_else(
+            || String::from("MCP server omitted initialize response (id=1)"),
+            |e| format!("Invalid MCP initialize JSON: {e}"),
+        )
+    })?;
+    let list_resp = list_resp.ok_or_else(|| {
+        first_parse_err.as_deref().map_or_else(
+            || String::from("MCP server omitted tools/list response (id=2)"),
+            |e| format!("Invalid MCP tools/list JSON: {e}"),
+        )
+    })?;
     let tools_arr = list_resp
         .get("result")
         .and_then(|r| r.get("tools"))
@@ -594,13 +642,11 @@ pub(crate) fn verify_mcp_binary_live(
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
     if sent_call && tools.iter().any(|t| t == "batch_search") {
-        let Some(call_line) = lines.get(2) else {
+        let Some(call_resp) = call_resp else {
             return Err(String::from(
                 "MCP server omitted expected tools/call smoke probe response",
             ));
         };
-        let call_resp: Value = serde_json::from_str(call_line)
-            .map_err(|e| format!("Invalid MCP tools/call JSON: {e}"))?;
         let is_err = call_resp
             .get("result")
             .and_then(|r| r.get("isError"))
@@ -670,23 +716,13 @@ pub(crate) fn verify_session_start_hook_live(
         let _ = writeln!(stdin, "{{}}");
     }
 
-    let deadline = Instant::now() + AGY_CMD_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(String::from("SessionStart hook timed out after 5s"));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for SessionStart hook: {e}"));
-            }
+    let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {
+        ChildWaitOutcome::Exited(st) => st,
+        ChildWaitOutcome::TimedOut => {
+            return Err(String::from("SessionStart hook timed out after 5s"));
+        }
+        ChildWaitOutcome::Error(e) => {
+            return Err(format!("Failed waiting for SessionStart hook: {e}"));
         }
     };
 
@@ -761,23 +797,13 @@ pub(crate) fn verify_session_start_hook_command_live(
         let _ = writeln!(stdin, "{payload}");
     }
 
-    let deadline = Instant::now() + AGY_CMD_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(String::from("SessionStart launcher timed out after 5s"));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for SessionStart launcher: {e}"));
-            }
+    let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {
+        ChildWaitOutcome::Exited(st) => st,
+        ChildWaitOutcome::TimedOut => {
+            return Err(String::from("SessionStart launcher timed out after 5s"));
+        }
+        ChildWaitOutcome::Error(e) => {
+            return Err(format!("Failed waiting for SessionStart launcher: {e}"));
         }
     };
 

@@ -19,13 +19,19 @@ use super::{
 static SPILL_FILENAME_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$").ok());
 static STAGING_DIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^staging-\d+-\d+$").ok());
+    LazyLock::new(|| Regex::new(r"^staging-(?:native-)?\d+-\d+$").ok());
 static SAFE_TRIGGER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,24}$").ok());
 
 /// Inspect the private spill-cache directory and report counts, size, and safety status.
 #[must_use]
 pub fn inspect_spill_cache() -> Value {
+    inspect_spill_cache_with_cached_config(None)
+}
+
+pub(crate) fn inspect_spill_cache_with_cached_config(
+    cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
+) -> Value {
     let paths = config::resolve_spill_cache_paths();
     let raw_env = std::env::var("AGY_FAST_SPILL")
         .ok()
@@ -91,6 +97,17 @@ pub fn inspect_spill_cache() -> Value {
         chk
     };
 
+    let read_cfg_for_safe_dir = |dir: &Path| {
+        if let Some((cached_dir, cached_map)) = cached_safe_cfg
+            && to_compare_path(dir) == to_compare_path(cached_dir)
+        {
+            return cached_map.cloned();
+        }
+        config::read_safe_cache_config_json(dir, false)
+            .ok()
+            .flatten()
+    };
+
     if let Some(ref raw) = raw_env {
         enabled = !matches!(
             raw.to_ascii_lowercase().as_str(),
@@ -102,7 +119,7 @@ pub fn inspect_spill_cache() -> Value {
         let primary_val = primary_check
             .safe_dir
             .as_deref()
-            .and_then(|d| config::read_safe_cache_config_json(d, false).ok().flatten())
+            .and_then(&read_cfg_for_safe_dir)
             .and_then(|c| c.get("spill").and_then(config::parse_spill_value));
         if let Some(val) = primary_val {
             enabled = val;
@@ -116,9 +133,7 @@ pub fn inspect_spill_cache() -> Value {
                 .as_ref()
                 .is_some_and(|pdir| to_compare_path(udir) == to_compare_path(pdir));
             if !same_real
-                && let Some(val) = config::read_safe_cache_config_json(udir, false)
-                    .ok()
-                    .flatten()
+                && let Some(val) = read_cfg_for_safe_dir(udir)
                     .and_then(|c| c.get("spill").and_then(config::parse_spill_value))
             {
                 enabled = val;

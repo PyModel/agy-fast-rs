@@ -57,8 +57,64 @@ pub fn generate_tuning_recommendations(
 ) -> Vec<TuningRecommendation> {
     let mut recs: Vec<TuningRecommendation> = Vec::new();
 
+    // Resolve already-enabled preferences so we avoid recommending settings that are already active.
+    // When a `doctor` report is supplied, trust its inspected state; otherwise read local `config.json`.
+    let (spill_already_enabled, swarm_rules_already_enabled, rules_profile_effective) =
+        if let Some(report) = doctor_report {
+            (
+                report
+                    .pointer("/spillCache/enabled")
+                    .and_then(Value::as_bool),
+                report
+                    .pointer("/swarmRules/enabled")
+                    .and_then(Value::as_bool),
+                report
+                    .pointer("/rulesProfile/effective")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else {
+            let cfg = crate::phase2::installer::config::load_updater_config_map();
+            let spill_env = std::env::var("AGY_FAST_SPILL")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let spill = match spill_env.as_deref() {
+                Some("0" | "off" | "false" | "no") => Some(false),
+                Some(_) => Some(true),
+                None => cfg
+                    .get("spill")
+                    .and_then(crate::phase2::installer::config::parse_spill_value),
+            };
+            let swarm = std::env::var("AGY_FAST_SWARM_RULES")
+                .ok()
+                .as_deref()
+                .and_then(crate::phase2::installer::config::parse_swarm_rules_flag_value)
+                .or_else(|| {
+                    cfg.get("swarmRules")
+                        .and_then(crate::phase2::installer::config::parse_swarm_rules_value)
+                });
+            let rules_prof = std::env::var("AGY_FAST_RULES_PROFILE")
+                .ok()
+                .as_deref()
+                .and_then(crate::phase2::installer::rules::parse_rules_profile_value)
+                .or_else(|| {
+                    cfg.get("rulesProfile")
+                        .and_then(Value::as_str)
+                        .and_then(crate::phase2::installer::rules::parse_rules_profile_value)
+                })
+                .map(str::to_string);
+            (spill, swarm, rules_prof)
+        };
+
     if let Some(m) = metrics {
         for diag in evaluate_benchmark_diagnostics(m, None) {
+            if diag.code == "swarm-low-coverage" && swarm_rules_already_enabled == Some(true) {
+                continue;
+            }
+            if diag.code == "run-checks-full-overuse" && spill_already_enabled == Some(true) {
+                continue;
+            }
             let (command, rationale) = match diag.code {
                 "redundant-edit-file" => (
                     "agy-fast config --rules-profile default".to_owned(),
@@ -93,10 +149,15 @@ pub fn generate_tuning_recommendations(
 
     if let Some(report) = doctor_report {
         let target_flag = format_target_flag(report);
+        let tool_loading_already_lazy = report
+            .pointer("/toolLoading/effective")
+            .and_then(Value::as_str)
+            == Some("lazy");
         if report
             .pointer("/toolLoading/acpEagerRisk")
             .and_then(Value::as_bool)
             == Some(true)
+            && !tool_loading_already_lazy
         {
             recs.push(TuningRecommendation {
                 id: "acp-tool-loading-lazy".to_owned(),
@@ -130,6 +191,7 @@ pub fn generate_tuning_recommendations(
             .pointer("/hostHygiene/oversizedRules")
             .and_then(Value::as_array)
             && !oversized.is_empty()
+            && rules_profile_effective.as_deref() != Some("compact")
         {
             recs.push(TuningRecommendation {
                 id: "compact-rules-profile".to_owned(),
@@ -186,11 +248,12 @@ pub fn generate_tuning_recommendations(
             || usize::try_from(stale_sessions).unwrap_or(usize::MAX)
                 >= crate::phase2::installer::hygiene::STORAGE_WARN_STALE_SESSIONS
         {
+            let human_size = crate::phase2::installer::format_byte_size(total_bytes);
             recs.push(TuningRecommendation {
                 id: "prune-old-storage".to_owned(),
                 severity: "info".to_owned(),
                 evidence: format!(
-                    "Local Antigravity storage tracks {total_bytes} bytes with {stale_sessions} sessions older than 60 days."
+                    "Local Antigravity storage tracks {human_size} ({total_bytes} bytes) with {stale_sessions} sessions older than 60 days."
                 ),
                 command: format!("agy-fast doctor --json{target_flag}"),
                 rationale: "Archive or prune old Antigravity brain sessions manually if disk usage or startup slows down.".to_owned(),

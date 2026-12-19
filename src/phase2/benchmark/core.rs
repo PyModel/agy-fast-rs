@@ -1393,13 +1393,10 @@ fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
     if trimmed.is_empty() {
         return ParsedJsonlLine::Empty;
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return ParsedJsonlLine::Malformed;
-    };
-    if !val.is_object() {
+    if !trimmed.starts_with('{') {
         return ParsedJsonlLine::Malformed;
     }
-    match serde_json::from_value::<TranscriptStep>(val) {
+    match serde_json::from_str::<TranscriptStep>(trimmed) {
         Ok(step) => ParsedJsonlLine::Step(Box::new(step)),
         Err(_) => ParsedJsonlLine::Malformed,
     }
@@ -1454,8 +1451,10 @@ fn parse_transcript_jsonl_file_detailed(
             malformed += 1;
             continue;
         }
-        let line = std::str::from_utf8(&buf)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            malformed += 1;
+            continue;
+        };
         match parse_transcript_jsonl_line(line) {
             ParsedJsonlLine::Step(step) => steps.push(*step),
             ParsedJsonlLine::Malformed => malformed += 1,
@@ -1721,8 +1720,12 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
         }
     } else if bin_base == "agy-fast-mcp" {
         idx + 1
-    } else if bin_base == "agy-fast" && tokens.get(idx + 1).is_some_and(|t| t.value == "mcp") {
-        idx + 2
+    } else if bin_base == "agy-fast" {
+        if tokens.get(idx + 1).is_some_and(|t| t.value == "mcp") {
+            idx + 2
+        } else {
+            idx + 1
+        }
     } else {
         return None;
     };
@@ -1763,15 +1766,28 @@ fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {
 }
 
 fn extract_agy_fast_tool_name(call: &TranscriptToolCall) -> Option<&'static str> {
-    let name = call.name.as_deref().unwrap_or("");
+    let args = get_call_args(call);
+    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), args.as_ref())
+}
+
+fn extract_agy_fast_tool_name_with_args(
+    call: &TranscriptToolCall,
+    outer_args: Option<&Map<String, Value>>,
+) -> Option<&'static str> {
+    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), outer_args)
+}
+
+fn resolve_agy_fast_tool_name(
+    name: &str,
+    call_args: Option<&Map<String, Value>>,
+) -> Option<&'static str> {
     if name == "call_mcp_tool" {
-        let call_args = get_call_args(call);
-        let server_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
+        let server_name = unwrap_json_string(call_args.and_then(|m| {
             m.get("ServerName")
                 .or_else(|| m.get("serverName"))
                 .or_else(|| m.get("server_name"))
         }));
-        let tool_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
+        let tool_name = unwrap_json_string(call_args.and_then(|m| {
             m.get("ToolName")
                 .or_else(|| m.get("toolName"))
                 .or_else(|| m.get("tool_name"))
@@ -1786,15 +1802,23 @@ fn extract_agy_fast_tool_name(call: &TranscriptToolCall) -> Option<&'static str>
         };
     }
     if name == "run_command" {
-        let args = get_call_args(call);
-        return extract_agy_fast_cli_invocation(&get_command_string(args.as_ref())).map(|i| i.tool);
+        return extract_agy_fast_cli_invocation(&get_command_string(call_args)).map(|i| i.tool);
     }
     match_agy_fast_tool_name(name)
 }
 
-fn extract_agy_fast_inner_args(call: &TranscriptToolCall) -> Option<Map<String, Value>> {
-    let outer = get_call_args(call)?;
-    if call.name.as_deref().unwrap_or("") != "call_mcp_tool" {
+fn extract_agy_fast_inner_args_with_outer(
+    call: &TranscriptToolCall,
+    outer: Option<&Map<String, Value>>,
+) -> Option<Map<String, Value>> {
+    extract_agy_fast_inner_args_from(call.name.as_deref(), outer?.clone())
+}
+
+fn extract_agy_fast_inner_args_from(
+    name: Option<&str>,
+    outer: Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    if name.unwrap_or("") != "call_mcp_tool" {
         return Some(outer);
     }
     let mut inner = outer
@@ -2598,8 +2622,8 @@ fn get_canonical_tool_name(call: &TranscriptToolCall) -> String {
     name.to_string()
 }
 
-fn has_corrupted_agy_fast_args(call: &TranscriptToolCall, fast_tool: &str) -> bool {
-    let Some(inner) = extract_agy_fast_inner_args(call) else {
+fn has_corrupted_agy_fast_args(inner: Option<&Map<String, Value>>, fast_tool: &str) -> bool {
+    let Some(inner) = inner else {
         return false;
     };
     match fast_tool {
@@ -3408,7 +3432,8 @@ fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> BenchmarkMet
                                 readonly_search_run_command_calls += 1;
                             }
                         }
-                    } else if let Some(fast_tool) = extract_agy_fast_tool_name(call)
+                    } else if let Some(fast_tool) =
+                        extract_agy_fast_tool_name_with_args(call, call_args.as_ref())
                         && let Some(slot) = agy_fast_tool_calls.get_mut(fast_tool)
                     {
                         *slot += 1;
@@ -3421,12 +3446,13 @@ fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> BenchmarkMet
                         mcp_calls_this_turn += 1;
                         *agy_tools_this_turn.entry(fast_tool).or_insert(0) += 1;
                         agy_calls_this_turn.push((call_idx, call, fast_tool));
-                        let corrupted = has_corrupted_agy_fast_args(call, fast_tool);
+                        let inner =
+                            extract_agy_fast_inner_args_with_outer(call, call_args.as_ref());
+                        let corrupted = has_corrupted_agy_fast_args(inner.as_ref(), fast_tool);
                         if corrupted {
                             agy_corrupted_arg_calls += 1;
                             turn_corrupted_agy_calls += 1;
                         }
-                        let inner = extract_agy_fast_inner_args(call);
                         if fast_tool == "run_checks" {
                             let info = inspect_mcp_run_checks(inner.as_ref(), corrupted);
                             if info.is_full_mode {
@@ -4171,11 +4197,31 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
+const MTIME_PREFILTER_SKEW_MARGIN_MS: i64 = 60_000;
+
+fn file_mtime_predates_since(file: &str, since_ms: i64) -> bool {
+    let Ok(mtime) = fs::metadata(file).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(dur) = mtime.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let Ok(mtime_ms) = i64::try_from(dur.as_millis()) else {
+        return false;
+    };
+    mtime_ms.saturating_add(MTIME_PREFILTER_SKEW_MARGIN_MS) < since_ms
+}
+
 fn load_single_transcript_file(
     file: &str,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> LoadedOutcome {
+    if let Some(since) = since_ms
+        && file_mtime_predates_since(file, since)
+    {
+        return LoadedOutcome::Empty;
+    }
     let (raw_steps, malformed) = match parse_transcript_jsonl_file_detailed(Path::new(file)) {
         Ok(res) => res,
         Err(err) => return LoadedOutcome::Skipped(make_skipped_entry(file, &err)),
@@ -4203,19 +4249,83 @@ pub fn load_sessions_from_files(
     ordered_files: &[String],
     options: &mut AnalyzeOptions,
 ) -> Result<Vec<LoadedSession>, String> {
-    let _concurrency = normalize_read_concurrency(options.concurrency)?;
+    let concurrency = normalize_read_concurrency(options.concurrency)?;
     let mut sessions = Vec::new();
-    for file in ordered_files {
+    if concurrency <= 1 || ordered_files.len() <= 1 {
+        for file in ordered_files {
+            if let Some(limit) = options.recent
+                && sessions.len() >= limit
+            {
+                break;
+            }
+            match load_single_transcript_file(file, options.since_ms, options.until_ms) {
+                LoadedOutcome::Session(s) => sessions.push(s),
+                LoadedOutcome::Skipped(sk) => options.skipped_files.push(sk),
+                LoadedOutcome::Empty => {}
+            }
+        }
+        return Ok(sessions);
+    }
+
+    let since_ms = options.since_ms;
+    let until_ms = options.until_ms;
+    let batch_size = if let Some(limit) = options.recent {
+        concurrency.max(limit).min(ordered_files.len())
+    } else {
+        ordered_files.len()
+    };
+
+    let mut offset = 0usize;
+    while offset < ordered_files.len() {
         if let Some(limit) = options.recent
             && sessions.len() >= limit
         {
             break;
         }
-        match load_single_transcript_file(file, options.since_ms, options.until_ms) {
-            LoadedOutcome::Session(s) => sessions.push(s),
-            LoadedOutcome::Skipped(sk) => options.skipped_files.push(sk),
-            LoadedOutcome::Empty => {}
+        let remaining_needed = options.recent.map_or(batch_size, |lim| {
+            lim.saturating_sub(sessions.len()).max(concurrency)
+        });
+        let end = (offset + remaining_needed).min(ordered_files.len());
+        let slice = &ordered_files[offset..end];
+        let worker_count = concurrency.min(slice.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<LoadedOutcome>>> = (0..slice.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = slice.get(i) else {
+                            break;
+                        };
+                        let outcome = load_single_transcript_file(file, since_ms, until_ms);
+                        if let Some(slot) = results.get(i)
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            *guard = Some(outcome);
+                        }
+                    }
+                });
+            }
+        });
+
+        for slot in results {
+            if let Some(limit) = options.recent
+                && sessions.len() >= limit
+            {
+                break;
+            }
+            let outcome = slot.into_inner().ok().flatten();
+            match outcome {
+                Some(LoadedOutcome::Session(s)) => sessions.push(s),
+                Some(LoadedOutcome::Skipped(sk)) => options.skipped_files.push(sk),
+                Some(LoadedOutcome::Empty) | None => {}
+            }
         }
+        offset = end;
     }
     Ok(sessions)
 }

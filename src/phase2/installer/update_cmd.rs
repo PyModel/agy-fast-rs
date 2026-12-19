@@ -199,10 +199,16 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             || !opts.node_path.is_empty()
             || opts.force)
     {
-        let eff_mode = config::resolve_effective_tool_loading(&opts.tool_loading);
-        let eff_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-        let eff_rules = config::resolve_effective_rules_profile(&opts.rules_profile);
-        let eff_node_bin = config::resolve_effective_node_path(&opts.node_path);
+        let prefs = config::resolve_install_prefs(
+            &opts.tool_loading,
+            &opts.tool_profile,
+            &opts.rules_profile,
+            &opts.node_path,
+        );
+        let eff_mode = prefs.tool_loading;
+        let eff_profile = prefs.tool_profile;
+        let eff_rules = prefs.rules_profile;
+        let eff_node_bin = prefs.node_path;
         let cmd_opt = if eff_node_bin == "auto" {
             None
         } else {
@@ -272,10 +278,21 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     if final_res.status == UpdateRunStatus::Updated {
+        let post_prefs = config::resolve_install_prefs(
+            &opts.tool_loading,
+            &opts.tool_profile,
+            &opts.rules_profile,
+            &opts.node_path,
+        );
+        let post_cmd_opt = if post_prefs.node_path == "auto" {
+            None
+        } else {
+            Some(post_prefs.node_path.as_str())
+        };
         if is_native_rust_plugin_install(&resolved_dst)
             && config::copied_plugin_skip_reason(&resolved_dst).is_none()
         {
-            let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, None);
+            let _ = bundle::apply_native_install_paths(&resolved_dst, &resolved_dst, post_cmd_opt);
         }
         let existing_shims = shims::inspect_bin_shims(&resolved_dst, &opts.bin_shim_dir);
         let has_managed_shims = existing_shims.iter().any(|s| {
@@ -298,17 +315,14 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         let is_global = !opts.is_project && !opts.is_custom_target;
         let sync_isolated = is_global && !opts.skip_acp;
         if sync_isolated && let Ok(link_target) = fs::canonicalize(&resolved_dst) {
-            let eff_mode = config::resolve_effective_tool_loading(&opts.tool_loading);
-            let eff_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-            let eff_rules = config::resolve_effective_rules_profile(&opts.rules_profile);
             let src = bundle::PluginSource::Directory(link_target.clone());
             for isolated in agy_cli::discover_isolated_plugin_dirs(&resolved_dst) {
                 let _ = install::sync_isolated_profile_public(
                     &src,
                     &link_target,
-                    &eff_mode,
-                    &eff_profile,
-                    &eff_rules,
+                    &post_prefs.tool_loading,
+                    &post_prefs.tool_profile,
+                    &post_prefs.rules_profile,
                     opts.quiet,
                     &isolated,
                 );

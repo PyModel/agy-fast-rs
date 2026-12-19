@@ -864,6 +864,112 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
     }
 }
 
+/// Resolved install/update preferences loaded from a single `config.json` read.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedInstallPrefs {
+    pub tool_loading: String,
+    pub tool_profile: String,
+    pub rules_profile: String,
+    pub node_path: String,
+}
+
+#[must_use]
+pub(crate) fn load_updater_config_map() -> Map<String, Value> {
+    read_json_safe(&get_updater_cache_dir().join("config.json")).unwrap_or_default()
+}
+
+fn resolve_rules_profile_with_cfg(explicit: &str, cfg: Option<&Map<String, Value>>) -> String {
+    if let Some(v) = rules::parse_rules_profile_value(explicit) {
+        return v.to_string();
+    }
+    if let Some(v) = env_trimmed("AGY_FAST_RULES_PROFILE")
+        .as_deref()
+        .and_then(rules::parse_rules_profile_value)
+    {
+        return v.to_string();
+    }
+    cfg.and_then(|c| {
+        c.get("rulesProfile")
+            .and_then(Value::as_str)
+            .and_then(rules::parse_rules_profile_value)
+    })
+    .unwrap_or("default")
+    .to_string()
+}
+
+fn resolve_tool_loading_with_cfg(explicit: &str, cfg: Option<&Map<String, Value>>) -> String {
+    if let Some(v) = parse_tool_loading_value(explicit) {
+        return v.to_string();
+    }
+    if let Some(v) = env_trimmed("AGY_FAST_TOOL_LOADING")
+        .as_deref()
+        .and_then(parse_tool_loading_value)
+    {
+        return v.to_string();
+    }
+    cfg.and_then(|c| {
+        c.get("toolLoading")
+            .and_then(Value::as_str)
+            .and_then(parse_tool_loading_value)
+    })
+    .unwrap_or("eager")
+    .to_string()
+}
+
+fn resolve_tool_profile_with_cfg(explicit: &str, cfg: Option<&Map<String, Value>>) -> String {
+    if let Some(v) = parse_tool_profile_value(explicit) {
+        return v.to_string();
+    }
+    if let Some(v) = env_trimmed("AGY_FAST_PROFILE")
+        .as_deref()
+        .and_then(parse_tool_profile_value)
+    {
+        return v.to_string();
+    }
+    cfg.and_then(|c| {
+        c.get("toolProfile")
+            .and_then(Value::as_str)
+            .and_then(parse_tool_profile_value)
+    })
+    .unwrap_or("full")
+    .to_string()
+}
+
+fn resolve_node_path_with_cfg(explicit: &str, cfg: Option<&Map<String, Value>>) -> String {
+    if let Some(v) = parse_node_path_value(explicit) {
+        return v;
+    }
+    if let Some(v) = env_trimmed("AGY_FAST_NODE_PATH")
+        .as_deref()
+        .and_then(parse_node_path_value)
+    {
+        return v;
+    }
+    cfg.and_then(|c| {
+        c.get("nodePath")
+            .and_then(Value::as_str)
+            .and_then(parse_node_path_value)
+    })
+    .unwrap_or_else(|| String::from("auto"))
+}
+
+/// Resolve tool loading, tool profile, rules profile, and node path with at most one `config.json` read.
+#[must_use]
+pub(crate) fn resolve_install_prefs(
+    explicit_tool_loading: &str,
+    explicit_tool_profile: &str,
+    explicit_rules_profile: &str,
+    explicit_node_path: &str,
+) -> ResolvedInstallPrefs {
+    let cfg = read_json_safe(&get_updater_cache_dir().join("config.json"));
+    ResolvedInstallPrefs {
+        tool_loading: resolve_tool_loading_with_cfg(explicit_tool_loading, cfg.as_ref()),
+        tool_profile: resolve_tool_profile_with_cfg(explicit_tool_profile, cfg.as_ref()),
+        rules_profile: resolve_rules_profile_with_cfg(explicit_rules_profile, cfg.as_ref()),
+        node_path: resolve_node_path_with_cfg(explicit_node_path, cfg.as_ref()),
+    }
+}
+
 pub fn resolve_effective_rules_profile(explicit: &str) -> String {
     if let Some(v) = rules::parse_rules_profile_value(explicit) {
         return v.to_string();
@@ -874,14 +980,8 @@ pub fn resolve_effective_rules_profile(explicit: &str) -> String {
     {
         return v.to_string();
     }
-    read_json_safe(&get_updater_cache_dir().join("config.json"))
-        .and_then(|cfg| {
-            cfg.get("rulesProfile")
-                .and_then(Value::as_str)
-                .and_then(rules::parse_rules_profile_value)
-        })
-        .unwrap_or("default")
-        .to_string()
+    let cfg = read_json_safe(&get_updater_cache_dir().join("config.json"));
+    resolve_rules_profile_with_cfg(explicit, cfg.as_ref())
 }
 
 pub fn resolve_effective_tool_loading(explicit: &str) -> String {
@@ -894,14 +994,8 @@ pub fn resolve_effective_tool_loading(explicit: &str) -> String {
     {
         return v.to_string();
     }
-    read_json_safe(&get_updater_cache_dir().join("config.json"))
-        .and_then(|cfg| {
-            cfg.get("toolLoading")
-                .and_then(Value::as_str)
-                .and_then(parse_tool_loading_value)
-        })
-        .unwrap_or("eager")
-        .to_string()
+    let cfg = read_json_safe(&get_updater_cache_dir().join("config.json"));
+    resolve_tool_loading_with_cfg(explicit, cfg.as_ref())
 }
 
 pub fn resolve_effective_tool_profile(explicit: &str) -> String {
@@ -914,14 +1008,8 @@ pub fn resolve_effective_tool_profile(explicit: &str) -> String {
     {
         return v.to_string();
     }
-    read_json_safe(&get_updater_cache_dir().join("config.json"))
-        .and_then(|cfg| {
-            cfg.get("toolProfile")
-                .and_then(Value::as_str)
-                .and_then(parse_tool_profile_value)
-        })
-        .unwrap_or("full")
-        .to_string()
+    let cfg = read_json_safe(&get_updater_cache_dir().join("config.json"));
+    resolve_tool_profile_with_cfg(explicit, cfg.as_ref())
 }
 
 pub fn resolve_effective_node_path(explicit: &str) -> String {
@@ -934,13 +1022,8 @@ pub fn resolve_effective_node_path(explicit: &str) -> String {
     {
         return v;
     }
-    read_json_safe(&get_updater_cache_dir().join("config.json"))
-        .and_then(|cfg| {
-            cfg.get("nodePath")
-                .and_then(Value::as_str)
-                .and_then(parse_node_path_value)
-        })
-        .unwrap_or_else(|| String::from("auto"))
+    let cfg = read_json_safe(&get_updater_cache_dir().join("config.json"));
+    resolve_node_path_with_cfg(explicit, cfg.as_ref())
 }
 
 /// Only rewrite runtime files in a copied install identified by its own `plugin.json`.

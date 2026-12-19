@@ -52,10 +52,24 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn is_locked_error(err: &io::Error) -> bool {
-    matches!(err.kind(), io::ErrorKind::PermissionDenied)
-        || err
-            .raw_os_error()
-            .is_some_and(|code| code == 16 || code == 1 || code == 5 || code == 32)
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        err.raw_os_error()
+            .is_some_and(|code| matches!(code, 5 | 32 | 33))
+    }
+    #[cfg(unix)]
+    {
+        let busy = rustix::io::Errno::BUSY.raw_os_error();
+        let txtbsy = rustix::io::Errno::TXTBSY.raw_os_error();
+        err.raw_os_error()
+            .is_some_and(|code| code == busy || code == txtbsy)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 fn format_locked_target_error(target_path: &Path, err: &io::Error) -> String {
@@ -201,11 +215,12 @@ pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Re
     }
     to_copy.push("plugin.json");
 
+    // Swap the native binary first (using `.old-<rand>` rename-aside on Windows)
+    // so a locked binary never leaves `rules/AGENTS.md` updated out of sync.
+    bundle::install_native_binary_atomically(Some(src_root), dst_root)?;
+
     let pid = std::process::id();
     for (seq, rel) in to_copy.into_iter().enumerate() {
-        if rel == "plugin.json" {
-            bundle::install_native_binary_atomically(Some(src_root), dst_root)?;
-        }
         let src = src_root.join(rel);
         let dst = dst_root.join(rel);
         if let Some(parent) = dst.parent() {
@@ -603,10 +618,16 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         ));
     }
 
-    let eff_tool_loading = config::resolve_effective_tool_loading(&opts.tool_loading);
-    let eff_tool_profile = config::resolve_effective_tool_profile(&opts.tool_profile);
-    let eff_rules_profile = config::resolve_effective_rules_profile(&opts.rules_profile);
-    let eff_node_path = config::resolve_effective_node_path(&opts.node_path);
+    let prefs = config::resolve_install_prefs(
+        &opts.tool_loading,
+        &opts.tool_profile,
+        &opts.rules_profile,
+        &opts.node_path,
+    );
+    let eff_tool_loading = prefs.tool_loading;
+    let eff_tool_profile = prefs.tool_profile;
+    let eff_rules_profile = prefs.rules_profile;
+    let eff_node_path = prefs.node_path;
     let effective_cmd: Option<&str> = if eff_node_path == "auto" {
         None
     } else {
@@ -789,7 +810,8 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         json: false,
         tune: false,
     };
-    let outcome = doctor::run_doctor(&resolved_dst, opts.quiet, &doc_opts)?;
+    let outcome =
+        doctor::run_doctor_with_agy_probe(&resolved_dst, opts.quiet, &doc_opts, Some(agy_probe))?;
     if !outcome.ok {
         return Err(String::from("Post-install health check failed."));
     }

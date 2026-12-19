@@ -407,8 +407,16 @@ pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> 
     {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        use super::agy_cli::{
+            ChildWaitOutcome, recv_pipe_bounded, spawn_pipe_reader, wait_child_with_timeout,
+        };
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const PS_POLICY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+        const PS_PIPE_RECV_TIMEOUT: Duration = Duration::from_millis(250);
+
         let root = std::env::var("SystemRoot")
             .or_else(|_| std::env::var("WINDIR"))
             .unwrap_or_else(|_| String::from("C:\\Windows"));
@@ -422,38 +430,57 @@ pub fn probe_windows_powershell_execution_policy(env_override: Option<&str>) -> 
         } else {
             PathBuf::from("powershell.exe")
         };
-        let out = Command::new(ps_exe)
+        let Ok(mut child) = Command::new(ps_exe)
             .args(["-NoProfile", "-Command", "Get-ExecutionPolicy"])
             .env_remove("PSExecutionPolicyPreference")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
-        if let Ok(output) = out
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let policy = stdout
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_string();
+            .spawn()
+        else {
             return Ps1PolicyProbe {
-                allowed: is_powershell_execution_policy_permissive(&policy),
-                policy: if policy.is_empty() {
-                    String::from("unknown")
-                } else {
-                    policy
-                },
-                source: "probe",
+                allowed: false,
+                policy: String::from("unknown"),
+                source: "probe-error",
             };
-        }
-        Ps1PolicyProbe {
-            allowed: false,
-            policy: String::from("unknown"),
-            source: "probe-error",
+        };
+        let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
+        match wait_child_with_timeout(&mut child, PS_POLICY_PROBE_TIMEOUT) {
+            ChildWaitOutcome::Exited(status) if status.success() => {
+                let stdout_bytes = recv_pipe_bounded(
+                    stdout_rx,
+                    Instant::now() + PS_PIPE_RECV_TIMEOUT,
+                    "powershell stdout",
+                )
+                .unwrap_or_default();
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
+                let policy = stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                Ps1PolicyProbe {
+                    allowed: is_powershell_execution_policy_permissive(&policy),
+                    policy: if policy.is_empty() {
+                        String::from("unknown")
+                    } else {
+                        policy
+                    },
+                    source: "probe",
+                }
+            }
+            ChildWaitOutcome::TimedOut => Ps1PolicyProbe {
+                allowed: false,
+                policy: String::from("timeout"),
+                source: "probe-timeout",
+            },
+            ChildWaitOutcome::Exited(_) | ChildWaitOutcome::Error(_) => Ps1PolicyProbe {
+                allowed: false,
+                policy: String::from("unknown"),
+                source: "probe-error",
+            },
         }
     }
 }

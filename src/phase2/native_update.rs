@@ -239,11 +239,9 @@ pub fn validate_tar_verbose_listing_budget(listing: &str) -> Result<(usize, u64)
         let Some(&mode) = cols.first() else {
             continue;
         };
-        if mode.starts_with('l')
-            || mode.starts_with('h')
-            || mode.starts_with('b')
-            || mode.starts_with('c')
-        {
+        // Strict entry-type allowlist: regular files ('-') and directories ('d') only.
+        // Reject symlinks ('l'), hardlinks ('h'), FIFOs ('p'), sockets ('s'), block/char devices ('b', 'c'), etc.
+        if !matches!(mode.as_bytes().first(), Some(b'-' | b'd')) {
             return Err(format!(
                 "Security check failed: archive contains disallowed entry type ({mode})."
             ));
@@ -257,21 +255,30 @@ pub fn validate_tar_verbose_listing_budget(listing: &str) -> Result<(usize, u64)
             if let Some(sz) = cols.get(2).and_then(|s| s.parse::<u64>().ok()) {
                 parsed_size = Some(sz);
                 name_start_col = Some(5);
+            } else if mode.starts_with('d') && cols.len() >= 6 {
+                name_start_col = Some(5);
             }
         } else {
             for idx in 2..cols.len().saturating_sub(1) {
-                if is_date_like_token(cols[idx + 1])
-                    && let Ok(sz) = cols[idx].parse::<u64>()
-                {
-                    parsed_size = Some(sz);
-                    // BSD tar: Mon DD HH:MM|YYYY path (3 date tokens after size)
-                    // GNU-like: YYYY-MM-DD HH:MM path (2 date tokens after size)
-                    name_start_col = if cols[idx + 1].contains('-') {
-                        Some(idx + 3)
-                    } else {
-                        Some(idx + 4)
-                    };
-                    break;
+                if is_date_like_token(cols[idx + 1]) {
+                    if let Ok(sz) = cols[idx].parse::<u64>() {
+                        parsed_size = Some(sz);
+                        // BSD tar: Mon DD HH:MM|YYYY path (3 date tokens after size)
+                        // GNU-like: YYYY-MM-DD HH:MM path (2 date tokens after size)
+                        name_start_col = if cols[idx + 1].contains('-') {
+                            Some(idx + 3)
+                        } else {
+                            Some(idx + 4)
+                        };
+                        break;
+                    } else if mode.starts_with('d') {
+                        name_start_col = if cols[idx + 1].contains('-') {
+                            Some(idx + 3)
+                        } else {
+                            Some(idx + 4)
+                        };
+                        break;
+                    }
                 }
             }
         }
@@ -285,15 +292,16 @@ pub fn validate_tar_verbose_listing_budget(listing: &str) -> Result<(usize, u64)
                 ));
             }
         };
-        if let Some(start_col) = name_start_col
-            && start_col < cols.len()
-        {
-            let member_path = cols[start_col..].join(" ");
-            if has_unsafe_archive_member_path(&member_path) {
-                return Err(format!(
-                    "Security check failed: unsafe archive member path '{member_path}'."
-                ));
-            }
+        let Some(start_col) = name_start_col.filter(|&col| col < cols.len()) else {
+            return Err(format!(
+                "Security check failed: could not determine member path for archive entry: {line}"
+            ));
+        };
+        let member_path = cols[start_col..].join(" ");
+        if has_unsafe_archive_member_path(&member_path) {
+            return Err(format!(
+                "Security check failed: unsafe archive member path '{member_path}'."
+            ));
         }
 
         total_bytes = total_bytes.saturating_add(size);
@@ -307,6 +315,63 @@ pub fn validate_tar_verbose_listing_budget(listing: &str) -> Result<(usize, u64)
     Ok((entries, total_bytes))
 }
 
+fn c_locale_env(env: &EnvMap) -> EnvMap {
+    let mut out = env.clone();
+    out.insert(String::from("LC_ALL"), String::from("C"));
+    out.insert(String::from("LANG"), String::from("C"));
+    out.insert(String::from("LC_TIME"), String::from("C"));
+    out
+}
+
+/// PowerShell script for safe `.zip` extraction on Windows.
+///
+/// Paths are passed strictly via `AGY_FAST_ZIP_SRC` / `AGY_FAST_ZIP_DST` environment variables
+/// (zero string interpolation), entries are validated against drive-letter / NUL / `..` Zip-Slip
+/// escapes and destination prefix containment, and bytes are streamed through a hard actual
+/// decompressed byte cap rather than trusting zip header `.Length`.
+const WINDOWS_SAFE_ZIP_EXTRACT_PS_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'; \
+$ProgressPreference = 'SilentlyContinue'; \
+Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+$src = $env:AGY_FAST_ZIP_SRC; \
+$dst = $env:AGY_FAST_ZIP_DST; \
+[int]$maxEntries = [int]$env:AGY_FAST_ZIP_MAX_ENTRIES; \
+[int64]$maxBytes = [int64]$env:AGY_FAST_ZIP_MAX_BYTES; \
+if ([string]::IsNullOrWhiteSpace($src) -or [string]::IsNullOrWhiteSpace($dst)) { throw 'Missing zip source or destination' }; \
+$dstFull = [System.IO.Path]::GetFullPath($dst); \
+if (-not $dstFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) { $dstFull = $dstFull + [System.IO.Path]::DirectorySeparatorChar }; \
+[System.IO.Directory]::CreateDirectory($dstFull) | Out-Null; \
+$zip = [System.IO.Compression.ZipFile]::OpenRead($src); \
+try { \
+  if ($zip.Entries.Count -gt $maxEntries) { throw 'Archive exceeds maximum entry count' }; \
+  [int64]$total = 0; \
+  $buf = New-Object byte[] 65536; \
+  foreach ($e in $zip.Entries) { \
+    $name = $e.FullName; \
+    if ([string]::IsNullOrEmpty($name) -or $name.IndexOf([char]0) -ge 0 -or $name.StartsWith('/') -or $name.StartsWith('\\') -or ($name -match '^[A-Za-z]:') -or (($name -split '[/\\\\]') -contains '..')) { throw ('Unsafe zip entry path: ' + $name) }; \
+    $rel = $name.Replace('/', '\\'); \
+    $outPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($dstFull, $rel)); \
+    if (-not $outPath.StartsWith($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) { throw ('Zip entry escapes destination: ' + $name) }; \
+    if ($name.EndsWith('/') -or $name.EndsWith('\\')) { \
+      [System.IO.Directory]::CreateDirectory($outPath) | Out-Null; \
+      continue \
+    }; \
+    $parent = [System.IO.Path]::GetDirectoryName($outPath); \
+    if (-not [string]::IsNullOrEmpty($parent)) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }; \
+    $inStream = $e.Open(); \
+    try { \
+      $outStream = [System.IO.File]::Open($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None); \
+      try { \
+        while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) { \
+          $total += [int64]$read; \
+          if ($total -gt $maxBytes) { throw 'Archive exceeds expanded byte budget' }; \
+          $outStream.Write($buf, 0, $read) \
+        } \
+      } finally { $outStream.Dispose() } \
+    } finally { $inStream.Dispose() } \
+  } \
+} finally { $zip.Dispose() }";
+
 fn extract_archive(
     archive_path: &Path,
     archive_name: &str,
@@ -318,6 +383,7 @@ fn extract_archive(
     let extract_timeout = timeout_ms.max(90_000);
     let archive_str = archive_path.to_string_lossy().into_owned();
     let dest_str = extract_dir.to_string_lossy().into_owned();
+    let tar_env = c_locale_env(env);
     if Path::new(archive_name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
@@ -328,7 +394,7 @@ fn extract_archive(
                 &["-tvf", &archive_str],
                 extract_dir,
                 extract_timeout,
-                env,
+                &tar_env,
             );
             if list_res.error.is_none() && !list_res.timed_out && list_res.exit_code == Some(0) {
                 validate_tar_verbose_listing_budget(&list_res.stdout)?;
@@ -337,7 +403,7 @@ fn extract_archive(
                     &["-xf", &archive_str, "-C", &dest_str],
                     extract_dir,
                     extract_timeout,
-                    env,
+                    &tar_env,
                 );
                 if tar_res.error.is_none() && !tar_res.timed_out && tar_res.exit_code == Some(0) {
                     return Ok(());
@@ -348,35 +414,34 @@ fn extract_archive(
             }
         }
         let ps_bin = resolve_windows_powershell_bin();
-        let archive_ps = archive_path.to_string_lossy().replace('\'', "''");
-        let dest_ps = extract_dir.to_string_lossy().replace('\'', "''");
-        let cmd_str = format!(
-            "$ProgressPreference = 'SilentlyContinue'; \
-             Add-Type -AssemblyName System.IO.Compression.FileSystem; \
-             $zip = [System.IO.Compression.ZipFile]::OpenRead('{archive_ps}'); \
-             try {{ \
-               if ($zip.Entries.Count -gt {MAX_NATIVE_ARCHIVE_ENTRIES}) {{ throw 'Archive exceeds maximum entry count' }}; \
-               [int64]$total = 0; \
-               foreach ($e in $zip.Entries) {{ \
-                 if ($e.FullName.StartsWith('/') -or $e.FullName.StartsWith('\\') -or ($e.FullName -split '[/\\\\]' -contains '..')) {{ throw ('Unsafe zip entry path: ' + $e.FullName) }}; \
-                 $total += [int64]$e.Length; \
-                 if ($total -gt {MAX_NATIVE_EXTRACTED_BYTES}) {{ throw 'Archive exceeds expanded byte budget' }} \
-               }} \
-             }} finally {{ $zip.Dispose() }}; \
-             Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{dest_ps}' -Force"
+        let mut ps_env = env.clone();
+        ps_env.insert(String::from("AGY_FAST_ZIP_SRC"), archive_str);
+        ps_env.insert(String::from("AGY_FAST_ZIP_DST"), dest_str);
+        ps_env.insert(
+            String::from("AGY_FAST_ZIP_MAX_ENTRIES"),
+            MAX_NATIVE_ARCHIVE_ENTRIES.to_string(),
+        );
+        ps_env.insert(
+            String::from("AGY_FAST_ZIP_MAX_BYTES"),
+            MAX_NATIVE_EXTRACTED_BYTES.to_string(),
         );
         let res = exec_binary_with_timeout(
             &ps_bin,
-            &["-NoProfile", "-NonInteractive", "-Command", &cmd_str],
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_SAFE_ZIP_EXTRACT_PS_SCRIPT,
+            ],
             extract_dir,
             extract_timeout,
-            env,
+            &ps_env,
         );
         if res.error.is_some() || res.timed_out || res.exit_code != Some(0) {
             let fallback = if res.timed_out {
-                "Expand-Archive timed out"
+                "PowerShell zip extraction timed out"
             } else {
-                "Expand-Archive failed"
+                "PowerShell zip extraction failed"
             };
             return Err(format!(
                 "Failed to extract zip archive '{archive_name}': {}",
@@ -390,7 +455,7 @@ fn extract_archive(
         &["-tzvf", &archive_str],
         extract_dir,
         extract_timeout,
-        env,
+        &tar_env,
     );
     if list_res.error.is_some() || list_res.timed_out || list_res.exit_code != Some(0) {
         let fallback = if list_res.timed_out {
@@ -409,7 +474,7 @@ fn extract_archive(
         &["-xzf", &archive_str, "-C", &dest_str],
         extract_dir,
         extract_timeout,
-        env,
+        &tar_env,
     );
     if res.error.is_some() || res.timed_out || res.exit_code != Some(0) {
         let fallback = if res.timed_out {
@@ -598,6 +663,7 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub remote: &'a RemoteVersionInfo,
     pub current_version: &'a str,
     pub install_kind: InstallKind,
+    pub background: bool,
     pub updated_known_tags: Option<BTreeMap<String, String>>,
     pub compare_url: Option<String>,
     pub explicit_checksums: Option<&'a str>,
@@ -707,6 +773,17 @@ pub(crate) fn apply_native_release_update(
         if let Some(found) = find_safe_extracted_file(&extract_dir, &canon_extract, file_name, 0) {
             copy_file_atomically(&found, &staged_bundle.join(rel_dst))?;
         }
+    }
+
+    // Verify staged plugin.json version matches expected remote.version before touching live files.
+    let staged_version = super::updater::read_installed_version(&staged_bundle);
+    if let Some(expected_ver) = ctx.remote.version.as_deref()
+        && super::updater::compare_semver(&staged_version, expected_ver)
+            != std::cmp::Ordering::Equal
+    {
+        return Err(format!(
+            "Security check failed: staged plugin.json version '{staged_version}' does not match expected release version '{expected_ver}'."
+        ));
     }
 
     // Re-read current operator preferences under the update lock so concurrent
@@ -856,11 +933,16 @@ pub(crate) fn apply_native_release_update(
             available_release_url: Some(None),
             available_install_kind: Some(None),
             available_reason: Some(None),
+            skipped_version: Some(None),
             last_applied_version: Some(Some(next_version.clone())),
             last_applied_from: Some(Some(ctx.current_version.to_string())),
             last_applied_at: Some(Some(ctx.timestamp.to_string())),
             last_applied_commit: Some(ctx.remote.commit_sha.clone()),
-            notified_applied_version: Some(None),
+            notified_applied_version: Some(if ctx.background {
+                None
+            } else {
+                Some(next_version.clone())
+            }),
             notified_available_version: Some(None),
             notified_available_commit: Some(None),
             known_tag_commits: Some(final_known_tags),

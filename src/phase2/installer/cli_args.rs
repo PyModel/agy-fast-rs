@@ -490,6 +490,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
         } else if a == "--project" {
             if let Some(next) = args.get(i + 1)
                 && !next.starts_with('-')
+                && !KNOWN_COMMANDS.contains(&next.as_str())
             {
                 if next.trim().is_empty() {
                     return Err(String::from("Missing directory path after --project"));
@@ -533,6 +534,12 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
         opts.command.clone_from(cmd);
     }
 
+    if !project_dir.is_empty() && !target_dir_raw.is_empty() {
+        return Err(String::from(
+            "Cannot combine --project with --target or --dir; specify one or the other.",
+        ));
+    }
+
     opts.is_custom_target = !target_dir_raw.is_empty();
     opts.is_project = !project_dir.is_empty();
     opts.target_dir = if !target_dir_raw.is_empty() {
@@ -555,6 +562,11 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
         return Err(format!(
             "Unknown command: {}. Run with --help for usage.",
             opts.command
+        ));
+    }
+    if opts.is_project && opts.is_custom_target {
+        return Err(String::from(
+            "Cannot combine --project with --target or --dir; specify one or the other.",
         ));
     }
 

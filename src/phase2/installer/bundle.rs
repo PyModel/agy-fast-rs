@@ -72,6 +72,15 @@ pub const fn embedded_default_rules() -> &'static str {
     EMBEDDED_RULES_AGENTS_MD
 }
 
+/// Returns the compile-time embedded default `SessionStart` hook command from `hooks.json`.
+#[must_use]
+pub(crate) fn embedded_default_hook_command() -> Option<String> {
+    let val: Value = serde_json::from_slice(EMBEDDED_HOOKS_JSON).ok()?;
+    val.pointer("/agy-fast-snapshot/SessionStart/0/command")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// Returns `true` when `dir` contains every required file in [`RUNTIME_FILES`].
 #[must_use]
 pub fn has_all_runtime_files(dir: &Path) -> bool {
@@ -164,6 +173,10 @@ pub fn sync_runtime_files_from_source_atomically(
         }
         PluginSource::Embedded => {
             fs::create_dir_all(dst_root)?;
+            // Swap the native binary first (using `.old-<rand>` rename-aside on Windows)
+            // so a locked binary never leaves `rules/AGENTS.md` updated out of sync.
+            install_native_binary_atomically(None, dst_root)?;
+
             let pid = std::process::id();
             let mut seq = 0usize;
             for &(rel, bytes) in EMBEDDED_REQUIRED_ASSETS
@@ -189,8 +202,6 @@ pub fn sync_runtime_files_from_source_atomically(
                     copy_res?;
                 }
             }
-
-            install_native_binary_atomically(None, dst_root)?;
 
             // Stage and render final launch configs before touching live mcp_config.json/hooks.json.
             let cfg_stage = tempfile::Builder::new()
@@ -277,6 +288,11 @@ pub fn render_installed_native_hook_command_for_os(
         if raw.contains('"') {
             return Err(format!(
                 "Unsafe quote character in Windows installed binary path: {raw}"
+            ));
+        }
+        if raw.contains('%') {
+            return Err(format!(
+                "Unsafe '%' character in Windows installed binary path: {raw}"
             ));
         }
         let win_path = raw.replace('/', "\\");
@@ -435,7 +451,24 @@ pub(crate) fn install_native_binary_atomically(
         tmp.as_file().sync_all()?;
         if let Err(persist_err) = tmp.persist(&dst_bin) {
             if cfg!(windows) {
-                fs::copy(persist_err.file.path(), &dst_bin)?;
+                let old_bin = bin_dir.join(format!(
+                    "{NATIVE_BIN_NAME}.old-{}",
+                    crate::utils::fs_utils::random_hex_bytes(6)
+                ));
+                let _ = fs::remove_file(&old_bin);
+                let moved_live = if dst_bin.is_file() {
+                    fs::rename(&dst_bin, &old_bin)?;
+                    true
+                } else {
+                    false
+                };
+                if let Err(e) = persist_err.file.persist(&dst_bin) {
+                    if moved_live {
+                        let _ = fs::rename(&old_bin, &dst_bin);
+                    }
+                    return Err(e.error);
+                }
+                let _ = fs::remove_file(&old_bin);
             } else {
                 return Err(persist_err.error);
             }
