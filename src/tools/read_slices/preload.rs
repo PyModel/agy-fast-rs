@@ -1,0 +1,342 @@
+use super::{
+    AtomicUsize, DEFAULT_MAX_FILE_BYTES, DecodeTextBufferOptions, ErrorKind, FileFingerprint,
+    HashMap, Ordering, Path, PathBuf, Read, SymbolEntry, TextFileEncoding, decode_text_buffer,
+    extract_symbols_from_lines, fingerprint_from_meta, get_cached_outline, relative_path,
+    set_cached_outline, to_posix_path,
+};
+
+pub(super) fn is_stable_outline_read(
+    abs_path: &Path,
+    before: FileFingerprint,
+    raw_bytes: usize,
+) -> bool {
+    if raw_bytes as u64 != before.size {
+        return false;
+    }
+    let Ok(after_meta) = std::fs::metadata(abs_path) else {
+        return false;
+    };
+    if !after_meta.is_file() {
+        return false;
+    }
+    let after = fingerprint_from_meta(&after_meta);
+    after.mtime_ms == before.mtime_ms
+        && after.ctime_ms == before.ctime_ms
+        && after.size == before.size
+        && (before.ino == 0 || after.ino == before.ino)
+        && (before.dev == 0 || after.dev == before.dev)
+}
+
+fn format_io_stat_error(err: &std::io::Error, abs_path: &Path) -> (String, bool) {
+    if err.kind() == ErrorKind::NotFound {
+        (
+            format!(
+                "ENOENT: no such file or directory, stat '{}'",
+                abs_path.display()
+            ),
+            true,
+        )
+    } else {
+        (format!("{err}: {}", abs_path.display()), false)
+    }
+}
+
+fn open_file_for_slice_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+pub(super) struct LoadedFile {
+    pub(super) revision: String,
+    pub(super) lines: Vec<String>,
+    pub(super) total_lines: usize,
+    pub(super) raw_bytes: usize,
+    pub(super) encoding: TextFileEncoding,
+    pub(super) fingerprint: FileFingerprint,
+}
+
+fn read_text_file_bounded_single_open(
+    abs_path: &Path,
+    max_bytes: u64,
+    stop_after_line: Option<usize>,
+    need_revision: bool,
+) -> Result<LoadedFile, (String, bool)> {
+    let file = open_file_for_slice_read(abs_path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            format_io_stat_error(&err, abs_path)
+        } else if std::fs::metadata(abs_path).is_ok_and(|m| !m.is_file()) {
+            (format!("Not a regular file: {}", abs_path.display()), false)
+        } else {
+            format_io_stat_error(&err, abs_path)
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format_io_stat_error(&err, abs_path))?;
+    if !meta.is_file() {
+        return Err((format!("Not a regular file: {}", abs_path.display()), false));
+    }
+    if meta.len() > max_bytes {
+        return Err((
+            format!(
+                "File exceeds maximum size ({} bytes > {max_bytes} bytes): {}",
+                meta.len(),
+                abs_path.display()
+            ),
+            false,
+        ));
+    }
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| (format!("{err}: {}", abs_path.display()), false))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err((
+            format!(
+                "File exceeds maximum size ({} bytes > {max_bytes} bytes): {}",
+                buf.len(),
+                abs_path.display()
+            ),
+            false,
+        ));
+    }
+    let label = abs_path.display().to_string();
+    let decoded = decode_text_buffer(
+        &buf,
+        &DecodeTextBufferOptions {
+            decode_utf16: true,
+            allow_legacy_encoding: true,
+            file_path: Some(&label),
+        },
+    )
+    .map_err(|msg| (msg, false))?;
+
+    let content_bytes = decoded.content.as_bytes();
+    let total_lines = memchr::memchr_iter(b'\n', content_bytes).count() + 1;
+    let mut split = decoded.content.split('\n').peekable();
+    let mut lines: Vec<String> = Vec::new();
+    while stop_after_line.is_none_or(|cap| lines.len() < cap) {
+        let Some(segment) = split.next() else {
+            break;
+        };
+        let terminated_by_lf = split.peek().is_some();
+        let line = if terminated_by_lf {
+            segment.strip_suffix('\r').unwrap_or(segment)
+        } else {
+            segment
+        };
+        lines.push(line.to_string());
+    }
+    Ok(LoadedFile {
+        revision: if need_revision {
+            format!(
+                " [rev:{}]",
+                crate::utils::revision::content_rev(&decoded.content)
+            )
+        } else {
+            String::new()
+        },
+        lines,
+        total_lines,
+        raw_bytes: buf.len(),
+        encoding: decoded.encoding,
+        fingerprint: fingerprint_from_meta(&meta),
+    })
+}
+
+pub(super) enum PreloadedFile {
+    CachedOutline {
+        line_count: usize,
+        encoding: TextFileEncoding,
+        symbols: Vec<SymbolEntry>,
+    },
+    Loaded {
+        file: LoadedFile,
+        symbols: Option<Vec<SymbolEntry>>,
+    },
+}
+
+pub(super) struct FileLoadPlan {
+    abs_path: PathBuf,
+    pub(super) needs_outline_cache_only: bool,
+    pub(super) needs_full_lines: bool,
+    pub(super) needs_symbols: bool,
+    pub(super) max_slice_end: Option<usize>,
+}
+
+type PreloadSlot = Option<(PathBuf, Result<PreloadedFile, (String, bool)>)>;
+
+pub(super) fn ensure_plan<'a>(
+    map: &'a mut HashMap<PathBuf, FileLoadPlan>,
+    order: &mut Vec<PathBuf>,
+    abs_path: PathBuf,
+) -> &'a mut FileLoadPlan {
+    map.entry(abs_path.clone()).or_insert_with(|| {
+        order.push(abs_path.clone());
+        FileLoadPlan {
+            abs_path,
+            needs_outline_cache_only: false,
+            needs_full_lines: false,
+            needs_symbols: false,
+            max_slice_end: None,
+        }
+    })
+}
+
+fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
+    if plan.needs_outline_cache_only {
+        match std::fs::metadata(&plan.abs_path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err((
+                        format!("Not a regular file: {}", plan.abs_path.display()),
+                        false,
+                    ));
+                }
+                let fp = fingerprint_from_meta(&meta);
+                if let Some(cached) = get_cached_outline(&plan.abs_path, fp) {
+                    return Ok(PreloadedFile::CachedOutline {
+                        line_count: cached.line_count,
+                        encoding: cached.encoding,
+                        symbols: cached.symbols,
+                    });
+                }
+            }
+            Err(err) => return Err(format_io_stat_error(&err, &plan.abs_path)),
+        }
+    }
+
+    let stop_after = if plan.needs_full_lines || plan.needs_symbols {
+        None
+    } else {
+        plan.max_slice_end
+    };
+    let loaded = read_text_file_bounded_single_open(
+        &plan.abs_path,
+        DEFAULT_MAX_FILE_BYTES,
+        stop_after,
+        !plan.needs_outline_cache_only,
+    )?;
+    let symbols = if plan.needs_symbols {
+        let abs_str = plan.abs_path.to_string_lossy();
+        let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
+        let cached = if !plan.needs_outline_cache_only && stable {
+            get_cached_outline(&plan.abs_path, loaded.fingerprint).map(|c| c.symbols)
+        } else {
+            None
+        };
+        let extracted = if let Some(s) = cached {
+            s
+        } else {
+            let s = extract_symbols_from_lines(&abs_str, &loaded.lines);
+            if stable {
+                set_cached_outline(
+                    &plan.abs_path,
+                    loaded.fingerprint,
+                    loaded.total_lines,
+                    loaded.encoding,
+                    s.clone(),
+                );
+            }
+            s
+        };
+        Some(extracted)
+    } else {
+        None
+    };
+
+    Ok(PreloadedFile::Loaded {
+        file: loaded,
+        symbols,
+    })
+}
+
+pub(super) fn preload_unique_files(
+    plans: Vec<FileLoadPlan>,
+) -> HashMap<PathBuf, Result<PreloadedFile, (String, bool)>> {
+    if plans.len() <= 1 {
+        let mut map = HashMap::with_capacity(plans.len());
+        for plan in plans {
+            let res = execute_file_load_plan(&plan);
+            map.insert(plan.abs_path, res);
+        }
+        return map;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(2, 8)
+        .min(plans.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut results: Vec<PreloadSlot> = (0..plans.len()).map(|_| None).collect();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let plans_ref = &plans;
+            let cursor = &next_idx;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::AcqRel);
+                    let Some(plan) = plans_ref.get(idx) else {
+                        break;
+                    };
+                    let res = execute_file_load_plan(plan);
+                    local.push((idx, plan.abs_path.clone(), res));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (idx, path, res) in local {
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = Some((path, res));
+                    }
+                }
+            }
+        }
+    });
+
+    let mut map = HashMap::with_capacity(plans.len());
+    for (idx, item) in results.into_iter().enumerate() {
+        if let Some((path, res)) = item {
+            map.insert(path, res);
+        } else if let Some(plan) = plans.get(idx) {
+            let res = execute_file_load_plan(plan);
+            map.insert(plan.abs_path.clone(), res);
+        }
+    }
+    map
+}
+
+pub(super) fn format_encoding_tag(encoding: TextFileEncoding) -> &'static str {
+    if matches!(encoding, TextFileEncoding::Gb18030) {
+        " [encoding: gb18030 (read-only)]"
+    } else {
+        ""
+    }
+}
+
+pub(super) fn rel_display_path(base_cwd: &Path, abs_path: &Path) -> String {
+    let rel = to_posix_path(&relative_path(base_cwd, abs_path));
+    if rel.is_empty() {
+        abs_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        rel
+    }
+}

@@ -537,5 +537,6 @@ pub fn clamp_text_to_wire_bytes(
         }
     }
 
-    slice_prefix_for_json_budget(text, text_json_budget).to_owned()
+    // A long opening fence may itself exceed half the remaining budget.
+    slice_prefix_for_json_budget(WIRE_NOTICE, text_json_budget).to_owned()
 }

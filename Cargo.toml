@@ -82,20 +82,17 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
-opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
 
-[profile.release.package.regex]
-opt-level = 3
+# Keep size tuning off the search, snapshot and transcript paths.
+[profile.release.package.rustls]
+opt-level = "s"
 
-[profile.release.package.regex-automata]
-opt-level = 3
-
-[profile.release.package.memchr]
-opt-level = 3
+[profile.release.package.ureq]
+opt-level = "s"
 
 [profile.dist]
 inherits = "release"

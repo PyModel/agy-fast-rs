@@ -44,7 +44,7 @@ if ! AGY_FAST_EVAL_REPORT="$REPORT_JSON" \
 fi
 
 for required_test in \
-  eval_pillar1_manifest_autoinstall_and_agy_integration \
+  installation::eval_pillar1_manifest_autoinstall_and_agy_integration \
   eval_pillar2_declarative_tool_scenarios \
   eval_pillar3_performance_token_budgets_and_compression; do
   if ! grep -q "$required_test" "$EVAL_LOG"; then

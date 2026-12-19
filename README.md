@@ -69,15 +69,19 @@ See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace
 | `read_slices` | Read targeted symbol bodies, line ranges, and outlines in one call | Up to 30 targets, `<= 8.8 KB` inline cap |
 | `run_checks` | Execute 1–12 checks concurrently with compact filtering, `CI=1`, `failFast`, and spill-to-disk for large logs | 1–12 commands, 150s shared budget |
 
+`read_slices` returns a `[rev:…]` token for ranges and symbol bodies. Pass its 12 hex digits as `expectedRev` on an edit to reject stale reads. Set `rollbackOnVerifyFail: true` to restore unchanged writes after a failed `verify`. See [editing and search options](docs/CLI_AND_CONFIG.md#editing-and-search-options).
+
+Repeated MCP searches reuse an in-memory trigram index. The session hook places Git status last and skips it for subagents. Set `AGY_FAST_STABLE_PREFIX_ONLY=1` to skip it for every session.
+
 ## Verification & Evals
 
-Run the canonical workspace gate (`bash -n`, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, all unit/integration/eval tests, and MSRV `1.88.0`):
+Run the canonical workspace gate (script checks, changed source file size, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, all unit/integration/eval tests, and MSRV `1.88.0`):
 
 ```sh
 ./scripts/check.sh
 ```
 
-Run the 4-pillar deterministic evaluation suite and live `agy plugin validate` check:
+Run the three deterministic evaluation pillars and strict validation of a fresh install with `agy`:
 
 ```sh
 ./evals/run_evals.sh

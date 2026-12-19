@@ -16,8 +16,13 @@ use crate::utils::fs_utils::{
 use crate::utils::fuzzy_match::fuzzy_score_path;
 use crate::utils::gitignore::IgnoreCache;
 use crate::utils::session_workspace::is_same_or_subdir;
-use crate::utils::trigram::WorkspaceTrigramIndex;
+use crate::utils::trigram::{FileStamp, WorkspaceTrigramIndex};
 use crate::utils::utf16::utf16_len;
+
+#[cfg(unix)]
+mod catalog;
+
+pub(crate) type PostingBatch = Vec<(String, FileStamp, Option<Vec<u32>>)>;
 
 pub const OUTLINE_CACHE_MAX_ENTRIES: usize = 256;
 pub const FILE_INDEX_CACHE_MAX_WORKSPACES: usize = 4;
@@ -169,12 +174,10 @@ pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf], created_a
     let index_paths: Vec<(PathBuf, Option<PathBuf>, bool)> = written_paths
         .iter()
         .filter_map(|p| {
-            let is_ignore_file = p.file_name().and_then(|n| n.to_str()).is_some_and(|b| {
-                matches!(
-                    b,
-                    ".gitignore" | ".ignore" | ".rgignore" | ".antigravityignore"
-                )
-            });
+            let is_ignore_file = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|b| crate::utils::gitignore::IGNORE_FILENAMES.contains(&b));
             if !created_any && !is_ignore_file {
                 return None;
             }
@@ -242,15 +245,59 @@ pub(crate) fn current_trigram_gen() -> u64 {
 
 /// Snapshot of which `rel_paths` are already present in the warm per-workspace `TrigramIndex`,
 /// plus optional candidate masks for one or more queries (`None` for queries that cannot prune).
-/// Locks `TRIGRAM_CACHE` only once for the entire batch!
-pub(crate) fn query_workspace_trigram_masks(
+/// Filesystem checks run outside the cache lock.
+pub(crate) async fn query_workspace_trigram_masks(
     root_dir: &Path,
     rel_paths: &[&str],
     query_trigrams: &[Option<&[u32]>],
 ) -> (Vec<bool>, Vec<Option<Vec<bool>>>) {
+    let persistent =
+        cfg!(unix) && crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE");
+    if (!persistent && std::env::args_os().nth(1).is_some_and(|arg| arg == "--cli"))
+        || query_trigrams.iter().all(Option::is_none)
+    {
+        return (
+            vec![true; rel_paths.len()],
+            vec![None; query_trigrams.len()],
+        );
+    }
     let resolved = resolve_path(&root_dir.to_string_lossy(), None);
-    let key = norm_cache_path(&resolved);
+    let paths: Vec<_> = rel_paths.iter().map(|p| (*p).to_owned()).collect();
+    let queries: Vec<_> = query_trigrams
+        .iter()
+        .map(|q| q.map(<[_]>::to_vec))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<_> = paths.iter().map(String::as_str).collect();
+        let tris: Vec<_> = queries.iter().map(Option::as_deref).collect();
+        candidate_masks(&resolved, &refs, &tris)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            vec![true; rel_paths.len()],
+            vec![None; query_trigrams.len()],
+        )
+    })
+}
+
+fn candidate_masks(
+    resolved: &Path,
+    rel_paths: &[&str],
+    query_trigrams: &[Option<&[u32]>],
+) -> (Vec<bool>, Vec<Option<Vec<bool>>>) {
+    let key = norm_cache_path(resolved);
     let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
+    #[cfg(unix)]
+    if crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE") {
+        let generation = current_trigram_gen();
+        let warm = lock_recover(&TRIGRAM_CACHE)
+            .get(&key)
+            .is_some_and(|(_, _, time)| time.elapsed() <= ttl);
+        if !warm && let Some(batch) = catalog::location(resolved).and_then(|cache| cache.load()) {
+            insert_postings(resolved, generation, batch);
+        }
+    }
     let mut tcache = lock_recover(&TRIGRAM_CACHE);
     let Some((rdir, idx, inserted_at)) = tcache.shift_remove(&key) else {
         return (
@@ -264,8 +311,11 @@ pub(crate) fn query_workspace_trigram_masks(
             vec![None; query_trigrams.len()],
         );
     }
-    let indexed_mask: Vec<bool> = rel_paths.iter().map(|p| idx.contains_path(p)).collect();
-    let masks: Vec<Option<Vec<bool>>> = query_trigrams
+    let stamps: Vec<_> = rel_paths
+        .iter()
+        .map(|p| idx.stamps.get(*p).copied())
+        .collect();
+    let mut masks: Vec<Option<Vec<bool>>> = query_trigrams
         .iter()
         .map(|maybe_tris| {
             let tris = (*maybe_tris)?;
@@ -273,31 +323,47 @@ pub(crate) fn query_workspace_trigram_masks(
                 return None;
             }
             let candidates = idx.candidate_paths(tris);
-            Some(
-                rel_paths
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        !indexed_mask.get(i).copied().unwrap_or(false) || candidates.contains(*p)
-                    })
-                    .collect(),
-            )
+            Some(rel_paths.iter().map(|p| candidates.contains(*p)).collect())
         })
         .collect();
     tcache.insert(key, (rdir, idx, inserted_at));
+    drop(tcache);
+    let indexed_mask: Vec<bool> = stamps
+        .iter()
+        .zip(rel_paths)
+        .map(|(stamp, path)| stamp.is_some() && *stamp == FileStamp::read(&resolved.join(path)))
+        .collect();
+    for mask in masks.iter_mut().flatten() {
+        for (candidate, indexed) in mask.iter_mut().zip(&indexed_mask) {
+            *candidate |= !indexed;
+        }
+    }
     (indexed_mask, masks)
 }
 
 /// Records extracted trigrams for freshly read files into the workspace `TrigramIndex`
 /// if no concurrent write invalidated `TRIGRAM_CACHE_GEN` since `start_gen`.
-pub(crate) fn record_workspace_trigrams(
+pub(crate) async fn record_workspace_trigrams(
     root_dir: &Path,
     start_gen: u64,
-    batch: Vec<(String, Option<Vec<u32>>)>,
+    batch: PostingBatch,
 ) {
-    if batch.is_empty() {
-        return;
-    }
+    let root = root_dir.to_path_buf();
+    // Cache failure only costs a future scan. Never discard exact results.
+    let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        if crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE")
+            && current_trigram_gen() == start_gen
+            && let Some(cache) = catalog::location(&root)
+        {
+            cache.save(&batch);
+        }
+        insert_postings(&root, start_gen, batch);
+    })
+    .await;
+}
+
+fn insert_postings(root_dir: &Path, start_gen: u64, batch: PostingBatch) {
     let resolved = resolve_path(&root_dir.to_string_lossy(), None);
     let key = norm_cache_path(&resolved);
     let ttl = Duration::from_millis(FILE_INDEX_CACHE_TTL_MS);
@@ -309,7 +375,8 @@ pub(crate) fn record_workspace_trigrams(
         Some((r, i, ts)) if ts.elapsed() <= ttl => (r, i, ts),
         _ => (resolved, WorkspaceTrigramIndex::default(), Instant::now()),
     };
-    for (rel_path, maybe_tris) in batch {
+    for (rel_path, stamp, maybe_tris) in batch {
+        idx.stamps.insert(rel_path.clone(), stamp);
         idx.upsert_file(rel_path, maybe_tris);
     }
     while tcache.len() >= FILE_INDEX_CACHE_MAX_WORKSPACES {

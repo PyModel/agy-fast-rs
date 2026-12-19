@@ -7,10 +7,6 @@
 mod compact;
 mod truncate;
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
 use crate::utils::utf16::is_js_whitespace;
 
 pub use crate::utils::utf16::{
@@ -29,9 +25,21 @@ pub use truncate::{
     truncate_with_byte_notice, truncate_with_notice,
 };
 
-static LEADING_CLEAR_TO_EOL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"^(?:\x1B\[(?:[0-9;]*m|[01]?G|\?[0-9;]*[hl]))*(?:\x1B\[0?K)+").ok()
-});
+fn clears_frame(mut text: &str) -> bool {
+    while let Some(body) = text.strip_prefix("\x1b[") {
+        let params = body.trim_start_matches('?');
+        let suffix = params.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';');
+        match suffix.as_bytes().first() {
+            Some(b'K') => return body.starts_with('K') || body.starts_with("0K"),
+            Some(b'm') if body == params => {}
+            Some(b'h' | b'l') if body.starts_with('?') => {}
+            Some(b'G') if body.starts_with(['G', '0', '1']) && body.len() - suffix.len() <= 1 => {}
+            _ => return false,
+        }
+        text = suffix.get(1..).unwrap_or_default();
+    }
+    false
+}
 
 /// Matches standard ANSI CSI, OSC, DCS/APC/PM/SOS (including truncated/unterminated
 /// sequences at end-of-line/EOF), and 2-byte ESC sequences starting at `bytes[0] == 0x1B`.
@@ -212,18 +220,9 @@ pub fn normalize_terminal_output(raw: &str) -> String {
 
         let mut current_frame = String::new();
         for (idx, seg) in working.split('\r').enumerate() {
-            if idx > 0
-                && let Some(re) = LEADING_CLEAR_TO_EOL_RE.as_ref()
-                && let Some(m) = re.find(seg)
-            {
-                let rest = seg.get(m.end()..).unwrap_or("");
-                strip_ansi_into(rest, &mut scratch);
-                current_frame = collapse_backspaces(&scratch);
-                continue;
-            }
             strip_ansi_into(seg, &mut scratch);
             let clean_seg = collapse_backspaces(&scratch);
-            if !clean_seg.is_empty() {
+            if !clean_seg.is_empty() || (idx > 0 && clears_frame(seg)) {
                 current_frame = clean_seg;
             }
         }

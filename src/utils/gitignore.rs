@@ -20,7 +20,8 @@ pub const MAX_IGNORE_PATTERN_LENGTH: usize = 1024;
 pub const MAX_IGNORE_RULES_PER_FILE: usize = 4096;
 pub const DEFAULT_MAX_IGNORE_CACHE_ENTRIES: usize = 4096;
 
-const IGNORE_FILENAMES: [&str; 4] = [".gitignore", ".ignore", ".rgignore", ".antigravityignore"];
+pub(crate) const IGNORE_FILENAMES: [&str; 4] =
+    [".gitignore", ".ignore", ".rgignore", ".antigravityignore"];
 const NON_GIT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".rgignore", ".antigravityignore"];
 const STACK_PATH_SEGS_CAP: usize = 16;
 

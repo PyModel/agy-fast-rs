@@ -1,10 +1,4 @@
-//! Zero-dependency 3-byte ASCII-lowercased trigram inverted index for sub-millisecond
-//! warm candidate pruning in `batch_search`.
-//!
-//! Candidate sets are strictly conservative supersets of exact matches: every file
-//! that can match a query is guaranteed to appear in the returned candidate set
-//! (or `TrigramQueryResult::All` is returned when sound pruning is not possible),
-//! and downstream exact verification preserves 100% accuracy.
+//! ASCII-folded trigram postings for `batch_search`. Exact scans verify all candidates.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +6,37 @@ use std::hash::{BuildHasher, Hasher};
 
 const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
 const POSTING_SHARDS: usize = 16;
+pub(crate) const MAX_POSTINGS: usize = 524_288;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
+    identity: crate::utils::fs_utils::FileFingerprint,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    change_nsec: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &std::path::Path) -> Option<Self> {
+        let meta = path.metadata().ok()?;
+        let modified = meta.modified().ok()?;
+        if !meta.is_file()
+            || modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .subsec_nanos()
+                == 0
+        {
+            return None;
+        }
+        Some(Self {
+            identity: crate::utils::fs_utils::fingerprint_from_meta(&meta),
+            modified,
+            #[cfg(unix)]
+            change_nsec: std::os::unix::fs::MetadataExt::ctime_nsec(&meta),
+        })
+    }
+}
 
 /// Fast, deterministic, zero-dependency FxHash-style hasher for internal integer keys.
 #[derive(Default, Clone)]
@@ -176,12 +201,12 @@ thread_local! {
 /// matching (`U+017F` `'ſ'` -> `'s'`, `U+212A` `'K'` -> `'k'`), keeping those files in overflow.
 #[must_use]
 pub fn extract_unique_trigrams(bytes: &[u8]) -> Option<Vec<u32>> {
-    if bytes.len() < 3 {
-        return Some(Vec::new());
-    }
     // Non-UTF-8 (e.g. GB18030) files stay in overflow so legacy-encoded searches remain 100% sound.
     if std::str::from_utf8(bytes).is_err() {
         return None;
+    }
+    if bytes.len() < 3 {
+        return Some(Vec::new());
     }
     if bytes.get(bytes.len() - 2) == Some(&0xC5) && bytes.last() == Some(&0xBF) {
         return None;
@@ -252,130 +277,26 @@ pub fn extract_conservative_regex_trigrams(
     pattern: &str,
     case_sensitive: bool,
 ) -> Option<Vec<u32>> {
-    if pattern.len() < 3 || pattern.contains(['\u{FFFD}', '\u{017F}', '\u{212A}']) {
+    if pattern.len() < 3 || pattern.contains(['|', '(']) {
         return None;
     }
-    // Inline flags like `(?i)` can switch case sensitivity mid-pattern; require ASCII run if seen.
-    let effective_cs = case_sensitive && !pattern.contains("(?");
-    let bytes = pattern.as_bytes();
-    let mut paren_depth = 0usize;
-    let mut in_class = false;
-    let mut best_run = String::new();
-    let mut cur_run = String::new();
-    let mut i = 0usize;
-
-    let flush_run = |cur: &mut String, best: &mut String| {
-        if cur.len() > best.len() && (effective_cs || cur.is_ascii()) {
-            best.clear();
-            best.push_str(cur);
-        }
-        cur.clear();
-    };
-
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if in_class {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b']' {
-                in_class = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'|' if paren_depth == 0 => {
-                // Top-level alternation means no single branch is guaranteed required.
-                return None;
-            }
-            b'(' => {
-                flush_run(&mut cur_run, &mut best_run);
-                paren_depth += 1;
-                i += 1;
-            }
-            b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'[' => {
-                flush_run(&mut cur_run, &mut best_run);
-                in_class = true;
-                i += 1;
-            }
-            b'\\' => {
-                // Escaped metacharacters (`\.`, `\_`, `\(`, etc.) are literals only at depth 0
-                // when not followed by a zero-min quantifier; character classes (`\d`, `\w`, `\b`) break runs.
-                let next = bytes.get(i + 1).copied();
-                let is_lit_escape = next.is_some_and(|n| {
-                    matches!(
-                        n,
-                        b'.' | b'+'
-                            | b'*'
-                            | b'?'
-                            | b'('
-                            | b')'
-                            | b'['
-                            | b']'
-                            | b'{'
-                            | b'}'
-                            | b'^'
-                            | b'$'
-                            | b'|'
-                            | b'\\'
-                            | b'/'
-                            | b'-'
-                            | b'_'
-                    )
-                });
-                let after = bytes.get(i + 2).copied();
-                let zero_min_quant = matches!(after, Some(b'?' | b'*' | b'{'));
-                if paren_depth == 0 && is_lit_escape && !zero_min_quant {
-                    if let Some(n) = next {
-                        cur_run.push(char::from(n));
-                    }
-                } else {
-                    flush_run(&mut cur_run, &mut best_run);
-                }
-                i += 2;
-            }
-            b'.' | b'^' | b'$' | b'?' | b'*' | b'+' | b'{' | b'}' => {
-                flush_run(&mut cur_run, &mut best_run);
-                i += 1;
-            }
-            _ => {
-                let ch = pattern.get(i..).and_then(|s| s.chars().next())?;
-                let ch_len = ch.len_utf8();
-                let after = bytes.get(i + ch_len).copied();
-                let zero_min_quant = matches!(after, Some(b'?' | b'*' | b'{'));
-                if paren_depth == 0 && !zero_min_quant {
-                    cur_run.push(ch);
-                } else {
-                    flush_run(&mut cur_run, &mut best_run);
-                }
-                i += ch_len;
-            }
-        }
+    // Stop before escapes and classes; their contents need a full regex parser.
+    let source = pattern.trim_start_matches('^');
+    let end = source
+        .find(['\\', '[', '.', '^', '$', '*', '+', '?', '{'])
+        .unwrap_or(source.len());
+    let mut prefix = source.get(..end)?;
+    if source.get(end..)?.starts_with(['?', '*', '{']) {
+        prefix = prefix.get(..prefix.char_indices().next_back()?.0)?;
     }
-    flush_run(&mut cur_run, &mut best_run);
-    extract_literal_query_trigrams(&best_run, effective_cs)
-}
-
-/// Result of querying [`TrigramIndex`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrigramQueryResult {
-    /// Query cannot be safely pruned; caller must scan all files.
-    All,
-    /// Sorted list of candidate file IDs guaranteed to be a superset of matches.
-    Candidates(Vec<u32>),
+    extract_literal_query_trigrams(prefix, case_sensitive)
 }
 
 /// Incremental 16-shard 3-byte trigram inverted index keyed by `rel_posix` paths.
 #[derive(Debug)]
 pub struct WorkspaceTrigramIndex {
+    pub(crate) stamps: HashMap<String, FileStamp>,
+    posting_count: usize,
     shards: Vec<FastU32Map<Vec<u32>>>,
     path_to_id: HashMap<String, u32>,
     id_to_path: Vec<String>,
@@ -387,6 +308,8 @@ pub struct WorkspaceTrigramIndex {
 impl Default for WorkspaceTrigramIndex {
     fn default() -> Self {
         Self {
+            stamps: HashMap::new(),
+            posting_count: 0,
             shards: (0..POSTING_SHARDS).map(|_| FastU32Map::default()).collect(),
             path_to_id: HashMap::new(),
             id_to_path: Vec::new(),
@@ -412,6 +335,12 @@ impl WorkspaceTrigramIndex {
     /// Inserts or replaces a file's trigrams. Passing `None` records the file in `overflow_files`
     /// so it is conservatively included in every query result.
     pub fn upsert_file(&mut self, rel_path: String, maybe_tris: Option<Vec<u32>>) {
+        if self.posting_count + maybe_tris.as_ref().map_or(0, Vec::len) > MAX_POSTINGS
+            || self.next_id as usize >= crate::utils::workspace_cache::FILE_INDEX_MAX_FILES
+        {
+            self.invalidate_path(&rel_path);
+            return;
+        }
         let file_id = if let Some(&existing_id) = self.path_to_id.get(&rel_path) {
             self.remove_postings(existing_id);
             existing_id
@@ -425,6 +354,7 @@ impl WorkspaceTrigramIndex {
 
         match maybe_tris {
             Some(tris) => {
+                self.posting_count += tris.len();
                 for &tri in &tris {
                     if let Some(shard) = self.shards.get_mut(Self::shard_idx(tri)) {
                         let list = shard.entry(tri).or_default();
@@ -446,6 +376,7 @@ impl WorkspaceTrigramIndex {
     /// Removes `rel_path` from the index (e.g., after `apply_edits` writes it) so the next
     /// search treats it as unindexed and re-scans/re-indexes it freshly.
     pub fn invalidate_path(&mut self, rel_path: &str) {
+        self.stamps.remove(rel_path);
         if let Some(id) = self.path_to_id.remove(rel_path) {
             self.remove_postings(id);
         }
@@ -453,6 +384,7 @@ impl WorkspaceTrigramIndex {
 
     fn remove_postings(&mut self, file_id: u32) {
         if let Some(old_tris) = self.file_trigrams.remove(&file_id) {
+            self.posting_count -= old_tris.len();
             for tri in old_tris {
                 if let Some(shard) = self.shards.get_mut(Self::shard_idx(tri))
                     && let Some(list) = shard.get_mut(&tri)
@@ -575,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_replacement_discards_stale_postings_and_stamp() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("item");
+        std::fs::write(&file, "old")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500))?;
+        let stamp = FileStamp::read(&file).ok_or_else(|| std::io::Error::other("no stamp"))?;
+        let mut idx = WorkspaceTrigramIndex::default();
+        idx.upsert_file("item".into(), extract_unique_trigrams(b"old"));
+        idx.stamps.insert("item".into(), stamp);
+        idx.upsert_file("item".into(), Some(vec![0; MAX_POSTINGS + 1]));
+        assert!(!idx.stamps.contains_key("item"));
+        assert!(!idx.contains_path("item"));
+        assert_eq!(idx.posting_count, 0);
+        Ok(())
+    }
+
+    #[test]
     fn conservative_regex_trigram_extractor_skips_alternations_and_optionals() {
         assert!(extract_conservative_regex_trigrams("foo|bar", true).is_none());
         assert!(extract_conservative_regex_trigrams("a?b?c?", true).is_none());
@@ -591,6 +543,9 @@ mod tests {
             needle in "[a-zA-Z0-9_ \\-]{3,10}",
             case_sensitive in any::<bool>(),
         ) {
+            let mut corpus = corpus;
+            corpus.push(format!("before {needle} after"));
+            corpus.push(needle.to_uppercase());
             let mut idx = WorkspaceTrigramIndex::default();
             for (i, content) in corpus.iter().enumerate() {
                 idx.upsert_file(format!("f{i}.txt"), extract_unique_trigrams(content.as_bytes()));
@@ -609,6 +564,17 @@ mod tests {
                             "trigram index missed matching file {name} for needle {needle:?} (cs={case_sensitive})"
                         );
                     }
+                }
+            }
+            for tail in ["?", "{0,2}", "[xy]*", r"\d*", "(?i)abc", "|other", ".*"] {
+                let pattern = format!("{}{tail}", regex::escape(&needle));
+                let Some(keys) = extract_conservative_regex_trigrams(&pattern, case_sensitive) else { continue };
+                let re = RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build()
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                let candidates = idx.candidate_paths(&keys);
+                for (i, text) in corpus.iter().enumerate() {
+                    let path = format!("f{i}.txt");
+                    prop_assert!(!re.is_match(text) || candidates.contains(&path));
                 }
             }
         }

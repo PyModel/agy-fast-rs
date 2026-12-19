@@ -33,6 +33,14 @@
 4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 8,800 B UTF-8 cap.
 5. **`run_checks`** — Execute 1–12 commands concurrently (`concurrency` 1–8) with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
 
+### Editing and search options
+
+- Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request.
+- Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations.
+- Set `rollbackOnVerifyFail: true` with `verify` to restore original bytes and remove new files after a failed check. This option excludes `bestEffort`. Rollback skips files whose contents changed during verification and reports incomplete recovery. Side effects of the command itself remain. Without this option, failed checks leave edits in place.
+- Search walks and snapshot layouts give `.antigravityignore` priority over `.rgignore`, `.ignore`, and `.gitignore`. Explicit positive search globs can override ignore rules. Ignore files are not access controls.
+- The built-in search engine checks file metadata before pruning indexed paths. It scans candidates and unsupported patterns directly. External directory and ignore changes can take up to five seconds to appear. `apply_edits` invalidates affected caches on writes.
+
 ## CLI Examples
 
 ```sh
@@ -66,6 +74,8 @@ EOF
 | `GEMINI_HOME` | Override the default `~/.gemini` configuration/cache directory |
 | `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | Plugin directory hint for source discovery and `session-start` hook |
 | `AGY_FAST_CACHE_DIR` | Override private cache and spill directory (`~/.gemini/cache/agy-fast`) |
+| `AGY_FAST_INDEX_DISK_CACHE` | Set to `1` on Unix to persist search data across processes. Off by default. Requires an existing private cache directory outside the search root. |
+| `AGY_FAST_STABLE_PREFIX_ONLY` | Set to `1` to omit Git from `session-start`. Subagents skip Git automatically. |
 | `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
 | `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
 | `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`) |
@@ -76,6 +86,8 @@ EOF
 | `AGY_FAST_RG_PATH` | Explicit path to `rg` executable (optional; built-in pure-Rust multi-core search engine is active by default) |
 | `AGY_FAST_PLUGIN_SOURCE` | Set to `embedded` to force installing from the binary's compile-time embedded bundle |
 | `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd`/`.ps1` shims |
+
+The optional `index-cache/` stores relative paths, file metadata and searchable byte triplets. Treat this data as sensitive. Four slots hold up to 8 MiB each. A failed SHA-256 checksum or workspace mismatch causes a cache miss. Disabling the option stops reads and writes; existing cache files remain.
 
 ## Stress Benchmark & Tuning Advisor
 

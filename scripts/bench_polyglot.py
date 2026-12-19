@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 ISOLATED_DROP_VARS = [
@@ -18,6 +19,8 @@ ISOLATED_DROP_VARS = [
     "AGY_PLUGIN_ROOT",
     "GEMINI_HOME",
     "AGY_FAST_CACHE_DIR",
+    "AGY_FAST_STABLE_PREFIX_ONLY",
+    "AGY_FAST_INDEX_DISK_CACHE",
     "AGY_FAST_INVOKED_AS",
     "AGY_FAST_TOOLS",
     "AGY_FAST_SCHEMA_COMPAT",
@@ -278,6 +281,49 @@ def validate_analyze_output(label: str, output: str) -> dict:
     return metrics
 
 
+class WarmMcpSession:
+    def __init__(self, binary: Path, cwd: Path, env: dict[str, str]) -> None:
+        self.proc = subprocess.Popen(
+            [str(binary)], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
+        self.req_id = 0
+        try:
+            self.request("initialize", {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "bench-warm", "version": "1.0"},
+            })
+            self.proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            self.proc.stdin.flush()
+        except BaseException:
+            self.close()
+            raise
+
+    def request(self, method: str, params: dict) -> tuple[float, dict]:
+        self.req_id += 1
+        req = {"jsonrpc": "2.0", "id": self.req_id, "method": method, "params": params}
+        start = time.perf_counter()
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if not line:
+            raise RuntimeError(f"MCP server closed during {method}")
+        reply = json.loads(line)
+        if reply.get("id") != self.req_id or reply.get("error") or reply["result"].get("isError"):
+            raise RuntimeError(f"Unexpected MCP response for {method}: {reply}")
+        return elapsed_ms, reply["result"]
+
+    def call_tool(self, name: str, arguments: dict) -> tuple[float, str]:
+        ms, result = self.request("tools/call", {"name": name, "arguments": arguments})
+        return ms, "\n".join(item.get("text", "") for item in result["content"] if isinstance(item, dict))
+
+    def close(self) -> None:
+        self.proc.stdin.close()
+        self.proc.wait(timeout=5)
+        self.proc.stdout.close()
+
+
 def measure_binaries(
     bins: list[tuple[str, Path]],
     repo_root: Path,
@@ -338,6 +384,8 @@ def measure_binaries(
             "cliOutline5Rust": [],
             "cliSearch1Query2000Files": [],
             "cliSearch8Queries2000Files": [],
+            "warmMcpSearch1Query2000Files": [],
+            "warmMcpSearch4Queries2000Files": [],
             "cliRelated4Langs2000Files": [],
             "sessionStartRealRepo": [],
             "benchmarkAnalyze24Files": [],
@@ -380,6 +428,26 @@ def measure_binaries(
                 ms, bench_out = run_once(bpath, bench_args, repo_root, env)
                 validate_analyze_output(label, bench_out)
                 per_bin[label]["benchmarkAnalyze24Files"].append(ms)
+
+    # Keep both servers alive and alternate requests within the workspace cache TTL.
+    needles = ["TS_TOKEN_250", "GoToken300", "PY_TOKEN_400", "RS_TOKEN_450"]
+    matches = ["mod_0250.ts", "gen_0300.go", "mod_0400.py", "mod_0450.rs"]
+    queries = [{"type": "text", "pattern": needle} for needle in needles]
+    with ExitStack() as cleanup:
+        sessions = {}
+        for label, binary in bins:
+            sessions[label] = WarmMcpSession(binary, poly_root, env)
+            cleanup.callback(sessions[label].close)
+        for i in range(samples + 1):
+            for n, metric in [(1, "warmMcpSearch1Query2000Files"), (4, "warmMcpSearch4Queries2000Files")]:
+                reference = None
+                for label, _ in (bins if i % 2 == 0 else reversed(bins)):
+                    ms, text = sessions[label].call_tool("batch_search", {"queries": queries[:n]})
+                    if not all(path in text for path in matches[:n]) or (reference is not None and text != reference):
+                        raise RuntimeError(f"{label}: missing or different warm search results for {metric}: {text}")
+                    reference = text
+                    if i:
+                        per_bin[label][metric].append(ms)
 
     out_map: dict[str, dict] = {}
     for label, bpath in bins:

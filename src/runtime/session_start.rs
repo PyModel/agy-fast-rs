@@ -23,7 +23,7 @@ use crate::utils::host_compat::{
 use crate::utils::output_filter::truncate_with_byte_notice;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
-    SnapshotOptions, build_workspace_snapshot_with_options, detect_oversized_workspace_rule_files,
+    SnapshotOptions, build_session_snapshot, detect_oversized_workspace_rule_files,
     format_rule_limit_notice,
 };
 use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
@@ -156,7 +156,6 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
         git_timeout_ms: Some(800),
-        stable_prefix_only,
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
@@ -196,7 +195,7 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     };
 
     let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res) = tokio::join!(
-        build_workspace_snapshot_with_options(&workspace_dir, &snapshot_opts),
+        build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
         updater_prep_fut,
         tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
