@@ -10,6 +10,7 @@ import os
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -47,7 +48,7 @@ def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, 
 def summarize_ms(samples: list[float]) -> dict[str, float]:
     ordered = sorted(samples)
     n = len(ordered)
-    p50 = ordered[n // 2]
+    p50 = statistics.median(ordered)
     p95 = ordered[min(n - 1, int(math.ceil(n * 0.95)) - 1)]
     return {
         "minMs": round(ordered[0], 2),
@@ -282,17 +283,21 @@ def validate_analyze_output(label: str, output: str) -> dict:
 
 
 class WarmMcpSession:
-    def __init__(self, binary: Path, cwd: Path, env: dict[str, str]) -> None:
+    def __init__(self, binary: Path | list[str], cwd: Path, env: dict[str, str]) -> None:
+        start = time.perf_counter()
         self.proc = subprocess.Popen(
-            [str(binary)], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            binary if isinstance(binary, list) else [str(binary)],
+            cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, bufsize=1,
         )
         self.req_id = 0
         try:
-            self.request("initialize", {
+            _, info = self.request("initialize", {
                 "protocolVersion": "2025-03-26", "capabilities": {},
                 "clientInfo": {"name": "bench-warm", "version": "1.0"},
             })
+            self.startup_ms = (time.perf_counter() - start) * 1000
+            self.version = info["serverInfo"]["version"]
             self.proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             self.proc.stdin.flush()
         except BaseException:
@@ -302,11 +307,17 @@ class WarmMcpSession:
     def request(self, method: str, params: dict) -> tuple[float, dict]:
         self.req_id += 1
         req = {"jsonrpc": "2.0", "id": self.req_id, "method": method, "params": params}
-        start = time.perf_counter()
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        watchdog = threading.Timer(30, self.proc.kill)
+        watchdog.start()
+        try:
+            start = time.perf_counter()
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+        finally:
+            watchdog.cancel()
+            watchdog.join()
         if not line:
             raise RuntimeError(f"MCP server closed during {method}")
         reply = json.loads(line)
@@ -319,9 +330,14 @@ class WarmMcpSession:
         return ms, "\n".join(item.get("text", "") for item in result["content"] if isinstance(item, dict))
 
     def close(self) -> None:
-        self.proc.stdin.close()
-        self.proc.wait(timeout=5)
-        self.proc.stdout.close()
+        try:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc.stdout.close()
 
 
 def measure_binaries(

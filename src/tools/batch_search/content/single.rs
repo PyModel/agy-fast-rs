@@ -3,11 +3,11 @@ use super::{
     DEFAULT_IGNORE_DIR_LIST, FileMatches, FileTypeMatcher, HashSet, Instant, JoinSet,
     MAX_CONTEXT_LINES, NewlyIndexedTrigrams, Ordering, OutputMode, Path, PathBuf,
     QueryBudgetContext, SearchQuery, TextFileEncoding, WalkOptions, build_file_matches,
-    build_scan_plan, clamp_usize_opt, cmp_utf16, current_trigram_gen,
-    get_or_build_content_file_index_sync, glob_targets_dir, glob_to_regex,
-    is_noise_excluded_basename, query_workspace_trigram_masks, record_workspace_trigrams,
-    relative_file, relative_path, resolve_file_type_globs, resolve_noise_exclude_flags,
-    scan_single_file, should_include_hidden, to_posix_path, walk_files_sync,
+    build_scan_plan, clamp_usize_opt, current_trigram_gen, get_or_build_content_file_index_sync,
+    glob_targets_dir, glob_to_regex, is_noise_excluded_basename, query_workspace_trigram_masks,
+    record_workspace_trigrams, relative_file, relative_path, resolve_file_type_globs,
+    resolve_noise_exclude_flags, scan_batches, scan_single_file, scan_targets,
+    should_include_hidden, to_posix_path, walk_files_sync,
 };
 
 pub(crate) async fn run_content_search_in_process(
@@ -201,47 +201,29 @@ pub(crate) async fn run_content_search_in_process(
         }
         permission_denied_count += walked.permission_denied_count;
 
-        let mut raw_list: Vec<(PathBuf, String, String)> = walked
-            .files
-            .into_iter()
-            .map(|rel| {
-                let abs = search_root.join(&rel);
-                let display_rel = if use_fast_prefix {
-                    if root_rel.is_empty() {
-                        rel.clone()
-                    } else {
-                        format!("{root_rel}/{rel}")
-                    }
-                } else {
-                    relative_file(base_cwd, &abs)
-                };
-                (abs, rel, display_rel)
-            })
-            .collect();
-        raw_list.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
-
-        let rel_refs: Vec<&str> = raw_list.iter().map(|(_, r, _)| r.as_str()).collect();
-        let (indexed_mask, mut masks) = query_workspace_trigram_masks(
+        let (indexed_mask, masks) = query_workspace_trigram_masks(
             search_root,
-            &rel_refs,
+            &walked.files,
             &[plan.required_trigrams.as_deref()],
         )
         .await;
-        let cand_mask = masks.pop().flatten();
-        raw_list
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, (abs, rel_from_root, display_rel))| {
-                if cand_mask
-                    .as_ref()
-                    .is_some_and(|m| !m.get(i).copied().unwrap_or(true))
-                {
-                    return None;
-                }
-                let need_index = matches!(indexed_mask.get(i), Some(None));
-                Some((abs, need_index.then_some(rel_from_root), display_rel))
-            })
-            .collect()
+        scan_targets(
+            walked.files,
+            &masks,
+            search_root,
+            base_cwd,
+            use_fast_prefix.then_some(&root_rel),
+        )
+        .into_iter()
+        .map(|target| {
+            let need_index = matches!(indexed_mask.get(target.walk_index), Some(None));
+            (
+                target.path,
+                need_index.then_some(target.relative),
+                target.display,
+            )
+        })
+        .collect()
     };
 
     let mut files: Vec<FileMatches> = Vec::new();
@@ -252,8 +234,7 @@ pub(crate) async fn run_content_search_in_process(
     let postings_left = Arc::new(super::AtomicUsize::new(crate::utils::trigram::MAX_POSTINGS));
     let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
-    let chunks: Vec<Vec<(PathBuf, Option<String>, String)>> =
-        target_files.chunks(16).map(<[_]>::to_vec).collect();
+    let chunks = scan_batches(target_files, 16);
     let total_chunks = chunks.len();
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 8))
@@ -263,7 +244,7 @@ pub(crate) async fn run_content_search_in_process(
     let call_deadline = budget.call_deadline;
 
     let mut join_set: JoinSet<ChunkTaskOutput> = JoinSet::new();
-    let mut chunks_iter = chunks.into_iter().enumerate();
+    let mut chunks_iter = chunks.enumerate();
     let mut ready_chunks: BTreeMap<usize, (bool, ChunkScanResults)> = BTreeMap::new();
     let mut next_chunk_idx = 0usize;
 

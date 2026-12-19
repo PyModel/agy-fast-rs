@@ -1,13 +1,12 @@
 use super::{
     Arc, AtomicBool, AtomicUsize, BTreeMap, ContentSearchResult, FileMatches, FileTypeMatcher,
     Instant, JoinSet, LazyDecodedBuffer, MAX_CONTEXT_LINES, NewlyIndexedTrigrams,
-    NoiseExcludeFlags, Ordering, OutputMode, Path, PathBuf, QueryBudgetContext, Regex, ScanPlan,
+    NoiseExcludeFlags, Ordering, OutputMode, Path, QueryBudgetContext, Regex, ScanPlan, ScanTarget,
     ScannedFile, SearchQuery, TextFileEncoding, build_file_matches, build_scan_plan,
-    clamp_usize_opt, cmp_utf16, current_trigram_gen, get_or_build_content_file_index_sync,
-    glob_to_regex, is_noise_excluded_basename, query_workspace_trigram_masks,
-    read_scannable_file_bytes, record_workspace_trigrams, relative_file, relative_path,
-    resolve_file_type_globs, resolve_noise_exclude_flags, run_content_search_in_process,
-    scan_file_bytes, to_posix_path,
+    clamp_usize_opt, current_trigram_gen, get_or_build_content_file_index_sync, glob_to_regex,
+    is_noise_excluded_basename, query_workspace_trigram_masks, read_scannable_file_bytes,
+    record_workspace_trigrams, relative_path, resolve_file_type_globs, resolve_noise_exclude_flags,
+    run_content_search_in_process, scan_batches, scan_file_bytes, scan_targets, to_posix_path,
 };
 
 struct FusedQuerySpec {
@@ -72,13 +71,6 @@ impl FusedCollector {
     }
 }
 
-type FusedFileEntry = (
-    usize,
-    Option<crate::utils::trigram::FileStamp>,
-    PathBuf,
-    String,
-    String,
-);
 type FusedChunkHits = Vec<(usize, Result<ScannedFile, bool>)>;
 type FusedChunkOutput = (usize, bool, FusedChunkHits, NewlyIndexedTrigrams);
 
@@ -283,51 +275,20 @@ pub(crate) async fn run_fused_content_searches_in_process(
     }
 
     let trigram_gen = current_trigram_gen();
-    let mut raw_target_files: Vec<(PathBuf, String, String)> = walked
-        .files
-        .into_iter()
-        .map(|rel| {
-            let abs = search_root.join(&rel);
-            let display_rel = if use_fast_prefix {
-                if root_rel.is_empty() {
-                    rel.clone()
-                } else {
-                    format!("{root_rel}/{rel}")
-                }
-            } else {
-                relative_file(base_cwd, &abs)
-            };
-            (abs, rel, display_rel)
-        })
-        .collect();
-    raw_target_files.sort_by(|a, b| cmp_utf16(&a.2, &b.2));
-
-    let rel_refs: Vec<&str> = raw_target_files
-        .iter()
-        .map(|(_, r, _)| r.as_str())
-        .collect();
     let spec_tris: Vec<Option<&[u32]>> = specs
         .iter()
         .map(|s| s.plan.required_trigrams.as_deref())
         .collect();
     let (indexed_mask, spec_masks) =
-        query_workspace_trigram_masks(search_root, &rel_refs, &spec_tris).await;
-    let target_files: Vec<FusedFileEntry> = raw_target_files
-        .into_iter()
-        .enumerate()
-        .filter_map(|(file_idx, (abs, rel, display_rel))| {
-            // Skip files pruned by EVERY spec in the fused batch without ever enqueueing them!
-            let any_spec_might_match = spec_masks.iter().any(|m| {
-                m.as_ref()
-                    .is_none_or(|mask| mask.get(file_idx).copied().unwrap_or(true))
-            });
-            if !any_spec_might_match {
-                return None;
-            }
-            let stamp = indexed_mask.get(file_idx).copied().flatten();
-            Some((file_idx, stamp, abs, rel, display_rel))
-        })
-        .collect();
+        query_workspace_trigram_masks(search_root, &walked.files, &spec_tris).await;
+    let target_files = scan_targets(
+        walked.files,
+        &spec_masks,
+        search_root,
+        base_cwd,
+        use_fast_prefix.then_some(&root_rel),
+    );
+    let indexed_mask = Arc::new(indexed_mask);
     let spec_masks_arc = Arc::new(spec_masks);
 
     let specs_arc = Arc::new(specs);
@@ -335,23 +296,22 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let global_stop = Arc::new(AtomicBool::new(false));
     let call_deadline = budget.call_deadline;
 
-    let chunks: Vec<Vec<FusedFileEntry>> = target_files.chunks(32).map(<[_]>::to_vec).collect();
+    let chunks = scan_batches(target_files, 32);
     let total_chunks = chunks.len();
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 8))
         .min(total_chunks.max(1));
 
     let mut join_set: JoinSet<FusedChunkOutput> = JoinSet::new();
-    let mut chunks_iter = chunks.into_iter().enumerate();
+    let mut chunks_iter = chunks.enumerate();
     let mut ready_chunks: BTreeMap<usize, (bool, FusedChunkHits)> = BTreeMap::new();
     let mut next_chunk_idx = 0usize;
     let postings_left = Arc::new(AtomicUsize::new(crate::utils::trigram::MAX_POSTINGS));
     let indexing = !indexed_mask.is_empty();
     let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
 
-    let spawn_chunk = |js: &mut JoinSet<FusedChunkOutput>,
-                       idx: usize,
-                       batch: Vec<FusedFileEntry>| {
+    let spawn_chunk = |js: &mut JoinSet<FusedChunkOutput>, idx: usize, batch: Vec<ScanTarget>| {
+        let stamps = Arc::clone(&indexed_mask);
         let specs_clone = Arc::clone(&specs_arc);
         let remaining = Arc::clone(&postings_left);
         let masks_clone = Arc::clone(&spec_masks_arc);
@@ -362,7 +322,9 @@ pub(crate) async fn run_fused_content_searches_in_process(
             let mut hits: FusedChunkHits = Vec::new();
             let mut chunk_trigrams: NewlyIndexedTrigrams = Vec::new();
             let mut wanted: Vec<usize> = Vec::with_capacity(specs_clone.len());
-            for (file_idx, stamp, abs, rel_from_root, display_rel) in batch {
+            for target in batch {
+                let file_idx = target.walk_index;
+                let stamp = stamps.get(file_idx).copied().flatten();
                 if stop_clone.load(Ordering::Relaxed) || active_clone.load(Ordering::Relaxed) == 0 {
                     break;
                 }
@@ -372,7 +334,8 @@ pub(crate) async fn run_fused_content_searches_in_process(
                 }
                 wanted.clear();
                 for (si, spec) in specs_clone.iter().enumerate() {
-                    if !spec.stop_flag.load(Ordering::Relaxed) && spec.matches_file(&rel_from_root)
+                    if !spec.stop_flag.load(Ordering::Relaxed)
+                        && spec.matches_file(&target.relative)
                     {
                         wanted.push(si);
                     }
@@ -381,8 +344,8 @@ pub(crate) async fn run_fused_content_searches_in_process(
                     continue;
                 }
                 let (buf, mask_valid) = match read_scannable_file_bytes(
-                    &abs,
-                    indexing.then_some(rel_from_root),
+                    &target.path,
+                    indexing.then_some(target.relative),
                     stamp,
                     &remaining,
                     &mut chunk_trigrams,
@@ -414,8 +377,8 @@ pub(crate) async fn run_fused_content_searches_in_process(
                         continue;
                     }
                     if let Some(scanned) = scan_file_bytes(
-                        &abs,
-                        display_rel.clone(),
+                        &target.path,
+                        target.display.clone(),
                         &buf,
                         &mut decoded_slot,
                         &spec.plan,

@@ -198,29 +198,23 @@ pub(super) fn ensure_plan<'a>(
     })
 }
 
-fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
-    if plan.needs_outline_cache_only {
-        match std::fs::metadata(&plan.abs_path) {
-            Ok(meta) => {
-                if !meta.is_file() {
-                    return Err((
-                        format!("Not a regular file: {}", plan.abs_path.display()),
-                        false,
-                    ));
-                }
-                let fp = fingerprint_from_meta(&meta);
-                if let Some(cached) = get_cached_outline(&plan.abs_path, fp) {
-                    return Ok(PreloadedFile::CachedOutline {
-                        line_count: cached.line_count,
-                        encoding: cached.encoding,
-                        symbols: cached.symbols,
-                    });
-                }
-            }
-            Err(err) => return Err(format_io_stat_error(&err, &plan.abs_path)),
-        }
+fn cached_outline(path: &Path) -> Result<Option<PreloadedFile>, (String, bool)> {
+    let meta = std::fs::metadata(path).map_err(|err| format_io_stat_error(&err, path))?;
+    if !meta.is_file() {
+        return Err((format!("Not a regular file: {}", path.display()), false));
     }
+    Ok(
+        get_cached_outline(path, fingerprint_from_meta(&meta)).map(|cached| {
+            PreloadedFile::CachedOutline {
+                line_count: cached.line_count,
+                encoding: cached.encoding,
+                symbols: cached.symbols,
+            }
+        }),
+    )
+}
 
+fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
     let stop_after = if plan.needs_full_lines || plan.needs_symbols {
         None
     } else {
@@ -267,10 +261,20 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
 }
 
 pub(super) fn preload_unique_files(
-    plans: Vec<FileLoadPlan>,
+    mut plans: Vec<FileLoadPlan>,
 ) -> HashMap<PathBuf, Result<PreloadedFile, (String, bool)>> {
+    let mut map = HashMap::with_capacity(plans.len());
+    // Keep cache hits off the worker pool. Mixed slice and symbol requests still need file data.
+    plans.retain(|plan| {
+        if plan.needs_outline_cache_only
+            && let Some(hit) = cached_outline(&plan.abs_path).transpose()
+        {
+            map.insert(plan.abs_path.clone(), hit);
+            return false;
+        }
+        true
+    });
     if plans.len() <= 1 {
-        let mut map = HashMap::with_capacity(plans.len());
         for plan in plans {
             let res = execute_file_load_plan(&plan);
             map.insert(plan.abs_path, res);
@@ -314,7 +318,6 @@ pub(super) fn preload_unique_files(
         }
     });
 
-    let mut map = HashMap::with_capacity(plans.len());
     for (idx, item) in results.into_iter().enumerate() {
         if let Some((path, res)) = item {
             map.insert(path, res);

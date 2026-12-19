@@ -43,6 +43,31 @@ This script:
 cargo test --test eval_suite --locked -- --nocapture
 ```
 
+## Compare the Rust server with INK-Q/agy-fast
+
+Use a trusted checkout of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) and its bundled `dist/mcp-server.mjs`.
+Record the commit of each checkout and the Node version. Build both Rust binaries with the same release profile.
+
+```sh
+cargo build --locked --release --bin agy-fast-mcp
+python3 scripts/bench_mcp.py --ink ../agy-fast \
+  --baseline ../baseline/target/release/agy-fast-mcp \
+  --candidate target/release/agy-fast-mcp --samples 60
+```
+
+Omit `--baseline` for a two-way comparison. Node runs only for the reference server.
+The script rotates server order on each round. It measures process startup through `initialize`,
+then the first search in each fresh process. The OS file cache stays warm.
+Separate long-lived processes run one untimed round, then changing one- and four-query
+searches, a slice, five Python outlines, an edit preview and two `echo` checks per round.
+Cache expiry and refresh costs remain in the samples.
+
+Each server uses a separate temporary home and the same generated workspace with 2,000 source
+files plus project fixtures and ignored noise. The comparison rejects missing expected results,
+different result text or a file written by the preview. It ignores slice revision tags and
+check durations. JSON includes median and nearest-rank p95 in milliseconds. A `p50Speedup`
+above 1 means the candidate was faster. These measurements cover MCP latency only.
+
 ## Running the Opt-In Live `agy` CLI Eval (Pillar 4)
 
 Requires an authenticated `agy` CLI session on `PATH`:
