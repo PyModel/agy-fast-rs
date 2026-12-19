@@ -4,6 +4,39 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/PyModel/agy-fast-rs/compare/v0.4.0...v0.5.0) (2026-12-19)
+
+
+### Features
+
+* Zap polyglot robustness, speed and safety pass ([c08e39d](https://github.com/PyModel/agy-fast-rs/commit/c08e39df098cd68955ad76d968563282afa734ac)) by @elkaix
+
+
+### Bug Fixes
+
+* address PR [#18](https://github.com/PyModel/agy-fast-rs/issues/18) review findings and Windows CI warnings ([3b43787](https://github.com/PyModel/agy-fast-rs/commit/3b43787f0d891e4f188eb3c3cd7fc75e9dfabab8)) by @ghosti95
+* **installer,outliners,tools:** close PR [#18](https://github.com/PyModel/agy-fast-rs/issues/18) P1/P2 review findings ([2fa242b](https://github.com/PyModel/agy-fast-rs/commit/2fa242be6289a578eaca94b3a564dc344dbbca0c)) by @elkaix
+* **outliners:** harden polyglot extraction across Rust, Go, TS, Python and C-like languages ([4b78430](https://github.com/PyModel/agy-fast-rs/commit/4b784303b25213386f486b0318b498eb85e101a2)) by @elkaix
+* **phase2:** secure doctor probes, updater, installer and benchmark paths ([634434a](https://github.com/PyModel/agy-fast-rs/commit/634434a86dba7300deab64ea9aa0f2e8ca7cfac0)) by @elkaix
+* resolve follow-up PR [#18](https://github.com/PyModel/agy-fast-rs/issues/18) review findings ([e52d07e](https://github.com/PyModel/agy-fast-rs/commit/e52d07eaf2a72021823a0a7721923946e7db119e)) by @ghosti95
+* satisfy Windows clippy in staging probe ([4821025](https://github.com/PyModel/agy-fast-rs/commit/4821025eaca494c1cc55a7bf8a959e89c031e01c)) by @ghosti95
+* **search,cache,doctor:** close 5 edge-case review findings on PR [#18](https://github.com/PyModel/agy-fast-rs/issues/18) ([a188864](https://github.com/PyModel/agy-fast-rs/commit/a188864ab84a154230a00e0cc7eded4bcda7c68b)) by @elkaix
+* **search:** compare canonical related target against ws.canon_cwd ([1bd9271](https://github.com/PyModel/agy-fast-rs/commit/1bd927197c9c64a0dc04573b844cdec0adaaa3eb)) by @elkaix
+* **tools:** make search, slices and edits deadline-, cap- and rollback-safe ([8a8c155](https://github.com/PyModel/agy-fast-rs/commit/8a8c155dff60145a25002e6bc1a002b980f57fee)) by @elkaix
+* **utils:** harden snapshot, ignore, cache, spill and output filtering ([4e09045](https://github.com/PyModel/agy-fast-rs/commit/4e090458fc1baacc583f1d14e16a86d954021d07)) by @elkaix
+
+
+### Performance Improvements
+
+* **runtime:** cut CLI/MCP cold start, framing and process-spawn overhead ([76599fd](https://github.com/PyModel/agy-fast-rs/commit/76599fdf3a38b062192d3bd4ce6e06f30bbbf146)) by @elkaix
+* **search,cli:** fuse multi-query batch_search walks/reads and add zero-Tokio sync CLI ([a021869](https://github.com/PyModel/agy-fast-rs/commit/a02186991bc1cfd541fcfd1d930e378d1ad61b2b)) by @elkaix
+
+
+### Documentation
+
+* **readme:** add latest release downloads and Homebrew tap badges ([2e41b15](https://github.com/PyModel/agy-fast-rs/commit/2e41b158976b4e9961a0ac0642b486f09d9bb7e1)) by @elkaix
+* **readme:** keep only CI, release downloads, and Antigravity badges ([0602f5a](https://github.com/PyModel/agy-fast-rs/commit/0602f5af0e143d47e75a7efcd889df3eb4b93aaa)) by @elkaix
+
 ## [0.4.0](https://github.com/PyModel/agy-fast-rs/compare/v0.3.0...v0.4.0) (2026-12-19)
 
 
