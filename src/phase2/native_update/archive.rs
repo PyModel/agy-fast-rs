@@ -268,7 +268,7 @@ fn win_sys32_bin(rel: &str) -> Option<String> {
             .or_else(|_| std::env::var("WINDIR"))
             .unwrap_or_else(|_| "C:\\Windows".into());
         let c = PathBuf::from(root).join("System32").join(rel);
-        return c.is_file().then(|| c.to_string_lossy().into_owned());
+        c.is_file().then(|| c.to_string_lossy().into_owned())
     }
     #[cfg(not(windows))]
     {
