@@ -148,6 +148,8 @@ pub struct BenchmarkMetrics {
     pub run_checks_full_mode_readonly_calls: u64,
     pub run_checks_single_command_calls: u64,
     pub mcp_spill_calls: u64,
+    #[serde(default)]
+    pub agy_spill_calls: u64,
     pub agy_truncated_calls: u64,
     pub agy_max_results_capped_calls: u64,
     pub agy_error_calls: u64,
@@ -488,6 +490,8 @@ pub(super) static HOST_SPILL_FIRST_LINE_RE: LazyLock<Option<Regex>> = LazyLock::
 pub(super) static HOST_SPILL_MULTILINE_HEAD_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:The (?:tool's |command's )?|Tool |Command )?output was truncated\b").ok()
 });
+pub(super) static AGY_SPILL_FOOTER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:^|\n)\.\.\.\s*\[Full output saved:").ok());
 pub(super) static AGY_BUDGET_TRUNCATED_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?:^|\n)\.\.\.\s*\[truncated:").ok());
 pub(super) static AGY_MAX_RESULTS_CAPPED_RE: LazyLock<Option<Regex>> =

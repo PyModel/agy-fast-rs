@@ -313,14 +313,12 @@ pub(super) fn resolve_embedded_default_hook_executable(target_dir: &Path) -> Opt
     {
         dirs.push(PathBuf::from(gemini_home).join("config/plugins/agy-fast"));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        dirs.push(PathBuf::from(home).join(".gemini/config/plugins/agy-fast"));
+    if let Some(home) = crate::utils::fs_utils::home_dir() {
+        dirs.push(home.join(".gemini/config/plugins/agy-fast"));
     }
     dirs.push(target_dir.join(".agents/plugins/agy-fast"));
     for dir in dirs {
-        let bin = dir.join("bin").join("agy-fast-mcp");
+        let bin = native_binary_path(&dir);
         if is_executable_file(&bin) && dir.join("plugin.json").is_file() {
             return Some(bin);
         }

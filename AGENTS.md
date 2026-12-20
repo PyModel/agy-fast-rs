@@ -13,6 +13,7 @@ Run the full gate before submitting any Rust or script change:
 Individual commands:
 - Format: `cargo fmt --all -- --check`
 - Lint: `cargo clippy --all-targets --all-features --locked -- -D warnings`
+- Windows cross-target Clippy & portability guardrails: `python3 scripts/check_windows_portability.py && ./scripts/check-windows-target.sh`
 - Advisories & licenses: `cargo deny --locked check`
 - Docs: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
 - Tests: `cargo test --locked`
@@ -36,5 +37,5 @@ Individual commands:
 - Rust 2024, MSRV `1.88.0`, `unsafe_code = "forbid"`.
 - Clippy `all` + `pedantic` warn (denied with `-D warnings`); `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, and `allow_attributes` are denied. Use `#[expect(lint, reason = "...")]` only when strictly required.
 - Reuse `crate::utils::fs_utils` helpers (`normalize_lexical`, `read_regular_file_nofollow_bounded`, `create_strict_dir_0700`, `verify_real_dir_owned`, `random_hex_bytes`, `HARDENED_GIT_CONFIG_ARGS`, `is_native_rust_plugin_install`) instead of duplicating filesystem or git-hardening logic.
-- All tests must run offline inside temporary directories.
+- All tests must run offline inside temporary directories. Any cross-platform test that sets `HOME` must also set `USERPROFILE`, and any Unix-only API, shell, or POSIX `file:///` URI must be gated with `#[cfg(unix)]` / `#[cfg(not(windows))]` (enforced by `scripts/check_windows_portability.py` and `scripts/check-windows-target.sh`).
 - Keep `AGENTS.md` canonical and `CLAUDE.md` as a single `@AGENTS.md` import.

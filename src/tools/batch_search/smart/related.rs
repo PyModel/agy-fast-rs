@@ -478,8 +478,11 @@ async fn resolve_related_target(
             if err.kind() == std::io::ErrorKind::NotFound {
                 let ta = raw_target.clone();
                 let c = raw_cwd.clone();
+                let call_stats = crate::utils::telemetry::current_call_stats();
                 let hint = tokio::task::spawn_blocking(move || {
-                    format_did_you_mean_suffix_sync(&ta, &c, false)
+                    crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+                        format_did_you_mean_suffix_sync(&ta, &c, false)
+                    })
                 })
                 .await
                 .unwrap_or_default();

@@ -139,15 +139,18 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let root_owned = search_root.to_path_buf();
     let cwd_owned = base_cwd.to_path_buf();
     let budget_owned = budget.clone();
+    let call_stats = crate::utils::telemetry::current_call_stats();
 
     let walked = match tokio::task::spawn_blocking(move || {
-        walk_cached_content_files_sync(
-            &root_owned,
-            &cwd_owned,
-            include_hidden,
-            walk_remaining_ms,
-            &budget_owned,
-        )
+        crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+            walk_cached_content_files_sync(
+                &root_owned,
+                &cwd_owned,
+                include_hidden,
+                walk_remaining_ms,
+                &budget_owned,
+            )
+        })
     })
     .await
     {

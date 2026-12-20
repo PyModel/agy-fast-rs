@@ -1,3 +1,25 @@
+# Telemetry, trace, spill, and Windows CI hardening
+
+Base: `main` (`d16c70f`). Branch: `fix/telemetry-and-trace-hardening`.
+
+## Acceptance Checklist
+
+- [x] `F1` (`src/utils/telemetry/redact.rs`): Strip `Closest match` snippet lines and `Example:` blocks before `classify_error`, prioritize `apply_edits` `hunk_miss` over body keywords, and append first `- ` failure bullet to `error_summary`.
+- [x] `F2` (`src/tools/batch_search/`, `src/tools/apply_edits/mod.rs`, `src/utils/workspace_cache.rs`, `src/utils/telemetry/mod.rs`): Propagate `CallStats` across `JoinSet` tasks, `tokio::spawn` rollback path, and `spawn_blocking` workers; record `FileIndex` hits/misses in `get_or_build_content_file_index_sync` and `Skeleton` hits/misses in `symbol.rs`.
+- [x] `F3` (`src/utils/telemetry/mod.rs`): Compute `raw_bytes = raw_recorded.max(emitted_bytes).max(spilled_bytes)` so spilled calls never double-count inline bytes.
+- [x] `F4` (`src/phase2/installer/agy_cli.rs`, `src/phase2/updater/remote.rs`): Pass `AGY_FAST_TELEMETRY=0` to live MCP and `session-start` smoke probes.
+- [x] `F5` (`src/utils/spill.rs`, `tests/wave0_utils_and_outliners.rs`): Honor `AGY_FAST_SPILL_DIR`, add `CARGO_MANIFEST_DIR` test-isolation guard to `is_spill_enabled`, align Windows `USERPROFILE` precedence in `resolve_default_spill_paths`, and fix `write_spill_file` `max_file_bytes` test argument.
+- [x] `F6` (`src/utils/telemetry/mod.rs`, `src/tools/apply_edits/mod.rs`, `src/phase2/telemetry/`): Record inline `verify_us` on `apply_edits` telemetry and evaluate `telemetry-slow-*` against net latency (`total_us - verify_us`).
+- [x] `F7` (`src/runtime/session_start.rs`): Detect `[snapshot capped]` and `[project capped]` (plus truncated update notices) in `wire_clamped`.
+- [x] `F8` (`src/phase2/benchmark/core/`): Track `agy-fast` private spill footers (`[Full output saved:`) separately via `agy_spill_calls` alongside host `mcp_spill_calls`.
+- [x] `O1` (`src/utils/host_compat.rs`, `rules/AGENTS.md`, `src/utils/rules_profile.rs`): Surface CLI 1.6+ `--cli` fallback compat guidance on `session-start` and tighten rules wording for lazy `call_mcp_tool` / disabled-MCP sessions.
+- [x] `O2` (`src/phase2/benchmark/core/analyze_helpers.rs`, `src/phase2/benchmark/suggest.rs`, `src/phase2/telemetry/decisions.rs`): Surface transcript `corrupted-host-args` diagnostics, avoid redundant `--edits-format string` recommendations, and prefer `--tool-loading eager` when lazy mode causes corruption without ACP risk.
+- [x] `O3` (`src/utils/snapshot.rs`, `src/utils/snapshot/layout.rs`, `src/utils/snapshot/manifests.rs`): Improve monorepo/Go/Rust priority dirs, ignore `target-*` build dirs, skip eval/bench subdirs in manifest scan, and extract `Cargo.toml` crate name.
+- [x] `W1`–`W3` (`scripts/check-windows-target.sh`, `scripts/check_windows_portability.py`, `scripts/test_windows_portability.py`, `scripts/check.sh`, `AGENTS.md`, `tests/`): Add automated Windows cross-Clippy and static Windows portability gate, and fix missing `USERPROFILE` env isolation in existing cross-platform tests.
+- [x] Verify with `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh`, `./evals/run_evals.sh`, and push branch to open PR with `verification-report` artifact.
+
+---
+
 # Compare MCP performance with INK-Q/agy-fast
 
 Base: v0.6.0 (`8dd107d`). Reference: INK-Q/agy-fast `572a694` (0.4.0).

@@ -508,6 +508,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     }
 
     let mut join_set: JoinSet<Vec<(usize, ExecutedQuerySection)>> = JoinSet::new();
+    let call_stats = crate::utils::telemetry::current_call_stats();
     for (search_root, mut group) in fused_related_groups {
         if group.len() < 2 {
             if let Some(pq) = group.pop() {
@@ -517,37 +518,41 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
         let cwd_clone = base_cwd.clone();
         let budget_clone = budget.clone();
-        join_set.spawn(async move {
-            let headers: HashMap<usize, String> = group
-                .iter()
-                .map(|pq| (pq.index, pq.header.clone()))
-                .collect();
-            let entries: Vec<(usize, String, String)> = group
-                .into_iter()
-                .map(|pq| (pq.index, pq.header, pq.query.pattern))
-                .collect();
-            run_related_queries_fused(entries, &cwd_clone, &search_root, &budget_clone)
-                .await
-                .into_iter()
-                .map(|(idx, res)| {
-                    let header = headers
-                        .get(&idx)
-                        .cloned()
-                        .unwrap_or_else(|| format!("## Query {}", idx + 1));
-                    let sec = match res {
-                        Ok(related) => ExecutedQuerySection {
-                            text: related.text,
-                            header,
-                            schema_error: false,
-                            custom_fit: related.custom_fit,
-                            content_result: None,
-                        },
-                        Err(msg) => runtime_err(header, &msg),
-                    };
-                    (idx, sec)
-                })
-                .collect()
-        });
+        let stats_clone = call_stats.clone();
+        join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
+            stats_clone,
+            async move {
+                let headers: HashMap<usize, String> = group
+                    .iter()
+                    .map(|pq| (pq.index, pq.header.clone()))
+                    .collect();
+                let entries: Vec<(usize, String, String)> = group
+                    .into_iter()
+                    .map(|pq| (pq.index, pq.header, pq.query.pattern))
+                    .collect();
+                run_related_queries_fused(entries, &cwd_clone, &search_root, &budget_clone)
+                    .await
+                    .into_iter()
+                    .map(|(idx, res)| {
+                        let header = headers
+                            .get(&idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("## Query {}", idx + 1));
+                        let sec = match res {
+                            Ok(related) => ExecutedQuerySection {
+                                text: related.text,
+                                header,
+                                schema_error: false,
+                                custom_fit: related.custom_fit,
+                                content_result: None,
+                            },
+                            Err(msg) => runtime_err(header, &msg),
+                        };
+                        (idx, sec)
+                    })
+                    .collect()
+            },
+        ));
     }
     for ((search_root, include_hidden), mut group) in fused_groups {
         if group.len() < 2 {
@@ -558,48 +563,56 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
         let cwd_clone = base_cwd.clone();
         let budget_clone = budget.clone();
-        join_set.spawn(async move {
-            let mut exec_queries = Vec::with_capacity(group.len());
-            let mut meta = Vec::with_capacity(group.len());
-            for pq in group {
-                let (exec_q, q_meta) = prepare_content_exec_query(&pq.query);
-                exec_queries.push(exec_q);
-                meta.push((pq, q_meta));
-            }
-            let raw_results = run_fused_content_searches_in_process(
-                &exec_queries,
-                &search_root,
-                &cwd_clone,
-                include_hidden,
-                &budget_clone,
-            )
-            .await;
-            let mut out = Vec::with_capacity(meta.len());
-            for ((pq, q_meta), res) in meta.into_iter().zip(raw_results) {
-                let idx = pq.index;
-                let sec = render_content_query_section(
-                    pq.header,
-                    &pq.query,
-                    &q_meta,
+        let stats_clone = call_stats.clone();
+        join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
+            stats_clone,
+            async move {
+                let mut exec_queries = Vec::with_capacity(group.len());
+                let mut meta = Vec::with_capacity(group.len());
+                for pq in group {
+                    let (exec_q, q_meta) = prepare_content_exec_query(&pq.query);
+                    exec_queries.push(exec_q);
+                    meta.push((pq, q_meta));
+                }
+                let raw_results = run_fused_content_searches_in_process(
+                    &exec_queries,
+                    &search_root,
                     &cwd_clone,
+                    include_hidden,
                     &budget_clone,
-                    res,
                 )
                 .await;
-                out.push((idx, sec));
-            }
-            out
-        });
+                let mut out = Vec::with_capacity(meta.len());
+                for ((pq, q_meta), res) in meta.into_iter().zip(raw_results) {
+                    let idx = pq.index;
+                    let sec = render_content_query_section(
+                        pq.header,
+                        &pq.query,
+                        &q_meta,
+                        &cwd_clone,
+                        &budget_clone,
+                        res,
+                    )
+                    .await;
+                    out.push((idx, sec));
+                }
+                out
+            },
+        ));
     }
 
     for pq in solo_queries {
         let idx = pq.index;
         let cwd_clone = base_cwd.clone();
         let budget_clone = budget.clone();
-        join_set.spawn(async move {
-            let sec = execute_parsed_query(pq, &cwd_clone, &budget_clone).await;
-            vec![(idx, sec)]
-        });
+        let stats_clone = call_stats.clone();
+        join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
+            stats_clone,
+            async move {
+                let sec = execute_parsed_query(pq, &cwd_clone, &budget_clone).await;
+                vec![(idx, sec)]
+            },
+        ));
     }
 
     let mut worker_errors: Vec<String> = Vec::new();

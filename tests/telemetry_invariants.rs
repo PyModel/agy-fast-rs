@@ -39,6 +39,7 @@ fn sample_event(tool: &str, ok: bool, error_code: Option<&str>, total_us: u64) -
         tool: tool.to_owned(),
         ws: "ws:0123456789ab".to_owned(),
         total_us,
+        verify_us: 0,
         batch_size: 1,
         round_trips_saved: 0,
         input_bytes: 120,
@@ -469,6 +470,7 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
         c.env("AGY_FAST_CACHE_DIR", &cache_str)
             .env("AGY_FAST_TELEMETRY", "1")
             .env("HOME", &home_str)
+            .env("USERPROFILE", &home_str)
             .current_dir(ws.path());
         c
     };
@@ -551,6 +553,7 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
         .env("AGY_FAST_CACHE_DIR", &cache_str)
         .env_remove("AGY_FAST_TELEMETRY")
         .env("HOME", ws.path())
+        .env("USERPROFILE", ws.path())
         .args(["config", "--telemetry", "off", "--json"])
         .output()?;
     assert!(
@@ -592,6 +595,7 @@ fn s1_cli_outline_records_exact_emitted_bytes_and_tokens_saved()
         .env("AGY_FAST_CACHE_DIR", cache.path())
         .env("AGY_FAST_TELEMETRY", "1")
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["--cli", "outline", "big.rs"])
         .output()?;
@@ -682,6 +686,7 @@ fn multiprocess_concurrent_ndjson_burst_and_rotation_zero_corrupt_lines()
             .env("AGY_FAST_CACHE_DIR", cache.path())
             .env("AGY_FAST_TELEMETRY", "1")
             .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
             .current_dir(ws.path())
             .args(["--cli", "outline", "demo.rs"])
             .stdout(std::process::Stdio::null())
@@ -750,6 +755,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("AGY_FAST_CACHE_DIR", cache.path())
         .env("AGY_FAST_TELEMETRY", "1")
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["--cli", "outline", "demo.rs"])
         .output()?;
@@ -760,6 +766,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("AGY_FAST_CACHE_DIR", cache.path())
         .env("AGY_FAST_TELEMETRY", "1")
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["doctor", "--json"])
         .output()?;
@@ -798,6 +805,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("AGY_FAST_CACHE_DIR", cache.path())
         .env("AGY_FAST_TELEMETRY", "0")
         .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["doctor", "--json"])
         .output()?;

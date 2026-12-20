@@ -92,49 +92,52 @@ pub(crate) async fn run_content_search_in_process(
         let cwd_owned = base_cwd.to_path_buf();
         let budget_owned = budget.clone();
         let gmf = Arc::clone(&filter_spec);
+        let call_stats = crate::utils::telemetry::current_call_stats();
 
         let walked: SharedWalkResult = tokio::task::spawn_blocking(move || {
-            let filter = move |rel_posix: &str| gmf.matches_rel(rel_posix, false);
-            if can_use_index_cache {
-                let mut res = walk_cached_content_files_sync(
-                    &root_owned,
-                    &cwd_owned,
-                    include_hidden,
-                    walk_remaining_ms,
-                    &budget_owned,
-                );
-                if !(res.truncated && has_narrowing_filter) {
-                    if !res.files.iter().all(|rel| filter(rel)) {
-                        let filtered: Vec<String> = res
-                            .files
-                            .iter()
-                            .filter(|rel| filter(rel))
-                            .cloned()
-                            .collect();
-                        res.files = Arc::from(filtered);
+            crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+                let filter = move |rel_posix: &str| gmf.matches_rel(rel_posix, false);
+                if can_use_index_cache {
+                    let mut res = walk_cached_content_files_sync(
+                        &root_owned,
+                        &cwd_owned,
+                        include_hidden,
+                        walk_remaining_ms,
+                        &budget_owned,
+                    );
+                    if !(res.truncated && has_narrowing_filter) {
+                        if !res.files.iter().all(|rel| filter(rel)) {
+                            let filtered: Vec<String> = res
+                                .files
+                                .iter()
+                                .filter(|rel| filter(rel))
+                                .cloned()
+                                .collect();
+                            res.files = Arc::from(filtered);
+                        }
+                        return res;
                     }
-                    return res;
                 }
-            }
-            walk_files_sync(
-                &root_owned,
-                &WalkOptions {
-                    max_files: 8000,
-                    include_hidden,
-                    ignore_dirs: ignore_dirs.as_ref(),
-                    file_filter: Some(&filter),
-                    file_filter_overrides_ignore: has_positive_glob,
-                    require_git_for_gitignore: true,
-                    timeout_ms: Some(walk_remaining_ms),
-                    max_dirs: Some(budget_owned.walk_max_dirs),
-                    dir_cache: budget_owned.dir_cache.as_deref(),
-                    respect_gitignore: true,
-                    ignore_cache: budget_owned.ignore_cache.as_deref(),
-                    ignore_boundary_root: Some(&cwd_owned),
-                    ..WalkOptions::default()
-                },
-            )
-            .into()
+                walk_files_sync(
+                    &root_owned,
+                    &WalkOptions {
+                        max_files: 8000,
+                        include_hidden,
+                        ignore_dirs: ignore_dirs.as_ref(),
+                        file_filter: Some(&filter),
+                        file_filter_overrides_ignore: has_positive_glob,
+                        require_git_for_gitignore: true,
+                        timeout_ms: Some(walk_remaining_ms),
+                        max_dirs: Some(budget_owned.walk_max_dirs),
+                        dir_cache: budget_owned.dir_cache.as_deref(),
+                        respect_gitignore: true,
+                        ignore_cache: budget_owned.ignore_cache.as_deref(),
+                        ignore_boundary_root: Some(&cwd_owned),
+                        ..WalkOptions::default()
+                    },
+                )
+                .into()
+            })
         })
         .await
         .map_err(|e| format!("content walk task failed: {e}"))?;

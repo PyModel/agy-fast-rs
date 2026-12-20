@@ -541,10 +541,14 @@ pub(crate) fn run_mcp_smoke_check(
 ) -> bool {
     let mut clean_env = env.clone();
     if cfg!(windows) {
-        clean_env.retain(|k, _| !k.eq_ignore_ascii_case("AGY_FAST_TOOLS"));
+        clean_env.retain(|k, _| {
+            !k.eq_ignore_ascii_case("AGY_FAST_TOOLS")
+                && !k.eq_ignore_ascii_case("AGY_FAST_TELEMETRY")
+        });
     } else {
         clean_env.remove("AGY_FAST_TOOLS");
     }
+    clean_env.insert(String::from("AGY_FAST_TELEMETRY"), String::from("0"));
 
     let mut cmd = if is_native_binary {
         Command::new(target_path)

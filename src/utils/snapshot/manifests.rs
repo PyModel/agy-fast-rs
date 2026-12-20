@@ -273,22 +273,44 @@ fn has_pyproject_tool(raw: &str, tool: &str) -> bool {
     })
 }
 
-fn cargo_manifest_declares_workspace(raw: &str) -> bool {
+fn cargo_manifest_meta(raw: &str) -> (Option<String>, bool) {
+    let mut section = "";
+    let mut pkg_name: Option<String> = None;
+    let mut is_ws = false;
     for line in raw.lines() {
         let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
         if let Some(rest) = t.strip_prefix('[') {
-            let header = if rest.starts_with('[') {
-                // Array-of-tables headers are never the `[workspace]` table.
+            section = if rest.starts_with('[') {
                 ""
             } else {
                 rest.split(']').next().unwrap_or("").trim()
             };
-            if header == "workspace" {
-                return true;
+            if section == "workspace" {
+                is_ws = true;
+            }
+            continue;
+        }
+        if section == "package"
+            && pkg_name.is_none()
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim() == "name"
+        {
+            let val = v.split('#').next().unwrap_or("").trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = unquoted {
+                pkg_name = Some(name.to_owned());
             }
         }
     }
-    false
+    (pkg_name, is_ws)
 }
 
 pub(super) async fn detect_manifests_in_dir(
@@ -476,12 +498,14 @@ pub(super) async fn detect_manifests_in_dir(
         )
         .await
     {
-        let is_ws = cargo_manifest_declares_workspace(&raw);
-        if is_ws {
-            hints.push(format!("{prefix}Cargo.toml (workspace)"));
-        } else {
-            hints.push(format!("{prefix}Cargo.toml"));
-        }
+        let (pkg_name, is_ws) = cargo_manifest_meta(&raw);
+        let hint = match (pkg_name.as_deref(), is_ws) {
+            (Some(name), true) => format!("{prefix}Cargo.toml ({name}, workspace)"),
+            (None, true) => format!("{prefix}Cargo.toml (workspace)"),
+            (Some(name), false) => format!("{prefix}Cargo.toml ({name})"),
+            (None, false) => format!("{prefix}Cargo.toml"),
+        };
+        hints.push(hint);
     }
 
     if prefix.is_empty() {

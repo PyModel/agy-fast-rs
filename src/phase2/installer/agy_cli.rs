@@ -499,6 +499,7 @@ pub(crate) fn verify_mcp_binary_live(
 ) -> Result<McpSmokeResult, String> {
     let mut child = Command::new(executable)
         .args(args)
+        .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_TOOLS")
         .env_remove("AGY_FAST_INVOKED_AS")
         .stdin(Stdio::piped())
@@ -701,6 +702,7 @@ pub(crate) fn verify_session_start_hook_live(
         .env("AGY_PLUGIN_ROOT", plugin_dir)
         .env("AGY_FAST_AUTO_UPDATE", "off")
         .env("AGY_FAST_SWARM_RULES", "off")
+        .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_INVOKED_AS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

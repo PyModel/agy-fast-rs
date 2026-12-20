@@ -77,14 +77,18 @@ struct ResolvedSpillPaths {
     cache_dir: PathBuf,
     spill_dir: PathBuf,
     strict_dirs: Vec<PathBuf>,
+    custom_spill_dir: bool,
 }
 
 fn resolve_default_spill_paths(
     env: Option<&HashMap<String, String>>,
 ) -> Option<ResolvedSpillPaths> {
-    let home_str = env_get(env, "HOME")
-        .or_else(|| env_get(env, "USERPROFILE"))
-        .or_else(|| home_dir().map(|p| p.to_string_lossy().into_owned()))?;
+    let home_str = if cfg!(windows) {
+        env_get(env, "USERPROFILE").or_else(|| env_get(env, "HOME"))
+    } else {
+        env_get(env, "HOME").or_else(|| env_get(env, "USERPROFILE"))
+    }
+    .or_else(|| home_dir().map(|p| p.to_string_lossy().into_owned()))?;
     let trimmed = home_str.trim();
     if trimmed.is_empty() || has_unsafe_control_chars(trimmed) {
         return None;
@@ -97,15 +101,35 @@ fn resolve_default_spill_paths(
         strict_dirs: vec![cache_parent, cache_dir.clone(), spill_dir.clone()],
         cache_dir,
         spill_dir,
+        custom_spill_dir: false,
     })
 }
 
 fn resolve_spill_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedSpillPaths> {
+    if let Some(raw) = env_get(env, "AGY_FAST_SPILL_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if has_unsafe_control_chars(trimmed) {
+                return None;
+            }
+            let spill_dir = resolve_path(trimmed, None);
+            let cache_dir = spill_dir
+                .parent()
+                .map_or_else(|| spill_dir.clone(), Path::to_path_buf);
+            return Some(ResolvedSpillPaths {
+                cache_dir,
+                strict_dirs: vec![spill_dir.clone()],
+                spill_dir,
+                custom_spill_dir: true,
+            });
+        }
+    }
     let resolved = resolve_agy_fast_cache_dir(env, Some("spills"), true)?;
     Some(ResolvedSpillPaths {
         cache_dir: resolved.cache_dir,
         spill_dir: resolved.target_dir,
         strict_dirs: resolved.strict_dirs,
+        custom_spill_dir: false,
     })
 }
 
@@ -148,8 +172,23 @@ pub fn is_spill_enabled(env: Option<&HashMap<String, String>>) -> bool {
             return !matches!(norm.as_str(), "0" | "off" | "false" | "no");
         }
     }
+    let has_custom_spill_dir =
+        env_get(env, "AGY_FAST_SPILL_DIR").is_some_and(|v| !v.trim().is_empty());
+    let has_custom_cache = env_get(env, "AGY_FAST_CACHE_DIR").is_some_and(|v| !v.trim().is_empty());
+    let has_gemini_home = env_get(env, "GEMINI_HOME").is_some_and(|v| !v.trim().is_empty());
+    // Under `cargo test`, default spill to off unless an explicit spill/cache/GEMINI_HOME
+    // override is supplied so tests never pollute `~/.gemini/cache/agy-fast/spills`.
+    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+        && !has_custom_spill_dir
+        && !has_custom_cache
+        && !has_gemini_home
+    {
+        return false;
+    }
     let paths = resolve_spill_paths(env);
-    if let Some(ref p) = paths {
+    if let Some(ref p) = paths
+        && !p.custom_spill_dir
+    {
         let parent_strict = p
             .strict_dirs
             .get(..p.strict_dirs.len().saturating_sub(1))
@@ -158,9 +197,8 @@ pub fn is_spill_enabled(env: Option<&HashMap<String, String>>) -> bool {
             return flag;
         }
     }
-    let has_custom_cache = env_get(env, "AGY_FAST_CACHE_DIR").is_some_and(|v| !v.trim().is_empty());
-    let has_gemini_home = env_get(env, "GEMINI_HOME").is_some_and(|v| !v.trim().is_empty());
-    if !has_custom_cache
+    if !has_custom_spill_dir
+        && !has_custom_cache
         && has_gemini_home
         && let Some(default_paths) = resolve_default_spill_paths(env)
         && paths
@@ -274,9 +312,7 @@ fn build_spill_filename(tool: SpillToolName, ts_ms: u64, rand_hex: &str) -> Stri
 
 fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
     let real_spill = create_strict_dir_0700(&paths.spill_dir, &paths.strict_dirs)?;
-    if real_spill.file_name() != Some(std::ffi::OsStr::new("spills"))
-        || !verify_real_dir_owned(&real_spill)
-    {
+    if !verify_real_dir_owned(&real_spill) {
         return None;
     }
     for d in &paths.strict_dirs {
@@ -284,9 +320,15 @@ fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
             return None;
         }
     }
-    let real_cache = std::fs::canonicalize(&paths.cache_dir).ok()?;
-    if !verify_real_dir_owned(&real_cache) || real_spill.parent() != Some(real_cache.as_path()) {
-        return None;
+    if !paths.custom_spill_dir {
+        if real_spill.file_name() != Some(std::ffi::OsStr::new("spills")) {
+            return None;
+        }
+        let real_cache = std::fs::canonicalize(&paths.cache_dir).ok()?;
+        if !verify_real_dir_owned(&real_cache) || real_spill.parent() != Some(real_cache.as_path())
+        {
+            return None;
+        }
     }
     Some(real_spill)
 }

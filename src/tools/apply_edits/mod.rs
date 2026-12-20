@@ -683,7 +683,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 env: Some(verify_env),
                 cancel: None,
             };
+            let verify_started = std::time::Instant::now();
             let res = run_shell_command_async(&verify_spec.command, &exec_opts).await;
+            crate::utils::telemetry::record_verify_us(
+                u64::try_from(verify_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
             let raw_verify_total = applied_full
                 .len()
                 .saturating_add(res.stdout.len())
@@ -946,12 +950,15 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
     if rollback && !dry_run {
-        tokio::spawn(operation)
-            .await
-            .unwrap_or_else(|err| McpToolResult {
-                text: format!("Edit interrupted; inspect files before retrying: {err}"),
-                is_error: true,
-            })
+        let call_stats = crate::utils::telemetry::current_call_stats();
+        tokio::spawn(crate::utils::telemetry::scope_optional_call_stats(
+            call_stats, operation,
+        ))
+        .await
+        .unwrap_or_else(|err| McpToolResult {
+            text: format!("Edit interrupted; inspect files before retrying: {err}"),
+            is_error: true,
+        })
     } else {
         operation.await
     }
