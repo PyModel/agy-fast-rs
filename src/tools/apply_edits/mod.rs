@@ -640,6 +640,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             format!("Applied edits to {} file(s):", plans.len())
         };
         let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
+        crate::utils::telemetry::record_raw_bytes_at_least(
+            u64::try_from(applied_full.len()).unwrap_or(u64::MAX),
+        );
 
         // Phase 3: optional inline verify
         if !dry_run && let Some(ref verify_spec) = validated_verify {
@@ -681,6 +684,13 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 cancel: None,
             };
             let res = run_shell_command_async(&verify_spec.command, &exec_opts).await;
+            let raw_verify_total = applied_full
+                .len()
+                .saturating_add(res.stdout.len())
+                .saturating_add(res.stderr.len());
+            crate::utils::telemetry::record_raw_bytes_at_least(
+                u64::try_from(raw_verify_total).unwrap_or(u64::MAX),
+            );
 
             let status = if res.timed_out {
                 "TIMEOUT".to_string()

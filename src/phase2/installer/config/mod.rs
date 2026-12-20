@@ -27,7 +27,8 @@ use super::{
     read_file_nofollow_bounded_string, to_compare_path,
 };
 use crate::utils::fs_utils::{
-    expand_home, normalize_lexical, read_regular_file_nofollow_bounded, resolve_path,
+    expand_home, normalize_lexical, read_regular_file_nofollow_bounded, resolve_agy_fast_cache_dir,
+    resolve_path,
 };
 
 static CONFIG_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -167,44 +168,14 @@ pub(crate) fn get_updater_state_path(target_dir: Option<&Path>) -> PathBuf {
 
 #[must_use]
 pub fn resolve_spill_cache_paths() -> Option<SpillCachePaths> {
-    if let Some(custom) = env_trimmed("AGY_FAST_CACHE_DIR") {
-        if has_control_chars(&custom) {
-            return None;
-        }
-        let cache_dir = resolve_path(&custom, None);
-        let spill_dir = cache_dir.join("spills");
-        return Some(SpillCachePaths {
-            strict_dirs: vec![cache_dir.clone(), spill_dir.clone()],
-            cache_dir,
-            spill_dir,
-        });
-    }
-    if let Some(gemini_home) = env_trimmed("GEMINI_HOME") {
-        if has_control_chars(&gemini_home) {
-            return None;
-        }
-        let base = resolve_path(&gemini_home, None);
-        let cache_parent = base.join("cache");
-        let cache_dir = cache_parent.join(PLUGIN_NAME);
-        let spill_dir = cache_dir.join("spills");
-        return Some(SpillCachePaths {
-            strict_dirs: vec![base, cache_parent, cache_dir.clone(), spill_dir.clone()],
-            cache_dir,
-            spill_dir,
-        });
-    }
-    let home = get_home_dir().to_string_lossy().trim().to_string();
-    if home.is_empty() || has_control_chars(&home) {
-        return None;
-    }
-    let base = resolve_path(&home, None).join(".gemini");
-    let cache_parent = base.join("cache");
-    let cache_dir = cache_parent.join(PLUGIN_NAME);
-    let spill_dir = cache_dir.join("spills");
+    let resolved = resolve_agy_fast_cache_dir::<std::collections::hash_map::RandomState>(
+        None,
+        Some("spills"),
+    )?;
     Some(SpillCachePaths {
-        strict_dirs: vec![cache_parent, cache_dir.clone(), spill_dir.clone()],
-        cache_dir,
-        spill_dir,
+        cache_dir: resolved.cache_dir,
+        spill_dir: resolved.target_dir,
+        strict_dirs: resolved.strict_dirs,
     })
 }
 

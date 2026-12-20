@@ -545,6 +545,7 @@ pub(crate) struct DoctorTextContext<'a> {
     pub hook_node_missing: &'a str,
     pub spill_cache: &'a Value,
     pub swarm_rules: &'a Value,
+    pub telemetry: &'a Value,
     pub eff_auto: &'a str,
     pub eff_channel: &'a str,
     pub check_interval_display: &'a str,
@@ -757,6 +758,44 @@ pub(crate) fn print_doctor_text_report(ctx: &DoctorTextContext<'_>) {
         "  - Swarm rules : {} ({sr_detail}){swarm_env_tag}",
         if swarm_enabled { "on" } else { "off" }
     );
+    let tel_enabled = ctx
+        .telemetry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if tel_enabled {
+        let calls = ctx
+            .telemetry
+            .get("calls")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let errs = ctx
+            .telemetry
+            .get("recentErrors")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let bytes = ctx
+            .telemetry
+            .get("storageBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let dropped = ctx
+            .telemetry
+            .get("droppedEvents")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let drop_note = if dropped > 0 {
+            format!(", {dropped} dropped")
+        } else {
+            String::new()
+        };
+        println!(
+            "  - Telemetry   : on (24h: {calls} calls, {errs} errors{drop_note}, {})",
+            format_byte_size(bytes)
+        );
+    } else {
+        println!("  - Telemetry   : off (disabled)");
+    }
     println!(
         "  - Auto-update : {} (interval: {}h, channel: {})",
         ctx.eff_auto, ctx.check_interval_display, ctx.eff_channel

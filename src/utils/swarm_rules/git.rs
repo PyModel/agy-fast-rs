@@ -1,0 +1,301 @@
+use std::collections::HashSet;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use tempfile::Builder as TempFileBuilder;
+
+use crate::utils::exec_utils::{ExecOptions, exec_binary_async, with_non_interactive_git_env};
+use crate::utils::fs_utils::{
+    HARDENED_GIT_CONFIG_ARGS, read_regular_file_nofollow_bounded, resolve_path,
+};
+use crate::utils::session_workspace::canonicalize_dir_sync;
+
+use super::{
+    ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
+    SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
+    find_marked_span, has_unsafe_control_chars, is_invalid_optional_entry, is_real_dir,
+    is_valid_git_head, upsert_marked_block,
+};
+
+pub(super) struct GitRepoInfo {
+    pub(super) repo_root: PathBuf,
+    pub(super) git_common_dir: PathBuf,
+}
+
+pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
+    // Avoid re-parsing an already-canonical path through string-based resolution, which
+    // trims trailing whitespace from valid directory names and loses the repository.
+    let mut current = if workspace_dir.is_absolute() {
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf())
+    } else {
+        canonicalize_dir_sync(workspace_dir)
+    };
+    for _ in 0..32 {
+        let dot_git = current.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                let gd = if meta.is_dir() {
+                    dot_git
+                } else if meta.is_file() {
+                    let bytes = read_regular_file_nofollow_bounded(
+                        &dot_git,
+                        SWARM_RULES_GIT_META_MAX_BYTES,
+                        false,
+                    )
+                    .ok()?;
+                    let raw = std::str::from_utf8(&bytes).ok()?;
+                    let caps = GITDIR_RE.as_ref().and_then(|r| r.captures(raw.trim()))?;
+                    let target = caps.get(1)?.as_str().trim();
+                    if target.is_empty() || has_unsafe_control_chars(target) {
+                        return None;
+                    }
+                    resolve_path(target, Some(&current))
+                } else {
+                    return None;
+                };
+                if !is_real_dir(&gd) || !is_valid_git_head(&gd) {
+                    return None;
+                }
+                let mut common = gd.clone();
+                let commondir_path = gd.join("commondir");
+                match std::fs::symlink_metadata(&commondir_path) {
+                    Ok(cm) => {
+                        if cm.file_type().is_symlink() || !cm.is_file() {
+                            return None;
+                        }
+                        let bytes = read_regular_file_nofollow_bounded(
+                            &commondir_path,
+                            SWARM_RULES_GIT_META_MAX_BYTES,
+                            false,
+                        )
+                        .ok()?;
+                        let common_raw = std::str::from_utf8(&bytes).ok()?;
+                        let t = common_raw.trim();
+                        if has_unsafe_control_chars(t) {
+                            return None;
+                        }
+                        if !t.is_empty() {
+                            common = resolve_path(t, Some(&gd));
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+                if common != gd && (!is_real_dir(&common) || !is_valid_git_head(&common)) {
+                    return None;
+                }
+                let info_dir = common.join("info");
+                if is_invalid_optional_entry(&info_dir, true) {
+                    return None;
+                }
+                if is_real_dir(&info_dir)
+                    && is_invalid_optional_entry(&info_dir.join("exclude"), false)
+                {
+                    return None;
+                }
+                return Some(GitRepoInfo {
+                    repo_root: current,
+                    git_common_dir: common,
+                });
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    None
+}
+
+pub(super) async fn resolve_git_repo_info(workspace_dir: &Path) -> Option<GitRepoInfo> {
+    let ws = workspace_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || resolve_git_repo_info_sync(&ws))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrackedState {
+    Tracked,
+    Untracked,
+    Unknown,
+}
+
+pub(super) async fn is_git_tracked_file(repo_root: &Path, rel_posix: &str) -> TrackedState {
+    let opts = ExecOptions {
+        cwd: Some(repo_root.to_path_buf()),
+        timeout_ms: Some(GIT_CHECK_TIMEOUT_MS),
+        max_output_bytes: Some(4096),
+        env: Some(with_non_interactive_git_env(None)),
+        cancel: None,
+    };
+    let mut args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
+        .iter()
+        .map(|&s| s.to_owned())
+        .collect();
+    args.extend([
+        "-C".to_owned(),
+        repo_root.to_string_lossy().into_owned(),
+        "ls-files".to_owned(),
+        "--error-unmatch".to_owned(),
+        "--".to_owned(),
+        rel_posix.to_owned(),
+    ]);
+    let res = exec_binary_async("git", &args, &opts).await;
+    if res.error.is_none() && !res.timed_out {
+        if res.exit_code == Some(0) {
+            return TrackedState::Tracked;
+        }
+        if res.exit_code == Some(1) {
+            return TrackedState::Untracked;
+        }
+    }
+    TrackedState::Unknown
+}
+
+pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std::io::Result<()> {
+    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let base = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let existing_perms = std::fs::symlink_metadata(file_path)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .map(|meta| meta.permissions());
+    let mut tmp = TempFileBuilder::new()
+        .prefix(&format!(".{base}."))
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(content.as_bytes())?;
+    if let Some(perms) = existing_perms {
+        let _ = tmp.as_file().set_permissions(perms);
+    }
+    tmp.persist(file_path).map(|_| ()).map_err(|e| e.error)
+}
+
+fn ensure_git_info_exclude_entry_sync(
+    git_common_dir: &Path,
+    rel_posix_path: &str,
+) -> Option<ExcludeEntryResult> {
+    if has_unsafe_control_chars(rel_posix_path) {
+        return None;
+    }
+    if !is_real_dir(git_common_dir) {
+        return None;
+    }
+    let entry = format!("/{}", rel_posix_path.trim_start_matches('/'));
+    let info_dir = git_common_dir.join("info");
+    let exclude_path = info_dir.join("exclude");
+
+    match std::fs::symlink_metadata(&info_dir) {
+        Ok(info_meta) => {
+            if info_meta.file_type().is_symlink() || !info_meta.is_dir() {
+                return None;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match std::fs::create_dir(&info_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            if !is_real_dir(&info_dir) {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+
+    let existing = match std::fs::symlink_metadata(&exclude_path) {
+        Ok(ex_meta) => {
+            if ex_meta.file_type().is_symlink() || !ex_meta.is_file() {
+                return None;
+            }
+            let bytes = read_regular_file_nofollow_bounded(
+                &exclude_path,
+                SWARM_RULES_TARGET_MAX_BYTES,
+                false,
+            )
+            .ok()?;
+            Some(String::from_utf8(bytes).ok()?)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+
+    if let Some(ref text) = existing {
+        let lines: HashSet<&str> = text.lines().map(str::trim).collect();
+        if lines.contains(entry.as_str()) {
+            return Some(ExcludeEntryResult {
+                exclude_path,
+                entry,
+                added: false,
+            });
+        }
+    }
+
+    let mut managed: Vec<String> = Vec::new();
+    if let Some(ref text) = existing
+        && let Some((start, end)) =
+            find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END)
+    {
+        let body = text
+            .get(start + SWARM_RULES_EXCLUDE_START.len()..end - SWARM_RULES_EXCLUDE_END.len())
+            .unwrap_or("");
+        managed = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if !managed.contains(&entry) {
+        managed.push(entry.clone());
+    }
+    let mut block_lines = Vec::with_capacity(managed.len() + 2);
+    block_lines.push(SWARM_RULES_EXCLUDE_START.to_owned());
+    block_lines.extend(managed);
+    block_lines.push(SWARM_RULES_EXCLUDE_END.to_owned());
+    let block = block_lines.join("\n");
+
+    let upserted = upsert_marked_block(
+        existing.as_deref(),
+        &block,
+        SWARM_RULES_EXCLUDE_START,
+        SWARM_RULES_EXCLUDE_END,
+    );
+    if upserted.changed {
+        if !is_real_dir(&info_dir) || is_invalid_optional_entry(&exclude_path, false) {
+            return None;
+        }
+        write_file_atomically_sync(&exclude_path, &upserted.content).ok()?;
+    }
+    Some(ExcludeEntryResult {
+        exclude_path,
+        entry,
+        added: true,
+    })
+}
+
+/// Ensures `rel_posix_path` is listed inside `<git_common_dir>/info/exclude`.
+pub async fn ensure_git_info_exclude_entry(
+    git_common_dir: &Path,
+    rel_posix_path: &str,
+) -> Option<ExcludeEntryResult> {
+    let common = git_common_dir.to_path_buf();
+    let rel = rel_posix_path.to_owned();
+    tokio::task::spawn_blocking(move || ensure_git_info_exclude_entry_sync(&common, &rel))
+        .await
+        .ok()
+        .flatten()
+}

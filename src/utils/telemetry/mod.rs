@@ -152,6 +152,7 @@ const fn default_batch_size() -> u32 {
 #[derive(Debug, Default)]
 pub struct CallStats {
     pub raw_bytes: AtomicU64,
+    pub emitted_bytes: AtomicU64,
     pub spilled_bytes: AtomicU64,
     pub file_index_hits: AtomicU32,
     pub file_index_misses: AtomicU32,
@@ -219,6 +220,25 @@ pub fn record_raw_bytes(bytes: u64) {
         && let Some(stats) = current_call_stats()
     {
         stats.raw_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Record a pre-truncation total raw byte floor without double-counting nested helpers.
+#[inline]
+pub fn record_raw_bytes_at_least(bytes: u64) {
+    if bytes > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.raw_bytes.fetch_max(bytes, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_emitted_bytes(bytes: u64) {
+    if bytes > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.emitted_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -393,6 +413,7 @@ pub fn build_event(
     stats: &CallStats,
 ) -> TelemetryEvent {
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
+    let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
     let raw_bytes = raw_recorded.max(emitted_bytes.saturating_add(spilled_bytes));
     let tokens_in = estimate_tokens_from_bytes(input_bytes);

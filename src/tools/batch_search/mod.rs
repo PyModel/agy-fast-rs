@@ -642,6 +642,9 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     let joined = raw_sections.join(separator);
     let joined_chars = utf16_len(&joined);
     let joined_bytes = joined.len();
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(joined_bytes).unwrap_or(u64::MAX),
+    );
     let sep_count = raw_sections.len().saturating_sub(1);
     let sep_chars = separator.len() * sep_count;
     let sep_bytes = separator.len() * sep_count;

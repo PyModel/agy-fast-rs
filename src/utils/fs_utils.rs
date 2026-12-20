@@ -8,8 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::utils::utf16::utf16_len;
 use encoding_rs::GB18030;
 
+mod cache_paths;
 mod strict_dir;
 mod walk;
+pub(crate) use cache_paths::{resolve_agy_fast_cache_dir, resolve_gemini_base_dir};
 pub(crate) use strict_dir::create_strict_dir_0700;
 pub use walk::{
     DirCache, DirUnignoreFn, WalkDirEntry, WalkOptions, WalkResult, glob_to_regex, walk_files_sync,

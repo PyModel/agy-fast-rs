@@ -1,0 +1,332 @@
+use crate::utils::output_filter::{
+    FormatCompactCommandOutputParams, format_exit_failure_label, normalize_terminal_output,
+    prepare_compact_command_output, render_prepared_compact_command_output,
+};
+use crate::utils::utf16::utf16_len;
+
+use super::helpers::{cap_cmd_display, flatten_one_line_cmd, sanitize_one_line_cmd};
+use super::{
+    CheckRunOutcome, CompactFailEntry, CompactPassEntry, FullPreparedEntry, MAX_CMD_ECHO_BYTES,
+    MAX_CMD_ECHO_CHARS,
+};
+
+pub(super) struct PreparedCheckRender {
+    pub(super) is_full_mode: bool,
+    pub(super) summary_header: String,
+    pub(super) failed_count: usize,
+    pub(super) not_run_count: usize,
+    pub(super) full_prepared: Option<Vec<FullPreparedEntry>>,
+    pub(super) has_passing_output_in_full_mode: bool,
+    pub(super) clean_usage_tip: Option<&'static str>,
+    pub(super) compact_pass_prepared: Vec<CompactPassEntry>,
+    pub(super) compact_fail_prepared: Vec<CompactFailEntry>,
+}
+
+pub(super) fn prepare_check_render(
+    outcomes: &[CheckRunOutcome],
+    is_full_mode: bool,
+    max_chars: usize,
+    wall_ms: u64,
+    safe_budget_ms: u64,
+) -> PreparedCheckRender {
+    let passed_count = outcomes.iter().filter(|o| o.passed).count();
+    let skipped_count = outcomes.iter().filter(|o| o.skipped_by_fail_fast).count();
+    let cancelled_count = outcomes.iter().filter(|o| o.cancelled_by_fail_fast).count();
+    let not_run_count = outcomes
+        .iter()
+        .filter(|o| o.result.is_none() && !o.skipped_by_fail_fast)
+        .count();
+    let failed_count = outcomes
+        .len()
+        .saturating_sub(passed_count + skipped_count + cancelled_count + not_run_count);
+
+    let mut counts = vec![format!("{passed_count}/{} passed", outcomes.len())];
+    if failed_count > 0 {
+        counts.push(format!("{failed_count} failed"));
+    }
+    if cancelled_count > 0 && skipped_count > 0 {
+        counts.push(format!(
+            "{cancelled_count} cancelled, {skipped_count} skipped (failFast)"
+        ));
+    } else if cancelled_count > 0 {
+        counts.push(format!("{cancelled_count} cancelled (failFast)"));
+    } else if skipped_count > 0 {
+        counts.push(format!("{skipped_count} skipped (failFast)"));
+    }
+    if not_run_count > 0 {
+        let budget_sec = (safe_budget_ms + 500) / 1000;
+        counts.push(format!(
+            "{not_run_count} not run (call time budget of {budget_sec}s used up; run them in another call)"
+        ));
+    }
+    let summary_header = format!("Checks: {} (wall: {wall_ms}ms)", counts.join(", "));
+
+    let raw_total_output_bytes: usize = outcomes
+        .iter()
+        .map(|o| {
+            o.result
+                .as_ref()
+                .map_or(0, |r| r.stdout.len() + r.stderr.len())
+        })
+        .sum();
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
+    );
+
+    let all_passed_cleanly = !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .all(|o| o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast);
+
+    let full_prepared = is_full_mode.then(|| build_full_prepared(outcomes));
+
+    let has_passing_output_in_full_mode = is_full_mode
+        && full_prepared.as_ref().is_some_and(|entries| {
+            entries.iter().enumerate().any(|(idx, entry)| {
+                outcomes.get(idx).is_some_and(|o| o.passed)
+                    && matches!(
+                        entry,
+                        FullPreparedEntry::Completed { raw_body, .. } if raw_body != "(no output)"
+                    )
+            })
+        });
+
+    let clean_usage_tip: Option<&'static str> = if !all_passed_cleanly {
+        None
+    } else if outcomes.len() == 1 && is_full_mode && has_passing_output_in_full_mode {
+        Some(
+            "\nTip: use run_command for 1 command or stdout probes; omit outputMode (\"compact\") for pass/fail checks.",
+        )
+    } else if outcomes.len() > 1 && is_full_mode && has_passing_output_in_full_mode {
+        Some(
+            "\nTip: omit outputMode (defaults to \"compact\") for pass/fail checks; reserve \"full\" for exit-0 warnings.",
+        )
+    } else if outcomes.len() == 1 && !is_full_mode && raw_total_output_bytes <= 10_240 {
+        Some(
+            "\nTip: for 1 lightweight command, prefer run_command; reserve run_checks for >=2 commands or >10KB noisy logs.",
+        )
+    } else {
+        None
+    };
+
+    let (compact_pass_prepared, compact_fail_prepared) = if is_full_mode {
+        (Vec::new(), Vec::new())
+    } else {
+        build_compact_prepared(outcomes, max_chars)
+    };
+
+    PreparedCheckRender {
+        is_full_mode,
+        summary_header,
+        failed_count,
+        not_run_count,
+        full_prepared,
+        has_passing_output_in_full_mode,
+        clean_usage_tip,
+        compact_pass_prepared,
+        compact_fail_prepared,
+    }
+}
+
+fn build_full_prepared(outcomes: &[CheckRunOutcome]) -> Vec<FullPreparedEntry> {
+    outcomes
+        .iter()
+        .map(|o| {
+            if o.skipped_by_fail_fast {
+                let header_line = format!("- [SKIPPED] {}", o.spec.name);
+                let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
+                let raw_body = "skipped (failFast)".to_string();
+                let full_block = format!("{header_line} (`{safe_cmd}`): {raw_body}");
+                return FullPreparedEntry::FailFastStop {
+                    char_size: utf16_len(&full_block),
+                    byte_size: full_block.len(),
+                    header_line,
+                    raw_body,
+                    full_block,
+                };
+            }
+            if o.cancelled_by_fail_fast
+                && let Some(ref res) = o.result
+            {
+                let header_line = format!("- [CANCELLED {}ms] {}", res.duration_ms, o.spec.name);
+                let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
+                let raw_body = "cancelled (failFast)".to_string();
+                let full_block = format!("{header_line} (`{safe_cmd}`): {raw_body}");
+                return FullPreparedEntry::FailFastStop {
+                    char_size: utf16_len(&full_block),
+                    byte_size: full_block.len(),
+                    header_line,
+                    raw_body,
+                    full_block,
+                };
+            }
+            let Some(ref res) = o.result else {
+                return FullPreparedEntry::NotRun {
+                    spec: o.spec.clone(),
+                };
+            };
+            let badge = if res.error.is_some() {
+                "ERROR".to_string()
+            } else if res.timed_out {
+                "TIMEOUT".to_string()
+            } else if o.passed {
+                "PASS".to_string()
+            } else {
+                format!(
+                    "FAIL ({})",
+                    format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
+                )
+            };
+            let header_line = format!("## [{badge}] {} ({}ms)", o.spec.name, res.duration_ms);
+            let echo_cmd = cap_cmd_display(
+                &flatten_one_line_cmd(&o.spec.command),
+                MAX_CMD_ECHO_CHARS,
+                MAX_CMD_ECHO_BYTES,
+            );
+            let full_prefix = format!("{header_line}\n$ {echo_cmd}\n");
+            let out = normalize_terminal_output(&res.stdout);
+            let err = normalize_terminal_output(&res.stderr);
+            let combined = match (out.is_empty(), err.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => out,
+                (true, false) => err,
+                (false, false) => format!("{out}\n{err}"),
+            };
+            let raw_body = if let Some(ref e) = res.error {
+                format!("spawn error: {e}")
+            } else if combined.is_empty() {
+                "(no output)".to_string()
+            } else {
+                combined
+            };
+            let full_block = format!("{full_prefix}{raw_body}");
+            FullPreparedEntry::Completed {
+                passed: o.passed,
+                is_collapsed_pass: false,
+                echo_cmd,
+                header_line,
+                raw_body,
+                char_size: utf16_len(&full_block),
+                byte_size: full_block.len(),
+                full_block,
+            }
+        })
+        .collect()
+}
+
+fn build_compact_prepared(
+    outcomes: &[CheckRunOutcome],
+    max_chars: usize,
+) -> (Vec<CompactPassEntry>, Vec<CompactFailEntry>) {
+    let mut compact_pass_prepared: Vec<CompactPassEntry> = Vec::new();
+    let mut compact_fail_prepared: Vec<CompactFailEntry> = Vec::new();
+
+    for (i, o) in outcomes.iter().enumerate() {
+        if o.skipped_by_fail_fast {
+            let compact_header = format!("- [SKIPPED] {}", o.spec.name);
+            let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
+            let body = "skipped (failFast)".to_string();
+            let full_block = format!("{compact_header} (`{safe_cmd}`): {body}");
+            compact_pass_prepared.push(CompactPassEntry {
+                index: i,
+                compact_header,
+                body,
+                signal_tag: None,
+                full_block,
+                truncated: false,
+            });
+            continue;
+        }
+        if o.cancelled_by_fail_fast
+            && let Some(ref res) = o.result
+        {
+            let compact_header = format!("- [CANCELLED {}ms] {}", res.duration_ms, o.spec.name);
+            let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
+            let body = "cancelled (failFast)".to_string();
+            let full_block = format!("{compact_header} (`{safe_cmd}`): {body}");
+            compact_pass_prepared.push(CompactPassEntry {
+                index: i,
+                compact_header,
+                body,
+                signal_tag: None,
+                full_block,
+                truncated: false,
+            });
+            continue;
+        }
+        let Some(ref res) = o.result else {
+            continue;
+        };
+        if o.passed {
+            let prepared_pass = prepare_compact_command_output(&FormatCompactCommandOutputParams {
+                stdout: res.stdout.clone(),
+                stderr: res.stderr.clone(),
+                exit_code: res.exit_code.map(i64::from),
+                signal: res.signal.clone(),
+                timed_out: res.timed_out,
+                error: res.error.clone(),
+                max_chars: 300,
+            });
+            let meta = render_prepared_compact_command_output(&prepared_pass, 300);
+            let compact_header = format!("- [PASS {}ms] {}", res.duration_ms, o.spec.name);
+            let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
+            let full_block = format!("{compact_header} (`{safe_cmd}`): {}", meta.text);
+            let signal_tag = prepared_pass.pass_signals.as_ref().and_then(|sig| {
+                let bracketed = format!("[{sig}]");
+                meta.text.ends_with(&bracketed).then_some(bracketed)
+            });
+            compact_pass_prepared.push(CompactPassEntry {
+                index: i,
+                compact_header,
+                body: meta.text,
+                signal_tag,
+                full_block,
+                truncated: meta.truncated,
+            });
+            continue;
+        }
+
+        let badge = if res.error.is_some() {
+            "ERROR".to_string()
+        } else if res.timed_out {
+            "TIMEOUT".to_string()
+        } else {
+            format!(
+                "FAIL ({})",
+                format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
+            )
+        };
+        let badge_line = format!("## [{badge} {}ms] {}", res.duration_ms, o.spec.name);
+        let echo_cmd = cap_cmd_display(
+            &flatten_one_line_cmd(&o.spec.command),
+            MAX_CMD_ECHO_CHARS,
+            MAX_CMD_ECHO_BYTES,
+        );
+        let header = format!("{badge_line}\n$ {echo_cmd}\n");
+        let prepared = prepare_compact_command_output(&FormatCompactCommandOutputParams {
+            stdout: res.stdout.clone(),
+            stderr: res.stderr.clone(),
+            exit_code: res.exit_code.map(i64::from),
+            signal: res.signal.clone(),
+            timed_out: res.timed_out,
+            error: res.error.clone(),
+            max_chars,
+        });
+        let pass1_ceiling = max_chars.max(utf16_len(&prepared.body_text) + 256);
+        let pass1_meta = render_prepared_compact_command_output(&prepared, pass1_ceiling);
+        let pass1_block = format!("{header}{}", pass1_meta.text);
+        compact_fail_prepared.push(CompactFailEntry {
+            index: i,
+            spec: o.spec.clone(),
+            echo_cmd,
+            badge_line,
+            header,
+            prepared,
+            pass1_body: pass1_meta.text,
+            pass1_block,
+            pass1_truncated: pass1_meta.truncated,
+        });
+    }
+
+    (compact_pass_prepared, compact_fail_prepared)
+}

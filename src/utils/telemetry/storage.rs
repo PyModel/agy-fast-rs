@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, home_dir, is_owned_by_current_user, random_hex_bytes, resolve_path,
-    verify_real_dir_owned,
+    create_strict_dir_0700, is_owned_by_current_user, random_hex_bytes, resolve_agy_fast_cache_dir,
+    resolve_path, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
@@ -112,41 +112,11 @@ pub fn resolve_telemetry_paths(env: Option<&HashMap<String, String>>) -> Option<
         }
     }
 
-    if let Some(raw) = env_get(env, "AGY_FAST_CACHE_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !has_control_chars(trimmed) {
-            let cache_dir = resolve_path(trimmed, None);
-            let telemetry_dir = cache_dir.join("telemetry");
-            return Some(TelemetryPaths {
-                strict_dirs: vec![cache_dir.clone(), telemetry_dir.clone()],
-                cache_dir,
-                telemetry_dir,
-            });
-        }
-    }
-
-    if let Some(raw) = env_get(env, "GEMINI_HOME") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !has_control_chars(trimmed) {
-            let gemini_dir = resolve_path(trimmed, None);
-            let cache_root = gemini_dir.join("cache");
-            let cache_dir = cache_root.join("agy-fast");
-            let telemetry_dir = cache_dir.join("telemetry");
-            return Some(TelemetryPaths {
-                strict_dirs: vec![cache_dir.clone(), telemetry_dir.clone()],
-                cache_dir,
-                telemetry_dir,
-            });
-        }
-    }
-
-    let home = home_dir()?;
-    let cache_dir = home.join(".gemini").join("cache").join("agy-fast");
-    let telemetry_dir = cache_dir.join("telemetry");
+    let resolved = resolve_agy_fast_cache_dir(env, Some("telemetry"))?;
     Some(TelemetryPaths {
-        strict_dirs: vec![cache_dir.clone(), telemetry_dir.clone()],
-        cache_dir,
-        telemetry_dir,
+        cache_dir: resolved.cache_dir,
+        telemetry_dir: resolved.target_dir,
+        strict_dirs: resolved.strict_dirs,
     })
 }
 

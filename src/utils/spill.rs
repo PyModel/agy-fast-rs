@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, home_dir, random_hex_bytes, read_regular_file_nofollow_bounded,
-    resolve_path, verify_real_dir_owned,
+    resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
 };
 use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{slice_utf8_bytes, utf16_len};
@@ -101,39 +101,12 @@ fn resolve_default_spill_paths(
 }
 
 fn resolve_spill_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedSpillPaths> {
-    if let Some(custom) = env_get(env, "AGY_FAST_CACHE_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            if has_unsafe_control_chars(trimmed) {
-                return None;
-            }
-            let cache_dir = resolve_path(trimmed, None);
-            let spill_dir = cache_dir.join("spills");
-            return Some(ResolvedSpillPaths {
-                strict_dirs: vec![cache_dir.clone(), spill_dir.clone()],
-                cache_dir,
-                spill_dir,
-            });
-        }
-    }
-    if let Some(gh) = env_get(env, "GEMINI_HOME") {
-        let trimmed = gh.trim();
-        if !trimmed.is_empty() {
-            if has_unsafe_control_chars(trimmed) {
-                return None;
-            }
-            let base = resolve_path(trimmed, None);
-            let cache_parent = base.join("cache");
-            let cache_dir = cache_parent.join("agy-fast");
-            let spill_dir = cache_dir.join("spills");
-            return Some(ResolvedSpillPaths {
-                strict_dirs: vec![base, cache_parent, cache_dir.clone(), spill_dir.clone()],
-                cache_dir,
-                spill_dir,
-            });
-        }
-    }
-    resolve_default_spill_paths(env)
+    let resolved = resolve_agy_fast_cache_dir(env, Some("spills"))?;
+    Some(ResolvedSpillPaths {
+        cache_dir: resolved.cache_dir,
+        spill_dir: resolved.target_dir,
+        strict_dirs: resolved.strict_dirs,
+    })
 }
 
 #[must_use]
@@ -628,7 +601,7 @@ pub(crate) async fn reserve_and_commit_spill_async(
     .ok()
     .flatten();
     if committed.is_some() {
-        crate::utils::telemetry::record_raw_bytes(raw_len);
+        crate::utils::telemetry::record_raw_bytes_at_least(raw_len);
         crate::utils::telemetry::record_spilled_bytes(raw_len);
         crate::utils::telemetry::record_wire_clamped();
     }

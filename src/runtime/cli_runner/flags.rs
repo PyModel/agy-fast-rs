@@ -1,0 +1,487 @@
+use std::collections::HashSet;
+
+use serde_json::{Map, Value, json};
+
+use crate::utils::utf16::js_trim;
+
+use super::CliCanonicalTool;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SearchQueryModifiers {
+    pub(super) path: Option<String>,
+    pub(super) file_type: Option<String>,
+    pub(super) glob: Option<String>,
+    pub(super) output_mode: Option<&'static str>,
+    pub(super) sort_by: Option<&'static str>,
+    pub(super) context_lines: Option<i64>,
+    pub(super) max_results: Option<i64>,
+    pub(super) case_sensitive: Option<bool>,
+    pub(super) multiline: Option<bool>,
+    pub(super) enclosing: Option<bool>,
+}
+
+impl SearchQueryModifiers {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.path.is_none()
+            && self.file_type.is_none()
+            && self.glob.is_none()
+            && self.output_mode.is_none()
+            && self.sort_by.is_none()
+            && self.context_lines.is_none()
+            && self.max_results.is_none()
+            && self.case_sensitive.is_none()
+            && self.multiline.is_none()
+            && self.enclosing.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CliSearchQuery {
+    pub(super) query_type: &'static str,
+    pub(super) pattern: String,
+    pub(super) mods: SearchQueryModifiers,
+}
+
+impl CliSearchQuery {
+    pub(super) fn new(query_type: &'static str, pattern: String) -> Self {
+        Self {
+            query_type,
+            pattern,
+            mods: SearchQueryModifiers::default(),
+        }
+    }
+
+    pub(super) fn apply_modifiers(&mut self, mods: &SearchQueryModifiers) {
+        if self.mods.path.is_none() {
+            self.mods.path.clone_from(&mods.path);
+        }
+        if self.mods.file_type.is_none() {
+            self.mods.file_type.clone_from(&mods.file_type);
+        }
+        if self.mods.glob.is_none() {
+            self.mods.glob.clone_from(&mods.glob);
+        }
+        if self.mods.output_mode.is_none() {
+            self.mods.output_mode = mods.output_mode;
+        }
+        if self.mods.sort_by.is_none() {
+            self.mods.sort_by = mods.sort_by;
+        }
+        if self.mods.context_lines.is_none() {
+            self.mods.context_lines = mods.context_lines;
+        }
+        if self.mods.max_results.is_none() {
+            self.mods.max_results = mods.max_results;
+        }
+        if self.mods.case_sensitive.is_none() {
+            self.mods.case_sensitive = mods.case_sensitive;
+        }
+        if self.mods.multiline.is_none() {
+            self.mods.multiline = mods.multiline;
+        }
+        if self.mods.enclosing.is_none() {
+            self.mods.enclosing = mods.enclosing;
+        }
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("type".to_owned(), Value::String(self.query_type.to_owned()));
+        map.insert("pattern".to_owned(), Value::String(self.pattern.clone()));
+        if let Some(ref p) = self.mods.path {
+            map.insert("path".to_owned(), Value::String(p.clone()));
+        }
+        if let Some(ref ft) = self.mods.file_type {
+            map.insert("fileType".to_owned(), Value::String(ft.clone()));
+        }
+        if let Some(ref g) = self.mods.glob {
+            map.insert("glob".to_owned(), Value::String(g.clone()));
+        }
+        if let Some(om) = self.mods.output_mode {
+            map.insert("outputMode".to_owned(), Value::String(om.to_owned()));
+        }
+        if let Some(sb) = self.mods.sort_by {
+            map.insert("sortBy".to_owned(), Value::String(sb.to_owned()));
+        }
+        if let Some(cl) = self.mods.context_lines {
+            map.insert("contextLines".to_owned(), json!(cl));
+        }
+        if let Some(mr) = self.mods.max_results {
+            map.insert("maxResults".to_owned(), json!(mr));
+        }
+        if let Some(cs) = self.mods.case_sensitive {
+            map.insert("caseSensitive".to_owned(), Value::Bool(cs));
+        }
+        if let Some(ml) = self.mods.multiline {
+            map.insert("multiline".to_owned(), Value::Bool(ml));
+        }
+        if let Some(enc) = self.mods.enclosing {
+            map.insert("enclosing".to_owned(), Value::Bool(enc));
+        }
+        Value::Object(map)
+    }
+}
+
+pub(super) fn parse_search_query_type(raw: &str) -> Option<&'static str> {
+    match js_trim(raw).to_ascii_lowercase().as_str() {
+        "text" => Some("text"),
+        "regex" => Some("regex"),
+        "glob" => Some("glob"),
+        "fuzzy" => Some("fuzzy"),
+        "git" => Some("git"),
+        "symbol" => Some("symbol"),
+        "related" => Some("related"),
+        _ => None,
+    }
+}
+
+pub(super) fn is_batch_search_value_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--cwd"
+            | "--max-chars"
+            | "--json"
+            | "--json-b64"
+            | "--file"
+            | "--from-file"
+            | "--text"
+            | "--regex"
+            | "--symbol"
+            | "--related"
+            | "--glob"
+            | "--fuzzy"
+            | "--git"
+            | "--pattern"
+            | "--query"
+            | "--type"
+            | "--path"
+            | "--paths"
+            | "--file-type"
+            | "--glob-filter"
+            | "--output-mode"
+            | "--sort-by"
+            | "--context"
+            | "--max-results"
+    )
+}
+
+pub(super) fn is_value_long_flag(flag: &str) -> bool {
+    is_batch_search_value_long_flag(flag)
+        || matches!(
+            flag,
+            "--outline"
+                | "--mode"
+                | "--concurrency"
+                | "--timeout"
+                | "--verify"
+                | "--verify-timeout"
+                | "--max-verify-chars"
+                | "--old"
+                | "--new"
+                | "--start-line"
+                | "--end-line"
+        )
+}
+
+pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
+    if matches!(
+        token,
+        "--" | "-h"
+            | "-t"
+            | "-r"
+            | "-s"
+            | "-g"
+            | "-f"
+            | "-q"
+            | "-p"
+            | "-C"
+            | "-i"
+            | "--help"
+            | "--ignore-case"
+            | "--multiline"
+            | "--enclosing"
+            | "--stdin"
+    ) || is_batch_search_value_long_flag(token)
+    {
+        return true;
+    }
+    if token.starts_with("--")
+        && let Some((candidate, _)) = token.split_once('=')
+        && candidate.len() > 2
+        && is_batch_search_value_long_flag(candidate)
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn get_misused_flag_hint(tool: CliCanonicalTool, flag: &str) -> &'static str {
+    let base = if flag.starts_with("--") {
+        flag.split_once('=')
+            .filter(|(k, _)| k.len() > 2)
+            .map_or(flag, |(k, _)| k)
+    } else {
+        flag
+    };
+    let lower = base.to_ascii_lowercase();
+    match (tool, lower.as_str()) {
+        (CliCanonicalTool::BatchSearch, "--queries") => {
+            " Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin)."
+        }
+        (CliCanonicalTool::BatchSearch, "--rg") => {
+            " Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search."
+        }
+        (CliCanonicalTool::BatchSearch, "-e" | "--regexp") => {
+            " Use --regex <pattern> (or -r) instead."
+        }
+        (CliCanonicalTool::BatchSearch, "-n" | "--line-number") => {
+            " Line numbers are always included in search output; omit -n/--line-number."
+        }
+        (CliCanonicalTool::BatchSearch, "-l" | "--files-with-matches") => {
+            " Use --output-mode files_with_matches instead."
+        }
+        (CliCanonicalTool::BatchSearch, "-c" | "--count") => " Use --output-mode count instead.",
+        (
+            CliCanonicalTool::ReadSlices,
+            "--lineranges" | "--line-ranges" | "--slices" | "--range" | "--ranges",
+        ) => " Pass ranges as positional args instead (e.g. --cli slice src/a.ts:1-60,90-120).",
+        (CliCanonicalTool::ReadSlices, "--outlines") => {
+            " Use --outline <file> (repeatable) instead of --outlines."
+        }
+        (CliCanonicalTool::QuickOutline, "--paths" | "--path" | "-p" | "--files") => {
+            " Pass file paths as positional args instead (e.g. --cli outline src/a.ts src/b.ts)."
+        }
+        (CliCanonicalTool::ApplyEdits, "--edits" | "--hunks") => {
+            " Pass edits via UTF-8 JSON using --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (or inline --path <file> --old <target> --new <replacement>)."
+        }
+        (CliCanonicalTool::ApplyEdits, "--target") => {
+            " Use --old <target> --new <replacement> after --path <file> (or pass JSON via --from-file / --json / --json-b64 / --stdin)."
+        }
+        (CliCanonicalTool::ApplyEdits, "--replacement") => {
+            " Use --new <replacement> after --old <target> (or pass JSON via --from-file / --json / --json-b64 / --stdin)."
+        }
+        (CliCanonicalTool::RunChecks, "--commands" | "--cmd" | "--cmds") => {
+            " Pass commands as positional args instead (e.g. --cli check --compact \"cmd1\" \"cmd2\")."
+        }
+        _ => "",
+    }
+}
+
+pub(super) const fn valid_flags_hint(tool: CliCanonicalTool) -> &'static str {
+    match tool {
+        CliCanonicalTool::BatchSearch => {
+            "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin"
+        }
+        CliCanonicalTool::QuickOutline => {
+            "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin"
+        }
+        CliCanonicalTool::ReadSlices => {
+            "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin"
+        }
+        CliCanonicalTool::ApplyEdits => {
+            "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin"
+        }
+        CliCanonicalTool::RunChecks => {
+            "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --json-b64 --file --from-file --stdin"
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct InlineEditHunkSpec {
+    pub(super) target: String,
+    pub(super) replacement: String,
+    pub(super) replace_all: bool,
+    pub(super) start_line: Option<i64>,
+    pub(super) end_line: Option<i64>,
+}
+
+impl InlineEditHunkSpec {
+    pub(super) fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("target".to_owned(), Value::String(self.target.clone()));
+        map.insert(
+            "replacement".to_owned(),
+            Value::String(self.replacement.clone()),
+        );
+        if self.replace_all {
+            map.insert("replaceAll".to_owned(), Value::Bool(true));
+        }
+        if let Some(sl) = self.start_line {
+            map.insert("startLine".to_owned(), json!(sl));
+        }
+        if let Some(el) = self.end_line {
+            map.insert("endLine".to_owned(), json!(el));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct InlineEditFileSpec {
+    pub(super) path: String,
+    pub(super) hunks: Vec<InlineEditHunkSpec>,
+}
+
+impl InlineEditFileSpec {
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "hunks": self.hunks.iter().map(InlineEditHunkSpec::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+pub(super) struct PendingHunk {
+    pub(super) target: String,
+    pub(super) replacement: Option<String>,
+    pub(super) replace_all: bool,
+    pub(super) start_line: Option<i64>,
+    pub(super) end_line: Option<i64>,
+}
+
+#[derive(Default)]
+pub(super) struct ParsedCliOptions {
+    pub(super) show_help: bool,
+    pub(super) cwd: Option<String>,
+    pub(super) max_chars: Option<i64>,
+    pub(super) json_raw: Option<String>,
+    pub(super) json_b64_raw: Option<String>,
+    pub(super) input_file: Option<String>,
+    pub(super) explicit_stdin: bool,
+    pub(super) positionals: Vec<String>,
+    // search flags
+    pub(super) search_queries: Vec<CliSearchQuery>,
+    pub(super) implicit_type_query_indices: HashSet<usize>,
+    pub(super) trailing_search_type: Option<&'static str>,
+    pub(super) trailing_search_mods: SearchQueryModifiers,
+    // outline flags
+    pub(super) outline_mode: Option<&'static str>,
+    // slice flags
+    pub(super) outline_files: Vec<String>,
+    pub(super) symbol_specs: Vec<String>,
+    // check flags
+    pub(super) output_mode: Option<&'static str>,
+    pub(super) concurrency: Option<i64>,
+    pub(super) timeout_sec: Option<i64>,
+    pub(super) fail_fast: Option<bool>,
+    // edit flags
+    pub(super) inline_edits: Vec<InlineEditFileSpec>,
+    pub(super) best_effort: Option<bool>,
+    pub(super) dry_run: Option<bool>,
+    pub(super) diff: Option<bool>,
+    pub(super) verify: Option<String>,
+    pub(super) verify_timeout_sec: Option<i64>,
+    pub(super) max_verify_chars: Option<i64>,
+}
+
+pub(super) fn flush_pending_hunk(
+    pending: &mut Option<PendingHunk>,
+    active_hunks: &mut Vec<InlineEditHunkSpec>,
+) -> Result<(), String> {
+    let Some(hunk) = pending.take() else {
+        return Ok(());
+    };
+    let Some(replacement) = hunk.replacement else {
+        return Err("'--old' requires a matching '--new <replacement>'.".to_owned());
+    };
+    active_hunks.push(InlineEditHunkSpec {
+        target: hunk.target,
+        replacement,
+        replace_all: hunk.replace_all,
+        start_line: hunk.start_line,
+        end_line: hunk.end_line,
+    });
+    Ok(())
+}
+
+pub(super) fn flush_active_edit_file(
+    pending: &mut Option<PendingHunk>,
+    active_path: &mut Option<String>,
+    active_hunks: &mut Vec<InlineEditHunkSpec>,
+    inline_edits: &mut Vec<InlineEditFileSpec>,
+) -> Result<(), String> {
+    flush_pending_hunk(pending, active_hunks)?;
+    let Some(path) = active_path.take() else {
+        return Ok(());
+    };
+    if active_hunks.is_empty() {
+        return Err(format!(
+            "'--path {path}' requires at least one '--old <target> --new <replacement>' hunk."
+        ));
+    }
+    let hunks = std::mem::take(active_hunks);
+    if let Some(existing) = inline_edits.iter_mut().find(|e| e.path == path) {
+        existing.hunks.extend(hunks);
+    } else {
+        inline_edits.push(InlineEditFileSpec { path, hunks });
+    }
+    Ok(())
+}
+
+pub(super) fn consume_value(
+    raw_args: &[String],
+    idx: &mut usize,
+    arg: &str,
+    inline_value: Option<&str>,
+) -> Result<String, String> {
+    if let Some(val) = inline_value {
+        return Ok(val.to_owned());
+    }
+    let Some(next) = raw_args.get(*idx + 1) else {
+        return Err(format!("Missing value after {arg}"));
+    };
+    *idx += 1;
+    Ok(next.clone())
+}
+
+pub(super) fn consume_search_pattern(
+    raw_args: &[String],
+    idx: &mut usize,
+    arg: &str,
+    inline_value: Option<&str>,
+    query_type: &'static str,
+) -> Result<String, String> {
+    if inline_value.is_none()
+        && let Some(next) = raw_args.get(*idx + 1).map(String::as_str)
+    {
+        let after_next = raw_args.get(*idx + 2).map(String::as_str);
+        let is_explicit_pattern_flag = matches!(next, "--pattern" | "--query" | "-q");
+        let is_inline_pattern_flag = next.starts_with("--pattern=") || next.starts_with("--query=");
+        if is_inline_pattern_flag
+            || (is_explicit_pattern_flag
+                && after_next.is_some_and(|a| !is_known_batch_search_flag_token(a)))
+        {
+            let dash_dash_escape = if query_type == "text" {
+                format!("-- {next}")
+            } else {
+                format!("--type {query_type} -- {next}")
+            };
+            return Err(format!(
+                "'{arg}' already takes the pattern directly (e.g. {arg} \"<pattern>\"); do not combine it with '{next}'. Use '{arg} \"<pattern>\"' or '--type {query_type} --pattern \"<pattern>\"'. (To search literally for '{next}', pass '--{query_type}={next}' or '{dash_dash_escape}'.)"
+            ));
+        }
+    }
+    consume_value(raw_args, idx, arg, inline_value)
+}
+
+pub(super) fn push_scoped_query(
+    opts: &mut ParsedCliOptions,
+    base_type: &'static str,
+    pattern: String,
+    explicit: bool,
+    pending_mods: &mut SearchQueryModifiers,
+    pending_type: &mut Option<&'static str>,
+    pending_path_flag: &mut Option<String>,
+) {
+    let idx = opts.search_queries.len();
+    let mut q = CliSearchQuery::new(base_type, pattern);
+    q.apply_modifiers(pending_mods);
+    opts.search_queries.push(q);
+    if !explicit {
+        opts.implicit_type_query_indices.insert(idx);
+    }
+    *pending_mods = SearchQueryModifiers::default();
+    *pending_type = None;
+    *pending_path_flag = None;
+}

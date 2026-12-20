@@ -1,0 +1,427 @@
+//! Port of `src/cli-runner.ts` — direct `--cli` mode runner for Swarm workers,
+//! scripts, and non-MCP environments.
+
+use std::io::IsTerminal;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::alphabet::STANDARD;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+
+use crate::utils::fs_utils::detect_utf16_bom;
+use crate::utils::utf16::{is_js_whitespace, js_trim};
+
+mod exec;
+mod flags;
+mod parse;
+
+pub use exec::run_agy_fast_cli;
+pub(crate) use exec::try_run_sync_cli;
+
+pub(super) const MAX_CLI_STDIN_BYTES: usize = 2 * 1024 * 1024;
+const IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS: u64 = 500;
+
+static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_stdin_read_timed_out() -> bool {
+    STDIN_READ_TIMED_OUT.swap(false, Ordering::AcqRel)
+}
+
+static INT_FLAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\A-?[0-9]+\z").ok());
+static BASE64_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9+/_-]+={0,2}\z").ok());
+pub(super) static LINE_RANGE_SUFFIX_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r":[0-9]+(?:-[0-9]+)?(?:\s*,\s*[0-9]+(?:-[0-9]+)?)*\z").ok());
+
+// Anchored prefix matcher for real batch_search [git] failures; excludes arbitrary
+// "ERROR: ..." lines so healthy `git log --format=%s` subjects still exit 0.
+static GIT_QUERY_ERROR_LINE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"\A## Query [0-9]+ \[git\] [^\n]*\nERROR: (?:Path does not exist:|Query 'pattern' must be |multiline must be |enclosing must be |Invalid |Unsupported |Unterminated quote in git query|Empty git query\.|Git (?:query must start with |subcommand ')|Shell operator '|Flag '|Expected commit ref |Positional (?:branch|tag) argument|Mutating |Remote target '|git (?:query timed out|execution error:|exited with code )|fatal:|error:|usage: git |致命错误：|错误：|用法：git )",
+    )
+    .ok()
+});
+static SLICE_VALID_BLOCK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\n--- L[0-9]+-L[0-9]+ \((?:of [0-9]+|out of bounds; file has [0-9]+ lines)\) ---")
+        .ok()
+});
+static SYMBOLS_VALID_BLOCK_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\n--- \[[^\]]+\] [^\n]+ L[0-9]+-L[0-9]+ \(of [0-9]+\) ---").ok());
+static OUTLINE_OR_SLICE_ERROR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: ").ok());
+static SYMBOLS_NOT_FOUND_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A## Symbols: [^\n]*\n--- Symbol '[^\n]+' NOT FOUND ---").ok());
+static SLICE_ERROR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A## Slice: [^\n]*\nERROR: ").ok());
+static GIT_SECTION_HEAD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A## Query [0-9]+ \[git\] ").ok());
+static QUERY_ERROR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\A## Query [0-9]+ \[[^\n]*\nERROR: ").ok());
+static CHECKS_FAIL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"\AChecks:\s+[0-9]+/[0-9]+\s+passed,\s+(?:[1-9][0-9]*\s+(?:failed|not run|cancelled|skipped))\b",
+    )
+    .ok()
+});
+static VERIFY_FAIL_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:\A|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b").ok());
+static OUTLINE_SLICE_HEADING_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^## (?:Outline|Skeleton|Slice|Symbols): ").ok());
+static QUERY_HEADING_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?m)^## Query [0-9]+ \[").ok());
+
+/// Canonical tool identifier for `--cli` subcommands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCanonicalTool {
+    BatchSearch,
+    QuickOutline,
+    ReadSlices,
+    ApplyEdits,
+    RunChecks,
+}
+
+impl CliCanonicalTool {
+    /// Return the canonical `MCP` tool name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BatchSearch => "batch_search",
+            Self::QuickOutline => "quick_outline",
+            Self::ReadSlices => "read_slices",
+            Self::ApplyEdits => "apply_edits",
+            Self::RunChecks => "run_checks",
+        }
+    }
+}
+
+/// Resolve a `--cli` subcommand name or alias to its canonical tool.
+#[must_use]
+pub fn resolve_cli_tool_alias(name: Option<&str>) -> Option<CliCanonicalTool> {
+    let raw = name?;
+    match js_trim(raw).to_ascii_lowercase().as_str() {
+        "search" | "batch_search" => Some(CliCanonicalTool::BatchSearch),
+        "outline" | "quick_outline" => Some(CliCanonicalTool::QuickOutline),
+        "slice" | "slices" | "read_slices" => Some(CliCanonicalTool::ReadSlices),
+        "edit" | "apply_edits" => Some(CliCanonicalTool::ApplyEdits),
+        "check" | "checks" | "run_checks" => Some(CliCanonicalTool::RunChecks),
+        _ => None,
+    }
+}
+
+pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {
+    match js_trim(cmd).to_ascii_lowercase().as_str() {
+        "grep" | "rg" | "ripgrep" => {
+            Some("Use 'search' instead (e.g. --cli search --regex \"<pattern>\" --path <dir>).")
+        }
+        "find" => Some("Use 'search' instead (e.g. --cli search --glob \"*.ts\" --path <dir>)."),
+        _ => None,
+    }
+}
+
+/// Format the exact `--cli` usage text (without trailing newline).
+#[must_use]
+pub fn format_cli_usage() -> String {
+    [
+        "agy-fast direct CLI mode (for Swarm workers, scripts, and non-MCP environments)",
+        "",
+        "Usage:",
+        "  agy-fast-mcp --cli <command> [options] [args...]",
+        "",
+        "Commands (aliases):",
+        "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
+        "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
+        "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
+        "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
+        "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
+        "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
+        "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+        "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
+        "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+        "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
+        "                          [--verify-timeout <sec>] [--max-verify-chars <N>]",
+        "                          --path <file> --old <target> --new <replacement> [--replace-all] [--start-line <N>] [--end-line <N>]",
+        "                          | --from-file <edits.json> | --json '<json>' | --json-b64 <base64> | --stdin",
+        "                          (e.g. --cli edit --path src/a.ts --old 'v1' --new 'v2')",
+        "",
+        "JSON input (works for every command using the exact MCP tool schema):",
+        "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
+        "  --json-b64 <base64>     Pass Base64-encoded UTF-8 JSON payload inline (safe for Windows/PowerShell quoting)",
+        "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
+        "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
+        "  --cwd <dir>             Override working directory (defaults to shell CWD)",
+        "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)",
+    ]
+    .join("\n")
+}
+
+pub(super) fn re_is_match(re: Option<&Regex>, text: &str) -> bool {
+    re.is_some_and(|r| r.is_match(text))
+}
+
+pub(super) fn parse_int_flag(flag: &str, raw: Option<&str>) -> Result<i64, String> {
+    let Some(raw_str) = raw else {
+        return Err(format!("Expected integer value after {flag}"));
+    };
+    let trimmed = js_trim(raw_str);
+    if !re_is_match(INT_FLAG_RE.as_ref(), trimmed) {
+        return Err(format!("Expected integer value after {flag}"));
+    }
+    trimmed
+        .parse::<i64>()
+        .map_err(|_| format!("Invalid integer value after {flag}: {raw_str}"))
+}
+
+pub(super) async fn read_stdin_text(explicit_stdin: bool) -> Result<String, String> {
+    STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
+    if !explicit_stdin && std::io::stdin().is_terminal() {
+        return Ok(String::new());
+    }
+    let mut stdin = tokio::io::stdin();
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut first_read = true;
+
+    loop {
+        let read_res = if !explicit_stdin && first_read {
+            if let Ok(res) = tokio::time::timeout(
+                Duration::from_millis(IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS),
+                stdin.read(&mut buf),
+            )
+            .await
+            {
+                res
+            } else {
+                STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+                return Ok(String::new());
+            }
+        } else {
+            stdin.read(&mut buf).await
+        };
+        match read_res {
+            Ok(0) => break,
+            Ok(n) => {
+                first_read = false;
+                if collected.len().saturating_add(n) > MAX_CLI_STDIN_BYTES {
+                    return Err(format!(
+                        "stdin payload exceeds {MAX_CLI_STDIN_BYTES} bytes limit"
+                    ));
+                }
+                if let Some(slice) = buf.get(..n) {
+                    collected.extend_from_slice(slice);
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+
+    if let Some(utf16) = detect_utf16_bom(&collected) {
+        return Err(format!(
+            "stdin payload is encoded as {}; pipe UTF-8 JSON instead.",
+            utf16.label()
+        ));
+    }
+    String::from_utf8(collected).map_err(|_| "Invalid UTF-8 bytes in stdin payload.".to_owned())
+}
+
+pub(super) fn parse_json_payload(
+    raw_text: &str,
+    tool: CliCanonicalTool,
+) -> Result<Map<String, Value>, String> {
+    let parsed: Value = serde_json::from_str(raw_text)
+        .map_err(|err| format!("Invalid JSON input for '{}': {err}", tool.as_str()))?;
+    match parsed {
+        Value::Array(arr) => {
+            let mut map = Map::new();
+            match tool {
+                CliCanonicalTool::BatchSearch => {
+                    map.insert("queries".to_owned(), Value::Array(arr));
+                }
+                CliCanonicalTool::ApplyEdits => {
+                    map.insert("edits".to_owned(), Value::Array(arr));
+                }
+                CliCanonicalTool::QuickOutline => {
+                    map.insert("paths".to_owned(), Value::Array(arr));
+                }
+                CliCanonicalTool::ReadSlices => {
+                    if arr.iter().all(Value::is_string) {
+                        map.insert("lineRanges".to_owned(), Value::Array(arr));
+                    } else {
+                        map.insert("slices".to_owned(), Value::Array(arr));
+                    }
+                }
+                CliCanonicalTool::RunChecks => {
+                    let cmds = arr
+                        .into_iter()
+                        .map(|item| {
+                            if item.is_string() {
+                                json!({ "command": item })
+                            } else {
+                                item
+                            }
+                        })
+                        .collect();
+                    map.insert("commands".to_owned(), Value::Array(cmds));
+                }
+            }
+            Ok(map)
+        }
+        Value::Object(map) => Ok(map),
+        _ => Err(format!(
+            "JSON input for '{}' must be an object (or shorthand array).",
+            tool.as_str()
+        )),
+    }
+}
+
+pub(super) fn decode_json_base64_payload(
+    raw: &str,
+    tool: CliCanonicalTool,
+) -> Result<Map<String, Value>, String> {
+    let cleaned: String = raw.chars().filter(|c| !is_js_whitespace(*c)).collect();
+    if cleaned.is_empty() {
+        return Err("'--json-b64' payload cannot be empty.".to_owned());
+    }
+    if cleaned.len() % 4 == 1
+        || !re_is_match(BASE64_RE.as_ref(), &cleaned)
+        || (cleaned.contains('=') && !cleaned.len().is_multiple_of(4))
+    {
+        return Err("Invalid base64 payload in '--json-b64'.".to_owned());
+    }
+    let pad_count = if cleaned.ends_with("==") {
+        2
+    } else {
+        usize::from(cleaned.ends_with('='))
+    };
+    let normalized = cleaned.replace('-', "+").replace('_', "/");
+    let padded = if normalized.len().is_multiple_of(4) {
+        normalized
+    } else {
+        let missing = 4 - (normalized.len() % 4);
+        format!("{normalized}{}", "=".repeat(missing))
+    };
+    let expected_decoded_bytes = (padded.len() * 3 / 4).saturating_sub(pad_count);
+    if expected_decoded_bytes > MAX_CLI_STDIN_BYTES {
+        return Err(format!(
+            "--json-b64 payload exceeds {MAX_CLI_STDIN_BYTES} bytes limit"
+        ));
+    }
+    let engine = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let buf = engine
+        .decode(&padded)
+        .map_err(|_| "Invalid base64 payload in '--json-b64'.".to_owned())?;
+    if buf.len() > MAX_CLI_STDIN_BYTES {
+        return Err(format!(
+            "--json-b64 payload exceeds {MAX_CLI_STDIN_BYTES} bytes limit"
+        ));
+    }
+    if let Some(utf16) = detect_utf16_bom(&buf) {
+        return Err(format!(
+            "--json-b64 payload is encoded as {}; encode UTF-8 JSON instead.",
+            utf16.label()
+        ));
+    }
+    let decoded_text = String::from_utf8(buf)
+        .map_err(|_| "Invalid UTF-8 bytes inside '--json-b64' payload.".to_owned())?;
+    let stripped = decoded_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&decoded_text);
+    let trimmed = js_trim(stripped);
+    if trimmed.is_empty() {
+        return Err("'--json-b64' payload is empty.".to_owned());
+    }
+    parse_json_payload(trimmed, tool)
+}
+
+fn split_sections_by_heading<'a>(text: &'a str, heading_re: Option<&Regex>) -> Vec<&'a str> {
+    let Some(re) = heading_re else {
+        return Vec::new();
+    };
+    let starts: Vec<usize> = re.find_iter(text).map(|m| m.start()).collect();
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(text.len());
+        if let Some(slice) = text.get(start..end) {
+            out.push(slice);
+        }
+    }
+    out
+}
+
+fn is_outline_or_slice_error_section(sec: &str) -> bool {
+    if re_is_match(OUTLINE_OR_SLICE_ERROR_RE.as_ref(), sec) {
+        return true;
+    }
+    if re_is_match(SYMBOLS_NOT_FOUND_RE.as_ref(), sec)
+        && !re_is_match(SYMBOLS_VALID_BLOCK_RE.as_ref(), sec)
+    {
+        return true;
+    }
+    re_is_match(SLICE_ERROR_RE.as_ref(), sec) && !re_is_match(SLICE_VALID_BLOCK_RE.as_ref(), sec)
+}
+
+fn is_batch_search_error_section(sec: &str) -> bool {
+    if re_is_match(GIT_SECTION_HEAD_RE.as_ref(), sec) {
+        return re_is_match(GIT_QUERY_ERROR_LINE_RE.as_ref(), sec);
+    }
+    re_is_match(QUERY_ERROR_RE.as_ref(), sec)
+}
+
+/// Determine whether a `--cli` invocation should exit with status `1`.
+pub(crate) fn should_cli_exit_non_zero(
+    tool: CliCanonicalTool,
+    text: &str,
+    is_error: bool,
+    all_sections_failed: Option<bool>,
+) -> bool {
+    if is_error {
+        return true;
+    }
+    match tool {
+        CliCanonicalTool::RunChecks => re_is_match(CHECKS_FAIL_RE.as_ref(), text),
+        CliCanonicalTool::ApplyEdits => re_is_match(VERIFY_FAIL_RE.as_ref(), text),
+        CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
+            if let Some(failed) = all_sections_failed {
+                return failed;
+            }
+            let sections = split_sections_by_heading(text, OUTLINE_SLICE_HEADING_RE.as_ref());
+            !sections.is_empty()
+                && sections
+                    .iter()
+                    .all(|s| is_outline_or_slice_error_section(s))
+        }
+        CliCanonicalTool::BatchSearch => {
+            let sections = split_sections_by_heading(text, QUERY_HEADING_RE.as_ref());
+            !sections.is_empty() && sections.iter().all(|s| is_batch_search_error_section(s))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse::parse_tool_flags;
+    use super::*;
+
+    #[test]
+    fn search_rejects_type_combined_with_explicit_query_flag() {
+        let args: Vec<String> = ["--type", "regex", "--text", "foo"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let res = parse_tool_flags(CliCanonicalTool::BatchSearch, &args);
+        assert!(
+            res.is_err(),
+            "--type regex --text foo must error, not drop --type"
+        );
+    }
+}
