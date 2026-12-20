@@ -17,6 +17,7 @@ pub mod snapshot;
 pub mod spill;
 pub mod swarm_rules;
 pub mod symbol_shorthand;
+pub mod telemetry;
 pub mod trigram;
 pub mod utf16;
 pub mod workspace_cache;

@@ -1,0 +1,274 @@
+//! Strict `0o700` directory creation and ownership verification with TOCTOU-safe healing.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use super::{is_owned_by_current_user, normalize_lexical, verify_real_dir_owned};
+
+#[cfg(unix)]
+fn parent_dir_trusted_for_heal(path: &Path) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_fd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = rustix::fs::fstat(&parent_fd).ok()?;
+    let euid = rustix::process::geteuid().as_raw();
+    let mode = st.st_mode;
+    // Allow EACCES healing only when the parent cannot be mutated by other non-root users:
+    // either owned by current user with no group/other write bits, or a sticky directory
+    // (such as /tmp, 0o1777) owned by root or the current user.
+    let trusted = (st.st_uid == euid && (mode & 0o022) == 0)
+        || ((st.st_uid == euid || st.st_uid == 0) && (mode & 0o1000) != 0);
+    trusted.then_some(parent_fd)
+}
+
+#[cfg(unix)]
+fn heal_unreadable_owned_dir_nofollow(parent_fd: &rustix::fd::OwnedFd, path: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags};
+
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+    ))]
+    {
+        let _ = OFlags::empty();
+        rustix::fs::chmodat(
+            parent_fd,
+            name,
+            Mode::RWXU,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        let Ok(path_fd) = rustix::fs::openat(
+            parent_fd,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let Ok(st) = rustix::fs::fstat(&path_fd) else {
+            return false;
+        };
+        let is_dir = (st.st_mode & rustix::fs::FileType::Directory.as_raw_mode())
+            == rustix::fs::FileType::Directory.as_raw_mode();
+        if !is_dir || st.st_uid != rustix::process::geteuid().as_raw() {
+            return false;
+        }
+        rustix::fs::chmod(format!("/proc/self/fd/{}", path_fd.as_raw_fd()), Mode::RWXU).is_ok()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+        target_os = "linux",
+    )))]
+    {
+        let _ = (parent_fd, name, OFlags::empty());
+        rustix::fs::chmod(path, Mode::RWXU).is_ok()
+    }
+}
+
+#[cfg(unix)]
+fn verify_and_chmod_dir_0700(path: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::ACCESS) => {
+            // Heal a user-owned non-symlink directory missing read permission (e.g., 0o300)
+            // only inside a trusted parent directory, using no-follow chmod before re-opening.
+            let Some(parent_fd) = parent_dir_trusted_for_heal(path) else {
+                return false;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() || !is_owned_by_current_user(&meta) {
+                return false;
+            }
+            if !heal_unreadable_owned_dir_nofollow(&parent_fd, path) {
+                return false;
+            }
+            let Ok(reopened) = rustix::fs::open(path, flags, Mode::empty()) else {
+                return false;
+            };
+            reopened
+        }
+        Err(_) => return false,
+    };
+    let Ok(stat) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    if stat.st_uid != rustix::process::geteuid().as_raw() {
+        return false;
+    }
+    rustix::fs::fchmod(&fd, Mode::RWXU).is_ok()
+}
+
+/// Verifies existing `strict_ancestors` are non-symlink owned directories before creating
+/// missing components of `target_dir` step-wise with mode `0o700` on Unix. Fails closed on
+/// permission or symlink errors and returns the canonicalized directory path.
+pub(crate) fn create_strict_dir_0700(
+    target_dir: &Path,
+    strict_ancestors: &[PathBuf],
+) -> Option<PathBuf> {
+    let target_norm = normalize_lexical(target_dir);
+    let strict_set: HashSet<PathBuf> = strict_ancestors
+        .iter()
+        .map(|p| normalize_lexical(p))
+        .collect();
+
+    // First verify every already-existing strict ancestor before mutating the filesystem.
+    for anc in &strict_set {
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || !meta.is_dir()
+                    || !is_owned_by_current_user(&meta)
+                {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+
+    let mut cur = PathBuf::new();
+    let mut inside_strict = false;
+    for comp in target_norm.components() {
+        cur.push(comp.as_os_str());
+        if strict_set.contains(&cur) || cur == target_norm {
+            inside_strict = true;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if inside_strict
+                    && (meta.file_type().is_symlink()
+                        || !meta.is_dir()
+                        || !is_owned_by_current_user(&meta))
+                {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    match builder.create(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(_) => return None,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    match std::fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(_) => return None,
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    if inside_strict {
+                        if !verify_and_chmod_dir_0700(&cur) {
+                            return None;
+                        }
+                    } else if !verify_real_dir_owned(&cur) {
+                        return None;
+                    }
+                }
+                #[cfg(not(unix))]
+                if !verify_real_dir_owned(&cur) {
+                    return None;
+                }
+                inside_strict = true;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    #[cfg(unix)]
+    if !verify_and_chmod_dir_0700(&target_norm) {
+        return None;
+    }
+    #[cfg(not(unix))]
+    if !verify_real_dir_owned(&target_norm) {
+        return None;
+    }
+    std::fs::canonicalize(&target_norm)
+        .ok()
+        .filter(|p| verify_real_dir_owned(p))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn heals_0300_dir_in_trusted_parent_and_rejects_world_writable_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+
+        let trusted_parent = tmp.path().join("trusted");
+        std::fs::create_dir(&trusted_parent)?;
+        std::fs::set_permissions(&trusted_parent, std::fs::Permissions::from_mode(0o700))?;
+        let trusted_child = trusted_parent.join("cache");
+        std::fs::create_dir(&trusted_child)?;
+        std::fs::set_permissions(&trusted_child, std::fs::Permissions::from_mode(0o300))?;
+        let healed = create_strict_dir_0700(&trusted_child, std::slice::from_ref(&trusted_child));
+        assert!(healed.is_some(), "expected trusted 0o300 child to heal");
+        assert_eq!(
+            std::fs::symlink_metadata(&trusted_child)?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let untrusted_parent = tmp.path().join("world_writable");
+        std::fs::create_dir(&untrusted_parent)?;
+        std::fs::set_permissions(&untrusted_parent, std::fs::Permissions::from_mode(0o777))?;
+        let untrusted_child = untrusted_parent.join("cache");
+        std::fs::create_dir(&untrusted_child)?;
+        std::fs::set_permissions(&untrusted_child, std::fs::Permissions::from_mode(0o300))?;
+        let rejected =
+            create_strict_dir_0700(&untrusted_child, std::slice::from_ref(&untrusted_child));
+        assert!(
+            rejected.is_none(),
+            "must refuse EACCES heal inside non-sticky world-writable parent"
+        );
+        // Restore permissions so tempdir cleanup succeeds.
+        std::fs::set_permissions(&untrusted_child, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+}

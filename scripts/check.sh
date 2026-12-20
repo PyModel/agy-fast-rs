@@ -28,7 +28,7 @@ fi
 
 cleanup() {
   local rc=$?
-  if [[ -e "$MSRV_DIR" ]]; then
+  if [[ ( -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ) && -e "$MSRV_DIR" ]]; then
     rm -rf "$MSRV_DIR" || true
   fi
   return "$rc"
@@ -132,7 +132,9 @@ echo "✓ cargo-deny ($((SECONDS - deny_start))s)"
 run_step 300 "Rustdoc" env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 run_step 600 "Tests (lib, bin, integration, doc)" cargo test --locked --no-fail-fast
 run_step 600 "MSRV 1.88.0 check" cargo +1.88.0 check --locked --target-dir "$MSRV_DIR"
-rm -rf "$MSRV_DIR"
+if [[ -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ]]; then
+  rm -rf "$MSRV_DIR"
+fi
 
 if command -v dist >/dev/null 2>&1; then
   run_step 120 "cargo-dist workflow sync" dist generate --check

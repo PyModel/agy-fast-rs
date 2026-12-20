@@ -9,17 +9,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+mod sync;
+
 pub use super::update_cmd::run_update;
 use super::{
-    InstallerOptions, MAX_LOCAL_RULE_BYTES, OPTIONAL_DOC_FILES, PLUGIN_NAME, RUNTIME_FILES,
-    agy_cli, bundle, config, doctor, is_strict_ancestor_path, lstat_safe, mcp_config,
-    native_binary_path, now_epoch_ms, path_exists, resolve_source_repo_root, rules, shims,
-    to_compare_path, tool_profile_tools_or_default,
+    InstallerOptions, MAX_LOCAL_RULE_BYTES, PLUGIN_NAME, agy_cli, bundle, config, doctor,
+    is_strict_ancestor_path, lstat_safe, mcp_config, native_binary_path, now_epoch_ms, path_exists,
+    resolve_source_repo_root, rules, shims, to_compare_path, tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{
     is_native_rust_plugin_install, random_hex_bytes, read_regular_file_nofollow_bounded,
     resolve_path,
 };
+use sync::collect_staged_sync_rel_paths;
+pub(crate) use sync::sync_staged_dir_in_place_atomically;
+pub use sync::{assert_source_files_present, copy_runtime_files, sync_runtime_files_atomically};
 
 static TRASH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -156,111 +160,6 @@ pub(crate) fn remove_target_path(target_path: &Path, quiet: bool) -> io::Result<
     fs::remove_file(target_path)
 }
 
-pub fn assert_source_files_present(src_root: &Path) -> Result<(), String> {
-    for rel in RUNTIME_FILES {
-        if !path_exists(&src_root.join(rel)) {
-            return Err(format!(
-                "Missing required file: {rel}. Ensure the pure-Rust repository files are intact before installing from source."
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn copy_runtime_files(src_root: &Path, dst_root: &Path) -> Result<(), String> {
-    assert_source_files_present(src_root)?;
-    fs::create_dir_all(dst_root)
-        .map_err(|e| format!("Failed to create target dir {}: {e}", dst_root.display()))?;
-    let mut to_copy: Vec<&str> = RUNTIME_FILES.to_vec();
-    for opt in OPTIONAL_DOC_FILES {
-        if path_exists(&src_root.join(opt)) {
-            to_copy.push(opt);
-        }
-    }
-    for rel in to_copy {
-        let src = src_root.join(rel);
-        let dst = dst_root.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
-        }
-        fs::copy(&src, &dst)
-            .map_err(|e| format!("Failed to copy {} to {}: {e}", src.display(), dst.display()))?;
-    }
-    bundle::install_native_binary_atomically(Some(src_root), dst_root).map_err(|e| {
-        format!(
-            "Failed to install native binary into {}: {e}",
-            dst_root.display()
-        )
-    })?;
-    Ok(())
-}
-
-/// Atomically sync runtime files in-place, writing `plugin.json` LAST so a partial failure
-/// never advances the installed version marker prematurely.
-pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> io::Result<()> {
-    if let Err(msg) = assert_source_files_present(src_root) {
-        return Err(io::Error::new(io::ErrorKind::NotFound, msg));
-    }
-    fs::create_dir_all(dst_root)?;
-    let mut to_copy: Vec<&str> = RUNTIME_FILES
-        .iter()
-        .copied()
-        .filter(|rel| *rel != "plugin.json")
-        .collect();
-    for opt in OPTIONAL_DOC_FILES {
-        if path_exists(&src_root.join(opt)) {
-            to_copy.push(opt);
-        }
-    }
-    to_copy.push("plugin.json");
-
-    // Stage and validate all runtime assets before touching live files or the binary.
-    let parent = dst_root
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stage = tempfile::Builder::new()
-        .prefix(".agy-fast-sync-")
-        .tempdir_in(parent)?;
-    for rel in &to_copy {
-        let src = src_root.join(rel);
-        let dst = stage.path().join(rel);
-        if let Some(dir) = dst.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::copy(&src, &dst)?;
-    }
-    bundle::validate_sync_destination_layout(dst_root, &to_copy)?;
-
-    let guard = bundle::swap_native_binary_with_backup(Some(src_root), dst_root)?;
-    let backup_root = stage.path().join(".agy-fast-orig");
-    let mut runtime_rollback = bundle::RuntimeRollback::new();
-    let pid = std::process::id();
-    let mut seq = 0usize;
-    for rel in &to_copy {
-        if let Err(write_err) = bundle::write_staged_runtime_file(
-            stage.path(),
-            dst_root,
-            rel,
-            pid,
-            &mut seq,
-            &backup_root,
-            &mut runtime_rollback,
-        ) {
-            let runtime_res = runtime_rollback.rollback();
-            let binary_res = guard.rollback();
-            return Err(bundle::combine_rollback_results(
-                write_err,
-                runtime_res,
-                binary_res,
-            ));
-        }
-    }
-    guard.commit();
-    Ok(())
-}
-
 struct IsolatedSyncSpec<'a> {
     source: &'a bundle::PluginSource,
     primary_global_dir: &'a Path,
@@ -377,9 +276,19 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
                 .is_some_and(|st| st.is_dir() && !st.file_type().is_symlink())
             && is_locked_error(&rename_err)
         {
-            if let Err(sync_err) =
-                bundle::sync_runtime_files_from_source_atomically(req.source, req.resolved_dst)
-            {
+            // Sync the already-staged tree (runtime files + applied settings + restored local
+            // rules) under one rollback guard, writing plugin.json last so partial failure
+            // never advances the installed version or drops settings/rules.
+            let sync_res = collect_staged_sync_rel_paths(stage_dir.path()).and_then(|rels| {
+                let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+                sync_staged_dir_in_place_atomically(
+                    stage_dir.path(),
+                    req.resolved_dst,
+                    Some(stage_dir.path()),
+                    &rel_refs,
+                )
+            });
+            if let Err(sync_err) = sync_res {
                 if is_locked_error(&sync_err) {
                     return Err(format_locked_target_error(req.resolved_dst, &sync_err));
                 }
@@ -388,18 +297,7 @@ fn stage_and_swap_copy(req: &StageCopyRequest<'_>) -> Result<(Vec<String>, bool)
                     req.resolved_dst.display()
                 ));
             }
-            apply_copied_plugin_settings(
-                req.resolved_dst,
-                req.resolved_dst,
-                req.source,
-                req.tool_loading,
-                req.tool_profile,
-                req.rules_profile,
-                req.effective_cmd,
-            )?;
-            let (in_place_restored, _) =
-                rules::restore_local_rule_files(req.resolved_dst, req.preserved_local)?;
-            return Ok((in_place_restored, true));
+            return Ok((restored, true));
         }
         if is_locked_error(&rename_err) {
             return Err(format_locked_target_error(req.resolved_dst, &rename_err));

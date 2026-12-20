@@ -16,8 +16,9 @@ use crate::outliners::{
 };
 use crate::protocol::mcp::McpToolResult;
 use crate::utils::arg_validation::{
-    CorruptedItem, EXAMPLE_QUICK_OUTLINE, EXAMPLE_READ_SLICES, EXAMPLE_READ_SLICES_LINE_RANGE,
-    EXAMPLE_READ_SLICES_SYMBOLS, ParsedArrayResult, format_corrupted_array_error, is_plain_object,
+    EXAMPLE_QUICK_OUTLINE, EXAMPLE_READ_SLICES, EXAMPLE_READ_SLICES_LINE_RANGE,
+    EXAMPLE_READ_SLICES_SYMBOLS, OwnedCorruptedItem, ParsedArrayResult, corrupted_literal_value,
+    format_owned_corrupted, is_null_or_bool, is_plain_object, js_string_of_value, js_to_f64,
     parse_maybe_json_array, parse_maybe_string_or_json_array, with_validation_example,
 };
 use crate::utils::fs_utils::{
@@ -25,14 +26,15 @@ use crate::utils::fs_utils::{
     fingerprint_from_meta, relative_path, resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::{
-    DEFAULT_INLINE_MAX_BYTES, TruncateMode, fit_sections_to_byte_budget,
+    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
 };
 use crate::utils::symbol_shorthand::{
     split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
 };
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
-    format_did_you_mean_suffix_sync, get_cached_outline, set_cached_outline,
+    format_did_you_mean_suffix_sync, get_cached_outline, get_cached_skeleton, set_cached_outline,
+    set_cached_skeleton,
 };
 
 const MAX_OUTLINES: usize = 40;
@@ -960,9 +962,7 @@ pub fn run_quick_outline(args: &Map<String, Value>, default_cwd: &Path) -> McpTo
 }
 
 mod budget;
-use budget::{
-    compute_water_fill_budgets, format_outline_truncation_footer, pack_outline_to_budget,
-};
+use budget::{format_outline_truncation_footer, pack_outline_to_budget};
 mod preload;
 use preload::{
     FileLoadPlan, PreloadedFile, ensure_plan, format_encoding_tag, preload_unique_files,
@@ -978,7 +978,6 @@ use render::render_slices;
 
 mod requests;
 use requests::{
-    OwnedCorruptedItem, RawSliceRequest, SymbolSliceRequest, corrupted_literal_value,
-    format_owned_corrupted, is_null_or_bool, js_string_of_value, js_to_f64, json_stringify,
-    parse_slice_shorthand, parse_symbol_shorthand,
+    RawSliceRequest, SymbolSliceRequest, json_stringify, parse_slice_shorthand,
+    parse_symbol_shorthand,
 };

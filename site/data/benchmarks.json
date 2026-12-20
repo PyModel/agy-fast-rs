@@ -1,10 +1,10 @@
 {
   "schemaVersion": "1.0",
-  "generatedAtUtc": "2026-12-19T20:45:05Z",
+  "generatedAtUtc": "2026-12-20T02:47:00Z",
   "project": {
     "name": "agy-fast-rs",
-    "version": "0.5.0",
-    "gitSha": "3116edff624a",
+    "version": "0.6.0",
+    "gitSha": "1bd792ccea20",
     "repository": "https://github.com/PyModel/agy-fast-rs"
   },
   "environment": {
@@ -12,80 +12,80 @@
     "cpu": "Apple M5 Max",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "profile": "release (lto=thin, codegen-units=1, strip=symbols)",
-    "binaryBytes": 9014080,
-    "binaryMb": 8.6,
-    "samplesPerLatencyMetric": 25
+    "binaryBytes": 9284272,
+    "binaryMb": 8.85,
+    "samplesPerLatencyMetric": 41
   },
   "latency": {
     "coldStartInitializeAndList": {
-      "minMs": 7.42,
-      "p50Ms": 11.86,
-      "p95Ms": 148.04,
-      "meanMs": 31.65
+      "minMs": 5.48,
+      "p50Ms": 6.55,
+      "p95Ms": 11.15,
+      "meanMs": 7.43
     },
     "sessionStartHook": {
-      "minMs": 17.43,
-      "p50Ms": 52.93,
-      "p95Ms": 96.21,
-      "meanMs": 51.45,
-      "payloadBytes": 1505
+      "minMs": 15.23,
+      "p50Ms": 18.18,
+      "p95Ms": 31.59,
+      "meanMs": 20.27,
+      "payloadBytes": 1491
     },
     "warmBatchSearch5Queries": {
-      "minMs": 12.6,
-      "p50Ms": 25.01,
-      "p95Ms": 90.72,
-      "meanMs": 31.15
+      "minMs": 12.26,
+      "p50Ms": 17.49,
+      "p95Ms": 29.77,
+      "meanMs": 18.7
     },
     "warmQuickOutline6Files": {
-      "minMs": 2.91,
-      "p50Ms": 5.21,
-      "p95Ms": 24.04,
-      "meanMs": 9.4
+      "minMs": 0.33,
+      "p50Ms": 0.44,
+      "p95Ms": 0.61,
+      "meanMs": 0.51
     },
     "warmReadSlices2Symbols": {
-      "minMs": 0.78,
-      "p50Ms": 1.18,
-      "p95Ms": 17.69,
-      "meanMs": 4.61
+      "minMs": 0.52,
+      "p50Ms": 0.67,
+      "p95Ms": 1.44,
+      "meanMs": 0.79
     },
     "warmApplyEdits3Files": {
-      "minMs": 1.68,
-      "p50Ms": 10.97,
-      "p95Ms": 30.05,
-      "meanMs": 15.55
+      "minMs": 0.85,
+      "p50Ms": 1.38,
+      "p95Ms": 2.29,
+      "meanMs": 1.5
     },
     "runChecks3Concurrent": {
-      "minMs": 147.57,
-      "p50Ms": 171.24,
-      "p95Ms": 279.44,
-      "meanMs": 182.05
+      "minMs": 144.46,
+      "p50Ms": 148.2,
+      "p95Ms": 156.71,
+      "meanMs": 149.2
     },
     "runChecks3Sequential": {
-      "minMs": 455.74,
-      "p50Ms": 532.9,
-      "p95Ms": 625.98,
-      "meanMs": 531.49
+      "minMs": 426.24,
+      "p50Ms": 437.05,
+      "p95Ms": 457.98,
+      "meanMs": 439.83
     },
-    "runChecksConcurrencySpeedup": 3.11
+    "runChecksConcurrencySpeedup": 2.95
   },
   "contextCompression": {
     "quickOutline6RustFiles": {
       "fileCount": 6,
-      "rawBytes": 222087,
-      "rawEstTokens": 55522,
-      "batchedBytes": 8418,
-      "batchedEstTokens": 2105,
-      "reductionRatio": 26.38,
-      "tokensSavedPct": 96.2
+      "rawBytes": 193286,
+      "rawEstTokens": 48322,
+      "batchedBytes": 8425,
+      "batchedEstTokens": 2107,
+      "reductionRatio": 22.94,
+      "tokensSavedPct": 95.6
     },
     "readSlices2Symbols": {
       "fileCount": 2,
-      "rawBytes": 68652,
-      "rawEstTokens": 17163,
+      "rawBytes": 67769,
+      "rawEstTokens": 16943,
       "batchedBytes": 8427,
       "batchedEstTokens": 2107,
-      "reductionRatio": 8.15,
-      "tokensSavedPct": 87.7
+      "reductionRatio": 8.04,
+      "tokensSavedPct": 87.6
     },
     "batchSearchRoundTrips": {
       "queriesInOneCall": 5,
@@ -97,23 +97,23 @@
     "inlineResponseCapBytes": 8800,
     "schemas": {
       "fullStandard": {
-        "bytes": 6417,
-        "estTokens": 1605,
+        "bytes": 5561,
+        "estTokens": 1391,
         "toolCount": 5
       },
       "fullMinimalCompat": {
-        "bytes": 5891,
-        "estTokens": 1473,
+        "bytes": 5035,
+        "estTokens": 1259,
         "toolCount": 5
       },
       "minimalProfile": {
-        "bytes": 4286,
-        "estTokens": 1072,
+        "bytes": 3854,
+        "estTokens": 964,
         "toolCount": 3
       },
       "readonlyProfile": {
-        "bytes": 3497,
-        "estTokens": 875,
+        "bytes": 2978,
+        "estTokens": 745,
         "toolCount": 3
       }
     },
@@ -138,8 +138,8 @@
         "label": "Explore module (6 outlines + 4 searches)",
         "serialCalls": 10,
         "batchedCalls": 2,
-        "batchedLocalExecMs": 30.22,
-        "serialLocalExecMs": 70.34,
+        "batchedLocalExecMs": 17.93,
+        "serialLocalExecMs": 44.38,
         "toolsUsed": "quick_outline + batch_search"
       },
       {
@@ -147,8 +147,8 @@
         "label": "Multi-file refactor (4 edits + verify)",
         "serialCalls": 5,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 130.97,
-        "serialLocalExecMs": 141.94,
+        "batchedLocalExecMs": 121.38,
+        "serialLocalExecMs": 122.76,
         "toolsUsed": "apply_edits(verify)"
       },
       {
@@ -156,8 +156,8 @@
         "label": "Pre-PR verification (4 checks)",
         "serialCalls": 4,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 171.24,
-        "serialLocalExecMs": 708.76,
+        "batchedLocalExecMs": 148.2,
+        "serialLocalExecMs": 581.28,
         "toolsUsed": "run_checks(compact)"
       },
       {
@@ -165,10 +165,284 @@
         "label": "Cross-repo hunt (8 text/regex/git queries)",
         "serialCalls": 8,
         "batchedCalls": 1,
-        "batchedLocalExecMs": 35.01,
-        "serialLocalExecMs": 112.55,
+        "batchedLocalExecMs": 24.49,
+        "serialLocalExecMs": 78.7,
         "toolsUsed": "batch_search"
       }
     ]
+  },
+  "vsTypescript": {
+    "reference": {
+      "name": "INK-Q/agy-fast (TypeScript / Node.js)",
+      "repository": "https://github.com/INK-Q/agy-fast",
+      "version": "0.4.0",
+      "gitSha": "572a694ec766",
+      "runtime": "Node.js v24.22.2"
+    },
+    "samples": 41,
+    "methodology": "Interleaved round-robin execution on the same host with isolated temp HOME directories and identical workloads: 2,000-file polyglot MCP benchmark (scripts/bench_mcp.py) plus real-repo SessionStart, 6-file skeleton quick_outline, peak RSS, and exact per-turn rules+schema bytes.",
+    "latency": {
+      "polyglot": {
+        "initialize": {
+          "ink": {
+            "minMs": 41.28,
+            "p50Ms": 45.18,
+            "p95Ms": 50.82,
+            "maxMs": 55.29,
+            "meanMs": 45.79
+          },
+          "candidate": {
+            "minMs": 4.09,
+            "p50Ms": 4.75,
+            "p95Ms": 5.69,
+            "maxMs": 6.37,
+            "meanMs": 4.83
+          },
+          "p50Speedup": {
+            "ink": 9.52
+          }
+        },
+        "firstSearch": {
+          "ink": {
+            "minMs": 31.94,
+            "p50Ms": 35.69,
+            "p95Ms": 40.85,
+            "maxMs": 44.16,
+            "meanMs": 36.2
+          },
+          "candidate": {
+            "minMs": 19.48,
+            "p50Ms": 21.9,
+            "p95Ms": 24.5,
+            "maxMs": 26.16,
+            "meanMs": 22.01
+          },
+          "p50Speedup": {
+            "ink": 1.63
+          }
+        },
+        "search1": {
+          "ink": {
+            "minMs": 22.88,
+            "p50Ms": 26.7,
+            "p95Ms": 34.32,
+            "maxMs": 36.23,
+            "meanMs": 27.22
+          },
+          "candidate": {
+            "minMs": 1.73,
+            "p50Ms": 2.54,
+            "p95Ms": 5.13,
+            "maxMs": 7.74,
+            "meanMs": 2.9
+          },
+          "p50Speedup": {
+            "ink": 10.53
+          }
+        },
+        "search4": {
+          "ink": {
+            "minMs": 56.1,
+            "p50Ms": 61.99,
+            "p95Ms": 73.84,
+            "maxMs": 81.44,
+            "meanMs": 63.45
+          },
+          "candidate": {
+            "minMs": 2.04,
+            "p50Ms": 2.99,
+            "p95Ms": 4.97,
+            "maxMs": 8.01,
+            "meanMs": 3.19
+          },
+          "p50Speedup": {
+            "ink": 20.71
+          }
+        },
+        "slice": {
+          "ink": {
+            "minMs": 0.42,
+            "p50Ms": 0.68,
+            "p95Ms": 1.35,
+            "maxMs": 2.38,
+            "meanMs": 0.76
+          },
+          "candidate": {
+            "minMs": 0.27,
+            "p50Ms": 0.43,
+            "p95Ms": 1.05,
+            "maxMs": 1.68,
+            "meanMs": 0.54
+          },
+          "p50Speedup": {
+            "ink": 1.57
+          }
+        },
+        "outline": {
+          "ink": {
+            "minMs": 0.26,
+            "p50Ms": 0.46,
+            "p95Ms": 1.31,
+            "maxMs": 2.77,
+            "meanMs": 0.56
+          },
+          "candidate": {
+            "minMs": 0.26,
+            "p50Ms": 0.38,
+            "p95Ms": 0.85,
+            "maxMs": 1.03,
+            "meanMs": 0.43
+          },
+          "p50Speedup": {
+            "ink": 1.23
+          }
+        },
+        "editPreview": {
+          "ink": {
+            "minMs": 0.39,
+            "p50Ms": 0.65,
+            "p95Ms": 1.73,
+            "maxMs": 2.56,
+            "meanMs": 0.8
+          },
+          "candidate": {
+            "minMs": 0.31,
+            "p50Ms": 0.44,
+            "p95Ms": 1.07,
+            "maxMs": 1.15,
+            "meanMs": 0.52
+          },
+          "p50Speedup": {
+            "ink": 1.47
+          }
+        },
+        "checks": {
+          "ink": {
+            "minMs": 4.84,
+            "p50Ms": 6.45,
+            "p95Ms": 10.18,
+            "maxMs": 12.25,
+            "meanMs": 6.98
+          },
+          "candidate": {
+            "minMs": 4.69,
+            "p50Ms": 5.75,
+            "p95Ms": 8.12,
+            "maxMs": 9.67,
+            "meanMs": 6.09
+          },
+          "p50Speedup": {
+            "ink": 1.12
+          }
+        }
+      },
+      "sessionStart": {
+        "ts": {
+          "minMs": 48.6,
+          "p50Ms": 63.62,
+          "p95Ms": 82.37,
+          "meanMs": 64.08
+        },
+        "rust": {
+          "minMs": 14.73,
+          "p50Ms": 22.34,
+          "p95Ms": 28.95,
+          "meanMs": 21.94
+        },
+        "tsBytes": 1524,
+        "rustBytes": 1491,
+        "p50Speedup": 2.85
+      },
+      "outline6RustFiles": {
+        "ts": {
+          "minMs": 5.67,
+          "p50Ms": 6.73,
+          "p95Ms": 10.3,
+          "meanMs": 7.01
+        },
+        "rust": {
+          "minMs": 0.48,
+          "p50Ms": 0.68,
+          "p95Ms": 1.05,
+          "meanMs": 0.71
+        },
+        "tsBytes": 8148,
+        "rustBytes": 8425,
+        "p50Speedup": 9.9
+      }
+    },
+    "memoryRssMb": {
+      "ts": 58.69,
+      "rust": 15.31,
+      "reductionRatio": 3.83,
+      "savedPct": 73.9
+    },
+    "promptOverheadPerTurn": {
+      "rules": {
+        "ts": {
+          "bytes": 8078,
+          "estTokens": 2020
+        },
+        "rustDefault": {
+          "bytes": 3953,
+          "estTokens": 989,
+          "savedPct": 51.1,
+          "reductionRatio": 2.04
+        },
+        "rustCompact": {
+          "bytes": 2731,
+          "estTokens": 683,
+          "savedPct": 66.2,
+          "reductionRatio": 2.96
+        }
+      },
+      "schema": {
+        "ts": {
+          "bytes": 5409,
+          "estTokens": 1353,
+          "toolCount": 5
+        },
+        "rustFull": {
+          "bytes": 5561,
+          "estTokens": 1391,
+          "toolCount": 5
+        },
+        "rustMinimalCompat": {
+          "bytes": 5035,
+          "estTokens": 1259,
+          "toolCount": 5
+        },
+        "rustMinimalProfile": {
+          "bytes": 3854,
+          "estTokens": 964,
+          "toolCount": 3
+        },
+        "rustReadonlyProfile": {
+          "bytes": 2978,
+          "estTokens": 745,
+          "toolCount": 3
+        }
+      },
+      "combined": {
+        "tsDefault": {
+          "bytes": 13487,
+          "estTokens": 3373
+        },
+        "rustDefault": {
+          "bytes": 9514,
+          "estTokens": 2380,
+          "savedTokensPerTurn": 993,
+          "savedPct": 29.4,
+          "savedTokens40Turns": 39720
+        },
+        "rustCompactMinimal": {
+          "bytes": 6585,
+          "estTokens": 1647,
+          "savedTokensPerTurn": 1726,
+          "savedPct": 51.2,
+          "savedTokens40Turns": 69040
+        }
+      }
+    }
   }
 }

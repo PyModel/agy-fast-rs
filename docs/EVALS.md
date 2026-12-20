@@ -104,8 +104,16 @@ agy-fast-mcp benchmark surfaces --since 14d
 
 ## GitHub Pages Docs & Reproducible Benchmarks
 
-The interactive documentation and benchmark portal deploys automatically to GitHub Pages at `https://pymodel.github.io/agy-fast-rs/` via `.github/workflows/docs.yml`. Regenerate `site/data/benchmarks.json` against a fresh local release build at any time:
+The interactive documentation and benchmark portal deploys automatically to GitHub Pages at `https://pymodel.github.io/agy-fast-rs/` via `.github/workflows/docs.yml`, and the README displays dark/light SVG charts generated directly from `site/data/benchmarks.json`:
+
+- `assets/bench-speed-vs-ts-{dark,light}.svg` — Rust vs TypeScript (`INK-Q/agy-fast`) latency & peak RSS comparison
+- `assets/bench-tokens-vs-ts-{dark,light}.svg` — Per-turn prompt token overhead vs TypeScript & real-repo context compression
+
+Regenerate `site/data/benchmarks.json` (including head-to-head TypeScript comparison data) and all README SVG charts against a fresh local release build:
 
 ```sh
-./evals/measure_docs_benchmarks.sh
+./evals/measure_docs_benchmarks.sh --ink /path/to/INK-Q/agy-fast --samples 41
+python3 scripts/generate_benchmark_charts.py
 ```
+
+Omit `--ink` to regenerate only the standalone `agy-fast-rs` release benchmarks.

@@ -1,92 +1,11 @@
 use super::{
-    CorruptedItem, EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map, Path,
-    RE_SLICE_SHORTHAND, Value, format_corrupted_array_error, js_trim, resolve_path,
-    split_symbol_shorthand_candidates, split_symbol_shorthand_spec, with_validation_example,
+    EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map, Path, RE_SLICE_SHORTHAND,
+    Value, js_trim, resolve_path, split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
+    with_validation_example,
 };
-
-pub(super) struct OwnedCorruptedItem {
-    pub(super) label: String,
-    pub(super) value: Option<Value>,
-    pub(super) expected: &'static str,
-}
-
-pub(super) fn format_owned_corrupted(
-    header: &str,
-    tool_name: &str,
-    items: &[OwnedCorruptedItem],
-    fallback_advice: &str,
-) -> String {
-    let borrowed: Vec<CorruptedItem<'_>> = items
-        .iter()
-        .map(|it| CorruptedItem {
-            label: it.label.clone(),
-            value: it.value.as_ref(),
-            expected: Some(it.expected),
-        })
-        .collect();
-    format_corrupted_array_error(header, tool_name, &borrowed, fallback_advice)
-}
-
-pub(super) fn corrupted_literal_value(value: Option<bool>) -> Value {
-    match value {
-        Some(b) => Value::Bool(b),
-        None => Value::Null,
-    }
-}
-
-pub(super) fn is_null_or_bool(v: &Value) -> bool {
-    matches!(v, Value::Null | Value::Bool(_))
-}
 
 pub(super) fn json_stringify(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
-}
-
-pub(super) fn js_to_f64(v: &Value) -> f64 {
-    match v {
-        Value::Null => 0.0,
-        Value::Bool(b) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-        Value::String(s) => {
-            let trimmed = js_trim(s);
-            if trimmed.is_empty() {
-                0.0
-            } else {
-                trimmed.parse::<f64>().unwrap_or(f64::NAN)
-            }
-        }
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                0.0
-            } else if arr.len() == 1 {
-                arr.first().map_or(0.0, js_to_f64)
-            } else {
-                f64::NAN
-            }
-        }
-        Value::Object(_) => f64::NAN,
-    }
-}
-
-pub(super) fn js_string_of_value(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => arr
-            .iter()
-            .map(js_string_of_value)
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".to_string(),
-    }
 }
 
 pub(super) enum RawSliceRequest {

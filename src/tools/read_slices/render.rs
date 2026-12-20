@@ -29,10 +29,12 @@ pub(super) fn render_slices(
 
     for raw_path in outlines {
         let abs_path = resolve_path(raw_path, Some(base_cwd));
+        let rel_path = rel_display_path(base_cwd, &abs_path);
         let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
         entry.needs_symbols = true;
         if outline_mode == OutlineMode::Skeleton {
             entry.needs_full_lines = true;
+            entry.needs_skeleton_cache_rel = Some(rel_path);
         } else {
             entry.needs_outline_cache_only = true;
         }
@@ -83,6 +85,8 @@ pub(super) fn render_slices(
         let abs_path = resolve_path(path_str, Some(base_cwd));
         let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
         entry.needs_outline_cache_only = false;
+        entry.needs_skeleton_cache_rel = None;
+        entry.needs_revision = true;
         let mut req_max_end = 0usize;
         for pair in raw_ranges.into_iter().flatten() {
             let sf = js_to_f64(&pair.0).trunc();
@@ -107,8 +111,10 @@ pub(super) fn render_slices(
         let abs_path = resolve_path(&req.path, Some(base_cwd));
         let entry = ensure_plan(&mut plan_map, &mut plan_order, abs_path);
         entry.needs_outline_cache_only = false;
+        entry.needs_skeleton_cache_rel = None;
         entry.needs_full_lines = true;
         entry.needs_symbols = true;
+        entry.needs_revision = true;
     }
 
     let plans: Vec<FileLoadPlan> = plan_order
@@ -139,6 +145,9 @@ pub(super) fn render_slices(
                     format_encoding_tag(*encoding),
                 );
                 section_entries.push(RenderedSection::from_built(built));
+            }
+            Some(Ok(PreloadedFile::CachedSkeleton(built))) => {
+                section_entries.push(RenderedSection::from_built(built.clone()));
             }
             Some(Ok(PreloadedFile::Loaded { file, symbols })) => {
                 let abs_str = abs_path.to_string_lossy();

@@ -14,7 +14,7 @@ use super::{
     ANTIGRAVITY_RULE_NEAR_CAP_BYTES, EXPECTED_MCP_TOOLS, InstallerOptions, MAX_CONFIG_FILE_BYTES,
     MAX_INSPECTED_LOCAL_RULE_FILES, MAX_LOCAL_RULE_BYTES, SPILL_CONFIG_MAX_BYTES,
     VALID_LOCAL_RULE_TRIGGERS, config, escape_posix_double_quoted, is_native_mcp_command,
-    lstat_safe, mcp_config, read_file_nofollow_bounded_string, to_compare_path, tool_profile_tools,
+    lstat_safe, mcp_config, read_file_nofollow_bounded_string, tool_profile_tools,
     write_file_atomically,
 };
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
@@ -763,102 +763,23 @@ pub fn inspect_swarm_rules_status() -> Value {
 pub(crate) fn inspect_swarm_rules_status_with_cached_config(
     _cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
 ) -> Value {
-    let paths = config::resolve_spill_cache_paths();
-    let raw_env = std::env::var("AGY_FAST_SWARM_RULES")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let custom_cache = std::env::var("AGY_FAST_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let gemini_home = std::env::var("GEMINI_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mut enabled = false;
-    let mut source = "default";
-    let mut env_value: Option<String> = None;
+    let probe = super::probe_safe_cache_bool_flag(
+        "AGY_FAST_SWARM_RULES",
+        "swarmRules",
+        false,
+        config::parse_swarm_rules_flag_value,
+        config::parse_swarm_rules_value,
+    );
+    let enabled = probe.enabled;
+    let source = probe.source;
+    let env_value = probe.env_value;
     let mut tracked_count: usize = 0;
     let mut active_count: usize = 0;
-    let mut state_path: Option<PathBuf> = paths
+    let mut state_path: Option<PathBuf> = probe
+        .paths
         .as_ref()
         .map(|p| p.cache_dir.join(SWARM_RULES_STATE_FILENAME));
-
-    let primary_check = match &paths {
-        Some(p) => {
-            let parent_strict = p
-                .strict_dirs
-                .get(..p.strict_dirs.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            config::verify_safe_cache_dir(&p.cache_dir, parent_strict)
-        }
-        None => config::SafeCacheDirCheck {
-            safe_dir: None,
-            unsafe_path: false,
-        },
-    };
-
-    let updater_cache_dir = config::get_updater_cache_dir();
-    let same_as_primary = paths
-        .as_ref()
-        .is_some_and(|p| to_compare_path(&updater_cache_dir) == to_compare_path(&p.cache_dir));
-    let updater_check = if same_as_primary {
-        primary_check.clone()
-    } else {
-        let owned = if custom_cache.is_some() {
-            vec![updater_cache_dir.clone()]
-        } else {
-            let mut v = Vec::new();
-            if let Some(p) = updater_cache_dir.parent() {
-                v.push(p.to_path_buf());
-            }
-            v.push(updater_cache_dir.clone());
-            v
-        };
-        config::verify_safe_cache_dir(&updater_cache_dir, &owned)
-    };
-
-    let read_cfg_for_safe_dir = |dir: &Path| {
-        config::read_safe_cache_config_json(dir, false)
-            .ok()
-            .flatten()
-    };
-
-    if let Some(ref raw) = raw_env
-        && let Some(parsed) = config::parse_swarm_rules_flag_value(raw)
-    {
-        enabled = parsed;
-        source = "env";
-        env_value = Some(raw.clone());
-    } else {
-        let primary_val = primary_check
-            .safe_dir
-            .as_deref()
-            .and_then(&read_cfg_for_safe_dir)
-            .and_then(|c| {
-                c.get("swarmRules")
-                    .and_then(config::parse_swarm_rules_value)
-            });
-        if let Some(val) = primary_val {
-            enabled = val;
-            source = "config";
-        } else if custom_cache.is_none()
-            && gemini_home.is_some()
-            && let Some(val) = updater_check
-                .safe_dir
-                .as_deref()
-                .and_then(&read_cfg_for_safe_dir)
-                .and_then(|c| {
-                    c.get("swarmRules")
-                        .and_then(config::parse_swarm_rules_value)
-                })
-        {
-            enabled = val;
-            source = "config";
-        }
-    }
+    let primary_check = probe.primary_check;
 
     if let Some(ref safe_dir) = primary_check.safe_dir {
         let sp = safe_dir.join(SWARM_RULES_STATE_FILENAME);
@@ -887,7 +808,7 @@ pub(crate) fn inspect_swarm_rules_status_with_cached_config(
         String::from("envValue"),
         env_value.map_or(Value::Null, Value::String),
     );
-    if raw_env.is_some() {
+    if probe.has_raw_env {
         out.insert(
             String::from("envOverride"),
             Value::String(String::from("AGY_FAST_SWARM_RULES")),

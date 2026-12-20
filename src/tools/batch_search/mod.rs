@@ -20,14 +20,14 @@ use crate::utils::arg_validation::{
     CorruptedItem, EXAMPLE_BATCH_SEARCH, ParsedArrayResult, format_corrupted_array_error,
     is_plain_object, parse_maybe_json_array, with_validation_example,
 };
-use crate::utils::fs_utils::{DirCache, WalkResult, resolve_path};
+use crate::utils::fs_utils::{DirCache, resolve_path};
 use crate::utils::gitignore::{DEFAULT_MAX_IGNORE_CACHE_ENTRIES, IgnoreCache};
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
 };
-use crate::utils::spill::{ReserveSpillOptions, SpillToolName, reserve_spill};
+use crate::utils::spill::{SpillToolName, reserve_and_commit_spill_async};
 use crate::utils::utf16::{js_trim, utf16_len};
-use crate::utils::workspace_cache::format_did_you_mean_suffix_sync;
+use crate::utils::workspace_cache::{SharedWalkResult, format_did_you_mean_suffix_sync};
 
 use self::content::{
     ContentSearchResult, FileMatches, MAX_CONTEXT_LINES, PERMISSION_DENIED_WARNING,
@@ -39,7 +39,7 @@ use self::git::run_git_query;
 use self::glob_fuzzy::{has_glob_fallback_candidate, run_fuzzy_query, run_glob_query};
 use self::smart::{
     CustomFitFn, SymbolModeOpts, build_enclosing_section, build_symbol_regex_pattern,
-    build_symbol_section, run_related_query,
+    build_symbol_section, run_related_queries_fused, run_related_query,
 };
 
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS: u64 = 60_000;
@@ -99,7 +99,7 @@ pub struct SearchQuery {
 }
 
 type BatchWalkKey = (PathBuf, bool);
-type BatchWalkCell = Arc<OnceLock<WalkResult>>;
+type BatchWalkCell = Arc<OnceLock<SharedWalkResult>>;
 
 #[test]
 fn concurrent_walks_are_shared_only_for_matching_keys() {
@@ -111,7 +111,7 @@ fn concurrent_walks_are_shared_only_for_matching_keys() {
             scope.spawn(move || {
                 cache.get_or_walk(Path::new("."), hidden, || {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    WalkResult::default()
+                    crate::utils::fs_utils::WalkResult::default().into()
                 });
             });
         }
@@ -127,9 +127,14 @@ pub(crate) struct BatchWalkCache {
 }
 
 impl BatchWalkCache {
-    pub(crate) fn get_or_walk<F>(&self, root: &Path, include_hidden: bool, walk_fn: F) -> WalkResult
+    pub(crate) fn get_or_walk<F>(
+        &self,
+        root: &Path,
+        include_hidden: bool,
+        walk_fn: F,
+    ) -> SharedWalkResult
     where
-        F: FnOnce() -> WalkResult,
+        F: FnOnce() -> SharedWalkResult,
     {
         let cell = {
             let mut guard = self
@@ -284,174 +289,6 @@ fn runtime_err(header: String, msg: &str) -> ExecutedQuerySection {
         custom_fit: None,
         content_result: None,
     }
-}
-
-fn parse_optional_string(
-    map: &Map<String, Value>,
-    key: &str,
-    err_msg: &'static str,
-) -> Result<Option<String>, &'static str> {
-    match non_null(map, key) {
-        None => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(err_msg),
-    }
-}
-
-fn parse_optional_bool(
-    map: &Map<String, Value>,
-    key: &str,
-    err_msg: &'static str,
-) -> Result<Option<bool>, &'static str> {
-    match non_null(map, key) {
-        None => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(err_msg),
-    }
-}
-
-struct ParsedQuery {
-    index: usize,
-    header: String,
-    query: SearchQuery,
-    effective_path: Option<String>,
-    search_root: PathBuf,
-}
-
-fn parse_raw_query(
-    raw_query: &Map<String, Value>,
-    index: usize,
-    base_cwd: &Path,
-) -> Result<ParsedQuery, ExecutedQuerySection> {
-    let path_str = non_null(raw_query, "path")
-        .and_then(Value::as_str)
-        .map(js_trim)
-        .filter(|s| !s.is_empty());
-    let cwd_str = non_null(raw_query, "cwd")
-        .and_then(Value::as_str)
-        .map(js_trim)
-        .filter(|s| !s.is_empty());
-    let effective_path = path_str.or(cwd_str);
-
-    let type_disp = value_as_js_string(raw_query.get("type"));
-    let pat_disp = value_as_js_string(raw_query.get("pattern"));
-    let header = match effective_path {
-        Some(ep) => format!("## Query {} [{type_disp}] {pat_disp} (in {ep})", index + 1),
-        None => format!("## Query {} [{type_disp}] {pat_disp}", index + 1),
-    };
-
-    let Some(pattern) = raw_query
-        .get("pattern")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return Err(schema_err(
-            header,
-            "Query 'pattern' must be a non-empty string",
-        ));
-    };
-
-    let path = match parse_optional_string(raw_query, "path", "Query 'path' must be a string path")
-    {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let cwd = match parse_optional_string(raw_query, "cwd", "Query 'cwd' must be a string path") {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let glob = match parse_optional_string(raw_query, "glob", "Query 'glob' must be a string") {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let file_type = match parse_optional_string(raw_query, "fileType", "fileType must be a string")
-    {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let multiline = match parse_optional_bool(raw_query, "multiline", "multiline must be a boolean")
-    {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let enclosing = match parse_optional_bool(raw_query, "enclosing", "enclosing must be a boolean")
-    {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-    let case_sensitive = match parse_optional_bool(
-        raw_query,
-        "caseSensitive",
-        "caseSensitive must be a boolean",
-    ) {
-        Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
-    };
-
-    let output_mode = match non_null_non_empty_str(raw_query, "outputMode") {
-        None => OutputMode::Content,
-        Some(Value::String(s)) => match s.as_str() {
-            "content" => OutputMode::Content,
-            "files_with_matches" => OutputMode::FilesWithMatches,
-            "count" => OutputMode::Count,
-            _ => return Err(schema_err(header, "Invalid outputMode")),
-        },
-        Some(_) => return Err(schema_err(header, "Invalid outputMode")),
-    };
-
-    let sort_by = match non_null_non_empty_str(raw_query, "sortBy") {
-        None => None,
-        Some(Value::String(s)) if s == "path" || s == "mtime" => Some(s.clone()),
-        Some(_) => return Err(schema_err(header, "Invalid sortBy")),
-    };
-
-    let Some(query_type) = raw_query
-        .get("type")
-        .and_then(Value::as_str)
-        .and_then(SearchQueryType::parse)
-    else {
-        return Err(schema_err(
-            header,
-            &format!("Unsupported query type: {type_disp}"),
-        ));
-    };
-
-    if query_type == SearchQueryType::Symbol && js_trim(&pattern).is_empty() {
-        return Err(schema_err(
-            header,
-            "Symbol 'pattern' must be a non-empty identifier",
-        ));
-    }
-
-    let query = SearchQuery {
-        query_type,
-        pattern,
-        path,
-        cwd,
-        glob,
-        file_type,
-        multiline,
-        enclosing,
-        output_mode,
-        sort_by,
-        case_sensitive,
-        context_lines: non_null(raw_query, "contextLines").cloned(),
-        max_results: non_null(raw_query, "maxResults").cloned(),
-    };
-
-    let search_root: PathBuf = match effective_path {
-        Some(ep) => resolve_path(ep, Some(base_cwd)),
-        None => base_cwd.to_path_buf(),
-    };
-
-    Ok(ParsedQuery {
-        index,
-        header,
-        query,
-        effective_path: effective_path.map(str::to_string),
-        search_root,
-    })
 }
 
 /// Executes 1–20 search queries concurrently with dual UTF-16/UTF-8 budgeting and spill support.
@@ -623,16 +460,16 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
     }
 
-    // Stat unique candidate roots for fusable Text/Regex/Symbol queries so directory-targeted
-    // queries sharing `(search_root, include_hidden)` fuse into ONE walk + ONE read per file.
+    // Stat unique candidate roots for fusable Text/Regex/Symbol and Related queries so
+    // directory-targeted queries sharing `(search_root, include_hidden)` fuse into ONE walk + read.
     let mut dir_root_cache: HashMap<PathBuf, bool> = HashMap::new();
     for pq in &parsed_queries {
-        if matches!(
+        let wants_dir_check = (matches!(
             pq.query.query_type,
             SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
-        ) && is_fusable_directory_content_query(&pq.query)
-            && !dir_root_cache.contains_key(&pq.search_root)
-        {
+        ) && is_fusable_directory_content_query(&pq.query))
+            || pq.query.query_type == SearchQueryType::Related;
+        if wants_dir_check && !dir_root_cache.contains_key(&pq.search_root) {
             let is_dir = tokio::fs::metadata(&pq.search_root)
                 .await
                 .is_ok_and(|m| m.is_dir());
@@ -641,21 +478,28 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     }
 
     let mut fused_groups: IndexMap<(PathBuf, bool), Vec<ParsedQuery>> = IndexMap::new();
+    let mut fused_related_groups: IndexMap<PathBuf, Vec<ParsedQuery>> = IndexMap::new();
     let mut solo_queries: Vec<ParsedQuery> = Vec::new();
     for pq in parsed_queries {
-        let can_fuse = matches!(
+        let is_dir = dir_root_cache
+            .get(&pq.search_root)
+            .copied()
+            .unwrap_or(false);
+        let can_fuse_content = matches!(
             pq.query.query_type,
             SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
         ) && is_fusable_directory_content_query(&pq.query)
-            && dir_root_cache
-                .get(&pq.search_root)
-                .copied()
-                .unwrap_or(false);
-        if can_fuse {
+            && is_dir;
+        if can_fuse_content {
             let include_hidden =
                 should_include_hidden(&pq.search_root, &base_cwd, &[pq.query.glob.as_deref()]);
             fused_groups
                 .entry((pq.search_root.clone(), include_hidden))
+                .or_default()
+                .push(pq);
+        } else if pq.query.query_type == SearchQueryType::Related && is_dir {
+            fused_related_groups
+                .entry(pq.search_root.clone())
                 .or_default()
                 .push(pq);
         } else {
@@ -664,6 +508,47 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     }
 
     let mut join_set: JoinSet<Vec<(usize, ExecutedQuerySection)>> = JoinSet::new();
+    for (search_root, mut group) in fused_related_groups {
+        if group.len() < 2 {
+            if let Some(pq) = group.pop() {
+                solo_queries.push(pq);
+            }
+            continue;
+        }
+        let cwd_clone = base_cwd.clone();
+        let budget_clone = budget.clone();
+        join_set.spawn(async move {
+            let headers: HashMap<usize, String> = group
+                .iter()
+                .map(|pq| (pq.index, pq.header.clone()))
+                .collect();
+            let entries: Vec<(usize, String, String)> = group
+                .into_iter()
+                .map(|pq| (pq.index, pq.header, pq.query.pattern))
+                .collect();
+            run_related_queries_fused(entries, &cwd_clone, &search_root, &budget_clone)
+                .await
+                .into_iter()
+                .map(|(idx, res)| {
+                    let header = headers
+                        .get(&idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("## Query {}", idx + 1));
+                    let sec = match res {
+                        Ok(related) => ExecutedQuerySection {
+                            text: related.text,
+                            header,
+                            schema_error: false,
+                            custom_fit: related.custom_fit,
+                            content_result: None,
+                        },
+                        Err(msg) => runtime_err(header, &msg),
+                    };
+                    (idx, sec)
+                })
+                .collect()
+        });
+    }
     for ((search_root, include_hidden), mut group) in fused_groups {
         if group.len() < 2 {
             if let Some(pq) = group.pop() {
@@ -757,6 +642,9 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     let joined = raw_sections.join(separator);
     let joined_chars = utf16_len(&joined);
     let joined_bytes = joined.len();
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(joined_bytes).unwrap_or(u64::MAX),
+    );
     let sep_count = raw_sections.len().saturating_sub(1);
     let sep_chars = separator.len() * sep_count;
     let sep_bytes = separator.len() * sep_count;
@@ -944,26 +832,16 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         };
         let available_body_chars = max_chars.saturating_sub(sep_chars);
         let available_body_bytes = max_bytes.saturating_sub(sep_bytes);
-        let spill_result = tokio::task::spawn_blocking(move || {
-            let mut reservation = reserve_spill(&ReserveSpillOptions {
-                tool: SpillToolName::BatchSearch,
-                raw_content: &spill_content,
-                total_max_chars: max_chars,
-                total_max_bytes: max_bytes,
-                available_body_chars,
-                available_body_bytes,
-                min_body_chars: None,
-                min_body_bytes: None,
-                max_footer_share: None,
-                env: None,
-                now_ms: None,
-            })?;
-            let footer = reservation.commit()?;
-            Some((reservation.footer_chars, reservation.footer_bytes, footer))
-        })
-        .await
-        .ok()
-        .flatten();
+        let spill_result = reserve_and_commit_spill_async(
+            SpillToolName::BatchSearch,
+            spill_content,
+            max_chars,
+            max_bytes,
+            available_body_chars,
+            available_body_bytes,
+            None,
+        )
+        .await;
         if let Some((footer_chars, footer_bytes, footer)) = spill_result {
             let reduced_text = render_with_optional_tip(
                 max_chars.saturating_sub(footer_chars),
@@ -987,4 +865,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
 }
 
 mod execution;
-use execution::{execute_parsed_query, prepare_content_exec_query, render_content_query_section};
+use execution::{
+    ParsedQuery, execute_parsed_query, parse_raw_query, prepare_content_exec_query,
+    render_content_query_section,
+};

@@ -5,45 +5,19 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, home_dir, random_hex_bytes, read_regular_file_nofollow_bounded,
-    resolve_path, verify_real_dir_owned,
+    resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
 };
+use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{slice_utf8_bytes, utf16_len};
 
-static SPILL_SECRET_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?-u:\b)(?:",
-        r"gh[pousr]_[A-Za-z0-9]{20,}",
-        r"|github_pat_[A-Za-z0-9_]{20,}",
-        r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}",
-        r"|AKIA[0-9A-Z]{16}",
-        r"|xox[baprs]-[A-Za-z0-9-]{10,}",
-        r")(?-u:\b)",
-    ))
-    .ok()
-});
-
-static SPILL_BEARER_SECRET_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}").ok());
-
 fn scrub_spill_secrets(raw: &str) -> Cow<'_, str> {
-    let after_tokens = SPILL_SECRET_TOKEN_RE
-        .as_ref()
-        .map_or(Cow::Borrowed(raw), |re| re.replace_all(raw, "[REDACTED]"));
-    match SPILL_BEARER_SECRET_RE.as_ref() {
-        Some(re) => match re.replace_all(&after_tokens, "${1}[REDACTED]") {
-            Cow::Borrowed(_) => after_tokens,
-            Cow::Owned(owned) => Cow::Owned(owned),
-        },
-        None => after_tokens,
-    }
+    scrub_secrets(raw)
 }
 
 pub const SPILL_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -127,39 +101,12 @@ fn resolve_default_spill_paths(
 }
 
 fn resolve_spill_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedSpillPaths> {
-    if let Some(custom) = env_get(env, "AGY_FAST_CACHE_DIR") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            if has_unsafe_control_chars(trimmed) {
-                return None;
-            }
-            let cache_dir = resolve_path(trimmed, None);
-            let spill_dir = cache_dir.join("spills");
-            return Some(ResolvedSpillPaths {
-                strict_dirs: vec![cache_dir.clone(), spill_dir.clone()],
-                cache_dir,
-                spill_dir,
-            });
-        }
-    }
-    if let Some(gh) = env_get(env, "GEMINI_HOME") {
-        let trimmed = gh.trim();
-        if !trimmed.is_empty() {
-            if has_unsafe_control_chars(trimmed) {
-                return None;
-            }
-            let base = resolve_path(trimmed, None);
-            let cache_parent = base.join("cache");
-            let cache_dir = cache_parent.join("agy-fast");
-            let spill_dir = cache_dir.join("spills");
-            return Some(ResolvedSpillPaths {
-                strict_dirs: vec![base, cache_parent, cache_dir.clone(), spill_dir.clone()],
-                cache_dir,
-                spill_dir,
-            });
-        }
-    }
-    resolve_default_spill_paths(env)
+    let resolved = resolve_agy_fast_cache_dir(env, Some("spills"), true)?;
+    Some(ResolvedSpillPaths {
+        cache_dir: resolved.cache_dir,
+        spill_dir: resolved.target_dir,
+        strict_dirs: resolved.strict_dirs,
+    })
 }
 
 #[must_use]
@@ -621,4 +568,42 @@ pub fn write_spill_file(
         capped: capped.capped,
         footer,
     })
+}
+
+pub(crate) async fn reserve_and_commit_spill_async(
+    tool: SpillToolName,
+    raw_content: String,
+    total_max_chars: usize,
+    total_max_bytes: usize,
+    available_body_chars: usize,
+    available_body_bytes: usize,
+    min_body: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    let raw_len = u64::try_from(raw_content.len()).unwrap_or(u64::MAX);
+    let committed = tokio::task::spawn_blocking(move || {
+        let mut reservation = reserve_spill(&ReserveSpillOptions {
+            tool,
+            raw_content: &raw_content,
+            total_max_chars,
+            total_max_bytes,
+            available_body_chars,
+            available_body_bytes,
+            min_body_chars: min_body,
+            min_body_bytes: min_body,
+            max_footer_share: None,
+            env: None,
+            now_ms: None,
+        })?;
+        let footer = reservation.commit()?;
+        Some((reservation.footer_chars, reservation.footer_bytes, footer))
+    })
+    .await
+    .ok()
+    .flatten();
+    if committed.is_some() {
+        crate::utils::telemetry::record_raw_bytes_at_least(raw_len);
+        crate::utils::telemetry::record_spilled_bytes(raw_len);
+        crate::utils::telemetry::record_wire_clamped();
+    }
+    committed
 }

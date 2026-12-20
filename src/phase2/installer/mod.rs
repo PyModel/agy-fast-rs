@@ -102,6 +102,7 @@ pub const CONFIG_PREFERENCE_KEYS: &[&str] = &[
     "nodePath",
     "spill",
     "swarmRules",
+    "telemetry",
 ];
 
 pub const KNOWN_COMMANDS: &[&str] = &[
@@ -618,4 +619,113 @@ pub fn resolve_source_repo_root() -> PathBuf {
         return dir;
     }
     config::resolve_plugin_root()
+}
+
+pub(super) struct SafeCacheFlagProbe {
+    pub(super) paths: Option<config::SpillCachePaths>,
+    pub(super) primary_check: config::SafeCacheDirCheck,
+    pub(super) updater_check: config::SafeCacheDirCheck,
+    pub(super) enabled: bool,
+    pub(super) source: &'static str,
+    pub(super) env_value: Option<String>,
+    pub(super) has_raw_env: bool,
+    pub(super) unsafe_path: bool,
+}
+
+pub(super) fn probe_safe_cache_bool_flag(
+    env_var: &str,
+    json_key: &str,
+    default_enabled: bool,
+    parse_env: fn(&str) -> Option<bool>,
+    parse_json: fn(&serde_json::Value) -> Option<bool>,
+) -> SafeCacheFlagProbe {
+    let trimmed_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let paths = config::resolve_spill_cache_paths();
+    let raw_env = trimmed_env(env_var);
+    let custom_cache = trimmed_env("AGY_FAST_CACHE_DIR");
+    let gemini_home = trimmed_env("GEMINI_HOME");
+
+    let primary_check = match &paths {
+        Some(p) => {
+            let parent_strict = p
+                .strict_dirs
+                .get(..p.strict_dirs.len().saturating_sub(1))
+                .unwrap_or(&[]);
+            config::verify_safe_cache_dir(&p.cache_dir, parent_strict)
+        }
+        None => config::SafeCacheDirCheck {
+            safe_dir: None,
+            unsafe_path: false,
+        },
+    };
+    let mut unsafe_path = primary_check.unsafe_path;
+
+    let updater_cache_dir = config::get_updater_cache_dir();
+    let same_as_primary = paths
+        .as_ref()
+        .is_some_and(|p| to_compare_path(&updater_cache_dir) == to_compare_path(&p.cache_dir));
+    let updater_check = if same_as_primary {
+        primary_check.clone()
+    } else {
+        let mut owned = Vec::new();
+        if custom_cache.is_none()
+            && let Some(p) = updater_cache_dir.parent()
+        {
+            owned.push(p.to_path_buf());
+        }
+        owned.push(updater_cache_dir.clone());
+        let chk = config::verify_safe_cache_dir(&updater_cache_dir, &owned);
+        if chk.unsafe_path {
+            unsafe_path = true;
+        }
+        chk
+    };
+
+    let read_val = |dir: &Path| {
+        config::read_safe_cache_config_json(dir, false)
+            .ok()
+            .flatten()
+            .and_then(|c| c.get(json_key).and_then(parse_json))
+    };
+
+    let mut enabled = default_enabled;
+    let mut source = "default";
+    let mut env_value = None;
+    if let Some(ref raw) = raw_env
+        && let Some(parsed) = parse_env(raw)
+    {
+        enabled = parsed;
+        source = "env";
+        env_value = Some(raw.clone());
+    } else if let Some(val) = primary_check.safe_dir.as_deref().and_then(read_val) {
+        enabled = val;
+        source = "config";
+    } else if custom_cache.is_none()
+        && gemini_home.is_some()
+        && let Some(ref udir) = updater_check.safe_dir
+        && primary_check
+            .safe_dir
+            .as_ref()
+            .is_none_or(|pdir| to_compare_path(udir) != to_compare_path(pdir))
+        && let Some(val) = read_val(udir)
+    {
+        enabled = val;
+        source = "config";
+    }
+
+    SafeCacheFlagProbe {
+        paths,
+        primary_check,
+        updater_check,
+        enabled,
+        source,
+        env_value,
+        has_raw_env: raw_env.is_some(),
+        unsafe_path,
+    }
 }

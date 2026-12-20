@@ -16,8 +16,9 @@ use tokio::sync::Mutex;
 
 use crate::protocol::mcp::McpToolResult;
 use crate::utils::arg_validation::{
-    CorruptedItem, EXAMPLE_APPLY_EDITS, ParsedArrayResult, format_corrupted_array_error,
-    is_plain_object, parse_maybe_json_array, with_validation_example,
+    EXAMPLE_APPLY_EDITS, OwnedCorruptedItem, ParsedArrayResult, corrupted_literal_value,
+    format_owned_corrupted, is_null_or_bool, is_plain_object, js_to_f64, parse_maybe_json_array,
+    with_validation_example,
 };
 use crate::utils::error_hydrate::hydrate_error_context;
 use crate::utils::exec_utils::{
@@ -30,11 +31,12 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, FormatCompactCommandOutputParams, TruncateMode,
-    fit_sections_to_byte_budget, normalize_terminal_output, prepare_compact_command_output,
-    render_prepared_compact_command_output, truncate_with_byte_notice,
+    fit_sections_to_byte_budget, format_exit_failure_label, normalize_terminal_output,
+    prepare_compact_command_output, render_prepared_compact_command_output,
+    truncate_head_tail_with_byte_notice, truncate_with_byte_notice,
 };
-use crate::utils::spill::{ReserveSpillOptions, SpillToolName, reserve_spill};
-use crate::utils::utf16::{js_trim, slice_utf8_bytes, slice_utf8_bytes_tail, utf16_len};
+use crate::utils::spill::{SpillToolName, reserve_and_commit_spill_async};
+use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
     format_did_you_mean_suffix_sync, invalidate_caches_after_write,
 };
@@ -280,7 +282,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             None => None,
         };
 
-        let expected_rev = match entry_obj.get("expectedRev") {
+        let expected_rev = match entry_obj.get("expectedRev").filter(|v| !v.is_null()) {
             None => None,
             Some(Value::String(rev))
                 if rev.len() == 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) =>
@@ -411,7 +413,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             };
         }
     };
-    let rollback = match args.get("rollbackOnVerifyFail") {
+    let rollback = match args.get("rollbackOnVerifyFail").filter(|v| !v.is_null()) {
         None | Some(Value::Bool(false)) => false,
         Some(Value::Bool(true)) if validated_verify.is_some() && !best_effort => true,
         _ => return McpToolResult {
@@ -582,6 +584,12 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
         }
 
+        let shifted_total: usize = plans.iter().map(|p| p.shifted_hunks.len()).sum();
+        if shifted_total > 0 {
+            crate::utils::telemetry::record_drift_recovered(
+                u32::try_from(shifted_total).unwrap_or(u32::MAX),
+            );
+        }
         let summary_lines = report::summarize(&plans, rollback);
 
         let no_op_count = plans.iter().filter(|p| p.is_no_op).count();
@@ -632,6 +640,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             format!("Applied edits to {} file(s):", plans.len())
         };
         let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
+        crate::utils::telemetry::record_raw_bytes_at_least(
+            u64::try_from(applied_full.len()).unwrap_or(u64::MAX),
+        );
 
         // Phase 3: optional inline verify
         if !dry_run && let Some(ref verify_spec) = validated_verify {
@@ -673,6 +684,13 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 cancel: None,
             };
             let res = run_shell_command_async(&verify_spec.command, &exec_opts).await;
+            let raw_verify_total = applied_full
+                .len()
+                .saturating_add(res.stdout.len())
+                .saturating_add(res.stderr.len());
+            crate::utils::telemetry::record_raw_bytes_at_least(
+                u64::try_from(raw_verify_total).unwrap_or(u64::MAX),
+            );
 
             let status = if res.timed_out {
                 "TIMEOUT".to_string()
@@ -683,7 +701,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             } else {
                 format!(
                     "FAIL ({})",
-                    format_exit_failure_label(res.exit_code, res.signal.as_deref())
+                    format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
                 )
             };
             let verify_prefix = format!(
@@ -705,6 +723,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
 
             let rolled_back = rollback && status != "PASS";
+            if rolled_back {
+                crate::utils::telemetry::record_rollback_triggered();
+            }
             let verify_scoped_header = if rolled_back {
                 let outcome =
                     commit::rollback_verified_edits(std::mem::take(&mut plans), receipt).await;
@@ -822,26 +843,16 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                     "Verify [{status} in {}ms] `{}`:\n{raw_verify_body}\n",
                     res.duration_ms, verify_spec.command
                 );
-                let spill_res = tokio::task::spawn_blocking(move || {
-                    let mut reservation = reserve_spill(&ReserveSpillOptions {
-                        tool: SpillToolName::ApplyEdits,
-                        raw_content: &raw_verify_spill,
-                        total_max_chars: max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
-                        total_max_bytes: DEFAULT_INLINE_MAX_BYTES,
-                        available_body_chars: max_verify_chars,
-                        available_body_bytes: max_verify_body_bytes,
-                        min_body_chars: Some(240),
-                        min_body_bytes: Some(240),
-                        max_footer_share: None,
-                        env: None,
-                        now_ms: None,
-                    })?;
-                    let footer = reservation.commit()?;
-                    Some((reservation.footer_chars, reservation.footer_bytes, footer))
-                })
-                .await
-                .ok()
-                .flatten();
+                let spill_res = reserve_and_commit_spill_async(
+                    SpillToolName::ApplyEdits,
+                    raw_verify_spill,
+                    max_verify_chars.min(DEFAULT_INLINE_MAX_BYTES),
+                    DEFAULT_INLINE_MAX_BYTES,
+                    max_verify_chars,
+                    max_verify_body_bytes,
+                    Some(240),
+                )
+                .await;
                 if let Some((footer_chars, footer_bytes, footer)) = spill_res {
                     let (red_text, red_applied, red_body, _) = render_verify_response(
                         max_verify_chars.saturating_sub(footer_chars),
@@ -956,15 +967,11 @@ mod report;
 use report::{
     compact_summary_lines_to_bytes, format_applied_summary_compact,
     format_best_effort_partial_result, format_error_bullets_within_bytes,
-    format_exit_failure_label, truncate_head_tail_with_byte_notice,
 };
 mod planning;
 use planning::plan_edits;
 
 mod arguments;
-use arguments::{
-    OwnedCorruptedItem, corrupted_edits_error, corrupted_literal_value, is_null_or_bool, js_to_f64,
-    parse_optional_f64,
-};
+use arguments::{corrupted_edits_error, parse_optional_f64};
 mod normalize;
 use normalize::normalize_edit_hunk;

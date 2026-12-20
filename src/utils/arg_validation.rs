@@ -138,6 +138,7 @@ pub fn format_corrupted_array_error(
     items: &[CorruptedItem<'_>],
     fallback_advice: &str,
 ) -> String {
+    crate::utils::telemetry::record_corrupted_args();
     let mut lines = Vec::with_capacity(items.len().min(8) + 4);
     lines.push(format!(
         "{header}: nested argument serialization corruption detected in call_mcp_tool."
@@ -161,4 +162,85 @@ pub fn format_corrupted_array_error(
         "Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same {tool_name} payload — {fallback_advice}"
     ));
     lines.join("\n")
+}
+
+pub(crate) struct OwnedCorruptedItem {
+    pub(crate) label: String,
+    pub(crate) value: Option<Value>,
+    pub(crate) expected: &'static str,
+}
+
+pub(crate) fn format_owned_corrupted(
+    header: &str,
+    tool_name: &str,
+    items: &[OwnedCorruptedItem],
+    fallback_advice: &str,
+) -> String {
+    let borrowed: Vec<CorruptedItem<'_>> = items
+        .iter()
+        .map(|it| CorruptedItem {
+            label: it.label.clone(),
+            value: it.value.as_ref(),
+            expected: Some(it.expected),
+        })
+        .collect();
+    format_corrupted_array_error(header, tool_name, &borrowed, fallback_advice)
+}
+
+pub(crate) const fn corrupted_literal_value(value: Option<bool>) -> Value {
+    match value {
+        Some(b) => Value::Bool(b),
+        None => Value::Null,
+    }
+}
+
+pub(crate) const fn is_null_or_bool(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Bool(_))
+}
+
+pub(crate) fn js_to_f64(v: &Value) -> f64 {
+    match v {
+        Value::Null => 0.0,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => {
+            let trimmed = js_trim(s);
+            if trimmed.is_empty() {
+                0.0
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                0.0
+            } else if arr.len() == 1 {
+                arr.first().map_or(0.0, js_to_f64)
+            } else {
+                f64::NAN
+            }
+        }
+        Value::Object(_) => f64::NAN,
+    }
+}
+
+pub(crate) fn js_string_of_value(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(js_string_of_value)
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
 }

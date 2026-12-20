@@ -1,12 +1,11 @@
 use super::{
-    Arc, AtomicBool, AtomicUsize, BTreeMap, ContentSearchResult, FileMatches, FileTypeMatcher,
-    Instant, JoinSet, LazyDecodedBuffer, MAX_CONTEXT_LINES, NewlyIndexedTrigrams,
-    NoiseExcludeFlags, Ordering, OutputMode, Path, QueryBudgetContext, Regex, ScanPlan, ScanTarget,
-    ScannedFile, SearchQuery, TextFileEncoding, build_file_matches, build_scan_plan,
-    clamp_usize_opt, current_trigram_gen, get_or_build_content_file_index_sync, glob_to_regex,
-    is_noise_excluded_basename, query_workspace_trigram_masks, read_scannable_file_bytes,
-    record_workspace_trigrams, relative_path, resolve_file_type_globs, resolve_noise_exclude_flags,
-    run_content_search_in_process, scan_batches, scan_file_bytes, scan_targets, to_posix_path,
+    Arc, AtomicBool, AtomicUsize, BTreeMap, CompiledContentFilter, ContentSearchResult,
+    FileMatches, Instant, JoinSet, LazyDecodedBuffer, MAX_CONTEXT_LINES, NewlyIndexedTrigrams,
+    Ordering, OutputMode, Path, QueryBudgetContext, ScanPlan, ScanTarget, ScannedFile, SearchQuery,
+    TextFileEncoding, build_file_matches, build_scan_plan, clamp_usize_opt, current_trigram_gen,
+    query_workspace_trigram_masks, read_scannable_file_bytes, record_workspace_trigrams,
+    relative_path, run_content_search_in_process, scan_batches, scan_file_bytes, scan_targets,
+    to_posix_path, walk_cached_content_files_sync,
 };
 
 struct FusedQuerySpec {
@@ -14,38 +13,14 @@ struct FusedQuerySpec {
     max_results: usize,
     context_lines: usize,
     summary: bool,
-    matches_type: FileTypeMatcher,
-    noise_flags: NoiseExcludeFlags,
-    glob_regex: Option<Regex>,
-    glob_negated: bool,
-    raw_glob_has_slash: bool,
-    glob_prefix: String,
+    filter: CompiledContentFilter,
     plan: ScanPlan,
     stop_flag: AtomicBool,
 }
 
 impl FusedQuerySpec {
     fn matches_file(&self, rel_from_root: &str) -> bool {
-        let candidate = if self.glob_prefix.is_empty() {
-            std::borrow::Cow::Borrowed(rel_from_root)
-        } else {
-            std::borrow::Cow::Owned(format!("{}{rel_from_root}", self.glob_prefix))
-        };
-        if !self.matches_type.matches_rel(&candidate) {
-            return false;
-        }
-        let base = candidate.rsplit('/').next().unwrap_or(&candidate);
-        if is_noise_excluded_basename(base, self.noise_flags) {
-            return false;
-        }
-        let Some(ref re) = self.glob_regex else {
-            return true;
-        };
-        let mut matched = re.is_match(&candidate);
-        if !matched && !self.raw_glob_has_slash {
-            matched = re.is_match(base);
-        }
-        if self.glob_negated { !matched } else { matched }
+        self.filter.matches_rel(rel_from_root, false)
     }
 }
 
@@ -112,37 +87,14 @@ pub(crate) async fn run_fused_content_searches_in_process(
         let per_file_cap = max_results.min(50);
 
         let compiled = (|| -> Result<FusedQuerySpec, String> {
-            let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
-            let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
-            let glob_negated = query.glob.as_deref().is_some_and(|g| g.starts_with('!'));
-            let raw_glob = query
-                .glob
-                .as_deref()
-                .map(|g| g.strip_prefix('!').unwrap_or(g));
-            let glob_regex = match raw_glob {
-                Some(g) => Some(glob_to_regex(g)?),
-                None => None,
-            };
-            let positive_glob = if glob_negated { None } else { raw_glob };
-            let noise_flags = resolve_noise_exclude_flags(positive_glob, type_globs.as_deref());
-            let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
-            let glob_prefix = if use_fast_prefix && !root_rel.is_empty() && raw_glob_has_slash {
-                format!("{root_rel}/")
-            } else {
-                String::new()
-            };
+            let filter = CompiledContentFilter::compile(query, use_fast_prefix, &root_rel)?;
             let plan = build_scan_plan(query, per_file_cap)?;
             Ok(FusedQuerySpec {
                 slot,
                 max_results,
                 context_lines,
                 summary,
-                matches_type,
-                noise_flags,
-                glob_regex,
-                glob_negated,
-                raw_glob_has_slash,
-                glob_prefix,
+                filter,
                 plan,
                 stop_flag: AtomicBool::new(false),
             })
@@ -186,36 +138,16 @@ pub(crate) async fn run_fused_content_searches_in_process(
 
     let root_owned = search_root.to_path_buf();
     let cwd_owned = base_cwd.to_path_buf();
-    let dir_cache = budget.dir_cache.clone();
-    let ignore_cache = budget.ignore_cache.clone();
-    let walk_cache = budget.walk_cache.clone();
-    let max_dirs = budget.walk_max_dirs;
+    let budget_owned = budget.clone();
 
-    let walked = match tokio::task::spawn_blocking(move || match walk_cache.as_deref() {
-        Some(wc) => wc.get_or_walk(&root_owned, include_hidden, || {
-            get_or_build_content_file_index_sync(
-                &root_owned,
-                include_hidden,
-                true,
-                &cwd_owned,
-                8000,
-                max_dirs,
-                walk_remaining_ms,
-                dir_cache.as_deref(),
-                ignore_cache.as_deref(),
-            )
-        }),
-        None => get_or_build_content_file_index_sync(
+    let walked = match tokio::task::spawn_blocking(move || {
+        walk_cached_content_files_sync(
             &root_owned,
-            include_hidden,
-            true,
             &cwd_owned,
-            8000,
-            max_dirs,
+            include_hidden,
             walk_remaining_ms,
-            dir_cache.as_deref(),
-            ignore_cache.as_deref(),
-        ),
+            &budget_owned,
+        )
     })
     .await
     {
@@ -280,9 +212,9 @@ pub(crate) async fn run_fused_content_searches_in_process(
         .map(|s| s.plan.required_trigrams.as_deref())
         .collect();
     let (indexed_mask, spec_masks) =
-        query_workspace_trigram_masks(search_root, &walked.files, &spec_tris).await;
+        query_workspace_trigram_masks(search_root, Arc::clone(&walked.files), &spec_tris).await;
     let target_files = scan_targets(
-        walked.files,
+        &walked.files,
         &spec_masks,
         search_root,
         base_cwd,
@@ -296,7 +228,7 @@ pub(crate) async fn run_fused_content_searches_in_process(
     let global_stop = Arc::new(AtomicBool::new(false));
     let call_deadline = budget.call_deadline;
 
-    let chunks = scan_batches(target_files, 32);
+    let chunks = scan_batches(target_files, 64);
     let total_chunks = chunks.len();
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 8))

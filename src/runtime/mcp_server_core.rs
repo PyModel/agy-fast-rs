@@ -410,6 +410,7 @@ struct CwdResolver {
     process_cwd: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     script_plugin_root: PathBuf,
     shared: Arc<Mutex<SharedServerState>>,
+    telemetry_paths: Option<crate::utils::telemetry::TelemetryPaths>,
 }
 
 impl CwdResolver {
@@ -542,14 +543,70 @@ where
         let resolver = Arc::clone(&resolver);
         let invoke = Arc::clone(&invoke);
         Box::pin(async move {
+            let telemetry_paths = resolver.telemetry_paths.clone();
+            let started = telemetry_paths.as_ref().map(|_| std::time::Instant::now());
+            let batch_size = telemetry_paths.as_ref().map_or(1, |_| {
+                crate::utils::telemetry::extract_batch_size(tool_name.as_str(), &args)
+            });
+            let input_bytes = telemetry_paths.as_ref().map_or(0, |_| {
+                crate::utils::telemetry::estimate_json_map_bytes(&args)
+            });
             match resolver.resolve(tool_name, args) {
                 Ok((resolved_args, effective_cwd)) => {
-                    Ok(invoke(resolved_args, effective_cwd).await)
+                    if let (Some(paths), Some(started)) = (telemetry_paths, started) {
+                        let stats = Arc::new(crate::utils::telemetry::CallStats::default());
+                        let res = crate::utils::telemetry::scope_call_stats(
+                            Arc::clone(&stats),
+                            invoke(resolved_args, effective_cwd.clone()),
+                        )
+                        .await;
+                        let total_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
+                        let ev = crate::utils::telemetry::build_event(
+                            crate::utils::telemetry::TelemetrySurface::Mcp,
+                            tool_name.as_str(),
+                            &effective_cwd,
+                            total_us,
+                            batch_size,
+                            input_bytes,
+                            emitted,
+                            &res.text,
+                            res.is_error,
+                            &stats,
+                        );
+                        crate::utils::telemetry::enqueue_mcp_event(ev, paths);
+                        Ok(res)
+                    } else {
+                        Ok(invoke(resolved_args, effective_cwd).await)
+                    }
                 }
-                Err(error) => Ok(McpToolResult {
-                    text: error,
-                    is_error: true,
-                }),
+                Err(error) => {
+                    if let (Some(paths), Some(started)) = (telemetry_paths, started) {
+                        let total_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let emitted = u64::try_from(error.len()).unwrap_or(u64::MAX);
+                        let fallback_cwd = (resolver.process_cwd)();
+                        let stats = crate::utils::telemetry::CallStats::default();
+                        let ev = crate::utils::telemetry::build_event(
+                            crate::utils::telemetry::TelemetrySurface::Mcp,
+                            tool_name.as_str(),
+                            &fallback_cwd,
+                            total_us,
+                            batch_size,
+                            input_bytes,
+                            emitted,
+                            &error,
+                            true,
+                            &stats,
+                        );
+                        crate::utils::telemetry::enqueue_mcp_event(ev, paths);
+                    }
+                    Ok(McpToolResult {
+                        text: error,
+                        is_error: true,
+                    })
+                }
             }
         })
     })
@@ -693,11 +750,15 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
         max_frame_bytes: None,
     });
 
+    let telemetry_paths = crate::utils::telemetry::is_telemetry_enabled(env.as_ref())
+        .then(|| crate::utils::telemetry::resolve_telemetry_paths(env.as_ref()))
+        .flatten();
     let resolver = Arc::new(CwdResolver {
         env,
         process_cwd,
         script_plugin_root,
         shared: Arc::clone(&shared),
+        telemetry_paths,
     });
 
     if should_register(AgyFastToolName::BatchSearch) {
@@ -751,7 +812,10 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                 Arc::clone(&resolver),
                 AgyFastToolName::ReadSlices,
                 |args_map, cwd| async move {
+                    let call_stats = crate::utils::telemetry::current_call_stats();
                     match tokio::task::spawn_blocking(move || {
+                        let _guard =
+                            call_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
                         crate::tools::read_slices::run_read_slices(&args_map, &cwd)
                     })
                     .await
@@ -777,7 +841,10 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                 Arc::clone(&resolver),
                 AgyFastToolName::QuickOutline,
                 |args_map, cwd| async move {
+                    let call_stats = crate::utils::telemetry::current_call_stats();
                     match tokio::task::spawn_blocking(move || {
+                        let _guard =
+                            call_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
                         crate::tools::read_slices::run_quick_outline(&args_map, &cwd)
                     })
                     .await

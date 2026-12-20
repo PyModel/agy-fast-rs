@@ -452,6 +452,9 @@ pub fn format_exit_failure_label(exit_code: Option<i64>, signal: Option<&str>) -
 pub fn prepare_compact_command_output(
     params: &FormatCompactCommandOutputParams,
 ) -> PreparedCompactCommandOutput {
+    let raw_input_bytes =
+        u64::try_from(params.stdout.len().saturating_add(params.stderr.len())).unwrap_or(u64::MAX);
+    crate::utils::telemetry::record_raw_bytes(raw_input_bytes);
     let out = normalize_terminal_output(&params.stdout);
     let err = normalize_terminal_output(&params.stderr);
     let combined = match (out.is_empty(), err.is_empty()) {

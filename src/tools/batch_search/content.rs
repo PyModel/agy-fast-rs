@@ -18,8 +18,8 @@ use crate::utils::fs_utils::{
 use crate::utils::trigram::{extract_conservative_regex_trigrams, extract_literal_query_trigrams};
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
 use crate::utils::workspace_cache::{
-    current_trigram_gen, get_or_build_content_file_index_sync, query_workspace_trigram_masks,
-    record_workspace_trigrams,
+    SharedWalkResult, current_trigram_gen, get_or_build_content_file_index_sync,
+    query_workspace_trigram_masks, record_workspace_trigrams,
 };
 
 use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
@@ -157,7 +157,7 @@ struct ScanTarget {
 }
 
 fn scan_targets(
-    files: Vec<String>,
+    files: &[String],
     masks: &[Option<Vec<bool>>],
     root: &Path,
     base: &Path,
@@ -165,7 +165,7 @@ fn scan_targets(
 ) -> Vec<ScanTarget> {
     // Masks use walk order even after sorting the surviving files for display.
     let mut targets: Vec<_> = files
-        .into_iter()
+        .iter()
         .enumerate()
         .filter(|(i, _)| {
             masks.iter().any(|mask| {
@@ -176,7 +176,7 @@ fn scan_targets(
             })
         })
         .map(|(walk_index, relative)| {
-            let path = root.join(&relative);
+            let path = root.join(relative);
             let display = match prefix {
                 Some("") => relative.clone(),
                 Some(dir) => format!("{dir}/{relative}"),
@@ -185,7 +185,7 @@ fn scan_targets(
             ScanTarget {
                 walk_index,
                 path,
-                relative,
+                relative: relative.clone(),
                 display,
             }
         })
@@ -667,6 +667,102 @@ pub(crate) fn is_noise_excluded_basename(basename: &str, flags: NoiseExcludeFlag
         return true;
     }
     false
+}
+
+pub(super) struct CompiledContentFilter {
+    pub(super) matches_type: FileTypeMatcher,
+    pub(super) noise_flags: NoiseExcludeFlags,
+    pub(super) glob_regex: Option<Regex>,
+    pub(super) glob_negated: bool,
+    pub(super) raw_glob_has_slash: bool,
+    pub(super) positive_glob: Option<String>,
+    pub(super) glob_prefix: String,
+}
+
+impl CompiledContentFilter {
+    pub(super) fn compile(
+        query: &SearchQuery,
+        use_fast_prefix: bool,
+        root_rel: &str,
+    ) -> Result<Self, String> {
+        let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
+        let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
+        let glob_negated = query.glob.as_deref().is_some_and(|g| g.starts_with('!'));
+        let raw_glob = query
+            .glob
+            .as_deref()
+            .map(|g| g.strip_prefix('!').unwrap_or(g));
+        let glob_regex = match raw_glob {
+            Some(g) => Some(glob_to_regex(g)?),
+            None => None,
+        };
+        let positive_glob = if glob_negated { None } else { raw_glob };
+        let noise_flags = resolve_noise_exclude_flags(positive_glob, type_globs.as_deref());
+        let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+        let glob_prefix = if use_fast_prefix && !root_rel.is_empty() && raw_glob_has_slash {
+            format!("{root_rel}/")
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            matches_type,
+            noise_flags,
+            glob_regex,
+            glob_negated,
+            raw_glob_has_slash,
+            positive_glob: positive_glob.map(str::to_owned),
+            glob_prefix,
+        })
+    }
+
+    pub(super) fn matches_rel(&self, rel_from_root: &str, is_single_file_target: bool) -> bool {
+        let candidate = if self.glob_prefix.is_empty() || is_single_file_target {
+            std::borrow::Cow::Borrowed(rel_from_root)
+        } else {
+            std::borrow::Cow::Owned(format!("{}{rel_from_root}", self.glob_prefix))
+        };
+        if !self.matches_type.matches_rel(&candidate) {
+            return false;
+        }
+        let base = candidate.rsplit('/').next().unwrap_or(&candidate);
+        if !is_single_file_target && is_noise_excluded_basename(base, self.noise_flags) {
+            return false;
+        }
+        let Some(ref re) = self.glob_regex else {
+            return true;
+        };
+        let mut matched = re.is_match(&candidate);
+        if !matched && !self.raw_glob_has_slash {
+            matched = re.is_match(base);
+        }
+        if self.glob_negated { !matched } else { matched }
+    }
+}
+
+pub(super) fn walk_cached_content_files_sync(
+    root: &Path,
+    cwd: &Path,
+    include_hidden: bool,
+    walk_remaining_ms: u64,
+    budget: &QueryBudgetContext,
+) -> SharedWalkResult {
+    let run = || {
+        get_or_build_content_file_index_sync(
+            root,
+            include_hidden,
+            true,
+            cwd,
+            8000,
+            budget.walk_max_dirs,
+            walk_remaining_ms,
+            budget.dir_cache.as_deref(),
+            budget.ignore_cache.as_deref(),
+        )
+    };
+    match budget.walk_cache.as_deref() {
+        Some(wc) => wc.get_or_walk(root, include_hidden, run),
+        None => run(),
+    }
 }
 
 mod scan;

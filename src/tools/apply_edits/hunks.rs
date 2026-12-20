@@ -744,6 +744,16 @@ fn narrow_span<'a>(old: &str, span: &'a MatchSpan) -> (usize, usize, &'a str) {
     )
 }
 
+fn push_raw_preserving_cr(out: &mut String, raw_chunk: &str) {
+    if !raw_chunk.is_empty() {
+        // Keep a trailing literal CR in the previous replacement distinct from an adjacent LF.
+        if out.ends_with('\r') && raw_chunk.starts_with('\n') {
+            out.push('\r');
+        }
+        out.push_str(raw_chunk);
+    }
+}
+
 pub(super) fn apply_spans_preserving_mixed_eol(
     raw_content: &str,
     spans: &[MatchSpan],
@@ -760,7 +770,7 @@ pub(super) fn apply_spans_preserving_mixed_eol(
         let raw_start = cursor.advance_to(start);
         let raw_end = cursor.advance_to(end);
         if let Some(prefix) = raw_content.get(raw_cursor..raw_start) {
-            out.push_str(prefix);
+            push_raw_preserving_cr(&mut out, prefix);
             line += memchr::memchr_iter(b'\n', prefix.as_bytes()).count();
         }
         let removed = raw_content.get(raw_start..raw_end).unwrap_or_default();
@@ -783,7 +793,7 @@ pub(super) fn apply_spans_preserving_mixed_eol(
         raw_cursor = raw_end;
     }
     if let Some(tail) = raw_content.get(raw_cursor..) {
-        out.push_str(tail);
+        push_raw_preserving_cr(&mut out, tail);
     }
     out
 }

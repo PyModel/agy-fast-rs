@@ -24,7 +24,7 @@ use crate::utils::output_filter::truncate_with_byte_notice;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
     SnapshotOptions, build_session_snapshot, detect_oversized_workspace_rule_files,
-    format_rule_limit_notice,
+    fit_section_to_bytes, format_rule_limit_notice,
 };
 use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
 use crate::utils::utf16::js_trim;
@@ -133,11 +133,50 @@ fn pick_str_field(payload: &Value, primary: &str, alias: &str) -> Option<String>
 /// Run the `SessionStart` hook, printing a single JSON line to stdout and failing
 /// open with `{}` on any missing/invalid input or internal error.
 pub async fn run_session_start() -> u8 {
+    let started = std::time::Instant::now();
     let payload = read_stdin_payload_with_timeout(DEFAULT_STDIN_TIMEOUT_MS).await;
-    run_session_start_with_payload(payload.as_ref()).await
+    run_session_start_with_payload(payload.as_ref(), started).await
 }
 
-async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
+fn emit_session_start_telemetry(
+    workspace_dir: &std::path::Path,
+    started: std::time::Instant,
+    emitted_bytes: usize,
+    truncated: bool,
+) {
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return;
+    }
+    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+        return;
+    };
+    let stats = crate::utils::telemetry::CallStats::default();
+    if truncated {
+        stats
+            .wire_clamped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let emitted = u64::try_from(emitted_bytes).unwrap_or(u64::MAX);
+    let ev = crate::utils::telemetry::build_event(
+        crate::utils::telemetry::TelemetrySurface::Hook,
+        "session_start",
+        workspace_dir,
+        total_us,
+        1,
+        0,
+        emitted,
+        "",
+        false,
+        &stats,
+    );
+    crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
+async fn run_session_start_with_payload(
+    payload_opt: Option<&Value>,
+    started: std::time::Instant,
+) -> u8 {
     let Some(payload) = payload_opt else {
         write_payload("{}\n");
         return 0;
@@ -194,11 +233,26 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
         .flatten()
     };
 
-    let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res) = tokio::join!(
+    let swarm_ws = workspace_dir.clone();
+    let swarm_plugin = plugin_dir.clone();
+    let swarm_fut = async move {
+        if !is_subagent {
+            let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+                workspace_dir: swarm_ws,
+                plugin_dir: swarm_plugin,
+                env: None,
+                force_enable: false,
+            })
+            .await;
+        }
+    };
+
+    let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
         updater_prep_fut,
         tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
+        swarm_fut,
     );
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
     let config_edits_format = config_edits_res.ok().flatten();
@@ -217,16 +271,6 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
     } else {
         None
     };
-
-    if !is_subagent {
-        let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
-            workspace_dir: workspace_dir.clone(),
-            plugin_dir: plugin_dir.clone(),
-            env: None,
-            force_enable: false,
-        })
-        .await;
-    }
 
     let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
 
@@ -286,16 +330,21 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
             MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len()),
         ));
     }
-    if !message_text.is_empty()
-        && !git.is_empty()
-        && !git.starts_with('\n')
-        && message_text.len() + 33 <= MAX_SNAPSHOT_BYTES
-    {
-        message_text.push('\n');
-    }
-    let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len());
-    if remaining >= 32 {
-        message_text.push_str(crate::utils::utf16::slice_utf8_bytes(&git, remaining));
+    let git_trimmed = git.strip_prefix('\n').unwrap_or(&git);
+    if !git_trimmed.is_empty() {
+        let sep_len = usize::from(!message_text.is_empty());
+        let remaining = MAX_SNAPSHOT_BYTES
+            .saturating_sub(message_text.len())
+            .saturating_sub(sep_len);
+        if remaining >= 32 {
+            let fitted_git = fit_section_to_bytes(git_trimmed, remaining, "  ... [git capped]");
+            if !fitted_git.is_empty() {
+                if sep_len > 0 {
+                    message_text.push('\n');
+                }
+                message_text.push_str(&fitted_git);
+            }
+        }
     }
     if message_text.is_empty() {
         write_payload("{}\n");
@@ -311,9 +360,15 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
             }
         ]
     });
-    match serde_json::to_string(&response) {
-        Ok(serialized) => write_payload(&format!("{serialized}\n")),
-        Err(_) => write_payload("{}\n"),
-    }
+    let serialized_len = if let Ok(serialized) = serde_json::to_string(&response) {
+        let line = format!("{serialized}\n");
+        write_payload(&line);
+        line.len()
+    } else {
+        write_payload("{}\n");
+        3
+    };
+    let truncated = message_text.contains("[truncated:") || message_text.contains("[git capped]");
+    emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated);
     0
 }

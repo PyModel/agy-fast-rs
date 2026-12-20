@@ -1,11 +1,180 @@
 use super::{
-    ContentSearchResult, ExecutedContentResult, ExecutedQuerySection, MAX_CONTEXT_LINES,
-    OutputMode, PERMISSION_DENIED_WARNING, ParsedQuery, Path, QueryBudgetContext, SearchQuery,
+    ContentSearchResult, ExecutedContentResult, ExecutedQuerySection, MAX_CONTEXT_LINES, Map,
+    OutputMode, PERMISSION_DENIED_WARNING, Path, PathBuf, QueryBudgetContext, SearchQuery,
     SearchQueryType, SymbolModeOpts, Value, build_enclosing_section, build_symbol_regex_pattern,
     build_symbol_section, clamp_usize_opt, format_did_you_mean_suffix_sync, format_file_matches,
-    format_matched_file_header, js_trim, run_content_search_in_process, run_fuzzy_query,
-    run_git_query, run_glob_query, run_related_query, runtime_err, wrap_custom_fit_with_perm_note,
+    format_matched_file_header, js_trim, non_null, non_null_non_empty_str, resolve_path,
+    run_content_search_in_process, run_fuzzy_query, run_git_query, run_glob_query,
+    run_related_query, runtime_err, schema_err, value_as_js_string, wrap_custom_fit_with_perm_note,
 };
+
+fn parse_optional_string(
+    map: &Map<String, Value>,
+    key: &str,
+    err_msg: &'static str,
+) -> Result<Option<String>, &'static str> {
+    match non_null(map, key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(err_msg),
+    }
+}
+
+fn parse_optional_bool(
+    map: &Map<String, Value>,
+    key: &str,
+    err_msg: &'static str,
+) -> Result<Option<bool>, &'static str> {
+    match non_null(map, key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(err_msg),
+    }
+}
+
+pub(super) struct ParsedQuery {
+    pub(super) index: usize,
+    pub(super) header: String,
+    pub(super) query: SearchQuery,
+    pub(super) effective_path: Option<String>,
+    pub(super) search_root: PathBuf,
+}
+
+pub(super) fn parse_raw_query(
+    raw_query: &Map<String, Value>,
+    index: usize,
+    base_cwd: &Path,
+) -> Result<ParsedQuery, ExecutedQuerySection> {
+    let path_str = non_null(raw_query, "path")
+        .and_then(Value::as_str)
+        .map(js_trim)
+        .filter(|s| !s.is_empty());
+    let cwd_str = non_null(raw_query, "cwd")
+        .and_then(Value::as_str)
+        .map(js_trim)
+        .filter(|s| !s.is_empty());
+    let effective_path = path_str.or(cwd_str);
+
+    let type_disp = value_as_js_string(raw_query.get("type"));
+    let pat_disp = value_as_js_string(raw_query.get("pattern"));
+    let header = match effective_path {
+        Some(ep) => format!("## Query {} [{type_disp}] {pat_disp} (in {ep})", index + 1),
+        None => format!("## Query {} [{type_disp}] {pat_disp}", index + 1),
+    };
+
+    let Some(pattern) = raw_query
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(schema_err(
+            header,
+            "Query 'pattern' must be a non-empty string",
+        ));
+    };
+
+    let path = match parse_optional_string(raw_query, "path", "Query 'path' must be a string path")
+    {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let cwd = match parse_optional_string(raw_query, "cwd", "Query 'cwd' must be a string path") {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let glob = match parse_optional_string(raw_query, "glob", "Query 'glob' must be a string") {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let file_type = match parse_optional_string(raw_query, "fileType", "fileType must be a string")
+    {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let multiline = match parse_optional_bool(raw_query, "multiline", "multiline must be a boolean")
+    {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let enclosing = match parse_optional_bool(raw_query, "enclosing", "enclosing must be a boolean")
+    {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+    let case_sensitive = match parse_optional_bool(
+        raw_query,
+        "caseSensitive",
+        "caseSensitive must be a boolean",
+    ) {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(header, msg)),
+    };
+
+    let output_mode = match non_null_non_empty_str(raw_query, "outputMode") {
+        None => OutputMode::Content,
+        Some(Value::String(s)) => match s.as_str() {
+            "content" => OutputMode::Content,
+            "files_with_matches" => OutputMode::FilesWithMatches,
+            "count" => OutputMode::Count,
+            _ => return Err(schema_err(header, "Invalid outputMode")),
+        },
+        Some(_) => return Err(schema_err(header, "Invalid outputMode")),
+    };
+
+    let sort_by = match non_null_non_empty_str(raw_query, "sortBy") {
+        None => None,
+        Some(Value::String(s)) if s == "path" || s == "mtime" => Some(s.clone()),
+        Some(_) => return Err(schema_err(header, "Invalid sortBy")),
+    };
+
+    let Some(query_type) = raw_query
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(SearchQueryType::parse)
+    else {
+        return Err(schema_err(
+            header,
+            &format!("Unsupported query type: {type_disp}"),
+        ));
+    };
+
+    if query_type == SearchQueryType::Symbol && js_trim(&pattern).is_empty() {
+        return Err(schema_err(
+            header,
+            "Symbol 'pattern' must be a non-empty identifier",
+        ));
+    }
+
+    let query = SearchQuery {
+        query_type,
+        pattern,
+        path,
+        cwd,
+        glob,
+        file_type,
+        multiline,
+        enclosing,
+        output_mode,
+        sort_by,
+        case_sensitive,
+        context_lines: non_null(raw_query, "contextLines").cloned(),
+        max_results: non_null(raw_query, "maxResults").cloned(),
+    };
+
+    let search_root: PathBuf = match effective_path {
+        Some(ep) => resolve_path(ep, Some(base_cwd)),
+        None => base_cwd.to_path_buf(),
+    };
+
+    Ok(ParsedQuery {
+        index,
+        header,
+        query,
+        effective_path: effective_path.map(str::to_string),
+        search_root,
+    })
+}
 
 pub(super) struct ContentQueryMeta {
     sym_name: String,

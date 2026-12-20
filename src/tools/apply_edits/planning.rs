@@ -399,6 +399,9 @@ pub(super) fn plan_edits(
                 )
             } else if file_data.eol == "\r\n" {
                 planned.new_normalized.replace('\n', "\r\n")
+            } else if planned.new_normalized.contains("\r\n") {
+                // Keep literal CRs distinct from adjacent LF newlines on the next normalized read.
+                planned.new_normalized.replace("\r\n", "\r\r\n")
             } else {
                 planned.new_normalized.clone()
             };

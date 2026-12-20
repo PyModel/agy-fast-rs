@@ -1,0 +1,484 @@
+//! Strict `0o700` no-follow NDJSON storage, bounded ring rotation, and resilient reader.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::utils::fs_utils::{
+    create_strict_dir_0700, is_owned_by_current_user, random_hex_bytes, resolve_agy_fast_cache_dir,
+    resolve_path, verify_real_dir_owned,
+};
+use crate::utils::utf16::slice_utf8_bytes;
+
+use super::TelemetryEvent;
+
+/// Maximum bytes per active NDJSON segment before rotation (2 MiB).
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum number of rotated + active segments retained (`5 × 2 MiB = 10 MiB` hard cap).
+pub const DEFAULT_MAX_SEGMENTS: usize = 5;
+/// Maximum age of rotated telemetry segments before automatic pruning (30 days).
+pub const DEFAULT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Hard single-line byte cap for any emitted NDJSON record.
+pub const MAX_EVENT_LINE_BYTES: usize = 2048;
+
+pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
+
+/// Resolved telemetry directory and its strict ownership chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryPaths {
+    pub cache_dir: PathBuf,
+    pub telemetry_dir: PathBuf,
+    pub strict_dirs: Vec<PathBuf>,
+}
+
+/// Configurable disk-cap and retention policy for telemetry storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationPolicy {
+    pub max_segment_bytes: u64,
+    pub max_segments: usize,
+    pub max_age_ms: u64,
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self {
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
+            max_segments: DEFAULT_MAX_SEGMENTS,
+            max_age_ms: DEFAULT_MAX_AGE_MS,
+        }
+    }
+}
+
+/// Result of reading local NDJSON telemetry segments.
+#[derive(Debug, Clone, Default)]
+pub struct ReadEventsResult {
+    pub events: Vec<TelemetryEvent>,
+    pub corrupt_lines: usize,
+    pub files_read: usize,
+    pub total_bytes: u64,
+}
+
+/// Result of pruning local telemetry segments.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub remaining_files: usize,
+    pub remaining_bytes: u64,
+}
+
+fn env_get(env: Option<&HashMap<String, String>>, key: &str) -> Option<String> {
+    match env {
+        Some(map) => map.get(key).cloned(),
+        None => std::env::var(key).ok(),
+    }
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Resolve telemetry paths honoring `AGY_FAST_TELEMETRY_DIR`, `AGY_FAST_CACHE_DIR`,
+/// `GEMINI_HOME`, or `~/.gemini/cache/agy-fast/telemetry`.
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "matches spill/host_compat Option<&HashMap<String, String>> env API"
+)]
+pub fn resolve_telemetry_paths(env: Option<&HashMap<String, String>>) -> Option<TelemetryPaths> {
+    if let Some(raw) = env_get(env, "AGY_FAST_TELEMETRY_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !has_control_chars(trimmed) {
+            let telemetry_dir = resolve_path(trimmed, None);
+            let cache_dir = telemetry_dir
+                .parent()
+                .map_or_else(|| telemetry_dir.clone(), Path::to_path_buf);
+            return Some(TelemetryPaths {
+                cache_dir,
+                strict_dirs: vec![telemetry_dir.clone()],
+                telemetry_dir,
+            });
+        }
+    }
+
+    let resolved = resolve_agy_fast_cache_dir(env, Some("telemetry"), true)?;
+    Some(TelemetryPaths {
+        cache_dir: resolved.cache_dir,
+        telemetry_dir: resolved.target_dir,
+        strict_dirs: resolved.strict_dirs,
+    })
+}
+
+fn is_telemetry_segment_name(name: &str) -> bool {
+    name == ACTIVE_SEGMENT_NAME
+        || (name.starts_with("events.")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
+}
+
+fn open_append_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owned_by_current_user(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "telemetry segment is not a user-owned regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+const fn libc_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        {
+            0x10000
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            0x20000
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+        target_os = "linux",
+    )))]
+    {
+        0
+    }
+}
+
+/// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).
+#[must_use]
+pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
+    let serialized = serde_json::to_string(event).ok()?;
+    if serialized.len() <= MAX_EVENT_LINE_BYTES {
+        return Some(serialized);
+    }
+    let mut trimmed = event.clone();
+    if let Some(summary) = trimmed.error_summary.as_mut() {
+        let cap = summary.len().min(64);
+        *summary = slice_utf8_bytes(summary, cap).to_owned();
+    }
+    let fallback = serde_json::to_string(&trimmed).ok()?;
+    (fallback.len() <= MAX_EVENT_LINE_BYTES).then_some(fallback)
+}
+
+/// Append one serialized NDJSON event line into a verified `0o700` telemetry directory,
+/// rotating and enforcing hard disk caps fail-open.
+pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: RotationPolicy) -> bool {
+    if line.is_empty() || line.len() > MAX_EVENT_LINE_BYTES || line.contains(['\n', '\r']) {
+        return false;
+    }
+    if !verify_real_dir_owned(real_dir) {
+        return false;
+    }
+    let active_path = real_dir.join(ACTIVE_SEGMENT_NAME);
+    // Reject symlinks before attempting to append.
+    if let Ok(meta) = fs::symlink_metadata(&active_path)
+        && (meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta))
+    {
+        return false;
+    }
+    let Ok(mut file) = open_append_nofollow(&active_path) else {
+        return false;
+    };
+    let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 1 = 2049 B) on an O_APPEND fd keeps
+    // concurrent multi-process NDJSON lines atomic and free of interleaving.
+    if file.write_all(&payload).is_err() {
+        return false;
+    }
+    let current_len = file.metadata().map_or(0, |m| m.len());
+    drop(file);
+    if current_len >= policy.max_segment_bytes {
+        rotate_and_enforce_budget(real_dir, policy);
+    }
+    true
+}
+
+/// Ensure the telemetry directory exists with strict `0o700` permissions and append one line.
+pub fn append_line_strict(paths: &TelemetryPaths, line: &str, policy: RotationPolicy) -> bool {
+    let Some(real_dir) = create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs) else {
+        return false;
+    };
+    append_line_to_verified_dir(&real_dir, line, policy)
+}
+
+struct SegmentMeta {
+    path: PathBuf,
+    is_active: bool,
+    len: u64,
+    mtime_ms: u64,
+}
+
+fn list_verified_segments(real_dir: &Path) -> Vec<SegmentMeta> {
+    let Ok(entries) = fs::read_dir(real_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_telemetry_segment_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta) {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+        out.push(SegmentMeta {
+            path,
+            is_active: name == ACTIVE_SEGMENT_NAME,
+            len: meta.len(),
+            mtime_ms,
+        });
+    }
+    // Chronological order: oldest rotated segments first, active segment last.
+    out.sort_by(|a, b| {
+        a.is_active
+            .cmp(&b.is_active)
+            .then_with(|| a.mtime_ms.cmp(&b.mtime_ms))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+const ROTATE_LOCK_NAME: &str = ".rotate.lock";
+const STALE_ROTATE_LOCK_MS: u64 = 30_000;
+
+struct RotateLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for RotateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc_o_nofollow());
+    }
+    opts.open(lock_path)
+}
+
+fn try_acquire_rotate_lock(real_dir: &Path) -> Option<RotateLockGuard> {
+    let lock_path = real_dir.join(ROTATE_LOCK_NAME);
+    // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
+    // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
+    for attempt in 0..2 {
+        match create_exclusive_lock_file(&lock_path) {
+            Ok(_) => return Some(RotateLockGuard { path: lock_path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && let Ok(mtime) = meta.modified()
+                    && let Ok(age) = SystemTime::now().duration_since(mtime)
+                    && u64::try_from(age.as_millis()).unwrap_or(0) > STALE_ROTATE_LOCK_MS
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
+    // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
+    // tiny `events.jsonl` segment and churning older segments out of the ring.
+    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir) else {
+        return;
+    };
+
+    let active_path = real_dir.join(ACTIVE_SEGMENT_NAME);
+    let should_rotate = fs::symlink_metadata(&active_path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && is_owned_by_current_user(&meta)
+            && meta.len() >= policy.max_segment_bytes
+    });
+    if should_rotate {
+        let rotated_name = format!("events.{}.{}.jsonl", now_epoch_ms(), random_hex_bytes(6));
+        let rotated_path = real_dir.join(rotated_name);
+        let _ = fs::rename(&active_path, &rotated_path);
+    }
+
+    let max_segments = policy.max_segments.max(1);
+    let max_total_bytes = policy
+        .max_segment_bytes
+        .saturating_mul(u64::try_from(max_segments).unwrap_or(1));
+    let now = now_epoch_ms();
+    let mut segments = list_verified_segments(real_dir);
+
+    // First remove expired rotated segments.
+    if policy.max_age_ms > 0 {
+        segments.retain(|seg| {
+            if !seg.is_active && now.saturating_sub(seg.mtime_ms) > policy.max_age_ms {
+                let _ = fs::remove_file(&seg.path);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    // Enforce segment-count and total-byte hard caps by deleting oldest rotated segments first.
+    let mut total_bytes: u64 = segments.iter().map(|s| s.len).sum();
+    let mut remaining = segments.len();
+    for seg in &segments {
+        if remaining <= max_segments && total_bytes <= max_total_bytes {
+            break;
+        }
+        if seg.is_active && remaining > 1 {
+            continue;
+        }
+        match fs::remove_file(&seg.path) {
+            Ok(()) => {
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(seg.len);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(seg.len);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
+#[must_use]
+pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
+    let mut result = ReadEventsResult::default();
+    if !verify_real_dir_owned(&paths.telemetry_dir) {
+        return result;
+    }
+    let Ok(real_dir) = fs::canonicalize(&paths.telemetry_dir) else {
+        return result;
+    };
+    if !verify_real_dir_owned(&real_dir) {
+        return result;
+    }
+    let segments = list_verified_segments(&real_dir);
+    for seg in segments {
+        let Ok(file) = fs::File::open(&seg.path) else {
+            continue;
+        };
+        result.files_read += 1;
+        result.total_bytes = result.total_bytes.saturating_add(seg.len);
+        let reader = BufReader::new(file);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                result.corrupt_lines += 1;
+                continue;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > MAX_EVENT_LINE_BYTES.saturating_mul(2) {
+                result.corrupt_lines += 1;
+                continue;
+            }
+            match serde_json::from_str::<TelemetryEvent>(trimmed) {
+                Ok(ev) => result.events.push(ev),
+                Err(_) => result.corrupt_lines += 1,
+            }
+        }
+    }
+    result
+}
+
+/// Prune rotated or all telemetry files inside `paths`.
+#[must_use]
+pub fn prune_telemetry(
+    paths: &TelemetryPaths,
+    max_age_ms: Option<u64>,
+    clear_all: bool,
+) -> PruneReport {
+    let mut report = PruneReport::default();
+    if !verify_real_dir_owned(&paths.telemetry_dir) {
+        return report;
+    }
+    let Ok(real_dir) = fs::canonicalize(&paths.telemetry_dir) else {
+        return report;
+    };
+    if !verify_real_dir_owned(&real_dir) {
+        return report;
+    }
+    let now = now_epoch_ms();
+    let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
+    for seg in list_verified_segments(&real_dir) {
+        let should_remove = clear_all
+            || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
+        if should_remove {
+            if fs::remove_file(&seg.path).is_ok() {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(seg.len);
+            }
+        } else {
+            report.remaining_files += 1;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(seg.len);
+        }
+    }
+    report
+}

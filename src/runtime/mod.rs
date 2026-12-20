@@ -84,7 +84,15 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
 
     let is_front_door_arg = matches!(
         first_arg,
-        Some("--cli" | "--schema-compat" | "--tools" | "session-start" | "updater" | "benchmark")
+        Some(
+            "--cli"
+                | "--schema-compat"
+                | "--tools"
+                | "session-start"
+                | "updater"
+                | "benchmark"
+                | "telemetry"
+        )
     ) || first_arg
         .is_some_and(|arg| arg.starts_with("--schema-compat=") || arg.starts_with("--tools="));
 
@@ -101,21 +109,74 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
     match first_arg {
         Some("--cli") => {
             let cli_args = rest_args.get(1..).unwrap_or(&[]);
-            if let Some(code) = cli_runner::try_run_sync_cli(cli_args) {
-                return ExitCode::from(code);
-            }
-            let rt = match build_current_thread_runtime() {
-                Ok(rt) => rt,
-                Err(msg) => {
-                    let _ = writeln!(std::io::stderr(), "Error: {msg}");
-                    return ExitCode::from(1);
-                }
+            let first_cli = cli_args.first().map_or("", String::as_str);
+            let is_meta = first_cli.is_empty()
+                || matches!(first_cli, "-h" | "--help" | "help" | "-V" | "--version");
+            let telemetry_paths = (!is_meta && crate::utils::telemetry::is_telemetry_enabled(None))
+                .then(|| crate::utils::telemetry::resolve_telemetry_paths(None))
+                .flatten();
+            let started = telemetry_paths.as_ref().map(|_| std::time::Instant::now());
+            let stats = telemetry_paths
+                .as_ref()
+                .map(|_| std::sync::Arc::new(crate::utils::telemetry::CallStats::default()));
+            let sync_code = {
+                let _guard = stats.as_ref().map(|s| {
+                    crate::utils::telemetry::SyncCallStatsGuard::enter(std::sync::Arc::clone(s))
+                });
+                cli_runner::try_run_sync_cli(cli_args)
             };
-            let code = rt.block_on(cli_runner::run_agy_fast_cli(cli_args));
-            if cli_runner::take_stdin_read_timed_out() {
-                rt.shutdown_timeout(Duration::from_millis(5));
+            let code = if let Some(code) = sync_code {
+                code
             } else {
-                rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
+                let rt = match build_current_thread_runtime() {
+                    Ok(rt) => rt,
+                    Err(msg) => {
+                        let _ = writeln!(std::io::stderr(), "Error: {msg}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let code = if let Some(ref s) = stats {
+                    rt.block_on(crate::utils::telemetry::scope_call_stats(
+                        std::sync::Arc::clone(s),
+                        cli_runner::run_agy_fast_cli(cli_args),
+                    ))
+                } else {
+                    rt.block_on(cli_runner::run_agy_fast_cli(cli_args))
+                };
+                if cli_runner::take_stdin_read_timed_out() {
+                    rt.shutdown_timeout(Duration::from_millis(5));
+                } else {
+                    rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
+                }
+                code
+            };
+            if let (Some(paths), Some(started), Some(stats)) = (telemetry_paths, started, stats) {
+                let tool: &str = cli_runner::resolve_cli_tool_alias(Some(first_cli))
+                    .map_or(first_cli, |t| t.as_str());
+                let input_bytes: u64 = cli_args
+                    .iter()
+                    .map(|a| u64::try_from(a.len()).unwrap_or(0))
+                    .sum();
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let err_hint = if code == 0 {
+                    String::new()
+                } else {
+                    format!("exit code {code}")
+                };
+                let ev = crate::utils::telemetry::build_event(
+                    crate::utils::telemetry::TelemetrySurface::Cli,
+                    tool,
+                    &cwd,
+                    total_us,
+                    1,
+                    input_bytes,
+                    0,
+                    &err_hint,
+                    code != 0,
+                    &stats,
+                );
+                crate::utils::telemetry::write_oneshot_event(&ev, &paths);
             }
             ExitCode::from(code)
         }
@@ -148,6 +209,10 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
         Some("benchmark") => {
             let sub = rest_args.get(1..).unwrap_or(&[]);
             ExitCode::from(crate::phase2::benchmark::run_benchmark_cli(sub))
+        }
+        Some("telemetry") => {
+            let sub = rest_args.get(1..).unwrap_or(&[]);
+            ExitCode::from(crate::phase2::telemetry::run_telemetry_cli(sub))
         }
         Some(
             "install" | "update" | "uninstall" | "config" | "mcp-config" | "swarm-brief" | "status"
@@ -207,6 +272,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 let _ = std::io::stdout().flush();
                 terminate_active_children();
             });
+            crate::utils::telemetry::flush_on_shutdown();
             rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
             ExitCode::SUCCESS
         }

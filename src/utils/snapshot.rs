@@ -269,19 +269,23 @@ where
 }
 
 async fn read_dir_infos(dir: &Path) -> std::io::Result<Vec<DirEntryInfo>> {
-    let mut rd = tokio::fs::read_dir(dir).await?;
-    let mut out = Vec::new();
-    while let Some(entry) = rd.next_entry().await? {
-        if let Ok(ft) = entry.file_type().await {
-            out.push(DirEntryInfo {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                is_dir: ft.is_dir(),
-                is_file: ft.is_file(),
-                is_symlink: ft.is_symlink(),
-            });
+    let dir_owned = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir_owned)?.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                out.push(DirEntryInfo {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    is_dir: ft.is_dir(),
+                    is_file: ft.is_file(),
+                    is_symlink: ft.is_symlink(),
+                });
+            }
         }
-    }
-    Ok(out)
+        Ok(out)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn resolve_contained_leaf(root_canon: &Path, path: &Path) -> Option<PathBuf> {
@@ -515,7 +519,7 @@ fn fit_section_to_chars(section: &str, budget: usize, marker: &str) -> String {
     format!("{trimmed}\n{marker}")
 }
 
-fn fit_section_to_bytes(section: &str, budget_bytes: usize, marker: &str) -> String {
+pub(crate) fn fit_section_to_bytes(section: &str, budget_bytes: usize, marker: &str) -> String {
     if budget_bytes == 0 {
         return String::new();
     }
@@ -792,11 +796,7 @@ pub(crate) async fn build_session_snapshot(
         }
     };
 
-    let stable_len = if static_sections.is_empty() {
-        0
-    } else {
-        static_prefix.len()
-    };
+    let stable_len = static_prefix.len();
     if let Some(ref git_s) = git_summary
         && !git_s.is_empty()
     {

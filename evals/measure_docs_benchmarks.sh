@@ -7,12 +7,13 @@ set -euo pipefail
 # run_checks speedup, then writes site/data/benchmarks.json.
 #
 # Usage:
-#   ./evals/measure_docs_benchmarks.sh [--out site/data/benchmarks.json] [--samples 25]
+#   ./evals/measure_docs_benchmarks.sh [--out site/data/benchmarks.json] [--samples 25] [--ink /path/to/INK-Q/agy-fast]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_PATH="$REPO_ROOT/site/data/benchmarks.json"
 SAMPLES=25
+INK_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,6 +25,11 @@ while [[ $# -gt 0 ]]; do
     --samples)
       [[ $# -ge 2 ]] || { echo "ERROR: Missing value after --samples" >&2; exit 2; }
       SAMPLES="$2"
+      shift 2
+      ;;
+    --ink)
+      [[ $# -ge 2 ]] || { echo "ERROR: Missing path after --ink" >&2; exit 2; }
+      INK_PATH="$2"
       shift 2
       ;;
     -h|--help)
@@ -50,7 +56,7 @@ BIN_PATH="$REPO_ROOT/target/release/agy-fast-mcp"
 mkdir -p "$(dirname "$OUT_PATH")"
 
 echo "==> Running release benchmarks ($SAMPLES samples per metric)..."
-python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" <<'PY'
+python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" "$INK_PATH" <<'PY'
 import datetime
 import json
 import math
@@ -63,12 +69,16 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from scripts.bench_polyglot import WarmMcpSession
 
 repo_root = Path(sys.argv[1])
 bin_path = Path(sys.argv[2])
 out_path = Path(sys.argv[3])
 samples = max(5, int(sys.argv[4]))
+ink_path_raw = sys.argv[5].strip() if len(sys.argv) > 5 else ""
+
+sys.path.insert(0, str(repo_root / "scripts"))
+from bench_mcp import compare as compare_mcp_vs_ink
+from bench_polyglot import WarmMcpSession
 
 ISOLATED_DROP_VARS = [
     "PLUGIN_ROOT",
@@ -196,7 +206,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
         "src/phase2/installer/bundle.rs",
         "src/phase2/installer/shims.rs",
         "src/phase2/installer/agy_cli.rs",
-        "src/phase2/installer/doctor.rs",
+        "src/phase2/installer/doctor/mod.rs",
         "src/phase2/installer/install.rs",
         "src/phase2/installer/mcp_config.rs",
     ]
@@ -507,6 +517,325 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
             ],
         },
     }
+
+    # 7. Optional head-to-head comparison against TypeScript INK-Q/agy-fast
+    vs_typescript = None
+    if ink_path_raw:
+        ink_dir = Path(ink_path_raw).resolve(strict=True)
+        ink_mcp_entry = (ink_dir / "dist/mcp-server.mjs").resolve(strict=True)
+        ink_hook_entry = (ink_dir / "dist/session-start.mjs").resolve(strict=True)
+        ink_rules_path = (ink_dir / "rules/AGENTS.md").resolve(strict=True)
+        ink_pkg = json.loads((ink_dir / "package.json").read_text(encoding="utf-8"))
+        ink_ver = ink_pkg.get("version", "unknown")
+        node_ver = subprocess.run(
+            ["node", "--version"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        # Use origin/main SHA if dist/ and rules/ match origin/main cleanly, else HEAD.
+        ink_ref = "HEAD"
+        diff_check = subprocess.run(
+            ["git", "-C", str(ink_dir), "diff", "--quiet", "origin/main..HEAD", "--", "dist/", "rules/", "package.json"],
+            check=False,
+        )
+        if diff_check.returncode == 0:
+            ink_ref = "origin/main"
+        ink_sha_res = subprocess.run(
+            ["git", "-C", str(ink_dir), "rev-parse", "--short=12", ink_ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ink_sha = ink_sha_res.stdout.strip() if ink_sha_res.returncode == 0 else "unknown"
+
+        # 7a. Canonical 2,000-file polyglot MCP comparison via scripts/bench_mcp.py
+        poly_tmp = tmp / "poly-compare"
+        poly_tmp.mkdir()
+        poly_cmp = compare_mcp_vs_ink(
+            {
+                "ink": ["node", str(ink_mcp_entry)],
+                "candidate": [str(bin_path)],
+            },
+            samples,
+            poly_tmp,
+        )
+
+        # 7b. Interleaved SessionStart hook comparison on this repository
+        ts_home = tmp / "ts-home"
+        rs_home = tmp / "rs-home"
+        ts_home.mkdir()
+        rs_home.mkdir()
+        env_ts = clean_env(ts_home)
+        env_rs = clean_env(rs_home)
+        ts_hook_cmd = ["node", str(ink_hook_entry)]
+        rs_hook_cmd = [str(bin_path), "session-start"]
+        ts_hook_ms: list[float] = []
+        rs_hook_ms: list[float] = []
+        ts_hook_bytes = 0
+        rs_hook_bytes = 0
+        for idx in range(samples):
+            order = [
+                ("ts", ts_hook_cmd, env_ts, ts_hook_ms),
+                ("rs", rs_hook_cmd, env_rs, rs_hook_ms),
+            ]
+            if idx % 2 == 1:
+                order.reverse()
+            for kind, cmd, cenv, bucket in order:
+                t0 = time.perf_counter()
+                proc = subprocess.run(
+                    cmd,
+                    input=hook_payload,
+                    cwd=repo_root,
+                    env=cenv,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                bucket.append((time.perf_counter() - t0) * 1000.0)
+                if kind == "ts":
+                    ts_hook_bytes = len(proc.stdout.encode("utf-8"))
+                else:
+                    rs_hook_bytes = len(proc.stdout.encode("utf-8"))
+
+        # 7c. Interleaved 6-file real-repo quick_outline(skeleton) comparison
+        ts_out_ms: list[float] = []
+        rs_out_ms: list[float] = []
+        ts_out_bytes = 0
+        rs_out_bytes = 0
+        ts_sess = WarmMcpSession(["node", str(ink_mcp_entry)], repo_root, env_ts)
+        rs_sess = WarmMcpSession([str(bin_path)], repo_root, env_rs)
+        try:
+            for s in (ts_sess, rs_sess):
+                s.call_tool(
+                    "quick_outline",
+                    {"cwd": str(repo_root), "paths": outline_targets, "mode": "skeleton"},
+                )
+            for idx in range(samples):
+                pair = [("ts", ts_sess, ts_out_ms), ("rs", rs_sess, rs_out_ms)]
+                if idx % 2 == 1:
+                    pair.reverse()
+                for kind, sess, bucket in pair:
+                    ms, txt = sess.call_tool(
+                        "quick_outline",
+                        {"cwd": str(repo_root), "paths": outline_targets, "mode": "skeleton"},
+                    )
+                    bucket.append(ms)
+                    if kind == "ts":
+                        ts_out_bytes = len(txt.encode("utf-8"))
+                    else:
+                        rs_out_bytes = len(txt.encode("utf-8"))
+        finally:
+            ts_sess.close()
+            rs_sess.close()
+
+        # 7d. Peak RSS memory comparison (initialize + tools/list + 1 text search)
+        def measure_peak_rss_mb(cmd: list[str], cenv: dict[str, str]) -> float:
+            payload = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "docs-bench", "version": "1.0"},
+                        },
+                    }
+                )
+                + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "batch_search",
+                            "arguments": {
+                                "cwd": str(repo_root),
+                                "queries": [
+                                    {
+                                        "type": "text",
+                                        "pattern": "apply_native_install_paths",
+                                        "path": "src",
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+            if platform.system() == "Darwin":
+                proc = subprocess.run(
+                    ["/usr/bin/time", "-l", *cmd],
+                    input=payload,
+                    cwd=repo_root,
+                    env=cenv,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                for line in proc.stderr.splitlines():
+                    if "maximum resident set size" in line:
+                        rss_bytes = int(line.strip().split()[0])
+                        return round(rss_bytes / (1024 * 1024), 2)
+            else:
+                proc = subprocess.run(
+                    ["/usr/bin/time", "-v", *cmd],
+                    input=payload,
+                    cwd=repo_root,
+                    env=cenv,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                for line in proc.stderr.splitlines():
+                    if "Maximum resident set size" in line:
+                        rss_kb = int(line.split(":")[-1].strip())
+                        return round(rss_kb / 1024.0, 2)
+            return 0.0
+
+        ts_rss_samples = [measure_peak_rss_mb(["node", str(ink_mcp_entry)], env_ts) for _ in range(5)]
+        rs_rss_samples = [measure_peak_rss_mb([str(bin_path)], env_rs) for _ in range(5)]
+        ts_rss_mb = round(statistics.median(ts_rss_samples), 2)
+        rs_rss_mb = round(statistics.median(rs_rss_samples), 2)
+        rss_reduction_ratio = round(ts_rss_mb / max(0.01, rs_rss_mb), 2)
+        rss_saved_pct = round((1.0 - (rs_rss_mb / max(0.01, ts_rss_mb))) * 100.0, 1)
+
+        # 7e. Exact schema + rules per-turn prompt token comparison
+        ts_init_payload = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "docs-bench", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            + "\n"
+        )
+        ts_schema_proc = subprocess.run(
+            ["node", str(ink_mcp_entry)],
+            input=ts_init_payload,
+            cwd=repo_root,
+            env=env_ts,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ts_schema_lines = [json.loads(l) for l in ts_schema_proc.stdout.splitlines() if l.strip()]
+        ts_tools_raw = json.dumps(ts_schema_lines[1]["result"]["tools"], separators=(",", ":"))
+        ts_schema_bytes = len(ts_tools_raw.encode("utf-8"))
+        ts_schema_tok = est_tokens(ts_schema_bytes)
+        ts_rules_bytes = ink_rules_path.stat().st_size
+        ts_rules_tok = est_tokens(ts_rules_bytes)
+
+        ts_turn_bytes = ts_rules_bytes + ts_schema_bytes
+        ts_turn_tok = ts_rules_tok + ts_schema_tok
+
+        rs_def_turn_bytes = default_rules_bytes + schema_full["bytes"]
+        rs_def_turn_tok = est_tokens(default_rules_bytes) + schema_full["estTokens"]
+        rs_cmp_turn_bytes = compact_rules_bytes + schema_minimal_profile["bytes"]
+        rs_cmp_turn_tok = est_tokens(compact_rules_bytes) + schema_minimal_profile["estTokens"]
+
+        ts_hook_stats = summarize_ms(ts_hook_ms)
+        rs_hook_stats = summarize_ms(rs_hook_ms)
+        ts_out_stats = summarize_ms(ts_out_ms)
+        rs_out_stats = summarize_ms(rs_out_ms)
+
+        vs_typescript = {
+            "reference": {
+                "name": "INK-Q/agy-fast (TypeScript / Node.js)",
+                "repository": "https://github.com/INK-Q/agy-fast",
+                "version": ink_ver,
+                "gitSha": ink_sha,
+                "runtime": f"Node.js {node_ver}",
+            },
+            "samples": samples,
+            "methodology": (
+                "Interleaved round-robin execution on the same host with isolated temp HOME directories "
+                "and identical workloads: 2,000-file polyglot MCP benchmark (scripts/bench_mcp.py) plus "
+                "real-repo SessionStart, 6-file skeleton quick_outline, peak RSS, and exact per-turn rules+schema bytes."
+            ),
+            "latency": {
+                "polyglot": poly_cmp["metrics"],
+                "sessionStart": {
+                    "ts": ts_hook_stats,
+                    "rust": rs_hook_stats,
+                    "tsBytes": ts_hook_bytes,
+                    "rustBytes": rs_hook_bytes,
+                    "p50Speedup": round(ts_hook_stats["p50Ms"] / max(0.01, rs_hook_stats["p50Ms"]), 2),
+                },
+                "outline6RustFiles": {
+                    "ts": ts_out_stats,
+                    "rust": rs_out_stats,
+                    "tsBytes": ts_out_bytes,
+                    "rustBytes": rs_out_bytes,
+                    "p50Speedup": round(ts_out_stats["p50Ms"] / max(0.01, rs_out_stats["p50Ms"]), 2),
+                },
+            },
+            "memoryRssMb": {
+                "ts": ts_rss_mb,
+                "rust": rs_rss_mb,
+                "reductionRatio": rss_reduction_ratio,
+                "savedPct": rss_saved_pct,
+            },
+            "promptOverheadPerTurn": {
+                "rules": {
+                    "ts": {"bytes": ts_rules_bytes, "estTokens": ts_rules_tok},
+                    "rustDefault": {
+                        "bytes": default_rules_bytes,
+                        "estTokens": est_tokens(default_rules_bytes),
+                        "savedPct": round((1.0 - default_rules_bytes / ts_rules_bytes) * 100.0, 1),
+                        "reductionRatio": round(ts_rules_bytes / max(1, default_rules_bytes), 2),
+                    },
+                    "rustCompact": {
+                        "bytes": compact_rules_bytes,
+                        "estTokens": est_tokens(compact_rules_bytes),
+                        "savedPct": round((1.0 - compact_rules_bytes / ts_rules_bytes) * 100.0, 1),
+                        "reductionRatio": round(ts_rules_bytes / max(1, compact_rules_bytes), 2),
+                    },
+                },
+                "schema": {
+                    "ts": {
+                        "bytes": ts_schema_bytes,
+                        "estTokens": ts_schema_tok,
+                        "toolCount": len(ts_schema_lines[1]["result"]["tools"]),
+                    },
+                    "rustFull": schema_full,
+                    "rustMinimalCompat": schema_full_minimal_compat,
+                    "rustMinimalProfile": schema_minimal_profile,
+                    "rustReadonlyProfile": schema_readonly_profile,
+                },
+                "combined": {
+                    "tsDefault": {"bytes": ts_turn_bytes, "estTokens": ts_turn_tok},
+                    "rustDefault": {
+                        "bytes": rs_def_turn_bytes,
+                        "estTokens": rs_def_turn_tok,
+                        "savedTokensPerTurn": ts_turn_tok - rs_def_turn_tok,
+                        "savedPct": round((1.0 - rs_def_turn_tok / ts_turn_tok) * 100.0, 1),
+                        "savedTokens40Turns": (ts_turn_tok - rs_def_turn_tok) * 40,
+                    },
+                    "rustCompactMinimal": {
+                        "bytes": rs_cmp_turn_bytes,
+                        "estTokens": rs_cmp_turn_tok,
+                        "savedTokensPerTurn": ts_turn_tok - rs_cmp_turn_tok,
+                        "savedPct": round((1.0 - rs_cmp_turn_tok / ts_turn_tok) * 100.0, 1),
+                        "savedTokens40Turns": (ts_turn_tok - rs_cmp_turn_tok) * 40,
+                    },
+                },
+            },
+        }
+
+    if vs_typescript is not None:
+        data["vsTypescript"] = vs_typescript
 
     out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote measured benchmark data to {out_path}")

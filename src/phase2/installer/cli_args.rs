@@ -41,6 +41,7 @@ pub struct InstallerOptions {
     pub node_path: String,
     pub spill: Option<bool>,
     pub swarm_rules: Option<bool>,
+    pub telemetry: Option<bool>,
     pub mcp_host: String,
     pub mcp_tools_raw: Option<String>,
     pub schema_compat: String,
@@ -82,6 +83,7 @@ impl Default for InstallerOptions {
             node_path: String::new(),
             spill: None,
             swarm_rules: None,
+            telemetry: None,
             mcp_host: String::new(),
             mcp_tools_raw: None,
             schema_compat: String::new(),
@@ -416,6 +418,21 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
                 ));
             };
             opts.swarm_rules = Some(parsed);
+        } else if match_flag(a, "--telemetry") {
+            let (value, next_idx) = consume_flag_value(
+                args,
+                i,
+                "--telemetry",
+                false,
+                "Missing value after --telemetry (expected: on | off | true | false | 1 | 0)",
+            )?;
+            i = next_idx;
+            let Some(parsed) = crate::utils::telemetry::parse_telemetry_flag_str(&value) else {
+                return Err(format!(
+                    "Invalid value after --telemetry '{value}' (expected: on | off | true | false | 1 | 0)"
+                ));
+            };
+            opts.telemetry = Some(parsed);
         } else if match_flag(a, "--host") {
             let missing = format!(
                 "Missing value after --host (expected: {})",
@@ -650,6 +667,9 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
     if opts.swarm_rules.is_some() {
         config_mutation_flags.push("--swarm-rules");
     }
+    if opts.telemetry.is_some() {
+        config_mutation_flags.push("--telemetry");
+    }
 
     if !config_mutation_flags.is_empty() && !matches!(cmd, "install" | "update" | "config") {
         let verb = if config_mutation_flags.len() == 1 {
@@ -710,7 +730,7 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
             || !opts.node_path.is_empty())
     {
         return Err(String::from(
-            "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill, --swarm-rules).",
+            "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill, --swarm-rules, --telemetry).",
         ));
     }
     if !opts.node_path.is_empty() && opts.node_path != "auto" && opts.node_path != "node" {
@@ -812,6 +832,7 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --node-path auto|node|<path>  Pin executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart
+  --telemetry on|off            Record local-only speed, token savings, and error telemetry (default on)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
   --tune                        (doctor, status) Include local tuning recommendations

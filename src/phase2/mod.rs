@@ -3,4 +3,5 @@
 pub mod benchmark;
 pub mod installer;
 pub mod native_update;
+pub mod telemetry;
 pub mod updater;

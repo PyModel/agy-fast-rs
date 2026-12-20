@@ -1,8 +1,9 @@
 use super::{
-    AtomicUsize, DEFAULT_MAX_FILE_BYTES, DecodeTextBufferOptions, ErrorKind, FileFingerprint,
-    HashMap, Ordering, Path, PathBuf, Read, SymbolEntry, TextFileEncoding, decode_text_buffer,
-    extract_symbols_from_lines, fingerprint_from_meta, get_cached_outline, relative_path,
-    set_cached_outline, to_posix_path,
+    AtomicUsize, BuiltSkeletonSection, DEFAULT_MAX_FILE_BYTES, DecodeTextBufferOptions, ErrorKind,
+    FileFingerprint, HashMap, Ordering, Path, PathBuf, Read, SymbolEntry, TextFileEncoding,
+    build_skeleton_section, decode_text_buffer, extract_symbols_from_lines, fingerprint_from_meta,
+    get_cached_outline, get_cached_skeleton, relative_path, set_cached_outline,
+    set_cached_skeleton, to_posix_path,
 };
 
 pub(super) fn is_stable_outline_read(
@@ -22,6 +23,8 @@ pub(super) fn is_stable_outline_read(
     let after = fingerprint_from_meta(&after_meta);
     after.mtime_ms == before.mtime_ms
         && after.ctime_ms == before.ctime_ms
+        && after.mtime_nsec == before.mtime_nsec
+        && after.ctime_nsec == before.ctime_nsec
         && after.size == before.size
         && (before.ino == 0 || after.ino == before.ino)
         && (before.dev == 0 || after.dev == before.dev)
@@ -165,6 +168,7 @@ pub(super) enum PreloadedFile {
         encoding: TextFileEncoding,
         symbols: Vec<SymbolEntry>,
     },
+    CachedSkeleton(BuiltSkeletonSection),
     Loaded {
         file: LoadedFile,
         symbols: Option<Vec<SymbolEntry>>,
@@ -174,8 +178,10 @@ pub(super) enum PreloadedFile {
 pub(super) struct FileLoadPlan {
     abs_path: PathBuf,
     pub(super) needs_outline_cache_only: bool,
+    pub(super) needs_skeleton_cache_rel: Option<String>,
     pub(super) needs_full_lines: bool,
     pub(super) needs_symbols: bool,
+    pub(super) needs_revision: bool,
     pub(super) max_slice_end: Option<usize>,
 }
 
@@ -191,8 +197,10 @@ pub(super) fn ensure_plan<'a>(
         FileLoadPlan {
             abs_path,
             needs_outline_cache_only: false,
+            needs_skeleton_cache_rel: None,
             needs_full_lines: false,
             needs_symbols: false,
+            needs_revision: false,
             max_slice_end: None,
         }
     })
@@ -203,15 +211,35 @@ fn cached_outline(path: &Path) -> Result<Option<PreloadedFile>, (String, bool)> 
     if !meta.is_file() {
         return Err((format!("Not a regular file: {}", path.display()), false));
     }
-    Ok(
-        get_cached_outline(path, fingerprint_from_meta(&meta)).map(|cached| {
-            PreloadedFile::CachedOutline {
-                line_count: cached.line_count,
-                encoding: cached.encoding,
-                symbols: cached.symbols,
-            }
-        }),
-    )
+    let hit = get_cached_outline(path, fingerprint_from_meta(&meta)).map(|cached| {
+        crate::utils::telemetry::record_raw_bytes(meta.len());
+        PreloadedFile::CachedOutline {
+            line_count: cached.line_count,
+            encoding: cached.encoding,
+            symbols: cached.symbols,
+        }
+    });
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::Skeleton,
+        hit.is_some(),
+    );
+    Ok(hit)
+}
+
+fn cached_skeleton(path: &Path, rel_path: &str) -> Result<Option<PreloadedFile>, (String, bool)> {
+    let meta = std::fs::metadata(path).map_err(|err| format_io_stat_error(&err, path))?;
+    if !meta.is_file() {
+        return Err((format!("Not a regular file: {}", path.display()), false));
+    }
+    let hit = get_cached_skeleton(path, fingerprint_from_meta(&meta), rel_path).map(|cached| {
+        crate::utils::telemetry::record_raw_bytes(meta.len());
+        PreloadedFile::CachedSkeleton(cached)
+    });
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::Skeleton,
+        hit.is_some(),
+    );
+    Ok(hit)
 }
 
 fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
@@ -224,8 +252,9 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
         &plan.abs_path,
         DEFAULT_MAX_FILE_BYTES,
         stop_after,
-        !plan.needs_outline_cache_only,
+        plan.needs_revision,
     )?;
+    crate::utils::telemetry::record_raw_bytes(u64::try_from(loaded.raw_bytes).unwrap_or(u64::MAX));
     let symbols = if plan.needs_symbols {
         let abs_str = plan.abs_path.to_string_lossy();
         let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
@@ -249,6 +278,20 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
             }
             s
         };
+        if let Some(ref rel_path) = plan.needs_skeleton_cache_rel {
+            let encoding_tag = format_encoding_tag(loaded.encoding);
+            let built =
+                build_skeleton_section(rel_path, &abs_str, &loaded.lines, &extracted, encoding_tag);
+            if stable {
+                set_cached_skeleton(
+                    &plan.abs_path,
+                    loaded.fingerprint,
+                    rel_path.clone(),
+                    built.clone(),
+                );
+            }
+            return Ok(PreloadedFile::CachedSkeleton(built));
+        }
         Some(extracted)
     } else {
         None
@@ -272,6 +315,12 @@ pub(super) fn preload_unique_files(
             map.insert(plan.abs_path.clone(), hit);
             return false;
         }
+        if let Some(ref rel_path) = plan.needs_skeleton_cache_rel
+            && let Some(hit) = cached_skeleton(&plan.abs_path, rel_path).transpose()
+        {
+            map.insert(plan.abs_path.clone(), hit);
+            return false;
+        }
         true
     });
     if plans.len() <= 1 {
@@ -289,12 +338,15 @@ pub(super) fn preload_unique_files(
     let next_idx = AtomicUsize::new(0);
     let mut results: Vec<PreloadSlot> = (0..plans.len()).map(|_| None).collect();
 
+    let call_stats = crate::utils::telemetry::current_call_stats();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let plans_ref = &plans;
             let cursor = &next_idx;
+            let worker_stats = call_stats.clone();
             handles.push(scope.spawn(move || {
+                let _guard = worker_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
                 let mut local = Vec::new();
                 loop {
                     let idx = cursor.fetch_add(1, Ordering::AcqRel);
