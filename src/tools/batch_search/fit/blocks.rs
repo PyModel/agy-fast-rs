@@ -14,6 +14,15 @@ pub(in super::super) struct Block {
     pub(in super::super) compact_body: String,
 }
 
+/// How much of a block an answer shows.
+#[derive(Clone, Copy)]
+enum Shown {
+    Body,
+    /// The compact body, and the other matches by line number.
+    Compact,
+    Numbers,
+}
+
 pub(in super::super) struct BlockSection {
     pub(in super::super) header: String,
     pub(in super::super) blocks: Vec<Block>,
@@ -30,20 +39,27 @@ pub(in super::super) struct BlockSection {
 /// The blocks of one file and the text chosen for each of them.
 struct FileBlocks<'a> {
     header: String,
-    blocks: Vec<(&'a Block, Option<&'a str>)>,
+    blocks: Vec<(&'a Block, Shown)>,
 }
 
 impl FileBlocks<'_> {
     fn render(&self) -> String {
         let mut text = self.header.clone();
         let mut numbers = Vec::new();
-        for (block, shown) in &self.blocks {
-            if let Some(body) = shown {
+        for &(block, shown) in &self.blocks {
+            let (body, listed) = match shown {
+                Shown::Body => (Some(&block.body), &[][..]),
+                Shown::Compact => (
+                    Some(&block.compact_body),
+                    block.hits.get(1..).unwrap_or(&[]),
+                ),
+                Shown::Numbers => (None, &block.hits[..]),
+            };
+            if let Some(body) = body {
                 text.push('\n');
                 text.push_str(body);
-            } else {
-                numbers.extend(&block.hits);
             }
+            numbers.extend(listed);
         }
         let follows_text = text.len() > self.header.len();
         text.push_str(&numbers_text(follows_text, &numbers));
@@ -62,7 +78,7 @@ impl BlockSection {
                     blocks: Vec::new(),
                 })
                 .blocks
-                .push((block, None));
+                .push((block, Shown::Numbers));
         }
         files.into_values().collect()
     }
@@ -143,17 +159,17 @@ impl BlockSection {
         for round in 0..rounds.unwrap_or(0) {
             for file in &mut files {
                 let others = used.minus(Size::of(&file.render()));
-                let Some(&(block, _)) = file.blocks.get(round) else {
+                if round >= file.blocks.len() {
                     continue;
-                };
-                for body in [Some(&block.body), Some(&block.compact_body), None] {
+                }
+                for choice in [Shown::Body, Shown::Compact, Shown::Numbers] {
                     if let Some(slot) = file.blocks.get_mut(round) {
-                        slot.1 = body.map(String::as_str);
+                        slot.1 = choice;
                     }
                     let grown = others + Size::of(&file.render());
                     if grown.fits(room) {
                         used = grown;
-                        shown += usize::from(body.is_some());
+                        shown += usize::from(!matches!(choice, Shown::Numbers));
                         break;
                     }
                 }
@@ -179,8 +195,8 @@ mod tests {
                 .map(|(file, line)| Block {
                     file: format!("src/module_{file}.rs"),
                     hits: vec![line, line + 5],
-                    body: format!("  [fn f{line}]{}", "\n> code".repeat(12)),
-                    compact_body: format!("  [fn f{line}]\n> code"),
+                    body: format!("  [fn f{line}]{}", "\n> hit".repeat(2)),
+                    compact_body: format!("  [fn f{line}]\n> hit\n  ..."),
                 })
                 .collect(),
             is_capped: false,
@@ -206,14 +222,14 @@ mod tests {
                 assert!(fitted.text.contains("\n... [truncated: "));
                 continue;
             }
-            let shown = fitted.text.matches("[fn f").count();
+            let shown = fitted.text.matches("> hit").count();
             let numbers: usize = fitted
                 .text
                 .lines()
                 .filter_map(|line| line.split_once(" lines "))
                 .map(|(_, numbers)| numbers.split(", ").count())
                 .sum();
-            assert_eq!(shown * 2 + numbers, 60, "{}", fitted.text);
+            assert_eq!(shown + numbers, 60, "{}", fitted.text);
         }
     }
 
@@ -221,7 +237,7 @@ mod tests {
     fn without_a_limit_every_block_is_complete() {
         let text = section(2, 3).wanted_text();
         assert_eq!(text.matches("[fn f").count(), 6);
-        assert_eq!(text.matches("> code").count(), 72);
+        assert_eq!(text.matches("> hit").count(), 12);
         assert!(!text.contains("..."));
     }
 }

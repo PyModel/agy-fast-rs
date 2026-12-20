@@ -316,6 +316,21 @@ mod tests {
     }
 
     #[test]
+    fn a_class_with_only_the_unfolded_letter_rules_out_no_file() {
+        for (pattern, text) in [
+            ("[\u{03A9}\u{212A}\u{00C5}]/min", "5 \u{212A}/min"),
+            ("[\u{0178}-\u{017F}]um", "\u{017F}um"),
+            ("\u{017F}[\u{017F}s]um", "\u{017F}\u{017F}um"),
+            ("(?:[\u{2120}-\u{212B}]){1,3}", "\u{212A}"),
+        ] {
+            let query = GramQuery::regex(pattern, true);
+            let filter = GramFilter::of_text(text.as_bytes());
+            let ruled_out = query.zip(filter).is_some_and(|(q, f)| !q.admits(&f));
+            assert!(!ruled_out, "{pattern} matches {text}");
+        }
+    }
+
+    #[test]
     fn replacement_and_overflow_never_leave_an_old_filter_behind() {
         let mut index = WorkspaceTrigramIndex {
             max_words: 4,

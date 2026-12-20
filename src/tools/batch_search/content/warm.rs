@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,13 +38,38 @@ impl Drop for ForegroundSearch {
     }
 }
 
+/// Set while a workspace is being indexed. One indexing thread at a time bounds the work.
+static INDEXING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`INDEXING`] when the indexing ends, also by a panic.
+struct IndexingSlot(());
+
+impl IndexingSlot {
+    fn take() -> Option<Self> {
+        INDEXING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+            .then_some(Self(()))
+    }
+}
+
+impl Drop for IndexingSlot {
+    fn drop(&mut self) {
+        INDEXING.store(false, Ordering::Release);
+    }
+}
+
 /// Starts indexing the workspace of a finished `batch_search` call. Each workspace is indexed
-/// once per process, and only when the call searched contents inside a repository.
+/// once per process, and only when the call searched contents inside a repository. A workspace
+/// that arrives while another one is being indexed waits for a later call.
 pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_cwd: &Path) {
     static STARTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
     if !cfg!(unix) || !searches_contents(args) {
         return;
     }
+    let Some(slot) = IndexingSlot::take() else {
+        return;
+    };
     let cwd = match args.get("cwd").and_then(Value::as_str) {
         Some(cwd) if !cwd.is_empty() => resolve_path(cwd, Some(default_cwd)),
         _ => default_cwd.to_path_buf(),
@@ -57,7 +82,10 @@ pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_c
         // Detached on purpose: the process never waits for it, and a failed start costs nothing.
         let _ = std::thread::Builder::new()
             .name("index-workspace".to_owned())
-            .spawn(move || index_workspace(&cwd));
+            .spawn(move || {
+                index_workspace(&cwd);
+                drop(slot);
+            });
     }
 }
 
@@ -107,7 +135,7 @@ fn index_workspace(root: &Path) {
                 && let Some(key) = path.to_str()
                 && let Ok(read) = read_scannable_file(path, None, true)
             {
-                read_bytes += read.text.map_or(0, |text| text.len());
+                read_bytes += read.bytes;
                 fresh.extend(read.fresh.map(|file| (key.to_owned(), file)));
             }
         }

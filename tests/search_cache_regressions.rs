@@ -394,3 +394,32 @@ async fn d14_a_program_that_cannot_start_falls_through_like_execvp() -> TestResu
     );
     Ok(())
 }
+
+/// A regex that can cross lines finds its match far ahead from every line. Searching the whole
+/// file again for each line made one log take a minute.
+#[tokio::test]
+async fn d18_a_regex_that_crosses_lines_scans_a_log_in_linear_time() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let log: String = (0..30_000)
+        .map(|n| format!("2026-12-20 INFO worker {n} handled request status=200\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    fs::write(tmp.path().join("big.log"), format!("{log}needle\n"))?;
+    // Without `multiline`, a match lies within one line, as with `rg`.
+    for (pattern, expected) in [
+        ("(?s)INFO.*needle", "(no matches)"),
+        ("[^{}]*needle", ": needle"),
+    ] {
+        let mut args = Map::new();
+        args.insert(
+            "queries".to_owned(),
+            json!([{"type": "regex", "pattern": pattern}]),
+        );
+        let started = std::time::Instant::now();
+        let res = run_batch_search(&args, tmp.path()).await;
+        let took = started.elapsed();
+        assert!(res.text.contains(expected), "{pattern}: {}", res.text);
+        assert!(took < Duration::from_secs(10), "{pattern} took {took:?}");
+    }
+    Ok(())
+}

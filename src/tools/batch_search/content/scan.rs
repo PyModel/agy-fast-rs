@@ -336,6 +336,8 @@ pub(super) struct ReadFile {
     pub(super) unchanged: bool,
     /// An index entry for a version that the index does not describe yet.
     pub(super) fresh: Option<IndexedFile>,
+    /// Bytes read from disk, binary files included.
+    pub(super) bytes: usize,
 }
 
 #[derive(Debug)]
@@ -356,7 +358,10 @@ pub(super) fn read_scannable_file(
         Err(_) => return Ok(ReadFile::default()),
     };
     let is_binary = is_likely_binary(&buf);
-    let mut read = ReadFile::default();
+    let mut read = ReadFile {
+        bytes: buf.len(),
+        ..ReadFile::default()
+    };
     // The stamp predates the read, so a write during the read or a replacement of the path leaves
     // an entry that no longer matches the file.
     if index && let Some(stamp) = FileStamp::from_metadata(&meta, opened) {
@@ -488,12 +493,19 @@ pub(super) fn scan_file_bytes(
             .as_ref()
             .filter(|_| !plan.regex_has_dollar || memchr::memchr(b'\r', buf).is_none())
     };
+    // A match that crosses a line can reach far ahead, so each further search could read to the
+    // end of the file again. After the first one, every line is checked by itself instead.
+    let crosses_lines = std::cell::Cell::new(false);
     let next_match = |from: usize| match (&plan.literal_finder, whole_file_regex) {
         (Some(finder), _) => finder
             .find(content.as_bytes().get(from..)?)
             .map(|at| from + at),
-        (None, Some(regex)) => regex.find_at(content, from).map(|m| m.start()),
-        (None, None) => Some(from),
+        (None, Some(regex)) if !crosses_lines.get() => {
+            let found = regex.find_at(content, from)?;
+            crosses_lines.set(memchr::memchr(b'\n', found.as_str().as_bytes()).is_some());
+            Some(found.start())
+        }
+        (None, _) => Some(from),
     };
 
     let summary = matches!(

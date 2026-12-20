@@ -91,14 +91,26 @@ fn required(hir: &Hir) -> Option<GramQuery> {
     }
 }
 
+/// The index of a file that holds `ſ` (U+017F) or `K` (U+212A) adds a copy with `s` and `k` in
+/// their place. Query text therefore uses `s` and `k` for them, so it fits either copy.
+fn fold_text(text: &str) -> Vec<u8> {
+    text.replace('\u{017F}', "s")
+        .replace('\u{212A}', "k")
+        .into_bytes()
+        .to_ascii_lowercase()
+}
+
 /// Lists everything `hir` can match, or `None` when that is unbounded or too much.
 fn enumerate(hir: &Hir) -> Option<Strings> {
     match hir.kind() {
         // Assertions take no space, so the text around them stays adjacent.
         HirKind::Empty | HirKind::Look(_) => Some(vec![Vec::new()]),
-        HirKind::Literal(lit) => {
-            (lit.0.len() <= MAX_STRING_BYTES).then(|| vec![lit.0.to_ascii_lowercase()])
-        }
+        HirKind::Literal(lit) => (lit.0.len() <= MAX_STRING_BYTES).then(|| {
+            vec![match std::str::from_utf8(&lit.0) {
+                Ok(text) if text.contains(['\u{017F}', '\u{212A}']) => fold_text(text),
+                _ => lit.0.to_ascii_lowercase(),
+            }]
+        }),
         HirKind::Class(Class::Unicode(class)) => {
             let ranges = class.ranges();
             let size: u32 = ranges
@@ -111,9 +123,7 @@ fn enumerate(hir: &Hir) -> Option<Strings> {
             let strings: Strings = ranges
                 .iter()
                 .flat_map(|r| r.start()..=r.end())
-                // A file holding these two is indexed as if it also held `s` and `k`.
-                .filter(|c| !matches!(c, '\u{017F}' | '\u{212A}'))
-                .map(|c| c.to_ascii_lowercase().to_string().into_bytes())
+                .map(|c| fold_text(c.encode_utf8(&mut [0; 4])))
                 .collect();
             (!strings.is_empty()).then(|| distinct(strings))
         }
@@ -255,10 +265,11 @@ mod tests {
             words in prop::collection::vec("[a-cA-C_kKsS\\u{00E9}\\u{00C9}\\u{017F}\\u{212A}]{1,5}", 1..6),
             glue in prop::collection::vec(prop::sample::select(vec![
                 "|", "", "?", "+", "*", r"\s*", ".*", r"\b", "[ab]", "(?:ab|ba)", "{0,2}", "{2}", " ",
+                "[\u{03A9}\u{212A}\u{00C5}]", "[\u{0178}-\u{017F}]", "[\u{017F}s]", "[\u{2120}-\u{212B}]",
             ]), 6),
             group in any::<bool>(),
             case_sensitive in any::<bool>(),
-            pads in prop::collection::vec("[a-cs k\\n]{0,4}", 6),
+            pads in prop::collection::vec("[a-cs k\\n\u{017F}\u{212A}\u{00C5}]{0,4}", 6),
             picks in prop::collection::vec(any::<bool>(), 6),
         ) {
             let mut pattern = String::new();

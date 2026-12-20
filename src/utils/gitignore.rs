@@ -632,10 +632,17 @@ pub fn is_gitignored(
     rules: &[GitignoreRule],
     root_prefix: &str,
 ) -> bool {
+    !rules.is_empty() && is_ignored_by(rel_posix, kind, rules, root_prefix)
+}
+
+/// [`is_gitignored`] for rules in several parts, outermost first.
+pub(crate) fn is_ignored_by<'r>(
+    rel_posix: &str,
+    kind: EntryKind,
+    rules: impl IntoIterator<Item = &'r GitignoreRule>,
+    root_prefix: &str,
+) -> bool {
     let is_dir = kind == EntryKind::Dir;
-    if rules.is_empty() {
-        return false;
-    }
     let owned_full;
     let full_rel = if root_prefix.is_empty() {
         rel_posix

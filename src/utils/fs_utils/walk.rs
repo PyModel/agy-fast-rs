@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::listing::{DirCache, DirListing, load_listing};
 use super::{DEFAULT_IGNORE_DIRS, resolve_path};
 use crate::utils::gitignore::{
-    EntryKind, IgnoreCache, RuleChain, is_gitignored, load_ancestor_ignore_context_sync,
+    EntryKind, IgnoreCache, RuleChain, is_ignored_by, load_ancestor_ignore_context_sync,
     load_dir_ignore_rules_sync,
 };
 
@@ -223,13 +223,14 @@ impl Walker<'_> {
                 chain = &with_local;
             }
         }
-        let verdicts = (mode != IgnoreMode::Off && !chain.rules().is_empty()).then(|| {
+        let verdicts = (mode != IgnoreMode::Off && !chain.is_empty()).then(|| {
+            let parts = chain.parts();
             listing.verdicts(chain.id(), |entry| {
                 !entry.is_symlink
-                    && is_gitignored(
+                    && is_ignored_by(
                         &join_rel(&frame.rel, &entry.name),
                         EntryKind::from_is_dir(entry.is_directory),
-                        chain.rules(),
+                        parts.iter().flat_map(|part| part.iter()),
                         &self.root_prefix,
                     )
             })
