@@ -1,11 +1,11 @@
 use super::{
-    ContentSearchResult, ExecutedContentResult, ExecutedQuerySection, MAX_CONTEXT_LINES, Map,
-    OutputMode, PERMISSION_DENIED_WARNING, Path, PathBuf, QueryBudgetContext, SearchQuery,
-    SearchQueryType, SymbolModeOpts, Value, build_enclosing_section, build_symbol_regex_pattern,
-    build_symbol_section, clamp_usize_opt, format_did_you_mean_suffix_sync, format_file_matches,
-    format_matched_file_header, js_trim, non_null, non_null_non_empty_str, resolve_path,
-    run_content_search_in_process, run_fuzzy_query, run_git_query, run_glob_query,
-    run_related_query, runtime_err, schema_err, value_as_js_string, wrap_custom_fit_with_perm_note,
+    ContentSearchResult, DEFAULT_TEXT_MATCHES, ExecutedQuerySection, FileLines, ListedPath,
+    MAX_CONTEXT_LINES, Map, MatchSection, OutputMode, PERMISSION_DENIED_WARNING, Path, PathBuf,
+    PathListing, QueryBudgetContext, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
+    build_enclosing_section, build_symbol_regex_pattern, build_symbol_section, clamp_usize_opt,
+    format_did_you_mean_suffix_sync, format_matched_file_header, js_trim, non_null,
+    non_null_non_empty_str, resolve_path, run_content_search_in_process, run_fuzzy_query,
+    run_git_query, run_glob_query, run_related_query, runtime_err, schema_err, value_as_js_string,
 };
 
 fn parse_optional_string(
@@ -44,7 +44,7 @@ pub(super) fn parse_raw_query(
     raw_query: &Map<String, Value>,
     index: usize,
     base_cwd: &Path,
-) -> Result<ParsedQuery, ExecutedQuerySection> {
+) -> Result<ParsedQuery, String> {
     let path_str = non_null(raw_query, "path")
         .and_then(Value::as_str)
         .map(js_trim)
@@ -69,7 +69,7 @@ pub(super) fn parse_raw_query(
         .map(str::to_string)
     else {
         return Err(schema_err(
-            header,
+            &header,
             "Query 'pattern' must be a non-empty string",
         ));
     };
@@ -77,30 +77,30 @@ pub(super) fn parse_raw_query(
     let path = match parse_optional_string(raw_query, "path", "Query 'path' must be a string path")
     {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let cwd = match parse_optional_string(raw_query, "cwd", "Query 'cwd' must be a string path") {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let glob = match parse_optional_string(raw_query, "glob", "Query 'glob' must be a string") {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let file_type = match parse_optional_string(raw_query, "fileType", "fileType must be a string")
     {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let multiline = match parse_optional_bool(raw_query, "multiline", "multiline must be a boolean")
     {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let enclosing = match parse_optional_bool(raw_query, "enclosing", "enclosing must be a boolean")
     {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
     let case_sensitive = match parse_optional_bool(
         raw_query,
@@ -108,7 +108,7 @@ pub(super) fn parse_raw_query(
         "caseSensitive must be a boolean",
     ) {
         Ok(v) => v,
-        Err(msg) => return Err(schema_err(header, msg)),
+        Err(msg) => return Err(schema_err(&header, msg)),
     };
 
     let output_mode = match non_null_non_empty_str(raw_query, "outputMode") {
@@ -117,15 +117,15 @@ pub(super) fn parse_raw_query(
             "content" => OutputMode::Content,
             "files_with_matches" => OutputMode::FilesWithMatches,
             "count" => OutputMode::Count,
-            _ => return Err(schema_err(header, "Invalid outputMode")),
+            _ => return Err(schema_err(&header, "Invalid outputMode")),
         },
-        Some(_) => return Err(schema_err(header, "Invalid outputMode")),
+        Some(_) => return Err(schema_err(&header, "Invalid outputMode")),
     };
 
     let sort_by = match non_null_non_empty_str(raw_query, "sortBy") {
         None => None,
         Some(Value::String(s)) if s == "path" || s == "mtime" => Some(s.clone()),
-        Some(_) => return Err(schema_err(header, "Invalid sortBy")),
+        Some(_) => return Err(schema_err(&header, "Invalid sortBy")),
     };
 
     let Some(query_type) = raw_query
@@ -134,14 +134,14 @@ pub(super) fn parse_raw_query(
         .and_then(SearchQueryType::parse)
     else {
         return Err(schema_err(
-            header,
+            &header,
             &format!("Unsupported query type: {type_disp}"),
         ));
     };
 
     if query_type == SearchQueryType::Symbol && js_trim(&pattern).is_empty() {
         return Err(schema_err(
-            header,
+            &header,
             "Symbol 'pattern' must be a non-empty identifier",
         ));
     }
@@ -193,17 +193,17 @@ pub(super) fn prepare_content_exec_query(query: &SearchQuery) -> (SearchQuery, C
         query.output_mode,
         OutputMode::Count | OutputMode::FilesWithMatches
     );
-    let requested_max = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
+    let requested_max = clamp_usize_opt(query.max_results.as_ref(), 1, 200, DEFAULT_TEXT_MATCHES);
     let exec_query = if is_symbol {
         SearchQuery {
             query_type: SearchQueryType::Regex,
             pattern: build_symbol_regex_pattern(&sym_name),
             multiline: Some(false),
-            max_results: Some(Value::from(if summary_mode {
-                requested_max
+            max_results: if summary_mode {
+                query.max_results.clone()
             } else {
-                requested_max.max(200)
-            })),
+                Some(Value::from(requested_max.max(200)))
+            },
             context_lines: Some(Value::from(0)),
             ..query.clone()
         }
@@ -239,7 +239,7 @@ pub(super) async fn render_content_query_section(
     let is_symbol = query.query_type == SearchQueryType::Symbol;
     let res = match res {
         Ok(r) => r,
-        Err(msg) => return runtime_err(header, &msg),
+        Err(msg) => return runtime_err(&header, &msg),
     };
     let budget_note = if res.budget_exceeded {
         "; scan budget reached — narrow 'path' or 'glob'"
@@ -252,33 +252,17 @@ pub(super) async fn render_content_query_section(
         ""
     };
 
-    if summary_mode {
-        let body = if res.files.is_empty() {
-            if res.budget_exceeded {
-                "(no matches before scan budget reached — narrow 'path' or 'glob')".to_string()
-            } else {
-                "(no matches)".to_string()
-            }
+    if res.files.is_empty() && (summary_mode || !is_symbol) {
+        let body = if res.budget_exceeded {
+            "(no matches before scan budget reached — narrow 'path' or 'glob')"
         } else {
-            res.files
-                .iter()
-                .map(|fm| {
-                    let display_file = format_matched_file_header(fm);
-                    if query.output_mode == OutputMode::Count {
-                        let unit = if !is_symbol && query.multiline == Some(true) {
-                            "matches"
-                        } else {
-                            "matching lines"
-                        };
-                        format!("{display_file}: {} {unit}", fm.count.unwrap_or(0))
-                    } else {
-                        display_file
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            "(no matches)"
         };
-        let footer = if res.truncated && !res.files.is_empty() {
+        return ExecutedQuerySection::fixed(format!("{header}\n{body}{perm_note}"));
+    }
+
+    if summary_mode {
+        let footer = if res.truncated {
             format!(
                 "\n... [truncated; showing {} files{budget_note}]",
                 res.files.len()
@@ -286,13 +270,27 @@ pub(super) async fn render_content_query_section(
         } else {
             String::new()
         };
-        return ExecutedQuerySection {
-            text: format!("{header}\n{body}{footer}{perm_note}"),
+        let is_count = query.output_mode == OutputMode::Count;
+        return PathListing {
             header,
-            schema_error: false,
-            custom_fit: None,
-            content_result: None,
-        };
+            paths: res
+                .files
+                .iter()
+                .map(|file| ListedPath {
+                    path: format_matched_file_header(file),
+                    count: is_count.then(|| file.count.unwrap_or(0)),
+                })
+                .collect(),
+            count_unit: if !is_symbol && query.multiline == Some(true) {
+                "matches"
+            } else {
+                "matching lines"
+            },
+            is_ranked: false,
+            is_requested: query.max_results.is_some(),
+            footer: format!("{footer}{perm_note}"),
+        }
+        .into();
     }
 
     if query.enclosing == Some(true) {
@@ -301,29 +299,23 @@ pub(super) async fn render_content_query_section(
             case_sensitive: query.case_sensitive != Some(false),
             max_results: requested_max,
         };
-        let sec = build_enclosing_section(
-            header.clone(),
+        return build_enclosing_section(
+            header,
             base_cwd,
             &res.files,
-            if is_symbol { Some(&sm_opts) } else { None },
+            is_symbol.then_some(&sm_opts),
             res.truncated,
             res.budget_exceeded,
             true,
             budget.remaining_ms(),
         )
-        .await;
-        return ExecutedQuerySection {
-            text: format!("{}{perm_note}", sec.text),
-            header,
-            schema_error: false,
-            custom_fit: wrap_custom_fit_with_perm_note(sec.custom_fit, perm_note),
-            content_result: None,
-        };
+        .await
+        .with_warning(perm_note);
     }
 
     if is_symbol {
         let sec = build_symbol_section(
-            header.clone(),
+            header,
             &res.files,
             sym_name,
             query.case_sensitive != Some(false),
@@ -331,40 +323,24 @@ pub(super) async fn render_content_query_section(
             res.truncated,
             res.budget_exceeded,
         );
-        return ExecutedQuerySection {
-            text: format!("{}{perm_note}", sec.text),
-            header,
-            schema_error: false,
-            custom_fit: wrap_custom_fit_with_perm_note(sec.custom_fit, perm_note),
-            content_result: None,
-        };
+        return ExecutedQuerySection::with_custom_fit(sec.text, sec.custom_fit)
+            .with_warning(perm_note);
     }
 
-    let formatted_body = if res.files.is_empty() && res.budget_exceeded {
-        "(no matches before scan budget reached — narrow 'path' or 'glob')".to_string()
+    let budget_notice = if res.budget_exceeded {
+        "\n... [scan budget reached — narrow 'path' or 'glob']"
     } else {
-        let base = format_file_matches(&res.files, res.total_matches, res.truncated);
-        if res.budget_exceeded && !res.files.is_empty() {
-            format!("{base}\n... [scan budget reached — narrow 'path' or 'glob']")
-        } else {
-            base
-        }
+        ""
     };
-    let text = format!("{header}\n{formatted_body}{perm_note}");
-    let content_result = (!res.files.is_empty()).then(|| ExecutedContentResult {
-        files: res.files,
-        total_matches: res.total_matches,
-        truncated: res.truncated,
-        context_lines: clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0),
-        permission_denied: res.permission_denied,
-    });
-    ExecutedQuerySection {
-        text,
+    MatchSection {
         header,
-        schema_error: false,
-        custom_fit: None,
-        content_result,
+        files: res.files.iter().map(FileLines::new).collect(),
+        is_capped: res.truncated,
+        context_lines: clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0),
+        max_text: requested_max,
+        footer: format!("{budget_notice}{perm_note}"),
     }
+    .into()
 }
 
 pub(super) async fn execute_parsed_query(
@@ -399,7 +375,7 @@ pub(super) async fn execute_parsed_query(
             let label = effective_path
                 .as_deref()
                 .map_or_else(|| base_cwd.display().to_string(), str::to_string);
-            return runtime_err(header, &format!("Path does not exist: {label}{hint}"));
+            return runtime_err(&header, &format!("Path does not exist: {label}{hint}"));
         }
     };
 
@@ -411,18 +387,13 @@ pub(super) async fn execute_parsed_query(
                 &search_root
             };
             match run_git_query(&query.pattern, git_cwd, budget).await {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
+                Ok(out) => ExecutedQuerySection::fixed(format!("{header}\n{out}")),
+                Err(msg) => runtime_err(&header, &msg),
             }
         }
         SearchQueryType::Glob => {
             match run_glob_query(
+                header.clone(),
                 &query,
                 &search_root,
                 base_cwd,
@@ -431,14 +402,8 @@ pub(super) async fn execute_parsed_query(
             )
             .await
             {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
+                Ok(listing) => listing.into(),
+                Err(msg) => runtime_err(&header, &msg),
             }
         }
         SearchQueryType::Fuzzy => {
@@ -451,14 +416,8 @@ pub(super) async fn execute_parsed_query(
             )
             .await
             {
-                Ok(out) => ExecutedQuerySection {
-                    text: format!("{header}\n{out}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
+                Ok(out) => ExecutedQuerySection::fixed(format!("{header}\n{out}")),
+                Err(msg) => runtime_err(&header, &msg),
             }
         }
         SearchQueryType::Related => {
@@ -470,14 +429,10 @@ pub(super) async fn execute_parsed_query(
             match run_related_query(header.clone(), &query.pattern, base_cwd, rel_root, budget)
                 .await
             {
-                Ok(related) => ExecutedQuerySection {
-                    text: related.text,
-                    header,
-                    schema_error: false,
-                    custom_fit: related.custom_fit,
-                    content_result: None,
-                },
-                Err(msg) => runtime_err(header, &msg),
+                Ok(related) => {
+                    ExecutedQuerySection::with_custom_fit(related.text, related.custom_fit)
+                }
+                Err(msg) => runtime_err(&header, &msg),
             }
         }
         SearchQueryType::Symbol | SearchQueryType::Text | SearchQueryType::Regex => {

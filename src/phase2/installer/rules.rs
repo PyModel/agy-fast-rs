@@ -1,7 +1,7 @@
 //! `AGENTS.md` / `AGENTS.local.md` preservation, `--rules-profile default|compact`,
 //! `swarm-brief` subcommand, and `swarm-rules-state.json` inspection/cleanup.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,10 +10,13 @@ use serde_json::{Value, json};
 
 use super::{
     EXPECTED_MCP_TOOLS, InstallerOptions, MAX_CONFIG_FILE_BYTES, MAX_LOCAL_RULE_BYTES,
-    SPILL_CONFIG_MAX_BYTES, config, escape_posix_double_quoted, lstat_safe, mcp_config,
+    SPILL_CONFIG_MAX_BYTES, agy_cli, config, escape_posix_double_quoted, lstat_safe, mcp_config,
     read_file_nofollow_bounded_string, write_file_atomically,
 };
-use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+use crate::utils::fs_utils::{
+    ResolvedCacheDir, main_home_cache_dir, read_regular_file_nofollow_bounded,
+    resolve_agy_fast_cache_dir,
+};
 use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
 };
@@ -21,6 +24,8 @@ use crate::utils::swarm_rules::{
     SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
     SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, strip_marked_block,
 };
+
+type GeminiHomeEnv = HashMap<String, String>;
 
 #[derive(Debug, Clone)]
 pub struct PreservedLocalRule {
@@ -467,16 +472,43 @@ fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
     (updated != raw, updated)
 }
 
-pub fn cleanup_tracked_swarm_rules_from_cache() -> SwarmCleanupSummary {
+/// Remove the Swarm CLI blocks that session starts wrote into workspaces.
+///
+/// Each Gemini home tracks the blocks it wrote. `every_home` also covers the homes that
+/// follow the settings of this one: `~/.gemini` and the isolated ACP profiles.
+pub fn cleanup_tracked_swarm_rules(every_home: bool) -> SwarmCleanupSummary {
+    let mut homes = Vec::from_iter(resolve_agy_fast_cache_dir(
+        None::<&GeminiHomeEnv>,
+        None,
+        true,
+    ));
+    if every_home && config::env_trimmed("AGY_FAST_CACHE_DIR").is_none() {
+        homes.extend(main_home_cache_dir(None::<&GeminiHomeEnv>));
+        let isolated = agy_cli::discover_isolated_plugin_dirs(&config::get_global_plugin_dir());
+        homes.extend(isolated.iter().filter_map(|iso| {
+            let root = iso.gemini_root.to_string_lossy().into_owned();
+            let env = GeminiHomeEnv::from([("GEMINI_HOME".to_owned(), root)]);
+            resolve_agy_fast_cache_dir(Some(&env), None, false)
+        }));
+    }
+    let mut total = SwarmCleanupSummary::default();
+    let mut seen = HashSet::new();
+    for home in homes {
+        if seen.insert(home.cache_dir.clone()) {
+            let cleaned = cleanup_tracked_home(&home);
+            total.cleaned_files += cleaned.cleaned_files;
+            total.deleted_files += cleaned.deleted_files;
+            total.cleaned_excludes += cleaned.cleaned_excludes;
+            total.remaining_entries += cleaned.remaining_entries;
+        }
+    }
+    total
+}
+
+fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
     let mut s = SwarmCleanupSummary::default();
-    let Some(paths) = config::resolve_spill_cache_paths() else {
-        return s;
-    };
-    let parent_strict = paths
-        .strict_dirs
-        .get(..paths.strict_dirs.len().saturating_sub(1))
-        .unwrap_or(&[]);
-    let Some(safe) = config::verify_safe_cache_dir(&paths.cache_dir, parent_strict).safe_dir else {
+    let Some(safe) = config::verify_safe_cache_dir(&home.cache_dir, &home.strict_dirs).safe_dir
+    else {
         return s;
     };
     let sp = safe.join(SWARM_RULES_STATE_FILENAME);

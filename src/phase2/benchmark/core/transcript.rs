@@ -1,19 +1,24 @@
-use std::collections::BTreeSet;
+use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::utils::fs_utils::resolve_path;
+use memchr::memmem;
+use serde::Deserialize;
 
 use super::analyze::{analyze_transcript_sessions, analyze_transcript_sessions_refs};
-use super::cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
+use super::cli_parse::{IdentityScan, TimeWindow, session_uses_agy_fast};
+use super::discover::collect_transcript_files;
 use super::types::{
-    ALWAYS_SKIP_DIRS, AnalyzeOptions, BRAIN_SKIP_DIRS, BenchmarkMetrics,
-    DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession, MAX_TRANSCRIPT_LINE_BYTES,
-    MAX_TRANSCRIPT_READ_CONCURRENCY, SYSTEM_GENERATED_SKIP_DIRS, SessionKind,
-    SkippedTranscriptFile, TranscriptStep, UsageSplitBucket, UsageSplitByKind, UsageSplitMetrics,
+    AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
+    MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SessionKind, SkippedTranscriptFile,
+    TranscriptStep, UsageSplitBucket, UsageSplitByKind, UsageSplitMetrics, parse_time_ms,
 };
+
+const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
+const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
+const CREATED_AT_KEY: &[u8] = b"\"created_at\":\"";
 
 enum ParsedJsonlLine {
     Empty,
@@ -64,12 +69,13 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
     }
 }
 
-pub(super) fn parse_transcript_jsonl_file_detailed(
+/// Calls `on_line` for every line within the size cap and returns the malformed-line count:
+/// lines that are oversized, not UTF-8, or rejected by `on_line`.
+fn for_each_transcript_line(
     file_path: &Path,
-) -> io::Result<(Vec<TranscriptStep>, u64)> {
-    let file = File::open(file_path)?;
-    let mut reader = BufReader::new(file);
-    let mut steps = Vec::new();
+    mut on_line: impl FnMut(&str) -> bool,
+) -> io::Result<u64> {
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
     let mut malformed = 0u64;
     let mut buf = Vec::new();
     let max_read = u64::try_from(MAX_TRANSCRIPT_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
@@ -77,24 +83,124 @@ pub(super) fn parse_transcript_jsonl_file_detailed(
         buf.clear();
         let bytes_read = reader.by_ref().take(max_read).read_until(b'\n', &mut buf)?;
         if bytes_read == 0 {
-            break;
+            return Ok(malformed);
         }
         if buf.len() > MAX_TRANSCRIPT_LINE_BYTES && !buf.ends_with(b"\n") {
             drain_until_newline(&mut reader)?;
             malformed += 1;
             continue;
         }
-        let Ok(line) = std::str::from_utf8(&buf) else {
+        if !std::str::from_utf8(&buf).is_ok_and(&mut on_line) {
             malformed += 1;
-            continue;
-        };
-        match parse_transcript_jsonl_line(line) {
-            ParsedJsonlLine::Step(step) => steps.push(*step),
-            ParsedJsonlLine::Malformed => malformed += 1,
-            ParsedJsonlLine::Empty => {}
         }
     }
+}
+
+pub(super) fn parse_transcript_jsonl_file_detailed(
+    file_path: &Path,
+) -> io::Result<(Vec<TranscriptStep>, u64)> {
+    let mut steps = Vec::new();
+    let malformed =
+        for_each_transcript_line(file_path, |line| match parse_transcript_jsonl_line(line) {
+            ParsedJsonlLine::Step(step) => {
+                steps.push(*step);
+                true
+            }
+            ParsedJsonlLine::Malformed => false,
+            ParsedJsonlLine::Empty => true,
+        })?;
     Ok((steps, malformed))
+}
+
+/// The two fields that decide whether a line matters to a bounded window.
+#[derive(Deserialize)]
+struct StepHeader<'a> {
+    #[serde(rename = "type", borrow, default)]
+    step_type: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    created_at: Option<Cow<'a, str>>,
+}
+
+struct WindowedTranscript {
+    session: LoadedSession,
+    /// At least one line was a valid step, inside the window or not.
+    has_valid_step: bool,
+    malformed: u64,
+}
+
+/// Loads the steps inside `window`.
+///
+/// Most bytes are tool results, so a line outside the window is decoded in full only when
+/// it can affect the session identity.
+fn load_windowed_transcript(
+    file_path: &Path,
+    window: TimeWindow,
+) -> io::Result<WindowedTranscript> {
+    let mut steps = Vec::new();
+    let mut scan = IdentityScan::default();
+    let mut has_valid_step = false;
+    let malformed = for_each_transcript_line(file_path, |line| {
+        if has_valid_step
+            && !window.is_unbounded()
+            && let Ok(header) = serde_json::from_str::<StepHeader<'_>>(line)
+            && !IdentityScan::is_relevant(header.step_type.as_deref())
+            && !window.contains(header.created_at.as_deref())
+        {
+            return true;
+        }
+        match parse_transcript_jsonl_line(line) {
+            ParsedJsonlLine::Step(step) => {
+                has_valid_step = true;
+                scan.observe(&step);
+                if window.contains(step.created_at.as_deref()) {
+                    steps.push(*step);
+                }
+                true
+            }
+            ParsedJsonlLine::Malformed => false,
+            ParsedJsonlLine::Empty => true,
+        }
+    })?;
+    Ok(WindowedTranscript {
+        session: LoadedSession {
+            steps,
+            identity: scan.finish(),
+        },
+        has_valid_step,
+        malformed,
+    })
+}
+
+/// Whether a transcript can hold steps at or after `since_ms`.
+///
+/// Transcripts are append-only, so one is skipped only when both independent clocks agree:
+/// the file was last written before the window, and so was every step in its tail. Anything
+/// unreadable or without a timestamp in the tail counts as a possible match.
+fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
+    let written_before = || -> io::Result<bool> {
+        let mut file = File::open(file_path)?;
+        let meta = file.metadata()?;
+        let modified = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        if modified >= since_ms {
+            return Ok(false);
+        }
+        let tail_start = meta.len().saturating_sub(TRANSCRIPT_TAIL_BYTES);
+        file.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = Vec::new();
+        file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut tail)?;
+        let mut newest = None;
+        for at in memmem::find_iter(&tail, CREATED_AT_KEY) {
+            let value = tail.get(at + CREATED_AT_KEY.len()..).unwrap_or_default();
+            let end = memchr::memchr(b'"', value).unwrap_or(0);
+            let stamp = std::str::from_utf8(value.get(..end).unwrap_or_default()).ok();
+            newest = newest.max(parse_time_ms(stamp));
+        }
+        Ok(newest.is_some_and(|ms| ms < since_ms))
+    };
+    !written_before().unwrap_or(false)
 }
 
 pub fn parse_transcript_jsonl_file(file_path: &Path) -> io::Result<Vec<TranscriptStep>> {
@@ -102,18 +208,7 @@ pub fn parse_transcript_jsonl_file(file_path: &Path) -> io::Result<Vec<Transcrip
     Ok(steps)
 }
 
-fn is_jsonl_path(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "jsonl")
-}
-
-fn is_brain_path(target: &Path) -> bool {
-    target.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        s == ".system_generated" || s == "brain"
-    })
-}
-
-fn extract_io_code(err: &io::Error) -> Option<String> {
+pub(super) fn extract_io_code(err: &io::Error) -> Option<String> {
     if err.kind() == io::ErrorKind::PermissionDenied {
         #[cfg(unix)]
         {
@@ -131,7 +226,7 @@ fn extract_io_code(err: &io::Error) -> Option<String> {
     None
 }
 
-fn make_skipped_entry(file_path: &str, err: &io::Error) -> SkippedTranscriptFile {
+pub(super) fn make_skipped_entry(file_path: &str, err: &io::Error) -> SkippedTranscriptFile {
     let code = extract_io_code(err);
     let msg = err.to_string();
     let reason = if let Some(c) = &code
@@ -146,206 +241,6 @@ fn make_skipped_entry(file_path: &str, err: &io::Error) -> SkippedTranscriptFile
         reason,
         code,
     }
-}
-
-struct WalkState<'a> {
-    found: Vec<String>,
-    seen_real_files: BTreeSet<String>,
-    visited_real_dirs: BTreeSet<String>,
-    seen_skipped_paths: BTreeSet<String>,
-    skipped: &'a mut Vec<SkippedTranscriptFile>,
-}
-
-impl WalkState<'_> {
-    fn record_permission_error(&mut self, target: &Path, err: &io::Error) {
-        let code = extract_io_code(err);
-        if !matches!(code.as_deref(), Some("EACCES" | "EPERM")) {
-            return;
-        }
-        let target_str = target.to_string_lossy().into_owned();
-        let resolved = resolve_path(&target_str, None)
-            .to_string_lossy()
-            .into_owned();
-        if self.seen_skipped_paths.insert(resolved) {
-            self.skipped.push(make_skipped_entry(&target_str, err));
-        }
-    }
-
-    fn record_file(&mut self, file_path: &Path, root_canon: &Path) {
-        let real_path = match fs::canonicalize(file_path) {
-            Ok(p) => p,
-            Err(err) => {
-                self.record_permission_error(file_path, &err);
-                return;
-            }
-        };
-        if !real_path.starts_with(root_canon) {
-            return;
-        }
-        let file_str = file_path.to_string_lossy().into_owned();
-        let key = real_path.to_string_lossy().into_owned();
-        if self.seen_real_files.insert(key) {
-            self.found.push(file_str);
-        }
-    }
-
-    fn walk(&mut self, target: &Path, root_canon: &Path, depth: usize, in_brain_layout: bool) {
-        if depth > 10 {
-            return;
-        }
-        let stat = match fs::metadata(target) {
-            Ok(s) => s,
-            Err(err) => {
-                self.record_permission_error(target, &err);
-                return;
-            }
-        };
-        if stat.is_file() {
-            if is_jsonl_path(target) {
-                self.record_file(target, root_canon);
-            }
-            return;
-        }
-        if !stat.is_dir() {
-            return;
-        }
-
-        let real_dir_path = match fs::canonicalize(target) {
-            Ok(p) => p,
-            Err(err) => {
-                self.record_permission_error(target, &err);
-                return;
-            }
-        };
-        if !real_dir_path.starts_with(root_canon) {
-            return;
-        }
-        let real_dir = real_dir_path.to_string_lossy().into_owned();
-        if !self.visited_real_dirs.insert(real_dir) {
-            return;
-        }
-
-        let entries = match fs::read_dir(target) {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_permission_error(target, &err);
-                return;
-            }
-        };
-
-        let mut resolved_entries: Vec<(String, std::path::PathBuf, bool, bool)> = Vec::new();
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let full_path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                resolved_entries.push((name, full_path, true, false));
-            } else if ft.is_file() {
-                resolved_entries.push((name, full_path, false, true));
-            } else if ft.is_symlink() {
-                let target_canon = match fs::canonicalize(&full_path) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        self.record_permission_error(&full_path, &err);
-                        continue;
-                    }
-                };
-                if !target_canon.starts_with(root_canon) {
-                    continue;
-                }
-                match fs::metadata(&target_canon) {
-                    Ok(link_stat) => {
-                        resolved_entries.push((
-                            name,
-                            full_path,
-                            link_stat.is_dir(),
-                            link_stat.is_file(),
-                        ));
-                    }
-                    Err(err) => self.record_permission_error(&full_path, &err),
-                }
-            }
-        }
-
-        let has_system_generated_child = resolved_entries
-            .iter()
-            .any(|(n, _, is_dir, _)| *is_dir && n == ".system_generated");
-        let is_system_generated_dir = target.file_name().is_some_and(|n| n == ".system_generated");
-        let brain_context = in_brain_layout
-            || is_system_generated_dir
-            || has_system_generated_child
-            || is_brain_path(target);
-
-        let has_full = resolved_entries
-            .iter()
-            .any(|(n, _, _, is_file)| *is_file && n == "transcript_full.jsonl");
-        let has_basic = resolved_entries
-            .iter()
-            .any(|(n, _, _, is_file)| *is_file && n == "transcript.jsonl");
-        if has_full {
-            self.record_file(&target.join("transcript_full.jsonl"), root_canon);
-        } else if has_basic {
-            self.record_file(&target.join("transcript.jsonl"), root_canon);
-        }
-
-        for (name, full_path, is_dir, is_file) in resolved_entries {
-            if is_dir {
-                if ALWAYS_SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if brain_context && BRAIN_SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if has_system_generated_child && name != ".system_generated" {
-                    continue;
-                }
-                if is_system_generated_dir && SYSTEM_GENERATED_SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                self.walk(&full_path, root_canon, depth + 1, brain_context);
-            } else if is_file
-                && is_jsonl_path(&full_path)
-                && name != "transcript_full.jsonl"
-                && name != "transcript.jsonl"
-                && !brain_context
-                && !has_full
-                && !has_basic
-            {
-                self.record_file(&full_path, root_canon);
-            }
-        }
-    }
-}
-
-pub fn collect_transcript_files(
-    inputs: &[String],
-    skipped: &mut Vec<SkippedTranscriptFile>,
-) -> Vec<String> {
-    let mut state = WalkState {
-        found: Vec::new(),
-        seen_real_files: BTreeSet::new(),
-        visited_real_dirs: BTreeSet::new(),
-        seen_skipped_paths: BTreeSet::new(),
-        skipped,
-    };
-    for inp in inputs {
-        let resolved = resolve_path(inp, None);
-        let root_canon = match fs::canonicalize(&resolved) {
-            Ok(p) => p,
-            Err(err) => {
-                state.record_permission_error(&resolved, &err);
-                continue;
-            }
-        };
-        state.walk(&resolved, &root_canon, 0, false);
-    }
-    state.found.sort();
-    state.found
 }
 
 fn normalize_read_concurrency(concurrency: Option<usize>) -> Result<usize, String> {
@@ -382,16 +277,20 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-fn load_single_transcript_file(
-    file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-) -> LoadedOutcome {
-    let (raw_steps, malformed) = match parse_transcript_jsonl_file_detailed(Path::new(file)) {
+fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
+    let path = Path::new(file);
+    if window
+        .since_ms
+        .is_some_and(|since| !may_reach_window(path, since))
+    {
+        return LoadedOutcome::Empty;
+    }
+    let loaded = match load_windowed_transcript(path, window) {
         Ok(res) => res,
         Err(err) => return LoadedOutcome::Skipped(make_skipped_entry(file, &err)),
     };
-    if raw_steps.is_empty() && malformed > 0 {
+    if !loaded.has_valid_step && loaded.malformed > 0 {
+        let malformed = loaded.malformed;
         let suffix = if malformed == 1 { "" } else { "s" };
         return LoadedOutcome::Skipped(SkippedTranscriptFile {
             path: file.to_string(),
@@ -399,15 +298,15 @@ fn load_single_transcript_file(
             code: None,
         });
     }
-    let session = filter_steps_by_time(&raw_steps, since_ms, until_ms);
-    if !session
+    if !loaded
+        .session
         .steps
         .iter()
         .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
     {
         return LoadedOutcome::Empty;
     }
-    LoadedOutcome::Session(session)
+    LoadedOutcome::Session(loaded.session)
 }
 
 pub fn load_sessions_from_files(
@@ -415,6 +314,10 @@ pub fn load_sessions_from_files(
     options: &mut AnalyzeOptions,
 ) -> Result<Vec<LoadedSession>, String> {
     let concurrency = normalize_read_concurrency(options.concurrency)?;
+    let window = TimeWindow {
+        since_ms: options.since_ms,
+        until_ms: options.until_ms,
+    };
     let mut sessions = Vec::new();
     if concurrency <= 1 || ordered_files.len() <= 1 {
         for file in ordered_files {
@@ -423,7 +326,7 @@ pub fn load_sessions_from_files(
             {
                 break;
             }
-            match load_single_transcript_file(file, options.since_ms, options.until_ms) {
+            match load_single_transcript_file(file, window) {
                 LoadedOutcome::Session(s) => sessions.push(s),
                 LoadedOutcome::Skipped(sk) => options.skipped_files.push(sk),
                 LoadedOutcome::Empty => {}
@@ -432,8 +335,6 @@ pub fn load_sessions_from_files(
         return Ok(sessions);
     }
 
-    let since_ms = options.since_ms;
-    let until_ms = options.until_ms;
     let batch_size = if let Some(limit) = options.recent {
         concurrency.max(limit).min(ordered_files.len())
     } else {
@@ -466,7 +367,7 @@ pub fn load_sessions_from_files(
                         let Some(file) = slice.get(i) else {
                             break;
                         };
-                        let outcome = load_single_transcript_file(file, since_ms, until_ms);
+                        let outcome = load_single_transcript_file(file, window);
                         if let Some(slot) = results.get(i)
                             && let Ok(mut guard) = slot.lock()
                         {
@@ -525,21 +426,18 @@ pub fn analyze_paths(
     Ok(analyze_transcript_sessions(&sessions))
 }
 
-fn split_sessions_by_usage(sessions: &[&LoadedSession]) -> UsageSplitBucket {
-    let mut with_fast = Vec::new();
-    let mut without_fast = Vec::new();
-    for &s in sessions {
-        if session_uses_agy_fast(&s.steps) {
-            with_fast.push(s);
-        } else {
-            without_fast.push(s);
-        }
-    }
-    UsageSplitBucket {
-        overall: analyze_transcript_sessions_refs(sessions),
-        with_agy_fast: analyze_transcript_sessions_refs(&with_fast),
-        without_agy_fast: analyze_transcript_sessions_refs(&without_fast),
-    }
+/// Analyzes each group on its own thread. Every group keeps its session order, so float
+/// sums match a serial run.
+fn analyze_groups<const N: usize>(groups: &[Vec<&LoadedSession>; N]) -> [BenchmarkMetrics; N] {
+    std::thread::scope(|scope| {
+        groups
+            .each_ref()
+            .map(|group| scope.spawn(|| analyze_transcript_sessions_refs(group)))
+            .map(|worker| match worker.join() {
+                Ok(metrics) => metrics,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+    })
 }
 
 pub fn analyze_paths_by_usage(
@@ -547,26 +445,51 @@ pub fn analyze_paths_by_usage(
     options: &mut AnalyzeOptions,
 ) -> Result<UsageSplitMetrics, String> {
     let sessions = load_filtered_sessions(inputs, options)?;
-    let all_refs: Vec<&LoadedSession> = sessions.iter().collect();
-    let mut main_list = Vec::new();
-    let mut subagent_list = Vec::new();
-    let mut swarm_list = Vec::new();
-    for &s in &all_refs {
-        match classify_session_kind(s.identity_steps()) {
-            SessionKind::Swarm => swarm_list.push(s),
-            SessionKind::Subagent => subagent_list.push(s),
-            SessionKind::Main => main_list.push(s),
-        }
-    }
-    let top = split_sessions_by_usage(&all_refs);
+    let uses_fast: Vec<bool> = sessions
+        .iter()
+        .map(|s| session_uses_agy_fast(&s.steps))
+        .collect();
+    let select = |kind: Option<SessionKind>, fast: Option<bool>| -> Vec<&LoadedSession> {
+        sessions
+            .iter()
+            .zip(&uses_fast)
+            .filter(|(s, used)| {
+                kind.is_none_or(|k| s.identity.kind == k) && fast.is_none_or(|f| **used == f)
+            })
+            .map(|(s, _)| s)
+            .collect()
+    };
+    let [all, main, subagent, swarm] = [
+        None,
+        Some(SessionKind::Main),
+        Some(SessionKind::Subagent),
+        Some(SessionKind::Swarm),
+    ]
+    .map(|kind| [None, Some(true), Some(false)].map(|fast| select(kind, fast)));
+
+    let [all, main, subagent, swarm] = std::thread::scope(|scope| {
+        [&all, &main, &subagent, &swarm]
+            .map(|groups| scope.spawn(|| analyze_groups(groups)))
+            .map(|worker| {
+                let [overall, with_agy_fast, without_agy_fast] = match worker.join() {
+                    Ok(metrics) => metrics,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                };
+                UsageSplitBucket {
+                    overall,
+                    with_agy_fast,
+                    without_agy_fast,
+                }
+            })
+    });
     Ok(UsageSplitMetrics {
-        overall: top.overall,
-        with_agy_fast: top.with_agy_fast,
-        without_agy_fast: top.without_agy_fast,
+        overall: all.overall,
+        with_agy_fast: all.with_agy_fast,
+        without_agy_fast: all.without_agy_fast,
         by_session_kind: Some(UsageSplitByKind {
-            main: split_sessions_by_usage(&main_list),
-            subagent: split_sessions_by_usage(&subagent_list),
-            swarm: split_sessions_by_usage(&swarm_list),
+            main,
+            subagent,
+            swarm,
         }),
     })
 }

@@ -199,7 +199,16 @@ async fn parse_run_checks_args(
     if raw_commands.is_empty() {
         return Err(McpToolResult {
             text: with_validation_example(
-                "Error: 'commands' must be a non-empty array of check commands.",
+                &format_corrupted_array_error(
+                    "Error: 'commands' must be a non-empty array of check commands",
+                    "run_checks",
+                    &[CorruptedItem {
+                        label: "commands".to_string(),
+                        value: raw_cmds_val,
+                        expected: Some("1-12 command specs"),
+                    }],
+                    "immediately fall back to a single compound run_command call.",
+                ),
                 EXAMPLE_RUN_CHECKS,
             ),
             is_error: true,
@@ -318,7 +327,12 @@ async fn parse_run_checks_args(
     let max_budget_sec_usize = usize::try_from(MCP_CALL_BUDGET_SEC).unwrap_or(150);
     let concurrency = clamp_usize_opt(args.get("concurrency"), 1, 8, 4);
     let default_timeout_sec = clamp_usize_opt(args.get("timeoutSec"), 1, max_budget_sec_usize, 60);
-    let max_chars = clamp_usize_opt(args.get("maxChars"), 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
+    let max_chars = clamp_usize_opt(
+        args.get("maxChars"),
+        500,
+        DEFAULT_INLINE_MAX_BYTES,
+        DEFAULT_INLINE_MAX_BYTES,
+    );
     let max_bytes = DEFAULT_INLINE_MAX_BYTES;
 
     let mut normalized: Vec<NormalizedCommand> = Vec::with_capacity(raw_commands.len());

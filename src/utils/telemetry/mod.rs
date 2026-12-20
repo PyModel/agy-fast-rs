@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+use crate::utils::saved_settings::main_home_setting;
 
 pub(crate) use redact::scrub_secrets;
 pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
@@ -523,7 +524,8 @@ pub fn parse_telemetry_flag_str(raw: &str) -> Option<bool> {
 }
 
 /// Determine whether local telemetry is enabled (default `true`; opt-out via
-/// `AGY_FAST_TELEMETRY=0|off|false|no` or `config.json` `"telemetry": false`).
+/// `AGY_FAST_TELEMETRY=0|off|false|no` or `"telemetry": false` in the `config.json` of this
+/// home or of `~/.gemini`).
 /// Under `cargo test` (`CARGO_MANIFEST_DIR` set without an explicit cache/telemetry override),
 /// defaults to `false` so unit/integration tests never pollute the user's real home cache.
 #[must_use]
@@ -555,12 +557,15 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
     let cfg_path = paths.cache_dir.join("config.json");
     if let Ok(bytes) =
         read_regular_file_nofollow_bounded(&cfg_path, TELEMETRY_CONFIG_MAX_BYTES, false)
-        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(val) =
+            serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))
         && let Some(enabled) = val.get("telemetry").and_then(parse_telemetry_bool_value)
     {
         return enabled;
     }
-    true
+    get("AGY_FAST_TELEMETRY_DIR").is_some_and(|v| !v.trim().is_empty())
+        || main_home_setting(env, "telemetry", parse_telemetry_bool_value).unwrap_or(true)
 }
 
 /// Flush pending background telemetry events on process exit.

@@ -2,10 +2,12 @@ use serde_json::{Map, Value};
 
 use super::types::{
     AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, ANY_REDIRECT_TOKEN_RE, BARE_REDIRECT_OP_RE, BIN_EXT_RE,
-    ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE, LoadedSession, SUBAGENT_MESSAGE_SENDER_RE, SessionKind,
-    TranscriptStep, TranscriptToolCall, get_call_args, get_command_string, parse_time_ms,
-    re_is_match, unwrap_json_string,
+    ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE, LoadedSession, SUBAGENT_MESSAGE_SENDER_RE,
+    SessionIdentity, SessionKind, TranscriptStep, TranscriptToolCall, get_call_args,
+    get_command_string, parse_time_ms, re_is_match, unwrap_json_string,
 };
+
+const STARTUP_SNAPSHOT_MARKER: &str = "[agy-fast startup snapshot]";
 
 fn map_cli_alias(subcmd: &str) -> Option<&'static str> {
     match subcmd.to_ascii_lowercase().as_str() {
@@ -403,70 +405,82 @@ pub(super) fn maybe_parse_json_value(val: &Value) -> Value {
     cur
 }
 
-pub(super) fn session_has_startup_snapshot(identity_steps: &[TranscriptStep]) -> bool {
-    for step in identity_steps {
-        let Some(Value::String(content)) = &step.content else {
-            continue;
-        };
-        if !content.contains("[agy-fast startup snapshot]") {
-            continue;
-        }
-        let st = step.step_type.as_deref().unwrap_or("");
-        if st == "SYSTEM_MESSAGE" || (st == "USER_INPUT" && content.contains("SessionStart")) {
-            return true;
-        }
-    }
-    false
+/// Accumulates the facts that identify a session, one step at a time.
+#[derive(Debug, Default)]
+pub(super) struct IdentityScan {
+    has_user_request: bool,
+    has_swarm_worker_tool: bool,
+    has_subagent_signal: bool,
+    has_startup_snapshot: bool,
 }
 
-pub fn classify_session_kind(steps: &[TranscriptStep]) -> SessionKind {
-    let mut has_user_request = false;
-    let mut has_swarm_worker_tool = false;
-    let mut has_subagent_signal = false;
+impl IdentityScan {
+    /// Whether steps of this type can change the identity.
+    pub(super) fn is_relevant(step_type: Option<&str>) -> bool {
+        matches!(
+            step_type,
+            Some("USER_INPUT" | "SYSTEM_MESSAGE" | "PLANNER_RESPONSE")
+        )
+    }
 
-    for step in steps {
-        let st = step.step_type.as_deref().unwrap_or("");
-        if st == "USER_INPUT" {
-            let text = step.content.as_ref().and_then(Value::as_str).unwrap_or("");
-            let has_media = step.media.as_ref().is_some_and(|m| !m.is_empty());
-            if text.contains("<USER_REQUEST>") || !text.trim().is_empty() || has_media {
-                has_user_request = true;
+    pub(super) fn observe(&mut self, step: &TranscriptStep) {
+        let content = step.content.as_ref().and_then(Value::as_str);
+        match step.step_type.as_deref() {
+            Some("USER_INPUT") => {
+                let text = content.unwrap_or("");
+                let has_media = step.media.as_ref().is_some_and(|m| !m.is_empty());
+                self.has_user_request |= has_media || !text.trim().is_empty();
+                self.has_startup_snapshot |=
+                    text.contains(STARTUP_SNAPSHOT_MARKER) && text.contains("SessionStart");
             }
-        }
-        if st == "SYSTEM_MESSAGE"
-            && let Some(Value::String(content)) = &step.content
-            && let Some(caps) = SUBAGENT_MESSAGE_SENDER_RE
-                .as_ref()
-                .and_then(|re| re.captures(content))
-            && let Some(sender) = caps.get(1)
-            && !sender.as_str().contains("/task-")
-        {
-            has_subagent_signal = true;
-        }
-        if st == "PLANNER_RESPONSE"
-            && let Some(calls) = &step.tool_calls
-        {
-            for tc in calls {
-                match tc.name.as_deref().unwrap_or("") {
-                    "read_board" | "post_message" | "swarm_wait" => {
-                        has_swarm_worker_tool = true;
+            Some("SYSTEM_MESSAGE") => {
+                let Some(text) = content else { return };
+                self.has_startup_snapshot |= text.contains(STARTUP_SNAPSHOT_MARKER);
+                self.has_subagent_signal |= SUBAGENT_MESSAGE_SENDER_RE
+                    .as_ref()
+                    .and_then(|re| re.captures(text))
+                    .and_then(|caps| caps.get(1))
+                    .is_some_and(|sender| !sender.as_str().contains("/task-"));
+            }
+            Some("PLANNER_RESPONSE") => {
+                for call in step.tool_calls.iter().flatten() {
+                    match call.name.as_deref() {
+                        Some("read_board" | "post_message" | "swarm_wait") => {
+                            self.has_swarm_worker_tool = true;
+                        }
+                        Some("send_message") => self.has_subagent_signal = true,
+                        _ => {}
                     }
-                    "send_message" => has_subagent_signal = true,
-                    _ => {}
                 }
             }
+            _ => {}
         }
     }
 
-    if has_user_request {
-        SessionKind::Main
-    } else if has_swarm_worker_tool {
-        SessionKind::Swarm
-    } else if has_subagent_signal {
-        SessionKind::Subagent
-    } else {
-        SessionKind::Main
+    pub(super) fn finish(&self) -> SessionIdentity {
+        let kind = if self.has_user_request {
+            SessionKind::Main
+        } else if self.has_swarm_worker_tool {
+            SessionKind::Swarm
+        } else if self.has_subagent_signal {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
+        SessionIdentity {
+            kind,
+            has_startup_snapshot: self.has_startup_snapshot,
+        }
     }
+}
+
+#[must_use]
+pub fn classify_session_kind(steps: &[TranscriptStep]) -> SessionKind {
+    let mut scan = IdentityScan::default();
+    for step in steps {
+        scan.observe(step);
+    }
+    scan.finish().kind
 }
 
 #[must_use]
@@ -492,24 +506,31 @@ pub fn filter_steps_by_time(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> LoadedSession {
-    if since_ms.is_none() && until_ms.is_none() {
-        return LoadedSession::new(steps.to_vec());
+    let mut session = LoadedSession::new(steps.to_vec());
+    let window = TimeWindow { since_ms, until_ms };
+    session
+        .steps
+        .retain(|step| window.contains(step.created_at.as_deref()));
+    session
+}
+
+/// Inclusive step filter. An unbounded window also keeps steps without a timestamp.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct TimeWindow {
+    pub(super) since_ms: Option<i64>,
+    pub(super) until_ms: Option<i64>,
+}
+
+impl TimeWindow {
+    pub(super) fn is_unbounded(self) -> bool {
+        self.since_ms.is_none() && self.until_ms.is_none()
     }
-    let mut out = Vec::new();
-    for step in steps {
-        let Some(ms) = parse_time_ms(step.created_at.as_deref()) else {
-            continue;
-        };
-        if since_ms.is_some_and(|s| ms < s) {
-            continue;
-        }
-        if until_ms.is_some_and(|u| ms > u) {
-            continue;
-        }
-        out.push(step.clone());
-    }
-    LoadedSession {
-        steps: out,
-        full_steps: Some(steps.to_vec()),
+
+    pub(super) fn contains(self, created_at: Option<&str>) -> bool {
+        self.is_unbounded()
+            || parse_time_ms(created_at).is_some_and(|ms| {
+                self.since_ms.is_none_or(|since| ms >= since)
+                    && self.until_ms.is_none_or(|until| ms <= until)
+            })
     }
 }

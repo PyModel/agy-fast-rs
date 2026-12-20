@@ -316,7 +316,7 @@ static ZERO_TESTS_RAN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static POSITIVE_TESTS_PASSED_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$|^\s*[1-9][0-9]*\s+(?i-u:pass)$",
+        r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$|^\s*[1-9][0-9]*\s+(?i-u:pass)$|^ok\s+\S+\s+(?:[0-9.]+s|\(cached\))",
     )
     .ok()
 });
@@ -377,6 +377,11 @@ pub enum PreparedOutputKind {
     Timeout,
     PassEmpty,
     PassSummary,
+    /// Passing output without any known summary line. `body_text` is only its last line.
+    PassData,
+    /// Passing output with a summary line and other lines that no known tool prints. `body_text` is
+    /// the summary.
+    PassMixed,
     FailEmpty,
     FailLines,
 }
@@ -626,7 +631,9 @@ pub fn render_prepared_compact_command_output(
                 raw_chars: 0,
             }
         }
-        PreparedOutputKind::PassSummary => {
+        PreparedOutputKind::PassSummary
+        | PreparedOutputKind::PassData
+        | PreparedOutputKind::PassMixed => {
             let cap = max_chars.min(320);
             if utf16_len(&prepared.body_text) <= cap {
                 return CompactCommandOutputMeta {
@@ -734,6 +741,7 @@ pub use templates::fold_repetitive_log_templates;
 
 mod classification;
 use classification::{
-    fold_green_build_phase_lines, is_error_line, is_failure_noise_line, is_root_cause_header_line,
-    is_summary_line, is_unambiguous_test_pass_line, strip_monorepo_prefix,
+    fold_green_build_phase_lines, is_error_line, is_failure_noise_line,
+    is_green_build_or_pass_line, is_root_cause_header_line, is_summary_line,
+    is_unambiguous_test_pass_line, strip_monorepo_prefix,
 };

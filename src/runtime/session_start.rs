@@ -23,14 +23,17 @@ use crate::utils::host_compat::{
 use crate::utils::output_filter::truncate_with_byte_notice;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
-    SnapshotOptions, build_session_snapshot, detect_oversized_workspace_rule_files,
-    fit_section_to_bytes, format_rule_limit_notice,
+    SessionSnapshot, SnapshotOptions, build_session_snapshot,
+    detect_oversized_workspace_rule_files, format_rule_limit_notice,
 };
 use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
 use crate::utils::utf16::js_trim;
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
-const MAX_SNAPSHOT_BYTES: usize = 1500;
+/// Limit for the whole message, notices included.
+const MAX_MESSAGE_BYTES: usize = 1500;
+/// Limit for the snapshot alone. Every later turn of the session pays for it.
+pub const MAX_SNAPSHOT_BYTES: usize = 840;
 const DEFAULT_STDIN_TIMEOUT_MS: u64 = 1500;
 
 static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);
@@ -173,6 +176,40 @@ fn emit_session_start_telemetry(
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
+/// Joins the stable sections, the notices and then the Git state, which changes the most. The second
+/// value reports that the message leaves something out.
+fn assemble_message(snapshot: Option<SessionSnapshot>, notices: &[String]) -> (String, bool) {
+    let (stable, git, mut is_cut) = snapshot.map_or_else(Default::default, |snapshot| {
+        (snapshot.stable, snapshot.git, snapshot.is_cut)
+    });
+    let git_budget = MAX_SNAPSHOT_BYTES.saturating_sub(stable.len() + 1);
+    let mut message = stable;
+    for notice in notices {
+        let separator = usize::from(!message.is_empty());
+        let room = MAX_MESSAGE_BYTES.saturating_sub(message.len() + separator);
+        let shown = truncate_with_byte_notice(notice, room);
+        is_cut |= shown != *notice;
+        if separator > 0 && !shown.is_empty() {
+            message.push('\n');
+        }
+        message.push_str(&shown);
+    }
+    if let Some(git) = git {
+        let separator = usize::from(!message.is_empty());
+        let room = MAX_MESSAGE_BYTES.saturating_sub(message.len() + separator);
+        match git.fit(git_budget.min(room)) {
+            Some(text) => {
+                if separator > 0 {
+                    message.push('\n');
+                }
+                message.push_str(&text);
+            }
+            None => is_cut = true,
+        }
+    }
+    (message, is_cut)
+}
+
 async fn run_session_start_with_payload(
     payload_opt: Option<&Value>,
     started: std::time::Instant,
@@ -257,8 +294,6 @@ async fn run_session_start_with_payload(
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
     let config_edits_format = config_edits_res.ok().flatten();
 
-    let (mut snapshot, stable_len) = snapshot_opt.unwrap_or_default();
-
     let update_notice = if !stable_prefix_only
         && let Some((updater_plugin_dir, env, current_version)) = updater_prep
     {
@@ -289,68 +324,12 @@ async fn run_session_start_with_payload(
     });
     let compat_notice = format_session_start_compat_notice(&host_compat);
 
-    let trailing_notices: Vec<String> = [rule_limit_notice, compat_notice]
+    let notices: Vec<String> = [rule_limit_notice, compat_notice, update_notice]
         .into_iter()
         .flatten()
-        .filter(|s| !s.is_empty())
+        .filter(|notice| !notice.is_empty())
         .collect();
-
-    let git = snapshot.split_off(stable_len);
-    let mut message_text = if snapshot.is_empty() {
-        truncate_with_byte_notice(&trailing_notices.join("\n"), MAX_SNAPSHOT_BYTES)
-    } else if trailing_notices.is_empty() {
-        snapshot
-    } else {
-        let suffix = trailing_notices.join("\n");
-        let combined = format!("{snapshot}\n{suffix}");
-        if combined.len() <= MAX_SNAPSHOT_BYTES {
-            combined
-        } else {
-            let notice_bytes = suffix.len().saturating_add(1);
-            let snapshot_budget = MAX_SNAPSHOT_BYTES.saturating_sub(notice_bytes);
-            if snapshot_budget >= 64 {
-                format!(
-                    "{}\n{suffix}",
-                    truncate_with_byte_notice(&snapshot, snapshot_budget)
-                )
-            } else {
-                truncate_with_byte_notice(&combined, MAX_SNAPSHOT_BYTES)
-            }
-        }
-    };
-
-    let mut update_notice_truncated = false;
-    if let Some(notice) = update_notice {
-        if message_text.len() + 1 < MAX_SNAPSHOT_BYTES {
-            if !message_text.is_empty() {
-                message_text.push('\n');
-            }
-            let rem = MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len());
-            let clipped = crate::utils::utf16::slice_utf8_bytes(&notice, rem);
-            if clipped.len() < notice.len() {
-                update_notice_truncated = true;
-            }
-            message_text.push_str(clipped);
-        } else {
-            update_notice_truncated = true;
-        }
-    }
-    let git_trimmed = git.strip_prefix('\n').unwrap_or(&git);
-    if !git_trimmed.is_empty() {
-        let sep_len = usize::from(!message_text.is_empty());
-        let remaining = MAX_SNAPSHOT_BYTES
-            .saturating_sub(message_text.len())
-            .saturating_sub(sep_len);
-        if remaining >= 32 {
-            let fitted_git = fit_section_to_bytes(git_trimmed, remaining, "  ... [git capped]");
-            if !fitted_git.is_empty() {
-                if sep_len > 0 {
-                    message_text.push('\n');
-                }
-                message_text.push_str(&fitted_git);
-            }
-        }
-    }
+    let (message_text, truncated) = assemble_message(snapshot_opt, &notices);
     if message_text.is_empty() {
         write_payload("{}\n");
         return 0;
@@ -373,11 +352,6 @@ async fn run_session_start_with_payload(
         write_payload("{}\n");
         3
     };
-    let truncated = update_notice_truncated
-        || message_text.contains("[truncated:")
-        || message_text.contains("[git capped]")
-        || message_text.contains("[snapshot capped]")
-        || message_text.contains("[project capped]");
     emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated);
     0
 }

@@ -461,7 +461,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
         },
         "budgets": {
             "antigravityRuleCapBytes": 24000,
-            "inlineResponseCapBytes": 8800,
+            "inlineResponseCapBytes": 9600,
             "schemas": {
                 "fullStandard": schema_full,
                 "fullMinimalCompat": schema_full_minimal_compat,

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use super::super::updater::compare_semver;
 use super::{
     PLUGIN_NAME, canonicalize_entry_compare_path, canonicalize_existing_path, config,
     extract_semver_from_label, is_dir_safe, is_executable_file, lstat_safe, native_binary_path,
@@ -27,6 +28,8 @@ const AGY_PIPE_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct McpSmokeResult {
     pub tools: Vec<String>,
     pub apply_edits_schema_type: String,
+    /// `serverInfo.version` of the probed binary, which may differ from the running CLI.
+    pub server_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,24 +69,40 @@ pub(crate) struct CapturedOutput {
     pub(crate) elapsed_ms: u64,
 }
 
-pub(crate) fn wait_child_with_timeout(
+/// Stops `child`, and with `group` every process in its process group.
+fn stop_child(child: &mut Child, group: bool) {
+    #[cfg(unix)]
+    if group
+        && let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .filter(|&pid| pid > 1)
+            .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
     label: &str,
+    group: bool,
 ) -> Result<ExitStatus, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return Ok(st),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(child, group);
                 return Err(format!("{label} timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(child, group);
                 return Err(format!("Failed waiting for {label}: {e}"));
             }
         }
@@ -95,6 +114,29 @@ pub(crate) fn spawn_and_capture(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     label: &str,
+) -> Result<CapturedOutput, String> {
+    capture(cmd, stdin_bytes, timeout, label, false)
+}
+
+/// [`spawn_and_capture`] for a program under test. It runs in its own process group, so a
+/// timeout also stops the processes that it started.
+fn spawn_probe_and_capture(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<CapturedOutput, String> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    capture(cmd, stdin_bytes, timeout, label, cfg!(unix))
+}
+
+fn capture(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+    group: bool,
 ) -> Result<CapturedOutput, String> {
     let started = Instant::now();
     cmd.stdin(if stdin_bytes.is_some() {
@@ -121,7 +163,7 @@ pub(crate) fn spawn_and_capture(
     if let (Some(payload), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
         let _ = stdin.write_all(payload);
     }
-    let status = wait_child_with_timeout(&mut child, timeout, label)?;
+    let status = wait_child_with_timeout(&mut child, timeout, label, group)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
     let recv = |rx: Option<mpsc::Receiver<Vec<u8>>>, stream: &str| {
@@ -341,6 +383,37 @@ pub fn discover_isolated_plugin_dirs(primary_global_dir: &Path) -> Vec<IsolatedP
     out
 }
 
+/// Antigravity ACP hosts from this version on can drop eagerly loaded MCP tools.
+const ACP_EAGER_UNSAFE_SINCE: &str = "1.5.25";
+
+/// Whether an ACP host runs on this machine. `gemini_root` also accepts the default
+/// `antigravity-acp` data directory as evidence.
+pub(crate) fn acp_host_present(
+    isolated: &[IsolatedProfile],
+    host_label: &str,
+    gemini_root: Option<&Path>,
+) -> bool {
+    let names_acp = |s: &str| s.to_ascii_lowercase().contains("acp");
+    isolated
+        .iter()
+        .any(|iso| names_acp(&iso.label) || names_acp(&iso.plugin_dir.to_string_lossy()))
+        || std::env::var("ANTIGRAVITY_APP_DATA_DIR").is_ok_and(|v| {
+            v.trim()
+                .trim_end_matches(['/', '\\'])
+                .to_ascii_lowercase()
+                .ends_with("antigravity-acp")
+        })
+        || names_acp(host_label)
+        || gemini_root.is_some_and(|root| is_dir_safe(&root.join("antigravity-acp")))
+}
+
+/// Whether eager tool loading would break an ACP host. An unknown version counts as affected.
+pub(crate) fn acp_rejects_eager_tools(acp_present: bool, cli_version: Option<&str>) -> bool {
+    acp_present
+        && cli_version
+            .is_none_or(|v| compare_semver(v, ACP_EAGER_UNSAFE_SINCE) != std::cmp::Ordering::Less)
+}
+
 #[must_use]
 pub fn inspect_isolated_plugin_dir(iso: &IsolatedProfile) -> Value {
     let (mut status, mut mode, mut link, mut ver, mut reason) = ("missing", None, None, None, None);
@@ -410,7 +483,7 @@ pub(crate) fn verify_mcp_binary_live(
         .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_TOOLS")
         .env_remove("AGY_FAST_INVOKED_AS");
-    let cap = spawn_and_capture(
+    let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         AGY_CMD_TIMEOUT,
@@ -509,6 +582,10 @@ pub(crate) fn verify_mcp_binary_live(
     Ok(McpSmokeResult {
         tools,
         apply_edits_schema_type: schema,
+        server_version: init_r
+            .pointer("/result/serverInfo/version")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 
@@ -533,7 +610,7 @@ pub(crate) fn verify_session_start_hook_live(
     if workspace_dir.is_dir() {
         cmd.current_dir(workspace_dir);
     }
-    let cap = spawn_and_capture(
+    let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         AGY_CMD_TIMEOUT,

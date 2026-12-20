@@ -13,6 +13,7 @@ use super::{
     path_exists, rules,
 };
 use crate::utils::fs_utils::{resolve_agy_fast_cache_dir, resolve_path};
+use crate::utils::saved_settings::main_home_setting;
 
 #[derive(Debug, Clone)]
 pub struct SpillCachePaths {
@@ -236,6 +237,7 @@ pub(super) fn probe_safe_cache_bool_flag(
         .as_deref()
         .and_then(|d| updater::state::read_json_map(&d.join("config.json"), true))
         .and_then(|m| m.get(json_key).and_then(parse_json))
+        .or_else(|| main_home_setting(None, json_key, parse_json))
     {
         (enabled, source) = (v, "config");
     }
@@ -501,7 +503,7 @@ pub(crate) fn persist_config_patch_from_opts(
     }
     let _ = write_updater_config_file(&patch, &dels)?;
     if opts.swarm_rules == Some(false) {
-        let _ = rules::cleanup_tracked_swarm_rules_from_cache();
+        let _ = rules::cleanup_tracked_swarm_rules(true);
     }
     Ok(true)
 }
@@ -585,7 +587,7 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
         notes.push(("appliedRulesProfileNote", note));
     }
     if opts.swarm_rules == Some(false) || opts.reset {
-        let c = rules::cleanup_tracked_swarm_rules_from_cache();
+        let c = rules::cleanup_tracked_swarm_rules(true);
         if c.cleaned_files + c.deleted_files > 0 || c.cleaned_excludes > 0 {
             notes.push((
                 "swarmRulesCleanupNote",

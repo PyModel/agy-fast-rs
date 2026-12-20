@@ -9,6 +9,9 @@ use super::{
 
 // --- Layout & filtering helpers ---
 
+const MAX_ENTRY_NAME: usize = 28;
+const MAX_CHILDREN: usize = 8;
+
 pub(super) fn is_always_skipped_dir_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SNAPSHOT_ALWAYS_SKIP_DIRS.contains(lower.as_str())
@@ -174,33 +177,161 @@ impl SubdirCache {
     }
 }
 
-pub(super) async fn get_two_level_tree(
+struct LayoutDir {
+    name: String,
+    /// The first children in display order.
+    children: Vec<String>,
+    /// How many children the directory shows or hides.
+    entries: usize,
+    is_generated: bool,
+    is_primary: bool,
+}
+
+/// The first two levels of a workspace.
+#[derive(Default)]
+pub(super) struct Layout {
+    dirs: Vec<LayoutDir>,
+    files: Vec<String>,
+    scan_timed_out: bool,
+}
+
+/// How many children of a primary directory, children of another directory, and top-level files a
+/// rendering shows, from the most to the least detail.
+const LAYOUT_DETAIL: &[(usize, usize, usize)] = &[
+    (8, 6, 16),
+    (6, 4, 12),
+    (6, 2, 10),
+    (6, 1, 8),
+    (5, 0, 6),
+    (4, 0, 5),
+    (3, 0, 4),
+    (2, 0, 3),
+    (1, 0, 2),
+    (0, 0, 1),
+    (0, 0, 0),
+];
+
+impl LayoutDir {
+    fn render(&self, max_children: usize) -> String {
+        if self.is_generated {
+            return format!("{}/ ({} entries)", self.name, self.entries);
+        }
+        if max_children == 0 || self.children.is_empty() {
+            return format!("{}/", self.name);
+        }
+        let shown = self.children.iter().take(max_children);
+        let hidden = self.entries - shown.len();
+        let names: Vec<&str> = shown.map(String::as_str).collect();
+        let more = if hidden > 0 {
+            format!(", +{hidden}")
+        } else {
+            String::new()
+        };
+        format!("{}/ ({}{more})", self.name, names.join(", "))
+    }
+}
+
+impl Layout {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.dirs.is_empty() && self.files.is_empty()
+    }
+
+    /// Renders the layout in as much detail as `budget` bytes allow. A rendering leaves out whole
+    /// names only, and each gap carries its count.
+    pub(super) fn fit(&self, budget: usize) -> Option<String> {
+        let total = self.dirs.len() + self.files.len();
+        if total == 0 {
+            return self
+                .scan_timed_out
+                .then(|| "Layout: unknown (scan timed out)".to_owned())
+                .filter(|line| line.len() <= budget);
+        }
+        let has_primary = self.dirs.iter().any(|dir| dir.is_primary);
+        let detail = LAYOUT_DETAIL.iter().map(|&(primary, other, files)| {
+            let mut items: Vec<String> = self
+                .dirs
+                .iter()
+                .map(|dir| {
+                    dir.render(if dir.is_primary || !has_primary {
+                        primary
+                    } else {
+                        other
+                    })
+                })
+                .collect();
+            items.extend(self.files.iter().take(files).cloned());
+            items
+        });
+        detail
+            .map(|items| self.render(&items, total))
+            .find(|line| line.len() <= budget)
+            .or_else(|| self.fit_first_dirs(total, budget))
+    }
+
+    /// As many directory names as fit, in order, without their contents.
+    fn fit_first_dirs(&self, total: usize, budget: usize) -> Option<String> {
+        let names: Vec<String> = self.dirs.iter().map(|dir| dir.render(0)).collect();
+        // The length of each candidate line, from the lengths of its parts.
+        let mut joined = 0;
+        let mut best = None;
+        for (count, name) in names.iter().enumerate().take(names.len().saturating_sub(1)) {
+            joined += name.len() + if count == 0 { 0 } else { "; ".len() };
+            let shown = count + 1;
+            let tail = Self::more(total - shown, false).len() + self.note().len();
+            if "Layout: ".len() + joined + tail <= budget {
+                best = Some(shown);
+            }
+        }
+        let line = self.render(names.get(..best?)?, total);
+        (line.len() <= budget).then_some(line)
+    }
+
+    fn more(hidden: usize, alone: bool) -> String {
+        match hidden {
+            0 => String::new(),
+            _ if alone => format!("{hidden} files"),
+            _ => format!("; +{hidden} more"),
+        }
+    }
+
+    const fn note(&self) -> &'static str {
+        if self.scan_timed_out {
+            " (scan timed out)"
+        } else {
+            ""
+        }
+    }
+
+    fn render(&self, items: &[String], total: usize) -> String {
+        let more = Self::more(total - items.len(), items.is_empty());
+        format!("Layout: {}{more}{}", items.join("; "), self.note())
+    }
+}
+
+/// Reads the first two levels of the workspace and the rule files in them.
+pub(super) async fn read_layout(
     workspace_dir: &Path,
     top_res: &RaceOutcome<Vec<DirEntryInfo>>,
     is_home_root: bool,
     cache: &SubdirCache,
     deadline: tokio::time::Instant,
     root_ignore_rules: &[GitignoreRule],
-) -> (Option<String>, Option<String>) {
+) -> (Layout, Option<String>) {
+    let mut layout = Layout::default();
     let top_entries = match top_res {
         RaceOutcome::Ok(v) => v,
         RaceOutcome::TimedOut => {
-            return (
-                Some("Layout (2 levels):\n  ... (scan timed out)".to_owned()),
-                None,
-            );
+            layout.scan_timed_out = true;
+            return (layout, None);
         }
-        RaceOutcome::Err => return (None, None),
+        RaceOutcome::Err => return (layout, None),
     };
 
-    let mut filtered_top: Vec<&DirEntryInfo> = top_entries
+    let mut visible: Vec<&DirEntryInfo> = top_entries
         .iter()
         .filter(|e| {
             !(should_skip_snapshot_entry(&e.name, e.is_dir, e.is_symlink, is_home_root)
-                || (e.name != ".gitignore"
-                    && e.name != ".gitattributes"
-                    && nested_rule_priority(&e.name).is_none()
-                    && !root_ignore_rules.is_empty()
+                || (nested_rule_priority(&e.name).is_none()
                     && is_gitignored(
                         &e.name,
                         crate::utils::gitignore::EntryKind::from_is_dir(e.is_dir),
@@ -209,172 +340,208 @@ pub(super) async fn get_two_level_tree(
                     )))
         })
         .collect();
+    visible.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let (dirs, mut files): (Vec<&DirEntryInfo>, Vec<&DirEntryInfo>) =
+        visible.into_iter().partition(|e| e.is_dir);
+    // Tool configuration such as `.editorconfig` tells an agent the least.
+    files.sort_by_key(|e| e.name.starts_with('.'));
+    layout.files = files
+        .iter()
+        .map(|e| short_entry_name(&e.name, MAX_ENTRY_NAME))
+        .collect();
 
-    filtered_top.sort_by(|a, b| {
+    let mut nested_rules: Vec<String> = Vec::new();
+    for entry in dirs {
+        let lower = entry.name.to_ascii_lowercase();
+        let mut dir = LayoutDir {
+            name: entry.name.clone(),
+            children: Vec::new(),
+            entries: 0,
+            is_generated: false,
+            is_primary: SNAPSHOT_PRIORITY_SUBDIRS.contains(lower.as_str()),
+        };
+        if !is_home_root {
+            match cache.read(&entry.name).await {
+                RaceOutcome::Ok(sub_entries) => {
+                    let children = visible_children(
+                        workspace_dir,
+                        entry,
+                        &sub_entries,
+                        cache,
+                        deadline,
+                        root_ignore_rules,
+                    )
+                    .await;
+                    dir.entries = children.len();
+                    dir.is_generated = SNAPSHOT_COLLAPSE_DIRS_LOWER.contains(lower.as_str());
+                    if !dir.is_generated {
+                        nested_rules.extend(
+                            children
+                                .iter()
+                                .filter(|c| c.is_file && nested_rule_priority(&c.name).is_some())
+                                .map(|c| format!("{}/{}", entry.name, c.name)),
+                        );
+                        dir.children = children
+                            .iter()
+                            .take(MAX_CHILDREN)
+                            .map(|c| {
+                                let base = short_entry_name(&c.name, MAX_ENTRY_NAME);
+                                if c.is_dir { format!("{base}/") } else { base }
+                            })
+                            .collect();
+                    }
+                }
+                RaceOutcome::TimedOut => layout.scan_timed_out = true,
+                RaceOutcome::Err => {}
+            }
+        }
+        layout.dirs.push(dir);
+    }
+    (layout, format_nested_rules_summary(&nested_rules))
+}
+
+/// The entries of a top-level directory that git does not ignore, in display order.
+async fn visible_children<'a>(
+    workspace_dir: &Path,
+    parent: &DirEntryInfo,
+    entries: &'a [DirEntryInfo],
+    cache: &SubdirCache,
+    deadline: tokio::time::Instant,
+    root_ignore_rules: &[GitignoreRule],
+) -> Vec<&'a DirEntryInfo> {
+    let mut rules = std::borrow::Cow::Borrowed(root_ignore_rules);
+    for name in crate::utils::gitignore::IGNORE_FILENAMES {
+        if entries
+            .iter()
+            .any(|s| s.is_file && !s.is_symlink && s.name == name)
+            && let Some(raw) = read_bounded_text_file(
+                &cache.workspace_canon,
+                &workspace_dir.join(&parent.name).join(name),
+                deadline,
+                crate::utils::gitignore::MAX_IGNORE_FILE_BYTES,
+            )
+            .await
+        {
+            let priority = crate::utils::gitignore::ignore_priority_for_filename(name);
+            rules
+                .to_mut()
+                .extend(parse_gitignore_rules(&raw, &parent.name, priority));
+        }
+    }
+
+    let mut visible: Vec<&DirEntryInfo> = entries
+        .iter()
+        .filter(|s| {
+            !(is_skipped_metadata_file(&s.name)
+                || (s.is_dir && is_ignored_snapshot_subdir(&s.name))
+                || (s.is_symlink && is_always_skipped_dir_name(&s.name)))
+                && !(nested_rule_priority(&s.name).is_none()
+                    && is_gitignored(
+                        &format!("{}/{}", parent.name, s.name),
+                        crate::utils::gitignore::EntryKind::from_is_dir(s.is_dir),
+                        &rules,
+                        "",
+                    ))
+        })
+        .collect();
+    visible.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
             .then_with(|| {
-                let ac = a.is_dir
-                    && SNAPSHOT_COLLAPSE_DIRS_LOWER.contains(a.name.to_ascii_lowercase().as_str());
-                let bc = b.is_dir
-                    && SNAPSHOT_COLLAPSE_DIRS_LOWER.contains(b.name.to_ascii_lowercase().as_str());
-                ac.cmp(&bc)
+                let a_primary = a.is_dir && SNAPSHOT_PRIORITY_SUBDIRS.contains(a.name.as_str());
+                let b_primary = b.is_dir && SNAPSHOT_PRIORITY_SUBDIRS.contains(b.name.as_str());
+                b_primary.cmp(&a_primary)
             })
+            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
+    visible
+}
 
-    if filtered_top.is_empty() {
-        return (None, None);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let max_top = 20usize;
-    let shown_top = filtered_top.get(..max_top).unwrap_or(&filtered_top);
-
-    if is_home_root {
-        let mut lines: Vec<String> = shown_top
-            .iter()
-            .map(|e| {
-                if e.is_dir {
-                    format!("  {}/", e.name)
-                } else {
-                    format!("  {}", short_entry_name(&e.name, 28))
-                }
-            })
-            .collect();
-        if filtered_top.len() > max_top {
-            lines.push(format!(
-                "  ... (+{} more top-level entries)",
-                filtered_top.len() - max_top
-            ));
-        }
-        return (
-            Some(format!("Layout (1 level):\n{}", lines.join("\n"))),
-            None,
-        );
-    }
-
-    let mut lines: Vec<String> = Vec::with_capacity(shown_top.len() + 2);
-    let mut timed_out_dirs = 0usize;
-    let mut all_nested_rules: Vec<String> = Vec::new();
-
-    for entry in shown_top {
-        if !entry.is_dir {
-            lines.push(format!("  {}", short_entry_name(&entry.name, 28)));
-            continue;
-        }
-        let sub_res = cache.read(&entry.name).await;
-        let sub_entries = match sub_res {
-            RaceOutcome::Ok(v) => v,
-            RaceOutcome::TimedOut => {
-                timed_out_dirs += 1;
-                lines.push(format!("  {}/", entry.name));
-                continue;
-            }
-            RaceOutcome::Err => {
-                lines.push(format!("  {}/", entry.name));
-                continue;
-            }
-        };
-
-        let mut effective_rules = std::borrow::Cow::Borrowed(root_ignore_rules);
-        for name in crate::utils::gitignore::IGNORE_FILENAMES {
-            if sub_entries
-                .iter()
-                .any(|s| s.is_file && !s.is_symlink && s.name == name)
-                && let Some(raw) = read_bounded_text_file(
-                    &cache.workspace_canon,
-                    &workspace_dir.join(&entry.name).join(name),
-                    deadline,
-                    crate::utils::gitignore::MAX_IGNORE_FILE_BYTES,
-                )
-                .await
-            {
-                let priority = crate::utils::gitignore::ignore_priority_for_filename(name);
-                effective_rules
-                    .to_mut()
-                    .extend(parse_gitignore_rules(&raw, &entry.name, priority));
-            }
-        }
-
-        let mut valid: Vec<&DirEntryInfo> = sub_entries
-            .iter()
-            .filter(|s| {
-                !(is_skipped_metadata_file(&s.name)
-                    || (s.is_dir && is_ignored_snapshot_subdir(&s.name))
-                    || (s.is_symlink && is_always_skipped_dir_name(&s.name)))
-                    && !(nested_rule_priority(&s.name).is_none()
-                        && !effective_rules.is_empty()
-                        && is_gitignored(
-                            &format!("{}/{}", entry.name, s.name),
-                            crate::utils::gitignore::EntryKind::from_is_dir(s.is_dir),
-                            &effective_rules,
-                            "",
-                        ))
-            })
-            .collect();
-
-        valid.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| {
-                    if a.is_dir && b.is_dir {
-                        let ap = SNAPSHOT_PRIORITY_SUBDIRS.contains(a.name.as_str());
-                        let bp = SNAPSHOT_PRIORITY_SUBDIRS.contains(b.name.as_str());
-                        bp.cmp(&ap)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
+    fn layout(dirs: usize, children: usize, files: usize) -> Layout {
+        Layout {
+            dirs: (0..dirs)
+                .map(|i| LayoutDir {
+                    name: format!("dir_{i}"),
+                    children: (0..children.min(MAX_CHILDREN))
+                        .map(|c| format!("child_{c}"))
+                        .collect(),
+                    entries: children,
+                    is_generated: i % 5 == 4,
+                    is_primary: i % 3 == 0,
                 })
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-
-        if SNAPSHOT_COLLAPSE_DIRS_LOWER.contains(entry.name.to_ascii_lowercase().as_str()) {
-            lines.push(format!("  {}/ ({} entries)", entry.name, valid.len()));
-            continue;
+                .collect(),
+            files: (0..files).map(|i| format!("file_{i}")).collect(),
+            scan_timed_out: false,
         }
-        for child in &valid {
-            if child.is_file && nested_rule_priority(&child.name).is_some() {
-                all_nested_rules.push(format!("{}/{}", entry.name, child.name));
+    }
+
+    #[test]
+    fn fit_stays_in_budget_and_counts_every_hidden_entry() {
+        for (dirs, children, files) in [(0, 0, 3), (1, 0, 0), (7, 12, 4), (40, 3, 60)] {
+            let layout = layout(dirs, children, files);
+            for budget in 0..2_000 {
+                let Some(line) = layout.fit(budget) else {
+                    assert!(budget < 80, "{dirs} dirs do not fit in {budget} bytes");
+                    continue;
+                };
+                assert!(line.len() <= budget);
+                let body = line.trim_start_matches("Layout: ");
+                if body == format!("{files} files") && dirs == 0 {
+                    continue;
+                }
+                let (items, hidden) = match body.rsplit_once("; +") {
+                    Some((items, more)) if more.ends_with(" more") => {
+                        (items, more.trim_end_matches(" more").parse().unwrap_or(0))
+                    }
+                    _ => (body, 0),
+                };
+                assert_eq!(items.split("; ").count() + hidden, dirs + files, "{line}");
             }
         }
-        let max_sub = 6usize;
-        let children: Vec<String> = valid
-            .iter()
-            .take(max_sub)
-            .map(|s| {
-                let base = short_entry_name(&s.name, 28);
-                if s.is_dir { format!("{base}/") } else { base }
-            })
-            .collect();
-        if children.is_empty() {
-            lines.push(format!("  {}/", entry.name));
-        } else {
-            let more = if valid.len() > max_sub {
-                format!(", +{}", valid.len() - max_sub)
-            } else {
-                String::new()
-            };
-            lines.push(format!("  {}/ ({}{more})", entry.name, children.join(", ")));
+    }
+
+    #[test]
+    fn many_directories_fit_in_linear_time_like_the_plain_search() {
+        // The plain search: the longest list of first directories that fits.
+        let plain = |layout: &Layout, budget: usize| {
+            let total = layout.dirs.len() + layout.files.len();
+            (1..layout.dirs.len())
+                .rev()
+                .map(|count| {
+                    let names: Vec<String> = layout
+                        .dirs
+                        .iter()
+                        .take(count)
+                        .map(|d| d.render(0))
+                        .collect();
+                    layout.render(&names, total)
+                })
+                .find(|line| line.len() <= budget)
+        };
+        for (dirs, files) in [(2, 0), (12, 3), (120, 40)] {
+            let layout = layout(dirs, 0, files);
+            for budget in 0..1_200 {
+                assert_eq!(
+                    layout.fit_first_dirs(dirs + files, budget),
+                    plain(&layout, budget)
+                );
+            }
         }
+        let started = std::time::Instant::now();
+        let line = layout(20_000, 0, 0).fit(800);
+        assert!(line.is_some_and(|line| line.len() <= 800));
+        // The quadratic search took 11 s in a release build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
-
-    if filtered_top.len() > max_top {
-        lines.push(format!(
-            "  ... (+{} more top-level entries)",
-            filtered_top.len() - max_top
-        ));
-    }
-    if timed_out_dirs > 0 {
-        let s = if timed_out_dirs == 1 { "" } else { "s" };
-        lines.push(format!(
-            "  ... ({timed_out_dirs} dir{s} skipped; scan timed out)"
-        ));
-    }
-
-    (
-        Some(format!("Layout (2 levels):\n{}", lines.join("\n"))),
-        format_nested_rules_summary(&all_nested_rules),
-    )
 }

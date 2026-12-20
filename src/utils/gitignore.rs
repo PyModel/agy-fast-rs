@@ -13,6 +13,9 @@ use regex::Regex;
 
 use crate::utils::fs_utils::{home_dir, read_regular_file_nofollow_bounded};
 
+mod chain;
+pub(crate) use chain::RuleChain;
+
 pub type IgnoreRulePriority = u8; // 0, 1, 2, or 3
 
 pub const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
@@ -28,7 +31,7 @@ const STACK_PATH_SEGS_CAP: usize = 16;
 static GITDIR_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SegmentCharToken {
     Star,
     Qmark,
@@ -40,13 +43,13 @@ enum SegmentCharToken {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PatternSegment {
     Globstar { require_one: bool },
     Seg(Vec<SegmentCharToken>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FastMatcher {
     BasenameExact(String),
     BasenameSuffix(String),
@@ -54,7 +57,7 @@ enum FastMatcher {
     General,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitignoreRule {
     pub base_dir: String,
     pub negated: bool,
@@ -629,10 +632,17 @@ pub fn is_gitignored(
     rules: &[GitignoreRule],
     root_prefix: &str,
 ) -> bool {
+    !rules.is_empty() && is_ignored_by(rel_posix, kind, rules, root_prefix)
+}
+
+/// [`is_gitignored`] for rules in several parts, outermost first.
+pub(crate) fn is_ignored_by<'r>(
+    rel_posix: &str,
+    kind: EntryKind,
+    rules: impl IntoIterator<Item = &'r GitignoreRule>,
+    root_prefix: &str,
+) -> bool {
     let is_dir = kind == EntryKind::Dir;
-    if rules.is_empty() {
-        return false;
-    }
     let owned_full;
     let full_rel = if root_prefix.is_empty() {
         rel_posix

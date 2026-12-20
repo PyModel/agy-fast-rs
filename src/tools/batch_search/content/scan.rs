@@ -1,43 +1,57 @@
 use super::{
     BTreeMap, DecodeTextBufferOptions, DecodedTextBuffer, FileMatches, MAX_CONTENT_FILE_BYTES,
-    MatchedLineInfo, NewlyIndexedTrigrams, OutputMode, Path, REGEX_UNSAFE_WHOLE_FILE_RE, Regex,
-    RegexBuilder, SearchLine, SearchQuery, SearchQueryType, TextFileEncoding,
-    analyze_rg_identity_escapes, decode_text_buffer, extract_conservative_regex_trigrams,
-    extract_literal_query_trigrams, is_likely_binary, memmem, read_regular_file_bounded, utf16_len,
+    MatchedLineInfo, OutputMode, Path, REGEX_UNSAFE_WHOLE_FILE_RE, Regex, RegexBuilder, SearchLine,
+    SearchQuery, SearchQueryType, TextFileEncoding, analyze_rg_identity_escapes,
+    decode_text_buffer, is_likely_binary, memmem, read_regular_file_bounded, utf16_len,
 };
-use crate::utils::trigram::{FileStamp, extract_with_limit};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::utils::trigram::{FileStamp, GramFilter, GramQuery, IndexedContents, IndexedFile};
 
-/// Zero-allocation borrowed line iterator matching `split_lines_like_js`:
-/// strips `\r` only immediately before `\n` and drops only a trailing empty slice after a final `\n`.
-fn iter_lines_like_js(content: &str) -> impl Iterator<Item = &str> {
+/// Yields the number and text of each line that may match. Lines end at `\n`, less a `\r` directly
+/// before it, and nothing follows a final `\n`.
+///
+/// `next_match(from)` returns a position that no match at or after `from` precedes.
+fn candidate_lines<'c>(
+    content: &'c str,
+    next_match: impl Fn(usize) -> Option<usize> + 'c,
+) -> impl Iterator<Item = (usize, &'c str)> {
     let bytes = content.as_bytes();
-    let mut start = 0usize;
-    let mut done = false;
+    let (mut start, mut index) = (0usize, 0usize);
     std::iter::from_fn(move || {
-        if done {
-            return None;
+        let passed = bytes.get(start..next_match(start)?)?;
+        if let Some(last_break) = memchr::memrchr(b'\n', passed) {
+            index += memchr::memchr_iter(b'\n', passed).count();
+            start += last_break + 1;
         }
-        if let Some(rel_nl) = memchr::memchr(b'\n', bytes.get(start..).unwrap_or(&[])) {
-            let nl = start + rel_nl;
-            let end = if nl > start && bytes.get(nl - 1).copied() == Some(b'\r') {
-                nl - 1
-            } else {
-                nl
-            };
-            let line = content.get(start..end).unwrap_or("");
-            start = nl + 1;
-            Some(line)
-        } else {
-            done = true;
-            let tail = content.get(start..).unwrap_or("");
-            if tail.is_empty() { None } else { Some(tail) }
-        }
+        let rest = content.get(start..).filter(|rest| !rest.is_empty())?;
+        let (line, taken) = match memchr::memchr(b'\n', rest.as_bytes()) {
+            Some(end) => {
+                let line = rest.get(..end)?;
+                (line.strip_suffix('\r').unwrap_or(line), end + 1)
+            }
+            None => (rest, rest.len()),
+        };
+        start += taken;
+        index += 1;
+        Some((index - 1, line))
     })
 }
 
-fn split_lines_like_js(content: &str) -> Vec<String> {
-    iter_lines_like_js(content).map(str::to_string).collect()
+/// Copies the matched lines and up to `around` lines on each side of them, keyed by line number.
+fn excerpt(content: &str, matched: &[MatchedLineInfo], around: usize) -> BTreeMap<usize, String> {
+    let mut wanted = matched.iter().map(|m| m.line_index).peekable();
+    let mut lines = BTreeMap::new();
+    let mut keep_to = None;
+    for (index, line) in candidate_lines(content, Some) {
+        while let Some(next) = wanted.next_if(|&next| next <= index + around) {
+            keep_to = Some(next + around);
+        }
+        if keep_to.is_some_and(|to| index <= to) {
+            lines.insert(index, line.to_owned());
+        } else if wanted.peek().is_none() {
+            break;
+        }
+    }
+    lines
 }
 
 fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
@@ -125,9 +139,10 @@ fn multiline_match_lines(content: &str, regex: &Regex, limit: usize) -> Vec<Matc
     results
 }
 
+/// `lines` holds every line of the file that `kept_matches` and their context can show.
 pub(super) fn build_file_matches(
     rel_file: String,
-    all_lines: &[String],
+    lines: &BTreeMap<usize, String>,
     kept_matches: &[MatchedLineInfo],
     context_lines: usize,
     encoding: TextFileEncoding,
@@ -136,10 +151,9 @@ pub(super) fn build_file_matches(
     for m in kept_matches {
         let m_idx = m.line_index;
         let from = m_idx.saturating_sub(context_lines);
-        let to = (m_idx + context_lines).min(all_lines.len().saturating_sub(1));
-        for j in from..=to {
+        for (&j, text) in lines.range(from..=m_idx + context_lines) {
             let ln = j + 1;
-            let text = all_lines.get(j).cloned().unwrap_or_default();
+            let text = text.clone();
             if j == m_idx {
                 let already_match = line_map.get(&ln).is_some_and(|prev| prev.is_match);
                 if !already_match {
@@ -218,7 +232,7 @@ fn compile_search_regex(
 
 pub(super) struct ScannedFile {
     pub(super) rel_file: String,
-    pub(super) lines: Vec<String>,
+    pub(super) lines: BTreeMap<usize, String>,
     pub(super) matched_lines: Vec<MatchedLineInfo>,
     pub(super) count: usize,
     pub(super) file_truncated: bool,
@@ -230,6 +244,7 @@ pub(super) struct ScanPlan {
     regex: Regex,
     whole_file_regex: Option<Regex>,
     regex_has_dollar: bool,
+    context_lines: usize,
     literal_finder: Option<memmem::Finder<'static>>,
     can_raw_fmatch_fast_path: bool,
     pattern_is_ascii: bool,
@@ -237,12 +252,13 @@ pub(super) struct ScanPlan {
     multiline: bool,
     pub(super) output_mode: OutputMode,
     pub(super) per_file_cap: usize,
-    pub(super) required_trigrams: Option<Vec<u32>>,
+    pub(super) required_grams: Option<GramQuery>,
 }
 
 pub(super) fn build_scan_plan(
     query: &SearchQuery,
     per_file_cap: usize,
+    context_lines: usize,
 ) -> Result<ScanPlan, String> {
     let case_sensitive = query.case_sensitive != Some(false);
     let multiline = query.multiline == Some(true);
@@ -281,16 +297,16 @@ pub(super) fn build_scan_plan(
         } else {
             None
         };
-    let required_trigrams = if multiline {
+    let required_grams = if multiline {
         None
     } else if query.query_type == SearchQueryType::Text {
         if query.pattern.contains(['\n', '\r']) {
             None
         } else {
-            extract_literal_query_trigrams(&query.pattern, case_sensitive)
+            GramQuery::literal(&query.pattern, case_sensitive)
         }
     } else if query.query_type == SearchQueryType::Regex {
-        extract_conservative_regex_trigrams(&compiled_source, case_sensitive)
+        GramQuery::regex(&compiled_source, case_sensitive)
     } else {
         None
     };
@@ -299,6 +315,7 @@ pub(super) fn build_scan_plan(
         regex,
         whole_file_regex,
         regex_has_dollar,
+        context_lines,
         literal_finder,
         can_raw_fmatch_fast_path,
         pattern_is_ascii,
@@ -306,96 +323,104 @@ pub(super) fn build_scan_plan(
         multiline,
         output_mode: query.output_mode,
         per_file_cap,
-        required_trigrams,
+        required_grams,
     })
 }
 
-pub(super) fn read_scannable_file_bytes(
+/// One file read for scanning.
+#[derive(Default)]
+pub(super) struct ReadFile {
+    /// Absent for files that a text search skips: binary, oversized, or no longer there.
+    pub(super) text: Option<Vec<u8>>,
+    /// The file is still the version that the index describes.
+    pub(super) unchanged: bool,
+    /// An index entry for a version that the index does not describe yet.
+    pub(super) fresh: Option<IndexedFile>,
+    /// Bytes read from disk, binary files included.
+    pub(super) bytes: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct PermissionDenied;
+
+/// Reads `abs_file`. `known` is the version that the index describes, if any.
+pub(super) fn read_scannable_file(
     abs_file: &Path,
-    rel: Option<String>,
-    indexed: Option<FileStamp>,
-    remaining: &AtomicUsize,
-    batch: &mut NewlyIndexedTrigrams,
-) -> Result<Option<(Vec<u8>, bool)>, bool> {
-    let (buf, file, meta) = match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
+    known: Option<FileStamp>,
+    index: bool,
+) -> Result<ReadFile, PermissionDenied> {
+    let opened = std::time::SystemTime::now();
+    let (buf, _, meta) = match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
         Ok(data) => data,
-        Err(err) => {
-            return match err.kind() {
-                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => Ok(None),
-                std::io::ErrorKind::PermissionDenied => Err(true),
-                _ => Err(false),
-            };
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(PermissionDenied);
         }
+        Err(_) => return Ok(ReadFile::default()),
     };
-    if is_likely_binary(&buf) {
-        return Ok(None);
-    }
-    let mut budget = remaining.load(Ordering::Relaxed);
-    if (indexed.is_some() || (rel.is_some() && budget > 0))
-        && let Some(stamp) = FileStamp::from_metadata(&meta)
-        && file
-            .metadata()
-            .ok()
-            .and_then(|m| FileStamp::from_metadata(&m))
-            == Some(stamp)
-    {
-        if indexed == Some(stamp) {
-            return Ok(Some((buf, true)));
-        }
-        if budget > 0
-            && let Some(key) = rel
-            && FileStamp::read(abs_file) == Some(stamp)
-            && let Some(tris) = extract_with_limit(&buf, budget)
-        {
-            while let Some(left) = budget.checked_sub(tris.len()) {
-                match remaining.compare_exchange_weak(
-                    budget,
-                    left,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        batch.push((key, stamp, Some(tris)));
-                        break;
-                    }
-                    Err(current) => budget = current,
-                }
-            }
+    let is_binary = is_likely_binary(&buf);
+    let mut read = ReadFile {
+        bytes: buf.len(),
+        ..ReadFile::default()
+    };
+    // The stamp predates the read, so a write during the read or a replacement of the path leaves
+    // an entry that no longer matches the file.
+    if index && let Some(stamp) = FileStamp::from_metadata(&meta, opened) {
+        if known.is_some_and(|known| known.proves(&stamp)) {
+            read.unchanged = true;
+        } else {
+            let contents = if is_binary {
+                IndexedContents::Binary
+            } else {
+                GramFilter::of_text(&buf).map_or(IndexedContents::Opaque, IndexedContents::Filter)
+            };
+            read.fresh = Some(IndexedFile {
+                stamp: Some(stamp),
+                contents,
+            });
         }
     }
-    Ok(Some((buf, false)))
+    read.text = (!is_binary).then_some(buf);
+    Ok(read)
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overwrite_that_restores_the_modified_time_is_read_as_a_new_version() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("data");
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500);
+    let write = |body: &str| {
+        std::fs::write(&file, body)?;
+        std::fs::File::open(&file)?.set_modified(modified)
+    };
+    let read = |known| {
+        read_scannable_file(&file, known, true)
+            .map_err(|_| std::io::Error::other("permission denied"))
+    };
+    let stamp_of = |read: ReadFile| read.fresh.and_then(|fresh| fresh.stamp);
+
+    // A version this new proves nothing yet: the next write could leave the same stamp.
+    write("bar")?;
+    let unsettled = stamp_of(read(None)?);
+    assert!(unsettled.is_some());
+    assert!(!read(unsettled)?.unchanged);
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let settled = stamp_of(read(unsettled)?);
+    let again = read(settled)?;
+    assert!(again.unchanged && again.fresh.is_none());
+
+    write("foo")?;
+    let changed = read(settled)?;
+    assert!(!changed.unchanged && changed.fresh.is_some());
+    assert_eq!(changed.text.as_deref(), Some(b"foo".as_slice()));
+    Ok(())
 }
 
 pub(super) enum LazyDecodedBuffer {
     Unloaded,
     Failed,
     Decoded(DecodedTextBuffer),
-}
-
-#[cfg(unix)]
-#[test]
-fn opened_file_must_match_mask_and_fit_posting_budget() -> std::io::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let file = tmp.path().join("data");
-    std::fs::write(&file, "bar")?;
-    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1500);
-    std::fs::File::open(&file)?.set_modified(modified)?;
-    let old = FileStamp::read(&file).ok_or_else(|| std::io::Error::other("stamp"))?;
-    std::fs::write(&file, "bar foo")?;
-    std::fs::File::open(&file)?.set_modified(modified)?;
-    let mut batch = Vec::new();
-    for budget in [0, 1, 5] {
-        let result = read_scannable_file_bytes(
-            &file,
-            Some("data".into()),
-            Some(old),
-            &AtomicUsize::new(budget),
-            &mut batch,
-        );
-        assert_eq!(result, Ok(Some((b"bar foo".to_vec(), false))));
-        assert_eq!(batch.len(), usize::from(budget == 5));
-    }
-    Ok(())
 }
 
 impl LazyDecodedBuffer {
@@ -445,7 +470,7 @@ pub(super) fn scan_file_bytes(
     {
         return Some(ScannedFile {
             rel_file,
-            lines: Vec::new(),
+            lines: BTreeMap::new(),
             matched_lines: vec![MatchedLineInfo {
                 line_index: 0,
                 match_start: Some(0),
@@ -459,21 +484,34 @@ pub(super) fn scan_file_bytes(
 
     let decoded = decoded_slot.get_or_decode(abs_file, buf)?;
     let content = &decoded.content;
-    if plan.can_text_ci_precheck && !plan.regex.is_match(content) {
-        return None;
-    }
-    if let Some(wfr) = &plan.whole_file_regex
-        && (!plan.regex_has_dollar || memchr::memchr(b'\r', buf).is_none())
-        && !wfr.is_match(content)
-    {
-        return None;
-    }
+    // A match within one line is also a match at the same place in the whole file, so the next match
+    // in the file is never after the next matching line.
+    let whole_file_regex = if plan.can_text_ci_precheck {
+        Some(&plan.regex)
+    } else {
+        plan.whole_file_regex
+            .as_ref()
+            .filter(|_| !plan.regex_has_dollar || memchr::memchr(b'\r', buf).is_none())
+    };
+    // A match that crosses a line can reach far ahead, so each further search could read to the
+    // end of the file again. After the first one, every line is checked by itself instead.
+    let crosses_lines = std::cell::Cell::new(false);
+    let next_match = |from: usize| match (&plan.literal_finder, whole_file_regex) {
+        (Some(finder), _) => finder
+            .find(content.as_bytes().get(from..)?)
+            .map(|at| from + at),
+        (None, Some(regex)) if !crosses_lines.get() => {
+            let found = regex.find_at(content, from)?;
+            crosses_lines.set(memchr::memchr(b'\n', found.as_str().as_bytes()).is_some());
+            Some(found.start())
+        }
+        (None, _) => Some(from),
+    };
 
     let summary = matches!(
         plan.output_mode,
         OutputMode::Count | OutputMode::FilesWithMatches
     );
-    let mut lines: Vec<String> = Vec::new();
     let mut matched_lines: Vec<MatchedLineInfo> = Vec::new();
     let mut count = 0usize;
     let mut file_truncated = false;
@@ -493,12 +531,8 @@ pub(super) fn scan_file_bytes(
             file_truncated = true;
         }
         count = matched_lines.len();
-        if count > 0 {
-            lines = split_lines_like_js(content);
-        }
     } else if summary {
-        // Zero-allocation line scan over `&str` slices matching `split_lines_like_js` exactly.
-        for line in iter_lines_like_js(content) {
+        for (_, line) in candidate_lines(content, next_match) {
             let matched = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).is_some()
             } else {
@@ -512,7 +546,7 @@ pub(super) fn scan_file_bytes(
             }
         }
     } else {
-        for (idx, line) in iter_lines_like_js(content).enumerate() {
+        for (idx, line) in candidate_lines(content, next_match) {
             let hit: Option<(usize, usize)> = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).map(|start| {
                     let end = start + f.needle().len();
@@ -536,9 +570,6 @@ pub(super) fn scan_file_bytes(
             }
         }
         count = matched_lines.len();
-        if count > 0 {
-            lines = split_lines_like_js(content);
-        }
     }
 
     if count == 0 {
@@ -546,7 +577,11 @@ pub(super) fn scan_file_bytes(
     }
     Some(ScannedFile {
         rel_file,
-        lines: if summary { Vec::new() } else { lines },
+        lines: if summary {
+            BTreeMap::new()
+        } else {
+            excerpt(content, &matched_lines, plan.context_lines)
+        },
         matched_lines,
         count,
         file_truncated,
@@ -554,25 +589,123 @@ pub(super) fn scan_file_bytes(
     })
 }
 
-pub(super) fn scan_single_file(
-    abs_file: &Path,
-    rel_file: String,
-    plan: &ScanPlan,
-    rel_for_trigram: Option<String>,
-    remaining: &AtomicUsize,
-    newly_indexed: &mut NewlyIndexedTrigrams,
-) -> Result<Option<ScannedFile>, bool> {
-    let Some((buf, _)) =
-        read_scannable_file_bytes(abs_file, rel_for_trigram, None, remaining, newly_indexed)?
-    else {
-        return Ok(None);
-    };
-    let mut decoded_slot = LazyDecodedBuffer::Unloaded;
-    Ok(scan_file_bytes(
-        abs_file,
-        rel_file,
-        &buf,
-        &mut decoded_slot,
-        plan,
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    type Shown = (Vec<(usize, String, bool)>, usize, bool);
+
+    fn query(kind: &str, pattern: &str, case_sensitive: bool, count: bool) -> SearchQuery {
+        SearchQuery {
+            query_type: if kind == "text" {
+                SearchQueryType::Text
+            } else {
+                SearchQueryType::Regex
+            },
+            pattern: pattern.to_owned(),
+            case_sensitive: Some(case_sensitive),
+            output_mode: if count {
+                OutputMode::Count
+            } else {
+                OutputMode::Content
+            },
+            path: None,
+            cwd: None,
+            glob: None,
+            file_type: None,
+            multiline: None,
+            enclosing: None,
+            sort_by: None,
+            context_lines: None,
+            max_results: None,
+        }
+    }
+
+    /// What a search must show, taken line by line without any shortcut.
+    fn expected(text: &str, regex: &Regex, cap: usize, context: usize) -> Option<Shown> {
+        let mut all: Vec<&str> = text.split('\n').collect();
+        if all.last() == Some(&"") {
+            all.pop();
+        }
+        let last = all.len().saturating_sub(1);
+        let all: Vec<&str> = all
+            .iter()
+            .enumerate()
+            .map(|(n, line)| {
+                let ends = n < last || text.ends_with('\n');
+                line.strip_suffix('\r').filter(|_| ends).unwrap_or(line)
+            })
+            .collect();
+        let hits: Vec<usize> = (0..all.len())
+            .filter(|&n| all.get(n).is_some_and(|line| regex.is_match(line)))
+            .collect();
+        let kept = hits.get(..cap).unwrap_or(&hits);
+        let shown = all
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| kept.iter().any(|hit| n.abs_diff(*hit) <= context))
+            .map(|(n, line)| (n + 1, (*line).to_owned(), kept.contains(&n)))
+            .collect();
+        (!hits.is_empty()).then_some((shown, hits.len(), hits.len() > cap))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(3_000))]
+
+        #[test]
+        fn prop_shortcuts_show_what_a_plain_line_scan_shows(
+            text in prop::collection::vec(
+                prop::sample::select(vec!["ab", "B", "c ", "\u{e9}", "\n", "\n", "\r\n", "\r", " "]),
+                0..24,
+            ),
+            pattern in prop::sample::select(vec![
+                "ab", "b", "B", "^", "$", "^$", "b$", "^b", r"\bab", r"\Bb", r"a?b\s", r"\s", r"[^a]",
+                "a*", "ab|c", r"b\s+c", "(?i)AB", r"c\s*$", "\u{e9}", r"\W+b", "(?s).", r"\r",
+            ]),
+            kind in prop::sample::select(vec!["text", "regex"]),
+            case_sensitive in any::<bool>(),
+            cap in 1usize..5,
+            context in 0usize..3,
+        ) {
+            let text = text.concat();
+            let plan = |count| {
+                build_scan_plan(&query(kind, pattern, case_sensitive, count), cap, context)
+                    .map_err(TestCaseError::fail)
+            };
+            let run = |plan: &ScanPlan| {
+                scan_file_bytes(
+                    Path::new("f"),
+                    "f".to_owned(),
+                    text.as_bytes(),
+                    &mut LazyDecodedBuffer::Unloaded,
+                    plan,
+                )
+            };
+            let full = plan(false)?;
+            let want = expected(&text, &full.regex, cap, context);
+            let got = run(&full).map(|file| {
+                let shown = build_file_matches(
+                    file.rel_file,
+                    &file.lines,
+                    &file.matched_lines,
+                    context,
+                    file.encoding,
+                );
+                let lines: Vec<_> = shown
+                    .lines
+                    .into_iter()
+                    .map(|line| (line.line_number, line.text, line.is_match))
+                    .collect();
+                (lines, file.file_truncated)
+            });
+            prop_assert_eq!(
+                got,
+                want.clone().map(|(lines, _, truncated)| (lines, truncated)),
+                "{:?} {} {:?}", text, kind, pattern
+            );
+            let counted = run(&plan(true)?).map(|file| file.count);
+            prop_assert_eq!(counted, want.map(|(_, count, _)| count), "{:?} {:?}", text, pattern);
+        }
+    }
 }

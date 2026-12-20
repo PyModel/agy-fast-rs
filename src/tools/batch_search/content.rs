@@ -15,20 +15,13 @@ use crate::utils::fs_utils::{
     WalkOptions, decode_text_buffer, glob_to_regex, is_likely_binary, read_regular_file_bounded,
     relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
-use crate::utils::trigram::{extract_conservative_regex_trigrams, extract_literal_query_trigrams};
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
-use crate::utils::workspace_cache::{
-    SharedWalkResult, current_trigram_gen, get_or_build_content_file_index_sync,
-    query_workspace_trigram_masks, record_workspace_trigrams,
-};
+use crate::utils::workspace_cache::SharedWalkResult;
 
 use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
 
 pub const MAX_CONTEXT_LINES: usize = 20;
 const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-type ChunkScanResults = Vec<Result<Option<ScannedFile>, bool>>;
-type NewlyIndexedTrigrams = crate::utils::workspace_cache::PostingBatch;
-type ChunkTaskOutput = (usize, bool, ChunkScanResults, NewlyIndexedTrigrams);
 
 pub(crate) const PERMISSION_DENIED_WARNING: &str =
     "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
@@ -122,6 +115,17 @@ pub struct ContentSearchResult {
     pub permission_denied: bool,
 }
 
+impl ContentSearchResult {
+    /// The answer when the call's time ran out before this query could start.
+    fn out_of_budget() -> Self {
+        Self {
+            truncated: true,
+            budget_exceeded: true,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NoiseExcludeFlags {
     pub exclude_lockfiles: bool,
@@ -147,56 +151,6 @@ pub(crate) fn relative_file(base_cwd: &Path, file: &Path) -> String {
     } else {
         rel
     }
-}
-
-struct ScanTarget {
-    walk_index: usize,
-    path: PathBuf,
-    relative: String,
-    display: String,
-}
-
-fn scan_targets(
-    files: &[String],
-    masks: &[Option<Vec<bool>>],
-    root: &Path,
-    base: &Path,
-    prefix: Option<&str>,
-) -> Vec<ScanTarget> {
-    // Masks use walk order even after sorting the surviving files for display.
-    let mut targets: Vec<_> = files
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| {
-            masks.iter().any(|mask| {
-                mask.as_ref()
-                    .and_then(|m| m.get(*i))
-                    .copied()
-                    .unwrap_or(true)
-            })
-        })
-        .map(|(walk_index, relative)| {
-            let path = root.join(relative);
-            let display = match prefix {
-                Some("") => relative.clone(),
-                Some(dir) => format!("{dir}/{relative}"),
-                None => relative_file(base, &path),
-            };
-            ScanTarget {
-                walk_index,
-                path,
-                relative: relative.clone(),
-                display,
-            }
-        })
-        .collect();
-    targets.sort_by(|a, b| cmp_utf16(&a.display, &b.display));
-    targets
-}
-
-fn scan_batches<T>(files: Vec<T>, size: usize) -> impl ExactSizeIterator<Item = Vec<T>> {
-    let mut remaining = files.into_iter();
-    (0..remaining.len().div_ceil(size)).map(move |_| remaining.by_ref().take(size).collect())
 }
 
 pub(crate) fn resolve_file_type_globs(
@@ -739,7 +693,9 @@ impl CompiledContentFilter {
     }
 }
 
-pub(super) fn walk_cached_content_files_sync(
+/// Lists every file a content search of `root` covers, before the query's own path filters.
+/// Queries of one call share one walk.
+fn walk_content_files_sync(
     root: &Path,
     cwd: &Path,
     include_hidden: bool,
@@ -747,30 +703,38 @@ pub(super) fn walk_cached_content_files_sync(
     budget: &QueryBudgetContext,
 ) -> SharedWalkResult {
     let run = || {
-        get_or_build_content_file_index_sync(
+        let walked = walk_files_sync(
             root,
-            include_hidden,
-            true,
-            cwd,
-            8000,
-            budget.walk_max_dirs,
-            walk_remaining_ms,
-            budget.dir_cache.as_deref(),
-            budget.ignore_cache.as_deref(),
-        )
+            &WalkOptions {
+                max_files: 8000,
+                include_hidden,
+                require_git_for_gitignore: true,
+                timeout_ms: Some(walk_remaining_ms),
+                max_dirs: Some(budget.walk_max_dirs),
+                dir_cache: budget.dir_cache.as_deref(),
+                respect_gitignore: true,
+                ignore_cache: budget.ignore_cache.as_deref(),
+                ignore_boundary_root: Some(cwd),
+                ..WalkOptions::default()
+            },
+        );
+        walked.record_reuse();
+        walked.into()
     };
     match budget.walk_cache.as_deref() {
-        Some(wc) => wc.get_or_walk(root, include_hidden, run),
+        Some(shared) => shared.get_or_walk(root, include_hidden, run),
         None => run(),
     }
 }
 
 mod scan;
 use scan::{
-    LazyDecodedBuffer, ScanPlan, ScannedFile, build_file_matches, build_scan_plan,
-    read_scannable_file_bytes, scan_file_bytes, scan_single_file,
+    LazyDecodedBuffer, PermissionDenied, ScanPlan, ScannedFile, build_file_matches,
+    build_scan_plan, read_scannable_file, scan_file_bytes,
 };
+mod pipeline;
 mod single;
+pub(crate) mod warm;
 pub(crate) use single::run_content_search_in_process;
 mod fused;
 pub(crate) use fused::{is_fusable_directory_content_query, run_fused_content_searches_in_process};

@@ -17,7 +17,7 @@ cd agy-fast-rs
 
 ## 2. Shell Command Execution (`run_checks`)
 
-In Antigravity CLI on Termux, built-in `run_command` can fail with `fork/exec .../agy.real: invalid argument`. Route non-interactive shell checks through `agy-fast`'s `run_checks` (`outputMode: "compact"`), keeping `timeoutSec <= 45` per command.
+In Antigravity CLI on Termux, built-in `run_command` can fail with `fork/exec .../agy.real: invalid argument`. Route non-interactive shell checks through `agy-fast`'s `run_checks`, keeping `timeoutSec <= 45` per command.
 
 On non-standard Android app prefixes (e.g., `PREFIX=/data/user/0/com.agy/files/usr` where `/data/data/com.termux/files/usr/bin/sh` does not exist), `run_checks` and `apply_edits(verify)` automatically resolve `$PREFIX/bin/sh` (falling back to `sh` on `PATH`, `/bin/sh`, or `/system/bin/sh`).
 

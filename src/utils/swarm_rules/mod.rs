@@ -18,8 +18,9 @@ use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info, write_file_a
 use crate::utils::fs_utils::{
     create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user,
     read_regular_file_nofollow_bounded, relative_path, resolve_agy_fast_cache_dir,
-    resolve_gemini_base_dir, resolve_path, to_posix_path, verify_real_dir_owned,
+    resolve_gemini_base_dir, resolve_path, to_posix_path,
 };
+use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::{
     canonicalize_dir_sync, detect_plugin_install_dir, is_home_or_system_root, is_same_or_subdir,
 };
@@ -32,7 +33,6 @@ pub const SWARM_RULES_STATE_FILENAME: &str = "swarm-rules-state.json";
 pub const SWARM_RULES_MAX_TRACKED: usize = 200;
 pub const ANTIGRAVITY_RULE_CAP_BYTES: u64 = 24_000;
 
-const SWARM_RULES_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 const SWARM_RULES_STATE_MAX_BYTES: u64 = 256 * 1024;
 pub(super) const SWARM_RULES_TARGET_MAX_BYTES: u64 = 256 * 1024;
 pub(super) const SWARM_RULES_GIT_META_MAX_BYTES: u64 = 8 * 1024;
@@ -219,30 +219,6 @@ pub(super) fn is_valid_git_head(dir: &Path) -> bool {
     (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_safe_swarm_rules_flag(env: Option<&HashMap<String, String>>) -> Option<bool> {
-    let resolved = resolve_cache_paths(env)?;
-    for dir in &resolved.strict_dirs {
-        if !verify_real_dir_owned(dir) {
-            return None;
-        }
-    }
-    if !verify_real_dir_owned(&resolved.cache_dir) {
-        return None;
-    }
-    let real_cache = std::fs::canonicalize(&resolved.cache_dir).ok()?;
-    if !verify_real_dir_owned(&real_cache) {
-        return None;
-    }
-    let config_path = real_cache.join("config.json");
-    let buf = read_regular_file_nofollow_bounded(&config_path, SWARM_RULES_CONFIG_MAX_BYTES, true)
-        .ok()?;
-    let raw = std::str::from_utf8(&buf).ok()?;
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let parsed: Value = serde_json::from_str(stripped).ok()?;
-    let obj = parsed.as_object()?;
-    parse_swarm_rules_config_value(obj.get("swarmRules")?)
-}
-
 /// Returns `true` if `AGY_FAST_SWARM_RULES` or the verified cache `config.json` enables
 /// workspace swarm-rules injection.
 #[must_use]
@@ -258,7 +234,7 @@ pub fn is_swarm_rules_enabled(env: Option<&HashMap<String, String>>) -> bool {
             _ => {}
         }
     }
-    read_safe_swarm_rules_flag(env) == Some(true)
+    saved_setting(env, "swarmRules", parse_swarm_rules_config_value) == Some(true)
 }
 
 fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String>>) -> bool {
@@ -356,17 +332,17 @@ pub fn resolve_swarm_cli_command(
 }
 
 /// Renders the marked markdown block for `GEMINI.md`.
+///
+/// Swarm workers get `GEMINI.md`, but no MCP tools, plugin rules or snapshot. Main sessions read the
+/// block too, so it holds only the commands that a worker needs.
 #[must_use]
 pub fn render_workspace_swarm_rules_block(cli_cmd: &str) -> String {
     [
-        SWARM_RULES_START_MARKER.to_owned(),
-        "## agy-fast Worker CLI (only when `mcp_agy-fast_fast_*` tools are absent)".to_owned(),
-        "If `mcp_agy-fast_fast_*` MCP tools are NOT mounted (e.g., Swarm workers / subagents), batch multi-op calls via `run_command` instead of serial `rg`/`find`/multi-`edit_file` turns (keep parallel `read_file` for `<=3` known-small files or known line ranges):".to_owned(),
-        format!("- `{cli_cmd} search --path <dir> --text \"foo\" --git \"status --short\"` (per-query modifiers precede each query)"),
-        format!("- `{cli_cmd} outline --skeleton a.ts b.ts` (before reading `>800`-line or `>=3` unknown files)"),
-        format!("- `{cli_cmd} slice a.ts:1-60 b.ts::Sym` | `{cli_cmd} edit --best-effort --stdin` (omit `startLine`/`endLine` on unique blocks) | `{cli_cmd} check --compact \"c1\" \"c2\"`"),
-        format!("If `mcp_agy-fast_fast_*` IS mounted, follow plugin rules instead (`{cli_cmd} --help` for full flags)."),
-        SWARM_RULES_END_MARKER.to_owned(),
+        SWARM_RULES_START_MARKER,
+        &format!(
+            "No agy-fast MCP tools? Use one `{cli_cmd}` call instead of `rg`, `find` and `git` chains: `search --path src --text foo --symbol Bar --git \"status --short\"`, `outline a b`, `slice a:1-60`, `check \"c1\" \"c2\"`."
+        ),
+        SWARM_RULES_END_MARKER,
     ]
     .join("\n")
 }

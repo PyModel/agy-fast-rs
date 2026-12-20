@@ -2,11 +2,98 @@ use super::{
     DEFAULT_IGNORE_DIRS, ExecOptions, GIT_STATUS_TRACKED_FALLBACK_MAX_MS, GITDIR_RE,
     HEAD_DETACHED_RE, HashMap, Path, PathBuf, PorcelainBranchHeader, SNAPSHOT_GIT_META_MAX_BYTES,
     UNBORN_BRANCH_RE, exec_binary_async, hardened_git_base_args, is_same_or_subdir,
-    read_regular_file_nofollow_bounded, relative_path, resolve_path, slice_safe_chars, utf16_len,
-    with_non_interactive_git_env,
+    join_with_count, read_regular_file_nofollow_bounded, relative_path, resolve_path,
+    slice_safe_chars, utf16_len, with_non_interactive_git_env,
 };
 
 // --- Git summary ---
+
+const MAX_CHANGE_CHARS: usize = 100;
+
+/// How many changes and commits, and how many characters of each commit subject, a rendering
+/// shows, from the most to the least detail.
+const GIT_DETAIL: &[(usize, usize, usize)] = &[
+    (8, 3, 72),
+    (8, 3, 56),
+    (6, 3, 48),
+    (6, 2, 56),
+    (4, 2, 48),
+    (3, 1, 56),
+    (2, 1, 48),
+    (1, 1, 40),
+    (1, 0, 0),
+    (0, 0, 0),
+];
+
+enum WorkingTree {
+    Unknown(&'static str),
+    Known {
+        changes: Vec<String>,
+        /// Git reported more changes than the snapshot read.
+        has_more: bool,
+        has_untracked: bool,
+    },
+}
+
+/// The volatile part of a snapshot.
+pub(crate) struct GitSummary {
+    branch: String,
+    working_tree: WorkingTree,
+    commits: Vec<String>,
+}
+
+impl GitSummary {
+    /// Renders the summary in as much detail as `budget` bytes allow. A rendering leaves out whole
+    /// changes and commits only, and it always counts the changes.
+    pub(crate) fn fit(&self, budget: usize) -> Option<String> {
+        GIT_DETAIL
+            .iter()
+            .map(|&(changes, commits, subject)| self.render(changes, commits, subject))
+            .find(|text| text.len() <= budget)
+    }
+
+    fn render(&self, max_changes: usize, max_commits: usize, max_subject: usize) -> String {
+        let mut text = format!("Git: branch {}; ", self.branch);
+        match &self.working_tree {
+            WorkingTree::Unknown(reason) => {
+                text.push_str("working tree unknown (");
+                text.push_str(reason);
+                text.push(')');
+            }
+            WorkingTree::Known {
+                changes,
+                has_more,
+                has_untracked,
+            } => {
+                let plus = if *has_more { "+" } else { "" };
+                let count = match changes.len() {
+                    0 => "clean".to_owned(),
+                    n => format!("{n}{plus} changed"),
+                };
+                text.push_str(&count);
+                if !has_untracked {
+                    text.push_str(" (untracked files not read: git timed out)");
+                }
+                if !changes.is_empty() && max_changes > 0 {
+                    text.push_str(": ");
+                    text.push_str(&join_with_count(changes, max_changes));
+                    text.push_str(plus);
+                }
+            }
+        }
+        if max_commits > 0 && !self.commits.is_empty() {
+            let commits: Vec<&str> = self
+                .commits
+                .iter()
+                .take(max_commits)
+                .map(|commit| slice_safe_chars(commit, max_subject).trim_end())
+                .collect();
+            text.push_str("\nCommits: ");
+            text.push_str(&commits.join("; "));
+        }
+        text
+    }
+}
 
 pub(super) async fn find_git_entry(workspace_dir: &Path) -> Option<PathBuf> {
     let mut cur = resolve_path(&workspace_dir.to_string_lossy(), None);
@@ -225,7 +312,7 @@ pub(super) async fn get_git_summary(
     workspace_dir: &Path,
     workspace_canon: &Path,
     timeout_ms: u64,
-) -> Option<String> {
+) -> Option<GitSummary> {
     let has_explicit_git_env = std::env::var("GIT_DIR").is_ok_and(|s| !s.is_empty())
         || std::env::var("GIT_WORK_TREE").is_ok_and(|s| !s.is_empty());
     let git_entry = if has_explicit_git_env {
@@ -390,81 +477,30 @@ pub(super) async fn get_git_summary(
     } else {
         format!(" ({})", branch_notes.join("; "))
     };
-    let mut parts: Vec<String> = vec![format!("Git: branch `{branch}`{note_suffix}")];
-
-    if !status_ok {
-        parts.push(
-            if active_status.timed_out {
-                "Working tree: unknown (git status timed out)"
-            } else {
-                "Working tree: unknown (git status failed)"
-            }
-            .to_owned(),
-        );
-    } else if status_lines.is_empty() {
-        parts.push(
-            if used_tracked_fallback {
-                "Working tree: clean (untracked omitted on timeout)"
-            } else {
-                "Working tree: clean"
-            }
-            .to_owned(),
-        );
-    } else {
-        let count_label = if active_status.truncated {
-            format!("{}+", status_lines.len())
-        } else {
-            status_lines.len().to_string()
-        };
-        let prefix = if used_tracked_fallback {
-            format!("Modified ({count_label}, untracked omitted on timeout): ")
-        } else {
-            format!("Modified ({count_label}): ")
-        };
-        let max_modified_chars = 260usize;
-        let max_items = 8usize;
-        let mut shown: Vec<String> = Vec::new();
-        let mut current_len = utf16_len(&prefix);
-        for (i, line) in status_lines.iter().take(max_items).enumerate() {
-            let raw = line.trim();
-            let item = if utf16_len(raw) > 100 {
-                format!("{}...", slice_safe_chars(raw, 97))
-            } else {
-                raw.to_owned()
-            };
-            let sep_len = if shown.is_empty() { 0 } else { 2 };
-            let remaining_after = status_lines.len().saturating_sub(i + 1);
-            let more_reserve = if remaining_after > 0 || active_status.truncated {
-                utf16_len(&format!(" (+{remaining_after} more)"))
-            } else {
-                0
-            };
-            let item_len = utf16_len(&item);
-            if !shown.is_empty()
-                && current_len + sep_len + item_len + more_reserve > max_modified_chars
-            {
-                break;
-            }
-            shown.push(item);
-            current_len += sep_len + item_len;
+    let working_tree = if status_ok {
+        WorkingTree::Known {
+            changes: status_lines
+                .iter()
+                .map(|line| {
+                    let raw = line.trim();
+                    if utf16_len(raw) > MAX_CHANGE_CHARS {
+                        format!("{}...", slice_safe_chars(raw, MAX_CHANGE_CHARS - 3))
+                    } else {
+                        raw.to_owned()
+                    }
+                })
+                .collect(),
+            has_more: active_status.truncated,
+            has_untracked: !used_tracked_fallback,
         }
-        let more = if shown.len() < status_lines.len() {
-            let plus = if active_status.truncated { "+" } else { "" };
-            format!(" (+{}{plus} more)", status_lines.len() - shown.len())
-        } else if active_status.truncated {
-            " (+more)".to_owned()
-        } else {
-            String::new()
-        };
-        parts.push(format!("{prefix}{}{more}", shown.join(", ")));
-    }
-
-    if !log_lines.is_empty() {
-        let formatted: Vec<String> = log_lines
-            .iter()
-            .map(|l| format!("  - {}", slice_safe_chars(l, 72)))
-            .collect();
-        parts.push(format!("Recent commits:\n{}", formatted.join("\n")));
-    }
-    Some(parts.join("\n"))
+    } else if active_status.timed_out {
+        WorkingTree::Unknown("git status timed out")
+    } else {
+        WorkingTree::Unknown("git status failed")
+    };
+    Some(GitSummary {
+        branch: format!("`{branch}`{note_suffix}"),
+        working_tree,
+        commits: log_lines.into_iter().map(ToOwned::to_owned).collect(),
+    })
 }

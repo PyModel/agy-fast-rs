@@ -717,7 +717,6 @@ pub(super) async fn commit_planned_writes(
 
 fn invalidate_plans(plans: &[PlannedWrite]) {
     let mut affected_paths: Vec<PathBuf> = Vec::new();
-    let mut created_any = false;
     for plan in plans {
         if plan.is_no_op {
             continue;
@@ -726,11 +725,8 @@ fn invalidate_plans(plans: &[PlannedWrite]) {
         if plan.write_target_path != plan.abs_path {
             affected_paths.push(plan.write_target_path.clone());
         }
-        if plan.created {
-            created_any = true;
-        }
     }
     if !affected_paths.is_empty() {
-        invalidate_caches_after_write(&affected_paths, created_any);
+        invalidate_caches_after_write(&affected_paths);
     }
 }

@@ -1,3 +1,75 @@
+# Live telemetry hardening, latency and token efficiency
+
+Branch: `perf/live-telemetry-hardening` (base: `main`, `dbbb6b9`, v0.7.1).
+
+Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes, replaying the same live calls. A renamed marker or a reclassified call is not a gain.
+
+## Sync
+
+- [x] Fast-forward `main` to `dbbb6b9` and delete merged local branches.
+- [x] Refresh the global plugin and the T3 Code ACP link from 0.7.0 to released 0.7.1 (one binary hash on all three surfaces, saved config unchanged).
+- [x] Trash the 16 leaked test spills. Four real spills stay.
+- [x] Install the final candidate and check live telemetry: one binary on all three surfaces, `doctor` in sync, a search under the T3 Code home records its event there, saved config unchanged.
+
+## Defects
+
+- [x] `D1` `doctor` reports `ok: true` for an installed binary whose version differs from the running CLI, globally and for ACP targets.
+- [x] `D2` Telemetry written under another `GEMINI_HOME` is invisible to `telemetry` and `doctor`.
+- [x] `D3` `batch_search` with `queries: []` is classed `protocol_error`, while `apply_edits` with `edits: []` is `corrupted_host_args`.
+- [x] `D4` `telemetry` advises `--edits-format string` while `benchmark suggest` advises `--tool-loading eager` for the same evidence.
+- [x] `D5` `benchmark suggest` advises `--spill on` when spill is on by default.
+- [x] `D6` `batch_search` never records `concurrency_saved_us`.
+- [x] `D7` File-index and trigram caches expire after 5 s, so live calls that are minutes apart always miss.
+- [x] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
+- [x] `D9` `run_checks` compact mode drops the data that a passing command prints, so agents ask for full mode.
+- [x] `D10` The session-start snapshot cuts its layout in the middle and lists the first ten make targets, so the test target is often missing.
+- [x] `D11` The live routing eval reads no tool call from agy 1.6, so it fails every run.
+- [x] `D12` `batch_search` drops whole matches, files and enclosing blocks from a broad answer, although their line numbers would fit. The 8,800-byte cap also leaves part of the host limit unused.
+- [x] `D13` The usage split compares the number of prompt-cache misses of two groups with different numbers of turns, so it reports +230% misses.
+- [x] `D14` Each `git` query forks the server process, so it gets slower as the search index grows.
+- [x] `D15` Preferences saved with `agy-fast config` do not reach isolated Gemini homes: T3 Code servers record telemetry after `--telemetry off` and ignore `--edits-format` and `--swarm-rules`.
+
+Found by two independent reviews of the branch (D16-D26 are new in this branch, D27 is older):
+
+- [x] `D16` Each ignore-rule chain copies every inherited rule and stays registered, so 2,000 directories under 3,000 root rules hold 3.6 GB, and 7 GB more after each edit of the root file (0.7.1: 15 MB). Chains now share their parent's rules, and the registry holds at most 32,768 rules: 20-29 MB.
+- [x] `D17` The index rules out a file that holds `ſ` or the Kelvin sign when a character class matches it, so `[ΩKÅ]/min` stops finding `5 K/min` after the first call.
+- [x] `D18` A regex that can cross lines makes the line scan quadratic: `(?s)INFO.*needle` on a 1.9 MB log takes 60 s and hits the time limit (now 0.02 s).
+- [x] `D19` A compact enclosing block shows only its first match, but the answer counts as complete, so the other matches of the block disappear without a notice.
+- [x] `D20` The background indexer does not count the bytes of binary files, and each new workspace starts another indexing thread.
+- [x] `D21` The session hook fits its layout line in quadratic time: 20,000 top-level directories take 11 s, past the 5 s hook limit.
+- [x] `D22` The `PATH` lookup that avoids a fork stops at a program that cannot start, where `execvp` tries the next entry or runs a script without `#!` with `sh`.
+- [x] `D23` `doctor` reports an ACP profile as `ok` with a probed version when its configured command is missing or holds an unexpanded `${PLUGIN_ROOT}`; it probed the bundled binary instead.
+- [x] `D24` `run_checks` compact mode hides data lines next to a test summary (also in 0.7.1), and reports "0 tests ran" for `go test` with one package without tests.
+- [x] `D25` `run_checks` compact mode shows tokens and passwords that the spill file redacts.
+- [x] `D26` A `doctor` probe that times out stops only its first process, so processes that it started keep running.
+- [x] `D27` (0.7.1) `telemetry: false` behind a byte order mark is ignored, and `uninstall` skips the Swarm cleanup when the plugin directory is already gone.
+
+## Targets
+
+- [x] `session_start` p95 <=12 ms with 0 clamped, or the proven floor. 0 clamped. The hook adds about 5 ms to `git status`, which takes 12 ms here, 60 ms with 10,800 tracked files and 180 ms in the slowest local repository.
+- [x] `benchmark analyze --local --days 2` <=850 ms with identical output.
+- [x] Warm `batch_search` p95 <=5 ms, >=70% cache hits. Met for calls without a `git` query: 13.2 -> 4.2 ms in the replay of the final build, with 89% cache hits (v0.7.1: 55%). One `git` process costs more than 5 ms, so calls with one stay above it (median 11.1 -> 7.9 ms). 98 later live calls that no change was tuned on: 192 -> 14.6 ms without `git`, 64.8 -> 30.1 ms median with `git`, 89% cache hits (v0.7.1: 41%). The host load average was about 20 during this replay.
+- [x] Spill + truncation + cap friction <=5%, or the proven floor. In 98 live calls that no change was tuned on: 46 (46.9%) -> 30 (30.6%). 21 of the 30 are batches of 10-20 `git` queries with 12-714 KB of output, 5 more include `git` queries, and 4 are broad searches (16 and 87 KB, or cut at the match limit). All of them exceed the 10,240 bytes that Antigravity shows. In the 479 replayed calls used for tuning: 162 (33.8%) -> 43 (9.0%); 35 of the 43 are broad searches with 12-117 KB of output.
+- [x] `run_checks` full mode <=10%: compact mode must keep the stdout that callers chose `full` to see. In a replay of the live full-mode calls, at most 8% still lose a line that the caller needed. The share that agents choose shows only after new sessions.
+- [x] Rules + snapshot <=650 tokens with the routing facts intact. ~1,356 -> 580 at most, or 650 with the `--swarm-rules on` block. A host or update notice adds up to 165 when it applies. Live routing eval: 14 of 18 runs pass with both rule texts.
+- [x] Swarm worker coverage: workers get no MCP tools, rules or hooks from Antigravity, but they read `GEMINI.md`. In a small trial with `--swarm-rules on`, 4 of 4 workers used the CLI (3 with this block, 1 with the earlier longer one), against 0 of 4 without it and 1 of 28 in 4 days of live sessions. A worker sees the block only when it shares the workspace of its session, and a tracked `GEMINI.md` stays untouched.
+- [x] Avoidable tool errors: none in the replays. The 3 errors there are the same in v0.7.1: 2 calls with arguments that the host corrupted, and 1 call with more than the 20 queries that the schema allows.
+- [x] Corrupted arguments: host limit. In 9 of ~580 live calls in 5 days, the host transcript already holds `[null]`, `[0]` or `[]`, so the server never gets the data. The agents followed the rule and did not retry.
+- [x] Prompt-cache gap: 1.39 points of it come from switches of the model and of Plan Mode, which drop the cached prompt. Without them, sessions with agy-fast hit more often than sessions without it (7 days). A turn after an agy-fast call misses as often as a turn after another tool.
+
+## Accepted costs
+
+- A cold CLI search for a broad pattern takes longer, because it now finds up to 500 matches instead of stopping at 60: 10.9 -> 22.4 ms for one query that matches 500 of 2,000 files, 25.9 -> 28.4 ms for eight mixed queries. Queries with few matches take the same time.
+- A server uses more memory in a large repository: 88 -> 134 MB and 92 -> 136 MB in replays of the two largest, at most 170 MB. Small repositories use less than before (66 -> 38 MB, 44 -> 23 MB). The index and the kept file text have fixed limits (64 MiB and 32 MiB per server).
+
+## Gate
+
+- [x] `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh` (`61eaa4d`, 67 s, Windows cross-Clippy and MSRV 1.88.0)
+- [x] `./evals/run_evals.sh` (`61eaa4d`, 3/3 pillars)
+- [x] `agy plugin validate --strict`: 0 findings for a fresh install and for the installed plugin. The repository root keeps the documented warning about the root `AGENTS.md`, as on `main`.
+
+---
+
 # Standard-First Antigravity Integration & >=50% Install/Update Reduction
 
 Branch: `refactor/standard-plugin-integration` (base: `main`, `577f88e`).

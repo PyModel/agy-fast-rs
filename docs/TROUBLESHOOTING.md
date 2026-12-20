@@ -74,7 +74,19 @@ Concrete symptom-to-fix recipes for `agy-fast-rs` across Antigravity App, Antigr
   2. A repository-local `.agents/plugins/agy-fast/` directory shadows the global `~/.gemini/config/plugins/agy-fast/` install.
 - **Fix:** Run `agy-fast doctor` to check `agyPluginSource` (`"antigravity"`), `agyPluginEnabled`, and `workspaceShadow`. Re-run `agy-fast-mcp install --force` if `agyPluginSource` is missing, or remove/update `.agents/plugins/agy-fast` if a workspace copy is shadowing your global install.
 
-## 10. Clean Reset or Full Uninstall
+## 10. `doctor` Reports a Binary Version Mismatch
+
+- **Symptom:** `agy-fast doctor` reports `ok: false` and names a plugin whose `mcpCommand` runs an older version than the CLI or than its own manifest. A newer binary only reports `newer-binary`: the CLI is behind, and the plugin works.
+- **Cause:** Homebrew or `cargo` updated the binary on `PATH`. The plugin directory, or a T3 Code ACP profile, still holds the old copy.
+- **Fix:** Run `agy-fast install --force`, then start a new session. A running session keeps its old server until it ends.
+
+## 11. A Tool Receives `[]`, `true` or `null` Instead of Its Arguments
+
+- **Symptom:** `apply_edits` or `batch_search` fails with a corrupted-arguments error, and telemetry shows `corrupted_host_args`.
+- **Cause:** The call was already damaged in the Antigravity transcript. The server never received the data, so it cannot restore it.
+- **Fix:** Do not retry the same call. Use `edit_file`, or `agy-fast-mcp --cli edit --stdin`. If it happens often, try `agy-fast config --tool-loading eager` outside ACP hosts (see section 6).
+
+## 12. Clean Reset or Full Uninstall
 
 ```sh
 # Reset saved agy-fast preferences (keeps plugin installed)

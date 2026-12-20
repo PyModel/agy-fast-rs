@@ -709,7 +709,7 @@ pub(super) fn has_corrupted_agy_fast_args(
             };
             match maybe_parse_json_value(raw) {
                 Value::Bool(_) | Value::Null => true,
-                Value::Array(qs) => qs.iter().any(|q| !q.is_object()),
+                Value::Array(qs) => qs.is_empty() || qs.iter().any(|q| !q.is_object()),
                 _ => false,
             }
         }
@@ -784,7 +784,9 @@ pub(super) fn has_corrupted_agy_fast_args(
             };
             match maybe_parse_json_value(raw) {
                 Value::Bool(_) | Value::Null => true,
-                Value::Array(cmds) => cmds.iter().any(|c| !c.is_string() && !c.is_object()),
+                Value::Array(cmds) => {
+                    cmds.is_empty() || cmds.iter().any(|c| !c.is_string() && !c.is_object())
+                }
                 _ => false,
             }
         }

@@ -6,6 +6,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::cli_parse::IdentityScan;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranscriptToolCall {
@@ -65,25 +67,33 @@ pub struct TranscriptStep {
     pub media: Option<Vec<TranscriptMedia>>,
 }
 
+/// Steps selected for analysis, plus the identity of the whole session.
+///
+/// A time filter can drop the opening request, so identity always covers every step.
 #[derive(Debug, Clone)]
 pub struct LoadedSession {
     pub steps: Vec<TranscriptStep>,
-    pub full_steps: Option<Vec<TranscriptStep>>,
+    pub identity: SessionIdentity,
 }
 
 impl LoadedSession {
     #[must_use]
     pub fn new(steps: Vec<TranscriptStep>) -> Self {
+        let mut scan = IdentityScan::default();
+        for step in &steps {
+            scan.observe(step);
+        }
         Self {
+            identity: scan.finish(),
             steps,
-            full_steps: None,
         }
     }
+}
 
-    #[must_use]
-    pub fn identity_steps(&self) -> &[TranscriptStep] {
-        self.full_steps.as_deref().unwrap_or(&self.steps)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionIdentity {
+    pub kind: SessionKind,
+    pub has_startup_snapshot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,11 +5,13 @@ use crate::utils::utf16::{
     slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes, slice_utf8_bytes_tail, utf16_len,
 };
 
-/// Antigravity spills `call_mcp_tool` responses over ~10 KB UTF-8 to disk
-/// (`The output was large and was saved to: ...`), forcing an extra LLM turn
-/// to `read_file(output.txt)`. Keeping default tool responses <= 8,800 UTF-8
-/// bytes guarantees inline delivery with headroom for timestamp/JSON wrappers.
-pub const DEFAULT_INLINE_MAX_BYTES: usize = 8_800;
+/// The most bytes that a tool returns.
+///
+/// Antigravity shows a result of up to 10,240 bytes, counted after it adds its time stamps and,
+/// for a shell command, a carriage return to every line. It saves a longer result to a file and
+/// shows the model only the path (or a cut preview for a shell command). The difference covers
+/// those additions.
+pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_600;
 
 /// Truncation strategy used when fitting text or sections into a budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

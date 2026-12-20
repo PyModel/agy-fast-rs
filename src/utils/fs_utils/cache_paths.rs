@@ -2,7 +2,7 @@
 //! or `~/.gemini/cache/agy-fast`) used by spill cache, swarm rules, installer config, and telemetry.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{home_dir, resolve_path};
 
@@ -119,7 +119,22 @@ pub(crate) fn resolve_agy_fast_cache_dir<S: std::hash::BuildHasher>(
         });
     }
 
-    let home = private_home_dir(env, fallback_process_home)?;
+    private_home_dir(env, fallback_process_home).map(|home| home_cache_dir(&home, subdir))
+}
+
+/// `~/.gemini/cache/agy-fast`, where `agy-fast config` saves preferences, when `GEMINI_HOME`
+/// points this process at another home. `AGY_FAST_CACHE_DIR` stays authoritative.
+pub(crate) fn main_home_cache_dir<S: std::hash::BuildHasher>(
+    env: Option<&HashMap<String, String, S>>,
+) -> Option<ResolvedCacheDir> {
+    if env_trimmed(env, "AGY_FAST_CACHE_DIR").is_some() {
+        return None;
+    }
+    env_trimmed(env, "GEMINI_HOME")?;
+    Some(home_cache_dir(&private_home_dir(env, false)?, None))
+}
+
+fn home_cache_dir(home: &Path, subdir: Option<&str>) -> ResolvedCacheDir {
     let cache_parent = home.join(".gemini").join("cache");
     let cache_dir = cache_parent.join("agy-fast");
     let mut strict_dirs = vec![cache_parent, cache_dir.clone()];
@@ -131,9 +146,9 @@ pub(crate) fn resolve_agy_fast_cache_dir<S: std::hash::BuildHasher>(
         }
         None => cache_dir.clone(),
     };
-    Some(ResolvedCacheDir {
+    ResolvedCacheDir {
         cache_dir,
         target_dir,
         strict_dirs,
-    })
+    }
 }

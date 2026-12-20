@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 
-use crate::utils::fs_utils::{DEFAULT_IGNORE_DIRS, relative_path, resolve_path, to_posix_path};
+use crate::utils::fs_utils::{
+    DEFAULT_IGNORE_DIRS, WalkOptions, relative_path, resolve_path, to_posix_path, walk_files_sync,
+};
 use crate::utils::fuzzy_match::fuzzy_score_path;
 use crate::utils::utf16::utf16_len;
-
-use super::get_or_build_workspace_file_index_sync;
 
 const GENERIC_TOKENS: &[&str] = &[
     "index", "main", "test", "tests", "spec", "types", "utils", "util", "common", "helper",
@@ -203,6 +203,58 @@ fn score_basename_similarity(query_base: &str, cand_base: &str) -> i64 {
     best
 }
 
+/// Scores `file_rel` as a correction of `target_rel`. Returns `None` when they are not alike.
+fn score_candidate(target_rel: &str, file_rel: &str) -> Option<i64> {
+    if file_rel == target_rel || file_rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
+        return None;
+    }
+    let (query_dir, target_base) = target_rel.rsplit_once('/').unwrap_or(("", target_rel));
+    let (cand_dir, cand_base) = file_rel.rsplit_once('/').unwrap_or(("", file_rel));
+    let base_score = score_basename_similarity(target_base, cand_base);
+    if base_score < 0 {
+        return (target_rel.contains('/') && utf16_len(target_rel) >= 6)
+            .then(|| fuzzy_score_path(target_rel, file_rel))
+            .filter(|&score| score >= 1030);
+    }
+    let dir_bonus = if query_dir.is_empty() || cand_dir.is_empty() {
+        0
+    } else if query_dir.eq_ignore_ascii_case(cand_dir) {
+        220
+    } else if fuzzy_score_path(query_dir, cand_dir) >= 950 {
+        110
+    } else if bounded_edit_distance(&query_dir.to_lowercase(), &cand_dir.to_lowercase(), 2) <= 2 {
+        140
+    } else {
+        0
+    };
+    Some(base_score + dir_bonus)
+}
+
+/// Scores every file on several threads. The order of the result is not significant.
+fn score_candidates(target_rel: &str, files: &[String]) -> Vec<(String, i64)> {
+    let score = |files: &[String]| -> Vec<(String, i64)> {
+        files
+            .iter()
+            .filter_map(|file| Some((file.clone(), score_candidate(target_rel, file)?)))
+            .collect()
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let share = files.len().div_ceil(workers).max(250);
+    std::thread::scope(|scope| {
+        let mut shares = files.chunks(share);
+        let own = shares.next().unwrap_or_default();
+        let others: Vec<_> = shares.map(|part| scope.spawn(|| score(part))).collect();
+        let mut scored = score(own);
+        // A worker that failed only leaves its share out of the suggestions.
+        scored.extend(
+            others
+                .into_iter()
+                .flat_map(|w| w.join().unwrap_or_default()),
+        );
+        scored
+    })
+}
+
 fn is_within_dir(root: &Path, cand: &Path) -> bool {
     let rel = relative_path(root, cand);
     !rel.as_os_str().is_empty()
@@ -287,54 +339,23 @@ pub(crate) fn suggest_similar_paths_sync(
         }
     }
 
-    let index = get_or_build_workspace_file_index_sync(
+    let index = walk_files_sync(
         &resolved_cwd,
-        include_hidden,
-        false,
-        4_000,
-        600,
-        40,
+        &WalkOptions {
+            max_files: 4_000,
+            max_dirs: Some(600),
+            include_hidden,
+            timeout_ms: Some(40),
+            ..WalkOptions::default()
+        },
     );
+    index.record_reuse();
     let mut merged: HashMap<String, i64> = tier1.into_iter().collect();
-    let query_dir = rel_posix.rsplit_once('/').map_or("", |(d, _)| d);
-    for file_rel in &index.files {
-        if file_rel == &rel_posix || file_rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
-            continue;
-        }
-        let (cand_dir, cand_base) = file_rel.rsplit_once('/').unwrap_or(("", file_rel));
-        let base_score = score_basename_similarity(target_base, cand_base);
-        let score = if base_score >= 0 {
-            let dir_bonus = if !query_dir.is_empty() && !cand_dir.is_empty() {
-                if query_dir.eq_ignore_ascii_case(cand_dir) {
-                    220
-                } else if fuzzy_score_path(query_dir, cand_dir) >= 950 {
-                    110
-                } else if bounded_edit_distance(
-                    &query_dir.to_lowercase(),
-                    &cand_dir.to_lowercase(),
-                    2,
-                ) <= 2
-                {
-                    140
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            base_score + dir_bonus
-        } else if rel_posix.contains('/') && utf16_len(&rel_posix) >= 6 {
-            let ff = fuzzy_score_path(&rel_posix, file_rel);
-            if ff >= 1030 { ff } else { -1 }
-        } else {
-            -1
-        };
-        if score >= 0 {
-            merged
-                .entry(file_rel.clone())
-                .and_modify(|e| *e = (*e).max(score))
-                .or_insert(score);
-        }
+    for (file, score) in score_candidates(&rel_posix, &index.files) {
+        merged
+            .entry(file)
+            .and_modify(|e| *e = (*e).max(score))
+            .or_insert(score);
     }
     let mut list: Vec<(String, i64)> = merged.into_iter().collect();
     list.sort_by(|a, b| {

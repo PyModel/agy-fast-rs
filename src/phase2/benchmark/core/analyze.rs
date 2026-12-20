@@ -9,8 +9,8 @@ use super::cli_ops::{
     has_corrupted_agy_fast_args, inspect_cli_run_checks, inspect_mcp_run_checks,
 };
 use super::cli_parse::{
-    classify_session_kind, extract_agy_fast_cli_invocation, extract_agy_fast_inner_args_with_outer,
-    extract_agy_fast_tool_name_with_args, session_has_startup_snapshot,
+    extract_agy_fast_cli_invocation, extract_agy_fast_inner_args_with_outer,
+    extract_agy_fast_tool_name_with_args,
 };
 use super::shell::is_readonly_search_shell;
 use super::types::{
@@ -112,8 +112,7 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
         if steps.is_empty() {
             continue;
         }
-        let identity_steps = session.identity_steps();
-        let session_kind = classify_session_kind(identity_steps);
+        let session_kind = session.identity.kind;
         let mut has_planner = false;
         let mut first_turn_ctx_recorded = false;
         let mut session_fast_calls = 0u64;
@@ -590,7 +589,7 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
             if session_fast_calls > 0 {
                 sessions_with_agy_fast += 1;
             }
-            if session_has_startup_snapshot(identity_steps) {
+            if session.identity.has_startup_snapshot {
                 sessions_with_snapshot += 1;
             }
             match session_kind {

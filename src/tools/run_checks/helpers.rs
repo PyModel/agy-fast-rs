@@ -130,6 +130,12 @@ pub(super) fn sanitize_one_line_cmd(cmd: &str) -> String {
     flatten_one_line_cmd(cmd).replace('`', "'")
 }
 
+/// Joins a pass header to its body, which starts on its own line when it holds several.
+pub(super) fn join_pass_body(header: &str, body: &str) -> String {
+    let gap = if body.starts_with('\n') { "" } else { " " };
+    format!("{header}:{gap}{body}")
+}
+
 pub(super) fn shrink_pass_blocks(
     pass_entries: &[CompactPassEntry],
     pass_pool_chars: usize,
@@ -138,7 +144,7 @@ pub(super) fn shrink_pass_blocks(
 ) -> (usize, usize, bool) {
     let no_cmds: Vec<String> = pass_entries
         .iter()
-        .map(|p| format!("{}: {}", p.compact_header, p.body))
+        .map(|p| join_pass_body(&p.compact_header, &p.body))
         .collect();
     let total_no_cmd_chars: usize = no_cmds.iter().map(|s| utf16_len(s)).sum();
     let total_no_cmd_bytes: usize = no_cmds.iter().map(String::len).sum();
@@ -220,7 +226,7 @@ pub(super) fn shrink_pass_blocks(
                     if trimmed_base.is_empty() {
                         format!("{}: {tag}", p.compact_header)
                     } else {
-                        format!("{}: {trimmed_base}... {tag}", p.compact_header)
+                        join_pass_body(&p.compact_header, &format!("{trimmed_base}... {tag}"))
                     }
                 } else {
                     let trimmed_body = slice_utf8_bytes(
@@ -230,7 +236,7 @@ pub(super) fn shrink_pass_blocks(
                     if trimmed_body.is_empty() {
                         p.compact_header.clone()
                     } else {
-                        format!("{}: {trimmed_body}...", p.compact_header)
+                        join_pass_body(&p.compact_header, &format!("{trimmed_body}..."))
                     }
                 }
             } else if hdr_chars <= share_chars && hdr_bytes <= share_bytes {

@@ -41,7 +41,28 @@ const MAX_WORKSPACE_ANCHOR_BYTES: usize = 120;
 
 const WORKSPACE_RULE_FILES: &[&str] = &["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
 const WORKSPACE_RULE_DIRS: &[&str] = &[".agent/rules", ".agents/rules", ".gemini/rules"];
-const VERIFY_SCRIPT_PRIORITY: &[&str] = &["typecheck", "test", "lint", "build", "validate"];
+const SCRIPT_PRIORITY: &[&str] = &[
+    "test",
+    "lint",
+    "typecheck",
+    "build",
+    "check",
+    "validate",
+    "verify",
+    "dev",
+    "start",
+    "run",
+    "format",
+    "fmt",
+    "e2e",
+    "ci",
+];
+/// Share of the byte budget for the stable sections. The rest is for the Git state.
+const STABLE_PERCENT: usize = 72;
+/// Share of the stable sections for the manifests and their scripts.
+const PROJECT_PERCENT: usize = 30;
+/// What the other stable sections leave for the layout.
+const LAYOUT_RESERVE_BYTES: usize = 160;
 
 fn hardened_git_base_args() -> Vec<String> {
     crate::utils::fs_utils::HARDENED_GIT_CONFIG_ARGS
@@ -244,6 +265,15 @@ pub struct SnapshotOptions {
     pub max_bytes: Option<usize>,
     pub git_timeout_ms: Option<u64>,
     pub scan_timeout_ms: Option<u64>,
+}
+
+impl SnapshotOptions {
+    /// The byte limit that also meets the UTF-16 limit: UTF-8 never takes fewer bytes than UTF-16
+    /// takes units.
+    fn byte_budget(&self) -> usize {
+        let max_chars = self.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+        self.max_bytes.unwrap_or(max_chars).min(max_chars)
+    }
 }
 
 /// Parsed `## ...` header from `git status --porcelain=v1 --branch`.
@@ -510,51 +540,23 @@ pub fn format_rule_limit_notice_with_limit(
     ))
 }
 
-// --- Budget fitting ---
-
-fn fit_section_to_chars(section: &str, budget: usize, marker: &str) -> String {
-    if budget == 0 {
-        return String::new();
-    }
-    if utf16_len(section) <= budget {
-        return section.to_owned();
-    }
-    let marker_len = utf16_len(marker);
-    if budget <= marker_len + 1 {
-        return slice_safe_chars(section, budget).to_owned();
-    }
-    let cutoff = budget - marker_len - 1;
-    let mut trimmed = slice_safe_chars(section, cutoff);
-    if let Some(last_nl) = trimmed.rfind('\n')
-        && last_nl > 0
-    {
-        trimmed = trimmed.get(..last_nl).unwrap_or(trimmed);
-    }
-    format!("{trimmed}\n{marker}")
+/// The stable sections of a startup snapshot and the Git state that follows them.
+pub(crate) struct SessionSnapshot {
+    /// Derived from the workspace files and the byte budget alone, so that the prompt prefix does
+    /// not change with the Git state.
+    pub(crate) stable: String,
+    pub(crate) git: Option<GitSummary>,
+    /// A section did not fit, so the snapshot leaves it out.
+    pub(crate) is_cut: bool,
 }
 
-pub(crate) fn fit_section_to_bytes(section: &str, budget_bytes: usize, marker: &str) -> String {
-    if budget_bytes == 0 {
-        return String::new();
-    }
-    if section.len() <= budget_bytes {
-        return section.to_owned();
-    }
-    if budget_bytes <= marker.len() + 1 {
-        return slice_utf8_bytes(section, budget_bytes).to_owned();
-    }
-    let cutoff = budget_bytes - marker.len() - 1;
-    let mut trimmed = slice_utf8_bytes(section, cutoff);
-    if let Some(last_nl) = trimmed.rfind('\n')
-        && last_nl > 0
-    {
-        trimmed = trimmed.get(..last_nl).unwrap_or(trimmed);
-    }
-    let result = format!("{trimmed}\n{marker}");
-    if result.len() <= budget_bytes {
-        result
+fn join_with_count(names: &[String], max_names: usize) -> String {
+    let shown = names.get(..max_names).unwrap_or(names);
+    let hidden = names.len() - shown.len();
+    if hidden > 0 {
+        format!("{}, +{hidden}", shown.join(", "))
     } else {
-        slice_utf8_bytes(&result, budget_bytes).to_owned()
+        shown.join(", ")
     }
 }
 
@@ -584,18 +586,24 @@ pub async fn build_workspace_snapshot_with_options(
     cwd: &Path,
     options: &SnapshotOptions,
 ) -> Option<String> {
-    build_session_snapshot(cwd, options, false)
-        .await
-        .map(|(text, _)| text)
+    let max_bytes = options.byte_budget();
+    let snapshot = build_session_snapshot(cwd, options, false).await?;
+    let mut text = snapshot.stable;
+    if let Some(git) = snapshot.git.as_ref()
+        && let Some(git) = git.fit(max_bytes.saturating_sub(text.len() + 1))
+    {
+        text.push('\n');
+        text.push_str(&git);
+    }
+    Some(text)
 }
 
 pub(crate) async fn build_session_snapshot(
     cwd: &Path,
     options: &SnapshotOptions,
     stable_prefix_only: bool,
-) -> Option<(String, usize)> {
-    let max_chars = options.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
-    let max_bytes = options.max_bytes.unwrap_or(max_chars).min(max_chars);
+) -> Option<SessionSnapshot> {
+    let max_bytes = options.byte_budget();
     let git_timeout_ms = options.git_timeout_ms.unwrap_or(DEFAULT_GIT_TIMEOUT_MS);
     let scan_timeout_ms = options
         .scan_timeout_ms
@@ -666,14 +674,14 @@ pub(crate) async fn build_session_snapshot(
 
     let cache = SubdirCache::new(cwd, workspace_canon.clone(), deadline);
     let root_manifest = root_manifest_fut.await;
-    let (git_summary, (tree_summary, rules_summary), (project_summary, env_summary, ws_summary)) = tokio::join!(
+    let (git, (layout, rules_summary), (project_hints, env_summary, ws_summary)) = tokio::join!(
         async {
             match git_task {
                 Some(task) => task.await.ok().flatten(),
                 None => None,
             }
         },
-        get_two_level_tree(
+        read_layout(
             cwd,
             &top_res,
             is_home_root,
@@ -692,156 +700,98 @@ pub(crate) async fn build_session_snapshot(
         ),
     );
 
-    let header = format!("[agy-fast startup snapshot] Workspace: {}", cwd.display());
-    let static_sections: Vec<&str> = [
-        project_summary.as_deref(),
-        env_summary.as_deref(),
-        ws_summary.as_deref(),
-        rules_summary.as_deref(),
-        tree_summary.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    .collect();
-    if static_sections.is_empty() && git_summary.as_deref().is_none_or(str::is_empty) {
-        return None;
-    }
+    let (stable, is_cut) = assemble_stable(
+        &format!("[agy-fast startup snapshot] Workspace: {}", cwd.display()),
+        &StableSections {
+            project: &project_hints,
+            env: env_summary.as_deref(),
+            workspaces: ws_summary.as_deref(),
+            rules: rules_summary.as_deref(),
+            layout: &layout,
+        },
+        max_bytes,
+    );
+    (git.is_some() || stable.contains('\n') || is_cut).then_some(SessionSnapshot {
+        stable,
+        git,
+        is_cut,
+    })
+}
 
-    // Emit static, high-reuse sections FIRST and volatile Git state LAST to preserve LLM KV-cache
-    // prefix stability across turns/compactions. Compute the static prefix strictly from `max_bytes`
-    // alone (never inspecting `git_summary`) so `full.starts_with(&stable)` always holds.
-    let suffix = "... [snapshot capped]";
-    let static_cap_bytes = (max_bytes.saturating_mul(72) / 100)
+struct StableSections<'a> {
+    project: &'a [ManifestHint],
+    env: Option<&'a str>,
+    workspaces: Option<&'a str>,
+    rules: Option<&'a str>,
+    layout: &'a Layout,
+}
+
+/// Joins the stable sections within their share of `max_bytes`. The second value reports that a
+/// section did not fit.
+fn assemble_stable(
+    header: &str,
+    sections: &StableSections<'_>,
+    max_bytes: usize,
+) -> (String, bool) {
+    let budget = (max_bytes.saturating_mul(STABLE_PERCENT) / 100)
         .max(header.len().saturating_add(128))
         .min(max_bytes);
-    let static_cap_chars = static_cap_bytes.min(max_chars);
-
-    let mut static_prefix = {
-        let mut raw_parts = Vec::with_capacity(1 + static_sections.len());
-        raw_parts.push(header.as_str());
-        raw_parts.extend(static_sections.iter().copied());
-        let raw_static = raw_parts.join("\n");
-        if utf16_len(&raw_static) <= static_cap_chars && raw_static.len() <= static_cap_bytes {
-            raw_static
-        } else if static_cap_chars <= utf16_len(&header) + utf16_len(suffix) + 4
-            || static_cap_bytes <= header.len() + suffix.len() + 4
-        {
-            let char_capped = fit_section_to_chars(&raw_static, static_cap_chars, suffix);
-            if char_capped.len() <= static_cap_bytes {
-                char_capped
-            } else {
-                fit_section_to_bytes(&char_capped, static_cap_bytes, suffix)
-            }
-        } else {
-            let static_count = static_sections.len();
-            let available = static_cap_bytes
-                .saturating_sub(header.len())
-                .saturating_sub(static_count);
-            let mut project_part = String::new();
-            let mut env_part = String::new();
-            let mut ws_part = String::new();
-            let mut rules_part = String::new();
-            let mut tree_part = String::new();
-            let mut budget_left = available;
-
-            if let Some(ref env_s) = env_summary
-                && env_s.len() <= budget_left
-            {
-                env_part.clone_from(env_s);
-                budget_left -= env_s.len();
-            }
-            if let Some(ref proj_s) = project_summary
-                && budget_left > 0
-            {
-                let cap = if tree_summary.is_some() {
-                    proj_s
-                        .len()
-                        .min((available.saturating_mul(35) / 100).max(80))
-                } else {
-                    budget_left
-                };
-                project_part =
-                    fit_section_to_bytes(proj_s, budget_left.min(cap), "  ... [project capped]");
-                budget_left = budget_left.saturating_sub(project_part.len());
-            }
-            if let Some(ref rules_s) = rules_summary
-                && budget_left > 0
-            {
-                let reserve = if tree_summary.is_some() { 64 } else { 0 };
-                if rules_s.len() + reserve <= budget_left {
-                    rules_part.clone_from(rules_s);
-                    budget_left -= rules_s.len();
-                }
-            }
-            if let Some(ref ws_s) = ws_summary
-                && budget_left > 0
-            {
-                let reserve = if tree_summary.is_some() { 64 } else { 0 };
-                if ws_s.len() + reserve <= budget_left {
-                    ws_part.clone_from(ws_s);
-                    budget_left -= ws_s.len();
-                }
-            }
-            if let Some(ref tree_s) = tree_summary
-                && budget_left > 0
-            {
-                tree_part = fit_section_to_bytes(tree_s, budget_left, suffix);
-            }
-            let mut assembled = [
-                header,
-                project_part,
-                env_part,
-                ws_part,
-                rules_part,
-                tree_part,
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-            if utf16_len(&assembled) > static_cap_chars {
-                assembled = fit_section_to_chars(&assembled, static_cap_chars, suffix);
-            }
-            if assembled.len() > static_cap_bytes {
-                assembled = fit_section_to_bytes(&assembled, static_cap_bytes, suffix);
-            }
-            assembled
+    let header = slice_utf8_bytes(header, budget);
+    let mut left = budget - header.len();
+    let mut is_cut = false;
+    let mut take = |section: Option<String>, reserve: usize, wanted: bool| {
+        let fits = section.filter(|text| text.len() + 1 + reserve <= left);
+        match &fits {
+            Some(text) => left -= text.len() + 1,
+            None => is_cut |= wanted,
         }
+        fits
     };
 
-    let stable_len = static_prefix.len();
-    if let Some(ref git_s) = git_summary
-        && !git_s.is_empty()
-    {
-        let rem_bytes = max_bytes
-            .saturating_sub(static_prefix.len())
-            .saturating_sub(1);
-        let rem_chars = max_chars
-            .saturating_sub(utf16_len(&static_prefix))
-            .saturating_sub(1);
-        if rem_bytes >= 32 && rem_chars >= 32 {
-            let mut git_part = fit_section_to_bytes(git_s, rem_bytes, "  ... [git capped]");
-            if utf16_len(&git_part) > rem_chars {
-                git_part = fit_section_to_chars(&git_part, rem_chars, "  ... [git capped]");
-            }
-            if !git_part.is_empty() {
-                static_prefix.push('\n');
-                static_prefix.push_str(&git_part);
-            }
-        }
-    }
+    let env = take(
+        sections.env.map(ToOwned::to_owned),
+        0,
+        sections.env.is_some(),
+    );
+    let project_budget = budget.saturating_mul(PROJECT_PERCENT) / 100;
+    let project = take(
+        fit_project(sections.project, project_budget.max(80)),
+        LAYOUT_RESERVE_BYTES.min(budget / 4),
+        !sections.project.is_empty(),
+    );
+    let rules = take(
+        sections.rules.map(ToOwned::to_owned),
+        LAYOUT_RESERVE_BYTES,
+        sections.rules.is_some(),
+    );
+    let workspaces = take(
+        sections.workspaces.map(ToOwned::to_owned),
+        LAYOUT_RESERVE_BYTES,
+        sections.workspaces.is_some(),
+    );
+    let layout_budget = left.saturating_sub(1);
+    let layout = sections.layout.fit(layout_budget);
+    is_cut |= layout.is_none() && !sections.layout.is_empty();
 
-    Some((static_prefix, stable_len))
+    let stable = std::iter::once(header.to_owned())
+        .chain(
+            [project, env, workspaces, rules, layout]
+                .into_iter()
+                .flatten(),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    (stable, is_cut)
 }
 
 mod git;
+pub(crate) use git::GitSummary;
 use git::get_git_summary;
 pub use git::{parse_porcelain_branch_header, to_workspace_relative_status_line};
 mod layout;
-use layout::{SubdirCache, get_two_level_tree, should_skip_snapshot_entry};
+use layout::{Layout, SubdirCache, read_layout, should_skip_snapshot_entry};
 mod manifests;
-use manifests::{detect_manifests_in_dir, get_project_and_env_summary};
+use manifests::{ManifestHint, detect_manifests_in_dir, fit_project, get_project_and_env_summary};
 
 mod workspace;
 use workspace::{

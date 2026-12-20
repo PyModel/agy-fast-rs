@@ -17,7 +17,9 @@ use crate::utils::workspace_cache::{
     content_sha256, get_cached_outline_with_hash, set_cached_outline_with_hash,
 };
 
+use super::super::ExecutedQuerySection;
 use super::super::content::FileMatches;
+use super::super::fit::{Block, BlockSection};
 use super::super::format::{MAX_SEARCH_LINE_CHARS, format_line_snippet};
 use super::{
     C_EXTS, CTRL_KEYWORDS, MAX_ENC_LINES, MAX_ENCLOSING_CONCURRENCY, MAX_ENCLOSING_FILES,
@@ -206,7 +208,6 @@ fn cap_bucketed_items(
 fn create_budgeted_renderer(
     header: String,
     items: Vec<RenderItem>,
-    bucketed: bool,
     unit: CountUnit,
     base_om_non_test: usize,
     base_om_test: usize,
@@ -230,32 +231,6 @@ fn create_budgeted_renderer(
     let header_fallback = header.clone();
     let render_fn = move |cb: usize, bb: usize| -> Option<String> {
         let make_footer = |om_non_test: usize, om_test: usize, shown: usize| -> String {
-            if !bucketed {
-                if om_non_test > 0
-                    || scan_truncated
-                    || budget_exceeded
-                    || extra_footer_note.is_some()
-                {
-                    let mut extras = Vec::new();
-                    if let Some(ref note) = extra_footer_note {
-                        extras.push(note.as_str());
-                    }
-                    if budget_exceeded {
-                        extras.push("scan budget reached");
-                    }
-                    let suffix = if extras.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; {}", extras.join("; "))
-                    };
-                    let plus = if scan_truncated { "+" } else { "" };
-                    return format!(
-                        "\n... [truncated: showed {shown} of {}{plus} enclosing blocks{suffix}]",
-                        items.len()
-                    );
-                }
-                return String::new();
-            }
             let mut p = Vec::new();
             if om_non_test > 0 {
                 let plus = if scan_truncated { "+" } else { "" };
@@ -329,7 +304,7 @@ fn create_budgeted_renderer(
 
         for it in &items {
             if stopped {
-                if bucketed && it.bucket == Some(SymbolBucket::TestsComments) {
+                if it.bucket == Some(SymbolBucket::TestsComments) {
                     om_test += it.hit_count;
                 } else {
                     om_non_test += match unit {
@@ -339,7 +314,7 @@ fn create_budgeted_renderer(
                 }
                 continue;
             }
-            let need_b = bucketed && it.bucket.is_some() && it.bucket != last_bucket;
+            let need_b = it.bucket.is_some() && it.bucket != last_bucket;
             let b_part = if need_b && let Some(b) = it.bucket {
                 format!("\n[{}]", b.as_str())
             } else {
@@ -374,7 +349,7 @@ fn create_budgeted_renderer(
             if !fits(chunk_c, chunk_b) {
                 if shown > 0 {
                     stopped = true;
-                    if bucketed && it.bucket == Some(SymbolBucket::TestsComments) {
+                    if it.bucket == Some(SymbolBucket::TestsComments) {
                         om_test += it.hit_count;
                     } else {
                         om_non_test += match unit {
@@ -512,7 +487,6 @@ pub(crate) fn build_symbol_section(
     create_budgeted_renderer(
         header,
         kept,
-        true,
         CountUnit::Hits,
         om_non_test,
         om_test,
@@ -760,7 +734,7 @@ struct DedupEntry {
     clippy::too_many_arguments,
     reason = "section builder mirrors the batch search result contract"
 )]
-pub(crate) async fn build_enclosing_section(
+pub(in super::super) async fn build_enclosing_section(
     header: String,
     base_cwd: &Path,
     files: &[FileMatches],
@@ -769,7 +743,7 @@ pub(crate) async fn build_enclosing_section(
     budget_exceeded: bool,
     use_outline_cache: bool,
     remaining_ms: u64,
-) -> RenderedSmartSection {
+) -> ExecutedQuerySection {
     let classifier = symbol_mode.map(|sm| SymbolClassifier::new(sm.symbol, sm.case_sensitive));
     let mut unique_files: Vec<(String, usize, usize)> = Vec::new();
     let mut seen_files: HashSet<&str> = HashSet::new();
@@ -799,7 +773,6 @@ pub(crate) async fn build_enclosing_section(
     if classifier.is_some() {
         to_inspect.sort_by_key(|&(_, rank, order)| (rank, order));
     }
-    let capped_enclosing_files = unique_files.len() > MAX_ENCLOSING_FILES;
     to_inspect.truncate(MAX_ENCLOSING_FILES);
     let inspected_count = to_inspect.len();
 
@@ -893,6 +866,41 @@ pub(crate) async fn build_enclosing_section(
         }
     }
 
+    let is_out_of_time = budget_exceeded || enclosing_timed_out;
+    let file_cap_note = (unique_files.len() > MAX_ENCLOSING_FILES).then(|| {
+        format!(
+            "enclosing expanded for {inspected_count} of {} matched files",
+            unique_files.len()
+        )
+    });
+    let Some(sm) = symbol_mode else {
+        let blocks = dedup.into_values().map(|entry| {
+            let lines = file_data
+                .get(&entry.file)
+                .map_or(&[][..], |data| data.lines.as_slice());
+            let (body, compact_body, _) =
+                render_enclosing_block(entry.sym.as_ref(), &entry.hits, lines, &entry.fallback);
+            let mut hits = entry.hits;
+            hits.sort_unstable();
+            hits.dedup();
+            Block {
+                file: entry.file,
+                hits,
+                body,
+                compact_body,
+            }
+        });
+        return BlockSection {
+            header,
+            blocks: blocks.collect(),
+            is_capped: scan_truncated,
+            is_out_of_time,
+            note: file_cap_note,
+            footer: String::new(),
+        }
+        .into();
+    };
+
     let mut items: Vec<RenderItem> = dedup
         .into_values()
         .map(|e| {
@@ -914,18 +922,11 @@ pub(crate) async fn build_enclosing_section(
         })
         .collect();
 
-    let mut om_non_test = 0usize;
-    let mut om_test = 0usize;
-    if let Some(sm) = symbol_mode {
-        items.sort_by_key(|a| a.bucket.unwrap_or(SymbolBucket::Usages).rank());
-        let (kept, ont, ot) = cap_bucketed_items(items, sm.max_results, CountUnit::Blocks);
-        items = kept;
-        om_non_test = ont;
-        om_test = ot;
-    }
+    items.sort_by_key(|a| a.bucket.unwrap_or(SymbolBucket::Usages).rank());
+    let (items, om_non_test, om_test) =
+        cap_bucketed_items(items, sm.max_results, CountUnit::Blocks);
 
-    let lead_note = if symbol_mode.is_some()
-        && def_match_count == 0
+    let lead_note = if def_match_count == 0
         && raw_match_count > 0
         && (raw_match_count >= SYMBOL_SCAN_CAP || scan_truncated)
     {
@@ -933,25 +934,18 @@ pub(crate) async fn build_enclosing_section(
     } else {
         None
     };
-    let enclosing_cap_note = capped_enclosing_files.then(|| {
-        format!(
-            "enclosing expanded for {inspected_count} of {} matched files",
-            unique_files.len()
-        )
-    });
-
-    create_budgeted_renderer(
+    let section = create_budgeted_renderer(
         header,
         items,
-        symbol_mode.is_some(),
         CountUnit::Blocks,
         om_non_test,
         om_test,
         scan_truncated,
-        budget_exceeded || enclosing_timed_out,
+        is_out_of_time,
         lead_note,
-        enclosing_cap_note,
-    )
+        file_cap_note,
+    );
+    ExecutedQuerySection::with_custom_fit(section.text, section.custom_fit)
 }
 
 // --- Related files discovery (type: "related") ---

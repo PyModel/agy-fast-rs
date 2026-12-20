@@ -1,7 +1,7 @@
 use super::{
-    ANDROID_PREFIX_RE, ENRICHED_PATH_CACHE, HashMap, HashSet, NON_POSIX_SHELL_RE, Path, PathBuf,
-    TERMUX_DEFAULT_PREFIX, TERMUX_DEFAULT_SH, cached_current_exe, home_dir, normalize_lexical,
-    resolve_path,
+    ANDROID_PREFIX_RE, Command, ENRICHED_PATH_CACHE, HashMap, HashSet, NON_POSIX_SHELL_RE, Path,
+    PathBuf, TERMUX_DEFAULT_PREFIX, TERMUX_DEFAULT_SH, cached_current_exe, home_dir,
+    normalize_lexical, resolve_path,
 };
 
 pub(super) fn current_process_env() -> HashMap<String, String> {
@@ -283,6 +283,38 @@ pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
     {
         std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
+}
+
+/// A command for `program` that does not fork this process, and whether `program` was looked up.
+///
+/// With a replaced environment, `std` can use `posix_spawn` only for a program path. For a bare
+/// name it forks, and a fork costs more the more memory this process holds. So look the name up
+/// here, the way `execvp` does. A relative `PATH` entry depends on the directory of the child and
+/// ends the lookup.
+pub(super) fn program_command(program: &str, env: &HashMap<String, String>) -> (Command, bool) {
+    #[cfg(unix)]
+    if !program.contains('/')
+        && let Some(dirs) = env.get("PATH")
+        && let Some(path) = dirs
+            .split(':')
+            .map(Path::new)
+            .take_while(|dir| dir.is_absolute())
+            .map(|dir| dir.join(program))
+            .find(|candidate| is_executable_file_sync(candidate))
+    {
+        let mut command = Command::new(path);
+        command.arg0(program);
+        return (command, true);
+    }
+    #[cfg(not(unix))]
+    let _ = env;
+    (Command::new(program), false)
+}
+
+/// Whether `execvp` would not stop at a found program that failed to start with `err`.
+pub(super) fn execvp_would_go_on(err: &std::io::Error) -> bool {
+    const ENOEXEC: i32 = 8;
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(ENOEXEC)
 }
 
 /// Searches a `PATH`-formatted string for an executable binary.

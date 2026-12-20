@@ -15,6 +15,7 @@ dependencies = [
  "memchr",
  "proptest",
  "regex",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

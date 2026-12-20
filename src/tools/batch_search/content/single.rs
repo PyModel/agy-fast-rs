@@ -1,13 +1,25 @@
+use super::pipeline::{ContentSpec, Discovery, ScanFiles, scan_files};
 use super::{
-    Arc, AtomicBool, BTreeMap, ChunkScanResults, ChunkTaskOutput, CompiledContentFilter,
-    ContentSearchResult, DEFAULT_IGNORE_DIR_LIST, FileMatches, HashSet, Instant, JoinSet,
-    MAX_CONTEXT_LINES, NewlyIndexedTrigrams, Ordering, OutputMode, Path, PathBuf,
-    QueryBudgetContext, SearchQuery, SharedWalkResult, TextFileEncoding, WalkOptions,
-    build_file_matches, build_scan_plan, clamp_usize_opt, current_trigram_gen, glob_targets_dir,
-    query_workspace_trigram_masks, record_workspace_trigrams, relative_file, relative_path,
-    scan_batches, scan_single_file, scan_targets, should_include_hidden, to_posix_path,
-    walk_cached_content_files_sync, walk_files_sync,
+    Arc, CompiledContentFilter, ContentSearchResult, DEFAULT_IGNORE_DIR_LIST, HashSet, Path,
+    QueryBudgetContext, SearchQuery, SharedWalkResult, WalkOptions, glob_targets_dir,
+    relative_file, relative_path, should_include_hidden, to_posix_path, walk_content_files_sync,
+    walk_files_sync,
 };
+
+/// The default ignored directories that `glob` does not name, or `None` when it names none of
+/// them and the defaults apply.
+fn ignored_dirs_unless_targeted(glob: &str) -> Option<HashSet<String>> {
+    DEFAULT_IGNORE_DIR_LIST
+        .iter()
+        .any(|dir| glob_targets_dir(glob, dir))
+        .then(|| {
+            DEFAULT_IGNORE_DIR_LIST
+                .iter()
+                .filter(|dir| !glob_targets_dir(glob, dir))
+                .map(|dir| (*dir).to_string())
+                .collect()
+        })
+}
 
 pub(crate) async fn run_content_search_in_process(
     query: &SearchQuery,
@@ -15,16 +27,10 @@ pub(crate) async fn run_content_search_in_process(
     base_cwd: &Path,
     budget: &QueryBudgetContext,
 ) -> Result<ContentSearchResult, String> {
-    let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
-    let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
-    let summary = matches!(
-        query.output_mode,
-        OutputMode::Count | OutputMode::FilesWithMatches
-    );
     let root_rel = to_posix_path(&relative_path(base_cwd, search_root));
     let use_fast_prefix =
         root_rel.is_empty() || (!root_rel.starts_with("..") && !Path::new(&root_rel).is_absolute());
-    let filter_spec = Arc::new(CompiledContentFilter::compile(
+    let filter = Arc::new(CompiledContentFilter::compile(
         query,
         use_fast_prefix,
         &root_rel,
@@ -34,337 +40,110 @@ pub(crate) async fn run_content_search_in_process(
         .await
         .map_err(|e| format!("Cannot access path '{}': {e}", search_root.display()))?;
     let is_file_target = stat.is_file();
-    let per_file_cap = if is_file_target {
-        max_results
-    } else {
-        max_results.min(50)
-    };
-    let plan = Arc::new(build_scan_plan(query, per_file_cap)?);
+    let spec = ContentSpec::compile(query, None, is_file_target)?;
 
-    let mut discovery_truncated = false;
-    let mut discovery_budget_exceeded = false;
-    let mut permission_denied_count = 0usize;
-
-    let trigram_gen = current_trigram_gen();
-    let target_files: Vec<(PathBuf, Option<String>, String)> = if is_file_target {
+    let (files, discovery) = if is_file_target {
         let rel = relative_file(base_cwd, search_root);
-        if filter_spec.matches_rel(&rel, true) {
-            vec![(search_root.to_path_buf(), None, rel)]
-        } else {
-            Vec::new()
+        if !filter.matches_rel(&rel, true) {
+            return Ok(ContentSearchResult::default());
         }
+        (ScanFiles::single(search_root, rel), Discovery::default())
     } else {
-        let include_hidden = should_include_hidden(search_root, base_cwd, &[query.glob.as_deref()]);
-        let positive_glob = filter_spec.positive_glob.as_deref();
-        let ignore_dirs: Option<HashSet<String>> = positive_glob.and_then(|pg| {
-            let targeted: Vec<&str> = DEFAULT_IGNORE_DIR_LIST
-                .iter()
-                .copied()
-                .filter(|dir| glob_targets_dir(pg, dir))
-                .collect();
-            if targeted.is_empty() {
-                None
-            } else {
-                let mut set: HashSet<String> = DEFAULT_IGNORE_DIR_LIST
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect();
-                for dir in targeted {
-                    set.remove(dir);
-                }
-                Some(set)
-            }
-        });
         let walk_remaining_ms = budget.effective_walk_timeout_ms();
         if walk_remaining_ms == 0 {
-            return Ok(ContentSearchResult {
-                files: Vec::new(),
-                total_matches: 0,
-                truncated: true,
-                budget_exceeded: true,
-                permission_denied: false,
-            });
+            return Ok(ContentSearchResult::out_of_budget());
         }
-        let has_positive_glob = positive_glob.is_some();
-        let has_narrowing_filter = query.file_type.is_some() || query.glob.is_some();
-        let can_use_index_cache = !has_positive_glob && ignore_dirs.is_none();
-        let root_owned = search_root.to_path_buf();
-        let cwd_owned = base_cwd.to_path_buf();
-        let budget_owned = budget.clone();
-        let gmf = Arc::clone(&filter_spec);
-        let call_stats = crate::utils::telemetry::current_call_stats();
-
-        let walked: SharedWalkResult = tokio::task::spawn_blocking(move || {
-            crate::utils::telemetry::with_sync_call_stats(call_stats, || {
-                let filter = move |rel_posix: &str| gmf.matches_rel(rel_posix, false);
-                if can_use_index_cache {
-                    let mut res = walk_cached_content_files_sync(
-                        &root_owned,
-                        &cwd_owned,
-                        include_hidden,
-                        walk_remaining_ms,
-                        &budget_owned,
-                    );
-                    if !(res.truncated && has_narrowing_filter) {
-                        if !res.files.iter().all(|rel| filter(rel)) {
-                            let filtered: Vec<String> = res
-                                .files
-                                .iter()
-                                .filter(|rel| filter(rel))
-                                .cloned()
-                                .collect();
-                            res.files = Arc::from(filtered);
-                        }
-                        return res;
-                    }
-                }
-                walk_files_sync(
-                    &root_owned,
-                    &WalkOptions {
-                        max_files: 8000,
-                        include_hidden,
-                        ignore_dirs: ignore_dirs.as_ref(),
-                        file_filter: Some(&filter),
-                        file_filter_overrides_ignore: has_positive_glob,
-                        require_git_for_gitignore: true,
-                        timeout_ms: Some(walk_remaining_ms),
-                        max_dirs: Some(budget_owned.walk_max_dirs),
-                        dir_cache: budget_owned.dir_cache.as_deref(),
-                        respect_gitignore: true,
-                        ignore_cache: budget_owned.ignore_cache.as_deref(),
-                        ignore_boundary_root: Some(&cwd_owned),
-                        ..WalkOptions::default()
-                    },
-                )
-                .into()
-            })
-        })
-        .await
-        .map_err(|e| format!("content walk task failed: {e}"))?;
-
-        discovery_truncated = walked.truncated;
-        if walked.timed_out || walked.dirs_truncated {
-            discovery_budget_exceeded = true;
-        }
-        permission_denied_count += walked.permission_denied_count;
-
-        let (indexed_mask, masks) = query_workspace_trigram_masks(
-            search_root,
-            Arc::clone(&walked.files),
-            &[plan.required_trigrams.as_deref()],
-        )
-        .await;
-        scan_targets(
-            &walked.files,
-            &masks,
+        let walked = walk_for_query(
+            query,
+            Arc::clone(&filter),
             search_root,
             base_cwd,
-            use_fast_prefix.then_some(&root_rel),
+            walk_remaining_ms,
+            budget,
         )
-        .into_iter()
-        .map(|target| {
-            let need_index = matches!(indexed_mask.get(target.walk_index), Some(None));
-            (
-                target.path,
-                need_index.then_some(target.relative),
-                target.display,
-            )
+        .await?;
+        let discovery = Discovery::from(&walked);
+        let files = ScanFiles::under(
+            search_root,
+            walked.files,
+            base_cwd,
+            use_fast_prefix.then_some(root_rel.as_str()),
+        );
+        (files, discovery)
+    };
+
+    scan_files(vec![spec], files, &discovery, budget.call_deadline)
+        .await?
+        .pop()
+        .ok_or_else(|| String::from("content query missing result"))
+}
+
+/// Lists the files below `search_root` that satisfy the path filters of `query`.
+async fn walk_for_query(
+    query: &SearchQuery,
+    filter: Arc<CompiledContentFilter>,
+    search_root: &Path,
+    base_cwd: &Path,
+    walk_remaining_ms: u64,
+    budget: &QueryBudgetContext,
+) -> Result<SharedWalkResult, String> {
+    let include_hidden = should_include_hidden(search_root, base_cwd, &[query.glob.as_deref()]);
+    let has_positive_glob = filter.positive_glob.is_some();
+    let ignore_dirs = filter
+        .positive_glob
+        .as_deref()
+        .and_then(ignored_dirs_unless_targeted);
+    let has_narrowing_filter = query.file_type.is_some() || query.glob.is_some();
+    let root_owned = search_root.to_path_buf();
+    let cwd_owned = base_cwd.to_path_buf();
+    let budget_owned = budget.clone();
+    let call_stats = crate::utils::telemetry::current_call_stats();
+
+    tokio::task::spawn_blocking(move || {
+        crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+            let filter = |rel_posix: &str| filter.matches_rel(rel_posix, false);
+            if !has_positive_glob {
+                let mut walked = walk_content_files_sync(
+                    &root_owned,
+                    &cwd_owned,
+                    include_hidden,
+                    walk_remaining_ms,
+                    &budget_owned,
+                );
+                if !(walked.truncated && has_narrowing_filter) {
+                    if !walked.files.iter().all(|rel| filter(rel)) {
+                        walked.files = walked
+                            .files
+                            .iter()
+                            .filter(|rel| filter(rel))
+                            .cloned()
+                            .collect();
+                    }
+                    return walked;
+                }
+            }
+            let walked = walk_files_sync(
+                &root_owned,
+                &WalkOptions {
+                    max_files: 8000,
+                    include_hidden,
+                    ignore_dirs: ignore_dirs.as_ref(),
+                    file_filter: Some(&filter),
+                    file_filter_overrides_ignore: has_positive_glob,
+                    require_git_for_gitignore: true,
+                    timeout_ms: Some(walk_remaining_ms),
+                    max_dirs: Some(budget_owned.walk_max_dirs),
+                    dir_cache: budget_owned.dir_cache.as_deref(),
+                    respect_gitignore: true,
+                    ignore_cache: budget_owned.ignore_cache.as_deref(),
+                    ignore_boundary_root: Some(&cwd_owned),
+                    ..WalkOptions::default()
+                },
+            );
+            walked.record_reuse();
+            walked.into()
         })
-        .collect()
-    };
-
-    let mut files: Vec<FileMatches> = Vec::new();
-    let mut total_matches = 0usize;
-    let mut truncated = false;
-    let mut any_file_truncated = false;
-    let mut scan_timed_out = false;
-    let postings_left = Arc::new(super::AtomicUsize::new(crate::utils::trigram::MAX_POSTINGS));
-    let mut newly_indexed_all: NewlyIndexedTrigrams = Vec::new();
-
-    let chunks = scan_batches(target_files, 64);
-    let total_chunks = chunks.len();
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get().clamp(2, 8))
-        .min(total_chunks.max(1));
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let call_deadline = budget.call_deadline;
-
-    let mut join_set: JoinSet<ChunkTaskOutput> = JoinSet::new();
-    let mut chunks_iter = chunks.enumerate();
-    let mut ready_chunks: BTreeMap<usize, (bool, ChunkScanResults)> = BTreeMap::new();
-    let mut next_chunk_idx = 0usize;
-
-    let spawn_chunk = |js: &mut JoinSet<ChunkTaskOutput>,
-                       idx: usize,
-                       batch: Vec<(PathBuf, Option<String>, String)>| {
-        let plan_clone = Arc::clone(&plan);
-        let remaining = Arc::clone(&postings_left);
-        let stop_clone = Arc::clone(&stop_flag);
-        js.spawn_blocking(move || {
-            let mut timed_out = false;
-            let mut results = Vec::with_capacity(batch.len());
-            let mut chunk_trigrams: NewlyIndexedTrigrams = Vec::new();
-            for (abs, rel_for_trigram, rel) in batch {
-                if stop_clone.load(Ordering::Relaxed) {
-                    break;
-                }
-                if Instant::now() >= call_deadline {
-                    timed_out = true;
-                    break;
-                }
-                results.push(scan_single_file(
-                    &abs,
-                    rel,
-                    &plan_clone,
-                    rel_for_trigram,
-                    &remaining,
-                    &mut chunk_trigrams,
-                ));
-            }
-            (idx, timed_out, results, chunk_trigrams)
-        });
-    };
-
-    let mut cap_reached = false;
-    let mut chunk_timed_out = false;
-    let mut dispatch_timed_out = false;
-
-    while !dispatch_timed_out && join_set.len() + ready_chunks.len() < workers {
-        let Some((idx, batch)) = chunks_iter.next() else {
-            break;
-        };
-        if Instant::now() >= call_deadline {
-            dispatch_timed_out = true;
-            stop_flag.store(true, Ordering::Relaxed);
-            break;
-        }
-        spawn_chunk(&mut join_set, idx, batch);
-    }
-
-    let tokio_deadline = tokio::time::Instant::from_std(call_deadline);
-    'collect: while !join_set.is_empty() {
-        let joined = match tokio::time::timeout_at(tokio_deadline, join_set.join_next()).await {
-            Ok(Some(res)) => res,
-            Ok(None) => break,
-            Err(_) => {
-                dispatch_timed_out = true;
-                stop_flag.store(true, Ordering::Relaxed);
-                join_set.abort_all();
-                break;
-            }
-        };
-        let (chunk_idx, this_chunk_timed_out, batch_results, chunk_trigrams) = match joined {
-            Ok(value) => value,
-            Err(e) => {
-                stop_flag.store(true, Ordering::Relaxed);
-                return Err(format!("content scan batch failed: {e}"));
-            }
-        };
-        newly_indexed_all.extend(chunk_trigrams);
-        ready_chunks.insert(chunk_idx, (this_chunk_timed_out, batch_results));
-
-        while let Some((timed_out, batch_results)) = ready_chunks.remove(&next_chunk_idx) {
-            next_chunk_idx += 1;
-            for res in batch_results {
-                let item = match res {
-                    Ok(Some(v)) => v,
-                    Ok(None) => continue,
-                    Err(is_perm) => {
-                        if is_perm {
-                            permission_denied_count += 1;
-                        }
-                        continue;
-                    }
-                };
-                if summary {
-                    if files.len() == max_results {
-                        cap_reached = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    files.push(FileMatches {
-                        file: item.rel_file,
-                        lines: Vec::new(),
-                        count: Some(item.count),
-                        encoding: if item.encoding == TextFileEncoding::Gb18030 {
-                            Some(item.encoding)
-                        } else {
-                            None
-                        },
-                    });
-                    continue;
-                }
-                if item.file_truncated {
-                    any_file_truncated = true;
-                }
-                if total_matches + item.matched_lines.len() > max_results {
-                    let remaining = max_results.saturating_sub(total_matches);
-                    if remaining > 0 {
-                        let kept = item.matched_lines.get(..remaining).unwrap_or(&[]);
-                        files.push(build_file_matches(
-                            item.rel_file,
-                            &item.lines,
-                            kept,
-                            context_lines,
-                            item.encoding,
-                        ));
-                        total_matches += kept.len();
-                    }
-                    cap_reached = true;
-                    stop_flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                total_matches += item.matched_lines.len();
-                files.push(build_file_matches(
-                    item.rel_file,
-                    &item.lines,
-                    &item.matched_lines,
-                    context_lines,
-                    item.encoding,
-                ));
-            }
-            if cap_reached {
-                join_set.abort_all();
-                break 'collect;
-            }
-            if timed_out {
-                chunk_timed_out = true;
-                stop_flag.store(true, Ordering::Relaxed);
-                join_set.abort_all();
-                break 'collect;
-            }
-        }
-
-        while !dispatch_timed_out && join_set.len() + ready_chunks.len() < workers {
-            let Some((idx, batch)) = chunks_iter.next() else {
-                break;
-            };
-            if Instant::now() >= call_deadline {
-                dispatch_timed_out = true;
-                stop_flag.store(true, Ordering::Relaxed);
-                break;
-            }
-            spawn_chunk(&mut join_set, idx, batch);
-        }
-    }
-
-    if !newly_indexed_all.is_empty() && !is_file_target {
-        record_workspace_trigrams(search_root, trigram_gen, newly_indexed_all, call_deadline).await;
-    }
-
-    if cap_reached {
-        truncated = true;
-    } else if chunk_timed_out || dispatch_timed_out {
-        scan_timed_out = true;
-        truncated = true;
-    }
-
-    Ok(ContentSearchResult {
-        files,
-        total_matches,
-        truncated: truncated || any_file_truncated || discovery_truncated,
-        budget_exceeded: discovery_budget_exceeded || scan_timed_out,
-        permission_denied: permission_denied_count > 0,
     })
+    .await
+    .map_err(|e| format!("content walk task failed: {e}"))
 }
