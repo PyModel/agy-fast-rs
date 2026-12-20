@@ -1,9 +1,11 @@
 use super::analyze_helpers::{
     evaluate_benchmark_diagnostics, format_commas_u64, format_diagnostics_markdown, pct,
 };
-use super::types::{
-    BenchmarkMetrics, CacheMissAttribution, CompareLabels, UsageSplitMetrics, u64_to_f64,
+use super::cache_misses::{
+    MISSES_LABEL, OWN_MISSES_LABEL, format_cache_miss_rows, has_switch_misses,
+    misses_per_100_turns, own_misses_per_100_turns,
 };
+use super::types::{BenchmarkMetrics, CompareLabels, UsageSplitMetrics, u64_to_f64};
 
 fn format_run_checks_hygiene_cell(m: &BenchmarkMetrics) -> String {
     let rc = tool_cnt(m, "run_checks");
@@ -38,44 +40,6 @@ fn format_logical_ops_cell(m: &BenchmarkMetrics) -> String {
     } else {
         m.total_logical_ops.to_string()
     }
-}
-
-fn format_cache_miss_rows(a: &CacheMissAttribution) -> Vec<String> {
-    let mut rows = Vec::new();
-    if a.total > 0 || a.compaction_resets > 0 || a.context_dilution_turns > 0 {
-        let mut extras = Vec::new();
-        if a.model_switch > 0 {
-            extras.push(format!("model:{}", a.model_switch));
-        }
-        if a.compaction_resets > 0 {
-            extras.push(format!("compact:{}", a.compaction_resets));
-        }
-        if a.context_dilution_turns > 0 {
-            extras.push(format!("dilute:{}", a.context_dilution_turns));
-        }
-        let extra_suffix = if extras.is_empty() {
-            String::new()
-        } else {
-            format!("; {}", extras.join(", "))
-        };
-        rows.push(format!(
-            "| Prompt Cache misses (active>=60s / idle>=60s / plan / err / async<60s / fast-other) | {} ({} / {} / {} / {} / {} / {}{extra_suffix}) |",
-            a.total,
-            a.active_slow_gap,
-            a.idle_or_wait_gap,
-            a.plan_mode_switch,
-            a.error_retry,
-            a.async_wakeup_fast,
-            a.fast_replica_or_prefix_miss,
-        ));
-    }
-    if a.sustained_collapse_runs > 0 {
-        rows.push(format!(
-            "| Sustained cache collapse (>=3 consecutive misses) | {} runs ({} turns, max streak: {}) |",
-            a.sustained_collapse_runs, a.sustained_collapse_turns, a.max_consecutive_misses
-        ));
-    }
-    rows
 }
 
 pub(super) fn format_delta(before: f64, after: f64) -> String {
@@ -571,10 +535,19 @@ pub fn format_compare_markdown(
         ));
     }
     if before.cache_miss_attribution.total > 0 || after.cache_miss_attribution.total > 0 {
-        rows.push(cmp_u64_row(
-            "Prompt Cache misses (non-compact)",
-            before.cache_miss_attribution.total,
-            after.cache_miss_attribution.total,
+        rows.push(cmp_f64_row(
+            MISSES_LABEL,
+            misses_per_100_turns(before),
+            misses_per_100_turns(after),
+            2,
+        ));
+    }
+    if has_switch_misses(before) || has_switch_misses(after) {
+        rows.push(cmp_f64_row(
+            OWN_MISSES_LABEL,
+            own_misses_per_100_turns(before),
+            own_misses_per_100_turns(after),
+            2,
         ));
     }
     if before.cache_miss_attribution.sustained_collapse_runs > 0
@@ -809,15 +782,25 @@ pub fn format_usage_split_markdown(split: &UsageSplitMetrics) -> String {
         ));
     }
     if overall.cache_miss_attribution.total > 0 {
-        lines.push(format!(
-            "| Prompt Cache misses (non-compact) | {} | {} | {} | {} |",
-            overall.cache_miss_attribution.total,
-            wo.cache_miss_attribution.total,
-            wf.cache_miss_attribution.total,
-            top_delta(
-                u64_to_f64(wo.cache_miss_attribution.total),
-                u64_to_f64(wf.cache_miss_attribution.total)
-            )
+        lines.push(split_f64_row(
+            MISSES_LABEL,
+            overall,
+            wo,
+            wf,
+            2,
+            true,
+            misses_per_100_turns,
+        ));
+    }
+    if has_switch_misses(overall) {
+        lines.push(split_f64_row(
+            OWN_MISSES_LABEL,
+            overall,
+            wo,
+            wf,
+            2,
+            true,
+            own_misses_per_100_turns,
         ));
     }
     if overall.cache_miss_attribution.sustained_collapse_runs > 0 {

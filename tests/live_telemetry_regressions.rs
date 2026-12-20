@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use agy_fast::phase2::benchmark::{
     AnalyzeOptions, LoadedSession, analyze_paths_by_usage, analyze_transcript_sessions,
-    collect_transcript_files, filter_steps_by_time, parse_transcript_jsonl,
+    collect_transcript_files, filter_steps_by_time, format_usage_split_markdown,
+    parse_transcript_jsonl,
 };
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
@@ -684,5 +685,77 @@ fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult 
     let text = run(json!(["cat log", "true"]))?;
     assert!(text.contains("40 passed"), "{text}");
     assert!(!text.contains("suite::case"), "{text}");
+    Ok(())
+}
+
+/// A session of model turns 10 s apart. The first `misses` follow-up turns read nothing from the
+/// prompt cache. When `model` is not `"base"`, the next turn switches to it and misses as well.
+fn session_with_misses(turns: usize, misses: usize, tool: &str, model: &str) -> String {
+    (0..turns)
+        .map(|turn| {
+            let uncached = (1..=misses).contains(&turn) || (turn == misses + 1 && model != "base");
+            let (input, cached) = if uncached {
+                (50_000, 0)
+            } else {
+                (1_000, 49_000)
+            };
+            json!({
+                "step_index": turn,
+                "type": "PLANNER_RESPONSE",
+                "created_at": format!("2026-12-20T01:{:02}:{:02}.000Z", turn / 6, turn % 6 * 10),
+                "model": if turn <= misses { "base" } else { model },
+                "input_tokens": input,
+                "cache_read_tokens": cached,
+                "output_tokens": 10,
+                "tool_calls": [{"id": format!("c{turn}"), "name": tool, "args": {}}],
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect()
+}
+
+#[test]
+fn d13_usage_split_compares_cache_misses_by_rate() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let with = tmp.path().join("with.jsonl");
+    let without = tmp.path().join("without.jsonl");
+    let fast_tool = "mcp_agy-fast_fast_batch_search";
+    fs::write(&with, session_with_misses(200, 4, fast_tool, "base"))?;
+    fs::write(&without, session_with_misses(50, 1, "view_file", "base"))?;
+    let split = || -> Result<String, String> {
+        let paths = [&with, &without].map(|p| p.to_string_lossy().into_owned());
+        analyze_paths_by_usage(&paths, &mut AnalyzeOptions::default())
+            .map(|split| format_usage_split_markdown(&split))
+    };
+    let row = |table: &str, label: &str| -> Option<String> {
+        table
+            .lines()
+            .find(|line| line.contains(label))
+            .map(ToString::to_string)
+    };
+
+    let equal_rates = split()?;
+    assert_eq!(
+        row(&equal_rates, "Prompt Cache misses").as_deref(),
+        Some("| Prompt Cache misses / 100 turns (non-compact) | 2.00 | 2.00 | 2.00 | +0.0% |"),
+        "{equal_rates}"
+    );
+    assert_eq!(row(&equal_rates, "without plan and model switches"), None);
+
+    fs::write(&with, session_with_misses(200, 4, fast_tool, "other"))?;
+    let switched = split()?;
+    assert_eq!(
+        row(&switched, "Prompt Cache misses").as_deref(),
+        Some("| Prompt Cache misses / 100 turns (non-compact) | 2.40 | 2.00 | 2.50 | +25.0% |"),
+        "{switched}"
+    );
+    assert_eq!(
+        row(&switched, "without plan and model switches").as_deref(),
+        Some(
+            "| Cache misses / 100 turns without plan and model switches | 2.00 | 2.00 | 2.00 | +0.0% |"
+        ),
+        "{switched}"
+    );
     Ok(())
 }

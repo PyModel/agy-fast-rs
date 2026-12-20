@@ -25,6 +25,7 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D10` The session-start snapshot cuts its layout in the middle and lists the first ten make targets, so the test target is often missing.
 - [x] `D11` The live routing eval reads no tool call from agy 1.6, so it fails every run.
 - [x] `D12` `batch_search` drops whole matches, files and enclosing blocks from a broad answer, although their line numbers would fit. The 8,800-byte cap also leaves part of the host limit unused.
+- [x] `D13` The usage split compares the number of prompt-cache misses of two groups with different numbers of turns, so it reports +230% misses.
 
 ## Targets
 
