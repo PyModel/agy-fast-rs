@@ -25,12 +25,12 @@ pub use ps_parse::{
     merge_windows_powershell_flags, needs_powershell_on_windows,
     unwrap_trivial_windows_powershell_command,
 };
+#[cfg(windows)]
+pub(crate) use runtime::run_windows_shell_command;
 pub use runtime::{
     resolve_explicit_windows_powershell_exec_path, resolve_windows_powershell,
     run_windows_multiline_cmd_batch,
 };
-#[cfg(windows)]
-pub(crate) use runtime::{run_powershell_script, run_windows_shell_command};
 
 /// Hint emitted when a command times out and looks like a watch/dev-server process.
 pub const WATCH_MODE_TIMEOUT_HINT: &str =

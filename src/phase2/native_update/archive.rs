@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use super::{
     EnvMap, MAX_NATIVE_ARCHIVE_ENTRIES, MAX_NATIVE_EXTRACTED_BYTES, exec_binary_with_timeout,

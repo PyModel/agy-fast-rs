@@ -1,7 +1,13 @@
 use std::cmp::Ordering;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
@@ -26,6 +32,8 @@ use super::state::{
     read_installed_version, read_json_object, read_update_state, resolve_node_command_for_plugin,
     resolve_updater_settings, write_text_atomically, write_update_state,
 };
+#[cfg(not(unix))]
+use super::types::LOCK_STALE_MS;
 use super::types::{
     AutoUpdateMode, ChecksumsAssetResult, EnvMap, InstallKind, NATIVE_RELEASES_URL,
     ResolvedUpdaterSettings, UpdateChannel, UpdateRunOptions, UpdateRunResult, UpdateRunStatus,

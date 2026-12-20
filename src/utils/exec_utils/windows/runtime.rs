@@ -15,17 +15,13 @@ use crate::utils::exec_utils::{ExecOptions, ExecResult};
 
 use super::cmd_batch::build_windows_cmd_batch_script;
 #[cfg(windows)]
-use super::ps_format::{
-    build_powershell_utf8_command, encode_powershell_command, format_powershell_command,
-    wrap_multiline_powershell_fail_fast,
-};
+use super::ps_format::{build_powershell_utf8_command, encode_powershell_command};
 use super::ps_parse::has_ascii_ext;
 #[cfg(windows)]
-use super::ps_parse::merge_windows_powershell_flags;
+use super::ps_parse::{is_execution_policy_flag, merge_windows_powershell_flags};
 #[cfg(windows)]
 use super::{
-    MAX_PS_ENCODED_COMMAND_CHARS, PS_UTF8_PREFIX, WindowsShellRoute,
-    plan_windows_shell_route_with_options,
+    MAX_PS_ENCODED_COMMAND_CHARS, WindowsShellRoute, plan_windows_shell_route_with_options,
 };
 use super::{WindowsCommandResolutionOptions, WindowsPowerShellBin};
 
