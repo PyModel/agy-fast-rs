@@ -133,11 +133,50 @@ fn pick_str_field(payload: &Value, primary: &str, alias: &str) -> Option<String>
 /// Run the `SessionStart` hook, printing a single JSON line to stdout and failing
 /// open with `{}` on any missing/invalid input or internal error.
 pub async fn run_session_start() -> u8 {
+    let started = std::time::Instant::now();
     let payload = read_stdin_payload_with_timeout(DEFAULT_STDIN_TIMEOUT_MS).await;
-    run_session_start_with_payload(payload.as_ref()).await
+    run_session_start_with_payload(payload.as_ref(), started).await
 }
 
-async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
+fn emit_session_start_telemetry(
+    workspace_dir: &std::path::Path,
+    started: std::time::Instant,
+    emitted_bytes: usize,
+    truncated: bool,
+) {
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return;
+    }
+    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+        return;
+    };
+    let stats = crate::utils::telemetry::CallStats::default();
+    if truncated {
+        stats
+            .wire_clamped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let emitted = u64::try_from(emitted_bytes).unwrap_or(u64::MAX);
+    let ev = crate::utils::telemetry::build_event(
+        crate::utils::telemetry::TelemetrySurface::Hook,
+        "session_start",
+        workspace_dir,
+        total_us,
+        1,
+        0,
+        emitted,
+        "",
+        false,
+        &stats,
+    );
+    crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
+async fn run_session_start_with_payload(
+    payload_opt: Option<&Value>,
+    started: std::time::Instant,
+) -> u8 {
     let Some(payload) = payload_opt else {
         write_payload("{}\n");
         return 0;
@@ -321,9 +360,15 @@ async fn run_session_start_with_payload(payload_opt: Option<&Value>) -> u8 {
             }
         ]
     });
-    match serde_json::to_string(&response) {
-        Ok(serialized) => write_payload(&format!("{serialized}\n")),
-        Err(_) => write_payload("{}\n"),
-    }
+    let serialized_len = if let Ok(serialized) = serde_json::to_string(&response) {
+        let line = format!("{serialized}\n");
+        write_payload(&line);
+        line.len()
+    } else {
+        write_payload("{}\n");
+        3
+    };
+    let truncated = message_text.contains("[truncated:") || message_text.contains("[git capped]");
+    emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated);
     0
 }

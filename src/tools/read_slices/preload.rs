@@ -211,15 +211,19 @@ fn cached_outline(path: &Path) -> Result<Option<PreloadedFile>, (String, bool)> 
     if !meta.is_file() {
         return Err((format!("Not a regular file: {}", path.display()), false));
     }
-    Ok(
-        get_cached_outline(path, fingerprint_from_meta(&meta)).map(|cached| {
-            PreloadedFile::CachedOutline {
-                line_count: cached.line_count,
-                encoding: cached.encoding,
-                symbols: cached.symbols,
-            }
-        }),
-    )
+    let hit = get_cached_outline(path, fingerprint_from_meta(&meta)).map(|cached| {
+        crate::utils::telemetry::record_raw_bytes(meta.len());
+        PreloadedFile::CachedOutline {
+            line_count: cached.line_count,
+            encoding: cached.encoding,
+            symbols: cached.symbols,
+        }
+    });
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::Skeleton,
+        hit.is_some(),
+    );
+    Ok(hit)
 }
 
 fn cached_skeleton(path: &Path, rel_path: &str) -> Result<Option<PreloadedFile>, (String, bool)> {
@@ -227,10 +231,15 @@ fn cached_skeleton(path: &Path, rel_path: &str) -> Result<Option<PreloadedFile>,
     if !meta.is_file() {
         return Err((format!("Not a regular file: {}", path.display()), false));
     }
-    Ok(
-        get_cached_skeleton(path, fingerprint_from_meta(&meta), rel_path)
-            .map(PreloadedFile::CachedSkeleton),
-    )
+    let hit = get_cached_skeleton(path, fingerprint_from_meta(&meta), rel_path).map(|cached| {
+        crate::utils::telemetry::record_raw_bytes(meta.len());
+        PreloadedFile::CachedSkeleton(cached)
+    });
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::Skeleton,
+        hit.is_some(),
+    );
+    Ok(hit)
 }
 
 fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String, bool)> {
@@ -245,6 +254,7 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
         stop_after,
         plan.needs_revision,
     )?;
+    crate::utils::telemetry::record_raw_bytes(u64::try_from(loaded.raw_bytes).unwrap_or(u64::MAX));
     let symbols = if plan.needs_symbols {
         let abs_str = plan.abs_path.to_string_lossy();
         let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
@@ -328,12 +338,15 @@ pub(super) fn preload_unique_files(
     let next_idx = AtomicUsize::new(0);
     let mut results: Vec<PreloadSlot> = (0..plans.len()).map(|_| None).collect();
 
+    let call_stats = crate::utils::telemetry::current_call_stats();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let plans_ref = &plans;
             let cursor = &next_idx;
+            let worker_stats = call_stats.clone();
             handles.push(scope.spawn(move || {
+                let _guard = worker_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
                 let mut local = Vec::new();
                 loop {
                     let idx = cursor.fetch_add(1, Ordering::AcqRel);

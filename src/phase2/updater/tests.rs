@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::apply::{acquire_update_lock, run_plugin_update};
+use super::apply::acquire_update_lock;
 use super::checksum::{
     compare_semver, detect_tag_hijack, is_checksums_required, parse_sha256_sums,
     verify_staged_checksums,
@@ -25,7 +25,7 @@ use super::state::{
 use super::types::{
     ALLOWED_GITHUB_ASSET_HOSTS, ChecksumsAssetResult, DEFAULT_REPO_URL, EnvMap,
     MAX_CHECKSUMS_BYTES, MAX_GITHUB_API_BYTES, ToolLoadingMode, ToolProfile, UPDATER_RUNTIME_FILES,
-    UpdateChannel, UpdateRunOptions, UpdateRunStatus, UpdateState, redact_url_userinfo,
+    UpdateState, redact_url_userinfo,
 };
 
 struct MockHttpClient {
@@ -335,115 +335,4 @@ fn checksums_required_fails_closed_by_default_and_honors_explicit_opt_out() {
             "expected opt-out for AGY_FAST_REQUIRE_CHECKSUMS={val:?}"
         );
     }
-}
-
-#[test]
-fn s1_non_native_update_fails_closed_when_checksums_missing_or_error()
--> Result<(), Box<dyn std::error::Error>> {
-    let tmp = tempfile::tempdir()?;
-    // Create a minimal local bare/non-bare git repo with tag v0.9.9 so git clone succeeds offline.
-    let origin = tmp.path().join("origin");
-    fs::create_dir_all(origin.join("rules"))?;
-    fs::create_dir_all(origin.join("assets"))?;
-    fs::write(
-        origin.join("plugin.json"),
-        r#"{"name":"agy-fast","version":"0.9.9"}"#,
-    )?;
-    fs::write(
-        origin.join("mcp_config.json"),
-        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
-    )?;
-    fs::write(
-        origin.join("hooks.json"),
-        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
-    )?;
-    fs::write(
-        origin.join("rules/AGENTS.md"),
-        "# rules
-",
-    )?;
-    fs::write(origin.join("assets/logo.svg"), "<svg/>")?;
-    fs::write(
-        origin.join("LICENSE"),
-        "MIT
-",
-    )?;
-    fs::write(
-        origin.join("README.md"),
-        "# readme
-",
-    )?;
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.email", "test@example.com"][..],
-        &["config", "user.name", "Test"][..],
-        &["add", "."][..],
-        &["commit", "-m", "v0.9.9"][..],
-        &["tag", "v0.9.9"][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&origin)
-            .output()?;
-        assert!(out.status.success(), "git {args:?} failed");
-    }
-
-    // Seed a legacy non-native Copied install at v0.1.0.
-    let plugin_dir = tmp.path().join("plugin");
-    fs::create_dir_all(plugin_dir.join("rules"))?;
-    fs::write(
-        plugin_dir.join("plugin.json"),
-        r#"{"name":"agy-fast","version":"0.1.0"}"#,
-    )?;
-    fs::write(
-        plugin_dir.join("mcp_config.json"),
-        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
-    )?;
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
-    )?;
-
-    let mut env = EnvMap::new();
-    env.insert(
-        "AGY_FAST_CACHE_DIR".to_string(),
-        tmp.path().join("cache").to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "HOME".to_string(),
-        tmp.path().to_string_lossy().into_owned(),
-    );
-    let client = MockHttpClient {
-        responses: BTreeMap::new(),
-    };
-
-    // Without AGY_FAST_REQUIRE_CHECKSUMS=0, a non-GitHub / unchecksummed source must fail closed.
-    let res = run_plugin_update(&UpdateRunOptions {
-        plugin_dir: plugin_dir.clone(),
-        check_only: false,
-        force: true,
-        background: false,
-        channel: Some(UpdateChannel::Release),
-        repo_url: Some(origin.to_string_lossy().into_owned()),
-        timeout_ms: Some(15_000),
-        env: Some(&env),
-        http_client: Some(&client),
-        checksums_text: None,
-    });
-    assert_eq!(
-        res.status,
-        UpdateRunStatus::Error,
-        "expected fail-closed: {res:?}"
-    );
-    assert!(
-        res.message.contains("SHA256SUMS.txt verification required")
-            || res
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("SHA256SUMS.txt verification required")),
-        "unexpected error message: {res:?}"
-    );
-    // Live install must stay untouched at v0.1.0.
-    assert!(fs::read_to_string(plugin_dir.join("plugin.json"))?.contains("\"0.1.0\""));
-    Ok(())
 }

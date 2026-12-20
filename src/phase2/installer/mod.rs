@@ -102,6 +102,7 @@ pub const CONFIG_PREFERENCE_KEYS: &[&str] = &[
     "nodePath",
     "spill",
     "swarmRules",
+    "telemetry",
 ];
 
 pub const KNOWN_COMMANDS: &[&str] = &[

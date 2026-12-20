@@ -138,6 +138,7 @@ pub fn format_corrupted_array_error(
     items: &[CorruptedItem<'_>],
     fallback_advice: &str,
 ) -> String {
+    crate::utils::telemetry::record_corrupted_args();
     let mut lines = Vec::with_capacity(items.len().min(8) + 4);
     lines.push(format!(
         "{header}: nested argument serialization corruption detected in call_mcp_tool."

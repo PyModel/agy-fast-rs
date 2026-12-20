@@ -5,45 +5,19 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, home_dir, random_hex_bytes, read_regular_file_nofollow_bounded,
     resolve_path, verify_real_dir_owned,
 };
+use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{slice_utf8_bytes, utf16_len};
 
-static SPILL_SECRET_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?-u:\b)(?:",
-        r"gh[pousr]_[A-Za-z0-9]{20,}",
-        r"|github_pat_[A-Za-z0-9_]{20,}",
-        r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}",
-        r"|AKIA[0-9A-Z]{16}",
-        r"|xox[baprs]-[A-Za-z0-9-]{10,}",
-        r")(?-u:\b)",
-    ))
-    .ok()
-});
-
-static SPILL_BEARER_SECRET_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}").ok());
-
 fn scrub_spill_secrets(raw: &str) -> Cow<'_, str> {
-    let after_tokens = SPILL_SECRET_TOKEN_RE
-        .as_ref()
-        .map_or(Cow::Borrowed(raw), |re| re.replace_all(raw, "[REDACTED]"));
-    match SPILL_BEARER_SECRET_RE.as_ref() {
-        Some(re) => match re.replace_all(&after_tokens, "${1}[REDACTED]") {
-            Cow::Borrowed(_) => after_tokens,
-            Cow::Owned(owned) => Cow::Owned(owned),
-        },
-        None => after_tokens,
-    }
+    scrub_secrets(raw)
 }
 
 pub const SPILL_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -632,7 +606,8 @@ pub(crate) async fn reserve_and_commit_spill_async(
     available_body_bytes: usize,
     min_body: Option<usize>,
 ) -> Option<(usize, usize, String)> {
-    tokio::task::spawn_blocking(move || {
+    let raw_len = u64::try_from(raw_content.len()).unwrap_or(u64::MAX);
+    let committed = tokio::task::spawn_blocking(move || {
         let mut reservation = reserve_spill(&ReserveSpillOptions {
             tool,
             raw_content: &raw_content,
@@ -651,5 +626,11 @@ pub(crate) async fn reserve_and_commit_spill_async(
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if committed.is_some() {
+        crate::utils::telemetry::record_raw_bytes(raw_len);
+        crate::utils::telemetry::record_spilled_bytes(raw_len);
+        crate::utils::telemetry::record_wire_clamped();
+    }
+    committed
 }

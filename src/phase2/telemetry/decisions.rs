@@ -1,0 +1,178 @@
+//! Closed-loop decision engine converting local telemetry aggregates into concrete,
+//! evidence-backed tuning and debugging recommendations.
+
+use crate::phase2::benchmark::suggest::TuningRecommendation;
+
+use super::TelemetrySummary;
+
+/// Evaluate a [`TelemetrySummary`] and emit deterministic, actionable recommendations.
+#[must_use]
+pub fn evaluate_telemetry_decisions(
+    summary: &TelemetrySummary,
+    spill_enabled: Option<bool>,
+    target_flag: &str,
+) -> Vec<TuningRecommendation> {
+    if summary.calls == 0 {
+        return Vec::new();
+    }
+    let mut recs = Vec::new();
+
+    let corrupted_count = summary
+        .error_counts
+        .get("corrupted_host_args")
+        .copied()
+        .unwrap_or(0);
+    if corrupted_count >= 2 {
+        recs.push(TuningRecommendation {
+            id: "telemetry-corrupted-host-args".to_owned(),
+            severity: "warn".to_owned(),
+            evidence: format!(
+                "Telemetry recorded {corrupted_count} nested-argument corruption errors from the MCP host."
+            ),
+            command: format!("agy-fast config --edits-format string{target_flag}"),
+            rationale: "Switch apply_edits to string-mode JSON encoding so untyped MCP host calls stop collapsing nested arrays/objects.".to_owned(),
+        });
+    }
+
+    if summary.wire_clamped_total >= 3 && spill_enabled == Some(false) {
+        recs.push(TuningRecommendation {
+            id: "telemetry-wire-clamp-no-spill".to_owned(),
+            severity: "warn".to_owned(),
+            evidence: format!(
+                "{} tool responses hit the 8.8 KB inline cap while spill cache is disabled.",
+                summary.wire_clamped_total
+            ),
+            command: format!("agy-fast config --spill on{target_flag}"),
+            rationale: "Enable private spill cache so truncated responses remain inspectable via ranged read_file instead of repeating wide searches.".to_owned(),
+        });
+    }
+
+    if let Some(bs) = summary.by_tool.iter().find(|t| t.tool == "batch_search")
+        && bs.calls >= 5
+        && bs.avg_batch_size < 1.5
+    {
+        recs.push(TuningRecommendation {
+            id: "telemetry-low-batch-search".to_owned(),
+            severity: "info".to_owned(),
+            evidence: format!(
+                "batch_search averaged {:.2} queries/call across {} calls (saving only {} round-trips).",
+                bs.avg_batch_size, bs.calls, bs.round_trips_saved
+            ),
+            command: format!("agy-fast config --rules-profile default{target_flag}"),
+            rationale: "Pack >=2 searches per batch_search call to avoid paying serial cloud-review latency on single-query lookups.".to_owned(),
+        });
+    }
+
+    if let Some(rc) = summary.by_tool.iter().find(|t| t.tool == "run_checks")
+        && rc.calls >= 4
+        && rc.avg_batch_size < 1.5
+    {
+        recs.push(TuningRecommendation {
+            id: "telemetry-low-batch-checks".to_owned(),
+            severity: "info".to_owned(),
+            evidence: format!(
+                "run_checks averaged {:.2} commands/call across {} calls.",
+                rc.avg_batch_size, rc.calls
+            ),
+            command: "agy-fast telemetry summary --tool run_checks".to_owned(),
+            rationale: "Batch >=2 independent checks per run_checks call (or use built-in run_command for single quick commands).".to_owned(),
+        });
+    }
+
+    if let Some(ae) = summary.by_tool.iter().find(|t| t.tool == "apply_edits") {
+        let hunk_errs = summary
+            .error_counts
+            .get("hunk_miss")
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                summary
+                    .error_counts
+                    .get("rev_mismatch")
+                    .copied()
+                    .unwrap_or(0),
+            );
+        if ae.calls >= 4 && hunk_errs.saturating_mul(4) >= ae.calls {
+            recs.push(TuningRecommendation {
+                id: "telemetry-apply-edits-miss-rate".to_owned(),
+                severity: "warn".to_owned(),
+                evidence: format!(
+                    "apply_edits had {hunk_errs} hunk_miss/rev_mismatch failures across {} calls.",
+                    ae.calls
+                ),
+                command: "agy-fast telemetry errors --tool apply_edits".to_owned(),
+                rationale: "Read fresh slices before editing and omit startLine/endLine on unique target blocks to eliminate stale-offset retries.".to_owned(),
+            });
+        }
+        if ae.rollback_count >= 2 {
+            recs.push(TuningRecommendation {
+                id: "telemetry-frequent-rollbacks".to_owned(),
+                severity: "warn".to_owned(),
+                evidence: format!(
+                    "apply_edits triggered {} verify-failure rollbacks.",
+                    ae.rollback_count
+                ),
+                command: "agy-fast telemetry errors --tool apply_edits".to_owned(),
+                rationale: "Inspect failing verify commands and isolate flaky checks before enabling rollbackOnVerifyFail.".to_owned(),
+            });
+        }
+    }
+
+    let timeout_count = summary.error_counts.get("timeout").copied().unwrap_or(0);
+    if timeout_count >= 2 {
+        recs.push(TuningRecommendation {
+            id: "telemetry-timeout-spike".to_owned(),
+            severity: "warn".to_owned(),
+            evidence: format!(
+                "Telemetry recorded {timeout_count} timeout failures across recent invocations."
+            ),
+            command: "agy-fast telemetry slow".to_owned(),
+            rationale: "Narrow wide search paths/globs or defer >45s suites out of inline run_checks calls.".to_owned(),
+        });
+    }
+
+    let total_cache_ops = summary
+        .cache_hits_total
+        .saturating_add(summary.cache_misses_total);
+    if total_cache_ops >= 10
+        && let Some(hit_rate) = summary.cache_hit_rate
+        && hit_rate < 0.35
+    {
+        recs.push(TuningRecommendation {
+            id: "telemetry-low-cache-hit-rate".to_owned(),
+            severity: "info".to_owned(),
+            evidence: format!(
+                "Workspace/skeleton cache hit rate is {:.1}% ({} hits / {} lookups).",
+                hit_rate * 100.0,
+                summary.cache_hits_total,
+                total_cache_ops
+            ),
+            command: "agy-fast telemetry slow".to_owned(),
+            rationale: "Prefer long-lived MCP tool calls over cold --cli invocations and check for noisy build dirs missing from .gitignore.".to_owned(),
+        });
+    }
+
+    for tool_stats in &summary.by_tool {
+        if tool_stats.tool != "run_checks" && tool_stats.calls >= 5 && tool_stats.p95_us >= 500_000
+        {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "display-only p95 microsecond to millisecond conversion"
+            )]
+            let p95_ms = (tool_stats.p95_us as f64) / 1000.0;
+            recs.push(TuningRecommendation {
+                id: format!("telemetry-slow-{}", tool_stats.tool),
+                severity: "info".to_owned(),
+                evidence: format!(
+                    "{} p95 latency reached {p95_ms:.1} ms across {} calls.",
+                    tool_stats.tool,
+                    tool_stats.calls
+                ),
+                command: format!("agy-fast telemetry slow --tool {}", tool_stats.tool),
+                rationale: "Inspect slow workspace patterns, narrow target paths, or trim large generated directories from search walks.".to_owned(),
+            });
+        }
+    }
+
+    recs
+}

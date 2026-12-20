@@ -1,0 +1,408 @@
+//! Local telemetry aggregation, closed-loop decision engine, and `agy-fast telemetry` CLI.
+
+pub mod cli;
+pub mod decisions;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::utils::telemetry::{
+    ReadEventsResult, TelemetryEvent, TelemetrySurface, dropped_event_count,
+};
+
+pub use cli::run_telemetry_cli;
+pub use decisions::evaluate_telemetry_decisions;
+
+/// Filter criteria for aggregating or exporting local telemetry events.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryFilter {
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    pub tool: Option<String>,
+    pub surface: Option<TelemetrySurface>,
+    pub workspace: Option<String>,
+}
+
+impl TelemetryFilter {
+    #[must_use]
+    pub fn matches(&self, ev: &TelemetryEvent) -> bool {
+        if let Some(since) = self.since_ms
+            && ev.ts_ms < since
+        {
+            return false;
+        }
+        if let Some(until) = self.until_ms
+            && ev.ts_ms > until
+        {
+            return false;
+        }
+        if let Some(tool) = self.tool.as_deref()
+            && !ev.tool.eq_ignore_ascii_case(tool)
+        {
+            return false;
+        }
+        if let Some(surface) = self.surface
+            && ev.surface != surface
+        {
+            return false;
+        }
+        if let Some(ws) = self.workspace.as_deref()
+            && ev.ws != ws
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Per-tool aggregated speed, token compression, cache, and reliability metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolTelemetryStats {
+    pub tool: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub error_rate: f64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub avg_batch_size: f64,
+    pub round_trips_saved: u64,
+    pub input_bytes: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub spilled_bytes: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub tokens_saved: u64,
+    pub compression_ratio: f64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_hit_rate: Option<f64>,
+    pub wire_clamped_count: u64,
+    pub drift_recovered_total: u64,
+    pub rollback_count: u64,
+    pub concurrency_saved_us: u64,
+}
+
+/// Compact error sample surfaced by `agy-fast telemetry errors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorSample {
+    pub ts_ms: u64,
+    pub surface: TelemetrySurface,
+    pub tool: String,
+    pub ws: String,
+    pub total_us: u64,
+    pub error_code: String,
+    pub error_summary: String,
+}
+
+/// Compact slow-call sample surfaced by `agy-fast telemetry slow`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlowSample {
+    pub ts_ms: u64,
+    pub surface: TelemetrySurface,
+    pub tool: String,
+    pub ws: String,
+    pub total_us: u64,
+    pub batch_size: u32,
+    pub emitted_bytes: u64,
+    pub ok: bool,
+}
+
+/// Complete local telemetry summary over filtered events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySummary {
+    pub events_total: usize,
+    pub corrupt_lines: usize,
+    pub files_read: usize,
+    pub storage_bytes: u64,
+    pub dropped_events: u64,
+    pub calls: u64,
+    pub errors: u64,
+    pub error_rate: f64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub tokens_saved: u64,
+    pub overall_compression_ratio: f64,
+    pub round_trips_saved: u64,
+    pub concurrency_saved_ms: f64,
+    pub wire_clamped_total: u64,
+    pub cache_hits_total: u64,
+    pub cache_misses_total: u64,
+    pub cache_hit_rate: Option<f64>,
+    pub by_tool: Vec<ToolTelemetryStats>,
+    pub by_surface: BTreeMap<String, u64>,
+    pub error_counts: BTreeMap<String, u64>,
+    pub recent_errors: Vec<ErrorSample>,
+    pub slowest: Vec<SlowSample>,
+}
+
+fn u64_to_f64(v: u64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "telemetry display ratios tolerate f64 precision for counts > 2^53"
+    )]
+    {
+        v as f64
+    }
+}
+
+fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let last = sorted.len().saturating_sub(1);
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "pct in [0.0, 1.0] clamped to valid slice index"
+    )]
+    let idx = ((last as f64) * pct).round().clamp(0.0, last as f64) as usize;
+    sorted.get(idx).copied().unwrap_or(0)
+}
+
+#[derive(Default)]
+struct ToolAccum {
+    calls: u64,
+    errors: u64,
+    latencies: Vec<u64>,
+    batch_sum: u64,
+    round_trips_saved: u64,
+    input_bytes: u64,
+    raw_bytes: u64,
+    emitted_bytes: u64,
+    spilled_bytes: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    tokens_saved: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    wire_clamped_count: u64,
+    drift_recovered_total: u64,
+    rollback_count: u64,
+    concurrency_saved_us: u64,
+}
+
+/// Aggregate filtered telemetry events into per-tool stats, error taxonomy, and slow samples.
+#[must_use]
+pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> TelemetrySummary {
+    let mut tools: BTreeMap<String, ToolAccum> = BTreeMap::new();
+    let mut by_surface: BTreeMap<String, u64> = BTreeMap::new();
+    let mut error_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut recent_errors: Vec<ErrorSample> = Vec::new();
+    let mut all_slow: Vec<SlowSample> = Vec::new();
+
+    let mut calls = 0u64;
+    let mut errors = 0u64;
+    let mut tokens_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut tokens_saved = 0u64;
+    let mut total_raw = 0u64;
+    let mut total_emitted = 0u64;
+    let mut round_trips_saved = 0u64;
+    let mut concurrency_saved_us = 0u64;
+    let mut wire_clamped_total = 0u64;
+    let mut cache_hits_total = 0u64;
+    let mut cache_misses_total = 0u64;
+
+    for ev in &read.events {
+        if !filter.matches(ev) {
+            continue;
+        }
+        calls += 1;
+        *by_surface
+            .entry(ev.surface.as_str().to_owned())
+            .or_insert(0) += 1;
+
+        let hits = u64::from(ev.file_index_hits)
+            .saturating_add(u64::from(ev.trigram_hits))
+            .saturating_add(u64::from(ev.skeleton_hits));
+        let misses = u64::from(ev.file_index_misses)
+            .saturating_add(u64::from(ev.trigram_misses))
+            .saturating_add(u64::from(ev.skeleton_misses));
+        cache_hits_total = cache_hits_total.saturating_add(hits);
+        cache_misses_total = cache_misses_total.saturating_add(misses);
+
+        tokens_in = tokens_in.saturating_add(ev.tokens_in);
+        tokens_out = tokens_out.saturating_add(ev.tokens_out);
+        tokens_saved = tokens_saved.saturating_add(ev.tokens_saved);
+        total_raw = total_raw.saturating_add(ev.raw_bytes);
+        total_emitted = total_emitted.saturating_add(ev.emitted_bytes);
+        round_trips_saved = round_trips_saved.saturating_add(u64::from(ev.round_trips_saved));
+        concurrency_saved_us = concurrency_saved_us.saturating_add(ev.concurrency_saved_us);
+        if ev.wire_clamped {
+            wire_clamped_total += 1;
+        }
+
+        if !ev.ok {
+            errors += 1;
+            let code = ev
+                .error_code
+                .clone()
+                .unwrap_or_else(|| "tool_error".to_owned());
+            *error_counts.entry(code.clone()).or_insert(0) += 1;
+            recent_errors.push(ErrorSample {
+                ts_ms: ev.ts_ms,
+                surface: ev.surface,
+                tool: ev.tool.clone(),
+                ws: ev.ws.clone(),
+                total_us: ev.total_us,
+                error_code: code,
+                error_summary: ev.error_summary.clone().unwrap_or_default(),
+            });
+        }
+
+        all_slow.push(SlowSample {
+            ts_ms: ev.ts_ms,
+            surface: ev.surface,
+            tool: ev.tool.clone(),
+            ws: ev.ws.clone(),
+            total_us: ev.total_us,
+            batch_size: ev.batch_size,
+            emitted_bytes: ev.emitted_bytes,
+            ok: ev.ok,
+        });
+
+        let acc = tools.entry(ev.tool.clone()).or_default();
+        acc.calls += 1;
+        if !ev.ok {
+            acc.errors += 1;
+        }
+        acc.latencies.push(ev.total_us);
+        acc.batch_sum = acc
+            .batch_sum
+            .saturating_add(u64::from(ev.batch_size.max(1)));
+        acc.round_trips_saved = acc
+            .round_trips_saved
+            .saturating_add(u64::from(ev.round_trips_saved));
+        acc.input_bytes = acc.input_bytes.saturating_add(ev.input_bytes);
+        acc.raw_bytes = acc.raw_bytes.saturating_add(ev.raw_bytes);
+        acc.emitted_bytes = acc.emitted_bytes.saturating_add(ev.emitted_bytes);
+        acc.spilled_bytes = acc.spilled_bytes.saturating_add(ev.spilled_bytes);
+        acc.tokens_in = acc.tokens_in.saturating_add(ev.tokens_in);
+        acc.tokens_out = acc.tokens_out.saturating_add(ev.tokens_out);
+        acc.tokens_saved = acc.tokens_saved.saturating_add(ev.tokens_saved);
+        acc.cache_hits = acc.cache_hits.saturating_add(hits);
+        acc.cache_misses = acc.cache_misses.saturating_add(misses);
+        if ev.wire_clamped {
+            acc.wire_clamped_count += 1;
+        }
+        acc.drift_recovered_total = acc
+            .drift_recovered_total
+            .saturating_add(u64::from(ev.drift_recovered));
+        if ev.rollback_triggered {
+            acc.rollback_count += 1;
+        }
+        acc.concurrency_saved_us = acc
+            .concurrency_saved_us
+            .saturating_add(ev.concurrency_saved_us);
+    }
+
+    let mut by_tool: Vec<ToolTelemetryStats> = tools
+        .into_iter()
+        .map(|(tool, mut acc)| {
+            acc.latencies.sort_unstable();
+            let p50_us = percentile_sorted(&acc.latencies, 0.50);
+            let p95_us = percentile_sorted(&acc.latencies, 0.95);
+            let max_us = acc.latencies.last().copied().unwrap_or(0);
+            let cache_total = acc.cache_hits.saturating_add(acc.cache_misses);
+            let cache_hit_rate =
+                (cache_total > 0).then(|| u64_to_f64(acc.cache_hits) / u64_to_f64(cache_total));
+            let compression_ratio = if acc.emitted_bytes > 0 {
+                u64_to_f64(acc.raw_bytes.max(acc.emitted_bytes)) / u64_to_f64(acc.emitted_bytes)
+            } else {
+                1.0
+            };
+            ToolTelemetryStats {
+                tool,
+                calls: acc.calls,
+                errors: acc.errors,
+                error_rate: if acc.calls > 0 {
+                    u64_to_f64(acc.errors) / u64_to_f64(acc.calls)
+                } else {
+                    0.0
+                },
+                p50_us,
+                p95_us,
+                max_us,
+                avg_batch_size: if acc.calls > 0 {
+                    u64_to_f64(acc.batch_sum) / u64_to_f64(acc.calls)
+                } else {
+                    0.0
+                },
+                round_trips_saved: acc.round_trips_saved,
+                input_bytes: acc.input_bytes,
+                raw_bytes: acc.raw_bytes,
+                emitted_bytes: acc.emitted_bytes,
+                spilled_bytes: acc.spilled_bytes,
+                tokens_in: acc.tokens_in,
+                tokens_out: acc.tokens_out,
+                tokens_saved: acc.tokens_saved,
+                compression_ratio,
+                cache_hits: acc.cache_hits,
+                cache_misses: acc.cache_misses,
+                cache_hit_rate,
+                wire_clamped_count: acc.wire_clamped_count,
+                drift_recovered_total: acc.drift_recovered_total,
+                rollback_count: acc.rollback_count,
+                concurrency_saved_us: acc.concurrency_saved_us,
+            }
+        })
+        .collect();
+    by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
+
+    recent_errors.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
+    recent_errors.truncate(25);
+
+    all_slow.sort_by(|a, b| {
+        b.total_us
+            .cmp(&a.total_us)
+            .then_with(|| b.ts_ms.cmp(&a.ts_ms))
+    });
+    all_slow.truncate(20);
+
+    let cache_total = cache_hits_total.saturating_add(cache_misses_total);
+    let cache_hit_rate =
+        (cache_total > 0).then(|| u64_to_f64(cache_hits_total) / u64_to_f64(cache_total));
+    let overall_compression_ratio = if total_emitted > 0 {
+        u64_to_f64(total_raw.max(total_emitted)) / u64_to_f64(total_emitted)
+    } else {
+        1.0
+    };
+
+    TelemetrySummary {
+        events_total: read.events.len(),
+        corrupt_lines: read.corrupt_lines,
+        files_read: read.files_read,
+        storage_bytes: read.total_bytes,
+        dropped_events: dropped_event_count(),
+        calls,
+        errors,
+        error_rate: if calls > 0 {
+            u64_to_f64(errors) / u64_to_f64(calls)
+        } else {
+            0.0
+        },
+        tokens_in,
+        tokens_out,
+        tokens_saved,
+        overall_compression_ratio,
+        round_trips_saved,
+        concurrency_saved_ms: u64_to_f64(concurrency_saved_us) / 1000.0,
+        wire_clamped_total,
+        cache_hits_total,
+        cache_misses_total,
+        cache_hit_rate,
+        by_tool,
+        by_surface,
+        error_counts,
+        recent_errors,
+        slowest: all_slow,
+    }
+}

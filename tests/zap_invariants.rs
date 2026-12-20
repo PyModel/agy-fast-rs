@@ -614,3 +614,112 @@ fn r13_git_readonly_allows_optional_commit_filter_flags() {
     assert!(validate_readonly_git_args("branch --contains --all").is_err());
     assert!(validate_readonly_git_args("tag --points-at --list").is_err());
 }
+
+#[test]
+fn s1_non_native_update_fails_closed_when_checksums_missing()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agy_fast::phase2::updater::{
+        EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateRunOptions, UpdateRunStatus,
+        run_plugin_update,
+    };
+
+    struct EmptyHttp;
+    impl HttpClient for EmptyHttp {
+        fn get(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+            _timeout_ms: u64,
+        ) -> Result<HttpResponse, String> {
+            Err(format!("unexpected URL: {url}"))
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(origin.join("rules"))?;
+    fs::create_dir_all(origin.join("assets"))?;
+    fs::write(
+        origin.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.9.9"}"#,
+    )?;
+    fs::write(
+        origin.join("mcp_config.json"),
+        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
+    )?;
+    fs::write(
+        origin.join("hooks.json"),
+        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
+    )?;
+    fs::write(origin.join("rules/AGENTS.md"), "# rules\n")?;
+    fs::write(origin.join("assets/logo.svg"), "<svg/>")?;
+    fs::write(origin.join("LICENSE"), "MIT\n")?;
+    fs::write(origin.join("README.md"), "# readme\n")?;
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "."][..],
+        &["commit", "-m", "v0.9.9"][..],
+        &["tag", "v0.9.9"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&origin)
+            .output()?;
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+
+    let plugin_dir = tmp.path().join("plugin");
+    fs::create_dir_all(plugin_dir.join("rules"))?;
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.1.0"}"#,
+    )?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
+    )?;
+    fs::write(
+        plugin_dir.join("hooks.json"),
+        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
+    )?;
+
+    let mut env = EnvMap::new();
+    env.insert(
+        "AGY_FAST_CACHE_DIR".to_string(),
+        tmp.path().join("cache").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "HOME".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
+    let client = EmptyHttp;
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin_dir.clone(),
+        check_only: false,
+        force: true,
+        background: false,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some(origin.to_string_lossy().into_owned()),
+        timeout_ms: Some(15_000),
+        env: Some(&env),
+        http_client: Some(&client),
+        checksums_text: None,
+    });
+    assert_eq!(
+        res.status,
+        UpdateRunStatus::Error,
+        "expected fail-closed: {res:?}"
+    );
+    assert!(
+        res.message.contains("SHA256SUMS.txt verification required")
+            || res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SHA256SUMS.txt verification required")),
+        "unexpected error: {res:?}"
+    );
+    assert!(fs::read_to_string(plugin_dir.join("plugin.json"))?.contains("\"0.1.0\""));
+    Ok(())
+}

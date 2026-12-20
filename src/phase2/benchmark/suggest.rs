@@ -49,11 +49,36 @@ fn format_target_flag(report: &Value) -> String {
 }
 
 /// Generate concrete local configuration and routing recommendations from
-/// optional transcript [`BenchmarkMetrics`] and optional `doctor` JSON report.
+/// optional transcript [`BenchmarkMetrics`] and optional `doctor` JSON report,
+/// merging live local telemetry decisions when telemetry is active.
 #[must_use]
 pub fn generate_tuning_recommendations(
     metrics: Option<&BenchmarkMetrics>,
     doctor_report: Option<&Value>,
+) -> Vec<TuningRecommendation> {
+    let live_telemetry = if crate::utils::telemetry::is_telemetry_enabled(None) {
+        crate::utils::telemetry::resolve_telemetry_paths(None).and_then(|paths| {
+            let read = crate::utils::telemetry::read_events(&paths);
+            (!read.events.is_empty()).then(|| {
+                crate::phase2::telemetry::aggregate_events(
+                    &read,
+                    &crate::phase2::telemetry::TelemetryFilter::default(),
+                )
+            })
+        })
+    } else {
+        None
+    };
+    generate_tuning_recommendations_with_telemetry(metrics, doctor_report, live_telemetry.as_ref())
+}
+
+/// Pure variant of [`generate_tuning_recommendations`] accepting an explicit
+/// [`crate::phase2::telemetry::TelemetrySummary`] without touching host disk.
+#[must_use]
+pub fn generate_tuning_recommendations_with_telemetry(
+    metrics: Option<&BenchmarkMetrics>,
+    doctor_report: Option<&Value>,
+    telemetry: Option<&crate::phase2::telemetry::TelemetrySummary>,
 ) -> Vec<TuningRecommendation> {
     let mut recs: Vec<TuningRecommendation> = Vec::new();
 
@@ -258,6 +283,19 @@ pub fn generate_tuning_recommendations(
                 command: format!("agy-fast doctor --json{target_flag}"),
                 rationale: "Archive or prune old Antigravity brain sessions manually if disk usage or startup slows down.".to_owned(),
             });
+        }
+    }
+
+    if let Some(summary) = telemetry {
+        let target_flag = doctor_report.map_or_else(String::new, format_target_flag);
+        for rec in crate::phase2::telemetry::evaluate_telemetry_decisions(
+            summary,
+            spill_already_enabled,
+            &target_flag,
+        ) {
+            if !recs.iter().any(|existing| existing.id == rec.id) {
+                recs.push(rec);
+            }
         }
     }
 

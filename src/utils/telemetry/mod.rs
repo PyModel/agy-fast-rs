@@ -1,0 +1,465 @@
+//! Zero-network local telemetry flight recorder for `agy-fast-rs`.
+//!
+//! Captures speed, token/byte compression savings, cache hit rates, batching efficiency,
+//! and structured error diagnostics across MCP, `--cli`, and `session-start` invocations
+//! with strict `0o700` local-only storage, secret redaction, bounded disk rotation, and
+//! strictly fail-open execution.
+
+pub mod redact;
+pub mod storage;
+pub mod writer;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+
+pub(crate) use redact::scrub_secrets;
+pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
+pub use storage::{
+    ACTIVE_SEGMENT_NAME, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
+    MAX_EVENT_LINE_BYTES, PruneReport, ReadEventsResult, RotationPolicy, TelemetryPaths,
+    append_line_strict, prune_telemetry, read_events, resolve_telemetry_paths,
+    serialize_event_bounded,
+};
+pub use writer::{dropped_event_count, enqueue_mcp_event, flush_background, write_oneshot_event};
+
+/// Current NDJSON telemetry event schema version.
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
+
+const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
+/// Runtime entry point that handled an invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TelemetrySurface {
+    Mcp,
+    Cli,
+    Hook,
+}
+
+impl TelemetrySurface {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Cli => "cli",
+            Self::Hook => "hook",
+        }
+    }
+}
+
+/// Cache subsystem kind for hit/miss accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryCacheKind {
+    FileIndex,
+    Trigram,
+    Skeleton,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// One versioned NDJSON flight-recorder event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub v: u8,
+    pub ts_ms: u64,
+    pub surface: TelemetrySurface,
+    pub tool: String,
+    pub ws: String,
+    pub total_us: u64,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub round_trips_saved: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub input_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub raw_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub emitted_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub spilled_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_in: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_out: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_saved: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub file_index_hits: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub file_index_misses: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub trigram_hits: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub trigram_misses: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub skeleton_hits: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub skeleton_misses: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub concurrency_saved_us: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wire_clamped: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub drift_recovered: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rollback_triggered: bool,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+}
+
+const fn default_batch_size() -> u32 {
+    1
+}
+
+/// Lock-free per-invocation metrics accumulator populated by inner tool helpers without
+/// altering public tool signatures.
+#[derive(Debug, Default)]
+pub struct CallStats {
+    pub raw_bytes: AtomicU64,
+    pub spilled_bytes: AtomicU64,
+    pub file_index_hits: AtomicU32,
+    pub file_index_misses: AtomicU32,
+    pub trigram_hits: AtomicU32,
+    pub trigram_misses: AtomicU32,
+    pub skeleton_hits: AtomicU32,
+    pub skeleton_misses: AtomicU32,
+    pub concurrency_saved_us: AtomicU64,
+    pub drift_recovered: AtomicU32,
+    pub rollback_triggered: AtomicBool,
+    pub corrupted_args: AtomicBool,
+    pub wire_clamped: AtomicBool,
+}
+
+tokio::task_local! {
+    static ASYNC_CALL_STATS: Arc<CallStats>;
+}
+
+thread_local! {
+    static SYNC_CALL_STATS: RefCell<Option<Arc<CallStats>>> = const { RefCell::new(None) };
+}
+
+/// RAII guard binding an `Arc<CallStats>` to the current synchronous/blocking thread.
+pub struct SyncCallStatsGuard {
+    prev: Option<Arc<CallStats>>,
+}
+
+impl SyncCallStatsGuard {
+    #[must_use]
+    pub fn enter(stats: Arc<CallStats>) -> Self {
+        let prev = SYNC_CALL_STATS.with(|slot| slot.borrow_mut().replace(stats));
+        Self { prev }
+    }
+}
+
+impl Drop for SyncCallStatsGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = SYNC_CALL_STATS.try_with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Run an async future with an active per-call [`CallStats`] scope.
+pub async fn scope_call_stats<F: Future>(stats: Arc<CallStats>, fut: F) -> F::Output {
+    ASYNC_CALL_STATS.scope(stats, fut).await
+}
+
+/// Clone the active [`CallStats`] from either the current Tokio task or sync thread.
+#[must_use]
+pub fn current_call_stats() -> Option<Arc<CallStats>> {
+    if let Ok(stats) = ASYNC_CALL_STATS.try_with(Arc::clone) {
+        return Some(stats);
+    }
+    SYNC_CALL_STATS
+        .try_with(|slot| slot.borrow().as_ref().map(Arc::clone))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+pub fn record_raw_bytes(bytes: u64) {
+    if bytes > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.raw_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_spilled_bytes(bytes: u64) {
+    if bytes > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.spilled_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_cache_event(kind: TelemetryCacheKind, hit: bool) {
+    if let Some(stats) = current_call_stats() {
+        let counter = match (kind, hit) {
+            (TelemetryCacheKind::FileIndex, true) => &stats.file_index_hits,
+            (TelemetryCacheKind::FileIndex, false) => &stats.file_index_misses,
+            (TelemetryCacheKind::Trigram, true) => &stats.trigram_hits,
+            (TelemetryCacheKind::Trigram, false) => &stats.trigram_misses,
+            (TelemetryCacheKind::Skeleton, true) => &stats.skeleton_hits,
+            (TelemetryCacheKind::Skeleton, false) => &stats.skeleton_misses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_concurrency_saved_us(us: u64) {
+    if us > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.concurrency_saved_us.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_drift_recovered(count: u32) {
+    if count > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.drift_recovered.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_rollback_triggered() {
+    if let Some(stats) = current_call_stats() {
+        stats.rollback_triggered.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_corrupted_args() {
+    if let Some(stats) = current_call_stats() {
+        stats.corrupted_args.store(true, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_wire_clamped() {
+    if let Some(stats) = current_call_stats() {
+        stats.wire_clamped.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Estimate token count from UTF-8 byte length (4 bytes/token heuristic matching evals).
+#[must_use]
+pub const fn estimate_tokens_from_bytes(bytes: u64) -> u64 {
+    if bytes == 0 { 0 } else { bytes.div_ceil(4) }
+}
+
+/// Extract batch operation count from MCP tool arguments.
+#[must_use]
+pub fn extract_batch_size(tool: &str, args: &Map<String, Value>) -> u32 {
+    let count = match tool {
+        "batch_search" => args
+            .get("queries")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len),
+        "quick_outline" => args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len),
+        "apply_edits" => match args.get("edits") {
+            Some(Value::Array(arr)) => arr.len(),
+            Some(Value::String(raw)) => {
+                serde_json::from_str::<Vec<Value>>(raw).map_or(1, |arr| arr.len().max(1))
+            }
+            _ => 1,
+        },
+        "run_checks" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len),
+        "read_slices" => {
+            let mut n = 0usize;
+            for key in ["slices", "lineRanges", "symbols", "outlines"] {
+                if let Some(arr) = args.get(key).and_then(Value::as_array) {
+                    n = n.saturating_add(arr.len());
+                }
+            }
+            n.max(1)
+        }
+        _ => 1,
+    };
+    u32::try_from(count.max(1)).unwrap_or(u32::MAX)
+}
+
+/// Build a finalized [`TelemetryEvent`] from call execution metadata and [`CallStats`].
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single flat event constructor avoids an intermediate builder allocation on hot path"
+)]
+pub fn build_event(
+    surface: TelemetrySurface,
+    tool: &str,
+    cwd: &Path,
+    total_us: u64,
+    batch_size: u32,
+    input_bytes: u64,
+    emitted_bytes: u64,
+    output_text: &str,
+    is_error: bool,
+    stats: &CallStats,
+) -> TelemetryEvent {
+    let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
+    let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
+    let raw_bytes = raw_recorded.max(emitted_bytes.saturating_add(spilled_bytes));
+    let tokens_in = estimate_tokens_from_bytes(input_bytes);
+    let tokens_out = estimate_tokens_from_bytes(emitted_bytes);
+    let tokens_saved = estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes));
+    let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
+    let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
+    let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
+    let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
+        || output_text.contains("Full output saved:")
+        || output_text.contains("[truncated:")
+        || output_text.contains("[output truncated");
+    let (error_code, error_summary) = classify_error(
+        tool,
+        output_text,
+        is_error,
+        corrupted_args,
+        rollback_triggered,
+    );
+
+    TelemetryEvent {
+        v: TELEMETRY_SCHEMA_VERSION,
+        ts_ms: storage::now_epoch_ms(),
+        surface,
+        tool: tool.to_owned(),
+        ws: hash_workspace(cwd),
+        total_us,
+        batch_size: batch_size.max(1),
+        round_trips_saved: batch_size.saturating_sub(1),
+        input_bytes,
+        raw_bytes,
+        emitted_bytes,
+        spilled_bytes,
+        tokens_in,
+        tokens_out,
+        tokens_saved,
+        file_index_hits: stats.file_index_hits.load(Ordering::Relaxed),
+        file_index_misses: stats.file_index_misses.load(Ordering::Relaxed),
+        trigram_hits: stats.trigram_hits.load(Ordering::Relaxed),
+        trigram_misses: stats.trigram_misses.load(Ordering::Relaxed),
+        skeleton_hits: stats.skeleton_hits.load(Ordering::Relaxed),
+        skeleton_misses: stats.skeleton_misses.load(Ordering::Relaxed),
+        concurrency_saved_us: stats.concurrency_saved_us.load(Ordering::Relaxed),
+        wire_clamped,
+        drift_recovered,
+        rollback_triggered,
+        ok: !is_error,
+        error_code,
+        error_summary,
+    }
+}
+
+/// Parse a telemetry boolean flag value from config or CLI/env strings.
+#[must_use]
+pub fn parse_telemetry_bool_value(val: &Value) -> Option<bool> {
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    val.as_str().and_then(parse_telemetry_flag_str)
+}
+
+/// Parse a telemetry flag string (`on|off|true|false|1|0|yes|no`).
+#[must_use]
+pub fn parse_telemetry_flag_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// Determine whether local telemetry is enabled (default `true`; opt-out via
+/// `AGY_FAST_TELEMETRY=0|off|false|no` or `config.json` `"telemetry": false`).
+/// Under `cargo test` (`CARGO_MANIFEST_DIR` set without an explicit cache/telemetry override),
+/// defaults to `false` so unit/integration tests never pollute the user's real home cache.
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "matches spill/host_compat Option<&HashMap<String, String>> env API"
+)]
+pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
+    let get = |key: &str| -> Option<String> {
+        match env {
+            Some(map) => map.get(key).cloned(),
+            None => std::env::var(key).ok(),
+        }
+    };
+    if let Some(raw) = get("AGY_FAST_TELEMETRY")
+        && !raw.trim().is_empty()
+    {
+        return parse_telemetry_flag_str(&raw).unwrap_or(true);
+    }
+    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+        && get("AGY_FAST_TELEMETRY_DIR").is_none()
+        && get("AGY_FAST_CACHE_DIR").is_none()
+    {
+        return false;
+    }
+    let Some(paths) = resolve_telemetry_paths(env) else {
+        return false;
+    };
+    let cfg_path = paths.cache_dir.join("config.json");
+    if let Ok(bytes) =
+        read_regular_file_nofollow_bounded(&cfg_path, TELEMETRY_CONFIG_MAX_BYTES, false)
+        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(enabled) = val.get("telemetry").and_then(parse_telemetry_bool_value)
+    {
+        return enabled;
+    }
+    true
+}
+
+/// Flush pending background telemetry events on process exit.
+pub fn flush_on_shutdown() {
+    flush_background(Duration::from_millis(200));
+}

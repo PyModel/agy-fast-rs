@@ -584,6 +584,12 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
         }
 
+        let shifted_total: usize = plans.iter().map(|p| p.shifted_hunks.len()).sum();
+        if shifted_total > 0 {
+            crate::utils::telemetry::record_drift_recovered(
+                u32::try_from(shifted_total).unwrap_or(u32::MAX),
+            );
+        }
         let summary_lines = report::summarize(&plans, rollback);
 
         let no_op_count = plans.iter().filter(|p| p.is_no_op).count();
@@ -707,6 +713,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
 
             let rolled_back = rollback && status != "PASS";
+            if rolled_back {
+                crate::utils::telemetry::record_rollback_triggered();
+            }
             let verify_scoped_header = if rolled_back {
                 let outcome =
                     commit::rollback_verified_edits(std::mem::take(&mut plans), receipt).await;

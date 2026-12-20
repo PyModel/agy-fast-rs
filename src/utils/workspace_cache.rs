@@ -346,7 +346,9 @@ pub(crate) async fn query_workspace_trigram_masks(
         .iter()
         .map(|q| q.map(<[_]>::to_vec))
         .collect();
+    let call_stats = crate::utils::telemetry::current_call_stats();
     tokio::task::spawn_blocking(move || {
+        let _guard = call_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
         let tris: Vec<_> = queries.iter().map(Option::as_deref).collect();
         candidate_masks(&resolved, &rel_paths, &tris)
     })
@@ -373,17 +375,29 @@ fn candidate_masks(
     }
     let mut tcache = lock_recover(&TRIGRAM_CACHE);
     let Some((rdir, idx, inserted_at)) = tcache.shift_remove(&key) else {
+        crate::utils::telemetry::record_cache_event(
+            crate::utils::telemetry::TelemetryCacheKind::Trigram,
+            false,
+        );
         return (
             vec![None; rel_paths.len()],
             vec![None; query_trigrams.len()],
         );
     };
     if inserted_at.elapsed() > ttl {
+        crate::utils::telemetry::record_cache_event(
+            crate::utils::telemetry::TelemetryCacheKind::Trigram,
+            false,
+        );
         return (
             vec![None; rel_paths.len()],
             vec![None; query_trigrams.len()],
         );
     }
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::Trigram,
+        true,
+    );
     let mut stamps: Vec<_> = rel_paths
         .iter()
         .map(|p| idx.stamps.get(p).copied())
@@ -547,9 +561,17 @@ pub(crate) fn get_or_build_workspace_file_index_sync(
                 created_at_ms: entry.created_at_ms,
             };
             cache.insert(key, (entry, inserted_at));
+            crate::utils::telemetry::record_cache_event(
+                crate::utils::telemetry::TelemetryCacheKind::FileIndex,
+                true,
+            );
             return out;
         }
     }
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::FileIndex,
+        false,
+    );
     let start_gen = FILE_INDEX_GEN.load(Ordering::Acquire);
     let real_root = std::fs::canonicalize(&resolved).ok();
     if !resolved.is_dir() {
