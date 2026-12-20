@@ -1,6 +1,6 @@
 //! Offline integration tests for parity gap closures G1–G4:
 //! - G1: Native pure-Rust self-update (SHA-256 verification, live smoke check, atomic swap, rollback)
-//! - G2: Windows PowerShell `.ps1` companion bin shims & `ExecutionPolicy` probe
+//! - G2: Windows `.cmd` bin shims rendering, escaping, and round-trip safety
 //! - G3: `doctor` read-only local Antigravity storage health (`conversations/` + `brain/`)
 //! - G4: `doctor` host context hygiene (`24,000 B` workspace/global rules + disabled-plugin MCP schema residue)
 
@@ -398,54 +398,33 @@ fn g1_checksum_parser_and_candidate_selection_guards() {
 }
 
 #[test]
-fn g2_windows_ps1_shim_rendering_escaping_and_policy_probe() {
+fn g2_windows_cmd_shim_rendering_escaping_and_rejection() {
     let ascii_target = Path::new(r"C:\Users\Alice's\100%App\agy-fast\bin\agy-fast-mcp.exe");
-    let rendered_installer = shims::render_windows_ps1_shim(ascii_target, true);
+    let rendered_installer = shims::render_windows_cmd_shim(ascii_target, true);
     assert!(rendered_installer.is_ok());
     if let Ok(txt) = rendered_installer {
-        assert!(txt.contains(shims::WINDOWS_PS1_SHIM_MARKER));
-        assert!(txt.contains("$env:AGY_FAST_INVOKED_AS = 'agy-fast'"));
-        assert!(txt.contains("$MyInvocation.ExpectingInput"));
-        assert!(txt.contains("exit $LASTEXITCODE"));
-        let extracted = shims::extract_windows_ps1_shim_target(&txt);
+        assert!(txt.contains(shims::WINDOWS_SHIM_MARKER));
+        assert!(txt.contains("set \"AGY_FAST_INVOKED_AS=agy-fast\""));
+        assert!(txt.contains("100%%App"));
+        let extracted = shims::extract_windows_shim_target(&txt);
         assert_eq!(extracted.as_deref(), Some(ascii_target));
     }
 
     let cjk_target = Path::new("C:\\Users\\测试用户\\agy-fast\\bin\\agy-fast-mcp.exe");
-    let rendered_mcp = shims::render_windows_ps1_shim(cjk_target, false);
+    let rendered_mcp = shims::render_windows_cmd_shim(cjk_target, false);
     assert!(rendered_mcp.is_ok());
     if let Ok(txt) = rendered_mcp {
-        assert!(
-            txt.contains("[char]0x"),
-            "non-ASCII path should use [char]0xNNNN expr: {txt}"
-        );
         assert!(!txt.contains("AGY_FAST_INVOKED_AS"));
-        let extracted = shims::extract_windows_ps1_shim_target(&txt);
+        let extracted = shims::extract_windows_shim_target(&txt);
         assert_eq!(extracted.as_deref(), Some(cjk_target));
     }
 
-    // Foreign unmarked .ps1 file must never be treated as managed.
-    assert!(
-        shims::extract_windows_ps1_shim_target("# custom user script\nWrite-Host 'hi'\n").is_none()
-    );
+    // Foreign unmarked .cmd file must never be treated as managed.
+    assert!(shims::extract_windows_shim_target("@echo off\r\necho hi\r\n").is_none());
 
-    assert!(shims::is_powershell_execution_policy_permissive(
-        "RemoteSigned"
-    ));
-    assert!(shims::is_powershell_execution_policy_permissive(
-        "Unrestricted"
-    ));
-    assert!(shims::is_powershell_execution_policy_permissive("bypass"));
-    assert!(!shims::is_powershell_execution_policy_permissive(
-        "Restricted"
-    ));
-    assert!(!shims::is_powershell_execution_policy_permissive(
-        "AllSigned"
-    ));
-    assert!(!shims::is_powershell_execution_policy_permissive(""));
-
-    assert!(shims::probe_windows_powershell_execution_policy(Some("1")).allowed);
-    assert!(!shims::probe_windows_powershell_execution_policy(Some("0")).allowed);
+    // Paths containing control characters or quotes must fail closed.
+    assert!(shims::render_windows_cmd_shim(Path::new("C:\\bad\"path\\bin.exe"), false).is_err());
+    assert!(shims::render_windows_cmd_shim(Path::new("C:\\bad\npath\\bin.exe"), false).is_err());
 }
 
 #[test]
@@ -657,85 +636,44 @@ fn review_regressions_tar_budget_hygiene_partial_and_native_git_notice() {
 
 #[cfg(windows)]
 #[test]
-fn windows_ps1_shim_executes_streams_and_reports_missing_target() {
+fn windows_cmd_shim_executes_and_reports_missing_target() {
     let tmp = TempDir::new();
     assert!(tmp.is_ok());
     let Ok(tmp) = tmp else { return };
 
     let current_exe = PathBuf::from(env!("CARGO_BIN_EXE_agy-fast-mcp"));
-    let ok_shim = tmp.path().join("agy-fast-mcp.ps1");
-    let rendered = shims::render_windows_ps1_shim(&current_exe, false);
+    let ok_shim = tmp.path().join("agy-fast-mcp.cmd");
+    let rendered = shims::render_windows_cmd_shim(&current_exe, false);
     assert!(rendered.is_ok());
     let Ok(rendered) = rendered else { return };
     assert!(fs::write(&ok_shim, rendered).is_ok());
 
-    let ver_out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &ok_shim.to_string_lossy(),
-            "--version",
-        ])
+    let ver_out = Command::new("cmd.exe")
+        .args(["/d", "/c", &ok_shim.to_string_lossy(), "--version"])
         .output();
     assert!(ver_out.is_ok());
     if let Ok(out) = ver_out {
         assert!(
             out.status.success(),
-            "ps1 --version failed: {}",
+            "cmd --version failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
     }
 
-    // Piped stdin invocation exercises begin/process/end GetSteppablePipeline path.
-    let pipe_cmd = format!(
-        "'{{}}' | & '{}' --version",
-        ok_shim.to_string_lossy().replace('\'', "''")
-    );
-    let pipe_out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &pipe_cmd,
-        ])
-        .output();
-    assert!(pipe_out.is_ok());
-    if let Ok(out) = pipe_out {
-        assert!(
-            out.status.success(),
-            "piped ps1 failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
-    }
-
-    // Missing target must return non-zero (127), never 0.
     let missing_target = tmp.path().join("missing-agy-fast-mcp.exe");
-    let bad_shim = tmp.path().join("missing.ps1");
-    let bad_rendered = shims::render_windows_ps1_shim(&missing_target, false);
+    let bad_shim = tmp.path().join("missing.cmd");
+    let bad_rendered = shims::render_windows_cmd_shim(&missing_target, false);
     assert!(bad_rendered.is_ok());
     let Ok(bad_rendered) = bad_rendered else {
         return;
     };
     assert!(fs::write(&bad_shim, bad_rendered).is_ok());
-    let missing_out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &bad_shim.to_string_lossy(),
-        ])
+    let missing_out = Command::new("cmd.exe")
+        .args(["/d", "/c", &bad_shim.to_string_lossy()])
         .output();
     assert!(missing_out.is_ok());
     if let Ok(out) = missing_out {
-        assert_eq!(out.status.code(), Some(127));
+        assert!(!out.status.success());
     }
 }

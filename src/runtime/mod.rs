@@ -215,8 +215,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             ExitCode::from(crate::phase2::telemetry::run_telemetry_cli(sub))
         }
         Some(
-            "install" | "update" | "uninstall" | "config" | "mcp-config" | "swarm-brief" | "status"
-            | "doctor",
+            "install" | "update" | "uninstall" | "config" | "swarm-brief" | "status" | "doctor",
         ) => ExitCode::from(crate::phase2::installer::run_installer_cli(&rest_args)),
         _ => {
             let parsed = match parse_mcp_server_cli_args(&rest_args, None) {

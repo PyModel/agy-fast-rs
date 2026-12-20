@@ -109,7 +109,7 @@ retry_with_timeout() {
   return 1
 }
 
-run_step 60 "Shell syntax checks" bash -c 'for s in "$@"; do bash -n "$s" || exit 1; done' _ scripts/check.sh scripts/check-windows-target.sh scripts/cutover.sh scripts/install.sh scripts/release.sh evals/run_evals.sh evals/run_live_agy_eval.sh evals/measure_docs_benchmarks.sh
+run_step 60 "Shell syntax checks" bash -c 'for s in "$@"; do bash -n "$s" || exit 1; done' _ scripts/check.sh scripts/check-windows-target.sh scripts/install.sh scripts/release.sh evals/run_evals.sh evals/run_live_agy_eval.sh evals/measure_docs_benchmarks.sh
 run_step 60 "Windows portability guardrails" python3 scripts/check_windows_portability.py
 run_step 60 "Python release tooling tests" python3 -m unittest discover -s scripts -p 'test_*.py' -v
 run_step 30 "Release helper dry-run" ./scripts/release.sh --dry-run

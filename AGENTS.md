@@ -28,9 +28,9 @@ Individual commands:
 - `src/tools/`: `batch_search`, `apply_edits`, `read_slices`, `run_checks`.
 - `src/outliners/`: Language-aware symbol and skeleton extractors.
 - `src/utils/`: Shared filesystem primitives (`fs_utils.rs`), hardened `git` config args, subprocess lifecycle (`exec_utils/`), `snapshot.rs`, `swarm_rules.rs`, `spill.rs`, `error_hydrate.rs`, `host_compat.rs`, `output_filter/`.
-- `src/phase2/`: `updater.rs`, `installer/`, and `benchmark/`.
+- `src/phase2/`: `updater/`, `native_update/`, `installer/`, and `benchmark/`.
 - `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`: Pure-Rust Antigravity plugin manifests.
-- `scripts/cutover.sh`: Atomic cutover and `--rollback` helper for local plugin installs.
+- `scripts/install.sh`, `scripts/install.ps1`: Fail-closed SHA-256 bootstrap installers delegating to `agy-fast-mcp install`.
 
 ## Rust Contracts
 

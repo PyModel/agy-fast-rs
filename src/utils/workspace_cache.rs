@@ -6,12 +6,13 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
+use sha2::{Digest, Sha256};
 
 use crate::outliners::skeleton::BuiltSkeletonSection;
 use crate::outliners::types::SymbolEntry;
 use crate::utils::fs_utils::{
-    DirCache, FileFingerprint, TextFileEncoding, WalkOptions, WalkResult, relative_path,
-    resolve_path, to_posix_path, walk_files_sync,
+    DirCache, FileFingerprint, TextFileEncoding, WalkOptions, WalkResult,
+    read_regular_file_bounded, relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
 use crate::utils::gitignore::IgnoreCache;
 use crate::utils::session_workspace::is_same_or_subdir;
@@ -86,12 +87,22 @@ struct StoredFileIndex {
     created_at_ms: u64,
 }
 
-type TrigramCacheEntry = (PathBuf, WorkspaceTrigramIndex, Instant);
-type SkeletonCacheEntry = (FileFingerprint, String, BuiltSkeletonSection);
+const RACY_MTIME_WINDOW_MS: u128 = 250;
+const MAX_RACY_HASH_BYTES: u64 = 5 * 1024 * 1024;
 
-static OUTLINE_CACHE: LazyLock<Mutex<IndexMap<String, CachedOutlineEntry>>> =
+type TrigramCacheEntry = (PathBuf, WorkspaceTrigramIndex, Instant);
+type OutlineCacheSlot = (CachedOutlineEntry, bool, Option<[u8; 32]>);
+type SkeletonCacheSlot = (
+    FileFingerprint,
+    String,
+    BuiltSkeletonSection,
+    bool,
+    Option<[u8; 32]>,
+);
+
+static OUTLINE_CACHE: LazyLock<Mutex<IndexMap<String, OutlineCacheSlot>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
-static SKELETON_CACHE: LazyLock<Mutex<IndexMap<String, SkeletonCacheEntry>>> =
+static SKELETON_CACHE: LazyLock<Mutex<IndexMap<String, SkeletonCacheSlot>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
 static FILE_INDEX_CACHE: LazyLock<Mutex<IndexMap<String, (StoredFileIndex, Instant)>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
@@ -104,10 +115,31 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn now_ms() -> u64 {
+fn now_ms_u128() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |d| d.as_millis())
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(now_ms_u128()).unwrap_or(u64::MAX)
+}
+
+const fn is_racy_mtime(fp: FileFingerprint, now: u128) -> bool {
+    fp.mtime_ms == 0 || now <= fp.mtime_ms.saturating_add(RACY_MTIME_WINDOW_MS)
+}
+
+#[must_use]
+pub(crate) fn content_sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn hash_file_for_racy_check(abs_path: &Path, fp: FileFingerprint) -> Option<[u8; 32]> {
+    if fp.size > MAX_RACY_HASH_BYTES {
+        return None;
+    }
+    let (bytes, _, _) = read_regular_file_bounded(abs_path, MAX_RACY_HASH_BYTES).ok()?;
+    Some(content_sha256(&bytes))
 }
 
 fn norm_cache_path(p: &Path) -> String {
@@ -131,14 +163,47 @@ pub(crate) fn get_cached_outline(
     abs_path: &Path,
     fp: FileFingerprint,
 ) -> Option<CachedOutlineEntry> {
+    get_cached_outline_with_hash(abs_path, fp, None)
+}
+
+pub(crate) fn get_cached_outline_with_hash(
+    abs_path: &Path,
+    fp: FileFingerprint,
+    known_hash: Option<[u8; 32]>,
+) -> Option<CachedOutlineEntry> {
     let key = norm_cache_path(abs_path);
-    let mut cache = lock_recover(&OUTLINE_CACHE);
-    let entry = cache.shift_remove(&key)?;
-    if !fingerprint_matches(entry.fingerprint, fp) {
+    let (entry, racy, hash) = {
+        let mut cache = lock_recover(&OUTLINE_CACHE);
+        let slot = cache.shift_remove(&key)?;
+        if !fingerprint_matches(slot.0.fingerprint, fp) {
+            return None;
+        }
+        let now = now_ms_u128();
+        if !slot.1 && !is_racy_mtime(fp, now) {
+            let out = slot.0.clone();
+            cache.insert(key, (slot.0, false, slot.2));
+            return Some(out);
+        }
+        slot
+    };
+    let expected = hash?;
+    // Verify file content outside the cache mutex to avoid stalling concurrent lookups.
+    let actual = known_hash.or_else(|| hash_file_for_racy_check(abs_path, fp))?;
+    if actual != expected {
         return None;
     }
-    cache.insert(key, entry.clone());
-    Some(entry)
+    let out = entry.clone();
+    let mut cache = lock_recover(&OUTLINE_CACHE);
+    cache.shift_remove(&key);
+    while cache.len() >= OUTLINE_CACHE_MAX_ENTRIES {
+        cache.shift_remove_index(0);
+    }
+    cache.insert(
+        key,
+        (entry, is_racy_mtime(fp, now_ms_u128()), Some(expected)),
+    );
+    let _ = racy;
+    Some(out)
 }
 
 pub(crate) fn get_cached_skeleton(
@@ -147,17 +212,45 @@ pub(crate) fn get_cached_skeleton(
     rel_path: &str,
 ) -> Option<BuiltSkeletonSection> {
     let key = norm_cache_path(abs_path);
-    let mut cache = lock_recover(&SKELETON_CACHE);
-    let (cached_fp, cached_rel, section) = cache.shift_remove(&key)?;
-    if !fingerprint_matches(cached_fp, fp) {
-        return None;
-    }
-    if cached_rel != rel_path {
-        cache.insert(key, (cached_fp, cached_rel, section));
+    let (cached_fp, cached_rel, section, _racy, hash) = {
+        let mut cache = lock_recover(&SKELETON_CACHE);
+        let (cached_fp, cached_rel, section, racy, hash) = cache.shift_remove(&key)?;
+        if !fingerprint_matches(cached_fp, fp) {
+            return None;
+        }
+        if cached_rel != rel_path {
+            cache.insert(key, (cached_fp, cached_rel, section, racy, hash));
+            return None;
+        }
+        let now = now_ms_u128();
+        if !racy && !is_racy_mtime(fp, now) {
+            let out = section.clone();
+            cache.insert(key, (cached_fp, cached_rel, section, false, hash));
+            return Some(out);
+        }
+        (cached_fp, cached_rel, section, racy, hash)
+    };
+    let expected = hash?;
+    let actual = hash_file_for_racy_check(abs_path, fp)?;
+    if actual != expected {
         return None;
     }
     let out = section.clone();
-    cache.insert(key, (cached_fp, cached_rel, section));
+    let mut cache = lock_recover(&SKELETON_CACHE);
+    cache.shift_remove(&key);
+    while cache.len() >= OUTLINE_CACHE_MAX_ENTRIES {
+        cache.shift_remove_index(0);
+    }
+    cache.insert(
+        key,
+        (
+            cached_fp,
+            cached_rel,
+            section,
+            is_racy_mtime(fp, now_ms_u128()),
+            Some(expected),
+        ),
+    );
     Some(out)
 }
 
@@ -166,14 +259,16 @@ pub(crate) fn set_cached_skeleton(
     fp: FileFingerprint,
     rel_path: String,
     section: BuiltSkeletonSection,
+    content_hash: Option<[u8; 32]>,
 ) {
     let key = norm_cache_path(abs_path);
+    let racy = is_racy_mtime(fp, now_ms_u128());
     let mut cache = lock_recover(&SKELETON_CACHE);
     cache.shift_remove(&key);
     while cache.len() >= OUTLINE_CACHE_MAX_ENTRIES {
         cache.shift_remove_index(0);
     }
-    cache.insert(key, (fp, rel_path, section));
+    cache.insert(key, (fp, rel_path, section, racy, content_hash));
 }
 
 pub fn set_cached_outline(
@@ -183,7 +278,19 @@ pub fn set_cached_outline(
     encoding: TextFileEncoding,
     symbols: Vec<SymbolEntry>,
 ) {
+    set_cached_outline_with_hash(abs_path, fp, line_count, encoding, symbols, None);
+}
+
+pub(crate) fn set_cached_outline_with_hash(
+    abs_path: &Path,
+    fp: FileFingerprint,
+    line_count: usize,
+    encoding: TextFileEncoding,
+    symbols: Vec<SymbolEntry>,
+    content_hash: Option<[u8; 32]>,
+) {
     let key = norm_cache_path(abs_path);
+    let racy = is_racy_mtime(fp, now_ms_u128());
     let mut cache = lock_recover(&OUTLINE_CACHE);
     cache.shift_remove(&key);
     while cache.len() >= OUTLINE_CACHE_MAX_ENTRIES {
@@ -191,12 +298,16 @@ pub fn set_cached_outline(
     }
     cache.insert(
         key,
-        CachedOutlineEntry {
-            fingerprint: fp,
-            line_count,
-            encoding,
-            symbols,
-        },
+        (
+            CachedOutlineEntry {
+                fingerprint: fp,
+                line_count,
+                encoding,
+                symbols,
+            },
+            racy,
+            content_hash,
+        ),
     );
 }
 
@@ -740,4 +851,52 @@ pub(crate) fn get_or_build_content_file_index_sync(
         }
     }
     walked
+}
+
+#[cfg(test)]
+mod racy_cache_tests {
+    use super::*;
+
+    #[test]
+    fn racy_mtime_verifies_content_hash_and_evicts_on_same_size_overwrite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        clear_workspace_caches();
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("mod.rs");
+        let v1 = b"pub fn alpha_one() -> i32 { 1 }\n";
+        let v2 = b"pub fn bravo_two() -> i32 { 2 }\n";
+        assert_eq!(v1.len(), v2.len());
+        std::fs::write(&path, v1)?;
+        let fp = FileFingerprint {
+            mtime_ms: 0,
+            ctime_ms: 0,
+            mtime_nsec: 0,
+            ctime_nsec: 0,
+            size: u64::try_from(v1.len())?,
+            ino: 0,
+            dev: 0,
+        };
+        let hash1 = content_sha256(v1);
+        let section = BuiltSkeletonSection::Static {
+            full_text: "alpha_one".into(),
+        };
+
+        set_cached_outline_with_hash(&path, fp, 2, TextFileEncoding::Utf8, vec![], Some(hash1));
+        set_cached_skeleton(&path, fp, "mod.rs".into(), section, Some(hash1));
+
+        // Identical bytes under a racy mtime still hit both caches.
+        assert!(get_cached_outline(&path, fp).is_some());
+        assert!(get_cached_skeleton(&path, fp, "mod.rs").is_some());
+
+        // Same-size overwrite with the exact same FileFingerprint must miss and evict.
+        std::fs::write(&path, v2)?;
+        assert!(get_cached_outline(&path, fp).is_none());
+        assert!(get_cached_skeleton(&path, fp, "mod.rs").is_none());
+
+        // Restoring v1 still misses because both entries were evicted.
+        std::fs::write(&path, v1)?;
+        assert!(get_cached_outline(&path, fp).is_none());
+        assert!(get_cached_skeleton(&path, fp, "mod.rs").is_none());
+        Ok(())
+    }
 }

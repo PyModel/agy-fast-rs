@@ -12,7 +12,6 @@ This guide covers every supported way to install, verify, upgrade, and remove `a
 | From source (`./scripts/install.sh --from-source`) | Contributors and custom builds | Yes | Yes | Yes (with cached crates) |
 | Workspace install (`agy-fast-mcp install --project .`) | Per-repo team setup (`.agents/plugins/agy-fast`) | Yes (project-scoped) | Optional (`--bin-shim`) | Yes |
 | `agy plugin install https://github.com/PyModel/agy-fast-rs` | Users with `agy-fast-mcp` already on `PATH` | Yes (via `agy` CLI) | Requires binary on `PATH` | No |
-| Legacy Node.js cutover (`./scripts/cutover.sh --yes`) | Migrating an existing Node.js `agy-fast` install | Yes (with `*.node.bak` rollback) | No | Yes |
 
 ## 1. One-Command Auto-Install
 
@@ -68,14 +67,14 @@ Or download and run with explicit parameters:
 1. Detects your OS and CPU architecture (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`).
 2. Downloads the release archive and its `.sha256` checksum file, then performs **fail-closed SHA-256 verification** before extracting.
 3. Runs `agy-fast-mcp install --bin-shim`, which:
-   - Materializes the plugin bundle atomically via stage-and-swap into `~/.gemini/config/plugins/agy-fast` (`%USERPROFILE%\.gemini\config\plugins\agy-fast` on Windows).
+   - Stages the plugin bundle with clean permissions (`0644` for config/rule/asset files, `0755` for `bin/agy-fast-mcp`, with no duplicate `bin/agy-fast` symlink inside the plugin directory) and delegates global registration to `agy plugin install <stage_dir>` + `agy plugin enable agy-fast` so Antigravity records native `"source": "antigravity"` provenance (falling back to atomic stage-and-swap when `agy` is unavailable or `--no-enable` / project targets are used).
    - Writes the **concrete absolute path** to `<plugin_dir>/bin/agy-fast-mcp(.exe)` in `mcp_config.json` (never unexpanded `${PLUGIN_ROOT}` in `"command"`).
    - Writes an **OS-native** `SessionStart` hook in `hooks.json` (POSIX `sh` on Unix, `cmd.exe` on Windows) with fail-open `{}` fallback.
-   - Preserves any personal `rules/*.local.md` files across re-installs.
-   - Creates managed `PATH` shims (`agy-fast` and `agy-fast-mcp` in `~/.local/bin` on Unix; `.cmd` wrappers in `%LOCALAPPDATA%\Programs\agy-fast\bin` on Windows) without clobbering unrelated binaries.
+   - Preserves any personal `rules/*.local.md` files and saved preferences (`~/.gemini/cache/agy-fast/config.json`) across re-installs.
+   - Creates managed `PATH` shims (`agy-fast` and `agy-fast-mcp` in `~/.local/bin` on Unix; `.cmd` wrappers in `%LOCALAPPDATA%\Programs\agy-fast\bin` on Windows) without clobbering unrelated binaries. Homebrew or Cargo binaries already on `PATH` are detected as verified external shims (`status: "external"`) in `agy-fast doctor`.
    - Syncs isolated T3 Code ACP / `GEMINI_HOME` profiles (unless `--no-acp`).
-   - Enables the plugin via `agy plugin enable agy-fast` when `agy` CLI is installed (never hand-editing `~/.gemini/config/config.json`).
-   - Runs `agy-fast doctor` to verify live MCP `initialize` + `tools/list` + `tools/call`, live `SessionStart` hook execution, `PATH` shims, and `agy plugin validate --strict`.
+   - Never hand-edits `~/.gemini/config/config.json`.
+   - Runs `agy-fast doctor` to verify live MCP `initialize` + `tools/list` + `tools/call`, live `SessionStart` hook execution, `PATH` shims, `workspaceShadow`, surfaces, and `agy plugin validate --strict`.
 
 ## 2. Verifying Release Provenance (Optional)
 
@@ -98,8 +97,8 @@ Antigravity automatically shares `~/.gemini/config/plugins/agy-fast` across Anti
 
 ### Antigravity Desktop App & Antigravity IDE
 
-1. Open **Customizations > Installed** in the left sidebar (or **... > Customizations** in IDE).
-2. Confirm **agy-fast** is toggled on.
+1. Open **Plugins > Installed > agy-fast** (in Software Engineering layout, or **... > Customizations > Plugins** in IDE) and confirm **agy-fast** is enabled.
+2. In the MCP panel/tab, look for the **`agy-fast_fast`** server (`plugin_name` + `_` + `server_name`).
 3. Because `agy-fast-mcp install` writes the concrete absolute binary path into `mcp_config.json`, macOS GUI launches (which inherit a minimal `launchd` `PATH`) start the MCP server reliably without needing shell profile edits.
 
 ### Workspace-Scoped (Project) Install
@@ -110,7 +109,7 @@ To install `agy-fast` inside a single repository without touching your global pr
 agy-fast-mcp install --project /path/to/repo
 ```
 
-This installs to `/path/to/repo/.agents/plugins/agy-fast`.
+This installs to `/path/to/repo/.agents/plugins/agy-fast`. When a workspace plugin exists alongside a global install, Antigravity loads the workspace copy and `agy-fast doctor` reports `workspaceShadow.shadowsGlobal: true`.
 
 ### T3 Code / Isolated `GEMINI_HOME` ACP Profiles
 
@@ -139,7 +138,11 @@ Check for newer releases:
 agy-fast update --check
 ```
 
-For native pure-Rust installations, `agy-fast update` checks release status and intentionally requires reinstalling a verified release binary (preserving your `rules/*.local.md` and saved preferences). Re-run the auto-installer or the new binary's `install` command (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
+For copied native pure-Rust installations, `agy-fast update` (or `agy-fast update --prompt`) downloads the latest GitHub Release archive, verifies its SHA-256 checksum (`sha256.sum` or `.sha256`), smoke-tests the staged binary, atomically replaces the live bundle (preserving `rules/*.local.md` and saved preferences), syncs managed shims and isolated ACP profiles, and runs post-update `doctor`.
+
+Background `SessionStart` update checks default to `notify` mode and do not apply updates automatically unless you opt in with `agy-fast config --auto-update auto`.
+
+For Homebrew installs, `main`-channel updates, or linked/source installs, upgrade by reinstalling a verified release (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
 
 ```sh
 # macOS / Linux (re-downloads latest verified release and refreshes native paths & shims)
@@ -154,16 +157,6 @@ curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/in
 .\scripts\install.ps1 -AddToPath
 ```
 
-### Legacy Node.js Cutover & Rollback
-
-If migrating an existing Node.js `agy-fast` plugin install:
-
-```sh
-./scripts/cutover.sh          # interactive preview
-./scripts/cutover.sh --yes    # atomic cutover (saves *.node.bak)
-./scripts/cutover.sh --rollback
-```
-
 ### Clean Uninstall
 
 ```sh
@@ -172,4 +165,4 @@ agy-fast uninstall
 ./scripts/install.sh --uninstall
 ```
 
-`uninstall` disables `agy-fast` via `agy plugin disable agy-fast`, removes only managed `PATH` shims pointing to the uninstalled plugin, removes the plugin directory (and synced isolated profiles), and cleans tracked Swarm CLI blocks from workspace `GEMINI.md` files. It never modifies unrelated user files or `~/.gemini/config/config.json`.
+`uninstall` delegates global removal to `agy plugin uninstall agy-fast` (with safe fallback when `agy` is unavailable), removes only managed `PATH` shims pointing to the uninstalled plugin, removes any synced isolated profiles, and cleans tracked Swarm CLI blocks from workspace `GEMINI.md` files. It never modifies unrelated user files or `~/.gemini/config/config.json`.

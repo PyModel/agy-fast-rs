@@ -1,11 +1,11 @@
-//! Antigravity CLI (`agy`) probing, strict plugin validation, plugin registry
+//! Antigravity CLI (`agy`) lifecycle integration, strict plugin validation, registry
 //! status queries, surface detection, and isolated ACP / `GEMINI_HOME` profile discovery.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,24 +19,22 @@ use super::{
 use crate::utils::fs_utils::resolve_path;
 
 const AGY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_PIPE_CAP_BYTES: u64 = 512 * 1024;
 const AGY_PIPE_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Result of a live MCP stdio `initialize` + `tools/list` (+ optional `tools/call`) smoke probe.
 #[derive(Debug, Clone)]
 pub struct McpSmokeResult {
     pub tools: Vec<String>,
     pub apply_edits_schema_type: String,
 }
 
-/// Result of probing `agy --version`.
 #[derive(Debug, Clone)]
 pub struct AgyProbe {
     pub available: bool,
     pub version: Option<String>,
 }
 
-/// Structured result of `agy plugin validate --strict --json <target_dir>`.
 #[derive(Debug, Clone)]
 pub struct AgyValidateResult {
     pub ok: bool,
@@ -45,16 +43,15 @@ pub struct AgyValidateResult {
     pub warning_count: usize,
 }
 
-/// Registered plugin entry returned by `agy plugin list --json`.
 #[derive(Debug, Clone)]
 pub struct AgyPluginEntry {
     pub name: String,
     pub enabled: bool,
     pub version: Option<String>,
     pub path: Option<String>,
+    pub source: Option<String>,
 }
 
-/// An isolated Antigravity / T3 Code ACP / `GEMINI_HOME` plugin profile.
 #[derive(Debug, Clone)]
 pub struct IsolatedProfile {
     pub gemini_root: PathBuf,
@@ -62,195 +59,174 @@ pub struct IsolatedProfile {
     pub label: String,
 }
 
-struct CmdOutput {
-    success: bool,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CapturedOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) elapsed_ms: u64,
 }
 
-/// Outcome of waiting for a child process under a bounded timeout.
-#[derive(Debug)]
-pub(crate) enum ChildWaitOutcome {
-    Exited(std::process::ExitStatus),
-    TimedOut,
-    Error(std::io::Error),
-}
-
-/// Waits for `child` up to `timeout`, killing it on timeout or wait error.
-pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> ChildWaitOutcome {
+pub(crate) fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<ExitStatus, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return ChildWaitOutcome::Exited(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return ChildWaitOutcome::TimedOut;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} timed out after {}s", timeout.as_secs()));
             }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return ChildWaitOutcome::Error(e);
+                return Err(format!("Failed waiting for {label}: {e}"));
             }
         }
     }
 }
 
-pub(crate) fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.take(AGY_PIPE_CAP_BYTES).read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    rx
-}
-
-pub(crate) fn recv_pipe_bounded(
-    rx: Option<mpsc::Receiver<Vec<u8>>>,
-    deadline: Instant,
+pub(crate) fn spawn_and_capture(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
     label: &str,
-) -> Result<Vec<u8>, String> {
-    let Some(receiver) = rx else {
-        return Ok(Vec::new());
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    receiver
-        .recv_timeout(remaining)
-        .map_err(|_| format!("{label} pipe remained open past deadline (incomplete capture)"))
-}
-
-fn run_agy_command(args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
-    let mut child = Command::new("agy")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+) -> Result<CapturedOutput, String> {
+    let started = Instant::now();
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
         .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
-    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
-    let deadline = Instant::now() + timeout;
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("agy {} timed out", args.join(" ")));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.to_string());
-            }
-        }
+        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+    let spawn_rd = |mut p: Box<dyn Read + Send>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = p.by_ref().take(AGY_PIPE_CAP_BYTES).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
     };
-
-    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
-    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "agy stdout")?;
-    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "agy stderr")?;
-
-    Ok(CmdOutput {
-        success: status.success(),
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    let stdout_rx = child.stdout.take().map(|p| spawn_rd(Box::new(p)));
+    let stderr_rx = child.stderr.take().map(|p| spawn_rd(Box::new(p)));
+    if let (Some(payload), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+        let _ = stdin.write_all(payload);
+    }
+    let status = wait_child_with_timeout(&mut child, timeout, label)?;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
+    let recv = |rx: Option<mpsc::Receiver<Vec<u8>>>, stream: &str| {
+        rx.map_or(Ok(Vec::new()), |r| {
+            r.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| {
+                    format!(
+                        "{label} {stream} pipe remained open past deadline (incomplete capture)"
+                    )
+                })
+        })
+    };
+    Ok(CapturedOutput {
+        status,
+        stdout: recv(stdout_rx, "stdout")?,
+        stderr: recv(stderr_rx, "stderr")?,
+        elapsed_ms,
     })
 }
 
-/// Probe `agy --version` with a bounded timeout.
+fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
+    let mut cmd = Command::new("agy");
+    // Always target the primary profile; isolated GEMINI_HOME profiles are synced separately.
+    cmd.env_remove("GEMINI_HOME").args(args);
+    let cap = spawn_and_capture(&mut cmd, None, timeout, &format!("agy {}", args.join(" ")))?;
+    Ok((
+        cap.status.success(),
+        String::from_utf8_lossy(&cap.stdout).into_owned(),
+        String::from_utf8_lossy(&cap.stderr).into_owned(),
+    ))
+}
+
 #[must_use]
 pub fn probe_agy_cli() -> AgyProbe {
-    let Ok(out) = run_agy_command(&["--version"], AGY_CMD_TIMEOUT) else {
+    let Ok((true, out, err)) = run_agy(&["--version"], AGY_CMD_TIMEOUT) else {
         return AgyProbe {
             available: false,
             version: None,
         };
     };
-    if !out.success {
-        return AgyProbe {
-            available: false,
-            version: None,
-        };
-    }
-    let text = format!("{}\n{}", out.stdout, out.stderr);
     AgyProbe {
         available: true,
-        version: extract_semver_from_label(&text),
+        version: extract_semver_from_label(&format!("{out}\n{err}")),
     }
 }
 
-/// Enable `plugin_name` via `agy plugin enable <name>`.
-#[must_use]
-pub fn enable_plugin_via_agy(plugin_name: &str) -> bool {
-    run_agy_command(&["plugin", "enable", plugin_name], AGY_CMD_TIMEOUT)
-        .is_ok_and(|out| out.success)
+pub fn install_plugin_via_agy(stage_dir: &Path) -> Result<(), String> {
+    let s = stage_dir.to_string_lossy().into_owned();
+    let (ok, out, err) = run_agy(&["plugin", "install", &s], AGY_INSTALL_TIMEOUT)?;
+    if ok {
+        return Ok(());
+    }
+    Err(format!(
+        "agy plugin install failed: {}",
+        if err.trim().is_empty() {
+            out.trim()
+        } else {
+            err.trim()
+        }
+    ))
 }
 
-/// Disable `plugin_name` via `agy plugin disable <name>`.
 #[must_use]
-pub fn disable_plugin_via_agy(plugin_name: &str) -> bool {
-    run_agy_command(&["plugin", "disable", plugin_name], AGY_CMD_TIMEOUT)
-        .is_ok_and(|out| out.success)
+pub fn uninstall_plugin_via_agy(name: &str) -> bool {
+    run_agy(&["plugin", "uninstall", name], AGY_CMD_TIMEOUT).is_ok_and(|r| r.0)
+}
+#[must_use]
+pub fn enable_plugin_via_agy(name: &str) -> bool {
+    run_agy(&["plugin", "enable", name], AGY_CMD_TIMEOUT).is_ok_and(|r| r.0)
+}
+#[must_use]
+pub fn disable_plugin_via_agy(name: &str) -> bool {
+    run_agy(&["plugin", "disable", name], AGY_CMD_TIMEOUT).is_ok_and(|r| r.0)
 }
 
-/// Query `agy plugin list --json` for a specific plugin entry.
-///
-/// Returns `Ok(Some(entry))` when found, `Ok(None)` when the list succeeded without a match,
-/// or `Err(msg)` when the CLI call or JSON parsing failed.
 pub fn query_agy_plugin_status(plugin_name: &str) -> Result<Option<AgyPluginEntry>, String> {
-    let out = run_agy_command(&["plugin", "list", "--json"], AGY_CMD_TIMEOUT)?;
-    if !out.success {
-        return Err(format!(
-            "agy plugin list --json failed: {}",
-            out.stderr.trim()
-        ));
+    let (ok, stdout, stderr) = run_agy(&["plugin", "list", "--json"], AGY_CMD_TIMEOUT)?;
+    if !ok {
+        return Err(format!("agy plugin list --json failed: {}", stderr.trim()));
     }
-    let parsed: Value = serde_json::from_str(out.stdout.trim())
+    let parsed: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("Invalid JSON from agy plugin list --json: {e}"))?;
     let list = parsed
         .as_array()
-        .ok_or_else(|| String::from("Expected JSON array from agy plugin list --json"))?;
-    for item in list {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        if name == plugin_name {
-            return Ok(Some(AgyPluginEntry {
-                name: name.to_string(),
-                enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-                version: obj
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                path: obj.get("path").and_then(Value::as_str).map(str::to_string),
-            }));
-        }
-    }
-    Ok(None)
+        .ok_or_else(|| "Expected JSON array from agy plugin list --json".to_string())?;
+    let gs = |o: &Map<String, Value>, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+    Ok(list.iter().filter_map(Value::as_object).find_map(|o| {
+        (o.get("name").and_then(Value::as_str) == Some(plugin_name)).then(|| AgyPluginEntry {
+            name: plugin_name.into(),
+            enabled: o.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            version: gs(o, "version"),
+            path: gs(o, "path"),
+            source: gs(o, "source"),
+        })
+    }))
 }
 
-/// Run `agy plugin validate --strict --json <target_dir>` with structured finding counts.
 #[must_use]
 pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
-    let target_str = target_dir.to_string_lossy().into_owned();
-    let res = run_agy_command(
-        &["plugin", "validate", "--strict", "--json", &target_str],
+    let s = target_dir.to_string_lossy().into_owned();
+    let (ok, stdout, stderr) = match run_agy(
+        &["plugin", "validate", "--strict", "--json", &s],
         AGY_CMD_TIMEOUT,
-    );
-    let out = match res {
-        Ok(o) => o,
+    ) {
+        Ok(res) => res,
         Err(err) => {
             return AgyValidateResult {
                 ok: false,
@@ -260,10 +236,8 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
             };
         }
     };
-
-    let mut error_count = 0usize;
-    let mut warning_count = 0usize;
-    if let Ok(parsed) = serde_json::from_str::<Value>(out.stdout.trim())
+    let (mut error_count, mut warning_count) = (0usize, 0usize);
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(findings) = parsed.get("findings").and_then(Value::as_array)
     {
         for f in findings {
@@ -274,22 +248,19 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
             }
         }
     }
-
-    let combined = [out.stdout.trim(), out.stderr.trim()]
+    let output = [stdout.trim(), stderr.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-
     AgyValidateResult {
-        ok: out.success,
-        output: combined,
+        ok,
+        output,
         error_count,
         warning_count,
     }
 }
 
-/// Detect installed Antigravity surfaces (Desktop App, IDE, `agy` CLI, and ACP profiles).
 #[must_use]
 pub fn detect_antigravity_surfaces(
     home: &Path,
@@ -297,67 +268,49 @@ pub fn detect_antigravity_surfaces(
     agy_query: Option<&Result<Option<AgyPluginEntry>, String>>,
     isolated: &[IsolatedProfile],
 ) -> Value {
-    let gemini_dir = home.join(".gemini");
-    let app_detected = is_dir_safe(&gemini_dir.join("antigravity"))
+    let gemini = home.join(".gemini");
+    let app = is_dir_safe(&gemini.join("antigravity"))
         || (cfg!(target_os = "macos") && is_dir_safe(Path::new("/Applications/Antigravity.app")));
-    let ide_detected = is_dir_safe(&gemini_dir.join("antigravity-ide"));
-    let cli_dir_detected = is_dir_safe(&gemini_dir.join("antigravity-cli"));
-    let (plugin_registered, plugin_enabled) = match agy_query {
-        Some(Ok(Some(entry))) => (Value::Bool(true), Value::Bool(entry.enabled)),
-        Some(Ok(None)) => (Value::Bool(false), Value::Null),
-        None | Some(Err(_)) => (Value::Null, Value::Null),
+    let ide = is_dir_safe(&gemini.join("antigravity-ide"))
+        || (cfg!(target_os = "macos")
+            && is_dir_safe(Path::new("/Applications/Antigravity IDE.app")));
+    let (reg, en, src) = match agy_query {
+        Some(Ok(Some(e))) => (
+            Value::Bool(true),
+            Value::Bool(e.enabled),
+            e.source.as_deref().map_or(Value::Null, |s| json!(s)),
+        ),
+        Some(Ok(None)) => (Value::Bool(false), Value::Null, Value::Null),
+        None | Some(Err(_)) => (Value::Null, Value::Null, Value::Null),
     };
-
     json!({
-        "antigravityApp": app_detected,
-        "antigravityIde": ide_detected,
-        "agyCli": {
-            "available": agy_probe.available,
-            "configDirPresent": cli_dir_detected,
-            "version": agy_probe.version,
-            "pluginRegistered": plugin_registered,
-            "pluginEnabled": plugin_enabled,
-        },
+        "antigravityApp": app, "antigravityIde": ide,
+        "agyCli": { "available": agy_probe.available, "configDirPresent": is_dir_safe(&gemini.join("antigravity-cli")), "version": agy_probe.version, "pluginRegistered": reg, "pluginEnabled": en, "pluginSource": src },
         "acpProfiles": isolated.len(),
     })
 }
 
-/// Discover isolated Antigravity / T3 Code ACP / `GEMINI_HOME` plugin directories.
 #[must_use]
 pub fn discover_isolated_plugin_dirs(primary_global_dir: &Path) -> Vec<IsolatedProfile> {
     let home = config::get_home_dir();
-    let primary_compare = canonicalize_entry_compare_path(primary_global_dir);
-    let default_gemini_compare =
-        to_compare_path(&canonicalize_existing_path(&home.join(".gemini")));
-    let mut seen = HashSet::new();
-    seen.insert(primary_compare);
-    let mut results = Vec::new();
-
-    let mut add_candidate = |gemini_root: &Path, label: String| {
-        let resolved_root = resolve_path(&gemini_root.to_string_lossy(), None);
-        let root_compare = to_compare_path(&canonicalize_existing_path(&resolved_root));
-        if root_compare == default_gemini_compare {
+    let def_cmp = to_compare_path(&canonicalize_existing_path(&home.join(".gemini")));
+    let mut seen = HashSet::from([canonicalize_entry_compare_path(primary_global_dir)]);
+    let mut out = Vec::new();
+    let mut add = |root: &Path, label: String| {
+        let resolved = resolve_path(&root.to_string_lossy(), None);
+        if to_compare_path(&canonicalize_existing_path(&resolved)) == def_cmp {
             return;
         }
-        let plugin_dir = resolved_root
-            .join("config")
-            .join("plugins")
-            .join(PLUGIN_NAME);
-        let key = canonicalize_entry_compare_path(&plugin_dir);
-        if seen.insert(key) {
-            results.push(IsolatedProfile {
-                gemini_root: resolved_root,
+        let plugin_dir = resolved.join("config/plugins").join(PLUGIN_NAME);
+        if seen.insert(canonicalize_entry_compare_path(&plugin_dir)) {
+            out.push(IsolatedProfile {
+                gemini_root: resolved,
                 plugin_dir,
                 label,
             });
         }
     };
-
-    let t3_root = home
-        .join(".t3")
-        .join("userdata")
-        .join("providers")
-        .join("antigravity");
+    let t3_root = home.join(".t3/userdata/providers/antigravity");
     if let Ok(entries) = fs::read_dir(&t3_root) {
         let mut names: Vec<String> = entries
             .flatten()
@@ -366,335 +319,208 @@ pub fn discover_isolated_plugin_dirs(primary_global_dir: &Path) -> Vec<IsolatedP
             .collect();
         names.sort();
         for name in names {
-            let profile_root = t3_root.join(&name);
-            if is_dir_safe(&profile_root.join("config"))
-                || is_dir_safe(&profile_root.join("antigravity-acp"))
-            {
-                let short: String = name.chars().take(8).collect();
-                add_candidate(&profile_root, format!("T3 Code ACP ({short})"));
+            let root = t3_root.join(&name);
+            if is_dir_safe(&root.join("config")) || is_dir_safe(&root.join("antigravity-acp")) {
+                add(
+                    &root,
+                    format!("T3 Code ACP ({})", name.chars().take(8).collect::<String>()),
+                );
             }
         }
     }
-
-    if let Ok(raw_gh) = std::env::var("GEMINI_HOME") {
-        let trimmed = raw_gh.trim();
-        if !trimmed.is_empty() {
-            let resolved_env = resolve_path(trimmed, None);
-            if is_dir_safe(&resolved_env)
-                && (is_dir_safe(&resolved_env.join("config"))
-                    || is_dir_safe(&resolved_env.join("antigravity-acp")))
-            {
-                add_candidate(&resolved_env, String::from("GEMINI_HOME"));
-            }
+    if let Ok(raw) = std::env::var("GEMINI_HOME")
+        && !raw.trim().is_empty()
+    {
+        let r = resolve_path(raw.trim(), None);
+        if is_dir_safe(&r)
+            && (is_dir_safe(&r.join("config")) || is_dir_safe(&r.join("antigravity-acp")))
+        {
+            add(&r, "GEMINI_HOME".into());
         }
     }
-
-    results
+    out
 }
 
-/// Inspect an isolated profile's `agy-fast` plugin installation status.
 #[must_use]
-pub fn inspect_isolated_plugin_dir(isolated: &IsolatedProfile) -> Value {
-    let base_fields = |status: &str,
-                       mode: Option<&str>,
-                       link_target: Option<String>,
-                       version: Option<String>,
-                       reason: Option<&str>| {
-        let mut m = Map::new();
-        m.insert(
-            String::from("geminiRoot"),
-            Value::String(isolated.gemini_root.to_string_lossy().into_owned()),
-        );
-        m.insert(
-            String::from("pluginDir"),
-            Value::String(isolated.plugin_dir.to_string_lossy().into_owned()),
-        );
-        m.insert(String::from("label"), Value::String(isolated.label.clone()));
-        m.insert(String::from("status"), Value::String(status.to_string()));
-        m.insert(
-            String::from("mode"),
-            mode.map_or(Value::Null, |s| Value::String(s.to_string())),
-        );
-        m.insert(
-            String::from("linkTarget"),
-            link_target.map_or(Value::Null, Value::String),
-        );
-        m.insert(
-            String::from("version"),
-            version.map_or(Value::Null, Value::String),
-        );
-        if let Some(r) = reason {
-            m.insert(String::from("reason"), Value::String(r.to_string()));
+pub fn inspect_isolated_plugin_dir(iso: &IsolatedProfile) -> Value {
+    let (mut status, mut mode, mut link, mut ver, mut reason) = ("missing", None, None, None, None);
+    if let Some(st) = lstat_safe(&iso.plugin_dir) {
+        let disabled =
+            config::read_json_safe(&iso.gemini_root.join("config/config.json")).and_then(|c| {
+                c.get("plugins")?
+                    .get(PLUGIN_NAME)?
+                    .get("enabled")?
+                    .as_bool()
+            }) == Some(false);
+        let mf = config::read_json_safe(&iso.plugin_dir.join("plugin.json"));
+        let valid = mf.as_ref().and_then(|m| m.get("name")?.as_str()) == Some(PLUGIN_NAME)
+            && is_executable_file(&native_binary_path(&iso.plugin_dir));
+        let is_link = st.file_type().is_symlink();
+        mode = Some(if is_link { "symlink" } else { "copied" });
+        if is_link {
+            link = fs::read_link(&iso.plugin_dir)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
         }
-        Value::Object(m)
-    };
-
-    let Some(st) = lstat_safe(&isolated.plugin_dir) else {
-        return base_fields("missing", None, None, None, None);
-    };
-    let cfg_json = config::read_json_safe(&isolated.gemini_root.join("config").join("config.json"));
-    let disabled = cfg_json
-        .as_ref()
-        .and_then(|c| c.get("plugins"))
-        .and_then(Value::as_object)
-        .and_then(|p| p.get(PLUGIN_NAME))
-        .and_then(Value::as_object)
-        .and_then(|e| e.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let manifest = config::read_json_safe(&isolated.plugin_dir.join("plugin.json"));
-    let mcp_exists = is_executable_file(&native_binary_path(&isolated.plugin_dir));
-    let valid = manifest
-        .as_ref()
-        .and_then(|m| m.get("name"))
-        .and_then(Value::as_str)
-        == Some(PLUGIN_NAME)
-        && mcp_exists;
-    let version = manifest
-        .as_ref()
-        .and_then(|m| m.get("version"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    if st.file_type().is_symlink() {
-        let link_target = fs::read_link(&isolated.plugin_dir)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-        if !valid {
-            return base_fields("broken", Some("symlink"), link_target, None, None);
+        if valid {
+            ver = mf
+                .as_ref()
+                .and_then(|m| m.get("version")?.as_str())
+                .map(str::to_string);
+            if disabled {
+                status = "disabled";
+            } else if is_link && cfg!(windows) {
+                status = "unsupported-link";
+                reason = Some("windows-junction-skipped-by-agy");
+            } else {
+                status = "ok";
+            }
+        } else {
+            status = "broken";
         }
-        if disabled {
-            return base_fields("disabled", Some("symlink"), link_target, version, None);
-        }
-        if cfg!(windows) {
-            return base_fields(
-                "unsupported-link",
-                Some("symlink"),
-                link_target,
-                version,
-                Some("windows-junction-skipped-by-agy"),
-            );
-        }
-        return base_fields("ok", Some("symlink"), link_target, version, None);
     }
-
-    if !valid {
-        return base_fields("broken", Some("copied"), None, None, None);
+    let mut out = json!({
+        "geminiRoot": iso.gemini_root.to_string_lossy(), "pluginDir": iso.plugin_dir.to_string_lossy(),
+        "label": iso.label, "status": status, "mode": mode, "linkTarget": link, "version": ver,
+    });
+    if let (Some(m), Some(r)) = (out.as_object_mut(), reason) {
+        m.insert("reason".into(), json!(r));
     }
-    base_fields(
-        if disabled { "disabled" } else { "ok" },
-        Some("copied"),
-        None,
-        version,
-        None,
-    )
+    out
 }
 
-/// Spawn `executable` as an MCP stdio server and verify `initialize`, `tools/list`,
-/// and (when `probe_call_dir` is provided) a read-only `batch_search` `tools/call`.
 pub(crate) fn verify_mcp_binary_live(
     executable: &Path,
     args: &[String],
     probe_call_dir: Option<&Path>,
 ) -> Result<McpSmokeResult, String> {
-    let mut child = Command::new(executable)
-        .args(args)
+    let mut payload = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"agy-fast-doctor","version":"1.0"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    );
+    let sent_call = probe_call_dir.is_some_and(|d| d.join("plugin.json").is_file());
+    if sent_call && let Some(dir) = probe_call_dir {
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"batch_search","arguments":{"cwd":dir.to_string_lossy(),"queries":[{"type":"glob","pattern":"plugin.json"}]}}});
+        let _ = std::fmt::Write::write_fmt(&mut payload, format_args!("{call}\n"));
+    }
+    let mut cmd = Command::new(executable);
+    cmd.args(args)
         .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_TOOLS")
-        .env_remove("AGY_FAST_INVOKED_AS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", executable.display()))?;
-
-    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
-    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
-
-    let mut sent_call = false;
-    if let Some(mut stdin) = child.stdin.take() {
-        let init = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": { "name": "agy-fast-doctor", "version": "1.0" }
-            }
-        });
-        let notified = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-        let _ = writeln!(stdin, "{init}");
-        let _ = writeln!(stdin, "{notified}");
-        let _ = writeln!(stdin, "{list}");
-        if let Some(dir) = probe_call_dir
-            && dir.join("plugin.json").is_file()
-        {
-            let call = json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "batch_search",
-                    "arguments": {
-                        "cwd": dir.to_string_lossy(),
-                        "queries": [{ "type": "glob", "pattern": "plugin.json" }]
-                    }
-                }
-            });
-            let _ = writeln!(stdin, "{call}");
-            sent_call = true;
-        }
-    }
-
-    let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {
-        ChildWaitOutcome::Exited(st) => st,
-        ChildWaitOutcome::TimedOut => {
-            return Err(String::from("MCP server smoke test timed out after 5s"));
-        }
-        ChildWaitOutcome::Error(e) => {
-            return Err(format!("Failed waiting for MCP server: {e}"));
-        }
+        .env_remove("AGY_FAST_INVOKED_AS");
+    let cap = spawn_and_capture(
+        &mut cmd,
+        Some(payload.as_bytes()),
+        AGY_CMD_TIMEOUT,
+        "MCP server",
+    )?;
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&cap.stdout),
+        String::from_utf8_lossy(&cap.stderr),
+    );
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
     };
-
-    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
-    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "MCP stdout")?;
-    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "MCP stderr")?;
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !cap.status.success() {
+        return Err(format!(
+            "MCP server exited with {:?}: {detail}",
+            cap.status.code()
+        ));
+    }
     let lines: Vec<&str> = stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if !status.success() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        return Err(format!(
-            "MCP server exited with {:?}{}",
-            status.code(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        ));
-    }
     if lines.len() < 2 {
-        let detail = if stderr.is_empty() {
-            stdout.as_ref()
-        } else {
-            stderr.as_ref()
-        };
         return Err(format!(
             "MCP server returned incomplete response (exit {:?}): {detail}",
-            status.code()
+            cap.status.code()
         ));
     }
-    let mut init_resp: Option<Value> = None;
-    let mut list_resp: Option<Value> = None;
-    let mut call_resp: Option<Value> = None;
-    let mut first_parse_err: Option<String> = None;
+
+    let (mut init_r, mut list_r, mut call_r, mut parse_err) = (None, None, None, None);
     for line in &lines {
         match serde_json::from_str::<Value>(line) {
-            Ok(val) => match val.get("id").and_then(Value::as_i64) {
-                Some(1) => init_resp = Some(val),
-                Some(2) => list_resp = Some(val),
-                Some(3) => call_resp = Some(val),
+            Ok(v) => match v.get("id").and_then(Value::as_i64) {
+                Some(1) => init_r = Some(v),
+                Some(2) => list_r = Some(v),
+                Some(3) => call_r = Some(v),
                 _ => {}
             },
-            Err(e) => {
-                if first_parse_err.is_none() {
-                    first_parse_err = Some(e.to_string());
-                }
-            }
+            Err(e) if parse_err.is_none() => parse_err = Some(e.to_string()),
+            Err(_) => {}
         }
     }
-    let init_resp = init_resp.ok_or_else(|| {
-        first_parse_err.as_deref().map_or_else(
-            || String::from("MCP server omitted initialize response (id=1)"),
+    let init_r = init_r.ok_or_else(|| {
+        parse_err.as_deref().map_or_else(
+            || "MCP server omitted initialize response (id=1)".into(),
             |e| format!("Invalid MCP initialize JSON: {e}"),
         )
     })?;
-    let list_resp = list_resp.ok_or_else(|| {
-        first_parse_err.as_deref().map_or_else(
-            || String::from("MCP server omitted tools/list response (id=2)"),
+    let list_r = list_r.ok_or_else(|| {
+        parse_err.as_deref().map_or_else(
+            || "MCP server omitted tools/list response (id=2)".into(),
             |e| format!("Invalid MCP tools/list JSON: {e}"),
         )
     })?;
-    let tools_arr = list_resp
-        .get("result")
-        .and_then(|r| r.get("tools"))
+    let tools_arr = list_r
+        .pointer("/result/tools")
         .and_then(Value::as_array)
-        .filter(|_| {
-            init_resp
-                .get("result")
-                .and_then(|r| r.get("serverInfo"))
-                .is_some()
-        })
-        .ok_or_else(|| String::from("Invalid MCP JSON-RPC responses"))?;
-
+        .filter(|_| init_r.pointer("/result/serverInfo").is_some())
+        .ok_or_else(|| "Invalid MCP JSON-RPC responses".to_string())?;
     let tools: Vec<String> = tools_arr
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
     if sent_call && tools.iter().any(|t| t == "batch_search") {
-        let Some(call_resp) = call_resp else {
-            return Err(String::from(
-                "MCP server omitted expected tools/call smoke probe response",
-            ));
-        };
-        let is_err = call_resp
-            .get("result")
-            .and_then(|r| r.get("isError"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let has_content = call_resp
-            .get("result")
-            .and_then(|r| r.get("content"))
-            .and_then(Value::as_array)
-            .is_some_and(|c| !c.is_empty());
-        if call_resp.get("error").is_some() || is_err || !has_content {
-            return Err(format!("MCP tools/call smoke probe failed: {call_resp}"));
+        let call_r = call_r.ok_or_else(|| {
+            "MCP server omitted expected tools/call smoke probe response".to_string()
+        })?;
+        if call_r.get("error").is_some()
+            || call_r
+                .pointer("/result/isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || call_r
+                .pointer("/result/content")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            return Err(format!("MCP tools/call smoke probe failed: {call_r}"));
         }
     }
-
-    let schema_type = tools_arr
+    let schema = tools_arr
         .iter()
         .find(|t| t.get("name").and_then(Value::as_str) == Some("apply_edits"))
         .map_or_else(
-            || String::from("disabled"),
+            || "disabled".into(),
             |t| {
-                t.get("inputSchema")
-                    .and_then(|s| s.get("properties"))
-                    .and_then(|p| p.get("edits"))
-                    .and_then(|e| e.get("type"))
+                t.pointer("/inputSchema/properties/edits/type")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
-                    .to_string()
+                    .into()
             },
         );
     Ok(McpSmokeResult {
         tools,
-        apply_edits_schema_type: schema_type,
+        apply_edits_schema_type: schema,
     })
 }
 
-/// Spawn `executable session-start` and return `(latency_ms, output_bytes)`.
 pub(crate) fn verify_session_start_hook_live(
     executable: &Path,
     plugin_dir: &Path,
     workspace_dir: &Path,
 ) -> Result<(u64, usize), String> {
-    let started = Instant::now();
-    let hook_payload = if workspace_dir.is_dir() {
-        json!({ "cwd": workspace_dir.to_string_lossy() }).to_string()
+    let payload = if workspace_dir.is_dir() {
+        format!("{}\n", json!({ "cwd": workspace_dir.to_string_lossy() }))
     } else {
-        String::from("{}")
+        "{}\n".into()
     };
     let mut cmd = Command::new(executable);
     cmd.arg("session-start")
@@ -703,58 +529,26 @@ pub(crate) fn verify_session_start_hook_live(
         .env("AGY_FAST_AUTO_UPDATE", "off")
         .env("AGY_FAST_SWARM_RULES", "off")
         .env("AGY_FAST_TELEMETRY", "0")
-        .env_remove("AGY_FAST_INVOKED_AS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("AGY_FAST_INVOKED_AS");
     if workspace_dir.is_dir() {
         cmd.current_dir(workspace_dir);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "Failed to spawn SessionStart hook {}: {e}",
-            executable.display()
-        )
-    })?;
-
-    let stdout_rx = child.stdout.take().map(spawn_pipe_reader);
-    let stderr_rx = child.stderr.take().map(spawn_pipe_reader);
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{hook_payload}");
-    }
-
-    let status = match wait_child_with_timeout(&mut child, AGY_CMD_TIMEOUT) {
-        ChildWaitOutcome::Exited(st) => st,
-        ChildWaitOutcome::TimedOut => {
-            return Err(String::from("SessionStart hook timed out after 5s"));
-        }
-        ChildWaitOutcome::Error(e) => {
-            return Err(format!("Failed waiting for SessionStart hook: {e}"));
-        }
-    };
-
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let capture_deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
-    let stdout_bytes = recv_pipe_bounded(stdout_rx, capture_deadline, "SessionStart stdout")?;
-    let stderr_bytes = recv_pipe_bounded(stderr_rx, capture_deadline, "SessionStart stderr")?;
-
-    if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let detail = stderr_text.trim();
+    let cap = spawn_and_capture(
+        &mut cmd,
+        Some(payload.as_bytes()),
+        AGY_CMD_TIMEOUT,
+        "SessionStart hook",
+    )?;
+    if !cap.status.success() {
+        let d = String::from_utf8_lossy(&cap.stderr);
         return Err(format!(
-            "SessionStart hook exited with {:?}{}",
-            status.code(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
+            "SessionStart hook exited with {:?}: {}",
+            cap.status.code(),
+            d.trim()
         ));
     }
-    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    if stdout_text.trim().is_empty() {
-        return Err(String::from("SessionStart hook returned empty output"));
+    if String::from_utf8_lossy(&cap.stdout).trim().is_empty() {
+        return Err("SessionStart hook returned empty output".into());
     }
-    Ok((latency_ms, stdout_bytes.len()))
+    Ok((cap.elapsed_ms, cap.stdout.len()))
 }

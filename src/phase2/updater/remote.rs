@@ -1,153 +1,28 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 use serde_json::Value;
 
-use crate::utils::fs_utils::{
-    HARDENED_GIT_CONFIG_ARGS, is_native_rust_plugin_install, read_regular_file_nofollow_bounded,
-    resolve_path,
-};
+use crate::phase2::installer::has_control_chars;
+use crate::utils::fs_utils::resolve_path;
 
-use super::checksum::{compare_semver, parse_semver, pick_latest_semver_tag};
-use super::has_control_chars;
-use super::http::{HttpClient, percent_encode_component};
-use super::state::{read_json_object, resolve_node_command_for_plugin};
+use super::checksum::{compare_semver, parse_semver};
+use super::http::{HttpClient, UreqHttpClient, percent_encode_component};
 use super::types::{
-    EnvMap, GITHUB_SLUG_RE, InstallKind, MAX_CHILD_PIPE_BYTES, MAX_STAGED_FILE_BYTES,
-    PIPE_JOIN_TIMEOUT, REPO_FILE_RE, REPO_LOCAL_RE, REPO_SCHEME_RE, REPO_SCP_RE, RemoteVersionInfo,
-    RemoteVersionSource, StagedVerifyResult, UPDATER_OPTIONAL_FILES, UPDATER_RUNTIME_FILES,
-    UpdateChannel,
+    EnvMap, GITHUB_SLUG_RE, InstallKind, REPO_FILE_RE, REPO_LOCAL_RE, REPO_SCHEME_RE, REPO_SCP_RE,
+    RemoteVersionInfo, RemoteVersionSource, UpdateChannel,
 };
 
-pub(crate) struct ExecResult {
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) timed_out: bool,
-    pub(crate) error: Option<String>,
-}
-
-pub(super) fn non_interactive_git_env(base: &EnvMap) -> EnvMap {
-    let mut out = base.clone();
-    out.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-    out.insert("GIT_ASKPASS".to_string(), String::new());
-    out.insert("SSH_ASKPASS".to_string(), String::new());
-    out.insert(
-        "GIT_SSH_COMMAND".to_string(),
-        base.get("GIT_SSH_COMMAND")
-            .cloned()
-            .unwrap_or_else(|| "ssh -o BatchMode=yes".to_string()),
-    );
-    out
-}
-
-fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(reader) = pipe {
-            let _ = reader.take(MAX_CHILD_PIPE_BYTES).read_to_end(&mut buf);
-        }
-        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-    });
-    rx
-}
-
-pub(crate) fn exec_binary_with_timeout(
-    bin: &str,
-    args: &[&str],
-    cwd: &Path,
-    timeout_ms: u64,
-    env: &EnvMap,
-) -> ExecResult {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            return ExecResult {
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-
-    let stdout_rx = spawn_bounded_pipe_reader(child.stdout.take());
-    let stderr_rx = spawn_bounded_pipe_reader(child.stderr.take());
-
-    let mut timed_out = false;
-    let exit_code = match crate::phase2::installer::agy_cli::wait_child_with_timeout(
-        &mut child,
-        Duration::from_millis(timeout_ms),
-    ) {
-        crate::phase2::installer::agy_cli::ChildWaitOutcome::Exited(status) => status.code(),
-        crate::phase2::installer::agy_cli::ChildWaitOutcome::TimedOut => {
-            timed_out = true;
-            None
-        }
-        crate::phase2::installer::agy_cli::ChildWaitOutcome::Error(_) => None,
-    };
-
-    let join_deadline = Instant::now() + PIPE_JOIN_TIMEOUT;
-    let stdout = stdout_rx
-        .recv_timeout(join_deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_default();
-    let stderr = stderr_rx
-        .recv_timeout(join_deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or_default();
-    ExecResult {
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
-        error: None,
-    }
-}
-
-pub(super) fn exec_hardened_git_with_timeout(
-    git_args: &[&str],
-    cwd: &Path,
-    timeout_ms: u64,
-    env: &EnvMap,
-) -> ExecResult {
-    let mut full_args: Vec<&str> =
-        Vec::with_capacity(HARDENED_GIT_CONFIG_ARGS.len() + 4 + git_args.len());
-    full_args.extend_from_slice(HARDENED_GIT_CONFIG_ARGS);
-    full_args.extend_from_slice(&[
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "protocol.ext.allow=never",
-    ]);
-    full_args.extend_from_slice(git_args);
-    exec_binary_with_timeout("git", &full_args, cwd, timeout_ms, env)
-}
+const GH_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/vnd.github+json"),
+    ("User-Agent", "agy-fast-updater"),
+];
+const MAX_GITHUB_TAG_PAGES: usize = 10;
 
 #[must_use]
-pub fn detect_install_kind(plugin_dir: &Path, env: &EnvMap) -> InstallKind {
+pub fn detect_install_kind(plugin_dir: &Path, _env: &EnvMap) -> InstallKind {
     let resolved = resolve_path(&plugin_dir.to_string_lossy(), None);
     let Ok(lst) = fs::symlink_metadata(&resolved) else {
         return InstallKind::Copied;
@@ -155,604 +30,551 @@ pub fn detect_install_kind(plugin_dir: &Path, env: &EnvMap) -> InstallKind {
     if lst.file_type().is_symlink() {
         return InstallKind::Symlink;
     }
-
     let norm = resolved
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    let is_plugin_install_dir =
-        norm.ends_with("/plugins/agy-fast") || norm.contains("/plugins/agy-fast/");
-
+    let is_pdir = norm.ends_with("/plugins/agy-fast") || norm.contains("/plugins/agy-fast/");
     if resolved.join(".git").exists() {
-        let git_env = non_interactive_git_env(env);
-        let status_res =
-            exec_hardened_git_with_timeout(&["status", "--porcelain"], &resolved, 4_000, &git_env);
-        if status_res.error.is_some()
-            || status_res.timed_out
-            || status_res.exit_code != Some(0)
-            || !status_res.stdout.trim().is_empty()
-        {
-            return InstallKind::GitDirty;
-        }
-        return if is_plugin_install_dir {
+        return if is_pdir {
             InstallKind::GitClone
         } else {
             InstallKind::DevSource
         };
     }
-
-    if !is_plugin_install_dir && resolved.join("src").exists() {
-        return InstallKind::DevSource;
+    if !is_pdir && resolved.join("src").exists() {
+        InstallKind::DevSource
+    } else {
+        InstallKind::Copied
     }
-    InstallKind::Copied
 }
 
 pub fn extract_github_slug(repo_url: &str) -> Option<String> {
-    let caps = GITHUB_SLUG_RE.as_ref()?.captures(repo_url.trim())?;
-    let slug = caps.get(1)?.as_str();
-    if slug.contains("..") {
-        return None;
-    }
-    Some(slug.to_string())
+    let slug = GITHUB_SLUG_RE
+        .as_ref()?
+        .captures(repo_url.trim())?
+        .get(1)?
+        .as_str();
+    (!slug.contains("..")).then(|| slug.into())
 }
 
 pub fn build_github_release_url(
-    repo_url: &str,
+    repo: &str,
     git_ref: Option<&str>,
-    commit_sha: Option<&str>,
+    sha: Option<&str>,
 ) -> Option<String> {
-    let slug = extract_github_slug(repo_url)?;
-    let trimmed_ref = git_ref.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(r) = trimmed_ref
-        && parse_semver(r).is_some()
-    {
+    let slug = extract_github_slug(repo)?;
+    let r = git_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(t) = r.filter(|x| parse_semver(x).is_some()) {
         return Some(format!(
             "https://github.com/{slug}/releases/tag/{}",
-            percent_encode_component(r)
+            percent_encode_component(t)
         ));
     }
-    if let Some(sha) = commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(s) = sha.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(format!(
             "https://github.com/{slug}/commit/{}",
-            percent_encode_component(sha)
+            percent_encode_component(s)
         ));
     }
-    if let Some(r) = trimmed_ref {
+    if let Some(t) = r {
         return Some(format!(
             "https://github.com/{slug}/tree/{}",
-            percent_encode_component(r)
+            percent_encode_component(t)
         ));
     }
     Some(format!("https://github.com/{slug}/releases"))
 }
 
 pub fn build_github_compare_url(
-    repo_url: &str,
-    from_version: &str,
+    repo: &str,
+    from_ver: &str,
     to_ref: Option<&str>,
-    to_commit_sha: Option<&str>,
+    to_sha: Option<&str>,
 ) -> Option<String> {
-    let slug = extract_github_slug(repo_url)?;
-    let (maj, min, pat) = parse_semver(from_version)?;
-    let from_tag = format!("v{maj}.{min}.{pat}");
-    let trimmed_ref = to_ref.map(str::trim).filter(|s| !s.is_empty());
-    let to_target = if let Some(r) = trimmed_ref
-        && parse_semver(r).is_some()
-    {
-        Some(r)
-    } else {
-        to_commit_sha
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(trimmed_ref)
-    }?;
-    if to_target == from_tag {
-        return None;
-    }
-    Some(format!(
-        "https://github.com/{slug}/compare/{}...{}",
-        percent_encode_component(&from_tag),
-        percent_encode_component(to_target)
-    ))
+    let slug = extract_github_slug(repo)?;
+    let (a, b, c) = parse_semver(from_ver)?;
+    let from = format!("v{a}.{b}.{c}");
+    let r = to_ref.map(str::trim).filter(|s| !s.is_empty());
+    let to = r
+        .filter(|x| parse_semver(x).is_some())
+        .or_else(|| to_sha.map(str::trim).filter(|s| !s.is_empty()))
+        .or(r)?;
+    (to != from).then(|| {
+        format!(
+            "https://github.com/{slug}/compare/{}...{}",
+            percent_encode_component(&from),
+            percent_encode_component(to)
+        )
+    })
 }
 
-fn sanitize_github_html_url(raw: Option<&str>, fallback: Option<String>) -> Option<String> {
-    if let Some(s) = raw {
-        let trimmed = s.trim();
-        if trimmed
-            .get(..19)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://github.com/"))
-        {
-            return Some(trimmed.to_string());
-        }
-    }
-    fallback
+fn sanitize_gh_url(raw: Option<&str>, fb: Option<String>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|t| {
+            t.get(..19)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://github.com/"))
+        })
+        .map(str::to_string)
+        .or(fb)
 }
 
 pub fn is_valid_repo_url_format(trimmed: &str) -> bool {
-    if trimmed.is_empty() || trimmed.starts_with('-') || has_control_chars(trimmed) {
-        return false;
-    }
-    REPO_SCHEME_RE
-        .as_ref()
-        .is_some_and(|re| re.is_match(trimmed))
-        || REPO_FILE_RE.as_ref().is_some_and(|re| re.is_match(trimmed))
-        || REPO_SCP_RE.as_ref().is_some_and(|re| re.is_match(trimmed))
-        || REPO_LOCAL_RE
-            .as_ref()
-            .is_some_and(|re| re.is_match(trimmed))
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && !has_control_chars(trimmed)
+        && [&REPO_SCHEME_RE, &REPO_FILE_RE, &REPO_SCP_RE, &REPO_LOCAL_RE]
+            .iter()
+            .any(|re| re.as_ref().is_some_and(|r| r.is_match(trimmed)))
 }
 
 pub fn validate_repo_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if !is_valid_repo_url_format(trimmed) {
-        return Err(format!("Invalid update repository URL: {raw}"));
+    let t = raw.trim();
+    is_valid_repo_url_format(t)
+        .then(|| t.into())
+        .ok_or_else(|| format!("Invalid update repository URL: {raw}"))
+}
+
+fn gh_get_json(
+    http: &dyn HttpClient,
+    url: &str,
+    timeout_ms: u64,
+    label: &str,
+    slug: &str,
+) -> Result<Option<Value>, String> {
+    let res = http.get(url, GH_HEADERS, timeout_ms)?;
+    if (200..300).contains(&res.status) {
+        return serde_json::from_str(&res.body)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
-    Ok(trimmed.to_string())
+    if label == "releases" && res.status == 404 {
+        return Ok(None);
+    }
+    Err(format!(
+        "GitHub {label} API returned HTTP {} for {slug}",
+        res.status
+    ))
+}
+
+fn gh_get_json_with_link(
+    http: &dyn HttpClient,
+    url: &str,
+    timeout_ms: u64,
+    label: &str,
+    slug: &str,
+) -> Result<(Option<Value>, Option<String>), String> {
+    let res = http.get_with_link(url, GH_HEADERS, timeout_ms)?;
+    if (200..300).contains(&res.status) {
+        let val = serde_json::from_str(&res.body).map_err(|e| e.to_string())?;
+        return Ok((Some(val), res.link));
+    }
+    if label == "releases" && res.status == 404 {
+        return Ok((None, None));
+    }
+    Err(format!(
+        "GitHub {label} API returned HTTP {} for {slug}",
+        res.status
+    ))
+}
+
+fn split_link_entries(header: &str) -> Vec<&str> {
+    let (mut entries, mut start, mut in_quotes, mut escaped, mut in_angle) =
+        (Vec::new(), 0usize, false, false, false);
+    for (idx, ch) in header.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                '<' => in_angle = true,
+                '>' => in_angle = false,
+                ',' if !in_angle => {
+                    entries.push(header[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = header[start..].trim();
+    if !tail.is_empty() {
+        entries.push(tail);
+    }
+    entries
+}
+
+fn extract_next_link(header: &str) -> Option<String> {
+    for entry in split_link_entries(header) {
+        let rest = entry.strip_prefix('<')?;
+        let gt = rest.find('>')?;
+        let url = rest[..gt].trim();
+        let params = &rest[gt + 1..];
+        let is_next = params.split(';').skip(1).any(|param| {
+            let Some((k, v)) = param.split_once('=') else {
+                return false;
+            };
+            if !k.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let vt = v.trim();
+            let unquoted = vt
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(vt);
+            unquoted
+                .split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("next"))
+        });
+        if is_next && !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn validate_tags_next_url(raw: &str, slug: &str) -> Result<String, String> {
+    let validated = super::http::validate_redirect_url(raw, &["api.github.com"])?;
+    let after_scheme = validated
+        .get(8..)
+        .ok_or_else(|| format!("Invalid GitHub tags pagination URL for {slug}: {validated}"))?;
+    let path_start = after_scheme.find('/').ok_or_else(|| {
+        format!("Invalid GitHub tags pagination URL path for {slug}: {validated}")
+    })?;
+    let rest = &after_scheme[path_start..];
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let expected_repo_path = format!("/repos/{slug}/tags");
+    let is_repo_tags = path.eq_ignore_ascii_case(&expected_repo_path);
+    let is_repo_id_tags = path
+        .strip_prefix("/repositories/")
+        .and_then(|r| r.strip_suffix("/tags"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    if is_repo_tags || is_repo_id_tags {
+        Ok(validated)
+    } else {
+        Err(format!(
+            "Refusing unexpected GitHub tags pagination URL for {slug}: {validated}"
+        ))
+    }
+}
+
+fn resolve_tag_commits(
+    http: &dyn HttpClient,
+    slug: &str,
+    tag: &str,
+    timeout_ms: u64,
+) -> (Option<String>, Option<String>) {
+    let enc = super::percent_encode_component(tag);
+    let url = format!("https://api.github.com/repos/{slug}/git/ref/tags/{enc}");
+    let Ok(Some(rf)) = gh_get_json(http, &url, timeout_ms, "git ref", slug) else {
+        return (None, None);
+    };
+    let Some(obj_sha) = rf.pointer("/object/sha").and_then(Value::as_str) else {
+        return (None, None);
+    };
+    if rf.pointer("/object/type").and_then(Value::as_str) == Some("tag") {
+        let tu = format!(
+            "https://api.github.com/repos/{slug}/git/tags/{}",
+            super::percent_encode_component(obj_sha)
+        );
+        if let Ok(Some(to)) = gh_get_json(http, &tu, timeout_ms, "git tag", slug)
+            && let Some(csha) = to.pointer("/object/sha").and_then(Value::as_str)
+        {
+            return (Some(csha.to_string()), Some(obj_sha.to_string()));
+        }
+        return (None, Some(obj_sha.to_string()));
+    }
+    (Some(obj_sha.to_string()), None)
 }
 
 pub fn fetch_latest_remote_version(
     repo_url: &str,
     channel: UpdateChannel,
     timeout_ms: u64,
-    env: &EnvMap,
+    _env: &EnvMap,
     client: Option<&dyn HttpClient>,
 ) -> Result<RemoteVersionInfo, String> {
-    let safe_repo_url = validate_repo_url(repo_url)?;
-    let git_env = non_interactive_git_env(env);
-    let slug = extract_github_slug(&safe_repo_url);
-    let gh_headers = [
-        ("Accept", "application/vnd.github+json"),
-        ("User-Agent", "agy-fast-updater"),
-    ];
-    let tmp_dir = std::env::temp_dir();
-    let mut git_unavailable_or_failed = false;
+    let repo = validate_repo_url(repo_url)?;
+    let slug = extract_github_slug(&repo)
+        .ok_or_else(|| format!("Native updater requires a GitHub repository URL: {repo}"))?;
+    let default_client = UreqHttpClient;
+    let http = client.unwrap_or(&default_client);
 
-    if channel == UpdateChannel::Release {
-        let mut confirmed_untagged = false;
-        let tags_res = exec_hardened_git_with_timeout(
-            &["ls-remote", "--tags", "--", &safe_repo_url],
-            &tmp_dir,
+    if channel == UpdateChannel::Main {
+        let json = gh_get_json(
+            http,
+            &format!("https://api.github.com/repos/{slug}/commits/main"),
             timeout_ms,
-            &git_env,
-        );
-        if tags_res.error.is_none() && !tags_res.timed_out && tags_res.exit_code == Some(0) {
-            if let Some(latest) = pick_latest_semver_tag(&tags_res.stdout) {
-                let release_url = build_github_release_url(
-                    &safe_repo_url,
-                    Some(&latest.tag),
-                    Some(&latest.commit_sha),
-                );
-                return Ok(RemoteVersionInfo {
-                    git_ref: latest.tag,
-                    version: Some(latest.version),
-                    commit_sha: Some(latest.commit_sha),
-                    tag_object_sha: latest.tag_object_sha,
-                    release_url,
-                    published_at: None,
-                    source: RemoteVersionSource::GitTags,
-                });
-            }
-            confirmed_untagged = true;
-        } else {
-            git_unavailable_or_failed = true;
-            let (Some(slug_str), Some(http)) = (slug.as_deref(), client) else {
-                let stderr = tags_res.stderr.trim();
-                let msg = if !stderr.is_empty() {
-                    stderr.to_string()
-                } else if let Some(err) = tags_res.error {
-                    err
-                } else if tags_res.timed_out {
-                    format!("Timed out checking releases from: {safe_repo_url}")
-                } else {
-                    format!("Unable to reach update source: {safe_repo_url}")
-                };
-                return Err(msg);
-            };
-
-            let rel_url = format!("https://api.github.com/repos/{slug_str}/releases/latest");
-            let rel_res = http.get(&rel_url, &gh_headers, timeout_ms)?;
-            let check_tags_api = if (200..300).contains(&rel_res.status) {
-                let json: Value =
-                    serde_json::from_str(&rel_res.body).map_err(|err| err.to_string())?;
-                if let Some(tag_name) = json.get("tag_name").and_then(Value::as_str)
-                    && let Some((maj, min, pat)) = parse_semver(tag_name)
-                {
-                    let tag = tag_name.trim().to_string();
-                    let fallback = build_github_release_url(&safe_repo_url, Some(&tag), None);
-                    return Ok(RemoteVersionInfo {
-                        git_ref: tag,
-                        version: Some(format!("{maj}.{min}.{pat}")),
-                        commit_sha: None,
-                        tag_object_sha: None,
-                        release_url: sanitize_github_html_url(
-                            json.get("html_url").and_then(Value::as_str),
-                            fallback,
-                        ),
-                        published_at: json
-                            .get("published_at")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        source: RemoteVersionSource::GithubApi,
-                    });
-                }
-                true
-            } else if rel_res.status == 404 {
-                true
-            } else {
-                return Err(format!(
-                    "GitHub releases API returned HTTP {} for {slug_str}",
-                    rel_res.status
-                ));
-            };
-
-            if check_tags_api {
-                let tags_url = format!("https://api.github.com/repos/{slug_str}/tags?per_page=30");
-                let tags_api_res = http.get(&tags_url, &gh_headers, timeout_ms)?;
-                if !(200..300).contains(&tags_api_res.status) {
-                    return Err(format!(
-                        "GitHub tags API returned HTTP {} for {slug_str}",
-                        tags_api_res.status
-                    ));
-                }
-                let raw_tags: Value =
-                    serde_json::from_str(&tags_api_res.body).map_err(|err| err.to_string())?;
-                let Some(arr) = raw_tags.as_array() else {
-                    return Err(format!("Invalid GitHub tags API response for {slug_str}"));
-                };
-                let mut best: Option<(String, String, Option<String>)> = None;
-                for item in arr {
-                    let Some(name) = item.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some((maj, min, pat)) = parse_semver(name) else {
-                        continue;
-                    };
-                    let version = format!("{maj}.{min}.{pat}");
-                    let is_newer = best
-                        .as_ref()
-                        .is_none_or(|b| compare_semver(&version, &b.1) == Ordering::Greater);
-                    if is_newer {
-                        let sha = item
-                            .get("commit")
-                            .and_then(|c| c.get("sha"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        best = Some((name.trim().to_string(), version, sha));
-                    }
-                }
-                if let Some((tag, version, commit_sha)) = best {
-                    let release_url =
-                        build_github_release_url(&safe_repo_url, Some(&tag), commit_sha.as_deref());
-                    return Ok(RemoteVersionInfo {
-                        git_ref: tag,
-                        version: Some(version),
-                        commit_sha,
-                        tag_object_sha: None,
-                        release_url,
-                        published_at: None,
-                        source: RemoteVersionSource::GithubApi,
-                    });
-                }
-                confirmed_untagged = true;
-            }
-        }
-
-        if !confirmed_untagged {
-            return Err(format!(
-                "Unable to determine release version from: {safe_repo_url}"
-            ));
-        }
-    }
-
-    let mut head_err = String::new();
-    if !git_unavailable_or_failed {
-        let head_res = exec_hardened_git_with_timeout(
-            &["ls-remote", "--", &safe_repo_url, "refs/heads/main", "HEAD"],
-            &tmp_dir,
-            timeout_ms,
-            &git_env,
-        );
-        if head_res.error.is_none() && !head_res.timed_out && head_res.exit_code == Some(0) {
-            let mut entries: Vec<(&str, &str)> = Vec::new();
-            for line in head_res.stdout.lines() {
-                let mut parts = line.split_whitespace();
-                if let (Some(sha), Some(r)) = (parts.next(), parts.next())
-                    && !sha.is_empty()
-                {
-                    entries.push((sha, r));
-                }
-            }
-            let main_entry = entries
-                .iter()
-                .find(|&&(_, r)| r == "refs/heads/main")
-                .copied();
-            if let Some((sha, _)) = main_entry.or_else(|| entries.first().copied()) {
-                let git_ref = if main_entry.is_some() { "main" } else { "HEAD" };
-                return Ok(RemoteVersionInfo {
-                    git_ref: git_ref.to_string(),
-                    version: None,
-                    commit_sha: Some(sha.to_string()),
-                    tag_object_sha: None,
-                    release_url: build_github_release_url(&safe_repo_url, Some(git_ref), Some(sha)),
-                    published_at: None,
-                    source: RemoteVersionSource::GitMain,
-                });
-            }
-        }
-        let stderr = head_res.stderr.trim();
-        if !stderr.is_empty() {
-            head_err = stderr.to_string();
-        } else if let Some(err) = head_res.error {
-            head_err = err;
-        } else if head_res.timed_out {
-            head_err = format!("Timed out checking main branch from: {safe_repo_url}");
-        }
-    }
-
-    if let (Some(slug_str), Some(http)) = (slug.as_deref(), client) {
-        let url = format!("https://api.github.com/repos/{slug_str}/commits/main");
-        let commit_res = http.get(&url, &gh_headers, timeout_ms)?;
-        if !(200..300).contains(&commit_res.status) {
-            return Err(format!(
-                "GitHub commits API returned HTTP {} for {slug_str}",
-                commit_res.status
-            ));
-        }
-        let json: Value = serde_json::from_str(&commit_res.body).map_err(|err| err.to_string())?;
-        if let Some(sha) = json
+            "commits",
+            &slug,
+        )?
+        .ok_or_else(|| format!("GitHub commits API returned empty response for {slug}"))?;
+        let sha = json
             .get("sha")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let published_at = json
-                .pointer("/commit/committer/date")
-                .or_else(|| json.pointer("/commit/author/date"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let fallback = build_github_release_url(&safe_repo_url, Some("main"), Some(sha));
-            return Ok(RemoteVersionInfo {
-                git_ref: "main".to_string(),
-                version: None,
-                commit_sha: Some(sha.to_string()),
-                tag_object_sha: None,
-                release_url: sanitize_github_html_url(
-                    json.get("html_url").and_then(Value::as_str),
-                    fallback,
-                ),
-                published_at,
-                source: RemoteVersionSource::GithubApi,
-            });
-        }
+            .ok_or_else(|| format!("GitHub commits API missing sha for {slug}"))?
+            .to_string();
+        let fb = format!("https://github.com/{slug}/tree/main");
+        return Ok(RemoteVersionInfo {
+            git_ref: "main".into(),
+            version: None,
+            commit_sha: Some(sha),
+            tag_object_sha: None,
+            release_url: sanitize_gh_url(json.get("html_url").and_then(Value::as_str), Some(fb)),
+            published_at: None,
+            source: RemoteVersionSource::GithubApi,
+        });
     }
 
-    Err(if head_err.is_empty() {
-        format!("Unable to reach update source: {safe_repo_url}")
-    } else {
-        head_err
+    if let Some(json) = gh_get_json(
+        http,
+        &format!("https://api.github.com/repos/{slug}/releases/latest"),
+        timeout_ms,
+        "releases",
+        &slug,
+    )? && let Some(tag_raw) = json.get("tag_name").and_then(Value::as_str)
+        && let Some((a, b, c)) = parse_semver(tag_raw)
+    {
+        let tag = tag_raw.trim().to_string();
+        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms);
+        let fb = build_github_release_url(&repo, Some(&tag), commit_sha.as_deref());
+        return Ok(RemoteVersionInfo {
+            git_ref: tag,
+            version: Some(format!("{a}.{b}.{c}")),
+            commit_sha,
+            tag_object_sha,
+            release_url: sanitize_gh_url(json.get("html_url").and_then(Value::as_str), fb),
+            published_at: json
+                .get("published_at")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            source: RemoteVersionSource::GithubApi,
+        });
+    }
+
+    let mut next_url = Some(format!(
+        "https://api.github.com/repos/{slug}/tags?per_page=100"
+    ));
+    let mut visited = HashSet::new();
+    let mut best: Option<(String, String, Option<String>)> = None;
+    let mut pages_fetched = 0usize;
+    let mut truncated = false;
+    while let Some(url) = next_url.take() {
+        if !visited.insert(url.clone()) {
+            break;
+        }
+        let (tags, link_hdr) = gh_get_json_with_link(http, &url, timeout_ms, "tags", &slug)?;
+        pages_fetched += 1;
+        let arr = tags
+            .as_ref()
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Invalid GitHub tags API response for {slug}"))?;
+        if arr.is_empty() {
+            break;
+        }
+        for item in arr {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((a, b, c)) = parse_semver(name) else {
+                continue;
+            };
+            let ver = format!("{a}.{b}.{c}");
+            if best
+                .as_ref()
+                .is_none_or(|x| compare_semver(&ver, &x.1) == Ordering::Greater)
+            {
+                let sha = item
+                    .pointer("/commit/sha")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                best = Some((name.trim().into(), ver, sha));
+            }
+        }
+        if let Some(raw_next) = link_hdr.as_deref().and_then(extract_next_link) {
+            let validated = validate_tags_next_url(&raw_next, &slug)?;
+            if pages_fetched >= MAX_GITHUB_TAG_PAGES {
+                truncated = true;
+                break;
+            }
+            next_url = Some(validated);
+        }
+    }
+    best.map(|(tag, version, sha)| RemoteVersionInfo {
+        release_url: build_github_release_url(&repo, Some(&tag), sha.as_deref()),
+        git_ref: tag,
+        version: Some(version),
+        commit_sha: sha,
+        tag_object_sha: None,
+        published_at: None,
+        source: RemoteVersionSource::GithubApi,
+    })
+    .ok_or_else(|| {
+        if truncated {
+            format!(
+                "No semver release tags found for {slug} within the first {MAX_GITHUB_TAG_PAGES} tag pages"
+            )
+        } else {
+            format!("No semver release tags found for {slug}")
+        }
     })
 }
 
-pub(crate) fn run_mcp_smoke_check(
-    target_path: &Path,
-    is_native_binary: bool,
-    env: &EnvMap,
-) -> bool {
-    let mut clean_env = env.clone();
-    if cfg!(windows) {
-        clean_env.retain(|k, _| {
-            !k.eq_ignore_ascii_case("AGY_FAST_TOOLS")
-                && !k.eq_ignore_ascii_case("AGY_FAST_TELEMETRY")
-        });
-    } else {
-        clean_env.remove("AGY_FAST_TOOLS");
-    }
-    clean_env.insert(String::from("AGY_FAST_TELEMETRY"), String::from("0"));
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-    let mut cmd = if is_native_binary {
-        Command::new(target_path)
-    } else {
-        let node_bin = resolve_node_command_for_plugin("auto", &clean_env, None);
-        let mut c = Command::new(node_bin);
-        c.arg(target_path);
-        c
-    };
-    cmd.env_clear()
-        .envs(&clean_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    use serde_json::json;
 
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
+    use super::super::http::{HttpPageResponse, HttpResponse};
+    use super::*;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let init_msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"updater","version":"1"}}}"#;
-        let list_msg = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
-        let _ = writeln!(stdin, "{init_msg}\n{list_msg}");
+    struct PagedMockHttp {
+        pages: BTreeMap<String, HttpPageResponse>,
     }
 
-    let stdout_rx = spawn_bounded_pipe_reader(child.stdout.take());
-
-    let ok_exit = matches!(
-        crate::phase2::installer::agy_cli::wait_child_with_timeout(&mut child, Duration::from_secs(6)),
-        crate::phase2::installer::agy_cli::ChildWaitOutcome::Exited(status) if status.success()
-    );
-
-    let stdout = stdout_rx
-        .recv_timeout(PIPE_JOIN_TIMEOUT)
-        .unwrap_or_default();
-    if !ok_exit {
-        return false;
-    }
-
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if val.get("id").and_then(Value::as_i64) == Some(2)
-            && let Some(tools) = val.pointer("/result/tools").and_then(Value::as_array)
-        {
-            return tools.len() >= 4;
+    impl HttpClient for PagedMockHttp {
+        fn get(&self, url: &str, _h: &[(&str, &str)], _t: u64) -> Result<HttpResponse, String> {
+            let p = self
+                .pages
+                .get(url)
+                .ok_or_else(|| format!("unexpected URL: {url}"))?;
+            Ok(HttpResponse {
+                status: p.status,
+                body: p.body.clone(),
+            })
         }
-    }
-    false
-}
 
-pub fn verify_staged_plugin(staging_dir: &Path, env: &EnvMap) -> StagedVerifyResult {
-    for &rel in UPDATER_RUNTIME_FILES {
-        if !staging_dir.join(rel).exists() {
-            return StagedVerifyResult {
-                ok: false,
-                version: "0.0.0".to_string(),
-                reason: Some(format!("Missing required file: {rel}")),
-            };
+        fn get_with_link(
+            &self,
+            url: &str,
+            _h: &[(&str, &str)],
+            _t: u64,
+        ) -> Result<HttpPageResponse, String> {
+            self.pages
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("unexpected URL: {url}"))
         }
     }
 
-    let manifest =
-        read_json_object::<serde_json::Map<String, Value>>(&staging_dir.join("plugin.json"));
-    let Some(m) = manifest else {
-        return StagedVerifyResult {
-            ok: false,
-            version: "0.0.0".to_string(),
-            reason: Some("Invalid staged plugin.json manifest".to_string()),
-        };
-    };
-    let name_ok = m.get("name").and_then(Value::as_str) == Some("agy-fast");
-    let version = m
-        .get("version")
-        .and_then(Value::as_str)
-        .filter(|v| parse_semver(v).is_some())
-        .map(str::to_string);
-    let (true, Some(ver)) = (name_ok, version) else {
-        return StagedVerifyResult {
-            ok: false,
-            version: "0.0.0".to_string(),
-            reason: Some("Invalid staged plugin.json manifest".to_string()),
-        };
-    };
-
-    let native_bin_name = if cfg!(windows) {
-        "agy-fast-mcp.exe"
-    } else {
-        "agy-fast-mcp"
-    };
-    let native_bin_path = staging_dir.join("bin").join(native_bin_name);
-    let has_native_bin = fs::symlink_metadata(&native_bin_path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
-    let (smoke_ok, smoke_reason) = if has_native_bin {
-        (
-            run_mcp_smoke_check(&native_bin_path, true, env),
-            "Staged native MCP server smoke check failed",
-        )
-    } else if is_native_rust_plugin_install(staging_dir) {
-        (false, "Missing native MCP server binary in staged plugin")
-    } else {
-        let legacy_entry = staging_dir
-            .join("dist")
-            .join("mcp-server")
-            .with_extension("mjs");
-        if legacy_entry.is_file() {
-            (
-                run_mcp_smoke_check(&legacy_entry, false, env),
-                "Staged MCP server smoke check failed",
-            )
-        } else {
-            (false, "Missing MCP server entrypoint in staged plugin")
-        }
-    };
-    if !smoke_ok {
-        return StagedVerifyResult {
-            ok: false,
-            version: ver,
-            reason: Some(smoke_reason.to_string()),
-        };
-    }
-
-    StagedVerifyResult {
-        ok: true,
-        version: ver,
-        reason: None,
-    }
-}
-
-fn rollback_synced_files(applied: Vec<(PathBuf, Option<PathBuf>)>) {
-    for (prev_dst, prev_backup) in applied.into_iter().rev() {
-        if let Some(backup) = prev_backup {
-            #[cfg(windows)]
-            let _ = fs::remove_file(&prev_dst);
-            let _ = fs::rename(&backup, &prev_dst);
-        } else {
-            let _ = fs::remove_file(&prev_dst);
-        }
-    }
-}
-
-pub fn sync_runtime_files_atomically(src_root: &Path, dst_root: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst_root).map_err(|err| err.to_string())?;
-    let mut to_copy: Vec<&str> = UPDATER_RUNTIME_FILES
-        .iter()
-        .copied()
-        .filter(|&rel| rel != "plugin.json")
-        .collect();
-    for &opt in UPDATER_OPTIONAL_FILES {
-        if fs::symlink_metadata(src_root.join(opt)).is_ok() {
-            to_copy.push(opt);
-        }
-    }
-    to_copy.push("plugin.json");
-
-    let backup_dir = tempfile::Builder::new()
-        .prefix(".agy-backup-")
-        .tempdir_in(dst_root)
-        .map_err(|err| err.to_string())?;
-    let mut applied: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(to_copy.len());
-
-    let sync_result: Result<(), String> = (|| {
-        for (seq, rel) in to_copy.into_iter().enumerate() {
-            let src = src_root.join(rel);
-            let dst = dst_root.join(rel);
-            let bytes = read_regular_file_nofollow_bounded(&src, MAX_STAGED_FILE_BYTES, false)
-                .map_err(|err| format!("Failed reading staged file {rel}: {err}"))?;
-            let parent = dst
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(dst_root);
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".agy-tmp-")
-                .tempfile_in(parent)
-                .map_err(|err| err.to_string())?;
-            tmp.write_all(&bytes).map_err(|err| err.to_string())?;
-            tmp.flush().map_err(|err| err.to_string())?;
-
-            let backup = if fs::symlink_metadata(&dst).is_ok() {
-                let backup_path = backup_dir.path().join(seq.to_string());
-                fs::rename(&dst, &backup_path).map_err(|err| err.to_string())?;
-                Some(backup_path)
-            } else {
-                None
-            };
-
-            if let Err(persist_err) = tmp.persist(&dst) {
-                if let Some(backup_path) = backup {
-                    let _ = fs::rename(&backup_path, &dst);
-                }
-                return Err(persist_err.error.to_string());
-            }
-            applied.push((dst, backup));
-        }
+    #[test]
+    fn tags_fallback_follows_next_link_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "https://api.github.com/repos/example/repo/releases/latest".into(),
+            HttpPageResponse {
+                status: 404,
+                body: "{}".into(),
+                link: None,
+            },
+        );
+        pages.insert(
+            "https://api.github.com/repos/example/repo/tags?per_page=100".into(),
+            HttpPageResponse {
+                status: 200,
+                body: json!([{ "name": "v0.5.0", "commit": { "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }]).to_string(),
+                link: Some(r#"<https://api.github.com/repositories/42/tags?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/42/tags?per_page=100&page=2>; rel="last""#.into()),
+            },
+        );
+        pages.insert(
+            "https://api.github.com/repositories/42/tags?per_page=100&page=2".into(),
+            HttpPageResponse {
+                status: 200,
+                body: json!([{ "name": "v0.9.0", "commit": { "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }]).to_string(),
+                link: Some(r#"<https://api.github.com/repositories/42/tags?per_page=100&page=1>; rel="prev""#.into()),
+            },
+        );
+        let client = PagedMockHttp { pages };
+        let res = fetch_latest_remote_version(
+            "https://github.com/example/repo",
+            UpdateChannel::Release,
+            5000,
+            &EnvMap::new(),
+            Some(&client),
+        )?;
+        assert_eq!(res.git_ref, "v0.9.0");
+        assert_eq!(res.version.as_deref(), Some("0.9.0"));
         Ok(())
-    })();
-
-    if let Err(err) = sync_result {
-        rollback_synced_files(applied);
-        return Err(err);
     }
-    drop(backup_dir);
-    Ok(())
+
+    #[test]
+    fn tags_pagination_rejects_untrusted_links_and_caps_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(validate_tags_next_url("https://evil.example/repos/a/b/tags", "a/b").is_err());
+        assert!(validate_tags_next_url("https://api.github.com/users/foo", "a/b").is_err());
+        assert!(
+            validate_tags_next_url(
+                "https://api.github.com/repos/a/b/tags?per_page=100&page=2",
+                "a/b"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tags_next_url(
+                "https://api.github.com/repositories/99/tags?per_page=100&page=2",
+                "a/b"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            extract_next_link(
+                r#"<https://api.github.com/repos/a/b/tags?page=2>; title="a,b"; rel="PREV next""#
+            )
+            .as_deref(),
+            Some("https://api.github.com/repos/a/b/tags?page=2")
+        );
+
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "https://api.github.com/repos/example/repo/releases/latest".into(),
+            HttpPageResponse {
+                status: 404,
+                body: "{}".into(),
+                link: None,
+            },
+        );
+        for page in 1..=MAX_GITHUB_TAG_PAGES {
+            let url = if page == 1 {
+                "https://api.github.com/repos/example/repo/tags?per_page=100".to_string()
+            } else {
+                format!("https://api.github.com/repos/example/repo/tags?per_page=100&page={page}")
+            };
+            let next = format!(
+                "https://api.github.com/repos/example/repo/tags?per_page=100&page={}",
+                page + 1
+            );
+            pages.insert(
+                url,
+                HttpPageResponse {
+                    status: 200,
+                    body: json!([{ "name": format!("nightly-{page}"), "commit": { "sha": "cccccccccccccccccccccccccccccccccccccccc" } }]).to_string(),
+                    link: Some(format!(r#"<{next}>; rel="next""#)),
+                },
+            );
+        }
+        let client = PagedMockHttp { pages };
+        let err = fetch_latest_remote_version(
+            "https://github.com/example/repo",
+            UpdateChannel::Release,
+            5000,
+            &EnvMap::new(),
+            Some(&client),
+        )
+        .err()
+        .ok_or("expected page-bound error")?;
+        assert!(
+            err.contains(&format!(
+                "within the first {MAX_GITHUB_TAG_PAGES} tag pages"
+            )),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
 }

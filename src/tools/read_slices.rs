@@ -33,7 +33,8 @@ use crate::utils::symbol_shorthand::{
 };
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
-    format_did_you_mean_suffix_sync, get_cached_outline, get_cached_skeleton, set_cached_outline,
+    content_sha256, format_did_you_mean_suffix_sync, get_cached_outline,
+    get_cached_outline_with_hash, get_cached_skeleton, set_cached_outline_with_hash,
     set_cached_skeleton,
 };
 

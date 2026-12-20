@@ -15,11 +15,12 @@ use agy_fast::phase2::installer::rules::{
     apply_rules_profile_to_copied_plugin_dir, render_swarm_brief, restore_local_rule_files,
     snapshot_local_rule_files,
 };
+use agy_fast::phase2::installer::shims::{extract_legacy_ps1_shim_target, is_legacy_owned_ps1};
 use agy_fast::phase2::installer::{parse_args, tool_profile_tools, validate_command_options};
 use agy_fast::phase2::updater::{
-    ChecksumsAssetResult, EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState,
-    compare_semver, detect_tag_hijack, fetch_release_checksums_asset, parse_semver,
-    parse_sha256_sums, pick_latest_semver_tag, resolve_updater_settings, skip_update_version,
+    EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState, compare_semver,
+    detect_tag_hijack, fetch_latest_remote_version, parse_archive_checksums, parse_semver,
+    resolve_updater_settings, skip_update_version, validate_redirect_url,
 };
 use agy_fast::utils::rules_profile::COMPACT_RULES_MARKER;
 use serde_json::{Value, json};
@@ -166,18 +167,6 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
     assert!(compare_semver("0.4.0", "0.3.9").is_gt());
 
-    let ls_remote = concat!(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v0.3.0\n",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v0.4.0^{}\n",
-        "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v0.4.0\n",
-    );
-    let latest = pick_latest_semver_tag(ls_remote).ok_or("expected latest semver tag")?;
-    assert_eq!(latest.version, "0.4.0");
-    assert_eq!(
-        latest.commit_sha,
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    );
-
     let mut known = BTreeMap::new();
     known.insert(
         "v0.4.0".to_owned(),
@@ -207,11 +196,26 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     );
 
     let sha = "a".repeat(64);
-    let sums = parse_sha256_sums(&format!("{sha}  bin/agy-fast-mcp\n"))?;
+    let sums =
+        parse_archive_checksums(&format!("{sha}  agy-fast-rs-aarch64-apple-darwin.tar.gz\n"))?;
     assert_eq!(
-        sums.entries.get("bin/agy-fast-mcp").map(String::as_str),
+        sums.get("agy-fast-rs-aarch64-apple-darwin.tar.gz")
+            .map(String::as_str),
         Some(sha.as_str())
     );
+    assert!(parse_archive_checksums(&format!("{sha}  ../escape.tar.gz\n")).is_err());
+
+    // Redirect host allowlist rejects untrusted hosts and non-HTTPS URLs.
+    let allowed = ["github.com", "objects.githubusercontent.com"];
+    assert!(
+        validate_redirect_url(
+            "https://objects.githubusercontent.com/releases/v0.4.0/agy-fast-rs.tar.gz",
+            &allowed
+        )
+        .is_ok()
+    );
+    assert!(validate_redirect_url("https://evil.example/agy-fast-rs.tar.gz", &allowed).is_err());
+    assert!(validate_redirect_url("http://github.com/example/agy-fast", &allowed).is_err());
 
     let tmp = tempfile::tempdir()?;
     let mut env: EnvMap = BTreeMap::new();
@@ -223,64 +227,94 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     let skipped = skip_update_version("v0.5.0", &env, None)?;
     assert_eq!(skipped.version, "0.5.0");
 
-    // Mock HTTP: trusted GitHub release asset URL succeeds.
-    let api_url = "https://api.github.com/repos/example/agy-fast/releases/tags/v0.4.0";
-    let asset_url = "https://github.com/example/agy-fast/releases/download/v0.4.0/SHA256SUMS.txt";
+    // Mock HTTP: GitHub Releases API latest version discovery resolves tag commit SHA.
+    let api_url = "https://api.github.com/repos/example/agy-fast/releases/latest";
+    let ref_url = "https://api.github.com/repos/example/agy-fast/git/ref/tags/v0.4.0";
+    let main_url = "https://api.github.com/repos/example/agy-fast/commits/main";
+    let tag_sha = "3333333333333333333333333333333333333333";
+    let main_sha = "4444444444444444444444444444444444444444";
     let mut responses = BTreeMap::new();
     responses.insert(
         api_url.to_owned(),
         HttpResponse {
             status: 200,
             body: json!({
-                "assets": [{ "name": "SHA256SUMS.txt", "browser_download_url": asset_url }]
+                "tag_name": "v0.4.0",
+                "html_url": "https://github.com/example/agy-fast/releases/tag/v0.4.0"
             })
             .to_string(),
         },
     );
     responses.insert(
-        asset_url.to_owned(),
+        ref_url.to_owned(),
         HttpResponse {
             status: 200,
-            body: format!("{sha}  bin/agy-fast-mcp\n"),
+            body: json!({ "object": { "type": "commit", "sha": tag_sha } }).to_string(),
+        },
+    );
+    responses.insert(
+        main_url.to_owned(),
+        HttpResponse {
+            status: 200,
+            body: json!({ "sha": main_sha, "html_url": "https://github.com/example/agy-fast/commit/4444" }).to_string(),
         },
     );
     let client = MockHttp { responses };
-    let found = fetch_release_checksums_asset(
+    let remote = fetch_latest_remote_version(
         "https://github.com/example/agy-fast",
-        "v0.4.0",
+        UpdateChannel::Release,
         5000,
-        &client,
-    );
-    assert_eq!(
-        found,
-        ChecksumsAssetResult::Found(format!("{sha}  bin/agy-fast-mcp\n"))
-    );
+        &env,
+        Some(&client),
+    )?;
+    assert_eq!(remote.git_ref, "v0.4.0");
+    assert_eq!(remote.version.as_deref(), Some("0.4.0"));
+    assert_eq!(remote.commit_sha.as_deref(), Some(tag_sha));
+    assert!(detect_tag_hijack(&prev, "v0.4.0", None, None).is_some());
 
-    // Mock HTTP: untrusted host is rejected fatally.
-    let mut bad_responses = BTreeMap::new();
-    bad_responses.insert(
-        api_url.to_owned(),
-        HttpResponse {
-            status: 200,
-            body: json!({
-                "assets": [{ "name": "SHA256SUMS.txt", "browser_download_url": "https://evil.example/SHA256SUMS.txt" }]
-            })
-            .to_string(),
-        },
-    );
-    let bad_client = MockHttp {
-        responses: bad_responses,
-    };
-    let rejected = fetch_release_checksums_asset(
+    let main_remote = fetch_latest_remote_version(
         "https://github.com/example/agy-fast",
-        "v0.4.0",
+        UpdateChannel::Main,
         5000,
-        &bad_client,
-    );
-    assert!(matches!(
-        rejected,
-        ChecksumsAssetResult::Error { fatal: true, .. }
-    ));
+        &env,
+        Some(&client),
+    )?;
+    assert_eq!(main_remote.git_ref, "main");
+    assert_eq!(main_remote.commit_sha.as_deref(), Some(main_sha));
+
+    // Per-field config parsing preserves valid preferences when one field is malformed.
+    let cfg_path = tmp.path().join(".gemini/cache/agy-fast/config.json");
+    if let Some(p) = cfg_path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    fs::write(
+        &cfg_path,
+        r#"{"autoUpdate":false,"toolProfile":"readonly","checkIntervalHours":"bad"}"#,
+    )?;
+    let parsed_cfg = agy_fast::phase2::updater::read_updater_config(&env);
+    assert_eq!(parsed_cfg.auto_update, Some(Value::Bool(false)));
+    assert_eq!(parsed_cfg.tool_profile.as_deref(), Some("readonly"));
+    assert_eq!(parsed_cfg.check_interval_hours, None);
+
+    // Updater CLI rejects missing --skip-version with JSON error and preserves JSON on --clear-skip.
+    let bad_skip = run_bin(
+        &["updater", "--json", "--skip-version"],
+        tmp.path(),
+        tmp.path(),
+        None,
+    )?;
+    assert!(!bad_skip.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad_skip.stdout)?;
+    assert_eq!(bad_json["status"], "error");
+    let clear_ok = run_bin(
+        &["updater", "--json", "--clear-skip"],
+        tmp.path(),
+        tmp.path(),
+        None,
+    )?;
+    assert!(clear_ok.status.success());
+    let clear_json: Value = serde_json::from_slice(&clear_ok.stdout)?;
+    assert_eq!(clear_json["cleared"], Value::Bool(true));
     Ok(())
 }
 
@@ -393,6 +427,509 @@ fn installer_args_rules_preservation_and_status_doctor_cli() -> TestResult {
     assert!(
         doctor_json.as_object().is_some_and(|m| !m.is_empty()),
         "doctor --json must emit a non-empty JSON object, got: {doctor_json}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> TestResult {
+    use agy_fast::phase2::installer::config::copied_plugin_skip_reason;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    // Missing directory returns Some("missing"), never None.
+    assert_eq!(
+        copied_plugin_skip_reason(&tmp.path().join("absent-plugin")),
+        Some("missing")
+    );
+
+    // Untrusted workspace-local PATH executable must NOT be executed during doctor.
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let ws = tmp.path().join("workspace");
+    let ws_bin = ws.join("tools");
+    let canary = tmp.path().join("canary-ran");
+    let mock_bin = tmp.path().join("mock-bin");
+    let mock_log = tmp.path().join("agy-no-enable.log");
+    for d in [&home, &ws_bin, &mock_bin] {
+        fs::create_dir_all(d)?;
+    }
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = ws_bin.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho agy-fast\n",
+                canary.display()
+            ),
+        )?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let mock_agy = mock_bin.join("agy");
+    fs::write(
+        &mock_agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in --version) echo '1.6.1';; esac\nexit 0\n",
+            mock_log.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:{}:/usr/bin:/bin", mock_bin.display(), ws_bin.display());
+
+    // Global install --no-enable must stay on filesystem path and never call `agy plugin install`.
+    let inst = Command::new(BIN)
+        .args(["install", "--no-enable", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "install --no-enable failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let agy_log = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !agy_log.contains("plugin install"),
+        "--no-enable must not delegate to agy plugin install, log:\n{agy_log}"
+    );
+
+    // Doctor must refuse to probe workspace-local PATH binaries.
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .output()?;
+    assert!(doc.status.success());
+    assert!(
+        !canary.exists(),
+        "doctor executed untrusted workspace PATH binary!"
+    );
+    let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
+    let shims = doc_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "unmanaged"),
+        "untrusted workspace PATH binary must be unmanaged: {shims:?}"
+    );
+
+    // Nested cwd inside a repo with `ws/.git` must still refuse `ws/tools` on PATH.
+    fs::create_dir_all(ws.join(".git"))?;
+    let nested = ws.join("a/b/nested");
+    fs::create_dir_all(&nested)?;
+    let doc_nested = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .output()?;
+    assert!(doc_nested.status.success());
+    assert!(
+        !canary.exists(),
+        "doctor executed untrusted repo-level PATH binary from nested cwd!"
+    );
+    let nested_json: Value = serde_json::from_slice(&doc_nested.stdout)?;
+    let nested_shims = nested_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        nested_shims.iter().all(|s| s["status"] == "unmanaged"),
+        "nested cwd must still report repo PATH binary as unmanaged: {nested_shims:?}"
+    );
+
+    // Nested repo under an allowlisted root (`~/.cargo/bin/repo/tools`) must NOT be executed.
+    let cargo_bin = home.join(".cargo/bin");
+    let cargo_repo = cargo_bin.join("repo");
+    let cargo_repo_tools = cargo_repo.join("tools");
+    let cargo_repo_sub = cargo_repo.join("sub");
+    let nested_cargo_canary = tmp.path().join("nested-cargo-canary");
+    for d in [&cargo_repo.join(".git"), &cargo_repo_tools, &cargo_repo_sub] {
+        fs::create_dir_all(d)?;
+    }
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = cargo_repo_tools.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho agy-fast\n",
+                nested_cargo_canary.display()
+            ),
+        )?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let cargo_repo_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        mock_bin.display(),
+        cargo_repo_tools.display()
+    );
+    let doc_cargo_repo = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&cargo_repo_sub)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &cargo_repo_path)
+        .output()?;
+    assert!(doc_cargo_repo.status.success());
+    assert!(
+        !nested_cargo_canary.exists(),
+        "doctor executed untrusted repo binary nested inside ~/.cargo/bin!"
+    );
+    let cargo_repo_json: Value = serde_json::from_slice(&doc_cargo_repo.stdout)?;
+    let cargo_repo_shims = cargo_repo_json["binShims"]
+        .as_array()
+        .ok_or("binShims array")?;
+    assert!(
+        cargo_repo_shims.iter().all(|s| s["status"] == "unmanaged"),
+        "repo binary nested under ~/.cargo/bin must be unmanaged: {cargo_repo_shims:?}"
+    );
+
+    // Trusted `$HOME/.cargo/bin` executable must be accepted as external even when cwd == $HOME.
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = cargo_bin.join(name);
+        fs::write(&p, "#!/bin/sh\necho agy-fast\n")?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let cargo_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        mock_bin.display(),
+        cargo_bin.display()
+    );
+    let doc_cargo = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &cargo_path)
+        .output()?;
+    assert!(doc_cargo.status.success());
+    let cargo_json: Value = serde_json::from_slice(&doc_cargo.stdout)?;
+    let cargo_shims = cargo_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        cargo_shims.iter().all(|s| s["status"] == "external"),
+        "trusted ~/.cargo/bin shims must be external even when cwd == HOME: {cargo_shims:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn updater_cli_rejects_control_chars_before_trimming() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    for args in [
+        vec!["updater", "--plugin-dir", "\n/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir=\r/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir", "\t/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir=/tmp/plugin\t", "--json"],
+        vec!["updater", "--skip-version", "\n1.2.3", "--json"],
+        vec!["updater", "--skip-version=1.2.3\r", "--json"],
+        vec!["updater", "--skip-version", "\t1.2.3", "--json"],
+        vec!["updater", "--skip-version=1.2.3\t", "--json"],
+    ] {
+        let out = run_bin(&args, tmp.path(), &home, None)?;
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("Invalid or missing value for"),
+            "unexpected output for {args:?}: {combined}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_staged_dir_rejects_destination_symlink_before_mutating() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let stage = tmp.path().join("stage");
+    let dst = tmp.path().join("dst");
+    let ext = tmp.path().join("external.json");
+    fs::create_dir_all(&stage)?;
+    fs::create_dir_all(&dst)?;
+    fs::write(stage.join("hooks.json"), "{\"new\":true}\n")?;
+    fs::write(stage.join("plugin.json"), "{\"name\":\"agy-fast\"}\n")?;
+    fs::write(dst.join("hooks.json"), "{\"sentinel\":true}\n")?;
+    fs::write(&ext, "{\"external\":true}\n")?;
+    std::os::unix::fs::symlink(&ext, dst.join("plugin.json"))?;
+
+    let Err(err) = agy_fast::phase2::installer::bundle::sync_staged_dir_in_place_atomically(
+        &stage,
+        &dst,
+        None,
+        &["hooks.json", "plugin.json"],
+    ) else {
+        return Err("must reject destination symlink".into());
+    };
+    assert!(
+        err.to_string()
+            .contains("Refusing to overwrite non-regular file"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("hooks.json"))?,
+        "{\"sentinel\":true}\n"
+    );
+    assert!(
+        fs::symlink_metadata(dst.join("plugin.json"))?
+            .file_type()
+            .is_symlink()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_ps1_shim_parses_unicode_json_target_and_rejects_sibling_prefix() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let plugin_dir = tmp.path().join("José-日本語").join("agy-fast");
+    let expected_bin = plugin_dir.join("bin").join("agy-fast-mcp");
+    let sibling_bin = tmp
+        .path()
+        .join("José-日本語")
+        .join("agy-fast-2")
+        .join("bin")
+        .join("agy-fast-mcp");
+    let shim_dir = tmp.path().join("shims");
+    fs::create_dir_all(&shim_dir)?;
+
+    let owned_json = serde_json::to_string(&expected_bin.to_string_lossy().into_owned())?;
+    let sibling_json = serde_json::to_string(&sibling_bin.to_string_lossy().into_owned())?;
+
+    let owned_txt = format!("# agy-fast-managed-shim\r\n# agy-fast-target: {owned_json}\r\n");
+    assert_eq!(
+        extract_legacy_ps1_shim_target(&owned_txt),
+        Some(expected_bin.clone())
+    );
+    let owned_path = shim_dir.join("owned.ps1");
+    fs::write(&owned_path, &owned_txt)?;
+    assert!(is_legacy_owned_ps1(&owned_path, &expected_bin, &plugin_dir));
+
+    let sibling_path = shim_dir.join("sibling.ps1");
+    fs::write(
+        &sibling_path,
+        format!("# agy-fast-managed-shim\r\n# agy-fast-target: {sibling_json}\r\n"),
+    )?;
+    assert!(!is_legacy_owned_ps1(
+        &sibling_path,
+        &expected_bin,
+        &plugin_dir
+    ));
+
+    let unmarked_path = shim_dir.join("unmarked.ps1");
+    fs::write(
+        &unmarked_path,
+        format!("# agy-fast-target: {owned_json}\r\n"),
+    )?;
+    assert_eq!(
+        extract_legacy_ps1_shim_target(&fs::read_to_string(&unmarked_path)?),
+        None
+    );
+    assert!(!is_legacy_owned_ps1(
+        &unmarked_path,
+        &expected_bin,
+        &plugin_dir
+    ));
+
+    let substring_only = shim_dir.join("substring.ps1");
+    fs::write(
+        &substring_only,
+        format!(
+            "# agy-fast-managed-shim\r\nWrite-Output \"{}\"\r\n",
+            expected_bin.display()
+        ),
+    )?;
+    assert!(!is_legacy_owned_ps1(
+        &substring_only,
+        &expected_bin,
+        &plugin_dir
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn default_shim_dir_recognizes_external_binary_without_owning_it() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin)?;
+    let path_env = format!("{}:/usr/bin:/bin", local_bin.display());
+
+    let inst = Command::new(BIN)
+        .args(["install", "--no-enable", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = local_bin.join(name);
+        fs::copy(BIN, &p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        doc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let report: Value = serde_json::from_slice(&doc.stdout)?;
+    let shims = report["binShims"].as_array().ok_or("missing binShims")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "external"),
+        "expected external status for regular binaries in default shim dir: {shims:?}"
+    );
+
+    let uninst = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        uninst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(local_bin.join("agy-fast-mcp").is_file());
+    assert!(local_bin.join("agy-fast").is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let mock_bin = tmp.path().join("mock-bin");
+    let iso_gemini = tmp.path().join("iso-gemini");
+    let iso_rules = iso_gemini.join("config/plugins/agy-fast/rules");
+    let unmanaged = tmp.path().join("unmanaged-dir");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&mock_bin)?;
+    fs::create_dir_all(&iso_rules)?;
+    fs::create_dir_all(&unmanaged)?;
+    fs::write(iso_rules.join("AGENTS.local.md"), "keep-iso-rule\n")?;
+    fs::write(unmanaged.join("keep.txt"), "do-not-delete\n")?;
+
+    let mock_agy = mock_bin.join("agy");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "DST=\"${{GEMINI_HOME:-$HOME/.gemini}}/config/plugins/agy-fast\"\n",
+            "case \"$1\" in\n",
+            "  --version) echo '1.6.1'; exit 0 ;;\n",
+            "  plugin) case \"$2\" in\n",
+            "    install)\n",
+            "      rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"\n",
+            "      if [ \"${{MOCK_STALE_RULES:-0}}\" = \"1\" ]; then printf '# stale\\n' > \"$DST/rules/AGENTS.md\"; fi\n",
+            "      exit 0 ;;\n",
+            "    uninstall) [ \"${{MOCK_UNINST_FAIL:-0}}\" = \"1\" ] && exit 1; rm -rf \"$DST\"; exit 0 ;;\n",
+            "    enable|disable) exit 0 ;;\n",
+            "    list)\n",
+            "      if [ \"${{MOCK_LIST_FAIL:-0}}\" = \"1\" ]; then exit 1; fi\n",
+            "      if [ \"${{MOCK_LIST_UNMANAGED:-0}}\" = \"1\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"path\":\"{}\"}}]'; exit 0; fi\n",
+            "      if [ -f \"$DST/plugin.json\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"source\":\"antigravity\"}}]'; else echo '[]'; fi; exit 0 ;;\n",
+            "    validate) echo '{{\"findings\":[]}}'; exit 0 ;;\n",
+            "  esac ;;\n",
+            "esac\nexit 0\n"
+        ),
+        unmanaged.display()
+    );
+    fs::write(&mock_agy, script)?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
+
+    // 1. Stale rules from a same-version no-op agy install trigger filesystem fallback.
+    // 2. GEMINI_HOME is stripped before invoking agy, preserving isolated local rules.
+    let inst = Command::new(BIN)
+        .args(["install", "--rules-profile", "compact", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("GEMINI_HOME", &iso_gemini)
+        .env("PATH", &path_env)
+        .env("MOCK_STALE_RULES", "1")
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&inst.stderr);
+    assert!(
+        stderr.contains("filesystem fallback"),
+        "expected fallback warning when agy left stale rules, got: {stderr}"
+    );
+    assert!(
+        fs::read_to_string(iso_rules.join("AGENTS.local.md"))?.contains("keep-iso-rule"),
+        "agy must not clobber isolated GEMINI_HOME local rule"
+    );
+
+    // Remove primary bundle so uninstall exercises registry-only paths.
+    fs::remove_dir_all(home.join(".gemini/config/plugins/agy-fast"))?;
+
+    let guarded = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("MOCK_LIST_UNMANAGED", "1")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        !guarded.status.success(),
+        "must refuse unmanaged registry path"
+    );
+    assert!(unmanaged.join("keep.txt").is_file());
+
+    let unconfirmed = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("MOCK_LIST_FAIL", "1")
+        .env("MOCK_UNINST_FAIL", "1")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        !unconfirmed.status.success(),
+        "must fail instead of claiming Nothing to remove when list and uninstall fail"
     );
     Ok(())
 }

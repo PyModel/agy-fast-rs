@@ -1,6 +1,5 @@
-//! Read-only `doctor` diagnostics for local Antigravity storage health (G3)
-//! and host context hygiene — oversized workspace/global rules and stale disabled-plugin
-//! MCP schema directories (G4).
+//! Read-only `doctor` diagnostics for local Antigravity storage health
+//! and host context hygiene (oversized rules vs 24,000 B cap and stale disabled MCP dirs).
 
 use std::collections::HashSet;
 use std::fs;
@@ -16,23 +15,14 @@ use super::{
 };
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 
-/// Maximum wall-clock budget for local Antigravity storage scan (1.5 s).
 pub const STORAGE_SCAN_BUDGET_MS: u64 = 1_500;
-/// Age threshold in days for counting stale brain sessions.
 pub const STORAGE_STALE_DAYS: u64 = 60;
-/// Advisory threshold for total tracked local storage (2 GiB).
 pub const STORAGE_WARN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Advisory threshold for stale (>60-day) brain session count.
 pub const STORAGE_WARN_STALE_SESSIONS: usize = 50;
-/// Maximum wall-clock budget for host context hygiene scan (1.0 s).
 pub const HOST_HYGIENE_SCAN_BUDGET_MS: u64 = 1_000;
 
 const MAX_RULES_PER_SUBDIR: usize = 16;
 const MAX_RULE_DIR_ENTRIES: usize = 256;
-
-fn is_not_found(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound
-}
 
 fn mtime_ms(meta: &fs::Metadata) -> u64 {
     meta.modified()
@@ -41,39 +31,64 @@ fn mtime_ms(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn push_unique_dir(seen: &mut HashSet<String>, out: &mut Vec<PathBuf>, candidate: PathBuf) {
-    let key = canonicalize_entry_compare_path(&candidate);
-    if seen.insert(key) {
-        out.push(candidate);
+fn push_unique(seen: &mut HashSet<String>, out: &mut Vec<PathBuf>, p: PathBuf) {
+    if seen.insert(canonicalize_entry_compare_path(&p)) {
+        out.push(p);
     }
 }
 
-/// Strictly read-only inspection of local Antigravity `conversations/` DBs and `brain/`
-/// transcript storage across `~/.gemini/antigravity*`, `$GEMINI_HOME`, T3 Code ACP profiles,
-/// and `$ANTIGRAVITY_APP_DATA_DIR`.
+fn read_dir_bounded(
+    dir: &Path,
+    deadline: Instant,
+    partial: &mut bool,
+) -> Option<Vec<fs::DirEntry>> {
+    if Instant::now() >= deadline {
+        *partial = true;
+        return None;
+    }
+    let iter = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                *partial = true;
+            }
+            return None;
+        }
+    };
+    let mut out = Vec::new();
+    for res in iter {
+        if Instant::now() >= deadline {
+            *partial = true;
+            break;
+        }
+        match res {
+            Ok(e) => out.push(e),
+            Err(_) => *partial = true,
+        }
+    }
+    Some(out)
+}
+
 #[must_use]
 pub fn inspect_local_antigravity_storage(
     home: &Path,
-    gemini_home_override: Option<&str>,
+    gemini_override: Option<&str>,
     app_data_override: Option<&str>,
     now_ms: u64,
 ) -> Value {
     let deadline = Instant::now() + Duration::from_millis(STORAGE_SCAN_BUDGET_MS);
-    let mut partial = false;
-
-    let mut gemini_seen = HashSet::new();
-    let mut gemini_roots = Vec::new();
-    push_unique_dir(&mut gemini_seen, &mut gemini_roots, home.join(".gemini"));
-    if let Some(raw) = gemini_home_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        push_unique_dir(&mut gemini_seen, &mut gemini_roots, resolve_path(raw, None));
+    let (mut partial, mut g_seen, mut g_roots, mut a_seen, mut app_dirs) = (
+        false,
+        HashSet::new(),
+        Vec::new(),
+        HashSet::new(),
+        Vec::new(),
+    );
+    push_unique(&mut g_seen, &mut g_roots, home.join(".gemini"));
+    if let Some(raw) = gemini_override.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(&mut g_seen, &mut g_roots, resolve_path(raw, None));
     }
-
-    let mut app_seen = HashSet::new();
-    let mut app_dirs = Vec::new();
-    for root in &gemini_roots {
+    for root in &g_roots {
         for sub in [
             "antigravity",
             "antigravity-cli",
@@ -84,481 +99,249 @@ pub fn inspect_local_antigravity_storage(
                 partial = true;
                 break;
             }
-            push_unique_dir(&mut app_seen, &mut app_dirs, root.join(sub));
-        }
-        if partial {
-            break;
+            push_unique(&mut a_seen, &mut app_dirs, root.join(sub));
         }
     }
-
-    if !partial {
-        let t3_root = home
-            .join(".t3")
-            .join("userdata")
-            .join("providers")
-            .join("antigravity");
-        match fs::read_dir(&t3_root) {
-            Ok(entries) => {
-                for entry_res in entries {
-                    if Instant::now() >= deadline {
-                        partial = true;
-                        break;
-                    }
-                    let Ok(entry) = entry_res else {
-                        partial = true;
-                        continue;
-                    };
-                    match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => {
-                            push_unique_dir(
-                                &mut app_seen,
-                                &mut app_dirs,
-                                entry.path().join("antigravity-acp"),
-                            );
-                        }
-                        Err(err) if !is_not_found(&err) => {
-                            partial = true;
-                        }
-                        Ok(_) | Err(_) => {}
-                    }
-                }
+    if !partial
+        && let Some(entries) = read_dir_bounded(
+            &home.join(".t3/userdata/providers/antigravity"),
+            deadline,
+            &mut partial,
+        )
+    {
+        for e in entries {
+            if e.file_type().is_ok_and(|ft| ft.is_dir()) {
+                push_unique(&mut a_seen, &mut app_dirs, e.path().join("antigravity-acp"));
             }
-            Err(err) if !is_not_found(&err) => {
-                partial = true;
-            }
-            Err(_) => {}
         }
     }
-
-    if !partial && let Some(raw_app) = app_data_override.map(str::trim).filter(|s| !s.is_empty()) {
-        push_unique_dir(&mut app_seen, &mut app_dirs, resolve_path(raw_app, None));
+    if !partial && let Some(raw) = app_data_override.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(&mut a_seen, &mut app_dirs, resolve_path(raw, None));
     }
 
-    let stale_window_ms = STORAGE_STALE_DAYS.saturating_mul(24 * 60 * 60 * 1000);
-    let stale_cutoff_ms = now_ms.saturating_sub(stale_window_ms);
+    let cutoff = now_ms.saturating_sub(STORAGE_STALE_DAYS.saturating_mul(86_400_000));
+    let (mut conv_b, mut conv_f, mut tr_b, mut brain_d, mut stale) =
+        (0u64, 0usize, 0u64, 0usize, 0usize);
+    let (mut seen_c, mut seen_b) = (HashSet::new(), HashSet::new());
 
-    let mut conversation_db_bytes = 0u64;
-    let mut conversation_db_files = 0usize;
-    let mut transcript_bytes = 0u64;
-    let mut brain_session_dirs = 0usize;
-    let mut stale_sessions_60d = 0usize;
-
-    let mut seen_conv = HashSet::new();
-    let mut seen_brain = HashSet::new();
-
-    for app_dir in &app_dirs {
-        if Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-
-        let conv_dir = app_dir.join("conversations");
-        if seen_conv.insert(canonicalize_entry_compare_path(&conv_dir)) {
-            match fs::read_dir(&conv_dir) {
-                Ok(entries) => {
-                    for entry_res in entries {
-                        if Instant::now() >= deadline {
-                            partial = true;
-                            break;
-                        }
-                        let Ok(entry) = entry_res else {
-                            partial = true;
-                            continue;
-                        };
-                        match entry.file_type() {
-                            Ok(ft) if ft.is_file() => {}
-                            Ok(_) => continue,
-                            Err(err) => {
-                                if !is_not_found(&err) {
-                                    partial = true;
-                                }
-                                continue;
-                            }
-                        }
-                        match fs::metadata(entry.path()) {
-                            Ok(st) => {
-                                conversation_db_bytes =
-                                    conversation_db_bytes.saturating_add(st.len());
-                                if entry.path().extension().is_some_and(|ext| {
-                                    ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("pb")
-                                }) {
-                                    conversation_db_files += 1;
-                                }
-                            }
-                            Err(err) if !is_not_found(&err) => {
-                                partial = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                Err(err) if !is_not_found(&err) => {
+    for app in &app_dirs {
+        let conv_dir = app.join("conversations");
+        if seen_c.insert(canonicalize_entry_compare_path(&conv_dir))
+            && let Some(entries) = read_dir_bounded(&conv_dir, deadline, &mut partial)
+        {
+            for e in entries {
+                if Instant::now() >= deadline {
                     partial = true;
+                    break;
                 }
-                Err(_) => {}
-            }
-        }
-
-        if Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-
-        let brain_dir = app_dir.join("brain");
-        if seen_brain.insert(canonicalize_entry_compare_path(&brain_dir)) {
-            match fs::read_dir(&brain_dir) {
-                Ok(entries) => {
-                    for entry_res in entries {
-                        if Instant::now() >= deadline {
-                            partial = true;
-                            break;
-                        }
-                        let Ok(entry) = entry_res else {
-                            partial = true;
-                            continue;
-                        };
-                        match entry.file_type() {
-                            Ok(ft) if ft.is_dir() => {}
-                            Ok(_) => continue,
-                            Err(err) => {
-                                if !is_not_found(&err) {
-                                    partial = true;
-                                }
-                                continue;
-                            }
-                        }
-                        let sess_dir = entry.path();
-                        let dir_st = match fs::metadata(&sess_dir) {
-                            Ok(st) => st,
-                            Err(err) => {
-                                if !is_not_found(&err) {
-                                    partial = true;
-                                }
-                                continue;
-                            }
-                        };
-                        brain_session_dirs += 1;
-                        let mut latest_mtime = mtime_ms(&dir_st);
-                        let logs_dir = sess_dir.join(".system_generated").join("logs");
-                        for log_name in ["transcript.jsonl", "transcript_full.jsonl"] {
-                            match fs::metadata(logs_dir.join(log_name)) {
-                                Ok(st) => {
-                                    transcript_bytes = transcript_bytes.saturating_add(st.len());
-                                    latest_mtime = latest_mtime.max(mtime_ms(&st));
-                                }
-                                Err(err) if !is_not_found(&err) => {
-                                    partial = true;
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        if latest_mtime > 0 && latest_mtime < stale_cutoff_ms {
-                            stale_sessions_60d += 1;
+                if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                match fs::metadata(e.path()) {
+                    Ok(st) => {
+                        conv_b = conv_b.saturating_add(st.len());
+                        if e.path().extension().is_some_and(|x| {
+                            x.eq_ignore_ascii_case("db") || x.eq_ignore_ascii_case("pb")
+                        }) {
+                            conv_f += 1;
                         }
                     }
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => partial = true,
+                    Err(_) => {}
                 }
-                Err(err) if !is_not_found(&err) => {
+            }
+        }
+        let brain_dir = app.join("brain");
+        if seen_b.insert(canonicalize_entry_compare_path(&brain_dir))
+            && let Some(entries) = read_dir_bounded(&brain_dir, deadline, &mut partial)
+        {
+            for e in entries {
+                if Instant::now() >= deadline {
                     partial = true;
+                    break;
                 }
-                Err(_) => {}
+                if !e.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let sess = e.path();
+                let Ok(st) = fs::metadata(&sess) else {
+                    continue;
+                };
+                brain_d += 1;
+                let mut latest = mtime_ms(&st);
+                let logs = sess.join(".system_generated/logs");
+                for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+                    match fs::metadata(logs.join(name)) {
+                        Ok(lst) => {
+                            tr_b = tr_b.saturating_add(lst.len());
+                            latest = latest.max(mtime_ms(&lst));
+                        }
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => partial = true,
+                        Err(_) => {}
+                    }
+                }
+                if latest > 0 && latest < cutoff {
+                    stale += 1;
+                }
             }
         }
     }
-
-    let total_tracked_bytes = conversation_db_bytes.saturating_add(transcript_bytes);
     json!({
-        "totalTrackedBytes": total_tracked_bytes,
-        "conversationDbBytes": conversation_db_bytes,
-        "conversationDbFiles": conversation_db_files,
-        "transcriptBytes": transcript_bytes,
-        "brainSessionDirs": brain_session_dirs,
-        "staleSessions60d": stale_sessions_60d,
-        "partial": partial,
+        "totalTrackedBytes": conv_b.saturating_add(tr_b), "conversationDbBytes": conv_b, "conversationDbFiles": conv_f,
+        "transcriptBytes": tr_b, "brainSessionDirs": brain_d, "staleSessions60d": stale, "partial": partial,
     })
 }
 
-/// Strictly read-only inspection of workspace/global rule files against Antigravity's
-/// `24,000 B` silent truncation cap and disabled-plugin MCP schema residues across
-/// Desktop, CLI, and ACP surfaces.
 #[must_use]
 pub fn inspect_host_context_hygiene(
     workspace_dir: Option<&Path>,
     home: &Path,
-    gemini_home_override: Option<&str>,
+    gemini_override: Option<&str>,
 ) -> Value {
     let deadline = Instant::now() + Duration::from_millis(HOST_HYGIENE_SCAN_BUDGET_MS);
     let mut partial = false;
-    let default_gemini = home.join(".gemini");
-    let custom_raw = gemini_home_override.map_or("", str::trim);
-    let gemini_root = if custom_raw.is_empty() {
-        default_gemini.clone()
+    let default_g = home.join(".gemini");
+    let custom = gemini_override.map_or("", str::trim);
+    let g_root = if custom.is_empty() {
+        default_g.clone()
     } else {
-        resolve_path(custom_raw, None)
+        resolve_path(custom, None)
     };
-    let is_custom_gemini = !custom_raw.is_empty()
-        && canonicalize_entry_compare_path(&gemini_root)
-            != canonicalize_entry_compare_path(&default_gemini);
-    let global_prefix = if is_custom_gemini {
+    let prefix = if !custom.is_empty()
+        && canonicalize_entry_compare_path(&g_root) != canonicalize_entry_compare_path(&default_g)
+    {
         "$GEMINI_HOME"
     } else {
         "~/.gemini"
     };
 
-    // 1. Workspace and global rule files vs 24,000 B Antigravity cap.
-    let mut rule_candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut cands = Vec::new();
     if let Some(ws) = workspace_dir
         && canonicalize_entry_compare_path(ws) != canonicalize_entry_compare_path(home)
     {
         for name in ["AGENTS.md", "GEMINI.md", "CLAUDE.md"] {
-            rule_candidates.push((name.to_string(), ws.join(name)));
+            cands.push((name.to_string(), ws.join(name)));
         }
-        for (rel_label, rel_path) in [
-            (".agent/rules", ws.join(".agent").join("rules")),
-            (".agents/rules", ws.join(".agents").join("rules")),
-            (".gemini/rules", ws.join(".gemini").join("rules")),
-        ] {
-            if Instant::now() >= deadline {
-                partial = true;
-                break;
-            }
-            match fs::read_dir(&rel_path) {
-                Ok(entries) => {
-                    let mut md_files: Vec<(String, PathBuf)> = Vec::new();
-                    for entry_res in entries {
-                        if Instant::now() >= deadline {
-                            partial = true;
-                            break;
-                        }
-                        let Ok(e) = entry_res else {
-                            partial = true;
-                            continue;
-                        };
-                        match e.file_type() {
-                            Ok(ft) if ft.is_file() => {}
-                            Ok(_) => continue,
-                            Err(err) => {
-                                if !is_not_found(&err) {
-                                    partial = true;
-                                }
-                                continue;
-                            }
-                        }
-                        let path = e.path();
-                        if !path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                        {
-                            continue;
-                        }
-                        if md_files.len() >= MAX_RULE_DIR_ENTRIES {
-                            partial = true;
-                            break;
-                        }
-                        let fname = e.file_name().to_string_lossy().into_owned();
-                        md_files.push((format!("{rel_label}/{fname}"), path));
+        for rel in [".agent/rules", ".agents/rules", ".gemini/rules"] {
+            if let Some(entries) = read_dir_bounded(&ws.join(rel), deadline, &mut partial) {
+                let mut mds = Vec::new();
+                for e in entries {
+                    if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+                        continue;
                     }
-                    md_files.sort_by(|a, b| a.0.cmp(&b.0));
-                    if md_files.len() > MAX_RULES_PER_SUBDIR {
+                    let p = e.path();
+                    if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+                        continue;
+                    }
+                    if mds.len() >= MAX_RULE_DIR_ENTRIES {
                         partial = true;
+                        break;
                     }
-                    rule_candidates.extend(md_files.into_iter().take(MAX_RULES_PER_SUBDIR));
+                    mds.push((format!("{rel}/{}", e.file_name().to_string_lossy()), p));
                 }
-                Err(err) if !is_not_found(&err) => {
+                mds.sort_by(|a, b| a.0.cmp(&b.0));
+                if mds.len() > MAX_RULES_PER_SUBDIR {
                     partial = true;
                 }
-                Err(_) => {}
+                cands.extend(mds.into_iter().take(MAX_RULES_PER_SUBDIR));
             }
         }
     }
-    for global_name in ["AGENTS.md", "GEMINI.md"] {
-        rule_candidates.push((
-            format!("{global_prefix}/{global_name}"),
-            gemini_root.join(global_name),
-        ));
+    for name in ["AGENTS.md", "GEMINI.md"] {
+        cands.push((format!("{prefix}/{name}"), g_root.join(name)));
     }
 
-    let mut oversized_rules: Vec<(String, u64, u64)> = Vec::new();
-    let mut near_cap_rules: Vec<(String, u64)> = Vec::new();
-    let mut seen_rule_paths = HashSet::new();
-    for (label, path) in rule_candidates {
+    let (mut oversized, mut near_cap, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+    for (label, path) in cands {
         if Instant::now() >= deadline {
             partial = true;
             break;
         }
-        if !seen_rule_paths.insert(canonicalize_entry_compare_path(&path)) {
+        if !seen.insert(canonicalize_entry_compare_path(&path)) {
             continue;
         }
-        let st = match fs::metadata(&path) {
-            Ok(st) => st,
-            Err(err) => {
-                if !is_not_found(&err) {
-                    partial = true;
+        match fs::metadata(&path) {
+            Ok(st) if st.is_file() => {
+                let sz = st.len();
+                if sz > ANTIGRAVITY_RULE_CAP_BYTES {
+                    oversized.push((label, sz, sz - ANTIGRAVITY_RULE_CAP_BYTES));
+                } else if sz >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES {
+                    near_cap.push((label, sz));
                 }
-                continue;
             }
-        };
-        if !st.is_file() {
-            continue;
-        }
-        let size = st.len();
-        if size > ANTIGRAVITY_RULE_CAP_BYTES {
-            oversized_rules.push((label, size, size - ANTIGRAVITY_RULE_CAP_BYTES));
-        } else if size >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES {
-            near_cap_rules.push((label, size));
+            Err(err) if err.kind() != io::ErrorKind::NotFound => partial = true,
+            _ => {}
         }
     }
-    oversized_rules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    near_cap_rules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    oversized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    near_cap.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    // 2. Disabled plugins' stale MCP schema directories across Desktop, CLI, and ACP.
-    let mut disabled_plugins: Vec<String> = Vec::new();
-    let host_cfg_path = gemini_root.join("config").join("config.json");
-    if let Ok(bytes) =
-        read_regular_file_nofollow_bounded(&host_cfg_path, MAX_CONFIG_FILE_BYTES, true)
-        && let Ok(cfg) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(plugins) = cfg.get("plugins").and_then(Value::as_object)
-    {
-        for (plugin_id, meta) in plugins {
-            if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                disabled_plugins.push(plugin_id.to_ascii_lowercase());
-            }
-        }
-    }
-    disabled_plugins.sort();
-    disabled_plugins.dedup();
-
-    let mut mcp_surfaces: Vec<Value> = Vec::new();
-    let mut stale_disabled_mcp: Vec<Value> = Vec::new();
-    for (label, dir) in [
-        ("Desktop", gemini_root.join("antigravity").join("mcp")),
-        ("CLI", gemini_root.join("antigravity-cli").join("mcp")),
-        ("ACP", gemini_root.join("antigravity-acp").join("mcp")),
-    ] {
-        if Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-        let server_entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                if !is_not_found(&err) {
-                    partial = true;
-                }
-                continue;
-            }
-        };
-        let mut server_count = 0usize;
-        let mut total_bytes = 0u64;
-        for srv_res in server_entries {
-            if Instant::now() >= deadline {
-                partial = true;
-                break;
-            }
-            let Ok(srv) = srv_res else {
-                partial = true;
-                continue;
-            };
-            match srv.file_type() {
-                Ok(ft) if ft.is_dir() => {}
-                Ok(_) => continue,
-                Err(err) => {
-                    if !is_not_found(&err) {
-                        partial = true;
-                    }
-                    continue;
-                }
-            }
-            server_count += 1;
-            let mut srv_bytes = 0u64;
-            let mut srv_files = 0usize;
-            match fs::read_dir(srv.path()) {
-                Ok(files) => {
-                    for f_res in files {
-                        if Instant::now() >= deadline {
-                            partial = true;
-                            break;
-                        }
-                        let Ok(f) = f_res else {
-                            partial = true;
-                            continue;
-                        };
-                        match f.file_type() {
-                            Ok(ft) if ft.is_file() => {}
-                            Ok(_) => continue,
-                            Err(err) => {
-                                if !is_not_found(&err) {
-                                    partial = true;
-                                }
-                                continue;
-                            }
-                        }
-                        match fs::metadata(f.path()) {
-                            Ok(st) => {
-                                srv_bytes = srv_bytes.saturating_add(st.len());
-                                srv_files += 1;
-                            }
-                            Err(err) if !is_not_found(&err) => {
-                                partial = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                Err(err) if !is_not_found(&err) => {
-                    partial = true;
-                }
-                Err(_) => {}
-            }
-            total_bytes = total_bytes.saturating_add(srv_bytes);
-            if srv_bytes > 0 {
-                let srv_name = srv.file_name().to_string_lossy().into_owned();
-                let lower_srv = srv_name.to_ascii_lowercase();
-                for disabled_id in &disabled_plugins {
-                    if Instant::now() >= deadline {
-                        partial = true;
-                        break;
-                    }
-                    if lower_srv == *disabled_id
-                        || lower_srv.starts_with(&format!("{disabled_id}_"))
-                    {
-                        stale_disabled_mcp.push(json!({
-                            "surface": label,
-                            "serverDir": srv_name,
-                            "pluginId": disabled_id,
-                            "bytes": srv_bytes,
-                            "files": srv_files,
-                        }));
-                        break;
-                    }
-                }
-            }
-        }
-        if server_count > 0 || total_bytes > 0 {
-            mcp_surfaces.push(json!({
-                "label": label,
-                "serverCount": server_count,
-                "totalBytes": total_bytes,
-            }));
-        }
-    }
-
-    let oversized_json: Vec<Value> = oversized_rules
-        .into_iter()
-        .map(|(label, bytes, truncated)| {
-            json!({ "label": label, "bytes": bytes, "truncatedBytes": truncated })
+    let mut disabled: Vec<String> = read_regular_file_nofollow_bounded(
+        &g_root.join("config/config.json"),
+        MAX_CONFIG_FILE_BYTES,
+        true,
+    )
+    .ok()
+    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    .and_then(|c| {
+        c.get("plugins")?.as_object().map(|ps| {
+            ps.iter()
+                .filter(|(_, m)| m.get("enabled").and_then(Value::as_bool) == Some(false))
+                .map(|(id, _)| id.to_ascii_lowercase())
+                .collect()
         })
-        .collect();
-    let near_cap_json: Vec<Value> = near_cap_rules
-        .into_iter()
-        .map(|(label, bytes)| json!({ "label": label, "bytes": bytes }))
-        .collect();
+    })
+    .unwrap_or_default();
+    disabled.sort();
+    disabled.dedup();
 
+    let (mut surfaces, mut stale_mcp) = (Vec::new(), Vec::new());
+    for (label, dir) in [
+        ("Desktop", g_root.join("antigravity/mcp")),
+        ("CLI", g_root.join("antigravity-cli/mcp")),
+        ("ACP", g_root.join("antigravity-acp/mcp")),
+    ] {
+        let Some(srvs) = read_dir_bounded(&dir, deadline, &mut partial) else {
+            continue;
+        };
+        let (mut cnt, mut tot_b) = (0usize, 0u64);
+        for srv in srvs {
+            if !srv.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            cnt += 1;
+            let (mut sb, mut sf) = (0u64, 0usize);
+            for f in read_dir_bounded(&srv.path(), deadline, &mut partial)
+                .into_iter()
+                .flatten()
+            {
+                if f.file_type().is_ok_and(|ft| ft.is_file())
+                    && let Ok(st) = fs::metadata(f.path())
+                {
+                    sb = sb.saturating_add(st.len());
+                    sf += 1;
+                }
+            }
+            tot_b = tot_b.saturating_add(sb);
+            if sb > 0 {
+                let sname = srv.file_name().to_string_lossy().into_owned();
+                let low = sname.to_ascii_lowercase();
+                if let Some(id) = disabled
+                    .iter()
+                    .find(|id| low == **id || low.starts_with(&format!("{id}_")))
+                {
+                    stale_mcp.push(json!({"surface": label, "serverDir": sname, "pluginId": id, "bytes": sb, "files": sf}));
+                }
+            }
+        }
+        if cnt > 0 || tot_b > 0 {
+            surfaces.push(json!({"label": label, "serverCount": cnt, "totalBytes": tot_b}));
+        }
+    }
     json!({
         "ruleCapBytes": ANTIGRAVITY_RULE_CAP_BYTES,
-        "oversizedRules": oversized_json,
-        "nearCapRules": near_cap_json,
-        "mcpSurfaces": mcp_surfaces,
-        "staleDisabledMcp": stale_disabled_mcp,
-        "partial": partial,
+        "oversizedRules": oversized.into_iter().map(|(l, b, t)| json!({"label": l, "bytes": b, "truncatedBytes": t})).collect::<Vec<_>>(),
+        "nearCapRules": near_cap.into_iter().map(|(l, b)| json!({"label": l, "bytes": b})).collect::<Vec<_>>(),
+        "mcpSurfaces": surfaces, "staleDisabledMcp": stale_mcp, "partial": partial,
     })
 }

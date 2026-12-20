@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::utils::rules_profile::RulesProfile;
 
@@ -17,42 +15,6 @@ pub const DEFAULT_REPO_URL: &str = "https://github.com/PyModel/agy-fast-rs.git";
 pub const DEFAULT_GITHUB_SLUG: &str = "PyModel/agy-fast-rs";
 pub const DEFAULT_CHECK_INTERVAL_HOURS: f64 = 4.0;
 pub const LOCK_STALE_MS: u64 = 10 * 60 * 1000;
-
-pub(super) const MAX_KNOWN_TAG_COMMITS: usize = 24;
-pub(super) const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
-pub(super) const MAX_GITHUB_API_BYTES: usize = 256 * 1024;
-pub(super) const MAX_HTTP_ERROR_BYTES: usize = 8 * 1024;
-pub(super) const MAX_HTTP_REDIRECTS: usize = 5;
-pub(super) const MAX_STAGED_FILE_BYTES: u64 = 32 * 1024 * 1024;
-pub(super) const MAX_CHILD_PIPE_BYTES: u64 = 512 * 1024;
-pub(super) const PIPE_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
-pub(super) const NATIVE_RELEASES_URL: &str = "https://github.com/PyModel/agy-fast-rs/releases";
-pub(super) const ALLOWED_GITHUB_ASSET_HOSTS: &[&str] = &[
-    "github.com",
-    "api.github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
-
-pub const UPDATER_RUNTIME_FILES: &[&str] = &[
-    "plugin.json",
-    "mcp_config.json",
-    "hooks.json",
-    "rules/AGENTS.md",
-    "assets/logo.svg",
-    "LICENSE",
-    "README.md",
-];
-
-pub const UPDATER_OPTIONAL_FILES: &[&str] = &[
-    "assets/logo-light.svg",
-    "assets/logo-dark.svg",
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "SECURITY.md",
-    "docs/CLI_AND_CONFIG.md",
-];
-
 pub const EAGER_MCP_TOOLS: &[&str] = &[
     "batch_search",
     "apply_edits",
@@ -61,43 +23,42 @@ pub const EAGER_MCP_TOOLS: &[&str] = &[
     "run_checks",
 ];
 
+pub(super) const MAX_KNOWN_TAG_COMMITS: usize = 24;
+pub(super) const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+pub(super) const MAX_GITHUB_API_BYTES: usize = 256 * 1024;
+pub(super) const MAX_HTTP_ERROR_BYTES: usize = 8 * 1024;
+pub(super) const MAX_HTTP_REDIRECTS: usize = 5;
+pub(super) const NATIVE_RELEASES_URL: &str = "https://github.com/PyModel/agy-fast-rs/releases";
+pub(super) const ALLOWED_GITHUB_ASSET_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 pub type EnvMap = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AutoUpdateMode {
-    Auto,
-    Notify,
-    Off,
-}
-
-impl AutoUpdateMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Notify => "notify",
-            Self::Off => "off",
+macro_rules! kebab_enum {
+    ($name:ident { $($v:ident => $s:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum $name { $($v),+ }
+        impl $name {
+            #[must_use]
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),+ } }
         }
-    }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UpdateChannel {
-    Release,
-    Main,
-}
+kebab_enum!(AutoUpdateMode { Auto => "auto", Notify => "notify", Off => "off" });
+kebab_enum!(UpdateChannel { Release => "release", Main => "main" });
+kebab_enum!(ToolLoadingMode { Eager => "eager", Lazy => "lazy" });
+kebab_enum!(ToolProfile { Full => "full", Readonly => "readonly", Minimal => "minimal" });
+kebab_enum!(InstallKind { Copied => "copied", GitClone => "git-clone", GitDirty => "git-dirty", Symlink => "symlink", DevSource => "dev-source" });
+kebab_enum!(RemoteVersionSource { GitTags => "git-tags", GitMain => "git-main", GithubApi => "github-api" });
+kebab_enum!(UpdateRunStatus { UpToDate => "up-to-date", Available => "available", Updated => "updated", SkippedDisabled => "skipped-disabled", SkippedLocked => "skipped-locked", ManualUpdateRequired => "manual-update-required", Error => "error" });
 
 impl UpdateChannel {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Release => "release",
-            Self::Main => "main",
-        }
-    }
-
     #[must_use]
     pub fn from_str_opt(raw: &str) -> Option<Self> {
         match parse_update_channel(raw)? {
@@ -106,21 +67,6 @@ impl UpdateChannel {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolLoadingMode {
-    Eager,
-    Lazy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolProfile {
-    Full,
-    Readonly,
-    Minimal,
 }
 
 impl ToolProfile {
@@ -134,50 +80,17 @@ impl ToolProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum InstallKind {
-    Copied,
-    GitClone,
-    GitDirty,
-    Symlink,
-    DevSource,
-}
-
-impl InstallKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Copied => "copied",
-            Self::GitClone => "git-clone",
-            Self::GitDirty => "git-dirty",
-            Self::Symlink => "symlink",
-            Self::DevSource => "dev-source",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct UpdaterConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_interval_hours: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edits_format: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_loading: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,140 +103,109 @@ pub struct ResolvedUpdaterSettings {
     pub tool_loading: ToolLoadingMode,
     pub tool_profile: ToolProfile,
     pub rules_profile: RulesProfile,
-    pub node_path: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_check_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_check_attempt_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_release_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_install_kind: Option<InstallKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipped_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_applied_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_applied_from: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_applied_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_applied_commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notified_applied_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notified_available_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notified_available_commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known_tag_commits: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
+macro_rules! state_struct {
+    ($($f:ident => $k:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct UpdateState {
+            $(#[serde(default, skip_serializing_if = "Option::is_none")] pub $f: Option<String>,)+
+            #[serde(default, skip_serializing_if = "Option::is_none")] pub available_install_kind: Option<InstallKind>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] pub known_tag_commits: Option<BTreeMap<String, String>>,
+        }
+        #[derive(Debug, Clone, Default)]
+        pub struct UpdateStatePatch {
+            $(pub $f: Option<Option<String>>,)+
+            pub available_install_kind: Option<Option<InstallKind>>,
+            pub known_tag_commits: Option<Option<BTreeMap<String, String>>>,
+        }
+        impl UpdateState {
+            pub(super) fn from_json_map(m: &Map<String, Value>) -> Self {
+                Self {
+                    $($f: m.get($k).and_then(Value::as_str).map(str::to_string),)+
+                    available_install_kind: m.get("availableInstallKind").and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    known_tag_commits: m.get("knownTagCommits").and_then(Value::as_object).map(|o| {
+                        o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.into()))).collect()
+                    }),
+                }
+            }
+        }
+        impl UpdateStatePatch {
+            pub(super) fn apply_to(self, st: &mut UpdateState) {
+                $(if let Some(v) = self.$f { st.$f = v; })+
+                if let Some(v) = self.available_install_kind { st.available_install_kind = v; }
+                if let Some(v) = self.known_tag_commits { st.known_tag_commits = v; }
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct UpdateStatePatch {
-    pub last_check_at: Option<Option<String>>,
-    pub last_check_attempt_at: Option<Option<String>>,
-    pub latest_version: Option<Option<String>>,
-    pub latest_ref: Option<Option<String>>,
-    pub available_version: Option<Option<String>>,
-    pub available_ref: Option<Option<String>>,
-    pub available_commit: Option<Option<String>>,
-    pub available_release_url: Option<Option<String>>,
-    pub available_install_kind: Option<Option<InstallKind>>,
-    pub available_reason: Option<Option<String>>,
-    pub skipped_version: Option<Option<String>>,
-    pub last_applied_version: Option<Option<String>>,
-    pub last_applied_from: Option<Option<String>>,
-    pub last_applied_at: Option<Option<String>>,
-    pub last_applied_commit: Option<Option<String>>,
-    pub notified_applied_version: Option<Option<String>>,
-    pub notified_available_version: Option<Option<String>>,
-    pub notified_available_commit: Option<Option<String>>,
-    pub known_tag_commits: Option<Option<BTreeMap<String, String>>>,
-    pub last_error: Option<Option<String>>,
+state_struct! {
+    last_check_at => "lastCheckAt", last_check_attempt_at => "lastCheckAttemptAt",
+    latest_version => "latestVersion", latest_ref => "latestRef",
+    available_version => "availableVersion", available_ref => "availableRef",
+    available_commit => "availableCommit", available_release_url => "availableReleaseUrl",
+    available_reason => "availableReason", skipped_version => "skippedVersion",
+    last_applied_version => "lastAppliedVersion", last_applied_from => "lastAppliedFrom",
+    last_applied_at => "lastAppliedAt", last_applied_commit => "lastAppliedCommit",
+    notified_applied_version => "notifiedAppliedVersion",
+    notified_available_version => "notifiedAvailableVersion",
+    notified_available_commit => "notifiedAvailableCommit", last_error => "lastError",
 }
 
 impl UpdateStatePatch {
-    pub(super) fn apply_to(self, state: &mut UpdateState) {
-        if let Some(v) = self.last_check_at {
-            state.last_check_at = v;
+    pub(crate) fn for_check(
+        ts: &str,
+        latest_ver: Option<String>,
+        remote: &RemoteVersionInfo,
+        known_tags: Option<BTreeMap<String, String>>,
+        avail: Option<(InstallKind, Option<&str>)>,
+        clear_skip: bool,
+    ) -> Self {
+        let mut p = Self {
+            last_check_at: Some(Some(ts.into())),
+            latest_version: Some(latest_ver),
+            latest_ref: Some(Some(remote.git_ref.clone())),
+            known_tag_commits: Some(known_tags),
+            skipped_version: clear_skip.then_some(None),
+            last_error: Some(None),
+            ..Self::default()
+        };
+        if let Some((kind, reason)) = avail {
+            p.available_version = Some(remote.version.clone());
+            p.available_ref = Some(Some(remote.git_ref.clone()));
+            p.available_commit = Some(remote.commit_sha.clone());
+            p.available_release_url = Some(remote.release_url.clone());
+            p.available_install_kind = Some(Some(kind));
+            p.available_reason = Some(reason.map(str::to_string));
+        } else {
+            p.available_version = Some(None);
+            p.available_ref = Some(None);
+            p.available_commit = Some(None);
+            p.available_release_url = Some(None);
+            p.available_install_kind = Some(None);
+            p.available_reason = Some(None);
         }
-        if let Some(v) = self.last_check_attempt_at {
-            state.last_check_attempt_at = v;
-        }
-        if let Some(v) = self.latest_version {
-            state.latest_version = v;
-        }
-        if let Some(v) = self.latest_ref {
-            state.latest_ref = v;
-        }
-        if let Some(v) = self.available_version {
-            state.available_version = v;
-        }
-        if let Some(v) = self.available_ref {
-            state.available_ref = v;
-        }
-        if let Some(v) = self.available_commit {
-            state.available_commit = v;
-        }
-        if let Some(v) = self.available_release_url {
-            state.available_release_url = v;
-        }
-        if let Some(v) = self.available_install_kind {
-            state.available_install_kind = v;
-        }
-        if let Some(v) = self.available_reason {
-            state.available_reason = v;
-        }
-        if let Some(v) = self.skipped_version {
-            state.skipped_version = v;
-        }
-        if let Some(v) = self.last_applied_version {
-            state.last_applied_version = v;
-        }
-        if let Some(v) = self.last_applied_from {
-            state.last_applied_from = v;
-        }
-        if let Some(v) = self.last_applied_at {
-            state.last_applied_at = v;
-        }
-        if let Some(v) = self.last_applied_commit {
-            state.last_applied_commit = v;
-        }
-        if let Some(v) = self.notified_applied_version {
-            state.notified_applied_version = v;
-        }
-        if let Some(v) = self.notified_available_version {
-            state.notified_available_version = v;
-        }
-        if let Some(v) = self.notified_available_commit {
-            state.notified_available_commit = v;
-        }
-        if let Some(v) = self.known_tag_commits {
-            state.known_tag_commits = v;
-        }
-        if let Some(v) = self.last_error {
-            state.last_error = v;
-        }
+        p
+    }
+
+    pub(crate) fn for_applied(
+        ts: &str,
+        from: &str,
+        next: &str,
+        remote: &RemoteVersionInfo,
+        tags: Option<BTreeMap<String, String>>,
+    ) -> Self {
+        let mut p = Self::for_check(ts, Some(next.into()), remote, tags, None, true);
+        p.last_applied_version = Some(Some(next.into()));
+        p.last_applied_from = Some(Some(from.into()));
+        p.last_applied_at = Some(Some(ts.into()));
+        p.last_applied_commit = Some(remote.commit_sha.clone());
+        p.notified_applied_version = Some(None);
+        p.notified_available_version = Some(None);
+        p.notified_available_commit = Some(None);
+        p
     }
 }
 
@@ -333,14 +215,6 @@ pub struct UpdaterPaths {
     pub state_file: PathBuf,
     pub config_file: PathBuf,
     pub lock_file: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteVersionSource {
-    GitTags,
-    GitMain,
-    GithubApi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,42 +261,26 @@ impl std::fmt::Debug for UpdateRunOptions<'_> {
                 &self.repo_url.as_deref().map(redact_url_userinfo),
             )
             .field("timeout_ms", &self.timeout_ms)
-            .field("env", &self.env.map(|_| "<env>"))
-            .field("http_client", &self.http_client.map(|_| "<HttpClient>"))
-            .field(
-                "checksums_text",
-                &self.checksums_text.as_deref().map(str::len),
-            )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-pub(super) fn redact_url_userinfo(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
+pub(crate) fn redact_url_userinfo(url: &str) -> String {
+    let Some(i) = url.find("://") else {
         return url.to_owned();
     };
-    let rest_start = scheme_end + 3;
-    let rest = url.get(rest_start..).unwrap_or("");
-    let auth_end = rest.find('/').unwrap_or(rest.len());
-    let authority = rest.get(..auth_end).unwrap_or("");
-    let Some(at_pos) = authority.rfind('@') else {
+    let rest = url.get(i + 3..).unwrap_or("");
+    let auth = rest
+        .get(..rest.find('/').unwrap_or(rest.len()))
+        .unwrap_or("");
+    let Some(at) = auth.rfind('@') else {
         return url.to_owned();
     };
-    let prefix = url.get(..rest_start).unwrap_or("");
-    let host_and_path = rest.get(at_pos + 1..).unwrap_or("");
-    format!("{prefix}<redacted>@{host_and_path}")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UpdateRunStatus {
-    UpToDate,
-    Available,
-    Updated,
-    SkippedDisabled,
-    SkippedLocked,
-    ManualUpdateRequired,
-    Error,
+    format!(
+        "{}<redacted>@{}",
+        url.get(..i + 3).unwrap_or(""),
+        rest.get(at + 1..).unwrap_or("")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +307,56 @@ pub struct UpdateRunResult {
     pub error: Option<String>,
 }
 
+impl UpdateRunResult {
+    pub(crate) fn from_remote(
+        status: UpdateRunStatus,
+        current_version: String,
+        latest_version: Option<String>,
+        remote: &RemoteVersionInfo,
+        compare_url: Option<String>,
+        install_kind: InstallKind,
+        message: String,
+    ) -> Self {
+        Self {
+            status,
+            current_version,
+            latest_version,
+            latest_ref: Some(remote.git_ref.clone()),
+            commit_sha: remote.commit_sha.clone(),
+            release_url: remote.release_url.clone(),
+            compare_url,
+            checksum_verified: None,
+            published_at: remote.published_at.clone(),
+            install_kind,
+            message,
+            error: None,
+        }
+    }
+
+    pub(crate) fn simple(
+        status: UpdateRunStatus,
+        current_version: String,
+        install_kind: InstallKind,
+        message: String,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            current_version,
+            latest_version: None,
+            latest_ref: None,
+            commit_sha: None,
+            release_url: None,
+            compare_url: None,
+            checksum_verified: None,
+            published_at: None,
+            install_kind,
+            message,
+            error,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkipUpdateResult {
@@ -456,65 +364,18 @@ pub struct SkipUpdateResult {
     pub state: UpdateState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemverTag {
-    pub tag: String,
-    pub version: String,
-    pub commit_sha: String,
-    pub tag_object_sha: Option<String>,
+macro_rules! lazy_re {
+    ($($name:ident => $pat:literal),+ $(,)?) => {
+        $(pub(super) static $name: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($pat).ok());)+
+    };
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedSha256Sums {
-    pub tag: Option<String>,
-    pub commit: Option<String>,
-    pub entries: BTreeMap<String, String>,
+lazy_re! {
+    SEMVER_RE => r"^v?(\d+)\.(\d+)\.(\d+)$",
+    FULL_COMMIT_SHA_RE => r"(?i)^[0-9a-f]{40}$",
+    GITHUB_SLUG_RE => r"(?i)^(?:https?://|ssh://git@|git@)github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    REPO_SCHEME_RE => r"(?i)^(?:https?|ssh|git)://\S+$",
+    REPO_FILE_RE => r"(?i)^file://.+$",
+    REPO_SCP_RE => r"^[^@\s/:]+@[^:\s/]+:\S+$",
+    REPO_LOCAL_RE => r"^(?:/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)",
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChecksumVerifyResult {
-    pub ok: bool,
-    pub verified_count: usize,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChecksumsAssetResult {
-    Found(String),
-    Missing,
-    Error { reason: String, fatal: bool },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedVerifyResult {
-    pub ok: bool,
-    pub version: String,
-    pub reason: Option<String>,
-}
-
-pub(super) static SEMVER_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^v?(\d+)\.(\d+)\.(\d+)$").ok());
-pub(super) static FULL_COMMIT_SHA_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{40}$").ok());
-pub(super) static SHA256_HEX_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{64}$").ok());
-pub(super) static SHA256_TAG_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^#\s*tag:\s*(\S+)$").ok());
-pub(super) static SHA256_COMMIT_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^#\s*commit:\s*([0-9a-f]{40})$").ok());
-pub(super) static SHA256_LINE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^([0-9a-f]{64})[ \t]+\*?(.+)$").ok());
-pub(super) static GITHUB_SLUG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:https?://|ssh://git@|git@)github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$").ok()
-});
-pub(super) static REPO_SCHEME_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:https?|ssh|git)://\S+$").ok());
-pub(super) static REPO_FILE_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)^file://.+$").ok());
-pub(super) static REPO_SCP_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[^@\s/:]+@[^:\s/]+:\S+$").ok());
-pub(super) static REPO_LOCAL_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)").ok());
-
-pub(super) const POSIX_HOOK_TAIL_MARKER: &str = r#"; [ -n "$N" ] && exec "$N" "#;
-pub(super) const POSIX_HOOK_END_SUFFIX: &str = " || printf '{}'";
