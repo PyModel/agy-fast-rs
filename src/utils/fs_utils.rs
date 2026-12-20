@@ -13,7 +13,9 @@ mod glob;
 mod listing;
 mod strict_dir;
 mod walk;
-pub(crate) use cache_paths::{resolve_agy_fast_cache_dir, resolve_gemini_base_dir};
+pub(crate) use cache_paths::{
+    ResolvedCacheDir, main_home_cache_dir, resolve_agy_fast_cache_dir, resolve_gemini_base_dir,
+};
 pub use glob::glob_to_regex;
 pub use listing::{DirCache, DirListing, WalkDirEntry};
 pub(crate) use listing::{clear_listings, is_settled};

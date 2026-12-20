@@ -2,14 +2,9 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::PathBuf;
 
-use serde_json::Value;
-
-use crate::utils::fs_utils::{
-    read_regular_file_nofollow_bounded, resolve_path, verify_real_dir_owned,
-};
 use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
+use crate::utils::saved_settings::saved_setting;
 
 pub const MCP_CALL_BUDGET_SEC: u64 = 150;
 
@@ -772,60 +767,6 @@ pub fn format_session_start_compat_notice(compat: &ResolvedHostCompat) -> Option
     ))
 }
 
-const CACHE_CONFIG_MAX_BYTES: u64 = 65_536;
-
-fn resolve_cache_config_dirs(
-    env: Option<&HashMap<String, String>>,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
-    if let Some(custom) = env_get(env, "AGY_FAST_CACHE_DIR") {
-        if custom.chars().any(char::is_control) {
-            return None;
-        }
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            let cache_dir = resolve_path(trimmed, None);
-            return Some((cache_dir.clone(), vec![cache_dir]));
-        }
-    }
-    let gemini_home_override = match env_get(env, "GEMINI_HOME") {
-        Some(gh) => {
-            if gh.chars().any(char::is_control) {
-                return None;
-            }
-            let trimmed = gh.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(resolve_path(trimmed, None))
-            }
-        }
-        None => None,
-    };
-    let gemini_home = if let Some(dir) = gemini_home_override {
-        dir
-    } else {
-        let home = if cfg!(windows) {
-            env_get(env, "USERPROFILE").or_else(|| env_get(env, "HOME"))
-        } else {
-            env_get(env, "HOME").or_else(|| env_get(env, "USERPROFILE"))
-        }?;
-        if home.chars().any(char::is_control) {
-            return None;
-        }
-        let trimmed = home.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        resolve_path(trimmed, None).join(".gemini")
-    };
-    let cache_parent = gemini_home.join("cache");
-    let cache_dir = cache_parent.join("agy-fast");
-    Some((
-        cache_dir.clone(),
-        vec![gemini_home, cache_parent, cache_dir],
-    ))
-}
-
 #[expect(
     clippy::implicit_hasher,
     reason = "callers pass Option::None without hasher turbofish"
@@ -833,21 +774,7 @@ fn resolve_cache_config_dirs(
 pub fn read_saved_edits_format_sync(
     env: Option<&HashMap<String, String>>,
 ) -> Option<EditsFormatMode> {
-    let (cache_dir, strict_dirs) = resolve_cache_config_dirs(env)?;
-    for dir in &strict_dirs {
-        if !verify_real_dir_owned(dir) {
-            return None;
-        }
-    }
-    let real_cache = std::fs::canonicalize(&cache_dir).ok()?;
-    if !verify_real_dir_owned(&real_cache) {
-        return None;
-    }
-    let config_path = real_cache.join("config.json");
-    let raw =
-        read_regular_file_nofollow_bounded(&config_path, CACHE_CONFIG_MAX_BYTES, true).ok()?;
-    let parsed: Value = serde_json::from_slice(&raw).ok()?;
-    parse_edits_format_mode(parsed.get("editsFormat").and_then(Value::as_str))
+    saved_setting(env, "editsFormat", |v| parse_edits_format_mode(v.as_str()))
 }
 
 #[cfg(test)]

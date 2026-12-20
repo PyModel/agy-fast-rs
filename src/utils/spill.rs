@@ -10,9 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, home_dir, random_hex_bytes, read_regular_file_nofollow_bounded,
-    resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
+    create_strict_dir_0700, random_hex_bytes, resolve_agy_fast_cache_dir, resolve_path,
+    verify_real_dir_owned,
 };
+use crate::utils::saved_settings::saved_setting;
 use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{slice_utf8_bytes, utf16_len};
 
@@ -80,31 +81,6 @@ struct ResolvedSpillPaths {
     custom_spill_dir: bool,
 }
 
-fn resolve_default_spill_paths(
-    env: Option<&HashMap<String, String>>,
-) -> Option<ResolvedSpillPaths> {
-    let home_str = if cfg!(windows) {
-        env_get(env, "USERPROFILE").or_else(|| env_get(env, "HOME"))
-    } else {
-        env_get(env, "HOME").or_else(|| env_get(env, "USERPROFILE"))
-    }
-    .or_else(|| home_dir().map(|p| p.to_string_lossy().into_owned()))?;
-    let trimmed = home_str.trim();
-    if trimmed.is_empty() || has_unsafe_control_chars(trimmed) {
-        return None;
-    }
-    let base = resolve_path(trimmed, None).join(".gemini");
-    let cache_parent = base.join("cache");
-    let cache_dir = cache_parent.join("agy-fast");
-    let spill_dir = cache_dir.join("spills");
-    Some(ResolvedSpillPaths {
-        strict_dirs: vec![cache_parent, cache_dir.clone(), spill_dir.clone()],
-        cache_dir,
-        spill_dir,
-        custom_spill_dir: false,
-    })
-}
-
 fn resolve_spill_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedSpillPaths> {
     if let Some(raw) = env_get(env, "AGY_FAST_SPILL_DIR") {
         let trimmed = raw.trim();
@@ -142,24 +118,6 @@ pub fn resolve_spill_dir(env: Option<&HashMap<String, String>>) -> Option<PathBu
     resolve_spill_paths(env).map(|p| p.spill_dir)
 }
 
-fn read_safe_spill_flag(cache_dir: &Path, strict_dirs: &[PathBuf]) -> Option<bool> {
-    for d in strict_dirs {
-        if !verify_real_dir_owned(d) {
-            return None;
-        }
-    }
-    let real_cache = std::fs::canonicalize(cache_dir).ok()?;
-    if !verify_real_dir_owned(&real_cache) {
-        return None;
-    }
-    let cfg_path = real_cache.join("config.json");
-    let bytes = read_regular_file_nofollow_bounded(&cfg_path, SPILL_CONFIG_MAX_BYTES, true).ok()?;
-    let raw = std::str::from_utf8(&bytes).ok()?;
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let parsed: Value = serde_json::from_str(stripped).ok()?;
-    parse_spill_bool(parsed.get("spill")?)
-}
-
 #[must_use]
 #[expect(
     clippy::implicit_hasher,
@@ -185,41 +143,10 @@ pub fn is_spill_enabled(env: Option<&HashMap<String, String>>) -> bool {
     {
         return false;
     }
-    let paths = resolve_spill_paths(env);
-    if let Some(ref p) = paths
-        && !p.custom_spill_dir
-    {
-        let parent_strict = p
-            .strict_dirs
-            .get(..p.strict_dirs.len().saturating_sub(1))
-            .unwrap_or(&[]);
-        if let Some(flag) = read_safe_spill_flag(&p.cache_dir, parent_strict) {
-            return flag;
-        }
+    if has_custom_spill_dir {
+        return true;
     }
-    if !has_custom_spill_dir
-        && !has_custom_cache
-        && has_gemini_home
-        && let Some(default_paths) = resolve_default_spill_paths(env)
-        && paths
-            .as_ref()
-            .is_none_or(|p| p.cache_dir != default_paths.cache_dir)
-    {
-        let mut default_strict = Vec::with_capacity(default_paths.strict_dirs.len());
-        if let Some(gemini_dir) = default_paths.cache_dir.parent().and_then(Path::parent) {
-            default_strict.push(gemini_dir.to_path_buf());
-        }
-        if let Some(parent_strict) = default_paths
-            .strict_dirs
-            .get(..default_paths.strict_dirs.len().saturating_sub(1))
-        {
-            default_strict.extend_from_slice(parent_strict);
-        }
-        if let Some(flag) = read_safe_spill_flag(&default_paths.cache_dir, &default_strict) {
-            return flag;
-        }
-    }
-    true
+    saved_setting(env, "spill", parse_spill_bool).unwrap_or(true)
 }
 
 #[must_use]

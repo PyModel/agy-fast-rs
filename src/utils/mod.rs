@@ -12,6 +12,7 @@ pub mod mcp_cwd;
 pub mod output_filter;
 pub(crate) mod revision;
 pub mod rules_profile;
+pub(crate) mod saved_settings;
 pub mod session_workspace;
 pub mod snapshot;
 pub mod spill;

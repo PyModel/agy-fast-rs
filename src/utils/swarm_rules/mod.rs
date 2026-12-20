@@ -18,8 +18,9 @@ use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info, write_file_a
 use crate::utils::fs_utils::{
     create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user,
     read_regular_file_nofollow_bounded, relative_path, resolve_agy_fast_cache_dir,
-    resolve_gemini_base_dir, resolve_path, to_posix_path, verify_real_dir_owned,
+    resolve_gemini_base_dir, resolve_path, to_posix_path,
 };
+use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::{
     canonicalize_dir_sync, detect_plugin_install_dir, is_home_or_system_root, is_same_or_subdir,
 };
@@ -32,7 +33,6 @@ pub const SWARM_RULES_STATE_FILENAME: &str = "swarm-rules-state.json";
 pub const SWARM_RULES_MAX_TRACKED: usize = 200;
 pub const ANTIGRAVITY_RULE_CAP_BYTES: u64 = 24_000;
 
-const SWARM_RULES_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 const SWARM_RULES_STATE_MAX_BYTES: u64 = 256 * 1024;
 pub(super) const SWARM_RULES_TARGET_MAX_BYTES: u64 = 256 * 1024;
 pub(super) const SWARM_RULES_GIT_META_MAX_BYTES: u64 = 8 * 1024;
@@ -219,30 +219,6 @@ pub(super) fn is_valid_git_head(dir: &Path) -> bool {
     (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_safe_swarm_rules_flag(env: Option<&HashMap<String, String>>) -> Option<bool> {
-    let resolved = resolve_cache_paths(env)?;
-    for dir in &resolved.strict_dirs {
-        if !verify_real_dir_owned(dir) {
-            return None;
-        }
-    }
-    if !verify_real_dir_owned(&resolved.cache_dir) {
-        return None;
-    }
-    let real_cache = std::fs::canonicalize(&resolved.cache_dir).ok()?;
-    if !verify_real_dir_owned(&real_cache) {
-        return None;
-    }
-    let config_path = real_cache.join("config.json");
-    let buf = read_regular_file_nofollow_bounded(&config_path, SWARM_RULES_CONFIG_MAX_BYTES, true)
-        .ok()?;
-    let raw = std::str::from_utf8(&buf).ok()?;
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let parsed: Value = serde_json::from_str(stripped).ok()?;
-    let obj = parsed.as_object()?;
-    parse_swarm_rules_config_value(obj.get("swarmRules")?)
-}
-
 /// Returns `true` if `AGY_FAST_SWARM_RULES` or the verified cache `config.json` enables
 /// workspace swarm-rules injection.
 #[must_use]
@@ -258,7 +234,7 @@ pub fn is_swarm_rules_enabled(env: Option<&HashMap<String, String>>) -> bool {
             _ => {}
         }
     }
-    read_safe_swarm_rules_flag(env) == Some(true)
+    saved_setting(env, "swarmRules", parse_swarm_rules_config_value) == Some(true)
 }
 
 fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String>>) -> bool {

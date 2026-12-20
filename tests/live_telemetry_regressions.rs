@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use agy_fast::phase2::benchmark::{
@@ -15,6 +17,7 @@ use agy_fast::phase2::benchmark::{
 };
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
+use agy_fast::utils::host_compat::{EditsFormatMode, read_saved_edits_format_sync};
 use agy_fast::utils::telemetry::{CallStats, TelemetrySurface, build_event, scope_call_stats};
 use serde_json::{Map, Value, json};
 
@@ -756,6 +759,108 @@ fn d13_usage_split_compares_cache_misses_by_rate() -> TestResult {
             "| Cache misses / 100 turns without plan and model switches | 2.00 | 2.00 | 2.00 | +0.0% |"
         ),
         "{switched}"
+    );
+    Ok(())
+}
+
+/// Run the session-start hook under `gemini_home` for `workspace`.
+fn session_start(home: &Path, gemini_home: &Path, workspace: &Path) -> TestResult {
+    let mut child = agy(home)
+        .current_dir(workspace)
+        .env("GEMINI_HOME", gemini_home)
+        .env_remove("AGY_FAST_SWARM_RULES")
+        .arg("session-start")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(
+            json!({ "cwd": workspace.to_string_lossy() })
+                .to_string()
+                .as_bytes(),
+        )?;
+    }
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = fs::canonicalize(tmp.path())?;
+    let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
+    fs::create_dir_all(acp.join("config"))?;
+    let workspace = home.join("work");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("demo.rs"), "pub fn demo() {}\n")?;
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace)
+        .status()?;
+    assert!(git.success());
+    let config = |args: &[&str]| -> TestResult {
+        let out = agy(&home).arg("config").args(args).output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(())
+    };
+    let outline = || -> TestResult {
+        let out = agy(&home)
+            .current_dir(&workspace)
+            .env("GEMINI_HOME", &acp)
+            .env_remove("AGY_FAST_TELEMETRY")
+            // `cargo test` sets this variable, and the server then keeps telemetry off.
+            .env_remove("CARGO_MANIFEST_DIR")
+            .args(["--cli", "outline", "demo.rs"])
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(())
+    };
+    let events = acp.join("cache/agy-fast/telemetry");
+
+    // The opt-out is saved once, in the main home. It must hold below every `GEMINI_HOME`.
+    config(&["--telemetry", "off"])?;
+    outline()?;
+    assert!(!events.exists(), "telemetry was off, but {events:?} exists");
+    config(&["--telemetry", "on"])?;
+    outline()?;
+    assert!(
+        events.is_dir(),
+        "telemetry was on, but nothing was recorded"
+    );
+
+    config(&["--edits-format", "string", "--swarm-rules", "on"])?;
+    let env = HashMap::from([
+        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+        (
+            "USERPROFILE".to_owned(),
+            home.to_string_lossy().into_owned(),
+        ),
+        ("GEMINI_HOME".to_owned(), acp.to_string_lossy().into_owned()),
+    ]);
+    assert_eq!(
+        read_saved_edits_format_sync(Some(&env)),
+        Some(EditsFormatMode::String)
+    );
+    let rules = workspace.join("GEMINI.md");
+    session_start(&home, &acp, &workspace)?;
+    assert!(
+        rules.is_file(),
+        "swarm rules were on, but {rules:?} is missing"
+    );
+
+    // Each home tracks the blocks that it wrote, so one switch-off has to clean them all.
+    config(&["--swarm-rules", "off"])?;
+    assert!(!rules.exists(), "switch-off left {rules:?} behind");
+    session_start(&home, &acp, &workspace)?;
+    assert!(!rules.exists(), "swarm rules came back after switch-off");
+
+    // A preference saved in the isolated home itself still wins.
+    let own = acp.join("cache/agy-fast/config.json");
+    fs::write(&own, json!({ "editsFormat": "array" }).to_string())?;
+    assert_eq!(
+        read_saved_edits_format_sync(Some(&env)),
+        Some(EditsFormatMode::Array)
     );
     Ok(())
 }

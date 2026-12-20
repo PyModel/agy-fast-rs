@@ -744,7 +744,9 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
-    let c = rules::cleanup_tracked_swarm_rules_from_cache();
+    let c = rules::cleanup_tracked_swarm_rules(
+        !opts.skip_acp && !opts.is_project && !opts.is_custom_target,
+    );
     let tot = c.cleaned_files + c.deleted_files;
     if !opts.quiet && (tot > 0 || c.cleaned_excludes > 0) {
         println!(
