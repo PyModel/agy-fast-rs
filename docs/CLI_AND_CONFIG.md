@@ -32,6 +32,18 @@
 4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 9,600 B UTF-8 cap.
 5. **`run_checks`** — Execute 1–12 commands concurrently (`concurrency` 1–8) with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
 
+### Broad answers
+
+Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one with a file path. Every tool therefore answers within 9,600 bytes (`maxChars`).
+
+`batch_search` keeps the location of each match when the answer does not fit:
+
+- A `text` or `regex` query shows 40 matches with their text by default. The other matches, up to 500, are listed by file and line number, for example `src/app.ts: lines 12, 48, 90`. When the line numbers do not fit either, a file shows its number of matches. Set `maxResults` to change the first limit.
+- A long path list is grouped by directory. `(+N more)` marks the paths that did not fit.
+- `... [truncated: …]` appears only when a match or a path is missing from the answer. The full output is then in the spill file that the message names.
+
+`run_checks` in compact mode shows the output of a passing command when it fits. It filters progress lines and test logs. Use `outputMode: "full"` only for a log that you must read line by line.
+
 ### Editing and search options
 
 Check the writer before relying on edit safeguards. Confirm `tools/list` advertises `expectedRev` and `rollbackOnVerifyFail` on the connected server. For CLI replay, use a binary built from a revision that supports both options. Check again after a fallback or downgrade. Older writers can silently ignore these fields. UTF-16 reads are read-only and omit the revision.
@@ -76,6 +88,18 @@ agy-fast-mcp --cli edit --stdin <<'EOF'
 EOF
 ```
 
+## Swarm workers
+
+Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup snapshot. They do read the workspace `GEMINI.md`. With `agy-fast config --swarm-rules on`, each session start keeps a short marked block there that gives workers the `agy-fast-mcp --cli` commands. In a Git repository, a new `GEMINI.md` is added to `.git/info/exclude`. `agy-fast config --swarm-rules off` and `agy-fast uninstall` remove the blocks.
+
+## Telemetry
+
+`agy-fast-mcp telemetry` and `agy-fast doctor` read the events of every Gemini home that they find: `~/.gemini`, `$GEMINI_HOME`, and the homes that T3 Code creates for its Antigravity providers. Each source is listed with its number of calls. Set `AGY_FAST_TELEMETRY_DIR` to read one directory only.
+
+Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
+
+A cache hit is a search, outline or slice that reused an index or a parsed file after a check of the file metadata. `concurrency_saved_us` is the time that a batch saved because its queries ran at the same time.
+
 ## Environment Variables
 
 | Variable | Effect |
@@ -106,6 +130,14 @@ Run the offline 7-scenario pure-Rust stress & concurrency torture suite:
 agy-fast-mcp benchmark stress --scale=standard
 agy-fast-mcp benchmark stress --scale=quick --json
 ```
+
+Compare sessions with and without agy-fast from your own transcripts:
+
+```sh
+agy-fast-mcp benchmark analyze --local --days 7 --split-usage
+```
+
+The two groups hold different numbers of turns, so prompt-cache misses are shown per 100 turns. A switch of the model or of Plan Mode drops the cached prompt in any session. The table shows the rate without those switches on its own row.
 
 Generate local, evidence-backed configuration recommendations from Antigravity transcripts or `doctor`:
 

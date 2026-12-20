@@ -97,7 +97,7 @@
         null,
         2
       ),
-      note: "1–20 text, regex, symbol, related, glob, fuzzy, or read-only git queries in one call (<= 8,800 B inline cap).",
+      note: "1–20 text, regex, symbol, related, glob, fuzzy, or read-only git queries in one call (<= 9,600 B inline cap).",
     },
     apply_edits: {
       code: JSON.stringify(

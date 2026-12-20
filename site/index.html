@@ -379,7 +379,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
         <section class="doc-section" id="mcp-tools">
           <h2>Five batched MCP tools</h2>
           <p class="section-desc">
-            Every tool enforces an 8,800 B inline UTF-8 cap (spilling oversized logs to a private cache directory) and keeps writes strictly inside <code>cwd</code>.
+            Every tool enforces an 9,600 B inline UTF-8 cap (spilling oversized logs to a private cache directory) and keeps writes strictly inside <code>cwd</code>.
           </p>
 
           <div class="code-panel" data-tab-group="tools">
@@ -465,7 +465,7 @@ agy-fast swarm-brief</code></pre>
                 <tr>
                   <td><code>AGY_FAST_SPILL</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Toggle spill-to-disk for tool outputs exceeding 8,800 B</td>
+                  <td>Toggle spill-to-disk for tool outputs exceeding 9,600 B</td>
                 </tr>
                 <tr>
                   <td><code>AGY_FAST_AUTO_UPDATE</code></td>
