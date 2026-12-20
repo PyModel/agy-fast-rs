@@ -39,7 +39,10 @@ pub(super) fn should_skip_snapshot_entry(
             return true;
         }
     }
-    is_dir && (name.starts_with('.') || DEFAULT_IGNORE_DIRS_LOWER.contains(&lower))
+    is_dir
+        && (name.starts_with('.')
+            || DEFAULT_IGNORE_DIRS_LOWER.contains(&lower)
+            || lower.starts_with("target-"))
 }
 
 pub(super) fn is_ignored_snapshot_subdir(name: &str) -> bool {
@@ -51,6 +54,7 @@ pub(super) fn is_ignored_snapshot_subdir(name: &str) -> bool {
         || lower == "test-results"
         || lower.starts_with("dist-")
         || lower.starts_with("build-")
+        || lower.starts_with("target-")
 }
 
 fn short_entry_name(name: &str, max_len: usize) -> String {

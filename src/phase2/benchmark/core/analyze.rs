@@ -65,6 +65,7 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
     let mut run_checks_full_mode_build_test_calls = 0u64;
     let mut run_checks_full_mode_readonly_calls = 0u64;
     let mut run_checks_single_command_calls = 0u64;
+    let mut agy_spill_calls = 0u64;
     let mut mcp_spill_calls = 0u64;
     let mut agy_truncated_calls = 0u64;
     let mut agy_max_results_capped_calls = 0u64;
@@ -554,6 +555,7 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
             );
             agy_unpaired_result_calls += turn_deltas.agy_unpaired_result_calls;
             mcp_spill_calls += turn_deltas.mcp_spill_calls;
+            agy_spill_calls += turn_deltas.agy_spill_calls;
             agy_truncated_calls += turn_deltas.agy_truncated_calls;
             agy_max_results_capped_calls += turn_deltas.agy_max_results_capped_calls;
             agy_error_calls += turn_deltas.agy_error_calls;
@@ -674,6 +676,7 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
         run_checks_full_mode_readonly_calls,
         run_checks_single_command_calls,
         mcp_spill_calls,
+        agy_spill_calls,
         agy_truncated_calls,
         agy_max_results_capped_calls,
         agy_error_calls,

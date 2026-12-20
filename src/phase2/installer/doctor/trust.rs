@@ -191,23 +191,29 @@ pub(super) fn resolve_trusted_hook_executable(
         if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
             dirs.push(PathBuf::from(gh).join("config/plugins/agy-fast"));
         }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(home).join(".gemini/config/plugins/agy-fast"));
+        if let Some(home) = crate::utils::fs_utils::home_dir() {
+            dirs.push(home.join(".gemini/config/plugins/agy-fast"));
         }
         let mut found = dirs.into_iter().find_map(|d| {
-            let b = d.join("bin/agy-fast-mcp");
+            let b = native_binary_path(&d);
             (is_executable_file(&b) && d.join("plugin.json").is_file()).then_some(b)
         });
         if found.is_none() {
-            let mut bins = vec![
-                PathBuf::from("/opt/homebrew/bin/agy-fast-mcp"),
-                PathBuf::from("/usr/local/bin/agy-fast-mcp"),
-            ];
-            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                let h = PathBuf::from(home);
+            let exe_name = if cfg!(windows) {
+                "agy-fast-mcp.exe"
+            } else {
+                "agy-fast-mcp"
+            };
+            let mut bins = Vec::new();
+            #[cfg(unix)]
+            {
+                bins.push(PathBuf::from("/opt/homebrew/bin/agy-fast-mcp"));
+                bins.push(PathBuf::from("/usr/local/bin/agy-fast-mcp"));
+            }
+            if let Some(home) = crate::utils::fs_utils::home_dir() {
                 bins.extend([
-                    h.join(".local/bin/agy-fast-mcp"),
-                    h.join(".cargo/bin/agy-fast-mcp"),
+                    home.join(".local/bin").join(exe_name),
+                    home.join(".cargo/bin").join(exe_name),
                 ]);
             }
             found = bins.into_iter().find(|b| is_executable_file(b));

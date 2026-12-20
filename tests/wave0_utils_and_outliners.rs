@@ -227,14 +227,22 @@ fn spill_reservation_commit_and_kill_switches() -> TestResult {
     assert!(footer.contains("Full output saved:"));
     assert!(res.commit().is_none(), "double commit must return None");
 
+    // Under `cargo test`, default spill with no explicit override stays off to protect ~/.gemini.
+    assert!(!is_spill_enabled(None));
+
     let written = write_spill_file(
         SpillToolName::BatchSearch,
         "payload",
         Some(&env),
-        Some(1_700_000_000_001),
+        Some(4096),
     )
     .ok_or("expected write_spill_file result")?;
     assert!(written.footer.contains("Full output saved:"));
+    assert!(
+        written.file_path.starts_with(tmp.path()),
+        "AGY_FAST_SPILL_DIR must isolate spill writes into temp dir, got {}",
+        written.file_path.display()
+    );
     Ok(())
 }
 

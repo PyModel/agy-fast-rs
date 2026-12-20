@@ -183,9 +183,13 @@ fn copy_staged_file(src: &Path, dst: &Path, executable: bool) -> Result<(), Stri
 
 fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
     let mut cmd = Command::new(target);
-    cmd.env_clear().envs(env.iter().filter(|(k, _)| {
-        !k.eq_ignore_ascii_case("AGY_FAST_TOOLS") && !k.eq_ignore_ascii_case("AGY_FAST_INVOKED_AS")
-    }));
+    cmd.env_clear()
+        .envs(env.iter().filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("AGY_FAST_TOOLS")
+                && !k.eq_ignore_ascii_case("AGY_FAST_INVOKED_AS")
+                && !k.eq_ignore_ascii_case("AGY_FAST_TELEMETRY")
+        }))
+        .env("AGY_FAST_TELEMETRY", "0");
     let payload = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"updater","version":"1"}}}"#,
         "\n",

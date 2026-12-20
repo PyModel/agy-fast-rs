@@ -406,6 +406,7 @@ pub(crate) fn verify_mcp_binary_live(
     }
     let mut cmd = Command::new(executable);
     cmd.args(args)
+        .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_TOOLS")
         .env_remove("AGY_FAST_INVOKED_AS");
     let cap = spawn_and_capture(
@@ -526,6 +527,7 @@ pub(crate) fn verify_session_start_hook_live(
         .env("AGY_PLUGIN_ROOT", plugin_dir)
         .env("AGY_FAST_AUTO_UPDATE", "off")
         .env("AGY_FAST_SWARM_RULES", "off")
+        .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_INVOKED_AS");
     if workspace_dir.is_dir() {
         cmd.current_dir(workspace_dir);

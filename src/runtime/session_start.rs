@@ -319,16 +319,21 @@ async fn run_session_start_with_payload(
         }
     };
 
-    if let Some(notice) = update_notice
-        && message_text.len() + 1 < MAX_SNAPSHOT_BYTES
-    {
-        if !message_text.is_empty() {
-            message_text.push('\n');
+    let mut update_notice_truncated = false;
+    if let Some(notice) = update_notice {
+        if message_text.len() + 1 < MAX_SNAPSHOT_BYTES {
+            if !message_text.is_empty() {
+                message_text.push('\n');
+            }
+            let rem = MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len());
+            let clipped = crate::utils::utf16::slice_utf8_bytes(&notice, rem);
+            if clipped.len() < notice.len() {
+                update_notice_truncated = true;
+            }
+            message_text.push_str(clipped);
+        } else {
+            update_notice_truncated = true;
         }
-        message_text.push_str(crate::utils::utf16::slice_utf8_bytes(
-            &notice,
-            MAX_SNAPSHOT_BYTES.saturating_sub(message_text.len()),
-        ));
     }
     let git_trimmed = git.strip_prefix('\n').unwrap_or(&git);
     if !git_trimmed.is_empty() {
@@ -368,7 +373,11 @@ async fn run_session_start_with_payload(
         write_payload("{}\n");
         3
     };
-    let truncated = message_text.contains("[truncated:") || message_text.contains("[git capped]");
+    let truncated = update_notice_truncated
+        || message_text.contains("[truncated:")
+        || message_text.contains("[git capped]")
+        || message_text.contains("[snapshot capped]")
+        || message_text.contains("[project capped]");
     emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated);
     0
 }

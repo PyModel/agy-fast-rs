@@ -12,7 +12,10 @@ use crate::utils::telemetry::{
 };
 
 pub use cli::run_telemetry_cli;
-pub use decisions::evaluate_telemetry_decisions;
+pub use decisions::{
+    TelemetryDecisionContext, evaluate_telemetry_decisions,
+    evaluate_telemetry_decisions_with_context,
+};
 
 /// Filter criteria for aggregating or exporting local telemetry events.
 #[derive(Debug, Clone, Default)]
@@ -66,7 +69,11 @@ pub struct ToolTelemetryStats {
     pub error_rate: f64,
     pub p50_us: u64,
     pub p95_us: u64,
+    #[serde(default)]
+    pub net_p95_us: u64,
     pub max_us: u64,
+    #[serde(default)]
+    pub verify_us_total: u64,
     pub avg_batch_size: f64,
     pub round_trips_saved: u64,
     pub input_bytes: u64,
@@ -108,6 +115,8 @@ pub struct SlowSample {
     pub tool: String,
     pub ws: String,
     pub total_us: u64,
+    #[serde(default)]
+    pub verify_us: u64,
     pub batch_size: u32,
     pub emitted_bytes: u64,
     pub ok: bool,
@@ -172,6 +181,8 @@ struct ToolAccum {
     calls: u64,
     errors: u64,
     latencies: Vec<u64>,
+    net_latencies: Vec<u64>,
+    verify_us_total: u64,
     batch_sum: u64,
     round_trips_saved: u64,
     input_bytes: u64,
@@ -264,6 +275,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             tool: ev.tool.clone(),
             ws: ev.ws.clone(),
             total_us: ev.total_us,
+            verify_us: ev.verify_us,
             batch_size: ev.batch_size,
             emitted_bytes: ev.emitted_bytes,
             ok: ev.ok,
@@ -275,6 +287,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             acc.errors += 1;
         }
         acc.latencies.push(ev.total_us);
+        acc.net_latencies
+            .push(ev.total_us.saturating_sub(ev.verify_us));
+        acc.verify_us_total = acc.verify_us_total.saturating_add(ev.verify_us);
         acc.batch_sum = acc
             .batch_sum
             .saturating_add(u64::from(ev.batch_size.max(1)));
@@ -308,8 +323,10 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         .into_iter()
         .map(|(tool, mut acc)| {
             acc.latencies.sort_unstable();
+            acc.net_latencies.sort_unstable();
             let p50_us = percentile_sorted(&acc.latencies, 0.50);
             let p95_us = percentile_sorted(&acc.latencies, 0.95);
+            let net_p95_us = percentile_sorted(&acc.net_latencies, 0.95);
             let max_us = acc.latencies.last().copied().unwrap_or(0);
             let cache_total = acc.cache_hits.saturating_add(acc.cache_misses);
             let cache_hit_rate =
@@ -330,7 +347,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 },
                 p50_us,
                 p95_us,
+                net_p95_us,
                 max_us,
+                verify_us_total: acc.verify_us_total,
                 avg_batch_size: if acc.calls > 0 {
                     u64_to_f64(acc.batch_sum) / u64_to_f64(acc.calls)
                 } else {

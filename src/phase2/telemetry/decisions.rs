@@ -5,6 +5,17 @@ use crate::phase2::benchmark::suggest::TuningRecommendation;
 
 use super::TelemetrySummary;
 
+/// Optional host/config context used to tailor telemetry recommendations and avoid
+/// suggesting settings that are already active or unsafe for the current host profile.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryDecisionContext<'a> {
+    pub spill_enabled: Option<bool>,
+    pub tool_loading: Option<&'a str>,
+    pub acp_eager_risk: Option<bool>,
+    pub edits_format: Option<&'a str>,
+    pub target_flag: &'a str,
+}
+
 /// Evaluate a [`TelemetrySummary`] and emit deterministic, actionable recommendations.
 #[must_use]
 pub fn evaluate_telemetry_decisions(
@@ -12,10 +23,28 @@ pub fn evaluate_telemetry_decisions(
     spill_enabled: Option<bool>,
     target_flag: &str,
 ) -> Vec<TuningRecommendation> {
+    evaluate_telemetry_decisions_with_context(
+        summary,
+        &TelemetryDecisionContext {
+            spill_enabled,
+            target_flag,
+            ..TelemetryDecisionContext::default()
+        },
+    )
+}
+
+/// Context-aware variant of [`evaluate_telemetry_decisions`] honoring active host
+/// `toolLoading`, `acpEagerRisk`, and `editsFormat` settings.
+#[must_use]
+pub fn evaluate_telemetry_decisions_with_context(
+    summary: &TelemetrySummary,
+    ctx: &TelemetryDecisionContext<'_>,
+) -> Vec<TuningRecommendation> {
     if summary.calls == 0 {
         return Vec::new();
     }
     let mut recs = Vec::new();
+    let target_flag = ctx.target_flag;
 
     let corrupted_count = summary
         .error_counts
@@ -23,18 +52,36 @@ pub fn evaluate_telemetry_decisions(
         .copied()
         .unwrap_or(0);
     if corrupted_count >= 2 {
+        let (command, rationale) = if ctx.tool_loading == Some("lazy")
+            && ctx.acp_eager_risk != Some(true)
+        {
+            (
+                    format!("agy-fast config --tool-loading eager{target_flag}"),
+                    "Switch from untyped lazy call_mcp_tool to typed eager tools so the MCP host stops collapsing nested arrays/objects.".to_owned(),
+                )
+        } else if ctx.edits_format == Some("string") {
+            (
+                    "agy-fast telemetry errors --tool apply_edits".to_owned(),
+                    "editsFormat=string is already active; inspect remaining call_mcp_tool argument corruption and fall back to built-in edit_file/write_file instead of retrying.".to_owned(),
+                )
+        } else {
+            (
+                    format!("agy-fast config --edits-format string{target_flag}"),
+                    "Switch apply_edits to string-mode JSON encoding so untyped MCP host calls stop collapsing nested arrays/objects.".to_owned(),
+                )
+        };
         recs.push(TuningRecommendation {
             id: "telemetry-corrupted-host-args".to_owned(),
             severity: "warn".to_owned(),
             evidence: format!(
                 "Telemetry recorded {corrupted_count} nested-argument corruption errors from the MCP host."
             ),
-            command: format!("agy-fast config --edits-format string{target_flag}"),
-            rationale: "Switch apply_edits to string-mode JSON encoding so untyped MCP host calls stop collapsing nested arrays/objects.".to_owned(),
+            command,
+            rationale,
         });
     }
 
-    if summary.wire_clamped_total >= 3 && spill_enabled == Some(false) {
+    if summary.wire_clamped_total >= 3 && ctx.spill_enabled == Some(false) {
         recs.push(TuningRecommendation {
             id: "telemetry-wire-clamp-no-spill".to_owned(),
             severity: "warn".to_owned(),
@@ -153,20 +200,30 @@ pub fn evaluate_telemetry_decisions(
     }
 
     for tool_stats in &summary.by_tool {
-        if tool_stats.tool != "run_checks" && tool_stats.calls >= 5 && tool_stats.p95_us >= 500_000
-        {
+        // Exclude inline `verify` execution time so slow user build/test suites inside
+        // `apply_edits(verify=...)` do not trigger false slow-tool alerts.
+        let eval_p95_us = if tool_stats.verify_us_total > 0 || tool_stats.net_p95_us > 0 {
+            tool_stats.net_p95_us
+        } else {
+            tool_stats.p95_us
+        };
+        if tool_stats.tool != "run_checks" && tool_stats.calls >= 5 && eval_p95_us >= 500_000 {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "display-only p95 microsecond to millisecond conversion"
             )]
-            let p95_ms = (tool_stats.p95_us as f64) / 1000.0;
+            let p95_ms = (eval_p95_us as f64) / 1000.0;
+            let latency_label = if tool_stats.verify_us_total > 0 {
+                "net p95 latency (excluding inline verify)"
+            } else {
+                "p95 latency"
+            };
             recs.push(TuningRecommendation {
                 id: format!("telemetry-slow-{}", tool_stats.tool),
                 severity: "info".to_owned(),
                 evidence: format!(
-                    "{} p95 latency reached {p95_ms:.1} ms across {} calls.",
-                    tool_stats.tool,
-                    tool_stats.calls
+                    "{} {latency_label} reached {p95_ms:.1} ms across {} calls.",
+                    tool_stats.tool, tool_stats.calls
                 ),
                 command: format!("agy-fast telemetry slow --tool {}", tool_stats.tool),
                 rationale: "Inspect slow workspace patterns, narrow target paths, or trim large generated directories from search walks.".to_owned(),
