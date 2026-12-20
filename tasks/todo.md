@@ -9,7 +9,7 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] Fast-forward `main` to `dbbb6b9` and delete merged local branches.
 - [x] Refresh the global plugin and the T3 Code ACP link from 0.7.0 to released 0.7.1 (one binary hash on all three surfaces, saved config unchanged).
 - [x] Trash the 16 leaked test spills. Four real spills stay.
-- [ ] Install the final candidate and check live telemetry.
+- [x] Install the final candidate and check live telemetry: one binary on all three surfaces, `doctor` in sync, a search under the T3 Code home records its event there, saved config unchanged.
 
 ## Defects
 
@@ -63,9 +63,9 @@ Found by two independent reviews of the branch (D16-D26 are new in this branch, 
 
 ## Gate
 
-- [ ] `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh`
-- [ ] `./evals/run_evals.sh`
-- [ ] `agy plugin validate --strict`
+- [x] `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh` (`61eaa4d`, 67 s, Windows cross-Clippy and MSRV 1.88.0)
+- [x] `./evals/run_evals.sh` (`61eaa4d`, 3/3 pillars)
+- [x] `agy plugin validate --strict`: 0 findings for a fresh install and for the installed plugin. The repository root keeps the documented warning about the root `AGENTS.md`, as on `main`.
 
 ---
 
