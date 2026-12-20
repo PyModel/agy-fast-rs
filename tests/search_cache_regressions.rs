@@ -3,12 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use agy_fast::tools::batch_search::run_batch_search;
+#[cfg(unix)]
+use agy_fast::utils::exec_utils::{ExecOptions, exec_binary_async};
 use agy_fast::utils::telemetry::{
     CallStats, TelemetryEvent, TelemetrySurface, build_event, scope_call_stats,
 };
@@ -295,6 +301,53 @@ fn d7_the_first_search_of_another_folder_uses_the_index() -> TestResult {
     assert!(
         events.iter().any(|event| hits(event) > 0),
         "every folder was read again: {events:?}"
+    );
+    Ok(())
+}
+
+/// With a bare program name, `std` forked the server for each `git` query. The fork copied the page
+/// tables of the search index, so a batch of 20 diffs got slower as the index grew.
+#[cfg(unix)]
+#[tokio::test]
+async fn d14_a_program_found_in_path_starts_as_fast_as_an_absolute_one() -> TestResult {
+    const REGIONS: usize = 4_000;
+    const REGION_BYTES: usize = 256 << 10;
+    const PAGE: usize = 4096;
+
+    let absolute = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .ok_or("no `true` program")?;
+    let opts = ExecOptions {
+        env: Some(HashMap::from([(
+            "PATH".to_owned(),
+            "/usr/bin:/bin".to_owned(),
+        )])),
+        ..ExecOptions::default()
+    };
+    let mut ballast = vec![vec![0u8; REGION_BYTES]; REGIONS];
+    for region in &mut ballast {
+        region
+            .iter_mut()
+            .step_by(PAGE)
+            .take(16)
+            .for_each(|byte| *byte = 1);
+    }
+
+    let mut fastest = [Duration::MAX; 2];
+    for _ in 0..15 {
+        for (program, best) in ["true", absolute].into_iter().zip(&mut fastest) {
+            let started = Instant::now();
+            let result = exec_binary_async(program, &[], &opts).await;
+            assert_eq!(result.exit_code, Some(0), "{program}: {:?}", result.error);
+            *best = started.elapsed().min(*best);
+        }
+    }
+    assert_eq!(std::hint::black_box(&ballast).len(), REGIONS);
+    let [by_name, by_path] = fastest;
+    assert!(
+        by_name < by_path * 4,
+        "by name {by_name:?}, by path {by_path:?}"
     );
     Ok(())
 }

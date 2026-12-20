@@ -505,7 +505,7 @@ pub(crate) async fn spawn_and_collect_with_env(
 
     let mut cmd = match shell_mode {
         ShellMode::None | ShellMode::Probe => {
-            let mut c = Command::new(command_or_bin);
+            let mut c = environment::program_command(command_or_bin, &spawn_env);
             c.args(args);
             c
         }
