@@ -205,6 +205,9 @@ pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
 /// Append one serialized NDJSON event line into a verified `0o700` telemetry directory,
 /// rotating and enforcing hard disk caps fail-open.
 pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: RotationPolicy) -> bool {
+    if line.is_empty() || line.len() > MAX_EVENT_LINE_BYTES || line.contains(['\n', '\r']) {
+        return false;
+    }
     if !verify_real_dir_owned(real_dir) {
         return false;
     }
@@ -221,6 +224,8 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     let mut payload = Vec::with_capacity(line.len().saturating_add(1));
     payload.extend_from_slice(line.as_bytes());
     payload.push(b'\n');
+    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 1 = 2049 B) on an O_APPEND fd keeps
+    // concurrent multi-process NDJSON lines atomic and free of interleaving.
     if file.write_all(&payload).is_err() {
         return false;
     }
@@ -287,11 +292,75 @@ fn list_verified_segments(real_dir: &Path) -> Vec<SegmentMeta> {
     out
 }
 
+const ROTATE_LOCK_NAME: &str = ".rotate.lock";
+const STALE_ROTATE_LOCK_MS: u64 = 30_000;
+
+struct RotateLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for RotateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc_o_nofollow());
+    }
+    opts.open(lock_path)
+}
+
+fn try_acquire_rotate_lock(real_dir: &Path) -> Option<RotateLockGuard> {
+    let lock_path = real_dir.join(ROTATE_LOCK_NAME);
+    // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
+    // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
+    for attempt in 0..2 {
+        match create_exclusive_lock_file(&lock_path) {
+            Ok(_) => return Some(RotateLockGuard { path: lock_path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && let Ok(mtime) = meta.modified()
+                    && let Ok(age) = SystemTime::now().duration_since(mtime)
+                    && u64::try_from(age.as_millis()).unwrap_or(0) > STALE_ROTATE_LOCK_MS
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
+    // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
+    // tiny `events.jsonl` segment and churning older segments out of the ring.
+    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir) else {
+        return;
+    };
+
     let active_path = real_dir.join(ACTIVE_SEGMENT_NAME);
-    let rotated_name = format!("events.{}.{}.jsonl", now_epoch_ms(), random_hex_bytes(4));
-    let rotated_path = real_dir.join(rotated_name);
-    let _ = fs::rename(&active_path, &rotated_path);
+    let should_rotate = fs::symlink_metadata(&active_path).is_ok_and(|meta| {
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && is_owned_by_current_user(&meta)
+            && meta.len() >= policy.max_segment_bytes
+    });
+    if should_rotate {
+        let rotated_name = format!("events.{}.{}.jsonl", now_epoch_ms(), random_hex_bytes(6));
+        let rotated_path = real_dir.join(rotated_name);
+        let _ = fs::rename(&active_path, &rotated_path);
+    }
 
     let max_segments = policy.max_segments.max(1);
     let max_total_bytes = policy
@@ -322,9 +391,16 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
         if seg.is_active && remaining > 1 {
             continue;
         }
-        if fs::remove_file(&seg.path).is_ok() {
-            remaining = remaining.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(seg.len);
+        match fs::remove_file(&seg.path) {
+            Ok(()) => {
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(seg.len);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(seg.len);
+            }
+            Err(_) => {}
         }
     }
 }

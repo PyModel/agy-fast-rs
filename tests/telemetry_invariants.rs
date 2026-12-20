@@ -567,3 +567,250 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
     let _ = Map::<String, Value>::new();
     Ok(())
 }
+
+#[test]
+fn s1_cli_outline_records_exact_emitted_bytes_and_tokens_saved()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
+    let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
+    let ws = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+
+    // Write a ~2 KB Rust source file so outline compresses raw bytes -> emitted bytes.
+    let mut src = String::from("// padding comment block\n");
+    for i in 0..25 {
+        let _ = writeln!(
+            src,
+            "pub fn helper_{i}(x: i32) -> i32 {{\n    let y = x.wrapping_add({i});\n    y.wrapping_mul(3)\n}}"
+        );
+    }
+    fs::write(ws.path().join("big.rs"), &src)?;
+
+    let out = Command::new(bin)
+        .env("AGY_FAST_CACHE_DIR", cache.path())
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("HOME", home.path())
+        .current_dir(ws.path())
+        .args(["--cli", "outline", "big.rs"])
+        .output()?;
+    assert!(out.status.success(), "cli outline failed: {out:?}");
+    let stdout_len = u64::try_from(out.stdout.len())?;
+    assert!(stdout_len > 0);
+
+    let read = read_events(&test_paths(cache.path()));
+    assert_eq!(read.corrupt_lines, 0);
+    assert_eq!(read.events.len(), 1);
+    let ev = read.events.first().ok_or("missing cli event")?;
+    assert_eq!(ev.surface, TelemetrySurface::Cli);
+    assert_eq!(ev.tool, "quick_outline");
+    assert_eq!(
+        ev.emitted_bytes, stdout_len,
+        "S1: CLI telemetry emitted_bytes must match exact stdout byte length"
+    );
+    assert!(ev.tokens_out > 0);
+    assert!(
+        ev.raw_bytes >= u64::try_from(src.len())?,
+        "expected raw_bytes >= {}, got {}",
+        src.len(),
+        ev.raw_bytes
+    );
+    assert!(
+        ev.tokens_saved > 0,
+        "expected positive tokens_saved for compressed outline, got {ev:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn s2_run_checks_records_concurrency_saved_us_and_raw_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use agy_fast::tools::run_checks::run_checks;
+    use agy_fast::utils::telemetry::{CallStats, scope_call_stats};
+
+    let ws = tempfile::tempdir()?;
+    let sleep_cmd = if cfg!(windows) {
+        "ping -n 2 127.0.0.1 >nul && echo ok"
+    } else {
+        "sleep 0.12 && echo ok_parallel_check"
+    };
+    let mut args = Map::new();
+    args.insert(
+        "commands".to_owned(),
+        json!([
+            {"name": "c1", "command": sleep_cmd},
+            {"name": "c2", "command": sleep_cmd},
+            {"name": "c3", "command": sleep_cmd},
+        ]),
+    );
+    args.insert("concurrency".to_owned(), json!(3));
+
+    let stats = Arc::new(CallStats::default());
+    let res = scope_call_stats(Arc::clone(&stats), run_checks(&args, ws.path())).await;
+    assert!(!res.is_error, "run_checks failed: {}", res.text);
+    assert!(res.text.contains("3/3 passed"), "unexpected: {}", res.text);
+
+    let saved_us = stats.concurrency_saved_us.load(Ordering::Relaxed);
+    assert!(
+        saved_us >= 50_000,
+        "S2: 3 parallel ~120ms checks must save >=50ms concurrency time, got {saved_us} us"
+    );
+    assert!(
+        stats.raw_bytes.load(Ordering::Relaxed) > 0,
+        "run_checks must record pre-truncation raw_bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn multiprocess_concurrent_ndjson_burst_and_rotation_zero_corrupt_lines()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
+    let ws = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    fs::write(ws.path().join("demo.rs"), "pub fn demo() -> i32 { 1 }\n")?;
+
+    // Part A: 6 parallel real OS child processes emitting CLI telemetry concurrently.
+    let mut children = Vec::new();
+    for _ in 0..6 {
+        let child = Command::new(bin)
+            .env("AGY_FAST_CACHE_DIR", cache.path())
+            .env("AGY_FAST_TELEMETRY", "1")
+            .env("HOME", home.path())
+            .current_dir(ws.path())
+            .args(["--cli", "outline", "demo.rs"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        children.push(child);
+    }
+    for mut child in children {
+        let st = child.wait()?;
+        assert!(st.success(), "parallel cli child failed: {st:?}");
+    }
+    let mp_read = read_events(&test_paths(cache.path()));
+    assert_eq!(
+        mp_read.corrupt_lines, 0,
+        "multi-process torn lines detected"
+    );
+    assert_eq!(mp_read.events.len(), 6);
+
+    // Part B: 6 concurrent writers hammering tight rotation boundaries (1 KB segments, max 4).
+    let rot_cache = tempfile::tempdir()?;
+    let rot_paths = test_paths(rot_cache.path());
+    let policy = RotationPolicy {
+        max_segment_bytes: 1024,
+        max_segments: 4,
+        max_age_ms: 60_000,
+    };
+    let mut handles = Vec::new();
+    for worker in 0..6u64 {
+        let paths_clone = rot_paths.clone();
+        handles.push(std::thread::spawn(move || {
+            for seq in 0..40u64 {
+                let ev = sample_event("batch_search", true, None, worker * 1000 + seq);
+                if let Some(line) = serialize_event_bounded(&ev) {
+                    let _ = append_line_strict(&paths_clone, &line, policy);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let rot_read = read_events(&rot_paths);
+    assert_eq!(
+        rot_read.corrupt_lines, 0,
+        "concurrent rotation produced corrupt lines"
+    );
+    assert_ne!(rot_read.events.len(), 0);
+    assert!(
+        rot_read.files_read <= policy.max_segments + 1,
+        "rotation leaked segments: files_read={}",
+        rot_read.files_read
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
+    let ws = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    fs::write(ws.path().join("demo.rs"), "pub fn demo() -> i32 { 7 }\n")?;
+
+    // Emit 1 real CLI event first.
+    let cli = Command::new(bin)
+        .env("AGY_FAST_CACHE_DIR", cache.path())
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("HOME", home.path())
+        .current_dir(ws.path())
+        .args(["--cli", "outline", "demo.rs"])
+        .output()?;
+    assert!(cli.status.success());
+
+    // doctor --json with telemetry enabled must report real calls & storageBytes.
+    let doc_on = Command::new(bin)
+        .env("AGY_FAST_CACHE_DIR", cache.path())
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("HOME", home.path())
+        .current_dir(ws.path())
+        .args(["doctor", "--json"])
+        .output()?;
+    let on_json: Value = serde_json::from_slice(&doc_on.stdout)?;
+    assert_eq!(
+        on_json
+            .pointer("/telemetry/enabled")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        on_json
+            .pointer("/telemetry/calls")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 1,
+        "expected doctor telemetry.calls >= 1, got {on_json}"
+    );
+    assert!(
+        on_json
+            .pointer("/telemetry/storageBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0,
+        "expected doctor telemetry.storageBytes > 0, got {on_json}"
+    );
+    assert_eq!(
+        on_json
+            .pointer("/telemetry/corruptLines")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // doctor --json with telemetry disabled must report enabled=false and 0 calls.
+    let doc_off = Command::new(bin)
+        .env("AGY_FAST_CACHE_DIR", cache.path())
+        .env("AGY_FAST_TELEMETRY", "0")
+        .env("HOME", home.path())
+        .current_dir(ws.path())
+        .args(["doctor", "--json"])
+        .output()?;
+    let off_json: Value = serde_json::from_slice(&doc_off.stdout)?;
+    assert_eq!(
+        off_json
+            .pointer("/telemetry/enabled")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        off_json.pointer("/telemetry/calls").and_then(Value::as_u64),
+        Some(0)
+    );
+    Ok(())
+}

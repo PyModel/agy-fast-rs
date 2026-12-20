@@ -723,3 +723,134 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
     assert!(fs::read_to_string(plugin_dir.join("plugin.json"))?.contains("\"0.1.0\""));
     Ok(())
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Windows `.cmd` and `.ps1` shim rendering and `encode_powershell_command` round-trip
+    /// safely across spaces, parentheses, `%`, `&`, `^`, `!`, single quotes, and Unicode.
+    #[test]
+    fn prop_windows_cmd_and_ps1_quoting_roundtrip(
+        dir_seg in "[A-Za-z0-9 _()!^&'%+-]{1,18}",
+        file_stem in "[A-Za-z0-9 _()!^&'%+-]{1,16}",
+        invoke_installer in any::<bool>(),
+        ps_body in "[A-Za-z0-9 _()$'\"!@#%^&*+=/\\\\:-]{1,64}",
+    ) {
+        use agy_fast::phase2::installer::shims::{
+            extract_windows_ps1_shim_target, extract_windows_shim_target,
+            render_windows_cmd_shim, render_windows_ps1_shim,
+        };
+        use agy_fast::utils::exec_utils::windows::{
+            build_windows_cmd_batch_script, encode_powershell_command,
+        };
+        use base64::Engine as _;
+
+        let raw_path = format!("C:\\Users\\{dir_seg}\\{file_stem}.exe");
+        let path = std::path::Path::new(&raw_path);
+
+        let cmd_txt = render_windows_cmd_shim(path, invoke_installer)
+            .map_err(|e| TestCaseError::fail(format!("cmd shim failed: {e}")))?;
+        let extracted_cmd = extract_windows_shim_target(&cmd_txt)
+            .ok_or_else(|| TestCaseError::fail(format!("cmd target extract failed:\n{cmd_txt}")))?;
+        prop_assert_eq!(extracted_cmd.to_string_lossy(), raw_path.as_str());
+
+        let ps1_txt = render_windows_ps1_shim(path, invoke_installer)
+            .map_err(|e| TestCaseError::fail(format!("ps1 shim failed: {e}")))?;
+        let extracted_ps1 = extract_windows_ps1_shim_target(&ps1_txt)
+            .ok_or_else(|| TestCaseError::fail(format!("ps1 target extract failed:\n{ps1_txt}")))?;
+        prop_assert_eq!(extracted_ps1.to_string_lossy(), raw_path.as_str());
+
+        // Base64 UTF-16LE PowerShell command encoding round-trips losslessly.
+        let encoded = encode_powershell_command(&ps_body);
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .map_err(|e| TestCaseError::fail(format!("b64 decode failed: {e}")))?;
+        prop_assert_eq!(decoded_bytes.len() % 2, 0);
+        let utf16: Vec<u16> = decoded_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let roundtripped = String::from_utf16(&utf16)
+            .map_err(|e| TestCaseError::fail(format!("utf16 decode failed: {e}")))?;
+        prop_assert_eq!(roundtripped, ps_body);
+
+        // Batch script generator always starts with @echo off and contains no NUL bytes.
+        let batch = build_windows_cmd_batch_script(
+            &format!("echo {dir_seg}\necho {file_stem}"),
+            None,
+        );
+        prop_assert!(batch.starts_with("@echo off"));
+        prop_assert!(!batch.contains('\0'));
+    }
+
+    /// Bin shim install/uninstall state machine preserves foreign user files and cleans
+    /// only shims owned by the target plugin directory.
+    #[test]
+    fn prop_bin_shim_ownership_isolation(
+        foreign_body in "[A-Za-z0-9 _\n-]{4,40}",
+        keep_foreign_main in any::<bool>(),
+    ) {
+        use agy_fast::phase2::installer::shims::{
+            has_owned_bin_shims, remove_bin_shims, sync_bin_shims,
+        };
+
+        let tmp = tempfile::tempdir()
+            .map_err(|e| TestCaseError::fail(format!("tempdir failed: {e}")))?;
+        let plugin_dir = tmp.path().join("plugin");
+        let shim_dir = tmp.path().join("bin");
+        fs::create_dir_all(plugin_dir.join("bin"))
+            .map_err(|e| TestCaseError::fail(format!("mkdir plugin/bin failed: {e}")))?;
+        fs::create_dir_all(&shim_dir)
+            .map_err(|e| TestCaseError::fail(format!("mkdir bin failed: {e}")))?;
+
+        let bin_name = if cfg!(windows) {
+            "agy-fast-mcp.exe"
+        } else {
+            "agy-fast-mcp"
+        };
+        let target_bin = plugin_dir.join("bin").join(bin_name);
+        fs::write(&target_bin, b"#!/bin/sh\necho managed\n")
+            .map_err(|e| TestCaseError::fail(format!("write target bin failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755))
+                .map_err(|e| TestCaseError::fail(format!("chmod failed: {e}")))?;
+        }
+
+        let foreign_name = if cfg!(windows) {
+            "agy-fast.cmd"
+        } else {
+            "agy-fast"
+        };
+        let foreign_path = shim_dir.join(foreign_name);
+        if keep_foreign_main {
+            fs::write(&foreign_path, &foreign_body)
+                .map_err(|e| TestCaseError::fail(format!("write foreign failed: {e}")))?;
+        }
+
+        let shim_dir_str = shim_dir.to_string_lossy().into_owned();
+        let sync_res = sync_bin_shims(&plugin_dir, &shim_dir, true);
+        if keep_foreign_main {
+            // Foreign user file must NEVER be overwritten or deleted!
+            prop_assert_eq!(
+                fs::read_to_string(&foreign_path).unwrap_or_default(),
+                foreign_body.as_str()
+            );
+            let _ = remove_bin_shims(&plugin_dir, &shim_dir_str, true);
+            prop_assert_eq!(
+                fs::read_to_string(&foreign_path).unwrap_or_default(),
+                foreign_body.as_str()
+            );
+        } else {
+            prop_assert!(sync_res.is_ok(), "sync_bin_shims failed: {:?}", sync_res);
+            prop_assert!(has_owned_bin_shims(&plugin_dir, &shim_dir_str));
+            let removed = remove_bin_shims(&plugin_dir, &shim_dir_str, true)
+                .map_err(|e| TestCaseError::fail(format!("remove_bin_shims failed: {e}")))?;
+            prop_assert!(!removed.is_empty());
+            prop_assert!(!has_owned_bin_shims(&plugin_dir, &shim_dir_str));
+        }
+    }
+}
