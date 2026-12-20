@@ -13,7 +13,9 @@ use crate::utils::fs_utils::{
     DecodeTextBufferOptions, decode_text_buffer, fingerprint_from_meta, resolve_path,
 };
 use crate::utils::utf16::{js_trim, slice_safe_chars, utf16_len};
-use crate::utils::workspace_cache::{get_cached_outline, set_cached_outline};
+use crate::utils::workspace_cache::{
+    content_sha256, get_cached_outline_with_hash, set_cached_outline_with_hash,
+};
 
 use super::super::content::FileMatches;
 use super::super::format::{MAX_SEARCH_LINE_CHARS, format_line_snippet};
@@ -710,8 +712,9 @@ fn load_file_outline_sync(abs: &Path, use_cache: bool) -> Option<LoadedFileOutli
     } else {
         false
     };
+    let content_hash = content_sha256(&buf);
     let cached = if stable {
-        get_cached_outline(abs, fp1)
+        get_cached_outline_with_hash(abs, fp1, Some(content_hash))
     } else {
         None
     };
@@ -726,7 +729,14 @@ fn load_file_outline_sync(abs: &Path, use_cache: bool) -> Option<LoadedFileOutli
         }
         let extracted = extract_symbols_from_lines(&label, &sym_lines);
         if stable && !decoded.content.contains('\u{FFFD}') {
-            set_cached_outline(abs, fp1, lines.len(), decoded.encoding, extracted.clone());
+            set_cached_outline_with_hash(
+                abs,
+                fp1,
+                lines.len(),
+                decoded.encoding,
+                extracted.clone(),
+                Some(content_hash),
+            );
         }
         extracted
     };

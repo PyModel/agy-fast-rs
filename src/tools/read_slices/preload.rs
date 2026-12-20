@@ -1,9 +1,9 @@
 use super::{
     AtomicUsize, BuiltSkeletonSection, DEFAULT_MAX_FILE_BYTES, DecodeTextBufferOptions, ErrorKind,
     FileFingerprint, HashMap, Ordering, Path, PathBuf, Read, SymbolEntry, TextFileEncoding,
-    build_skeleton_section, decode_text_buffer, extract_symbols_from_lines, fingerprint_from_meta,
-    get_cached_outline, get_cached_skeleton, relative_path, set_cached_outline,
-    set_cached_skeleton, to_posix_path,
+    build_skeleton_section, content_sha256, decode_text_buffer, extract_symbols_from_lines,
+    fingerprint_from_meta, get_cached_outline, get_cached_outline_with_hash, get_cached_skeleton,
+    relative_path, set_cached_outline_with_hash, set_cached_skeleton, to_posix_path,
 };
 
 pub(super) fn is_stable_outline_read(
@@ -65,6 +65,7 @@ pub(super) struct LoadedFile {
     pub(super) raw_bytes: usize,
     pub(super) encoding: TextFileEncoding,
     pub(super) fingerprint: FileFingerprint,
+    pub(super) content_hash: [u8; 32],
 }
 
 fn read_text_file_bounded_single_open(
@@ -159,6 +160,7 @@ fn read_text_file_bounded_single_open(
         raw_bytes: buf.len(),
         encoding: decoded.encoding,
         fingerprint: fingerprint_from_meta(&meta),
+        content_hash: content_sha256(&buf),
     })
 }
 
@@ -259,7 +261,12 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
         let abs_str = plan.abs_path.to_string_lossy();
         let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
         let cached = if !plan.needs_outline_cache_only && stable {
-            get_cached_outline(&plan.abs_path, loaded.fingerprint).map(|c| c.symbols)
+            get_cached_outline_with_hash(
+                &plan.abs_path,
+                loaded.fingerprint,
+                Some(loaded.content_hash),
+            )
+            .map(|c| c.symbols)
         } else {
             None
         };
@@ -268,12 +275,13 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
         } else {
             let s = extract_symbols_from_lines(&abs_str, &loaded.lines);
             if stable {
-                set_cached_outline(
+                set_cached_outline_with_hash(
                     &plan.abs_path,
                     loaded.fingerprint,
                     loaded.total_lines,
                     loaded.encoding,
                     s.clone(),
+                    Some(loaded.content_hash),
                 );
             }
             s
@@ -288,6 +296,7 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
                     loaded.fingerprint,
                     rel_path.clone(),
                     built.clone(),
+                    Some(loaded.content_hash),
                 );
             }
             return Ok(PreloadedFile::CachedSkeleton(built));
