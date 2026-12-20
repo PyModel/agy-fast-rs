@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Windows PowerShell bootstrap installer for agy-fast-rs (SHA-256 verified -> `agy-fast-mcp.exe install`).
 #>
@@ -136,7 +136,7 @@ try {
             }
         }
         if ($httpCode -lt 200 -or $httpCode -ge 300) {
-            if ($httpCode -eq 404) { $hint = if ($Version -eq "latest") { "https://github.com/$Repo/releases" } else { "https://github.com/$Repo/releases/tag/$tag" }; throw "Release asset not found (HTTP 404): $archiveUrl — check $hint" }
+            if ($httpCode -eq 404) { $hint = if ($Version -eq "latest") { "https://github.com/$Repo/releases" } else { "https://github.com/$Repo/releases/tag/$tag" }; throw "Release asset not found (HTTP 404): $archiveUrl - check $hint" }
             throw "Failed to download $archiveUrl (HTTP $httpCode)"
         }
         $checksumCode = Download-ReleaseFile $checksumUrl $checksumPath

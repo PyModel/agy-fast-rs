@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     PLUGIN_NAME, agy_cli, canonicalize_entry_compare_path, config, find_executable_on_path,
-    lstat_safe, native_binary_path, to_compare_path, write_file_atomically,
+    is_executable_file, lstat_safe, native_binary_path, to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 
@@ -399,13 +399,20 @@ fn fmt_names(paths: &[PathBuf]) -> String {
 #[must_use]
 pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
     let shim_dir = resolve_bin_shim_dir(explicit_dir);
+    let is_default_dir = explicit_dir.trim().is_empty();
     let (default_on_path, expected_bin) =
         (is_dir_on_path(&shim_dir), native_binary_path(plugin_dir));
     let expected_cmp = canonicalize_entry_compare_path(&expected_bin);
+    let check_ext = |p: &Path| {
+        (is_default_dir && is_executable_file(p) && is_agy_fast_executable(p)).then(|| {
+            let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            ("external", Some(resolved.to_string_lossy().into_owned()))
+        })
+    };
     SHIM_SPECS.iter().map(|&(logical_name, file_name, _, kind)| {
         let (mut path, mut dir, mut on_path) = (shim_dir.join(file_name), shim_dir.clone(), default_on_path);
         let (status, target) = match lstat_safe(&path) {
-            None if explicit_dir.trim().is_empty() => match find_executable_on_path(logical_name) {
+            None if is_default_dir => match find_executable_on_path(logical_name) {
                 Some(ext) => {
                     if let Some(p) = ext.parent() { dir = p.to_path_buf(); }
                     let resolved = fs::canonicalize(&ext).unwrap_or_else(|_| ext.clone());
@@ -417,7 +424,7 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
             },
             None => ("missing", None),
             Some(st) if entry_matches_kind(&st, kind) => match read_managed_target(&path, kind) {
-                None => ("unmanaged", None),
+                None => check_ext(&path).unwrap_or(("unmanaged", None)),
                 Some(t) => {
                     let exact = canonicalize_entry_compare_path(&t) == expected_cmp
                         || to_compare_path(&t) == to_compare_path(&expected_bin);
@@ -425,13 +432,15 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
                         "ok"
                     } else if is_owned_target_path(&t, &expected_bin, plugin_dir) {
                         "stale"
+                    } else if is_default_dir && is_executable_file(&path) && is_agy_fast_executable(&path) {
+                        "external"
                     } else {
                         "unmanaged"
                     };
                     (st, Some(t.to_string_lossy().into_owned()))
                 }
             },
-            Some(_) => ("unmanaged", None),
+            Some(_) => check_ext(&path).unwrap_or(("unmanaged", None)),
         };
         json!({
             "name": logical_name, "path": path.to_string_lossy(),

@@ -437,16 +437,14 @@ pub fn inspect_swarm_rules_status() -> Value {
 }
 
 fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
-    let (Some(si), Some(ei)) = (
-        raw.find(SWARM_RULES_EXCLUDE_START),
-        raw.find(SWARM_RULES_EXCLUDE_END),
-    ) else {
+    let Some(si) = raw.find(SWARM_RULES_EXCLUDE_START) else {
         return (false, raw.to_string());
     };
-    if ei <= si {
-        return (false, raw.to_string());
-    }
     let body_start = si + SWARM_RULES_EXCLUDE_START.len();
+    let Some(rel_ei) = raw[body_start..].find(SWARM_RULES_EXCLUDE_END) else {
+        return (false, raw.to_string());
+    };
+    let ei = body_start + rel_ei;
     let kept: Vec<&str> = raw[body_start..ei]
         .lines()
         .filter(|l| {
@@ -554,4 +552,30 @@ pub fn cleanup_tracked_swarm_rules_from_cache() -> SwarmCleanupSummary {
         let _ = write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_exclude_entry_ignores_end_marker_before_start() {
+        let with_sibling = format!(
+            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\nOTHER.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        );
+        let (changed, next) = strip_exclude_entry(&with_sibling, "GEMINI.md");
+        assert!(changed);
+        assert!(next.starts_with(&format!("{SWARM_RULES_EXCLUDE_END}\n")));
+        assert!(next.contains("OTHER.md"));
+        assert!(!next.contains("GEMINI.md"));
+
+        let sole_entry = format!(
+            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        );
+        let (changed_sole, next_sole) = strip_exclude_entry(&sole_entry, "GEMINI.md");
+        assert!(changed_sole);
+        assert!(!next_sole.contains("GEMINI.md"));
+        assert!(!next_sole.contains(SWARM_RULES_EXCLUDE_START));
+        assert_eq!(next_sole.trim(), SWARM_RULES_EXCLUDE_END);
+    }
 }

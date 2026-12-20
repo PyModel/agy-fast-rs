@@ -14,6 +14,13 @@ pub struct HttpResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpPageResponse {
+    pub status: u16,
+    pub body: String,
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpBytesResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -26,6 +33,20 @@ pub trait HttpClient: Send + Sync {
         headers: &[(&str, &str)],
         timeout_ms: u64,
     ) -> Result<HttpResponse, String>;
+
+    fn get_with_link(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<HttpPageResponse, String> {
+        let res = self.get(url, headers, timeout_ms)?;
+        Ok(HttpPageResponse {
+            status: res.status,
+            body: res.body,
+            link: None,
+        })
+    }
 
     fn get_bytes(
         &self,
@@ -78,7 +99,7 @@ fn fetch_with_redirects(
     headers: &[(&str, &str)],
     timeout_ms: u64,
     fixed_cap: Option<usize>,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let timeout = Duration::from_millis(timeout_ms);
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
@@ -120,6 +141,7 @@ fn fetch_with_redirects(
                     cur = next;
                     continue;
                 }
+                let link = resp.header("link").map(str::to_string);
                 let lim = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
                 let mut buf = Vec::with_capacity(cap.min(64 * 1024));
                 resp.into_reader()
@@ -131,7 +153,7 @@ fn fetch_with_redirects(
                         "HTTP response body exceeds maximum allowed size ({cap} bytes)"
                     ));
                 }
-                return Ok((st, buf));
+                return Ok((st, buf, link));
             }
             Err(ureq::Error::Status(st, resp)) => {
                 let mut buf = Vec::new();
@@ -139,7 +161,7 @@ fn fetch_with_redirects(
                     .into_reader()
                     .take(MAX_HTTP_ERROR_BYTES as u64)
                     .read_to_end(&mut buf);
-                return Ok((st, buf));
+                return Ok((st, buf, None));
             }
             Err(ureq::Error::Transport(e)) => return Err(e.to_string()),
         }
@@ -159,13 +181,26 @@ impl HttpClient for UreqHttpClient {
         headers: &[(&str, &str)],
         timeout_ms: u64,
     ) -> Result<HttpResponse, String> {
-        let (status, buf) = fetch_with_redirects(url, headers, timeout_ms, None)?;
+        let page = self.get_with_link(url, headers, timeout_ms)?;
+        Ok(HttpResponse {
+            status: page.status,
+            body: page.body,
+        })
+    }
+
+    fn get_with_link(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<HttpPageResponse, String> {
+        let (status, buf, link) = fetch_with_redirects(url, headers, timeout_ms, None)?;
         let body = if (200..300).contains(&status) {
             String::from_utf8(buf).map_err(|e| e.to_string())?
         } else {
             String::from_utf8_lossy(&buf).into_owned()
         };
-        Ok(HttpResponse { status, body })
+        Ok(HttpPageResponse { status, body, link })
     }
 
     fn get_bytes(
@@ -175,7 +210,7 @@ impl HttpClient for UreqHttpClient {
         timeout_ms: u64,
         max_bytes: usize,
     ) -> Result<HttpBytesResponse, String> {
-        let (status, body) = fetch_with_redirects(url, headers, timeout_ms, Some(max_bytes))?;
+        let (status, body, _) = fetch_with_redirects(url, headers, timeout_ms, Some(max_bytes))?;
         Ok(HttpBytesResponse { status, body })
     }
 }

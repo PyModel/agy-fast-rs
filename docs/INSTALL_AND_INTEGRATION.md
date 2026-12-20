@@ -138,7 +138,11 @@ Check for newer releases:
 agy-fast update --check
 ```
 
-For native pure-Rust installations, `agy-fast update` checks release status and intentionally requires reinstalling a verified release binary (preserving your `rules/*.local.md` and saved preferences). Re-run the auto-installer or the new binary's `install` command (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
+For copied native pure-Rust installations, `agy-fast update` (or `agy-fast update --prompt`) downloads the latest GitHub Release archive, verifies its SHA-256 checksum (`sha256.sum` or `.sha256`), smoke-tests the staged binary, atomically replaces the live bundle (preserving `rules/*.local.md` and saved preferences), syncs managed shims and isolated ACP profiles, and runs post-update `doctor`.
+
+Background `SessionStart` update checks default to `notify` mode and do not apply updates automatically unless you opt in with `agy-fast config --auto-update auto`.
+
+For Homebrew installs, `main`-channel updates, or linked/source installs, upgrade by reinstalling a verified release (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
 
 ```sh
 # macOS / Linux (re-downloads latest verified release and refreshes native paths & shims)

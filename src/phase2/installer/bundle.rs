@@ -325,6 +325,21 @@ enum BackupOp {
     RestoreFile(PathBuf, PathBuf),
 }
 
+fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".agy-sync-")
+        .tempfile_in(parent)?;
+    io::copy(&mut fs::File::open(src)?, tmp.as_file_mut())?;
+    set_mode(tmp.path(), 0o644);
+    tmp.as_file().sync_all()?;
+    tmp.persist(dst).map(|_| ()).map_err(|e| e.error)
+}
+
 pub fn sync_staged_dir_in_place_atomically(
     stage_root: &Path,
     dst_root: &Path,
@@ -363,9 +378,9 @@ pub fn sync_staged_dir_in_place_atomically(
     }
     let (dst_bin, bin_bak, bin_created) = swap_binary_with_backup(binary_src, dst_root)?;
     let bak_root = stage_root.join(".agy-fast-orig");
-    let (mut ops, pid) = (Vec::new(), std::process::id());
+    let mut ops = Vec::new();
     let sync_res: io::Result<()> = (|| {
-        for (seq, rel) in rels.iter().enumerate() {
+        for rel in rels {
             let (src, dst) = (stage_root.join(rel), dst_root.join(rel));
             match fs::symlink_metadata(&dst) {
                 Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
@@ -390,21 +405,7 @@ pub fn sync_staged_dir_in_place_atomically(
                 }
                 Err(e) => return Err(e),
             }
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)?;
-            }
-            let tmp = PathBuf::from(format!("{}.agy-tmp.{pid}.{seq}", dst.display()));
-            if let Err(e) = fs::copy(&src, &tmp) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-            set_mode(&tmp, 0o644);
-            if fs::rename(&tmp, &dst).is_err() {
-                let c = fs::copy(&tmp, &dst);
-                let _ = fs::remove_file(&tmp);
-                c?;
-                set_mode(&dst, 0o644);
-            }
+            replace_file_atomically(&src, &dst)?;
         }
         Ok(())
     })();
@@ -420,7 +421,7 @@ pub fn sync_staged_dir_in_place_atomically(
                     }
                 }
                 BackupOp::RestoreFile(d, b) => {
-                    if let Err(e) = fs::copy(&b, &d) {
+                    if let Err(e) = replace_file_atomically(&b, &d) {
                         rb_errs.push(format!("restore {}: {e}", d.display()));
                     }
                 }
@@ -560,4 +561,38 @@ pub fn apply_native_install_paths(
         "SessionStart": [{ "type": "command", "command": render_installed_native_hook_command(final_plugin_dir)?, "timeout": timeout }]
     }));
     write_pretty_json(&hooks_path, hooks_cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_staged_dir_rolls_back_atomically_without_stray_temp_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let stage = tmp.path().join("stage");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&stage)?;
+        fs::create_dir_all(&dst)?;
+        let bin = stage.join(NATIVE_BIN_NAME);
+        fs::write(&bin, b"binary")?;
+        fs::write(stage.join("first.json"), b"{\"v\":2}")?;
+        fs::write(dst.join("first.json"), b"{\"v\":1}")?;
+
+        let res = sync_staged_dir_in_place_atomically(
+            &stage,
+            &dst,
+            Some(&bin),
+            &["first.json", "missing.json"],
+        );
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(dst.join("first.json"))?, "{\"v\":1}");
+        let leftovers: Vec<_> = fs::read_dir(&dst)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".agy-sync-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        Ok(())
+    }
 }

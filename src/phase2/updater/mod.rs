@@ -27,7 +27,8 @@ pub use checksum::{
 pub(crate) use checksum::{constant_time_eq, merge_known_tag_commits};
 pub(crate) use http::percent_encode_component;
 pub use http::{
-    HttpBytesResponse, HttpClient, HttpResponse, UreqHttpClient, validate_redirect_url,
+    HttpBytesResponse, HttpClient, HttpPageResponse, HttpResponse, UreqHttpClient,
+    validate_redirect_url,
 };
 pub use remote::{
     build_github_compare_url, build_github_release_url, detect_install_kind, extract_github_slug,

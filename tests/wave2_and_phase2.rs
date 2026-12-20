@@ -622,8 +622,12 @@ fn updater_cli_rejects_control_chars_before_trimming() -> TestResult {
     for args in [
         vec!["updater", "--plugin-dir", "\n/tmp/plugin", "--json"],
         vec!["updater", "--plugin-dir=\r/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir", "\t/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir=/tmp/plugin\t", "--json"],
         vec!["updater", "--skip-version", "\n1.2.3", "--json"],
         vec!["updater", "--skip-version=1.2.3\r", "--json"],
+        vec!["updater", "--skip-version", "\t1.2.3", "--json"],
+        vec!["updater", "--skip-version=1.2.3\t", "--json"],
     ] {
         let out = run_bin(&args, tmp.path(), &home, None)?;
         assert!(
@@ -749,5 +753,183 @@ fn legacy_ps1_shim_parses_unicode_json_target_and_rejects_sibling_prefix() -> Te
         &expected_bin,
         &plugin_dir
     ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn default_shim_dir_recognizes_external_binary_without_owning_it() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin)?;
+    let path_env = format!("{}:/usr/bin:/bin", local_bin.display());
+
+    let inst = Command::new(BIN)
+        .args(["install", "--no-enable", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = local_bin.join(name);
+        fs::copy(BIN, &p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        doc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let report: Value = serde_json::from_slice(&doc.stdout)?;
+    let shims = report["binShims"].as_array().ok_or("missing binShims")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "external"),
+        "expected external status for regular binaries in default shim dir: {shims:?}"
+    );
+
+    let uninst = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        uninst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(local_bin.join("agy-fast-mcp").is_file());
+    assert!(local_bin.join("agy-fast").is_file());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let mock_bin = tmp.path().join("mock-bin");
+    let iso_gemini = tmp.path().join("iso-gemini");
+    let iso_rules = iso_gemini.join("config/plugins/agy-fast/rules");
+    let unmanaged = tmp.path().join("unmanaged-dir");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&mock_bin)?;
+    fs::create_dir_all(&iso_rules)?;
+    fs::create_dir_all(&unmanaged)?;
+    fs::write(iso_rules.join("AGENTS.local.md"), "keep-iso-rule\n")?;
+    fs::write(unmanaged.join("keep.txt"), "do-not-delete\n")?;
+
+    let mock_agy = mock_bin.join("agy");
+    let script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "DST=\"${{GEMINI_HOME:-$HOME/.gemini}}/config/plugins/agy-fast\"\n",
+            "case \"$1\" in\n",
+            "  --version) echo '1.6.1'; exit 0 ;;\n",
+            "  plugin) case \"$2\" in\n",
+            "    install)\n",
+            "      rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"\n",
+            "      if [ \"${{MOCK_STALE_RULES:-0}}\" = \"1\" ]; then printf '# stale\\n' > \"$DST/rules/AGENTS.md\"; fi\n",
+            "      exit 0 ;;\n",
+            "    uninstall) [ \"${{MOCK_UNINST_FAIL:-0}}\" = \"1\" ] && exit 1; rm -rf \"$DST\"; exit 0 ;;\n",
+            "    enable|disable) exit 0 ;;\n",
+            "    list)\n",
+            "      if [ \"${{MOCK_LIST_FAIL:-0}}\" = \"1\" ]; then exit 1; fi\n",
+            "      if [ \"${{MOCK_LIST_UNMANAGED:-0}}\" = \"1\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"path\":\"{}\"}}]'; exit 0; fi\n",
+            "      if [ -f \"$DST/plugin.json\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"source\":\"antigravity\"}}]'; else echo '[]'; fi; exit 0 ;;\n",
+            "    validate) echo '{{\"findings\":[]}}'; exit 0 ;;\n",
+            "  esac ;;\n",
+            "esac\nexit 0\n"
+        ),
+        unmanaged.display()
+    );
+    fs::write(&mock_agy, script)?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
+
+    // 1. Stale rules from a same-version no-op agy install trigger filesystem fallback.
+    // 2. GEMINI_HOME is stripped before invoking agy, preserving isolated local rules.
+    let inst = Command::new(BIN)
+        .args(["install", "--rules-profile", "compact", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("GEMINI_HOME", &iso_gemini)
+        .env("PATH", &path_env)
+        .env("MOCK_STALE_RULES", "1")
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&inst.stderr);
+    assert!(
+        stderr.contains("filesystem fallback"),
+        "expected fallback warning when agy left stale rules, got: {stderr}"
+    );
+    assert!(
+        fs::read_to_string(iso_rules.join("AGENTS.local.md"))?.contains("keep-iso-rule"),
+        "agy must not clobber isolated GEMINI_HOME local rule"
+    );
+
+    // Remove primary bundle so uninstall exercises registry-only paths.
+    fs::remove_dir_all(home.join(".gemini/config/plugins/agy-fast"))?;
+
+    let guarded = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("MOCK_LIST_UNMANAGED", "1")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        !guarded.status.success(),
+        "must refuse unmanaged registry path"
+    );
+    assert!(unmanaged.join("keep.txt").is_file());
+
+    let unconfirmed = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(tmp.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &path_env)
+        .env("MOCK_LIST_FAIL", "1")
+        .env("MOCK_UNINST_FAIL", "1")
+        .env_remove("GEMINI_HOME")
+        .output()?;
+    assert!(
+        !unconfirmed.status.success(),
+        "must fail instead of claiming Nothing to remove when list and uninstall fail"
+    );
     Ok(())
 }

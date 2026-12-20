@@ -43,7 +43,7 @@ pub struct InstallerOptions {
 
 #[must_use]
 pub fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn take_val(

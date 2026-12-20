@@ -70,15 +70,25 @@ pub(crate) fn compute_regular_file_sha256_hex(path: &Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
+pub(crate) fn regular_file_len(path: &Path) -> Option<u64> {
+    let sm = fs::symlink_metadata(path).ok()?;
+    (!sm.file_type().is_symlink() && sm.is_file()).then_some(sm.len())
+}
+
 pub(crate) fn matches_running_exe(real: &Path) -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|e| fs::canonicalize(e).ok())
         .is_some_and(|cur| {
             cur == real
-                || compute_regular_file_sha256_hex(&cur)
-                    .zip(compute_regular_file_sha256_hex(real))
-                    .is_some_and(|(a, b)| a == b)
+                || regular_file_len(&cur)
+                    .zip(regular_file_len(real))
+                    .is_some_and(|(cl, rl)| {
+                        cl == rl
+                            && compute_regular_file_sha256_hex(&cur)
+                                .zip(compute_regular_file_sha256_hex(real))
+                                .is_some_and(|(a, b)| a == b)
+                    })
         })
 }
 
@@ -155,6 +165,22 @@ fn parse_direct_hook_exe(trimmed: &str, target_dir: &Path) -> Option<PathBuf> {
     same.then_some(cand)
 }
 
+fn embedded_hook_search_dirs(
+    target_dir: &Path,
+    gemini_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = vec![target_dir.to_path_buf()];
+    if let Some(gh) = gemini_home {
+        dirs.push(gh.join("config/plugins/agy-fast"));
+    }
+    if let Some(h) = home {
+        dirs.push(h.join(".gemini/config/plugins/agy-fast"));
+    }
+    dirs.push(target_dir.join(".agents/plugins/agy-fast"));
+    dirs
+}
+
 pub(super) fn resolve_trusted_hook_executable(
     cmd_str: &str,
     target_dir: &Path,
@@ -184,16 +210,11 @@ pub(super) fn resolve_trusted_hook_executable(
         };
     }
     if bundle::embedded_default_hook_command().as_deref() == Some(trimmed) {
-        let mut dirs = vec![
-            target_dir.to_path_buf(),
-            target_dir.join(".agents/plugins/agy-fast"),
-        ];
-        if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(gh).join("config/plugins/agy-fast"));
-        }
-        if let Some(home) = crate::utils::fs_utils::home_dir() {
-            dirs.push(home.join(".gemini/config/plugins/agy-fast"));
-        }
+        let gh_path = std::env::var_os("GEMINI_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let home_path = crate::utils::fs_utils::home_dir();
+        let dirs = embedded_hook_search_dirs(target_dir, gh_path.as_deref(), home_path.as_deref());
         let mut found = dirs.into_iter().find_map(|d| {
             let b = native_binary_path(&d);
             (is_executable_file(&b) && d.join("plugin.json").is_file()).then_some(b)
@@ -230,5 +251,41 @@ pub(super) fn resolve_trusted_hook_executable(
     match parse_direct_hook_exe(trimmed, target_dir) {
         Some(exe) if is_trusted(&exe) => Ok(exe),
         _ => Err(untrusted()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_hook_search_order_matches_hooks_json() {
+        let target = Path::new("/ws");
+        let gh = Path::new("/custom-gemini");
+        let home = Path::new("/home/u");
+        let dirs = embedded_hook_search_dirs(target, Some(gh), Some(home));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/ws"),
+                PathBuf::from("/custom-gemini/config/plugins/agy-fast"),
+                PathBuf::from("/home/u/.gemini/config/plugins/agy-fast"),
+                PathBuf::from("/ws/.agents/plugins/agy-fast"),
+            ]
+        );
+    }
+
+    #[test]
+    fn matches_running_exe_rejects_size_mismatch_and_accepts_copy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let cur = fs::canonicalize(std::env::current_exe()?)?;
+        let wrong = tmp.path().join("wrong-size");
+        fs::write(&wrong, b"tiny")?;
+        assert!(!matches_running_exe(&wrong));
+        let copy = tmp.path().join("same-exe");
+        fs::copy(&cur, &copy)?;
+        assert!(matches_running_exe(&fs::canonicalize(&copy)?));
+        Ok(())
     }
 }

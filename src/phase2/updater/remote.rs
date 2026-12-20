@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -18,6 +19,7 @@ const GH_HEADERS: &[(&str, &str)] = &[
     ("Accept", "application/vnd.github+json"),
     ("User-Agent", "agy-fast-updater"),
 ];
+const MAX_GITHUB_TAG_PAGES: usize = 10;
 
 #[must_use]
 pub fn detect_install_kind(plugin_dir: &Path, _env: &EnvMap) -> InstallKind {
@@ -155,6 +157,113 @@ fn gh_get_json(
     ))
 }
 
+fn gh_get_json_with_link(
+    http: &dyn HttpClient,
+    url: &str,
+    timeout_ms: u64,
+    label: &str,
+    slug: &str,
+) -> Result<(Option<Value>, Option<String>), String> {
+    let res = http.get_with_link(url, GH_HEADERS, timeout_ms)?;
+    if (200..300).contains(&res.status) {
+        let val = serde_json::from_str(&res.body).map_err(|e| e.to_string())?;
+        return Ok((Some(val), res.link));
+    }
+    if label == "releases" && res.status == 404 {
+        return Ok((None, None));
+    }
+    Err(format!(
+        "GitHub {label} API returned HTTP {} for {slug}",
+        res.status
+    ))
+}
+
+fn split_link_entries(header: &str) -> Vec<&str> {
+    let (mut entries, mut start, mut in_quotes, mut escaped, mut in_angle) =
+        (Vec::new(), 0usize, false, false, false);
+    for (idx, ch) in header.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quotes = true,
+                '<' => in_angle = true,
+                '>' => in_angle = false,
+                ',' if !in_angle => {
+                    entries.push(header[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = header[start..].trim();
+    if !tail.is_empty() {
+        entries.push(tail);
+    }
+    entries
+}
+
+fn extract_next_link(header: &str) -> Option<String> {
+    for entry in split_link_entries(header) {
+        let rest = entry.strip_prefix('<')?;
+        let gt = rest.find('>')?;
+        let url = rest[..gt].trim();
+        let params = &rest[gt + 1..];
+        let is_next = params.split(';').skip(1).any(|param| {
+            let Some((k, v)) = param.split_once('=') else {
+                return false;
+            };
+            if !k.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let vt = v.trim();
+            let unquoted = vt
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(vt);
+            unquoted
+                .split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("next"))
+        });
+        if is_next && !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn validate_tags_next_url(raw: &str, slug: &str) -> Result<String, String> {
+    let validated = super::http::validate_redirect_url(raw, &["api.github.com"])?;
+    let after_scheme = validated
+        .get(8..)
+        .ok_or_else(|| format!("Invalid GitHub tags pagination URL for {slug}: {validated}"))?;
+    let path_start = after_scheme.find('/').ok_or_else(|| {
+        format!("Invalid GitHub tags pagination URL path for {slug}: {validated}")
+    })?;
+    let rest = &after_scheme[path_start..];
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let expected_repo_path = format!("/repos/{slug}/tags");
+    let is_repo_tags = path.eq_ignore_ascii_case(&expected_repo_path);
+    let is_repo_id_tags = path
+        .strip_prefix("/repositories/")
+        .and_then(|r| r.strip_suffix("/tags"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    if is_repo_tags || is_repo_id_tags {
+        Ok(validated)
+    } else {
+        Err(format!(
+            "Refusing unexpected GitHub tags pagination URL for {slug}: {validated}"
+        ))
+    }
+}
+
 fn resolve_tag_commits(
     http: &dyn HttpClient,
     slug: &str,
@@ -249,35 +358,52 @@ pub fn fetch_latest_remote_version(
         });
     }
 
-    let tags = gh_get_json(
-        http,
-        &format!("https://api.github.com/repos/{slug}/tags?per_page=30"),
-        timeout_ms,
-        "tags",
-        &slug,
-    )?;
-    let arr = tags
-        .as_ref()
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("Invalid GitHub tags API response for {slug}"))?;
+    let mut next_url = Some(format!(
+        "https://api.github.com/repos/{slug}/tags?per_page=100"
+    ));
+    let mut visited = HashSet::new();
     let mut best: Option<(String, String, Option<String>)> = None;
-    for item in arr {
-        let Some(name) = item.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some((a, b, c)) = parse_semver(name) else {
-            continue;
-        };
-        let ver = format!("{a}.{b}.{c}");
-        if best
+    let mut pages_fetched = 0usize;
+    let mut truncated = false;
+    while let Some(url) = next_url.take() {
+        if !visited.insert(url.clone()) {
+            break;
+        }
+        let (tags, link_hdr) = gh_get_json_with_link(http, &url, timeout_ms, "tags", &slug)?;
+        pages_fetched += 1;
+        let arr = tags
             .as_ref()
-            .is_none_or(|x| compare_semver(&ver, &x.1) == Ordering::Greater)
-        {
-            let sha = item
-                .pointer("/commit/sha")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            best = Some((name.trim().into(), ver, sha));
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("Invalid GitHub tags API response for {slug}"))?;
+        if arr.is_empty() {
+            break;
+        }
+        for item in arr {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((a, b, c)) = parse_semver(name) else {
+                continue;
+            };
+            let ver = format!("{a}.{b}.{c}");
+            if best
+                .as_ref()
+                .is_none_or(|x| compare_semver(&ver, &x.1) == Ordering::Greater)
+            {
+                let sha = item
+                    .pointer("/commit/sha")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                best = Some((name.trim().into(), ver, sha));
+            }
+        }
+        if let Some(raw_next) = link_hdr.as_deref().and_then(extract_next_link) {
+            let validated = validate_tags_next_url(&raw_next, &slug)?;
+            if pages_fetched >= MAX_GITHUB_TAG_PAGES {
+                truncated = true;
+                break;
+            }
+            next_url = Some(validated);
         }
     }
     best.map(|(tag, version, sha)| RemoteVersionInfo {
@@ -289,5 +415,166 @@ pub fn fetch_latest_remote_version(
         published_at: None,
         source: RemoteVersionSource::GithubApi,
     })
-    .ok_or_else(|| format!("No semver release tags found for {slug}"))
+    .ok_or_else(|| {
+        if truncated {
+            format!(
+                "No semver release tags found for {slug} within the first {MAX_GITHUB_TAG_PAGES} tag pages"
+            )
+        } else {
+            format!("No semver release tags found for {slug}")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::super::http::{HttpPageResponse, HttpResponse};
+    use super::*;
+
+    struct PagedMockHttp {
+        pages: BTreeMap<String, HttpPageResponse>,
+    }
+
+    impl HttpClient for PagedMockHttp {
+        fn get(&self, url: &str, _h: &[(&str, &str)], _t: u64) -> Result<HttpResponse, String> {
+            let p = self
+                .pages
+                .get(url)
+                .ok_or_else(|| format!("unexpected URL: {url}"))?;
+            Ok(HttpResponse {
+                status: p.status,
+                body: p.body.clone(),
+            })
+        }
+
+        fn get_with_link(
+            &self,
+            url: &str,
+            _h: &[(&str, &str)],
+            _t: u64,
+        ) -> Result<HttpPageResponse, String> {
+            self.pages
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("unexpected URL: {url}"))
+        }
+    }
+
+    #[test]
+    fn tags_fallback_follows_next_link_across_pages() -> Result<(), Box<dyn std::error::Error>> {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "https://api.github.com/repos/example/repo/releases/latest".into(),
+            HttpPageResponse {
+                status: 404,
+                body: "{}".into(),
+                link: None,
+            },
+        );
+        pages.insert(
+            "https://api.github.com/repos/example/repo/tags?per_page=100".into(),
+            HttpPageResponse {
+                status: 200,
+                body: json!([{ "name": "v0.5.0", "commit": { "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }]).to_string(),
+                link: Some(r#"<https://api.github.com/repositories/42/tags?per_page=100&page=2>; rel="next", <https://api.github.com/repositories/42/tags?per_page=100&page=2>; rel="last""#.into()),
+            },
+        );
+        pages.insert(
+            "https://api.github.com/repositories/42/tags?per_page=100&page=2".into(),
+            HttpPageResponse {
+                status: 200,
+                body: json!([{ "name": "v0.9.0", "commit": { "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }]).to_string(),
+                link: Some(r#"<https://api.github.com/repositories/42/tags?per_page=100&page=1>; rel="prev""#.into()),
+            },
+        );
+        let client = PagedMockHttp { pages };
+        let res = fetch_latest_remote_version(
+            "https://github.com/example/repo",
+            UpdateChannel::Release,
+            5000,
+            &EnvMap::new(),
+            Some(&client),
+        )?;
+        assert_eq!(res.git_ref, "v0.9.0");
+        assert_eq!(res.version.as_deref(), Some("0.9.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn tags_pagination_rejects_untrusted_links_and_caps_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(validate_tags_next_url("https://evil.example/repos/a/b/tags", "a/b").is_err());
+        assert!(validate_tags_next_url("https://api.github.com/users/foo", "a/b").is_err());
+        assert!(
+            validate_tags_next_url(
+                "https://api.github.com/repos/a/b/tags?per_page=100&page=2",
+                "a/b"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tags_next_url(
+                "https://api.github.com/repositories/99/tags?per_page=100&page=2",
+                "a/b"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            extract_next_link(
+                r#"<https://api.github.com/repos/a/b/tags?page=2>; title="a,b"; rel="PREV next""#
+            )
+            .as_deref(),
+            Some("https://api.github.com/repos/a/b/tags?page=2")
+        );
+
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            "https://api.github.com/repos/example/repo/releases/latest".into(),
+            HttpPageResponse {
+                status: 404,
+                body: "{}".into(),
+                link: None,
+            },
+        );
+        for page in 1..=MAX_GITHUB_TAG_PAGES {
+            let url = if page == 1 {
+                "https://api.github.com/repos/example/repo/tags?per_page=100".to_string()
+            } else {
+                format!("https://api.github.com/repos/example/repo/tags?per_page=100&page={page}")
+            };
+            let next = format!(
+                "https://api.github.com/repos/example/repo/tags?per_page=100&page={}",
+                page + 1
+            );
+            pages.insert(
+                url,
+                HttpPageResponse {
+                    status: 200,
+                    body: json!([{ "name": format!("nightly-{page}"), "commit": { "sha": "cccccccccccccccccccccccccccccccccccccccc" } }]).to_string(),
+                    link: Some(format!(r#"<{next}>; rel="next""#)),
+                },
+            );
+        }
+        let client = PagedMockHttp { pages };
+        let err = fetch_latest_remote_version(
+            "https://github.com/example/repo",
+            UpdateChannel::Release,
+            5000,
+            &EnvMap::new(),
+            Some(&client),
+        )
+        .err()
+        .ok_or("expected page-bound error")?;
+        assert!(
+            err.contains(&format!(
+                "within the first {MAX_GITHUB_TAG_PAGES} tag pages"
+            )),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
 }

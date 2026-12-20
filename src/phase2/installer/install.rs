@@ -171,12 +171,37 @@ struct StageReq<'a> {
     quiet: bool,
 }
 
+fn same_file_bytes(a: &Path, b: &Path) -> bool {
+    fs::read(a)
+        .ok()
+        .zip(fs::read(b).ok())
+        .is_some_and(|(x, y)| x == y)
+}
+
 fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> bool {
-    is_executable_file(&native_binary_path(dst))
-        && ["plugin.json", "mcp_config.json", "hooks.json"]
+    let stage_bin = native_binary_path(stage);
+    let dst_bin = native_binary_path(dst);
+    let bin_ok = is_executable_file(&dst_bin)
+        && doctor::regular_file_len(&stage_bin)
+            .zip(doctor::regular_file_len(&dst_bin))
+            .is_some_and(|(sl, dl)| {
+                sl == dl
+                    && doctor::compute_regular_file_sha256_hex(&stage_bin)
+                        .zip(doctor::compute_regular_file_sha256_hex(&dst_bin))
+                        .is_some_and(|(a, b)| a == b)
+            });
+    bin_ok
+        && [
+            "plugin.json",
+            "mcp_config.json",
+            "hooks.json",
+            "rules/AGENTS.md",
+        ]
+        .iter()
+        .all(|r| same_file_bytes(&stage.join(r), &dst.join(r)))
+        && restored
             .iter()
-            .all(|r| fs::read(stage.join(r)).ok() == fs::read(dst.join(r)).ok())
-        && restored.iter().all(|n| dst.join("rules").join(n).is_file())
+            .all(|n| same_file_bytes(&stage.join("rules").join(n), &dst.join("rules").join(n)))
 }
 
 fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option<String>), String> {
@@ -223,7 +248,11 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
     let mut agy_fallback = None;
     if req.prefer_agy {
         match agy_cli::install_plugin_via_agy(stage.path()) {
-            Ok(()) if verify_agy_materialized(stage.path(), req.dst, &restored) => {
+            Ok(())
+                if verify_agy_materialized(stage.path(), req.dst, &restored)
+                    && agy_cli::query_agy_plugin_status(PLUGIN_NAME)
+                        .is_ok_and(|entry| entry.is_some()) =>
+            {
                 return Ok((restored, false, true, None));
             }
             Ok(()) => {
@@ -583,12 +612,25 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     let check_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty() || is_global;
     let has_owned = check_shims && shims::has_owned_bin_shims(&dst, &opts.bin_shim_dir);
     let agy_avail = is_global && !opts.skip_enable && agy_cli::probe_agy_cli().available;
-    let agy_registered = agy_avail
-        && agy_cli::query_agy_plugin_status(PLUGIN_NAME)
-            .ok()
-            .flatten()
-            .is_some();
-    if dst_stat.is_none() && existing_iso.is_empty() && !has_owned && !agy_registered {
+    let agy_query = agy_avail.then(|| agy_cli::query_agy_plugin_status(PLUGIN_NAME));
+    let (agy_entry, agy_query_err) = match agy_query {
+        Some(Ok(entry)) => (entry, None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    };
+    let agy_registered = agy_entry.is_some();
+    let agy_entry_path = agy_entry
+        .as_ref()
+        .and_then(|e| e.path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| resolve_path(p, None));
+    if dst_stat.is_none()
+        && existing_iso.is_empty()
+        && !has_owned
+        && !agy_registered
+        && agy_query_err.is_none()
+    {
         if !opts.quiet {
             println!("Nothing to remove ({} does not exist).", dst.display());
         }
@@ -609,6 +651,11 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     if dst_stat.is_some() {
         guard(&dst)?;
     }
+    if let Some(ref reg_path) = agy_entry_path
+        && lstat_safe(reg_path).is_some()
+    {
+        guard(reg_path)?;
+    }
     for iso in &existing_iso {
         guard(&iso.plugin_dir)?;
     }
@@ -624,6 +671,12 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
             if dst_stat.is_some() {
                 println!("[dry-run] Would remove agy-fast from {}", dst.display());
+            } else if agy_registered {
+                println!("[dry-run] Would unregister {PLUGIN_NAME} via agy plugin uninstall");
+            } else if agy_query_err.is_some() {
+                println!(
+                    "[dry-run] Could not verify agy plugin registry; would attempt 'agy plugin uninstall {PLUGIN_NAME}'."
+                );
             }
             if has_owned {
                 println!(
@@ -648,13 +701,26 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     }
-    if dst_stat.is_some() || agy_registered {
+    if dst_stat.is_some() || agy_registered || agy_query_err.is_some() {
         let mut via_agy = false;
         if agy_avail {
-            if agy_cli::uninstall_plugin_via_agy(PLUGIN_NAME) && lstat_safe(&dst).is_none() {
+            if agy_cli::uninstall_plugin_via_agy(PLUGIN_NAME)
+                && lstat_safe(&dst).is_none()
+                && agy_entry_path
+                    .as_ref()
+                    .is_none_or(|p| lstat_safe(p).is_none())
+            {
                 via_agy = true;
             } else {
                 let _ = agy_cli::disable_plugin_via_agy(PLUGIN_NAME);
+                if dst_stat.is_none()
+                    && let Some(ref err) = agy_query_err
+                {
+                    return Err(format!(
+                        "{} does not exist, but 'agy plugin list' failed ({err}) and 'agy plugin uninstall {PLUGIN_NAME}' could not confirm registry removal; rerun 'agy-fast uninstall' after agy recovers.",
+                        dst.display()
+                    ));
+                }
                 if agy_registered && !opts.quiet {
                     eprintln!(
                         "Warning: 'agy plugin uninstall {PLUGIN_NAME}' did not confirm registry removal; rerun 'agy-fast uninstall' after agy recovers."
@@ -665,13 +731,17 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         if !via_agy && dst_stat.is_some() {
             remove_target_path(&dst, opts.quiet).map_err(|e| map_fs_err("remove", &dst, &e))?;
         }
-        if !opts.quiet && (dst_stat.is_some() || via_agy) {
-            let via = if via_agy {
-                " (via agy plugin uninstall)"
-            } else {
-                ""
-            };
-            println!("Removed agy-fast from {}{via}", dst.display());
+        if !opts.quiet {
+            if dst_stat.is_some() {
+                let via = if via_agy {
+                    " (via agy plugin uninstall)"
+                } else {
+                    ""
+                };
+                println!("Removed agy-fast from {}{via}", dst.display());
+            } else if via_agy {
+                println!("Removed agy-fast registration (via agy plugin uninstall).");
+            }
         }
     }
     let c = rules::cleanup_tracked_swarm_rules_from_cache();

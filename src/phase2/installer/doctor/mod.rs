@@ -29,6 +29,7 @@ use crate::utils::telemetry::{
 
 pub(crate) use trust::{
     compute_regular_file_sha256_hex, matches_running_exe, project_workspace_from_target,
+    regular_file_len,
 };
 use trust::{
     is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,

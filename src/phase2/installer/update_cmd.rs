@@ -43,6 +43,25 @@ fn refresh_native_paths(dst: &Path) {
     }
 }
 
+fn handle_post_update_config_persist(
+    opts: &InstallerOptions,
+    status: UpdateRunStatus,
+    persist_res: Result<bool, String>,
+) -> Result<(), String> {
+    match persist_res {
+        Ok(_) => Ok(()),
+        Err(err) if status == UpdateRunStatus::Updated => {
+            if !opts.quiet {
+                eprintln!(
+                    "Warning: update completed, but failed to persist config overrides: {err}"
+                );
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     if !path_exists(&dst) {
@@ -155,7 +174,11 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
 
     let res = prefetched.unwrap_or_else(|| updater::run_plugin_update(&make(opts.check_only)));
     if !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status) {
-        let _ = config::persist_config_patch_from_opts(opts, true)?;
+        handle_post_update_config_persist(
+            opts,
+            res.status,
+            config::persist_config_patch_from_opts(opts, true),
+        )?;
     }
     let prefs =
         config::resolve_install_prefs(&opts.tool_loading, &opts.tool_profile, &opts.rules_profile);
@@ -233,4 +256,31 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_update_config_error_warns_after_commit_and_fails_otherwise() {
+        let opts = InstallerOptions {
+            quiet: true,
+            ..InstallerOptions::default()
+        };
+        assert!(
+            handle_post_update_config_persist(
+                &opts,
+                UpdateRunStatus::Updated,
+                Err("oversized config".into()),
+            )
+            .is_ok()
+        );
+        let err = handle_post_update_config_persist(
+            &opts,
+            UpdateRunStatus::UpToDate,
+            Err("oversized config".into()),
+        );
+        assert_eq!(err.err().as_deref(), Some("oversized config"));
+    }
 }

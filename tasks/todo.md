@@ -9,6 +9,20 @@ Branch: `refactor/standard-plugin-integration` (base: `main`, `577f88e`).
 - [x] Update tests (including `s22_native_install_surface_and_lifecycle_matrix` and eval installation lifecycle checks) and repository/user docs.
 - [x] Pass `./scripts/check.sh` (43s), `./evals/run_evals.sh` (3/3 pillars + `agy plugin validate --strict` 0 findings), line/grep proofs, and live workstation refresh (`./target/release/agy-fast-mcp install --force`, `"source": "antigravity"`, preserved `~/.gemini/cache/agy-fast/config.json`, stripped `launchd` `PATH` MCP + hook PASS).
 
+## PR #24 CodeRabbit Review Hardening
+
+- [x] Search for `SWARM_RULES_EXCLUDE_END` after `body_start` in `src/phase2/installer/rules.rs` (`#18`).
+- [x] Warn on post-commit config persistence failure without aborting update completion in `src/phase2/installer/update_cmd.rs` (`#19`).
+- [x] Restore commit-only `main` update notices with `notified_available_commit` deduplication in `src/phase2/updater/state.rs` (`#20`).
+- [x] Use `mtime_ms: 0` in `racy_mtime_verifies_content_hash_and_evicts_on_same_size_overwrite` in `src/utils/workspace_cache.rs` (`#21`).
+- [x] Match `hooks.json` executable search order and pre-check file lengths before hashing in `src/phase2/installer/doctor/trust.rs` (`#22`, Review #34 minor).
+- [x] Paginate GitHub `/tags` fallback via `Link` header with host/path validation and a 10-page cap (`#23`).
+- [x] Make `sync_staged_dir_in_place_atomically` atomic for forward writes and rollback (`src/phase2/installer/bundle.rs`), recognize external binaries in default shim dir (`src/phase2/installer/shims.rs`), reject all ASCII control chars including TAB in `has_control_chars` (`src/phase2/installer/cli_args.rs`).
+- [x] Strip `GEMINI_HOME` from `run_agy`, verify binary SHA-256 + `rules/AGENTS.md` + restored local rules + registry presence after `agy plugin install`, guard registry entry `path` and treat failed `agy plugin list` as unconfirmed on uninstall.
+- [x] Remove UTF-8 BOM and non-ASCII em-dash from `scripts/install.ps1` and align `docs/INSTALL_AND_INTEGRATION.md` with native self-updater behavior.
+- [x] Run `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh` (195 Rust + 19 Python tests, Windows cross-Clippy, MSRV 1.88.0) and `./evals/run_evals.sh` (3/3 pillars + `agy plugin validate --strict` 0 findings).
+- [ ] Run pre-push public scan, commit, push, resolve all 6 PR #24 review threads, publish `verification-report` artifact, and confirm green remote CI.
+
 ---
 
 # Telemetry, trace, spill, and Windows CI hardening

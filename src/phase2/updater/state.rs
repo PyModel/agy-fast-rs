@@ -361,53 +361,148 @@ pub fn consume_snapshot_update_notice(
             "[agy-fast] Auto-updated v{from} -> v{cur_ver} (rules/hooks active now; reload Desktop/IDE window if MCP was already running)."
         ));
     }
-    let ver = st.available_version.as_deref()?;
-    if compare_semver(ver, cur_ver) != Ordering::Greater
-        || st
-            .skipped_version
-            .as_deref()
-            .is_some_and(|s| ver_eq(s, ver))
-        || st
-            .notified_available_version
-            .as_deref()
-            .is_some_and(|n| ver_eq(n, ver))
-    {
-        return None;
-    }
-    let _ = write_update_state(
-        UpdateStatePatch {
-            notified_available_version: Some(Some(ver.into())),
-            ..Default::default()
-        },
-        env,
-        Some(plugin_dir),
-    );
-    let auto_ok = is_native_rust_plugin_install(plugin_dir)
-        && st
-            .available_install_kind
-            .unwrap_or_else(|| detect_install_kind(plugin_dir, env))
-            == InstallKind::Copied
-        && !st
+    if let Some(ver) = st.available_version.as_deref() {
+        if compare_semver(ver, cur_ver) != Ordering::Greater
+            || st
+                .skipped_version
+                .as_deref()
+                .is_some_and(|s| ver_eq(s, ver))
+            || st
+                .notified_available_version
+                .as_deref()
+                .is_some_and(|n| ver_eq(n, ver))
+        {
+            return None;
+        }
+        let _ = write_update_state(
+            UpdateStatePatch {
+                notified_available_version: Some(Some(ver.into())),
+                ..Default::default()
+            },
+            env,
+            Some(plugin_dir),
+        );
+        let auto_ok = is_native_rust_plugin_install(plugin_dir)
+            && st
+                .available_install_kind
+                .unwrap_or_else(|| detect_install_kind(plugin_dir, env))
+                == InstallKind::Copied
+            && !st
+                .available_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("manual update required"));
+        let reason = st
             .available_reason
             .as_deref()
-            .is_some_and(|r| r.contains("manual update required"));
-    let reason = st
-        .available_reason
+            .filter(|r| !r.is_empty())
+            .map_or_else(String::new, |r| format!(" ({r})"));
+        let url = st
+            .available_release_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map_or_else(String::new, |u| format!(" | {u}"));
+        return Some(if auto_ok {
+            format!(
+                "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Run: agy-fast update --prompt (or --skip-version {ver}){url}"
+            )
+        } else {
+            format!(
+                "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`, or skip: agy-fast-mcp updater --skip-version {ver}{url}"
+            )
+        });
+    }
+
+    if let Some(commit) = st
+        .available_commit
         .as_deref()
-        .filter(|r| !r.is_empty())
-        .map_or_else(String::new, |r| format!(" ({r})"));
-    let url = st
-        .available_release_url
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .map_or_else(String::new, |u| format!(" | {u}"));
-    Some(if auto_ok {
-        format!(
-            "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Run: agy-fast update --prompt (or --skip-version {ver}){url}"
-        )
-    } else {
-        format!(
-            "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`, or skip: agy-fast-mcp updater --skip-version {ver}{url}"
-        )
-    })
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        && st.last_applied_commit.as_deref() != Some(commit)
+        && st.notified_available_commit.as_deref() != Some(commit)
+    {
+        let _ = write_update_state(
+            UpdateStatePatch {
+                notified_available_commit: Some(Some(commit.into())),
+                ..Default::default()
+            },
+            env,
+            Some(plugin_dir),
+        );
+        let ref_label = st
+            .available_ref
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("main");
+        let short: String = commit.chars().take(7).collect();
+        let reason = st
+            .available_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map_or_else(String::new, |r| format!(" ({r})"));
+        let url = st
+            .available_release_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map_or_else(String::new, |u| format!(" | {u}"));
+        return Some(format!(
+            "[agy-fast] Update available on {ref_label} ({short}){reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`.{url}"
+        ));
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_only_update_notice_emits_once_per_commit() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let plugin = home.join(".gemini/config/plugins/agy-fast");
+        std::fs::create_dir_all(&plugin)?;
+        let mut env = EnvMap::new();
+        let home_str = home.to_string_lossy().into_owned();
+        env.insert("HOME".into(), home_str.clone());
+        env.insert("USERPROFILE".into(), home_str);
+
+        let sha1 = "abcdef1234567890abcdef1234567890abcdef12";
+        write_update_state(
+            UpdateStatePatch {
+                available_version: Some(None),
+                available_ref: Some(Some("main".into())),
+                available_commit: Some(Some(sha1.into())),
+                ..Default::default()
+            },
+            &env,
+            Some(&plugin),
+        )?;
+        let first = consume_snapshot_update_notice(&plugin, "0.7.0", &env);
+        assert!(
+            first
+                .as_deref()
+                .is_some_and(|m| m.contains("main (abcdef1)")),
+            "expected main commit notice, got: {first:?}"
+        );
+        assert!(consume_snapshot_update_notice(&plugin, "0.7.0", &env).is_none());
+
+        let sha2 = "1234567890abcdef1234567890abcdef12345678";
+        write_update_state(
+            UpdateStatePatch {
+                available_commit: Some(Some(sha2.into())),
+                ..Default::default()
+            },
+            &env,
+            Some(&plugin),
+        )?;
+        let second = consume_snapshot_update_notice(&plugin, "0.7.0", &env);
+        assert!(
+            second
+                .as_deref()
+                .is_some_and(|m| m.contains("main (1234567)")),
+            "expected updated commit notice, got: {second:?}"
+        );
+        Ok(())
+    }
 }

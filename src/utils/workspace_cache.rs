@@ -868,7 +868,7 @@ mod racy_cache_tests {
         assert_eq!(v1.len(), v2.len());
         std::fs::write(&path, v1)?;
         let fp = FileFingerprint {
-            mtime_ms: now_ms_u128(),
+            mtime_ms: 0,
             ctime_ms: 0,
             mtime_nsec: 0,
             ctime_nsec: 0,

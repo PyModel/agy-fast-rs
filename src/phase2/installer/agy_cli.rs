@@ -144,7 +144,8 @@ pub(crate) fn spawn_and_capture(
 
 fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new("agy");
-    cmd.args(args);
+    // Always target the primary profile; isolated GEMINI_HOME profiles are synced separately.
+    cmd.env_remove("GEMINI_HOME").args(args);
     let cap = spawn_and_capture(&mut cmd, None, timeout, &format!("agy {}", args.join(" ")))?;
     Ok((
         cap.status.success(),
