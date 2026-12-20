@@ -4,6 +4,40 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2](https://github.com/PyModel/agy-fast-rs/compare/v0.7.1...v0.7.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **benchmark:** compare cache misses per 100 turns ([240168e](https://github.com/PyModel/agy-fast-rs/commit/240168e7fa50d4f06d2692c31fdfb7bcb16469d0)) by @elkaix
+* **config:** apply saved preferences in every Gemini home ([6aeefa0](https://github.com/PyModel/agy-fast-rs/commit/6aeefa07ec811d10a458ac924f1304a96a957abe)) by @elkaix
+* **doctor,telemetry:** verify live versions and unify telemetry ([93233f5](https://github.com/PyModel/agy-fast-rs/commit/93233f5f7327a4272c8e7ff69e247d9dea9992e5)) by @elkaix
+* **doctor:** probe the real ACP command and redact compact checks ([61eaa4d](https://github.com/PyModel/agy-fast-rs/commit/61eaa4dd14696f73705c0bd7743341446662480f)) by @elkaix
+* **evals:** read the tool events of agy 1.6 ([f421be8](https://github.com/PyModel/agy-fast-rs/commit/f421be8599a84b16173086fe099d8112cab9d163)) by @elkaix
+* **exec:** fall through like execvp when a found program cannot start ([35095ad](https://github.com/PyModel/agy-fast-rs/commit/35095adbf391a9c8595e3e199d5fa06365ac1d17)) by @elkaix
+* **run-checks:** show the data a passing command prints ([bacd526](https://github.com/PyModel/agy-fast-rs/commit/bacd526563a79cdd9d63de0a6c8eccc7178113d9)) by @elkaix
+* **search:** bound ignore-rule memory and cross-line regex time ([7326eee](https://github.com/PyModel/agy-fast-rs/commit/7326eeea41aa4e1b73384541bfed9fc5f0eff949)) by @elkaix
+* **session-start:** fit the snapshot by whole items ([6bd4917](https://github.com/PyModel/agy-fast-rs/commit/6bd4917163b697d5eee0735da6535a5c85bcca64)) by @elkaix
+* **snapshot:** fit the layout line in linear time ([32a220b](https://github.com/PyModel/agy-fast-rs/commit/32a220bf282e53f8b46e6518b50ff3138da7a4ec)) by @elkaix
+
+
+### Performance Improvements
+
+* **benchmark:** read only the transcripts inside the window ([60f5b2c](https://github.com/PyModel/agy-fast-rs/commit/60f5b2c3ec2f274f46e9682dcf65df6bbaea3295)) by @elkaix
+* cut live latency and token friction, fix 27 defects ([e3f9948](https://github.com/PyModel/agy-fast-rs/commit/e3f99483bdc6770fbe7a575fd457e297f9527102)) by @elkaix
+* **exec:** start git without forking the server ([de91b02](https://github.com/PyModel/agy-fast-rs/commit/de91b0226793fd3f6715e9dfd2f6aa4ec47ae555)) by @elkaix
+* **rules:** route with 370 tokens instead of 1,007 ([a14fbfa](https://github.com/PyModel/agy-fast-rs/commit/a14fbfa4ef18d80596f6c3cac79c8a61ecba3b04)) by @elkaix
+* **search:** keep warm caches valid by file identity ([7e2ab7d](https://github.com/PyModel/agy-fast-rs/commit/7e2ab7d6f53464b262f35d3b207abddabd93c9e0)) by @elkaix
+* **search:** locate every match of a broad search ([9973211](https://github.com/PyModel/agy-fast-rs/commit/997321164a49f06277b6bc3265ed8fa93bff8a24)) by @elkaix
+
+
+### Documentation
+
+* describe broad answers, telemetry homes and swarm rules ([14fe160](https://github.com/PyModel/agy-fast-rs/commit/14fe1605649da5744b82fcb905741cb293168f93)) by @elkaix
+* state the full token, memory and cold-search costs ([32ffc31](https://github.com/PyModel/agy-fast-rs/commit/32ffc31e7ad808aac57d9420b68d0f97e08fc05c)) by @elkaix
+* **task:** record the final gates and live install ([b199042](https://github.com/PyModel/agy-fast-rs/commit/b1990424f2df1d89480f029553c57ad0d8021a17)) by @elkaix
+* **task:** record the replays of the final build ([09ae3a6](https://github.com/PyModel/agy-fast-rs/commit/09ae3a668230175271e6b308f8cedea4633905ff)) by @elkaix
+
 ## [0.7.1](https://github.com/PyModel/agy-fast-rs/compare/v0.7.0...v0.7.1) (2026-12-20)
 
 
