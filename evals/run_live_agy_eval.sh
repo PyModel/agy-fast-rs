@@ -59,13 +59,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 - "$DATASET" "$WORK_ROOT" "$TRIALS" "$FILTER" "$MODEL" "$REPORT_PATH" <<'PY'
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$SCRIPT_DIR" python3 - "$DATASET" "$WORK_ROOT" "$TRIALS" "$FILTER" "$MODEL" "$REPORT_PATH" <<'PY'
 import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import agy_events
 
 dataset_path = Path(sys.argv[1])
 work_root = Path(sys.argv[2])
@@ -121,67 +123,6 @@ def seed_workspace(ws: Path) -> None:
     )
 
 
-def _normalize_tool_name(raw_name: str, args: object) -> str:
-    name = raw_name.strip()
-    if name == "call_mcp_tool" and isinstance(args, dict):
-        nested = args.get("ToolName") or args.get("tool_name") or args.get("toolName")
-        if isinstance(nested, str) and nested.strip():
-            name = nested.strip()
-    for prefix in ("mcp_agy-fast_fast_", "agy-fast_fast/", "agy-fast_fast:", "default_api:"):
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-    return name
-
-
-def _collect_tool_calls(obj: object, out: list[str]) -> None:
-    if isinstance(obj, list):
-        for item in obj:
-            _collect_tool_calls(item, out)
-        return
-    if not isinstance(obj, dict):
-        return
-
-    rec_type = obj.get("type")
-    if rec_type in ("tool_use", "tool_call", "function_call"):
-        raw = obj.get("name") or obj.get("tool") or obj.get("toolName")
-        if isinstance(raw, str) and raw.strip():
-            out.append(_normalize_tool_name(raw, obj.get("input") or obj.get("arguments") or obj.get("args")))
-            return
-
-    for nested_key in ("toolCall", "tool_call", "functionCall", "function_call"):
-        nested = obj.get(nested_key)
-        if isinstance(nested, dict):
-            raw = nested.get("name") or nested.get("tool") or nested.get("toolName")
-            if isinstance(raw, str) and raw.strip():
-                out.append(_normalize_tool_name(raw, nested.get("args") or nested.get("arguments") or nested.get("input")))
-
-    for val in obj.values():
-        if isinstance(val, (dict, list)):
-            _collect_tool_calls(val, out)
-
-
-def extract_tool_calls_from_stdout(stdout_text: str) -> list[str]:
-    calls: list[str] = []
-    stripped = stdout_text.strip()
-    if not stripped:
-        return calls
-    # Parse either a single JSON document or stream-json NDJSON lines.
-    try:
-        _collect_tool_calls(json.loads(stripped), calls)
-        return calls
-    except json.JSONDecodeError:
-        pass
-    for line in stripped.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            _collect_tool_calls(json.loads(line), calls)
-        except json.JSONDecodeError:
-            continue
-    return calls
-
-
 results = []
 for task in tasks:
     trial_passes = []
@@ -191,12 +132,16 @@ for task in tasks:
             shutil.rmtree(ws)
         seed_workspace(ws)
         cmd = ["agy", "-p", task["prompt"], "--output-format", "stream-json", "--print-timeout", "120s"]
-        if task.get("mode"):
+        # `default` names the mode that agy uses without the flag.
+        if task.get("mode") not in (None, "default"):
             cmd.extend(["--mode", task["mode"]])
         if model:
             cmd.extend(["--model", model])
         proc = subprocess.run(cmd, cwd=ws, capture_output=True, text=True)
-        observed_calls = extract_tool_calls_from_stdout(proc.stdout or "")
+        if proc.returncode == 0 and not agy_events.has_agent_events(proc.stdout or ""):
+            print("ERROR: this agy version prints no event that evals/agy_events.py knows.", file=sys.stderr)
+            sys.exit(1)
+        observed_calls = agy_events.tool_calls(proc.stdout or "")
         unique_observed = list(dict.fromkeys(observed_calls))
         expected_ok = all(t in unique_observed for t in task.get("expectedTools", []))
         forbidden_ok = all(t not in unique_observed for t in task.get("forbiddenTools", []))

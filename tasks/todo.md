@@ -23,6 +23,7 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
 - [x] `D9` `run_checks` compact mode drops the data that a passing command prints, so agents ask for full mode.
 - [x] `D10` The session-start snapshot cuts its layout in the middle and lists the first ten make targets, so the test target is often missing.
+- [x] `D11` The live routing eval reads no tool call from agy 1.6, so it fails every run.
 
 ## Targets
 
