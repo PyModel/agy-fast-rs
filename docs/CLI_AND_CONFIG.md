@@ -38,7 +38,7 @@ Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one 
 
 `batch_search` keeps the location of each match when the answer does not fit:
 
-- A `text` or `regex` query shows 40 matches with their text by default. The other matches, up to 500, are listed by file and line number, for example `src/app.ts: lines 12, 48, 90`. When the line numbers do not fit either, a file shows its number of matches. Set `maxResults` to change the first limit.
+- A `text` or `regex` query shows 40 matches with their text by default. The other matches, up to 500, are listed by file and line number, for example `src/app.ts: lines 12, 48, 90`. When the line numbers do not fit either, a file shows its number of matches. Set `maxResults` to change the first limit. To find them, the query reads all files instead of stopping at the first limit.
 - A long path list is grouped by directory. `(+N more)` marks the paths that did not fit.
 - `... [truncated: …]` appears only when a match or a path is missing from the answer. The full output is then in the spill file that the message names.
 

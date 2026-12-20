@@ -53,7 +53,7 @@ Head-to-head release benchmarks against upstream [INK-Q/agy-fast](https://github
 | Context saved vs raw file reads (`quick_outline` 6 files) | `48,322 tok` raw | `2,107 tok` skeleton | **22.9x fewer tokens (-95.6%)** |
 | Context saved vs raw file reads (`read_slices` 2 symbols) | `16,943 tok` raw | `2,107 tok` slices | **8.0x fewer tokens (-87.6%)** |
 
-The table records the v0.6.0 comparison. The default rules have since shrunk to `370 tok` (`1,477 B`). With a full startup snapshot (840 bytes), a session starts with at most 580 fixed tokens.
+The table records the v0.6.0 comparison. The default rules have since shrunk to `370 tok` (`1,477 B`), and the startup snapshot has a limit of `210 tok` (840 bytes). `--swarm-rules on` adds `70 tok` to `GEMINI.md`. A notice about the host, an update or an oversized rule file appears only when it applies, and adds at most `165 tok`.
 
 Reproduce both the JSON dataset and SVG charts locally:
 
@@ -117,7 +117,7 @@ See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace
 
 `read_slices` returns a `[rev:…]` token for ranges and symbol bodies. Pass its 12 hex digits as `expectedRev` on an edit to reject stale reads. Set `rollbackOnVerifyFail: true` to restore unchanged writes after a failed `verify`. See [editing and search options](docs/CLI_AND_CONFIG.md#editing-and-search-options).
 
-Repeated MCP searches reuse an in-memory trigram index. The index stays until a file or directory changes, and the server refreshes it in the background. The session hook places Git status last and skips it for subagents. Set `AGY_FAST_STABLE_PREFIX_ONLY=1` to skip it for every session.
+Repeated MCP searches reuse an in-memory trigram index. The index stays until a file or directory changes, and the server refreshes it in the background. One server keeps at most 64 MiB of index and 32 MiB of file text, for all workspaces together. The session hook places Git status last and skips it for subagents. Set `AGY_FAST_STABLE_PREFIX_ONLY=1` to skip it for every session.
 
 ## Verification & Evals
 
