@@ -83,7 +83,7 @@ pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_c
         let _ = std::thread::Builder::new()
             .name("index-workspace".to_owned())
             .spawn(move || {
-                index_workspace(&cwd);
+                index_workspace(&cwd, MAX_READ_BYTES);
                 drop(slot);
             });
     }
@@ -101,7 +101,7 @@ fn searches_contents(args: &Map<String, Value>) -> bool {
     })
 }
 
-fn index_workspace(root: &Path) {
+fn index_workspace(root: &Path, max_read_bytes: usize) {
     let deadline = Instant::now() + MAX_DURATION;
     let yield_to_searches = || {
         while FOREGROUND_SEARCHES.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
@@ -128,7 +128,7 @@ fn index_workspace(root: &Path) {
         let mut fresh = Vec::new();
         for (path, known) in paths.iter().zip(known) {
             yield_to_searches();
-            if Instant::now() >= deadline || read_bytes >= MAX_READ_BYTES {
+            if Instant::now() >= deadline || read_bytes >= max_read_bytes {
                 return;
             }
             if known.is_none()
@@ -143,5 +143,84 @@ fn index_workspace(root: &Path) {
         if !content_index::record_if_room(fresh) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn indexed(path: &Path) -> bool {
+        path.to_str().is_some_and(|key| {
+            content_index::lookup(std::iter::once(key), &[])
+                .first()
+                .is_some_and(Option::is_some)
+        })
+    }
+
+    #[cfg(unix)]
+    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn binary_files_count_toward_the_read_budget() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for n in 0..4 {
+            std::fs::write(
+                tmp.path().join(format!("blob{n}.txt")),
+                vec![0u8; 64 * 1024],
+            )?;
+        }
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub)?;
+        let text = sub.join("notes.txt");
+        std::fs::write(&text, "plain text\n")?;
+
+        index_workspace(tmp.path(), 64 * 1024);
+        assert!(!indexed(&text), "a binary file read past the budget");
+        index_workspace(tmp.path(), usize::MAX);
+        assert!(indexed(&text), "the text file is indexed within the budget");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_waits_while_another_one_is_indexed() -> std::io::Result<()> {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir(tmp.path().join(".git"))?;
+        let file = tmp.path().join("main.txt");
+        std::fs::write(&file, "fn main() {}\n")?;
+        let mut args = Map::new();
+        args.insert(
+            "queries".to_owned(),
+            json!([{"type": "text", "pattern": "main"}]),
+        );
+
+        let mut busy = None;
+        assert!(wait_for(|| {
+            busy = IndexingSlot::take();
+            busy.is_some()
+        }));
+        index_workspace_in_background(&args, tmp.path());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!indexed(&file), "a second indexing thread ran");
+        drop(busy);
+
+        // The workspace was not marked as started, so a later call indexes it.
+        assert!(wait_for(|| {
+            index_workspace_in_background(&args, tmp.path());
+            indexed(&file)
+        }));
+        Ok(())
     }
 }

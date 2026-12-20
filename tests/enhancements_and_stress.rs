@@ -177,6 +177,12 @@ async fn mcp_tools_list_annotations_and_progress_notifications() -> TestResult {
         .and_then(Value::as_array)
         .ok_or("missing tools/list tools array")?;
     assert_eq!(tools.len(), 5);
+    // A host that checks arguments against the schema then rejects an unknown mode itself.
+    let run_checks_modes = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some("run_checks"))
+        .and_then(|tool| tool.pointer("/inputSchema/properties/outputMode/enum"));
+    assert_eq!(run_checks_modes, Some(&json!(["compact", "full"])));
 
     for tool in tools {
         let name = tool
