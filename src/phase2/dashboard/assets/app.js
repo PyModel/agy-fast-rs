@@ -80,10 +80,10 @@ const mx=Math.max(1,...rows.filter(r=>!r.h).map(r=>r.v)),W=500,lw=165,vw=64,ba=W
 rows.forEach((r,i)=>{
 const y=i*22+6;
 if(r.h){const t=sv("text",{x:2,y:y+14,class:"chart-axis"});t.textContent=r.h;g.appendChild(t);return}
-const gr=sv("g",{class:"chart-bar-btn"}),lb=sv("text",{x:2,y:y+14,class:"chart-label"}),vt=sv("text",{x:W-2,y:y+14,"text-anchor":"end",class:"chart-axis"});
+const gr=sv("g",S.off?{}:{class:"chart-bar-btn"}),lb=sv("text",{x:2,y:y+14,class:"chart-label"}),vt=sv("text",{x:W-2,y:y+14,"text-anchor":"end",class:"chart-axis"});
 lb.textContent=r.l.length>24?r.l.slice(0,23)+"…":r.l;vt.textContent=fc(r.v);
 gr.append(lb,sv("rect",{x:lw,y:y+4,width:ba,height:12,rx:3,class:"bar-track"}),sv("rect",{x:lw,y:y+4,width:Math.max(2,r.v/mx*ba).toFixed(2),height:12,rx:3,class:r.c}),vt);
-gr.addEventListener("click",()=>{S.f[r.k]=S.f[r.k]===r.l?"":r.l;go()});
+if(!S.off)gr.addEventListener("click",()=>{S.f[r.k]=S.f[r.k]===r.l?"":r.l;go()});
 g.appendChild(gr);
 });
 box.appendChild(g);
@@ -192,13 +192,6 @@ cb.className="conservation-badge "+(cn.ok?"conservation-ok":"conservation-bad");
 cb.textContent=cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)} checks)`:`Conservation drift: ${fi(cn.driftCount)}`;
 st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning transcripts":"Live · SSE");
 },
-filtOff=b=>{
-if(!b)return b;
-const ml=S.f.model.toLowerCase(),hs=S.f.hostSurface,sk=S.f.sessionKind,tl0=S.f.tool.toLowerCase(),ts=S.f.telemetrySurface,c=JSON.parse(JSON.stringify(b));
-if(hs||sk||ml)c.transcripts.sessions=(b.transcripts.sessions||[]).filter(x=>(!hs||x.surface===hs)&&(!sk||x.kind===sk)&&(!ml||(x.models||[]).some(m=>String(m).toLowerCase()===ml)));
-if(tl0||ts){const mt=e=>(!tl0||String(e.tool).toLowerCase()===tl0)&&(!ts||e.surface===ts);c.telemetry.summary.byTool=(b.telemetry.summary.byTool||[]).filter(x=>!tl0||String(x.tool).toLowerCase()===tl0);c.telemetry.summary.recentErrors=(b.telemetry.summary.recentErrors||[]).filter(mt);c.telemetry.summary.slowest=(b.telemetry.summary.slowest||[]).filter(mt)}
-return c;
-},
 fet=()=>{
 const sq=++S.seq,q=qs();
 fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store"}).then(r=>{if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}).then(s=>{if(sq===S.seq){er("");ren(s)}}).catch(e=>{if(sq===S.seq){er(String(e.message||e));st("error","Disconnected")}});
@@ -212,9 +205,9 @@ es.addEventListener("snapshot",e=>{try{er("");ren(JSON.parse(e.data))}catch{}});
 es.onerror=()=>{if(S.es===es&&!S.off)st("error","Reconnecting…")};
 },
 go=()=>{
+if(S.off)return;
 D.querySelectorAll(".preset-btn").forEach(b=>b.classList.toggle("is-active",b.dataset.window===S.win));
 $("filter-model").value=S.f.model;$("filter-host-surface").value=S.f.hostSurface;$("filter-session-kind").value=S.f.sessionKind;$("filter-tool").value=S.f.tool;$("filter-telem-surface").value=S.f.telemetrySurface;
-if(S.off){ren(filtOff(window.__AGY_BASE_SNAPSHOT__));return}
 fet();con();
 },
 bind=()=>{
@@ -228,7 +221,7 @@ D.querySelectorAll(".tab-btn").forEach(b=>b.addEventListener("click",()=>{const 
 },
 boot=()=>{
 bind();const e=$("agy-fast-snapshot");
-if(e&&e.textContent){try{const s=JSON.parse(e.textContent);S.off=true;window.__AGY_BASE_SNAPSHOT__=s;D.querySelectorAll(".preset-btn").forEach(b=>b.disabled=true);ren(s);return}catch(x){er("Bad snapshot: "+String(x.message||x))}}
+if(e&&e.textContent){try{const s=JSON.parse(e.textContent);S.off=true;if(s.filters){for(const k of["model","hostSurface","sessionKind","tool","telemetrySurface"])S.f[k]=s.filters[k]||"";$("filter-session-kind").value=S.f.sessionKind;$("filter-telem-surface").value=S.f.telemetrySurface}const m="Offline snapshot: run live dashboard to filter";D.querySelectorAll(".preset-btn,.controls select,#btn-reset").forEach(x=>{x.disabled=true;x.title=m});const bh=$("breakdown-hint");if(bh)bh.textContent="Static snapshot";ren(s);return}catch(x){er("Bad snapshot: "+String(x.message||x))}}
 fet();con();
 };
 D.readyState==="loading"?D.addEventListener("DOMContentLoaded",boot):boot();

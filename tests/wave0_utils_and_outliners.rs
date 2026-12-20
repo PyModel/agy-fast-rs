@@ -228,7 +228,11 @@ fn spill_reservation_commit_and_kill_switches() -> TestResult {
     assert!(res.commit().is_none(), "double commit must return None");
 
     // Under `cargo test`, default spill with no explicit override stays off to protect ~/.gemini.
-    assert!(!is_spill_enabled(None));
+    let empty_env = HashMap::new();
+    assert!(
+        !is_spill_enabled(Some(&empty_env)),
+        "default spill with no explicit env overrides must stay off under cargo test"
+    );
 
     let written = write_spill_file(
         SpillToolName::BatchSearch,

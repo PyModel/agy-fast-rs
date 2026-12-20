@@ -391,7 +391,18 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
     assert!(!html.contains("ZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
-    assert!(!html.contains("</script><script>alert(1)"));
+    assert!(
+        !html.contains("</script><script>alert(1)"),
+        "exported HTML must escape script tags inside embedded snapshot"
+    );
+    assert!(
+        html.contains(".controls select,#btn-reset"),
+        "offline exported HTML must disable filter selects and reset button"
+    );
+    assert!(
+        !html.contains("filtOff"),
+        "offline exported HTML must not retain partial-filter filtOff logic"
+    );
 
     let marker = r#"<script id="agy-fast-snapshot" type="application/json">"#;
     let start = html.find(marker).ok_or("missing embedded snapshot")? + marker.len();
