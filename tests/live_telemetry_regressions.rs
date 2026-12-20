@@ -668,7 +668,10 @@ fn d8_parallel_discovery_finds_every_session_once() -> TestResult {
     let brain = real_home(&tmp)?.join("brain");
     let mut expected = Vec::new();
     for i in 0..150 {
-        let logs = brain.join(format!("s{i:03}/.system_generated/logs"));
+        let logs = brain
+            .join(format!("s{i:03}"))
+            .join(".system_generated")
+            .join("logs");
         fs::create_dir_all(&logs)?;
         let name = if i % 2 == 0 {
             "transcript_full.jsonl"

@@ -179,9 +179,9 @@ mod tests {
                 vec![0u8; 64 * 1024],
             )?;
         }
-        let sub = tmp.path().join("sub");
-        std::fs::create_dir(&sub)?;
-        let text = sub.join("notes.txt");
+        std::fs::create_dir(tmp.path().join("sub"))?;
+        // The index keys a file by its root joined with the `/`-separated path from the walk.
+        let text = tmp.path().join("sub/notes.txt");
         std::fs::write(&text, "plain text\n")?;
 
         index_workspace(tmp.path(), 64 * 1024);
