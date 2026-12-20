@@ -677,9 +677,32 @@ async fn dispatch_raw_json(
             return;
         }
 
+        let mut batch_cancelled_ids = std::collections::HashSet::new();
+        for item in &items {
+            if let Value::Object(obj) = item
+                && !obj.contains_key("id")
+                && obj.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(key) = obj
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(request_id_key)
+            {
+                batch_cancelled_ids.insert(key);
+            }
+        }
+
         let prepared: Vec<PreparedDispatch> = items
             .into_iter()
-            .map(|item| prepare_message(inner, item, use_content_length, &mut outgoing_roots))
+            .map(|item| {
+                let entry = prepare_message(inner, item, use_content_length, &mut outgoing_roots);
+                if let PreparedDispatch::Pending(ref call) = entry
+                    && request_id_key(&call.id).is_some_and(|k| batch_cancelled_ids.contains(&k))
+                {
+                    return PreparedDispatch::Ready(None);
+                }
+                entry
+            })
             .collect();
 
         let has_pending = prepared

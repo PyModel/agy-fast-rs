@@ -324,38 +324,3 @@ pub(super) fn pack_outline_to_budget(
     };
     (text, true)
 }
-
-pub(super) fn compute_water_fill_budgets(sizes: &[usize], total_budget: usize) -> Vec<usize> {
-    if sizes.is_empty() {
-        return Vec::new();
-    }
-    let mut budgets = vec![0usize; sizes.len()];
-    if total_budget == 0 {
-        return budgets;
-    }
-    let mut remaining_budget = total_budget;
-    let mut order: Vec<(usize, usize)> = sizes.iter().copied().enumerate().collect();
-    order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    for (i, &(idx, size)) in order.iter().enumerate() {
-        let remaining_count = order.len() - i;
-        let share = remaining_budget / remaining_count;
-        if size <= share {
-            if let Some(slot) = budgets.get_mut(idx) {
-                *slot = size;
-            }
-            remaining_budget -= size;
-        } else {
-            for (j, &(j_idx, _)) in order.iter().enumerate().skip(i) {
-                let rem = order.len() - j;
-                let alloc = remaining_budget / rem;
-                if let Some(slot) = budgets.get_mut(j_idx) {
-                    *slot = alloc;
-                }
-                remaining_budget -= alloc;
-            }
-            break;
-        }
-    }
-    budgets
-}

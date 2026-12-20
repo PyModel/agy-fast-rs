@@ -144,110 +144,30 @@ pub fn inspect_spill_cache() -> Value {
 pub(crate) fn inspect_spill_cache_with_cached_config(
     _cached_safe_cfg: Option<(&Path, Option<&Map<String, Value>>)>,
 ) -> Value {
-    let paths = config::resolve_spill_cache_paths();
-    let raw_env = std::env::var("AGY_FAST_SPILL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let custom_cache = std::env::var("AGY_FAST_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let gemini_home = std::env::var("GEMINI_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let mut enabled = true;
-    let mut source = "default";
-    let mut env_value: Option<String> = None;
+    let probe = super::probe_safe_cache_bool_flag(
+        "AGY_FAST_SPILL",
+        "spill",
+        true,
+        |raw| {
+            Some(!matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            ))
+        },
+        config::parse_spill_value,
+    );
+    let paths = probe.paths;
+    let enabled = probe.enabled;
+    let source = probe.source;
+    let env_value = probe.env_value;
+    let primary_check = probe.primary_check;
+    let updater_check = probe.updater_check;
     let mut file_count: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut expired_count: usize = 0;
     let mut orphaned_staging: usize = 0;
     let mut truncated_scan = false;
-    let mut unsafe_path = false;
-
-    let primary_check = match &paths {
-        Some(p) => {
-            let parent_strict = p
-                .strict_dirs
-                .get(..p.strict_dirs.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            config::verify_safe_cache_dir(&p.cache_dir, parent_strict)
-        }
-        None => config::SafeCacheDirCheck {
-            safe_dir: None,
-            unsafe_path: false,
-        },
-    };
-    if primary_check.unsafe_path {
-        unsafe_path = true;
-    }
-
-    let updater_cache_dir = config::get_updater_cache_dir();
-    let same_as_primary = paths
-        .as_ref()
-        .is_some_and(|p| to_compare_path(&updater_cache_dir) == to_compare_path(&p.cache_dir));
-    let updater_check = if same_as_primary {
-        primary_check.clone()
-    } else {
-        let owned = if custom_cache.is_some() {
-            vec![updater_cache_dir.clone()]
-        } else {
-            let mut v = Vec::new();
-            if let Some(p) = updater_cache_dir.parent() {
-                v.push(p.to_path_buf());
-            }
-            v.push(updater_cache_dir.clone());
-            v
-        };
-        let chk = config::verify_safe_cache_dir(&updater_cache_dir, &owned);
-        if chk.unsafe_path {
-            unsafe_path = true;
-        }
-        chk
-    };
-
-    let read_cfg_for_safe_dir = |dir: &Path| {
-        config::read_safe_cache_config_json(dir, false)
-            .ok()
-            .flatten()
-    };
-
-    if let Some(ref raw) = raw_env {
-        enabled = !matches!(
-            raw.to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        );
-        source = "env";
-        env_value = Some(raw.clone());
-    } else {
-        let primary_val = primary_check
-            .safe_dir
-            .as_deref()
-            .and_then(&read_cfg_for_safe_dir)
-            .and_then(|c| c.get("spill").and_then(config::parse_spill_value));
-        if let Some(val) = primary_val {
-            enabled = val;
-            source = "config";
-        } else if custom_cache.is_none()
-            && gemini_home.is_some()
-            && let Some(ref udir) = updater_check.safe_dir
-        {
-            let same_real = primary_check
-                .safe_dir
-                .as_ref()
-                .is_some_and(|pdir| to_compare_path(udir) == to_compare_path(pdir));
-            if !same_real
-                && let Some(val) = read_cfg_for_safe_dir(udir)
-                    .and_then(|c| c.get("spill").and_then(config::parse_spill_value))
-            {
-                enabled = val;
-                source = "config";
-            }
-        }
-    }
+    let mut unsafe_path = probe.unsafe_path;
 
     let mut seen_staging = HashSet::new();
     let mut cached_live_pids = LivePidCache::Unloaded;
@@ -339,7 +259,7 @@ pub(crate) fn inspect_spill_cache_with_cached_config(
         String::from("envValue"),
         env_value.map_or(Value::Null, Value::String),
     );
-    if raw_env.is_some() {
+    if probe.has_raw_env {
         out.insert(
             String::from("envOverride"),
             Value::String(String::from("AGY_FAST_SPILL")),

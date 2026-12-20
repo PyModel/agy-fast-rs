@@ -307,6 +307,7 @@ pub struct WorkspaceTrigramIndex {
     shards: Vec<FastU32Map<Vec<u32>>>,
     path_to_id: HashMap<String, u32>,
     id_to_path: Vec<String>,
+    free_ids: Vec<u32>,
     file_trigrams: FastU32Map<Vec<u32>>,
     overflow_files: Vec<u32>,
     next_id: u32,
@@ -320,6 +321,7 @@ impl Default for WorkspaceTrigramIndex {
             shards: (0..POSTING_SHARDS).map(|_| FastU32Map::default()).collect(),
             path_to_id: HashMap::new(),
             id_to_path: Vec::new(),
+            free_ids: Vec::new(),
             file_trigrams: FastU32Map::default(),
             overflow_files: Vec::new(),
             next_id: 0,
@@ -359,6 +361,7 @@ impl WorkspaceTrigramIndex {
             .map_or(0, Vec::len);
         if self.posting_count - replaced + maybe_tris.as_ref().map_or(0, Vec::len) > MAX_POSTINGS
             || (existing.is_none()
+                && self.free_ids.is_empty()
                 && self.next_id as usize >= crate::utils::workspace_cache::FILE_INDEX_MAX_FILES)
         {
             self.invalidate_path(&rel_path);
@@ -367,6 +370,12 @@ impl WorkspaceTrigramIndex {
         let file_id = if let Some(existing_id) = existing {
             self.remove_postings(existing_id);
             existing_id
+        } else if let Some(reused) = self.free_ids.pop() {
+            self.path_to_id.insert(rel_path.clone(), reused);
+            if let Some(slot) = self.id_to_path.get_mut(reused as usize) {
+                *slot = rel_path;
+            }
+            reused
         } else {
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
@@ -402,6 +411,10 @@ impl WorkspaceTrigramIndex {
         self.stamps.remove(rel_path);
         if let Some(id) = self.path_to_id.remove(rel_path) {
             self.remove_postings(id);
+            if let Some(slot) = self.id_to_path.get_mut(id as usize) {
+                slot.clear();
+            }
+            self.free_ids.push(id);
         }
     }
 

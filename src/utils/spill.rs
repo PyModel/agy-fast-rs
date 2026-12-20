@@ -622,3 +622,34 @@ pub fn write_spill_file(
         footer,
     })
 }
+
+pub(crate) async fn reserve_and_commit_spill_async(
+    tool: SpillToolName,
+    raw_content: String,
+    total_max_chars: usize,
+    total_max_bytes: usize,
+    available_body_chars: usize,
+    available_body_bytes: usize,
+    min_body: Option<usize>,
+) -> Option<(usize, usize, String)> {
+    tokio::task::spawn_blocking(move || {
+        let mut reservation = reserve_spill(&ReserveSpillOptions {
+            tool,
+            raw_content: &raw_content,
+            total_max_chars,
+            total_max_bytes,
+            available_body_chars,
+            available_body_bytes,
+            min_body_chars: min_body,
+            min_body_bytes: min_body,
+            max_footer_share: None,
+            env: None,
+            now_ms: None,
+        })?;
+        let footer = reservation.commit()?;
+        Some((reservation.footer_chars, reservation.footer_bytes, footer))
+    })
+    .await
+    .ok()
+    .flatten()
+}

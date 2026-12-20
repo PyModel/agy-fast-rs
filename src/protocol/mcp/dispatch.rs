@@ -27,14 +27,33 @@ pub(super) fn prepare_message(
     if method.is_empty()
         && let Some(id_str) = id.as_str()
     {
-        let roots_result = {
-            let mut state = lock_state(&inner.state);
-            if let Some(seq) = state.known_roots_ids.shift_remove(id_str) {
+        let roots_plan = {
+            let state = lock_state(&inner.state);
+            state.known_roots_ids.get(id_str).copied().map(|seq| {
+                let has_error = obj.get("error").is_some_and(|v| !v.is_null());
+                let result_to_apply = if !has_error && seq >= state.last_applied_roots_seq {
+                    Some(obj.get("result").cloned())
+                } else {
+                    None
+                };
+                (seq, result_to_apply)
+            })
+        };
+
+        if let Some((seq, maybe_result)) = roots_plan {
+            // Apply workspace roots BEFORE settling `pending_roots` so waking waiters
+            // never observe pre-update workspace roots.
+            if let Some(result) = maybe_result {
+                receive_roots(inner, result.as_ref());
+            }
+            {
+                let mut state = lock_state(&inner.state);
+                state.known_roots_ids.shift_remove(id_str);
                 if let Some(pending) = state.pending_roots.shift_remove(id_str) {
                     pending.timer.abort();
                 }
                 let has_error = obj.get("error").is_some_and(|v| !v.is_null());
-                let result_to_apply = if !has_error && seq >= state.last_applied_roots_seq {
+                if !has_error && seq >= state.last_applied_roots_seq {
                     state.last_applied_roots_seq = seq;
                     let older: Vec<String> = state
                         .pending_roots
@@ -47,21 +66,9 @@ pub(super) fn prepare_message(
                             old_pending.timer.abort();
                         }
                     }
-                    Some(obj.get("result").cloned())
-                } else {
-                    None
-                };
+                }
                 state.roots_in_flight = !state.pending_roots.is_empty();
                 state.prune_known_roots_ids();
-                Some(result_to_apply)
-            } else {
-                None
-            }
-        };
-
-        if let Some(maybe_result) = roots_result {
-            if let Some(result) = maybe_result {
-                receive_roots(inner, result.as_ref());
             }
             inner.roots_notify.notify_waiters();
             return PreparedDispatch::Ready(None);
@@ -322,11 +329,9 @@ fn prepare_tool_call(
     let wait_roots_seq = if inner.on_workspace_roots.is_some() && should_request {
         let mut state = lock_state(&inner.state);
         if state.client_supports_roots {
-            if state.roots_dirty
-                && !state.roots_in_flight
-                && !state.stdin_ended
-                && state.out_tx.is_some()
-            {
+            // Re-request roots whenever `roots_dirty` is set (including after a
+            // `notifications/roots/list_changed` while an older `roots/list` is in flight).
+            if state.roots_dirty && !state.stdin_ended && state.out_tx.is_some() {
                 state.roots_dirty = false;
                 state.roots_in_flight = true;
                 request_roots(inner, &mut state, use_content_length, outgoing_roots);

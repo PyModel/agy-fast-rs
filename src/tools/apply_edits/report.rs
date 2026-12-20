@@ -1,7 +1,4 @@
-use super::{
-    TruncateMode, fit_sections_to_byte_budget, slice_utf8_bytes, slice_utf8_bytes_tail,
-    truncate_with_byte_notice,
-};
+use super::{TruncateMode, fit_sections_to_byte_budget, truncate_with_byte_notice};
 
 pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<String> {
     plans
@@ -294,62 +291,6 @@ pub(super) fn format_best_effort_partial_result(
     }
 
     let assembled = join_sections(&failed_section, &applied_section);
-    if assembled.len() <= max_bytes {
-        assembled
-    } else {
-        truncate_with_byte_notice(&assembled, max_bytes)
-    }
-}
-
-fn describe_fatal_exit_code(exit_code: Option<i32>) -> Option<&'static str> {
-    match exit_code? {
-        137 => Some("exit 137 / SIGKILL - possible OOM"),
-        139 => Some("exit 139 / SIGSEGV - segmentation fault"),
-        134 => Some("exit 134 / SIGABRT - process aborted"),
-        -1_073_741_819 => Some("exit 0xC0000005 / STATUS_ACCESS_VIOLATION"),
-        -1_073_741_571 => Some("exit 0xC00000FD / STATUS_STACK_OVERFLOW"),
-        -1_073_740_791 => Some("exit 0xC0000409 / STATUS_STACK_BUFFER_OVERRUN"),
-        _ => None,
-    }
-}
-
-pub(super) fn format_exit_failure_label(exit_code: Option<i32>, signal: Option<&str>) -> String {
-    if let Some(sig) = signal {
-        return match sig {
-            "SIGKILL" => "SIGKILL - possible OOM".to_string(),
-            "SIGSEGV" => "SIGSEGV - segmentation fault".to_string(),
-            "SIGABRT" => "SIGABRT - process aborted".to_string(),
-            "SIGTERM" => "SIGTERM".to_string(),
-            other => other.to_string(),
-        };
-    }
-    if let Some(fatal) = describe_fatal_exit_code(exit_code) {
-        return fatal.to_string();
-    }
-    match exit_code {
-        Some(code) => format!("exit {code}"),
-        None => "exit err".to_string(),
-    }
-}
-
-pub(super) fn truncate_head_tail_with_byte_notice(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    if max_bytes < 80 {
-        return truncate_with_byte_notice(text, max_bytes);
-    }
-    let notice_est = format!("\n... [truncated {} bytes] ...\n", text.len());
-    if max_bytes <= notice_est.len() + 20 {
-        return truncate_with_byte_notice(text, max_bytes);
-    }
-    let content_budget = max_bytes - notice_est.len();
-    let head_budget = (content_budget * 2) / 3;
-    let tail_budget = content_budget - head_budget;
-    let head = slice_utf8_bytes(text, head_budget);
-    let tail = slice_utf8_bytes_tail(text, tail_budget);
-    let omitted = text.len().saturating_sub(head.len() + tail.len());
-    let assembled = format!("{head}\n... [truncated {omitted} bytes] ...\n{tail}");
     if assembled.len() <= max_bytes {
         assembled
     } else {

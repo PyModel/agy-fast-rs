@@ -313,10 +313,11 @@ fn validate_branch_args(rest: &[String]) -> Result<(), String> {
                         "Flag '{arg}' is not allowed in read-only git branch query"
                     ));
                 }
-            } else if ALLOWED_BRANCH_COMMIT_VALUE_FLAGS.contains(&flag_name)
-                || ALLOWED_BRANCH_COMMIT_OPTIONAL_FLAGS.contains(&flag_name)
-            {
+            } else if ALLOWED_BRANCH_COMMIT_VALUE_FLAGS.contains(&flag_name) {
                 expect_non_flag_commit = true;
+                has_list_flag = true;
+            } else if ALLOWED_BRANCH_COMMIT_OPTIONAL_FLAGS.contains(&flag_name) {
+                // `--merged`/`--no-merged` take an optional `[<commit>]`, so a following flag is valid.
                 has_list_flag = true;
             } else if ALLOWED_BRANCH_VALUE_FLAGS.contains(&flag_name) {
                 expect_value = true;
@@ -394,10 +395,10 @@ fn validate_tag_args(rest: &[String]) -> Result<(), String> {
                         "Flag '{arg}' is not allowed in read-only git tag query"
                     ));
                 }
-            } else if ALLOWED_TAG_COMMIT_VALUE_FLAGS.contains(&flag_name)
-                || ALLOWED_TAG_COMMIT_OPTIONAL_FLAGS.contains(&flag_name)
-            {
+            } else if ALLOWED_TAG_COMMIT_VALUE_FLAGS.contains(&flag_name) {
                 expect_non_flag_commit = true;
+                allows_positionals = true;
+            } else if ALLOWED_TAG_COMMIT_OPTIONAL_FLAGS.contains(&flag_name) {
                 allows_positionals = true;
             } else if ALLOWED_TAG_VALUE_FLAGS.contains(&flag_name) {
                 expect_value = true;

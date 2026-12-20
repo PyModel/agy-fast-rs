@@ -56,14 +56,12 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     };
 
     let base_desc = format!(
-        "Atomic edits. One edits entry per file. Copy exact target text. Omit line bounds for a unique target (1-based). bestEffort writes valid files. dryRun validates only. verify runs in cwd after writes (60s/4000 chars, {MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list."
+        "Atomic multi-file edits (1 entry/file, exact target, omit bounds if unique). bestEffort writes valid files; dryRun validates; diff shows +-2 lines; verify runs post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 8800B max; abs cwd if no roots/list."
     );
     let description = if prefer_string_edits {
         base_desc
     } else {
-        format!(
-            "{base_desc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope."
-        )
+        format!("{base_desc} create XOR hunks; overwrite replaces; replaceAll covers scope.")
     };
 
     McpToolDefinition {
@@ -106,7 +104,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
 pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "batch_search".to_owned(),
-        description: "Parallel text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Query path (alias cwd). Abs cwd if no roots/list. symbol=def-first, related=imports/tests, enclosing=fn/class. Skips lockfiles, *.min.*, *.map. Defaults: content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).".to_owned(),
+        description: "Parallel text|regex|symbol|related|fuzzy|glob(*/{a,b})|git(ro). outputMode: content|files_with_matches|count. Query path/cwd; abs cwd if no roots/list. Skips lockfiles/*.min.*/*.map. Defaults: content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -159,7 +157,7 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
 pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "read_slices".to_owned(),
-        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.".to_owned(),
+        description: "Batch outlines (max 40), symbol bodies ('path::sym,Cls.m'), and <=120-line slices ('path:s-e', 1-based). For >150 known lines use parallel read_file. Abs cwd if no roots/list. maxChars=8500 (8800B).".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -218,7 +216,7 @@ pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
 pub(super) fn build_quick_outline_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "quick_outline".to_owned(),
-        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.".to_owned(),
+        description: "Fast outlines or signatures-only skeleton (mode='skeleton') for up to 40 files before ranged read_file. Abs cwd if no roots/list. maxChars=8500 (8800B).".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -249,7 +247,7 @@ pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "run_checks".to_owned(),
         description: format!(
-            "Batch >=2 independent tests, builds, lints, or pass/fail checks concurrently (for 1 command or stdout inspection, use run_command; use parallel run_command for full-stdout CLI queries). Defaults CI=1 (override with empty CI=). outputMode='compact' default (1-line pass summary + failures); use 'full' ONLY to inspect passing (exit-0) warnings. concurrency=4; failFast aborts remaining cmds on first fail. timeoutSec=60; shared {MCP_CALL_BUDGET_SEC}s budget (agy drops at 180s; unstarted marked not run). Abs cwd if no roots/list; command.cwd overrides; name is label. maxChars 8000; 8800B."
+            "Run >=2 independent checks concurrently (1 cmd/stdout: use run_command). CI=1 default (override with CI=). outputMode='compact' default ('full' only for exit-0 warnings). concurrency=4; failFast stops on first fail; timeoutSec=60 ({MCP_CALL_BUDGET_SEC}s shared). Abs cwd if no roots/list; maxChars=8000 (8800B)."
         ),
         input_schema: json_object(json!({
             "type": "object",
