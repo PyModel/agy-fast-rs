@@ -431,26 +431,33 @@ async fn r1_roots_callback_order_and_list_changed_refresh() -> TestRes {
     let roots_id_2 = req2["id"].as_str().ok_or("roots id 2")?.to_owned();
     assert_ne!(roots_id_1, roots_id_2);
 
-    // Reply to seq=1 with /old, then seq=2 with /new.
+    #[cfg(windows)]
+    let (old_uri, old_expected, new_uri, new_expected) =
+        ("file:///C:/old", "C:\\old", "file:///C:/new", "C:\\new");
+    #[cfg(not(windows))]
+    let (old_uri, old_expected, new_uri, new_expected) =
+        ("file:///old", "/old", "file:///new", "/new");
+
+    // Reply to seq=1 with old root, then seq=2 with new root.
     send_json(
         &mut client_write,
-        &json!({"jsonrpc":"2.0","id":roots_id_1,"result":{"roots":[{"uri":"file:///old"}]}}),
+        &json!({"jsonrpc":"2.0","id":roots_id_1,"result":{"roots":[{"uri":old_uri}]}}),
     )
     .await;
     let resp1_line = lines.next_line().await?.ok_or("missing tool resp 1")?;
     let resp1: Value = serde_json::from_str(&resp1_line)?;
     assert_eq!(resp1["id"], 2);
-    assert_eq!(resp1["result"]["content"][0]["text"], "/old");
+    assert_eq!(resp1["result"]["content"][0]["text"], old_expected);
 
     send_json(
         &mut client_write,
-        &json!({"jsonrpc":"2.0","id":roots_id_2,"result":{"roots":[{"uri":"file:///new"}]}}),
+        &json!({"jsonrpc":"2.0","id":roots_id_2,"result":{"roots":[{"uri":new_uri}]}}),
     )
     .await;
     let resp2_line = lines.next_line().await?.ok_or("missing tool resp 2")?;
     let resp2: Value = serde_json::from_str(&resp2_line)?;
     assert_eq!(resp2["id"], 3);
-    assert_eq!(resp2["result"]["content"][0]["text"], "/new");
+    assert_eq!(resp2["result"]["content"][0]["text"], new_expected);
 
     drop(client_write);
     let _ = server_task.await;
