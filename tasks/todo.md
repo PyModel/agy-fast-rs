@@ -21,6 +21,7 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D6` `batch_search` never records `concurrency_saved_us`.
 - [x] `D7` File-index and trigram caches expire after 5 s, so live calls that are minutes apart always miss.
 - [x] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
+- [x] `D9` `run_checks` compact mode drops the data that a passing command prints, so agents ask for full mode.
 
 ## Targets
 

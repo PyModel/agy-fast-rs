@@ -5,8 +5,9 @@ use super::{
     NONZERO_SKIPPED_PATTERN, NONZERO_WARNINGS_COUNT_RE, POSITIVE_TESTS_PASSED_PATTERN,
     PYTEST_VERBOSE_PASS_PATTERN, PassSummaryCandidate, PreparedOutputKind, SKIPPED_WORD_RE,
     SOURCE_FILE_PROGRESS_PATTERN, TIMING_BREAKDOWN_LINE_PATTERN, ZERO_TESTS_RAN_PATTERN,
-    ZERO_WARNINGS_LINE_PATTERN, is_summary_line, is_unambiguous_test_pass_line, js_trim,
-    re_is_match, slice_safe_chars, strip_monorepo_prefix, utf16_len,
+    ZERO_WARNINGS_LINE_PATTERN, is_green_build_or_pass_line, is_summary_line,
+    is_unambiguous_test_pass_line, js_trim, re_is_match, slice_safe_chars, strip_monorepo_prefix,
+    utf16_len,
 };
 
 fn is_invocation_banner_line(inner: &str) -> bool {
@@ -258,6 +259,24 @@ fn finalize_pass_summary(lines: &[&str], base_summary: String) -> SummarizedPass
     }
 }
 
+/// `true` when most lines are not those of a known build, lint or test tool.
+fn is_mostly_unknown(lines: &[&str]) -> bool {
+    let known = lines
+        .iter()
+        .filter(|line| {
+            let (_, inner) = strip_monorepo_prefix(line);
+            is_invocation_banner_line(inner)
+                || is_individual_test_case_line(inner)
+                || is_green_build_or_pass_line(line)
+                || is_summary_line(inner)
+                || re_is_match(&EXIT0_TEST_HEADER_LINE_PATTERN, inner)
+                || re_is_match(&EXIT0_WARNING_LINE_PATTERN, inner)
+                || re_is_match(&NODE_TEST_SUMMARY_LINE_PATTERN, inner)
+        })
+        .count();
+    lines.len() > 3 && known * 2 < lines.len()
+}
+
 pub(super) fn summarize_passing_output(combined: &str) -> SummarizedPass {
     let lines: Vec<&str> = combined
         .split('\n')
@@ -332,19 +351,24 @@ pub(super) fn summarize_passing_output(combined: &str) -> SummarizedPass {
                 }
             })
             .collect();
-        return finalize_pass_summary(&lines, picked.join(" | "));
+        let mut summary = finalize_pass_summary(&lines, picked.join(" | "));
+        if is_mostly_unknown(&lines) {
+            summary.kind = PreparedOutputKind::PassMixed;
+        }
+        return summary;
     }
 
-    let base = if candidates.len() <= 2 {
-        candidates
-            .iter()
-            .map(|c| c.text.as_str())
-            .collect::<Vec<&str>>()
-            .join(" | ")
+    let (base, kind) = if candidates.len() <= 2 {
+        let all: Vec<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
+        (all.join(" | "), PreparedOutputKind::PassSummary)
     } else {
-        candidates.last().map_or("", |c| c.text.as_str()).to_owned()
+        let last = candidates.last().map_or("", |c| c.text.as_str());
+        (last.to_owned(), PreparedOutputKind::PassData)
     };
-    finalize_pass_summary(&lines, base)
+    SummarizedPass {
+        kind,
+        ..finalize_pass_summary(&lines, base)
+    }
 }
 
 pub(super) fn get_tail_lines(text: &str, count: usize) -> String {

@@ -11,7 +11,7 @@ Built-in `read_file` is locally allowlisted (0 cloud review, ~7ms, 46 KB / 800 l
 | Unknown-length, `>800` lines, or `>=3` files (prefer 5-8, max 40) | `quick_outline` (`mode: "skeleton"`) or `batch_search` first, then ranged `read_file` (`read_slices` for `symbols` or `<=120`-line slices) |
 | `>=2` `text`/`regex`/`symbol`/`related`/`glob`/`fuzzy`/read-only `git` queries | `batch_search` (pack all same-turn queries; `<=8.8 KB`) |
 | `>=2` hunks in 1 file, `>=2` files, or edit + inline `verify` | `apply_edits` (`bestEffort: true` for `>=3` files; omit bounds on unique blocks) |
-| `>=2` independent checks, builds, or lints (or 1 cmd emitting `>10 KB` noise) | `run_checks` (`outputMode: "compact"` default) |
+| `>=2` independent checks, builds, or lints (or 1 cmd emitting `>10 KB` noise) | `run_checks` (prints data, summarizes logs) |
 
 ## Rules
 
@@ -30,6 +30,6 @@ Full schemas come from MCP `tools/list` (including lazy mode). Core shapes (all 
 - `apply_edits`: `{edits: [{path, create? XOR hunks?: [{target, replacement, startLine?, endLine?, replaceAll?}], overwrite?}], dryRun?, bestEffort?, diff?, verify?}` (1-50; on string-mode hosts CLI 1.5.0-1.5.7 pass `edits` as a JSON array string)
 - `quick_outline`: `{paths, mode?: "outline"|"skeleton"}` (1-40)
 - `read_slices`: `{lineRanges?, symbols?, outlines?, slices?: [{path, ranges: [[s, e]]}]}`
-- `run_checks`: `{commands: [{command, name?, cwd?, timeoutSec?}], outputMode?: "compact"|"full", failFast?, concurrency?}` (1-12)
+- `run_checks`: `{commands: [{command, name?, cwd?, timeoutSec?}], failFast?, concurrency?}` (1-12)
 
 > Overrides: `rules/AGENTS.local.md` with `---\ntrigger: always_on\n---` frontmatter (gitignored, preserved on updates).

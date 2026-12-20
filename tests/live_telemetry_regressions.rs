@@ -621,3 +621,68 @@ fn d8_parallel_discovery_finds_every_session_once() -> TestResult {
     }
     Ok(())
 }
+
+/// Live callers asked for full mode in 19 of 25 calls, mostly to see what a passing command
+/// printed. Compact mode showed only its last line and did not say that it had dropped the rest.
+#[cfg(unix)]
+#[test]
+fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = fs::canonicalize(tmp.path())?;
+    let run = |commands: Value| -> Result<String, Box<dyn std::error::Error>> {
+        let args = json!({"cwd": home, "commands": commands}).to_string();
+        let out = agy(&home)
+            .env("AGY_FAST_SPILL_DIR", home.join("spills"))
+            .args(["--cli", "run_checks", "--json", &args])
+            .output()?;
+        Ok(String::from_utf8(out.stdout)?)
+    };
+
+    // The output comes from a file, because the result also echoes the command.
+    fs::write(
+        home.join("counts"),
+        "  12 src/a.rs\n  30 src/b.rs\n   7 src/c.rs\n  49 total\n",
+    )?;
+    let text = run(json!(["cat counts", "true"]))?;
+    for line in ["12 src/a.rs", "30 src/b.rs", "7 src/c.rs", "49 total"] {
+        assert!(text.contains(line), "{line} is missing: {text}");
+    }
+
+    // Long data keeps both ends, says that it is cut, and points to the whole output.
+    let text = run(json!([
+        "i=0; while [ $i -lt 900 ]; do echo row-$i; i=$((i+1)); done",
+        "true"
+    ]))?;
+    assert!(
+        text.contains("row-0\n") && text.contains("row-899"),
+        "{text}"
+    );
+    assert!(!text.contains("row-450\n"), "{text}");
+    assert!(text.contains("[truncated: folded"), "{text}");
+    assert!(text.contains("[Full output saved:"), "{text}");
+    assert!(text.len() <= 3_000, "{} bytes", text.len());
+
+    // A report is data too, although one of its lines looks like a test summary.
+    let report = "# Status\nversion: 1.2\nregion: here\n2 errors, 5 skipped\nowner: someone\n";
+    fs::write(home.join("report"), report)?;
+    let text = run(json!(["cat report", "true"]))?;
+    assert!(text.contains(report.trim_end()), "{text}");
+    fs::write(
+        home.join("report"),
+        format!("{report}{}", "more data here\n".repeat(300)),
+    )?;
+    let text = run(json!(["cat report", "true"]))?;
+    assert!(
+        text.contains("2 errors, 5 skipped [1 of 305 lines"),
+        "{text}"
+    );
+
+    // A test log still shrinks to its summary.
+    let passing = "test suite::case ... ok\n".repeat(40);
+    let log = format!("running 40 tests\n{passing}\ntest result: ok. 40 passed; 0 failed\n");
+    fs::write(home.join("log"), log)?;
+    let text = run(json!(["cat log", "true"]))?;
+    assert!(text.contains("40 passed"), "{text}");
+    assert!(!text.contains("suite::case"), "{text}");
+    Ok(())
+}

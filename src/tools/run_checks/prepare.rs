@@ -1,14 +1,20 @@
 use crate::utils::output_filter::{
-    FormatCompactCommandOutputParams, format_exit_failure_label, normalize_terminal_output,
-    prepare_compact_command_output, render_prepared_compact_command_output,
+    FormatCompactCommandOutputParams, PreparedCompactCommandOutput, PreparedOutputKind,
+    format_exit_failure_label, normalize_terminal_output, prepare_compact_command_output,
+    render_prepared_compact_command_output, truncate_head_tail_with_notice,
 };
 use crate::utils::utf16::utf16_len;
 
-use super::helpers::{cap_cmd_display, flatten_one_line_cmd, sanitize_one_line_cmd};
+use super::helpers::{
+    cap_cmd_display, flatten_one_line_cmd, join_pass_body, sanitize_one_line_cmd,
+};
 use super::{
     CheckRunOutcome, CompactFailEntry, CompactPassEntry, FullPreparedEntry, MAX_CMD_ECHO_BYTES,
     MAX_CMD_ECHO_CHARS,
 };
+
+/// How much of a passing command's data compact mode shows. The rest goes to the saved output.
+const MAX_PASS_DATA_CHARS: usize = 2_000;
 
 pub(super) struct PreparedCheckRender {
     pub(super) is_full_mode: bool,
@@ -184,14 +190,7 @@ fn build_full_prepared(outcomes: &[CheckRunOutcome]) -> Vec<FullPreparedEntry> {
                 MAX_CMD_ECHO_BYTES,
             );
             let full_prefix = format!("{header_line}\n$ {echo_cmd}\n");
-            let out = normalize_terminal_output(&res.stdout);
-            let err = normalize_terminal_output(&res.stderr);
-            let combined = match (out.is_empty(), err.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => out,
-                (true, false) => err,
-                (false, false) => format!("{out}\n{err}"),
-            };
+            let combined = combined_output(&res.stdout, &res.stderr);
             let raw_body = if let Some(ref e) = res.error {
                 format!("spawn error: {e}")
             } else if combined.is_empty() {
@@ -212,6 +211,54 @@ fn build_full_prepared(outcomes: &[CheckRunOutcome]) -> Vec<FullPreparedEntry> {
             }
         })
         .collect()
+}
+
+fn combined_output(stdout: &str, stderr: &str) -> String {
+    let out = normalize_terminal_output(stdout);
+    let err = normalize_terminal_output(stderr);
+    match (out.is_empty(), err.is_empty()) {
+        (_, true) => out,
+        (true, false) => err,
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+/// The body of a passing check, its trailing warning tag, and whether it leaves output out.
+///
+/// The log of a known tool is reduced to its summary line. Any other output is an answer that the
+/// caller asked for, so it is shown.
+fn render_pass_body(
+    prepared: &PreparedCompactCommandOutput,
+    stdout: &str,
+    stderr: &str,
+) -> (String, Option<String>, bool) {
+    let signals = prepared.pass_signals.as_ref().map(|sig| format!("[{sig}]"));
+    if matches!(
+        prepared.kind,
+        PreparedOutputKind::PassData | PreparedOutputKind::PassMixed
+    ) {
+        let output = combined_output(stdout, stderr);
+        let shown = truncate_head_tail_with_notice(&output, MAX_PASS_DATA_CHARS);
+        if shown == output {
+            return (format!("\n{output}"), None, false);
+        }
+        if prepared.kind == PreparedOutputKind::PassData {
+            let tag = signals
+                .as_ref()
+                .map_or_else(String::new, |tag| format!(" {tag}"));
+            return (format!("\n{shown}{tag}"), signals, true);
+        }
+    }
+    let meta = render_prepared_compact_command_output(prepared, 300);
+    if prepared.kind == PreparedOutputKind::PassMixed {
+        let note = format!(
+            "[1 of {} lines; outputMode \"full\" shows all]",
+            prepared.raw_lines
+        );
+        return (format!("{} {note}", meta.text), Some(note), meta.truncated);
+    }
+    let tag = signals.filter(|tag| meta.text.ends_with(tag));
+    (meta.text, tag, meta.truncated)
 }
 
 fn build_compact_prepared(
@@ -267,21 +314,18 @@ fn build_compact_prepared(
                 error: res.error.clone(),
                 max_chars: 300,
             });
-            let meta = render_prepared_compact_command_output(&prepared_pass, 300);
+            let (body, signal_tag, truncated) =
+                render_pass_body(&prepared_pass, &res.stdout, &res.stderr);
             let compact_header = format!("- [PASS {}ms] {}", res.duration_ms, o.spec.name);
             let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
-            let full_block = format!("{compact_header} (`{safe_cmd}`): {}", meta.text);
-            let signal_tag = prepared_pass.pass_signals.as_ref().and_then(|sig| {
-                let bracketed = format!("[{sig}]");
-                meta.text.ends_with(&bracketed).then_some(bracketed)
-            });
+            let full_block = join_pass_body(&format!("{compact_header} (`{safe_cmd}`)"), &body);
             compact_pass_prepared.push(CompactPassEntry {
                 index: i,
                 compact_header,
-                body: meta.text,
+                body,
                 signal_tag,
                 full_block,
-                truncated: meta.truncated,
+                truncated,
             });
             continue;
         }

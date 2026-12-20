@@ -247,7 +247,7 @@ pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "run_checks".to_owned(),
         description: format!(
-            "Run >=2 independent checks concurrently (1 cmd/stdout: use run_command). CI=1 default (override with CI=). outputMode='compact' default ('full' only for exit-0 warnings). concurrency=4; failFast stops on first fail; timeoutSec=60 ({MCP_CALL_BUDGET_SEC}s shared). Abs cwd if no roots/list; maxChars=8000 (8800B)."
+            "Run >=2 independent checks concurrently (1 cmd/stdout: use run_command). CI=1 default (override with CI=). Shows up to 2 KB per check; longer logs become a summary (failures keep their errors). concurrency=4; failFast stops on first fail; timeoutSec=60 ({MCP_CALL_BUDGET_SEC}s shared). Abs cwd if no roots/list; maxChars=8000 (8800B)."
         ),
         input_schema: json_object(json!({
             "type": "object",
@@ -278,7 +278,6 @@ pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
                     "minimum": 1,
                     "maximum": MCP_CALL_BUDGET_SEC
                 },
-                "outputMode": { "type": "string", "enum": ["compact", "full"] },
                 "failFast": { "type": "boolean" },
                 "maxChars": { "type": "integer", "minimum": 500, "maximum": 8800 }
             },
