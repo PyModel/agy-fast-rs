@@ -204,7 +204,7 @@ pub fn run_updater_cli(args: &[String]) -> u8 {
                 })
                 .ok_or_else(|| format!("Missing value for {f}"))?;
             let t = raw.trim();
-            if t.is_empty() || has_control_chars(t) || (eq.is_none() && t.starts_with('-')) {
+            if t.is_empty() || has_control_chars(raw) || (eq.is_none() && t.starts_with('-')) {
                 return Err(format!("Invalid or missing value for {f}"));
             }
             Ok(t.to_string())

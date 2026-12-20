@@ -540,9 +540,53 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         "nested cwd must still report repo PATH binary as unmanaged: {nested_shims:?}"
     );
 
-    // Trusted `$HOME/.cargo/bin` executable must be accepted as external even when cwd == $HOME.
+    // Nested repo under an allowlisted root (`~/.cargo/bin/repo/tools`) must NOT be executed.
     let cargo_bin = home.join(".cargo/bin");
-    fs::create_dir_all(&cargo_bin)?;
+    let cargo_repo = cargo_bin.join("repo");
+    let cargo_repo_tools = cargo_repo.join("tools");
+    let cargo_repo_sub = cargo_repo.join("sub");
+    let nested_cargo_canary = tmp.path().join("nested-cargo-canary");
+    for d in [&cargo_repo.join(".git"), &cargo_repo_tools, &cargo_repo_sub] {
+        fs::create_dir_all(d)?;
+    }
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = cargo_repo_tools.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho agy-fast\n",
+                nested_cargo_canary.display()
+            ),
+        )?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let cargo_repo_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        mock_bin.display(),
+        cargo_repo_tools.display()
+    );
+    let doc_cargo_repo = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&cargo_repo_sub)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &cargo_repo_path)
+        .output()?;
+    assert!(doc_cargo_repo.status.success());
+    assert!(
+        !nested_cargo_canary.exists(),
+        "doctor executed untrusted repo binary nested inside ~/.cargo/bin!"
+    );
+    let cargo_repo_json: Value = serde_json::from_slice(&doc_cargo_repo.stdout)?;
+    let cargo_repo_shims = cargo_repo_json["binShims"]
+        .as_array()
+        .ok_or("binShims array")?;
+    assert!(
+        cargo_repo_shims.iter().all(|s| s["status"] == "unmanaged"),
+        "repo binary nested under ~/.cargo/bin must be unmanaged: {cargo_repo_shims:?}"
+    );
+
+    // Trusted `$HOME/.cargo/bin` executable must be accepted as external even when cwd == $HOME.
     for name in ["agy-fast-mcp", "agy-fast"] {
         let p = cargo_bin.join(name);
         fs::write(&p, "#!/bin/sh\necho agy-fast\n")?;
@@ -566,6 +610,76 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
     assert!(
         cargo_shims.iter().all(|s| s["status"] == "external"),
         "trusted ~/.cargo/bin shims must be external even when cwd == HOME: {cargo_shims:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn updater_cli_rejects_control_chars_before_trimming() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home)?;
+    for args in [
+        vec!["updater", "--plugin-dir", "\n/tmp/plugin", "--json"],
+        vec!["updater", "--plugin-dir=\r/tmp/plugin", "--json"],
+        vec!["updater", "--skip-version", "\n1.2.3", "--json"],
+        vec!["updater", "--skip-version=1.2.3\r", "--json"],
+    ] {
+        let out = run_bin(&args, tmp.path(), &home, None)?;
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("Invalid or missing value for"),
+            "unexpected output for {args:?}: {combined}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_staged_dir_rejects_destination_symlink_before_mutating() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let stage = tmp.path().join("stage");
+    let dst = tmp.path().join("dst");
+    let ext = tmp.path().join("external.json");
+    fs::create_dir_all(&stage)?;
+    fs::create_dir_all(&dst)?;
+    fs::write(stage.join("hooks.json"), "{\"new\":true}\n")?;
+    fs::write(stage.join("plugin.json"), "{\"name\":\"agy-fast\"}\n")?;
+    fs::write(dst.join("hooks.json"), "{\"sentinel\":true}\n")?;
+    fs::write(&ext, "{\"external\":true}\n")?;
+    std::os::unix::fs::symlink(&ext, dst.join("plugin.json"))?;
+
+    let Err(err) = agy_fast::phase2::installer::bundle::sync_staged_dir_in_place_atomically(
+        &stage,
+        &dst,
+        None,
+        &["hooks.json", "plugin.json"],
+    ) else {
+        return Err("must reject destination symlink".into());
+    };
+    assert!(
+        err.to_string()
+            .contains("Refusing to overwrite non-regular file"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dst.join("hooks.json"))?,
+        "{\"sentinel\":true}\n"
+    );
+    assert!(
+        fs::symlink_metadata(dst.join("plugin.json"))?
+            .file_type()
+            .is_symlink()
     );
     Ok(())
 }

@@ -144,6 +144,20 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
+fn write_asset(dst: &Path, src: Result<&Path, &[u8]>) -> io::Result<()> {
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    match src {
+        Ok(p) => {
+            fs::copy(p, dst)?;
+        }
+        Err(bytes) => fs::write(dst, bytes)?,
+    }
+    set_mode(dst, 0o644);
+    Ok(())
+}
+
 fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()> {
     fs::create_dir_all(dst_root)?;
     match source {
@@ -156,22 +170,12 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
                     .copied()
                     .filter(|o| path_exists(&src.join(o))),
             ) {
-                let dst = dst_root.join(rel);
-                if let Some(p) = dst.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                fs::copy(src.join(rel), &dst)?;
-                set_mode(&dst, 0o644);
+                write_asset(&dst_root.join(rel), Ok(&src.join(rel)))?;
             }
         }
         PluginSource::Embedded => {
             for &(rel, bytes) in EMBEDDED_ASSETS {
-                let dst = dst_root.join(rel);
-                if let Some(p) = dst.parent() {
-                    fs::create_dir_all(p)?;
-                }
-                fs::write(&dst, bytes)?;
-                set_mode(&dst, 0o644);
+                write_asset(&dst_root.join(rel), Err(bytes))?;
             }
         }
     }
@@ -267,18 +271,10 @@ fn swap_binary_with_backup(
 }
 
 pub fn materialize_runtime_files(source: &PluginSource, dst_root: &Path) -> Result<(), String> {
-    stage_runtime_assets(source, dst_root).map_err(|e| {
-        format!(
-            "Failed to stage runtime files into {}: {e}",
-            dst_root.display()
-        )
-    })?;
-    let (_, backup, _) = swap_binary_with_backup(source.as_dir(), dst_root).map_err(|e| {
-        format!(
-            "Failed to install native binary into {}: {e}",
-            dst_root.display()
-        )
-    })?;
+    let fail = |what: &str, e: io::Error| format!("Failed to {what} {}: {e}", dst_root.display());
+    stage_runtime_assets(source, dst_root).map_err(|e| fail("stage runtime files into", e))?;
+    let (_, backup, _) = swap_binary_with_backup(source.as_dir(), dst_root)
+        .map_err(|e| fail("install native binary into", e))?;
     if let Some(b) = backup {
         let _ = fs::remove_file(b);
     }
@@ -292,13 +288,8 @@ pub(crate) fn collect_staged_sync_rel_paths(stage_root: &Path) -> io::Result<Vec
         for e in es {
             let p = e.path();
             let rel = p.strip_prefix(root).map_err(io::Error::other)?;
-            if matches!(
-                rel.components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .unwrap_or(""),
-                "bin" | ".agy-fast-orig"
-            ) {
+            let first = rel.components().next().and_then(|c| c.as_os_str().to_str());
+            if matches!(first, Some("bin" | ".agy-fast-orig")) {
                 continue;
             }
             let m = fs::symlink_metadata(&p)?;
@@ -315,26 +306,26 @@ pub(crate) fn collect_staged_sync_rel_paths(stage_root: &Path) -> io::Result<Vec
     }
     let mut all = Vec::new();
     walk(stage_root, stage_root, &mut all)?;
-    let mut ordered: Vec<String> = all
+    let tail = ["mcp_config.json", "hooks.json", "plugin.json"];
+    let mut out: Vec<_> = all
         .iter()
-        .filter(|r| !matches!(r.as_str(), "mcp_config.json" | "hooks.json" | "plugin.json"))
+        .filter(|r| !tail.contains(&r.as_str()))
         .cloned()
         .collect();
-    for tail in ["mcp_config.json", "hooks.json", "plugin.json"] {
-        if all.iter().any(|r| r == tail) {
-            ordered.push(tail.into());
-        }
-    }
-    Ok(ordered)
+    out.extend(
+        tail.into_iter()
+            .filter(|t| all.iter().any(|r| r == t))
+            .map(Into::into),
+    );
+    Ok(out)
 }
 
 enum BackupOp {
     Remove(PathBuf),
     RestoreFile(PathBuf, PathBuf),
-    RestoreLink(PathBuf, PathBuf),
 }
 
-pub(crate) fn sync_staged_dir_in_place_atomically(
+pub fn sync_staged_dir_in_place_atomically(
     stage_root: &Path,
     dst_root: &Path,
     binary_src: Option<&Path>,
@@ -359,11 +350,15 @@ pub(crate) fn sync_staged_dir_in_place_atomically(
                 }
             }
         }
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("Cannot install {rel}: {} is a directory", dst.display()),
-            ));
+        match fs::symlink_metadata(&dst) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Refusing to overwrite non-regular file {}", dst.display()),
+                ));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
     }
     let (dst_bin, bin_bak, bin_created) = swap_binary_with_backup(binary_src, dst_root)?;
@@ -373,10 +368,7 @@ pub(crate) fn sync_staged_dir_in_place_atomically(
         for (seq, rel) in rels.iter().enumerate() {
             let (src, dst) = (stage_root.join(rel), dst_root.join(rel));
             match fs::symlink_metadata(&dst) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    ops.push(BackupOp::RestoreLink(dst.clone(), fs::read_link(&dst)?));
-                }
-                Ok(m) if m.is_file() => {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
                     let b = bak_root.join(rel);
                     if let Some(p) = b.parent() {
                         fs::create_dir_all(p)?;
@@ -432,19 +424,6 @@ pub(crate) fn sync_staged_dir_in_place_atomically(
                         rb_errs.push(format!("restore {}: {e}", d.display()));
                     }
                 }
-                BackupOp::RestoreLink(d, t) => {
-                    if let Err(e) = fs::remove_file(&d)
-                        && e.kind() != io::ErrorKind::NotFound
-                    {
-                        rb_errs.push(format!("remove {}: {e}", d.display()));
-                    }
-                    #[cfg(unix)]
-                    if let Err(e) = std::os::unix::fs::symlink(&t, &d) {
-                        rb_errs.push(format!("restore link {}: {e}", d.display()));
-                    }
-                    #[cfg(not(unix))]
-                    let _ = t;
-                }
             }
         }
         if bin_created {
@@ -490,13 +469,14 @@ pub fn render_installed_native_hook_command_for_os(
     final_plugin_dir: &Path,
     is_windows: bool,
 ) -> Result<String, String> {
+    let bin = if is_windows {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
     let raw = final_plugin_dir
         .join("bin")
-        .join(if is_windows {
-            "agy-fast-mcp.exe"
-        } else {
-            "agy-fast-mcp"
-        })
+        .join(bin)
         .to_string_lossy()
         .into_owned();
     if has_control_chars(&raw) {
@@ -536,13 +516,18 @@ pub fn apply_native_install_paths(
     final_plugin_dir: &Path,
     custom_cmd: Option<&str>,
 ) -> Result<(), String> {
-    let mcp_path = write_dir.join("mcp_config.json");
-    let mut mcp_cfg = config::read_json_safe(&mcp_path).ok_or_else(|| {
-        format!(
-            "Cannot rewrite native MCP config: {} is missing or invalid JSON.",
-            mcp_path.display()
-        )
-    })?;
+    let read_cfg = |name: &str, what: &str| {
+        let p = write_dir.join(name);
+        config::read_json_safe(&p)
+            .map(|m| (p.clone(), m))
+            .ok_or_else(|| {
+                format!(
+                    "Cannot rewrite {what}: {} is missing or invalid JSON.",
+                    p.display()
+                )
+            })
+    };
+    let (mcp_path, mut mcp_cfg) = read_cfg("mcp_config.json", "native MCP config")?;
     let fast = mcp_cfg
         .get_mut("mcpServers")
         .and_then(Value::as_object_mut)
@@ -564,13 +549,7 @@ pub fn apply_native_install_paths(
     fast.insert("command".into(), Value::String(cmd));
     write_pretty_json(&mcp_path, mcp_cfg)?;
 
-    let hooks_path = write_dir.join("hooks.json");
-    let mut hooks_cfg = config::read_json_safe(&hooks_path).ok_or_else(|| {
-        format!(
-            "Cannot rewrite native hooks config: {} is missing or invalid JSON.",
-            hooks_path.display()
-        )
-    })?;
+    let (hooks_path, mut hooks_cfg) = read_cfg("hooks.json", "native hooks config")?;
     let timeout = hooks_cfg
         .get("agy-fast-snapshot")
         .and_then(|s| s.pointer("/SessionStart/0/timeout"))
