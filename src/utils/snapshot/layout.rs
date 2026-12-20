@@ -262,32 +262,49 @@ impl Layout {
             items.extend(self.files.iter().take(files).cloned());
             items
         });
-        let fewer = (1..self.dirs.len()).rev().map(|max_dirs| {
-            self.dirs
-                .iter()
-                .take(max_dirs)
-                .map(|dir| dir.render(0))
-                .collect()
-        });
         detail
-            .chain(fewer)
-            .map(|items: Vec<String>| self.render(&items, total))
+            .map(|items| self.render(&items, total))
             .find(|line| line.len() <= budget)
+            .or_else(|| self.fit_first_dirs(total, budget))
     }
 
-    fn render(&self, items: &[String], total: usize) -> String {
-        let hidden = total - items.len();
-        let more = match hidden {
+    /// As many directory names as fit, in order, without their contents.
+    fn fit_first_dirs(&self, total: usize, budget: usize) -> Option<String> {
+        let names: Vec<String> = self.dirs.iter().map(|dir| dir.render(0)).collect();
+        // The length of each candidate line, from the lengths of its parts.
+        let mut joined = 0;
+        let mut best = None;
+        for (count, name) in names.iter().enumerate().take(names.len().saturating_sub(1)) {
+            joined += name.len() + if count == 0 { 0 } else { "; ".len() };
+            let shown = count + 1;
+            let tail = Self::more(total - shown, false).len() + self.note().len();
+            if "Layout: ".len() + joined + tail <= budget {
+                best = Some(shown);
+            }
+        }
+        let line = self.render(names.get(..best?)?, total);
+        (line.len() <= budget).then_some(line)
+    }
+
+    fn more(hidden: usize, alone: bool) -> String {
+        match hidden {
             0 => String::new(),
-            _ if items.is_empty() => format!("{hidden} files"),
+            _ if alone => format!("{hidden} files"),
             _ => format!("; +{hidden} more"),
-        };
-        let note = if self.scan_timed_out {
+        }
+    }
+
+    const fn note(&self) -> &'static str {
+        if self.scan_timed_out {
             " (scan timed out)"
         } else {
             ""
-        };
-        format!("Layout: {}{more}{note}", items.join("; "))
+        }
+    }
+
+    fn render(&self, items: &[String], total: usize) -> String {
+        let more = Self::more(total - items.len(), items.is_empty());
+        format!("Layout: {}{more}{}", items.join("; "), self.note())
     }
 }
 
@@ -492,5 +509,39 @@ mod tests {
                 assert_eq!(items.split("; ").count() + hidden, dirs + files, "{line}");
             }
         }
+    }
+
+    #[test]
+    fn many_directories_fit_in_linear_time_like_the_plain_search() {
+        // The plain search: the longest list of first directories that fits.
+        let plain = |layout: &Layout, budget: usize| {
+            let total = layout.dirs.len() + layout.files.len();
+            (1..layout.dirs.len())
+                .rev()
+                .map(|count| {
+                    let names: Vec<String> = layout
+                        .dirs
+                        .iter()
+                        .take(count)
+                        .map(|d| d.render(0))
+                        .collect();
+                    layout.render(&names, total)
+                })
+                .find(|line| line.len() <= budget)
+        };
+        for (dirs, files) in [(2, 0), (12, 3), (120, 40)] {
+            let layout = layout(dirs, 0, files);
+            for budget in 0..1_200 {
+                assert_eq!(
+                    layout.fit_first_dirs(dirs + files, budget),
+                    plain(&layout, budget)
+                );
+            }
+        }
+        let started = std::time::Instant::now();
+        let line = layout(20_000, 0, 0).fit(800);
+        assert!(line.is_some_and(|line| line.len() <= 800));
+        // The quadratic search took 11 s in a release build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
