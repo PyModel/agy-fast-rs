@@ -143,7 +143,13 @@ pub struct BenchmarkMetrics {
     pub llm_time_sec: f64,
     pub stream_wait_sec: f64,
     pub tool_exec_time_sec: f64,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_cache_read_tokens: u64,
     pub total_output_tokens: u64,
+    #[serde(default)]
+    pub total_estimated_thinking_tokens: u64,
     pub effective_tps: f64,
     pub edit_file_calls: u64,
     pub redundant_same_turn_edit_file_calls: u64,

@@ -1,0 +1,317 @@
+//! Serializable schema types for the unified dashboard snapshot and conservation ledger.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+use crate::phase2::benchmark::suggest::TuningRecommendation;
+use crate::phase2::benchmark::{BenchmarkMetrics, SkippedTranscriptFile, UsageSplitMetrics};
+use crate::phase2::telemetry::{SourceSummary, TelemetrySummary};
+
+/// Progress state emitted during progressive initial or incremental transcript scans.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgress {
+    pub phase: String,
+    pub scanned_files: usize,
+    pub total_files: usize,
+    pub files_cached: usize,
+    pub files_parsed: usize,
+    pub bytes_parsed: u64,
+    pub done: bool,
+}
+
+/// Phase timings in milliseconds for transparency and cold/warm performance proofs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTimings {
+    pub telemetry_ms: f64,
+    pub walk_ms: f64,
+    pub parse_ms: f64,
+    pub aggregate_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Readiness state of the transcript corpus relative to instant telemetry data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptStatus {
+    Scanning,
+    Ready,
+}
+
+/// Serialized window summary shown in dashboard chrome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSummary {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub days: Option<u64>,
+    pub label: String,
+}
+
+/// Active filter echo inside a snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveFiltersView {
+    pub tool: Option<String>,
+    pub telemetry_surface: Option<String>,
+    pub host_surface: Option<String>,
+    pub model: Option<String>,
+    pub session_kind: Option<String>,
+}
+
+/// Unfiltered option values available within the active time window.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableFilters {
+    pub models: Vec<String>,
+    pub host_surfaces: Vec<String>,
+    pub tools: Vec<String>,
+    pub telemetry_surfaces: Vec<String>,
+    pub session_kinds: Vec<String>,
+}
+
+/// Exact telemetry section matching `agy-fast telemetry summary --json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySection {
+    pub enabled: bool,
+    pub telemetry_dir: String,
+    pub sources: Vec<SourceSummaryView>,
+    pub summary: TelemetrySummary,
+}
+
+/// Serializable mirror of [`SourceSummary`] (derives `Deserialize` for reconciliation tests).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSummaryView {
+    pub label: String,
+    pub dir: String,
+    pub calls: usize,
+    pub errors: usize,
+    pub storage_bytes: u64,
+}
+
+impl From<SourceSummary> for SourceSummaryView {
+    fn from(s: SourceSummary) -> Self {
+        Self {
+            label: s.label,
+            dir: s.dir,
+            calls: s.calls,
+            errors: s.errors,
+            storage_bytes: s.storage_bytes,
+        }
+    }
+}
+
+/// Exact additive token and execution totals for the filtered transcript corpus.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenTotals {
+    pub sessions: u64,
+    pub llm_turns: u64,
+    pub tool_turns: u64,
+    pub total_tool_calls: u64,
+    pub total_logical_ops: u64,
+    pub agy_fast_logical_ops: u64,
+    pub agy_fast_calls: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub context_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub active_time_sec: f64,
+    pub llm_time_sec: f64,
+    pub stream_wait_sec: f64,
+    pub tool_exec_time_sec: f64,
+    pub effective_tps: f64,
+    pub turns_per_10_logical_ops: f64,
+    pub avg_agy_fast_packing: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTokenStats {
+    pub model: String,
+    pub sessions: u64,
+    pub llm_turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub agy_fast_calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceTokenStats {
+    pub surface: String,
+    pub sessions: u64,
+    pub llm_turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub agy_fast_calls: u64,
+    pub agy_fast_logical_ops: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionKindTokenStats {
+    pub kind: String,
+    pub sessions: u64,
+    pub llm_turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub agy_fast_calls: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLedgerRow {
+    pub session_id: String,
+    pub surface: String,
+    pub kind: String,
+    pub uses_agy_fast: bool,
+    pub first_ts_ms: Option<i64>,
+    pub last_ts_ms: Option<i64>,
+    pub models: Vec<String>,
+    pub llm_turns: u64,
+    pub total_logical_ops: u64,
+    pub agy_fast_calls: u64,
+    pub agy_fast_logical_ops: u64,
+    pub avg_packing: f64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub cache_misses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptSection {
+    pub totals: TokenTotals,
+    pub metrics: BenchmarkMetrics,
+    pub usage_split: UsageSplitMetrics,
+    pub by_model: Vec<ModelTokenStats>,
+    pub by_surface: Vec<SurfaceTokenStats>,
+    pub by_session_kind: Vec<SessionKindTokenStats>,
+    pub sessions: Vec<SessionLedgerRow>,
+    pub skipped_files: Vec<SkippedTranscriptFile>,
+    pub skipped_files_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavingsByTool {
+    pub tool: String,
+    pub calls: u64,
+    pub tokens_saved: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub spilled_bytes: u64,
+    pub compression_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeasuredDirectSavings {
+    pub provenance: String,
+    pub formula: String,
+    pub tokens_saved: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub raw_bytes: u64,
+    pub emitted_bytes: u64,
+    pub spilled_bytes: u64,
+    pub compression_ratio: f64,
+    pub round_trips_saved: u64,
+    pub concurrency_saved_ms: f64,
+    pub by_tool: Vec<SavingsByTool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModeledTurnEliminationSavings {
+    pub provenance: String,
+    pub basis: String,
+    pub confidence: String,
+    pub formula: String,
+    pub avoided_turns_estimate: u64,
+    pub with_turns_per_10_ops: f64,
+    pub without_turns_per_10_ops: f64,
+    pub with_sessions: u64,
+    pub without_sessions: u64,
+    pub measured_avg_uncached_input_per_turn: u64,
+    pub measured_avg_total_context_per_turn: u64,
+    pub uncached_input_tokens_floor: u64,
+    pub total_context_tokens_ceiling: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenSavingsLedger {
+    pub measured_direct: MeasuredDirectSavings,
+    pub modeled_turn_elimination: ModeledTurnEliminationSavings,
+    pub accounting_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeBucketStats {
+    pub bucket: String,
+    pub ts_ms: Option<i64>,
+    pub granularity: String,
+    pub llm_turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub telemetry_calls: u64,
+    pub telemetry_errors: u64,
+    pub telemetry_tokens_saved: u64,
+    pub telemetry_round_trips_saved: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConservationCheck {
+    pub ok: bool,
+    pub drift_count: usize,
+    pub checks: Vec<String>,
+}
+
+/// Complete serialized snapshot powering live SSE frames, HTTP JSON API, `--json`, and `--export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSnapshot {
+    pub generated_at_ms: i64,
+    pub window: WindowSummary,
+    pub filters: ActiveFiltersView,
+    pub available_filters: AvailableFilters,
+    pub transcript_status: TranscriptStatus,
+    pub scan_progress: ScanProgress,
+    pub timings: StageTimings,
+    pub telemetry: TelemetrySection,
+    pub transcripts: TranscriptSection,
+    pub savings: TokenSavingsLedger,
+    pub time_series: Vec<TimeBucketStats>,
+    pub recommendations: Vec<TuningRecommendation>,
+    pub conservation: ConservationCheck,
+}

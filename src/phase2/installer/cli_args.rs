@@ -442,7 +442,7 @@ pub fn print_help() {
     println!(
         "agy-fast installer (v{INSTALLER_VERSION})\n\n\
          Usage:\n  agy-fast [command] [options]\n  agy-fast-mcp [server-options]   Start standalone MCP stdio server\n\n\
-         Commands:\n  install | update | config | swarm-brief | uninstall | status | doctor\n\n\
+         Commands:\n  install | update | config | swarm-brief | uninstall | status | doctor\n  telemetry | benchmark | dashboard (local observability & reports)\n\n\
          Options (value flags accept '--flag value' and '--flag=value'):\n\
            --project [dir]               Install/update <dir>/.agents/plugins/agy-fast\n\
            --target, --dir <dir>         Use a custom plugin directory\n\

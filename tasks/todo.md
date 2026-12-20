@@ -1,3 +1,45 @@
+# Embedded Live Telemetry & Token Dashboard
+
+Branch: `feat/telemetry-dashboard` (base: `main`, `6b8b51e`, v0.7.2).
+
+Baseline (`main` `6b8b51e`, macOS arm64):
+- `target/release/agy-fast-mcp`: `9,170,976` bytes (`8.75 MiB`).
+- `telemetry summary --json`: `21.4 ms`.
+- `benchmark analyze --local --days 7 --split-usage --json`: `3,456.5 ms` (`538` files, `1,466.9 MiB`).
+- `benchmark analyze --local --days 30 --split-usage --json`: `10,047.9 ms`.
+
+## Acceptance Checklist
+
+- [x] `D1` Single-pass transcript monoid (`src/phase2/benchmark/core/ledger.rs`), canonical `u64` token totals (`total_input_tokens`, `total_cache_read_tokens`, `total_estimated_thinking_tokens`), and `SlimGenericStep` zero-drift speedup.
+- [x] `D2` Unified dashboard ledger (`src/phase2/dashboard/{mod,ledger_types,corpus_cache,ledger}.rs`), two-channel savings (measured direct vs modeled turn-elimination), UTC time-series with explicit `undated` bucket, and incremental `TranscriptCorpusCache`.
+- [x] `D3` Embedded zero-CDN frontend (`src/phase2/dashboard/assets/{index.html,style.css,app.js}`, `39,726 B` total) with inline SVG charts, progressive scan progress, drill-down tabs, XSS-safe DOM updates, CLI window hydration, and offline export hydration.
+- [x] `D4` Zero-dependency loopback HTTP/1.1 + live SSE server (`src/phase2/dashboard/{http,server,export}.rs`) with `Host`/`Origin`/`Sec-Fetch-Site` validation, strict CSP, version-keyed pre-serialized snapshot cache, `< 200 ms` live updates, and atomic offline HTML export with `<script>` escaping.
+- [x] `D5` CLI front-door (`agy-fast dashboard`), `--json`, `--export`, `--port`, `--days`/`--since`/`--until`, `--no-open`, and doc updates (`docs/CLI_AND_CONFIG.md`, `AGENTS.md`).
+- [x] `D6` `proptest` conservation, `SlimGenericStep` differential equivalence, CLI/API cross-reconciliation, `< 200 ms` SSE latency, security/zero-URL, read-only, warm `< 20 ms` refresh, and offline export tests (`tests/dashboard_reconciliation_props.rs`, `tests/dashboard_invariants.rs`).
+- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+251,408 B` (`+245.52 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
+
+## Verification
+
+| Check | Result | Evidence |
+| :--- | :--- | :--- |
+| New crates (`Cargo.toml` / `Cargo.lock`) | PASS | `git diff --stat Cargo.toml Cargo.lock` empty (`0` new crates) |
+| Release binary size delta | PASS | `9,170,976 B` -> `9,422,384 B` (`+251,408 B`, `+245.52 KiB` vs `<= 250.00 KiB` cap) |
+| Embedded assets + JS syntax | PASS | `index.html` `9,439 B`, `style.css` `10,045 B`, `app.js` `20,242 B` (`39,726 B` total); `node --check: OK` |
+| Cold `dashboard --days 7 --json` | PASS | `528.2 ms` wall (`telemetryMs=0.9`, `walkMs=103.5`, `parseMs=360.2`, `aggregateMs=18.5`, `totalMs=483.1`, `2,969` files) |
+| `benchmark analyze --local --days 7 --split-usage` | PASS | `664.7 ms` (baseline `3,456.5 ms`; `425.1 ms` best measured run) |
+| First-paint `/api/snapshot` | PASS | `12.1 ms` (`status=scanning`, `calls=515`) |
+| Warm cached `/api/snapshot` | PASS | `1.97 ms` median (`[1.94, 2.52, 3.35, 1.97, 1.79] ms`) |
+| Real-corpus reconciliation (`--days 7`) | PASS | `calls=515/515`, `saved=1946107/1946107`, `sessions=537/537`, `turns=87554/87554`, `conservation.ok=True`, `drift=0` |
+| Dashboard test suites (7/7) | PASS | `dashboard_invariants` (4/4 in `0.86s`), `dashboard_reconciliation_props` (3/3 in `0.08s`) |
+| `cargo fmt`, portability, source size, Python (24/24), Clippy, rustdoc | PASS | All exit `0`, zero warnings (`-D warnings`) |
+| `cargo test --locked --no-fail-fast` | PASS | All targets pass; `wave0_utils_and_outliners` 7/7 with inherited T3 Code `GEMINI_HOME` unset |
+| `cargo +1.88.0 check --locked` | PASS | `9.92s` |
+| `./evals/run_evals.sh` | PASS | 3/3 pillars (`9.40s`); `agy` CLI not on `PATH` |
+| Windows cross-target Clippy (`zig` / `mingw`) | NOT_RUN | Neither `zig` nor `x86_64-w64-mingw32-gcc` installed |
+| `cargo-deny` | NOT_RUN | `cargo-deny` not installed |
+
+---
+
 # Live telemetry hardening, latency and token efficiency
 
 Branch: `perf/live-telemetry-hardening` (base: `main`, `dbbb6b9`, v0.7.1).

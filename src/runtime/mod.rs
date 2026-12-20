@@ -92,6 +92,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 | "updater"
                 | "benchmark"
                 | "telemetry"
+                | "dashboard"
         )
     ) || first_arg
         .is_some_and(|arg| arg.starts_with("--schema-compat=") || arg.starts_with("--tools="));
@@ -213,6 +214,10 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
         Some("telemetry") => {
             let sub = rest_args.get(1..).unwrap_or(&[]);
             ExitCode::from(crate::phase2::telemetry::run_telemetry_cli(sub))
+        }
+        Some("dashboard") => {
+            let sub = rest_args.get(1..).unwrap_or(&[]);
+            ExitCode::from(crate::phase2::dashboard::run_dashboard_cli(sub))
         }
         Some(
             "install" | "update" | "uninstall" | "config" | "swarm-brief" | "status" | "doctor",

@@ -13,14 +13,16 @@ mod time_filter;
 
 pub use self::cli::run_benchmark_cli;
 pub use self::core::{
-    AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
-    LoadedSession, SessionKind, SkippedTranscriptFile, TranscriptStep, TranscriptToolCall,
-    UsageSplitBucket, UsageSplitMetrics, analyze_paths, analyze_paths_by_usage,
-    analyze_transcript_sessions, classify_session_kind, collect_transcript_files,
+    AnalyzeOptions, AnalyzedFileOutcome, AnalyzedSession, BenchmarkDiagnostic, BenchmarkMetrics,
+    CacheMissAttribution, CompareLabels, LoadedSession, SessionBenchAccum, SessionKind,
+    SkippedTranscriptFile, TranscriptStep, TranscriptToolCall, TurnTokenRecord, UsageSplitBucket,
+    UsageSplitMetrics, analyze_paths, analyze_paths_by_usage, analyze_single_session,
+    analyze_transcript_sessions, build_usage_split_from_analyzed, build_usage_split_from_refs,
+    classify_session_kind, classify_transcript_surface, collect_transcript_files,
     evaluate_benchmark_diagnostics, filter_steps_by_time, format_compare_markdown,
     format_diagnostics_markdown, format_metrics_markdown, format_usage_split_markdown,
-    load_sessions_from_files, parse_time_ms, parse_transcript_jsonl, parse_transcript_jsonl_file,
-    session_uses_agy_fast,
+    load_sessions_from_files, load_single_analyzed_file, merge_session_bench, parse_time_ms,
+    parse_transcript_jsonl, parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
 };
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,
