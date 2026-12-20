@@ -9,36 +9,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* accelerate outlines/related, add local telemetry, and harden modules ([baabaf8](https://github.com/PyModel/agy-fast-rs/commit/baabaf8ff0ad04e510a589aa8a2fafe5148ff6b1))
-* **telemetry:** add local flight recorder, CLI, and advisor ([6d717d3](https://github.com/PyModel/agy-fast-rs/commit/6d717d3220d716633e5c74096ad2c4a7f286b481))
+* accelerate outlines/related, add local telemetry, and harden modules ([baabaf8](https://github.com/PyModel/agy-fast-rs/commit/baabaf8ff0ad04e510a589aa8a2fafe5148ff6b1)) by @elkaix
+* **telemetry:** add local flight recorder, CLI, and advisor ([6d717d3](https://github.com/PyModel/agy-fast-rs/commit/6d717d3220d716633e5c74096ad2c4a7f286b481)) by @elkaix
 
 
 ### Bug Fixes
 
-* **security:** fail closed on checksums, atomic sync, safe dir heal ([4a90822](https://github.com/PyModel/agy-fast-rs/commit/4a90822b8e3bd6a4b82dd65617269c443ae43b4d))
-* **windows:** repair cfg(windows) and cfg(not(unix)) imports ([2f9e5be](https://github.com/PyModel/agy-fast-rs/commit/2f9e5bef109e91fda76871da4cb7aea313c09523))
+* **security:** fail closed on checksums, atomic sync, safe dir heal ([4a90822](https://github.com/PyModel/agy-fast-rs/commit/4a90822b8e3bd6a4b82dd65617269c443ae43b4d)) by @elkaix
+* **windows:** repair cfg(windows) and cfg(not(unix)) imports ([2f9e5be](https://github.com/PyModel/agy-fast-rs/commit/2f9e5bef109e91fda76871da4cb7aea313c09523)) by @elkaix
 
 
 ### Performance Improvements
 
-* prune search paths early and skip cached outline workers ([b9b02a3](https://github.com/PyModel/agy-fast-rs/commit/b9b02a33ab1679fda36c88c7fc16a7d37eb81f03))
-* **scripts:** preserve local MSRV 1.88 target cache in check.sh ([1bd792c](https://github.com/PyModel/agy-fast-rs/commit/1bd792ccea202b607e05d74ed9f0af187e403fee))
-* speed up indexed searches and cached outlines ([ebf3ea0](https://github.com/PyModel/agy-fast-rs/commit/ebf3ea0bff0545aa94d12214d8d9657d41a0684a))
-* **telemetry:** memoize workspace hash and trim hot-path allocs ([46d49f5](https://github.com/PyModel/agy-fast-rs/commit/46d49f5c6c50327fe195ce0c91ede12219919a9b))
-* **zap:** accelerate outlines/related scans and add property tests ([d681ae3](https://github.com/PyModel/agy-fast-rs/commit/d681ae3557e2386ae5769a3d2330792867f27dce))
+* prune search paths early and skip cached outline workers ([b9b02a3](https://github.com/PyModel/agy-fast-rs/commit/b9b02a33ab1679fda36c88c7fc16a7d37eb81f03)) by @elkaix
+* **scripts:** preserve local MSRV 1.88 target cache in check.sh ([1bd792c](https://github.com/PyModel/agy-fast-rs/commit/1bd792ccea202b607e05d74ed9f0af187e403fee)) by @elkaix
+* speed up indexed searches and cached outlines ([ebf3ea0](https://github.com/PyModel/agy-fast-rs/commit/ebf3ea0bff0545aa94d12214d8d9657d41a0684a)) by @elkaix
+* **telemetry:** memoize workspace hash and trim hot-path allocs ([46d49f5](https://github.com/PyModel/agy-fast-rs/commit/46d49f5c6c50327fe195ce0c91ede12219919a9b)) by @elkaix
+* **zap:** accelerate outlines/related scans and add property tests ([d681ae3](https://github.com/PyModel/agy-fast-rs/commit/d681ae3557e2386ae5769a3d2330792867f27dce)) by @elkaix
 
 
 ### Documentation
 
-* **benchmarks:** add Rust vs TypeScript charts to README and Pages ([c999986](https://github.com/PyModel/agy-fast-rs/commit/c9999864f3069a6abc05393cbce1afc843aff719))
+* **benchmarks:** add Rust vs TypeScript charts to README and Pages ([c999986](https://github.com/PyModel/agy-fast-rs/commit/c9999864f3069a6abc05393cbce1afc843aff719)) by @elkaix
 
 
 ### Code Refactoring
 
-* **benchmark:** split and deduplicate modules under 1000 lines ([46b25e4](https://github.com/PyModel/agy-fast-rs/commit/46b25e4d7f52de2c804ed52bca53f57c6d7bab1e))
-* close S1/S2/doctor telemetry and split Wave 1 modules ([55db755](https://github.com/PyModel/agy-fast-rs/commit/55db755669c47b889e2812ba1f82e2bece4f8d6a))
-* **outliners:** share lex helpers and split 8 outliners ([6e468ed](https://github.com/PyModel/agy-fast-rs/commit/6e468ed030f8a46217c0304c0f9e2f2c30c6b970))
-* **windows:** split exec_utils/windows into 5 submodules ([fc3129e](https://github.com/PyModel/agy-fast-rs/commit/fc3129ea1bf96b67e825df0c23056c05f09b1e0f))
+* **benchmark:** split and deduplicate modules under 1000 lines ([46b25e4](https://github.com/PyModel/agy-fast-rs/commit/46b25e4d7f52de2c804ed52bca53f57c6d7bab1e)) by @elkaix
+* close S1/S2/doctor telemetry and split Wave 1 modules ([55db755](https://github.com/PyModel/agy-fast-rs/commit/55db755669c47b889e2812ba1f82e2bece4f8d6a)) by @elkaix
+* **outliners:** share lex helpers and split 8 outliners ([6e468ed](https://github.com/PyModel/agy-fast-rs/commit/6e468ed030f8a46217c0304c0f9e2f2c30c6b970)) by @elkaix
+* **windows:** split exec_utils/windows into 5 submodules ([fc3129e](https://github.com/PyModel/agy-fast-rs/commit/fc3129ea1bf96b67e825df0c23056c05f09b1e0f)) by @elkaix
 
 ## [0.6.0](https://github.com/PyModel/agy-fast-rs/compare/v0.5.0...v0.6.0) (2026-12-19)
 
