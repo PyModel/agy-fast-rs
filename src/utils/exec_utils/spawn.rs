@@ -503,9 +503,11 @@ pub(crate) async fn spawn_and_collect_with_env(
         .max(MIN_TIMEOUT_MS);
     let detached = !cfg!(windows);
 
+    let mut looked_up = false;
     let mut cmd = match shell_mode {
         ShellMode::None | ShellMode::Probe => {
-            let mut c = environment::program_command(command_or_bin, &spawn_env);
+            let (mut c, found) = environment::program_command(command_or_bin, &spawn_env);
+            looked_up = found;
             c.args(args);
             c
         }
@@ -526,28 +528,42 @@ pub(crate) async fn spawn_and_collect_with_env(
         }
     };
 
-    if let Some(cwd) = opts.cwd.as_ref() {
-        cmd.current_dir(cwd);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env_clear()
-        .envs(spawn_env.as_ref());
+    let configure = |cmd: &mut Command| {
+        if let Some(cwd) = opts.cwd.as_ref() {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear()
+            .envs(spawn_env.as_ref());
 
-    #[cfg(unix)]
-    if detached {
-        cmd.process_group(0);
-    }
+        #[cfg(unix)]
+        if detached {
+            cmd.process_group(0);
+        }
 
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+    };
+    configure(&mut cmd);
 
-    let mut child = match cmd.spawn() {
+    let spawned = match cmd.spawn() {
+        // `execvp` tries later `PATH` entries when a program cannot start, and runs a script
+        // without `#!` with `sh`. Only the program name, as before, gets that behavior.
+        Err(err) if looked_up && environment::execvp_would_go_on(&err) => {
+            let mut by_name = Command::new(command_or_bin);
+            by_name.args(args);
+            configure(&mut by_name);
+            by_name.spawn()
+        }
+        spawned => spawned,
+    };
+    let mut child = match spawned {
         Ok(c) => c,
         Err(err) => {
             return ExecResult {

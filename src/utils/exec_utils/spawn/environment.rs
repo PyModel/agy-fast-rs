@@ -285,13 +285,13 @@ pub(crate) fn is_executable_file_sync(path: &Path) -> bool {
     }
 }
 
-/// A command for `program` that does not fork this process.
+/// A command for `program` that does not fork this process, and whether `program` was looked up.
 ///
 /// With a replaced environment, `std` can use `posix_spawn` only for a program path. For a bare
 /// name it forks, and a fork costs more the more memory this process holds. So look the name up
 /// here, the way `execvp` does. A relative `PATH` entry depends on the directory of the child and
 /// ends the lookup.
-pub(super) fn program_command(program: &str, env: &HashMap<String, String>) -> Command {
+pub(super) fn program_command(program: &str, env: &HashMap<String, String>) -> (Command, bool) {
     #[cfg(unix)]
     if !program.contains('/')
         && let Some(dirs) = env.get("PATH")
@@ -304,11 +304,17 @@ pub(super) fn program_command(program: &str, env: &HashMap<String, String>) -> C
     {
         let mut command = Command::new(path);
         command.arg0(program);
-        return command;
+        return (command, true);
     }
     #[cfg(not(unix))]
     let _ = env;
-    Command::new(program)
+    (Command::new(program), false)
+}
+
+/// Whether `execvp` would not stop at a found program that failed to start with `err`.
+pub(super) fn execvp_would_go_on(err: &std::io::Error) -> bool {
+    const ENOEXEC: i32 = 8;
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(ENOEXEC)
 }
 
 /// Searches a `PATH`-formatted string for an executable binary.

@@ -351,3 +351,46 @@ async fn d14_a_program_found_in_path_starts_as_fast_as_an_absolute_one() -> Test
     );
     Ok(())
 }
+
+/// `execvp` goes on to the next `PATH` entry when a found program cannot start, and runs a script
+/// without `#!` with `sh`. The lookup that avoids the fork must not change which program runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn d14_a_program_that_cannot_start_falls_through_like_execvp() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let script = |dir: &str, body: &str| -> std::io::Result<()> {
+        let dir = tmp.path().join(dir);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("agy-probe-tool");
+        fs::write(&path, body)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+    };
+    script("broken", "#!/nonexistent/interpreter\necho broken\n")?;
+    script("working", "#!/bin/sh\necho working\n")?;
+    script("plain", "echo plain\n")?;
+    let run = |dirs: &[&str]| {
+        let path: Vec<String> = dirs
+            .iter()
+            .map(|dir| tmp.path().join(dir).to_string_lossy().into_owned())
+            .chain(["/usr/bin".to_owned(), "/bin".to_owned()])
+            .collect();
+        let opts = ExecOptions {
+            env: Some(HashMap::from([("PATH".to_owned(), path.join(":"))])),
+            ..ExecOptions::default()
+        };
+        async move { exec_binary_async("agy-probe-tool", &[], &opts).await }
+    };
+
+    let fell_through = run(&["broken", "working"]).await;
+    assert_eq!(
+        (fell_through.stdout.trim(), fell_through.error.as_deref()),
+        ("working", None)
+    );
+    let plain = run(&["plain"]).await;
+    assert_eq!(
+        (plain.stdout.trim(), plain.error.as_deref()),
+        ("plain", None)
+    );
+    Ok(())
+}
