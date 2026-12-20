@@ -30,6 +30,7 @@
         </a>
         <nav class="topbar-nav" aria-label="Primary">
           <a href="#speed-model">Speedup</a>
+          <a href="#vs-typescript">vs TypeScript</a>
           <a href="#benchmarks">Benchmarks</a>
           <a href="#how-to-run" class="keep-mobile">How to run</a>
           <a href="#mcp-tools">Tools</a>
@@ -74,6 +75,7 @@
           <ul class="toc-list">
             <li><a href="#overview">Overview &amp; install</a></li>
             <li><a href="#speed-model">How fast will agy be?</a></li>
+            <li><a href="#vs-typescript">Rust vs TypeScript</a></li>
             <li><a href="#benchmarks">Release benchmarks</a></li>
             <li><a href="#budgets">Token &amp; rule budgets</a></li>
           </ul>
@@ -196,6 +198,74 @@
               <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>Batched with agy-fast-rs</span>
             </div>
             <p class="code-note" style="margin: 12px -18px -18px; border-radius: 0 0 10px 10px" id="model-methodology"></p>
+          </div>
+        </section>
+
+        <section class="doc-section" id="vs-typescript">
+          <h2>Rust (<code>agy-fast-rs</code>) vs TypeScript (<code>INK-Q/agy-fast</code>)</h2>
+          <p class="section-desc" id="vs-ts-desc">
+            Interleaved head-to-head comparison against the upstream TypeScript / Node.js server on the same host, measuring startup, polyglot search, skeleton outlines, peak RAM, and per-turn prompt token overhead.
+          </p>
+
+          <div class="facts-strip" style="margin-top: 0; margin-bottom: 18px" aria-label="Headline gains over TypeScript agy-fast">
+            <div class="fact-cell">
+              <div class="fact-value" id="vs-ts-search4">—</div>
+              <div class="fact-label">4-query batch_search speedup</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value" id="vs-ts-outline6">—</div>
+              <div class="fact-label">6-file Rust skeleton speedup</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value" id="vs-ts-ram">—</div>
+              <div class="fact-label" id="vs-ts-ram-label">Lower peak memory (RSS)</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value" id="vs-ts-tokens">—</div>
+              <div class="fact-label">Per-turn tokens saved (compact+min)</div>
+            </div>
+          </div>
+
+          <div class="workbench-panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Head-to-head execution latency: TypeScript vs Rust (ms, lower is better)</h3>
+              <span class="panel-meta" id="vs-ts-samples-meta">interleaved p50</span>
+            </div>
+            <div class="chart-host" id="chart-vs-ts-latency" aria-label="Head-to-head latency and memory chart comparing TypeScript agy-fast to agy-fast-rs"></div>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>TypeScript (Node.js)</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>agy-fast-rs (Pure Rust)</span>
+            </div>
+          </div>
+
+          <div class="workbench-panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Per-turn prompt token overhead: rules + MCP schema</h3>
+              <span class="panel-meta">Exact bytes &amp; est. tokens (ceil(bytes / 4))</span>
+            </div>
+            <div class="chart-host" id="chart-vs-ts-tokens" aria-label="Per-turn prompt token overhead comparing TypeScript agy-fast to agy-fast-rs profiles"></div>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>TypeScript v0.4.0 baseline</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>agy-fast-rs profile</span>
+            </div>
+          </div>
+
+          <div class="table-wrap" style="margin-bottom: 16px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Workload / Metric</th>
+                  <th>TypeScript (Node.js)</th>
+                  <th>agy-fast-rs (Rust)</th>
+                  <th>Improvement</th>
+                </tr>
+              </thead>
+              <tbody id="vs-ts-table-body"></tbody>
+            </table>
+          </div>
+
+          <div class="env-strip" id="vs-ts-env-strip" aria-label="TypeScript comparison reference metadata">
+            Loading TypeScript comparison metadata…
           </div>
         </section>
 
@@ -385,7 +455,7 @@ agy-fast swarm-brief</code></pre>
                 <tr>
                   <td><code>--rules-profile</code></td>
                   <td><code>default</code> | <code>compact</code></td>
-                  <td>Switch always-on <code>rules/AGENTS.md</code> between full (~2.0k tok) and compact (~645 tok)</td>
+                  <td>Switch always-on <code>rules/AGENTS.md</code> between default (~989 tok) and compact (~683 tok)</td>
                 </tr>
                 <tr>
                   <td><code>GEMINI_HOME</code></td>
@@ -414,8 +484,9 @@ agy-fast swarm-brief</code></pre>
           </p>
           <div class="code-panel">
             <div class="code-wrap">
-              <pre><code id="repro-code"># 1. Rebuild release binary and regenerate site/data/benchmarks.json
-./evals/measure_docs_benchmarks.sh
+              <pre><code id="repro-code"># 1. Rebuild release binary and regenerate site/data/benchmarks.json (add --ink for TS comparison)
+./evals/measure_docs_benchmarks.sh --ink /path/to/INK-Q/agy-fast --samples 41
+python3 scripts/generate_benchmark_charts.py
 
 # 2. Run deterministic Pillars 1-3 evals + strict agy plugin validate
 ./evals/run_evals.sh

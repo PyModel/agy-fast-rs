@@ -525,6 +525,294 @@
     sliderOverhead.addEventListener("input", renderSpeedup);
     renderSpeedup();
 
+    // 1b. Rust vs TypeScript (INK-Q/agy-fast) comparison section
+    const vsSection = document.getElementById("vs-typescript");
+    const vs = data.vsTypescript;
+    if (vsSection && vs) {
+      const poly = vs.latency.polyglot;
+      const hook = vs.latency.sessionStart;
+      const out6 = vs.latency.outline6RustFiles;
+      const rss = vs.memoryRssMb;
+      const po = vs.promptOverheadPerTurn;
+
+      setText("vs-ts-search4", `${poly.search4.p50Speedup.ink.toFixed(1)}x`);
+      setText("vs-ts-outline6", `${out6.p50Speedup.toFixed(1)}x`);
+      setText("vs-ts-ram", `-${rss.savedPct}%`);
+      setText("vs-ts-ram-label", `Peak RSS (${rss.ts} -> ${rss.rust} MB)`);
+      setText("vs-ts-tokens", `-${po.combined.rustCompactMinimal.savedPct}%`);
+      setText(
+        "vs-ts-samples-meta",
+        `${vs.samples} interleaved samples · ${vs.reference.runtime}`
+      );
+
+      const vsEnvStrip = document.getElementById("vs-ts-env-strip");
+      if (vsEnvStrip) {
+        vsEnvStrip.textContent = [
+          `Reference: ${vs.reference.name} v${vs.reference.version} (${vs.reference.gitSha})`,
+          `Runtime: ${vs.reference.runtime}`,
+          `Candidate: agy-fast-rs v${data.project.version} (${data.project.gitSha})`,
+          `Samples: ${vs.samples} interleaved`,
+        ].join("  |  ");
+      }
+
+      const vsLatRows = [
+        {
+          label: "SessionStart hook",
+          sublabel: `${hook.p50Speedup.toFixed(2)}x faster`,
+          a: hook.ts.p50Ms,
+          b: hook.rust.p50Ms,
+          labelA: `${hook.ts.p50Ms} ms`,
+          labelB: `${hook.rust.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Warm batch_search (4 queries)",
+          sublabel: `${poly.search4.p50Speedup.ink.toFixed(1)}x faster · 2,000 files`,
+          a: poly.search4.ink.p50Ms,
+          b: poly.search4.candidate.p50Ms,
+          labelA: `${poly.search4.ink.p50Ms} ms`,
+          labelB: `${poly.search4.candidate.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "MCP cold start (initialize)",
+          sublabel: `${poly.initialize.p50Speedup.ink.toFixed(2)}x faster`,
+          a: poly.initialize.ink.p50Ms,
+          b: poly.initialize.candidate.p50Ms,
+          labelA: `${poly.initialize.ink.p50Ms} ms`,
+          labelB: `${poly.initialize.candidate.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Cold firstSearch (1 query)",
+          sublabel: `${poly.firstSearch.p50Speedup.ink.toFixed(2)}x faster · 2,000 files`,
+          a: poly.firstSearch.ink.p50Ms,
+          b: poly.firstSearch.candidate.p50Ms,
+          labelA: `${poly.firstSearch.ink.p50Ms} ms`,
+          labelB: `${poly.firstSearch.candidate.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Warm batch_search (1 query)",
+          sublabel: `${poly.search1.p50Speedup.ink.toFixed(1)}x faster · 2,000 files`,
+          a: poly.search1.ink.p50Ms,
+          b: poly.search1.candidate.p50Ms,
+          labelA: `${poly.search1.ink.p50Ms} ms`,
+          labelB: `${poly.search1.candidate.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Warm quick_outline (6 Rust files)",
+          sublabel: `${out6.p50Speedup.toFixed(1)}x faster · skeleton mode`,
+          a: out6.ts.p50Ms,
+          b: out6.rust.p50Ms,
+          labelA: `${out6.ts.p50Ms} ms`,
+          labelB: `${out6.rust.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "run_checks (2 echo cmds)",
+          sublabel: `${poly.checks.p50Speedup.ink.toFixed(2)}x faster`,
+          a: poly.checks.ink.p50Ms,
+          b: poly.checks.candidate.p50Ms,
+          labelA: `${poly.checks.ink.p50Ms} ms`,
+          labelB: `${poly.checks.candidate.p50Ms} ms`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+      ];
+      renderPairedBarChart(
+        document.getElementById("chart-vs-ts-latency"),
+        vsLatRows,
+        {
+          width: 780,
+          labelWidth: 255,
+          rightPad: 112,
+          rowHeight: 48,
+          ariaLabel: "Head-to-head latency in milliseconds comparing TypeScript agy-fast to agy-fast-rs",
+        }
+      );
+
+      const roTok =
+        po.rules.rustCompact.estTokens + po.schema.rustReadonlyProfile.estTokens;
+      const roSavedPct = (
+        (1 - roTok / po.combined.tsDefault.estTokens) *
+        100
+      ).toFixed(1);
+      const vsTokRows = [
+        {
+          label: "rules/AGENTS.md (default)",
+          sublabel: `-${po.rules.rustDefault.savedPct}% vs TS (${po.rules.rustDefault.reductionRatio}x smaller)`,
+          a: po.rules.ts.estTokens,
+          b: po.rules.rustDefault.estTokens,
+          labelA: `${po.rules.ts.estTokens.toLocaleString()} tok`,
+          labelB: `${po.rules.rustDefault.estTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "rules/AGENTS.md (compact)",
+          sublabel: `-${po.rules.rustCompact.savedPct}% vs TS (${po.rules.rustCompact.reductionRatio}x smaller)`,
+          a: po.rules.ts.estTokens,
+          b: po.rules.rustCompact.estTokens,
+          labelA: `${po.rules.ts.estTokens.toLocaleString()} tok`,
+          labelB: `${po.rules.rustCompact.estTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Per-turn combined (default)",
+          sublabel: `-${po.combined.rustDefault.savedPct}% (-${(po.combined.rustDefault.savedTokens40Turns / 1000).toFixed(1)}k / 40 turns)`,
+          a: po.combined.tsDefault.estTokens,
+          b: po.combined.rustDefault.estTokens,
+          labelA: `${po.combined.tsDefault.estTokens.toLocaleString()} tok`,
+          labelB: `${po.combined.rustDefault.estTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Per-turn (compact + minimal)",
+          sublabel: `-${po.combined.rustCompactMinimal.savedPct}% (-${(po.combined.rustCompactMinimal.savedTokens40Turns / 1000).toFixed(1)}k / 40 turns)`,
+          a: po.combined.tsDefault.estTokens,
+          b: po.combined.rustCompactMinimal.estTokens,
+          labelA: `${po.combined.tsDefault.estTokens.toLocaleString()} tok`,
+          labelB: `${po.combined.rustCompactMinimal.estTokens.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+        {
+          label: "Per-turn (compact + readonly)",
+          sublabel: `-${roSavedPct}% (-${(((po.combined.tsDefault.estTokens - roTok) * 40) / 1000).toFixed(1)}k / 40 turns)`,
+          a: po.combined.tsDefault.estTokens,
+          b: roTok,
+          labelA: `${po.combined.tsDefault.estTokens.toLocaleString()} tok`,
+          labelB: `${roTok.toLocaleString()} tok`,
+          colorA: "var(--baseline)",
+          colorB: "var(--accent)",
+        },
+      ];
+      renderPairedBarChart(
+        document.getElementById("chart-vs-ts-tokens"),
+        vsTokRows,
+        {
+          width: 780,
+          labelWidth: 255,
+          rightPad: 112,
+          rowHeight: 48,
+          ariaLabel: "Per-turn rules and MCP schema token overhead comparing TypeScript agy-fast to agy-fast-rs",
+        }
+      );
+
+      const tbody = document.getElementById("vs-ts-table-body");
+      if (tbody) {
+        const q6 = comp.quickOutline6RustFiles;
+        const s2 = comp.readSlices2Symbols;
+        const summaryRows = [
+          [
+            "Warm batch_search (4 queries, 2,000 files)",
+            `${poly.search4.ink.p50Ms} ms`,
+            `${poly.search4.candidate.p50Ms} ms`,
+            `${poly.search4.p50Speedup.ink.toFixed(1)}x faster`,
+          ],
+          [
+            "Warm batch_search (1 query, 2,000 files)",
+            `${poly.search1.ink.p50Ms} ms`,
+            `${poly.search1.candidate.p50Ms} ms`,
+            `${poly.search1.p50Speedup.ink.toFixed(1)}x faster`,
+          ],
+          [
+            "Warm quick_outline (6 Rust files, skeleton)",
+            `${out6.ts.p50Ms} ms`,
+            `${out6.rust.p50Ms} ms`,
+            `${out6.p50Speedup.toFixed(1)}x faster`,
+          ],
+          [
+            "MCP cold start (initialize)",
+            `${poly.initialize.ink.p50Ms} ms`,
+            `${poly.initialize.candidate.p50Ms} ms`,
+            `${poly.initialize.p50Speedup.ink.toFixed(2)}x faster`,
+          ],
+          [
+            "SessionStart hook (session-start)",
+            `${hook.ts.p50Ms} ms`,
+            `${hook.rust.p50Ms} ms`,
+            `${hook.p50Speedup.toFixed(2)}x faster`,
+          ],
+          [
+            "Cold firstSearch (2,000 files)",
+            `${poly.firstSearch.ink.p50Ms} ms`,
+            `${poly.firstSearch.candidate.p50Ms} ms`,
+            `${poly.firstSearch.p50Speedup.ink.toFixed(2)}x faster`,
+          ],
+          [
+            "read_slices (line range) / apply_edits (dryRun)",
+            `${poly.slice.ink.p50Ms} ms / ${poly.editPreview.ink.p50Ms} ms`,
+            `${poly.slice.candidate.p50Ms} ms / ${poly.editPreview.candidate.p50Ms} ms`,
+            `${poly.slice.p50Speedup.ink.toFixed(2)}x / ${poly.editPreview.p50Speedup.ink.toFixed(2)}x faster`,
+          ],
+          [
+            "Peak process memory (RSS)",
+            `${rss.ts} MB`,
+            `${rss.rust} MB`,
+            `${rss.reductionRatio.toFixed(2)}x less RAM (-${rss.savedPct}%)`,
+          ],
+          [
+            "Always-on rules/AGENTS.md (default / compact)",
+            `${po.rules.ts.estTokens.toLocaleString()} tok`,
+            `${po.rules.rustDefault.estTokens.toLocaleString()} / ${po.rules.rustCompact.estTokens.toLocaleString()} tok`,
+            `-${po.rules.rustDefault.savedPct}% / -${po.rules.rustCompact.savedPct}%`,
+          ],
+          [
+            "Combined per-turn prompt (rules + schema)",
+            `${po.combined.tsDefault.estTokens.toLocaleString()} tok`,
+            `${po.combined.rustDefault.estTokens.toLocaleString()} / ${po.combined.rustCompactMinimal.estTokens.toLocaleString()} tok`,
+            `-${po.combined.rustDefault.savedPct}% / -${po.combined.rustCompactMinimal.savedPct}%`,
+          ],
+          [
+            "Context saved vs raw reads (quick_outline 6 files)",
+            `${q6.rawEstTokens.toLocaleString()} tok raw`,
+            `${q6.batchedEstTokens.toLocaleString()} tok skeleton`,
+            `${q6.reductionRatio.toFixed(1)}x fewer (-${q6.tokensSavedPct}%)`,
+          ],
+          [
+            "Context saved vs raw reads (read_slices 2 symbols)",
+            `${s2.rawEstTokens.toLocaleString()} tok raw`,
+            `${s2.batchedEstTokens.toLocaleString()} tok slices`,
+            `${s2.reductionRatio.toFixed(1)}x fewer (-${s2.tokensSavedPct}%)`,
+          ],
+        ];
+        tbody.replaceChildren();
+        for (const [metric, tsVal, rsVal, gain] of summaryRows) {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          td1.textContent = metric;
+          const td2 = document.createElement("td");
+          const c2 = document.createElement("code");
+          c2.textContent = tsVal;
+          td2.appendChild(c2);
+          const td3 = document.createElement("td");
+          const c3 = document.createElement("code");
+          c3.textContent = rsVal;
+          td3.appendChild(c3);
+          const td4 = document.createElement("td");
+          const pill = document.createElement("span");
+          pill.className = "status-pill";
+          pill.textContent = gain;
+          td4.appendChild(pill);
+          tr.append(td1, td2, td3, td4);
+          tbody.appendChild(tr);
+        }
+      }
+    } else if (vsSection) {
+      vsSection.hidden = true;
+    }
+
     // 2. Release binary local execution latency chart
     const latencyRows = [
       {

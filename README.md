@@ -16,6 +16,50 @@ A single-binary, pure-Rust MCP server, CLI accelerator, and self-contained Antig
 
 Batching multiple searches, edits, outlines, slices, and verification checks into one call reduces round-trip tool latency with zero Node.js or OpenSSL runtime dependencies.
 
+## Benchmarks: Rust (`agy-fast-rs`) vs TypeScript (`agy-fast`)
+
+Head-to-head release benchmarks against upstream [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) v0.4.0 (`572a694ec766`, Node.js v24.22.2) using 41 interleaved round-robin samples on Apple M5 Max (`Darwin arm64`) — see the [interactive benchmark portal](https://pymodel.github.io/agy-fast-rs/#vs-typescript) and raw [site/data/benchmarks.json](site/data/benchmarks.json).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-speed-vs-ts-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-speed-vs-ts-light.svg" />
+    <img alt="Speed and peak memory benchmark comparing agy-fast-rs (Rust) to INK-Q/agy-fast (TypeScript/Node.js)" src="assets/bench-speed-vs-ts-dark.svg" width="100%" />
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-tokens-vs-ts-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-tokens-vs-ts-light.svg" />
+    <img alt="Token savings and per-turn prompt overhead comparing agy-fast-rs to INK-Q/agy-fast TypeScript and raw file reads" src="assets/bench-tokens-vs-ts-dark.svg" width="100%" />
+  </picture>
+</p>
+
+### Measured Summary (p50 & Exact Token Counts)
+
+| Workload / Metric | TypeScript `v0.4.0` (Node.js) | Rust `v0.6.0` (`agy-fast-rs`) | Improvement |
+| :--- | ---: | ---: | ---: |
+| Warm `batch_search` (4 queries, 2,000 files) | `61.99 ms` | `2.99 ms` | **20.7x faster** |
+| Warm `batch_search` (1 query, 2,000 files) | `26.70 ms` | `2.54 ms` | **10.5x faster** |
+| Warm `quick_outline` (6 Rust files, skeleton) | `6.73 ms` | `0.68 ms` | **9.9x faster** |
+| MCP cold start (`initialize`, fresh process) | `45.18 ms` | `4.75 ms` | **9.5x faster** |
+| `SessionStart` hook (`session-start`) | `63.62 ms` | `22.34 ms` | **2.85x faster** |
+| Cold `firstSearch` (2,000 files, fresh process) | `35.69 ms` | `21.90 ms` | **1.63x faster** |
+| `read_slices` (line range) / `apply_edits` (`dryRun`) | `0.68 ms` / `0.65 ms` | `0.43 ms` / `0.44 ms` | **1.57x / 1.47x faster** |
+| Peak process memory (RSS) | `58.69 MB` | `15.31 MB` | **3.83x less RAM (-73.9%)** |
+| Always-on `rules/AGENTS.md` (default / compact) | `2,020 tok` (`8,078 B`) | `989 tok` / `683 tok` | **-51.1% / -66.2% tokens** |
+| Combined per-turn prompt (`rules + MCP schema`) | `3,373 tok/turn` | `2,380` (default) / `1,647` (compact+min) | **-29.4% / -51.2% (-69.0k / 40 turns)** |
+| Context saved vs raw file reads (`quick_outline` 6 files) | `48,322 tok` raw | `2,107 tok` skeleton | **22.9x fewer tokens (-95.6%)** |
+| Context saved vs raw file reads (`read_slices` 2 symbols) | `16,943 tok` raw | `2,107 tok` slices | **8.0x fewer tokens (-87.6%)** |
+
+Reproduce both the JSON dataset and SVG charts locally:
+
+```sh
+./evals/measure_docs_benchmarks.sh --ink /path/to/INK-Q/agy-fast --samples 41
+python3 scripts/generate_benchmark_charts.py
+```
+
 ## One-Command Auto-Install (Antigravity App, IDE, and `agy` CLI)
 
 ### macOS & Linux
