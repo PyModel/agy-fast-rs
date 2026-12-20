@@ -20,12 +20,12 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D5` `benchmark suggest` advises `--spill on` when spill is on by default.
 - [ ] `D6` `batch_search` never records `concurrency_saved_us`.
 - [ ] `D7` File-index and trigram caches expire after 5 s, so live calls that are minutes apart always miss.
-- [ ] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
+- [x] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
 
 ## Targets
 
 - [ ] `session_start` p95 <=12 ms with 0 clamped, or the proven floor.
-- [ ] `benchmark analyze --local --days 2` <=850 ms with identical output.
+- [x] `benchmark analyze --local --days 2` <=850 ms with identical output.
 - [ ] Warm `batch_search` p95 <=5 ms, >=70% cache hits.
 - [ ] Spill + truncation + cap friction <=5%.
 - [ ] `run_checks` full mode <=10%: compact mode must keep the stdout that callers chose `full` to see.

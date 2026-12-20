@@ -9,7 +9,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use agy_fast::phase2::benchmark::{
-    LoadedSession, analyze_transcript_sessions, parse_transcript_jsonl,
+    AnalyzeOptions, LoadedSession, analyze_paths_by_usage, analyze_transcript_sessions,
+    collect_transcript_files, filter_steps_by_time, parse_transcript_jsonl,
 };
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
@@ -476,5 +477,145 @@ fn d5_advisor_does_not_suggest_spill_when_the_default_already_enables_it() -> Te
         off.to_string().contains("--spill on"),
         "the advice must stay when spill is really off: {off}"
     );
+    Ok(())
+}
+
+fn set_mtime(path: &Path, epoch_ms: u64) -> TestResult {
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(epoch_ms))?;
+    Ok(())
+}
+
+/// Out-of-window data may be skipped for speed, but never when that changes a metric.
+#[test]
+fn d8_windowed_analysis_matches_a_full_parse() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let brain = tmp.path().join("brain");
+    let planner = |at: &str, query: &str| {
+        json!({
+            "type": "PLANNER_RESPONSE", "created_at": at, "input_tokens": 20_000, "output_tokens": 50,
+            "tool_calls": [{"id": "c", "name": "call_mcp_tool", "args": {
+                "ServerName": "agy-fast_fast", "ToolName": "batch_search",
+                "Arguments": {"queries": [{"type": "text", "pattern": query, "created_at": "2026-01-01T00:00:00Z"}]}
+            }}]
+        })
+        .to_string()
+    };
+    let generic = |at: &str, body: &str| {
+        json!({"type": "GENERIC", "tool_call_id": "c", "created_at": at, "content": body})
+            .to_string()
+    };
+    let request =
+        json!({"type": "USER_INPUT", "created_at": "2026-12-01T00:00:00Z", "content": "go"})
+            .to_string();
+    let (old, new) = ("2026-12-01T00:00:01Z", "2026-12-19T00:00:01Z");
+    let old_ms = 1_796_083_300_000;
+    let sessions: [(&str, Vec<String>, Option<u64>); 6] = [
+        // The opening request lies before the window but still makes this a main session.
+        (
+            "spans",
+            vec![
+                request.clone(),
+                planner(old, "a"),
+                generic(old, "x"),
+                planner(new, "b"),
+                generic(new, "... [truncated: y"),
+            ],
+            None,
+        ),
+        // An old file clock must not hide a step inside the window, in any order.
+        (
+            "old-clock",
+            vec![planner(new, "c"), generic(new, "ok")],
+            Some(old_ms),
+        ),
+        (
+            "out-of-order",
+            vec![planner(new, "d"), generic(old, "late")],
+            None,
+        ),
+        // A last line larger than the tail has no readable timestamp there.
+        (
+            "long-tail",
+            vec![planner(new, "e"), generic(new, &"z".repeat(200_000))],
+            Some(old_ms),
+        ),
+        (
+            "only-old",
+            vec![request, planner(old, "f"), generic(old, "x")],
+            Some(old_ms),
+        ),
+        (
+            "corrupt",
+            vec!["{broken".to_owned(), "nope".to_owned()],
+            Some(old_ms),
+        ),
+    ];
+    for (name, lines, mtime) in &sessions {
+        let logs = brain.join(name).join(".system_generated/logs");
+        fs::create_dir_all(&logs)?;
+        let file = logs.join("transcript_full.jsonl");
+        fs::write(&file, lines.join("\n"))?;
+        if let Some(ms) = mtime {
+            set_mtime(&file, *ms)?;
+        }
+    }
+
+    let since = agy_fast::phase2::benchmark::parse_time_ms(Some("2026-12-18T00:00:00Z"));
+    let mut opts = AnalyzeOptions {
+        since_ms: since,
+        ..AnalyzeOptions::default()
+    };
+    let split = analyze_paths_by_usage(&[brain.to_string_lossy().into_owned()], &mut opts)?;
+
+    let mut names: Vec<_> = sessions.iter().collect();
+    names.sort_by_key(|(name, ..)| *name);
+    let reference: Vec<LoadedSession> = names
+        .iter()
+        .map(|(_, lines, _)| {
+            filter_steps_by_time(&parse_transcript_jsonl(&lines.join("\n")), since, None)
+        })
+        .collect();
+    assert_eq!(split.overall, analyze_transcript_sessions(&reference));
+    assert_eq!(split.overall.sessions, 4);
+    assert_eq!(split.overall.agy_truncated_calls, 1);
+    assert_eq!(
+        opts.skipped_files.len(),
+        1,
+        "corruption must stay visible: {:?}",
+        opts.skipped_files
+    );
+    Ok(())
+}
+
+#[test]
+fn d8_parallel_discovery_finds_every_session_once() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let brain = fs::canonicalize(tmp.path())?.join("brain");
+    let mut expected = Vec::new();
+    for i in 0..150 {
+        let logs = brain.join(format!("s{i:03}/.system_generated/logs"));
+        fs::create_dir_all(&logs)?;
+        let name = if i % 2 == 0 {
+            "transcript_full.jsonl"
+        } else {
+            "transcript.jsonl"
+        };
+        fs::write(logs.join(name), "{}\n")?;
+        expected.push(logs.join(name).to_string_lossy().into_owned());
+    }
+    let input = [brain.to_string_lossy().into_owned()];
+    let twice = [input[0].clone(), input[0].clone()];
+    assert_eq!(collect_transcript_files(&twice, &mut Vec::new()), expected);
+
+    // A linked session aliases files that another worker also finds; each counts once.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(brain.join("s149"), brain.join("alias"))?;
+        let found = collect_transcript_files(&input, &mut Vec::new());
+        assert_eq!(found.len(), expected.len());
+    }
     Ok(())
 }

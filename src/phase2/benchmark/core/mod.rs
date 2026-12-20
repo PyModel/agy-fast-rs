@@ -9,6 +9,7 @@ mod analyze;
 mod analyze_helpers;
 mod cli_ops;
 mod cli_parse;
+mod discover;
 mod markdown;
 mod shell;
 mod transcript;
@@ -17,15 +18,17 @@ mod types;
 pub use analyze::analyze_transcript_sessions;
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
 pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
+pub use discover::collect_transcript_files;
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
 pub use transcript::{
-    analyze_paths, analyze_paths_by_usage, collect_transcript_files, load_sessions_from_files,
-    parse_transcript_jsonl, parse_transcript_jsonl_file,
+    analyze_paths, analyze_paths_by_usage, load_sessions_from_files, parse_transcript_jsonl,
+    parse_transcript_jsonl_file,
 };
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
-    LoadedSession, SessionKind, SkippedTranscriptFile, TranscriptMedia, TranscriptStep,
-    TranscriptToolCall, UsageSplitBucket, UsageSplitByKind, UsageSplitMetrics, parse_time_ms,
+    LoadedSession, SessionIdentity, SessionKind, SkippedTranscriptFile, TranscriptMedia,
+    TranscriptStep, TranscriptToolCall, UsageSplitBucket, UsageSplitByKind, UsageSplitMetrics,
+    parse_time_ms,
 };
 
 #[cfg(test)]
