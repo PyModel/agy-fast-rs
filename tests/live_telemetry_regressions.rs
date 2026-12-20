@@ -24,6 +24,17 @@ const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
 #[cfg(unix)]
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// A temporary home whose path has no symlink, as the strict cache checks require. On Windows,
+/// `canonicalize` gives a verbatim `\\?\` path, which no real home has, and the plain path has no
+/// symlink.
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
+
 /// `agy-fast-mcp` confined to a synthetic home so no test reads or writes the real one.
 fn agy(home: &Path) -> Command {
     let mut cmd = Command::new(BIN);
@@ -164,7 +175,7 @@ mod doctor_versions {
     #[test]
     fn d1_doctor_fails_when_the_configured_mcp_binary_is_older_than_the_cli() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         install_plugin(&global_plugin_dir(&home), "0.0.1", Some("0.0.1"))?;
 
         let rep = doctor(&home)?;
@@ -191,7 +202,7 @@ mod doctor_versions {
     #[test]
     fn d1_doctor_detects_a_stale_binary_behind_a_fresh_manifest() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         install_plugin(&global_plugin_dir(&home), CLI_VERSION, Some("0.0.1"))?;
         let rep = doctor(&home)?;
         assert_eq!(rep["ok"], json!(false), "{rep}");
@@ -204,7 +215,7 @@ mod doctor_versions {
     fn d1_doctor_accepts_matching_and_newer_binaries() -> TestResult {
         for (server, expect) in [(None, "in-sync"), (Some("999.0.0"), "newer-binary")] {
             let tmp = tempfile::tempdir()?;
-            let home = fs::canonicalize(tmp.path())?;
+            let home = real_home(&tmp)?;
             let manifest = server.unwrap_or(CLI_VERSION);
             install_plugin(&global_plugin_dir(&home), manifest, server)?;
             let rep = doctor(&home)?;
@@ -217,7 +228,7 @@ mod doctor_versions {
     #[test]
     fn d1_doctor_probes_copied_acp_profile_binaries() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
         let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
         install_plugin(
@@ -241,7 +252,7 @@ mod doctor_versions {
             "${PLUGIN_ROOT}/bin/agy-fast-mcp",
         ] {
             let tmp = tempfile::tempdir()?;
-            let home = fs::canonicalize(tmp.path())?;
+            let home = real_home(&tmp)?;
             install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
             let profile = home
                 .join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins/agy-fast");
@@ -263,7 +274,7 @@ mod doctor_versions {
     #[test]
     fn d1_doctor_stops_every_process_of_a_probe_that_hangs() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
         let profile =
             home.join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins/agy-fast");
@@ -295,7 +306,7 @@ mod doctor_versions {
     #[test]
     fn d1_doctor_reuses_the_global_probe_for_a_linked_acp_profile() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         let global = global_plugin_dir(&home);
         install_plugin(&global, CLI_VERSION, None)?;
         let plugins = home.join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins");
@@ -314,7 +325,7 @@ mod doctor_versions {
 #[test]
 fn d2_telemetry_summary_and_doctor_cover_every_gemini_home() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
+    let home = real_home(&tmp)?;
     fs::write(home.join("demo.rs"), "pub fn demo() {}\n")?;
     let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
     fs::create_dir_all(acp.join("config"))?;
@@ -467,7 +478,7 @@ fn seed_corrupted_home(home: &Path, with_acp: bool) -> Result<PathBuf, Box<dyn s
 fn d4_every_advisor_surface_gives_the_same_corrupted_args_command() -> TestResult {
     for with_acp in [false, true] {
         let tmp = tempfile::tempdir()?;
-        let home = fs::canonicalize(tmp.path())?;
+        let home = real_home(&tmp)?;
         let transcript = seed_corrupted_home(&home, with_acp)?;
 
         let telemetry = run_json(agy(&home).args(["telemetry", "summary", "--json"]))?;
@@ -504,7 +515,7 @@ fn d4_every_advisor_surface_gives_the_same_corrupted_args_command() -> TestResul
 #[test]
 fn d5_advisor_does_not_suggest_spill_when_the_default_already_enables_it() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
+    let home = real_home(&tmp)?;
     let transcript = home.join("transcript.jsonl");
     let raw: Vec<String> = (0..4)
         .map(|i| {
@@ -654,7 +665,7 @@ fn d8_windowed_analysis_matches_a_full_parse() -> TestResult {
 #[test]
 fn d8_parallel_discovery_finds_every_session_once() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let brain = fs::canonicalize(tmp.path())?.join("brain");
+    let brain = real_home(&tmp)?.join("brain");
     let mut expected = Vec::new();
     for i in 0..150 {
         let logs = brain.join(format!("s{i:03}/.system_generated/logs"));
@@ -687,7 +698,7 @@ fn d8_parallel_discovery_finds_every_session_once() -> TestResult {
 #[test]
 fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
+    let home = real_home(&tmp)?;
     let run = |commands: Value| -> Result<String, Box<dyn std::error::Error>> {
         let args = json!({"cwd": home, "commands": commands}).to_string();
         let out = agy(&home)
@@ -791,10 +802,12 @@ fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult 
     Ok(())
 }
 
+// The commands need a POSIX shell.
+#[cfg(unix)]
 #[test]
 fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
+    let home = real_home(&tmp)?;
     let token = format!("ghp_{}", "a1".repeat(18));
     let key = format!("AKIA{}", "B".repeat(16));
     fs::write(

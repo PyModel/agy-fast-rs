@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use agy_fast::utils::host_compat::{EditsFormatMode, read_saved_edits_format_sync};
@@ -15,6 +15,17 @@ use serde_json::json;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+
+/// A temporary home whose path has no symlink, as the strict cache checks require. On Windows,
+/// `canonicalize` gives a verbatim `\\?\` path, which no real home has, and the plain path has no
+/// symlink.
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
 
 /// `agy-fast-mcp` confined to a synthetic home so no test reads or writes the real one.
 fn agy(home: &Path) -> Command {
@@ -49,6 +60,9 @@ fn session_start(home: &Path, gemini_home: &Path, workspace: &Path) -> TestResul
         .current_dir(workspace)
         .env("GEMINI_HOME", gemini_home)
         .env_remove("AGY_FAST_SWARM_RULES")
+        // The hook writes the rules only after `git` shows them untracked, within 350 ms. The `git`
+        // that created the repository answers in time; a cold one on a CI runner may not.
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .arg("session-start")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -68,7 +82,7 @@ fn session_start(home: &Path, gemini_home: &Path, workspace: &Path) -> TestResul
 #[test]
 fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
     let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
+    let home = real_home(&tmp)?;
     let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
     fs::create_dir_all(acp.join("config"))?;
     let workspace = home.join("work");
