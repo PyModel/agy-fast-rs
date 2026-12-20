@@ -2,26 +2,94 @@ use super::{
     DirEntryInfo, GO_MOD_RE, GitignoreRule, HashMap, HashSet, IndexSet, MAKEFILE_TARGET_RE,
     MANIFEST_SKIP_SUBDIRS_LOWER, MAX_ENV_ANCHOR_CHARS, MAX_WORKSPACE_ANCHOR_BYTES, Map,
     PKG_SCOPE_RE, POM_ARTIFACT_RE, POM_PARENT_RE, PYPROJECT_PYTEST_DEP_RE, PYPROJECT_PYTEST_EQ_RE,
-    Path, RaceOutcome, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES, SNAPSHOT_MANIFEST_MAX_BYTES,
-    SubdirCache, VERIFY_SCRIPT_PRIORITY, Value, WORD_JEST_RE, WORD_MOCHA_RE, WORD_NODE_TEST_RE,
-    WORD_PYTEST_RE, WORD_VITEST_RE, is_gitignored, is_regular_workspace_file,
-    is_strictly_inside_dir, parse_gitignore_rules, parse_pnpm_workspace_packages,
+    Path, RaceOutcome, SCRIPT_PRIORITY, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES,
+    SNAPSHOT_MANIFEST_MAX_BYTES, SubdirCache, Value, WORD_JEST_RE, WORD_MOCHA_RE,
+    WORD_NODE_TEST_RE, WORD_PYTEST_RE, WORD_VITEST_RE, is_gitignored, is_regular_workspace_file,
+    is_strictly_inside_dir, join_with_count, parse_gitignore_rules, parse_pnpm_workspace_packages,
     parse_snapshot_jsonc, race_with_deadline, read_bounded_text_file, resolve_path,
     sanitize_workspace_pattern, should_skip_snapshot_entry, slice_safe_chars, utf16_len,
 };
 
 // --- Manifest, Env, Workspaces & Paths ---
 
+const MAX_PROJECT_HINTS: usize = 6;
+const MAX_MAKEFILE_TARGETS: usize = 128;
+
 #[derive(Default)]
 pub(super) struct RootManifestMeta {
     pkg_type: Option<&'static str>,
     pkg_test_runner: Option<&'static str>,
-    pkg_all_scripts: Vec<String>,
-    pkg_shown_scripts: HashSet<String>,
     pkg_workspaces: Vec<String>,
     ts_path_keys: Vec<String>,
     ts_path_total: usize,
     pyproject_has_pytest: bool,
+}
+
+/// One manifest line of the `Project:` section. `names` are its scripts or targets, best first.
+pub(super) struct ManifestHint {
+    label: String,
+    names: Vec<String>,
+}
+
+impl From<String> for ManifestHint {
+    fn from(label: String) -> Self {
+        Self {
+            label,
+            names: Vec::new(),
+        }
+    }
+}
+
+impl ManifestHint {
+    fn render(&self, max_names: usize) -> String {
+        if max_names == 0 || self.names.is_empty() {
+            self.label.clone()
+        } else {
+            format!(
+                "{}: {}",
+                self.label,
+                join_with_count(&self.names, max_names)
+            )
+        }
+    }
+}
+
+/// Renders the `Project:` line in as much detail as `budget` bytes allow.
+pub(super) fn fit_project(hints: &[ManifestHint], budget: usize) -> Option<String> {
+    if hints.is_empty() {
+        return None;
+    }
+    let detail = [8, 5, 3, 0].map(|max_names| (hints.len(), max_names));
+    let fewer = (1..hints.len()).rev().map(|max_hints| (max_hints, 0));
+    detail
+        .into_iter()
+        .chain(fewer)
+        .map(|(max_hints, max_names)| {
+            let shown: Vec<String> = hints
+                .iter()
+                .take(max_hints)
+                .map(|hint| hint.render(max_names))
+                .collect();
+            let hidden = hints.len() - shown.len();
+            let more = if hidden > 0 {
+                format!("; +{hidden}")
+            } else {
+                String::new()
+            };
+            format!("Project: {}{more}", shown.join("; "))
+        })
+        .find(|line| line.len() <= budget)
+}
+
+/// Moves the scripts that an agent runs most to the front and keeps the order of the others.
+fn prioritize_scripts(mut names: Vec<String>) -> Vec<String> {
+    names.sort_by_key(|name| {
+        SCRIPT_PRIORITY
+            .iter()
+            .position(|known| known == name)
+            .unwrap_or(SCRIPT_PRIORITY.len())
+    });
+    names
 }
 
 struct SubprojectEnvCue {
@@ -167,22 +235,6 @@ fn format_env_anchor(
         parts.push(format!("test: {}", test_runners.join(", ")));
     }
 
-    let missing_verify: Vec<&str> = if root_meta.pkg_all_scripts.is_empty() {
-        Vec::new()
-    } else {
-        let all_set: HashSet<&str> = root_meta
-            .pkg_all_scripts
-            .iter()
-            .map(String::as_str)
-            .collect();
-        VERIFY_SCRIPT_PRIORITY
-            .iter()
-            .copied()
-            .filter(|name| all_set.contains(name) && !root_meta.pkg_shown_scripts.contains(*name))
-            .take(3)
-            .collect()
-    };
-
     let mut sub_parts: Vec<String> = Vec::new();
     if managers.is_empty() || test_runners.is_empty() {
         for cue in sub_cues {
@@ -212,7 +264,7 @@ fn format_env_anchor(
         }
     }
 
-    if parts.is_empty() && missing_verify.is_empty() && sub_parts.is_empty() {
+    if parts.is_empty() && sub_parts.is_empty() {
         return None;
     }
 
@@ -239,18 +291,6 @@ fn format_env_anchor(
     for sp in &sub_parts {
         let _ = try_append(sp);
     }
-    if !missing_verify.is_empty() {
-        for take in (1..=missing_verify.len()).rev() {
-            let seg = format!(
-                "scripts: {}",
-                missing_verify.get(..take).unwrap_or(&[]).join(", ")
-            );
-            if try_append(&seg) {
-                break;
-            }
-        }
-    }
-
     if count > 0 {
         Some(slice_safe_chars(&line, MAX_ENV_ANCHOR_CHARS).to_owned())
     } else {
@@ -319,7 +359,7 @@ pub(super) async fn detect_manifests_in_dir(
     prefix: &str,
     known_files: Option<&HashSet<String>>,
     deadline: tokio::time::Instant,
-) -> (Vec<String>, RootManifestMeta) {
+) -> (Vec<ManifestHint>, RootManifestMeta) {
     let mut hints = Vec::new();
     let mut meta = RootManifestMeta::default();
     let mut pkg_json_ws: Vec<String> = Vec::new();
@@ -346,25 +386,21 @@ pub(super) async fn detect_manifests_in_dir(
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
-        let shown: Vec<String> = all_scripts.iter().take(12).cloned().collect();
         let label = if pkg_name.is_empty() {
             format!("{prefix}package.json")
         } else {
             format!("{prefix}package.json ({pkg_name})")
         };
-        if shown.is_empty() {
-            hints.push(label);
-        } else {
-            hints.push(format!("{label} scripts: {}", shown.join(", ")));
-        }
+        hints.push(ManifestHint {
+            label,
+            names: prioritize_scripts(all_scripts),
+        });
         match pkg.get("type").and_then(Value::as_str) {
             Some("module") => meta.pkg_type = Some("ESM"),
             Some("commonjs") => meta.pkg_type = Some("CJS"),
             _ => {}
         }
         meta.pkg_test_runner = detect_pkg_test_runner(&pkg);
-        meta.pkg_shown_scripts = shown.into_iter().collect();
-        meta.pkg_all_scripts = all_scripts;
         if prefix.is_empty()
             && let Some(ws) = pkg.get("workspaces")
         {
@@ -409,17 +445,16 @@ pub(super) async fn detect_manifests_in_dir(
                         let t = name_m.as_str();
                         if !t.starts_with('.') && !targets.iter().any(|x| x == t) {
                             targets.push(t.to_owned());
-                            if targets.len() >= 10 {
+                            if targets.len() >= MAX_MAKEFILE_TARGETS {
                                 break;
                             }
                         }
                     }
                 }
-                if targets.is_empty() {
-                    hints.push(name.to_owned());
-                } else {
-                    hints.push(format!("{name} targets: {}", targets.join(", ")));
-                }
+                hints.push(ManifestHint {
+                    label: name.to_owned(),
+                    names: prioritize_scripts(targets),
+                });
                 break;
             }
         }
@@ -444,9 +479,9 @@ pub(super) async fn detect_manifests_in_dir(
             .and_then(|r| r.captures(&stripped))
             .and_then(|c| c.get(1))
         {
-            hints.push(format!("{prefix}pom.xml ({}, maven)", m.as_str()));
+            hints.push(format!("{prefix}pom.xml ({}, maven)", m.as_str()).into());
         } else {
-            hints.push(format!("{prefix}pom.xml (maven)"));
+            hints.push(format!("{prefix}pom.xml (maven)").into());
         }
     }
 
@@ -454,7 +489,7 @@ pub(super) async fn detect_manifests_in_dir(
         if has_file(name)
             && is_regular_workspace_file(workspace_canon, &dir_path.join(name), deadline).await
         {
-            hints.push(format!("{prefix}{name} (gradle)"));
+            hints.push(format!("{prefix}{name} (gradle)").into());
             break;
         }
     }
@@ -483,9 +518,9 @@ pub(super) async fn detect_manifests_in_dir(
             meta.pyproject_has_pytest = true;
         }
         if tools.is_empty() {
-            hints.push(format!("{prefix}pyproject.toml"));
+            hints.push(format!("{prefix}pyproject.toml").into());
         } else {
-            hints.push(format!("{prefix}pyproject.toml ({})", tools.join(", ")));
+            hints.push(format!("{prefix}pyproject.toml ({})", tools.join(", ")).into());
         }
     }
 
@@ -505,7 +540,7 @@ pub(super) async fn detect_manifests_in_dir(
             (Some(name), false) => format!("{prefix}Cargo.toml ({name})"),
             (None, false) => format!("{prefix}Cargo.toml"),
         };
-        hints.push(hint);
+        hints.push(hint.into());
     }
 
     if prefix.is_empty() {
@@ -525,7 +560,7 @@ pub(super) async fn detect_manifests_in_dir(
             "Justfile",
         ] {
             if has_file(name) {
-                hints.push(format!("{prefix}{name}"));
+                hints.push(format!("{prefix}{name}").into());
             }
         }
         if known_files.is_some_and(|s| {
@@ -535,10 +570,10 @@ pub(super) async fn detect_manifests_in_dir(
                     || n.starts_with("jest.config.")
             })
         }) {
-            hints.push(format!("{prefix}test-runner config"));
+            hints.push(format!("{prefix}test-runner config").into());
         }
         if dir_path.join(".venv").is_dir() {
-            hints.push(format!("{prefix}.venv"));
+            hints.push(format!("{prefix}.venv").into());
         }
     }
 
@@ -556,9 +591,9 @@ pub(super) async fn detect_manifests_in_dir(
             .and_then(|r| r.captures(&raw))
             .and_then(|c| c.get(1))
         {
-            hints.push(format!("{prefix}go.mod ({})", m.as_str()));
+            hints.push(format!("{prefix}go.mod ({})", m.as_str()).into());
         } else {
-            hints.push(format!("{prefix}go.mod"));
+            hints.push(format!("{prefix}go.mod").into());
         }
     }
 
@@ -830,12 +865,12 @@ async fn format_workspaces_and_paths_summary(
 pub(super) async fn get_project_and_env_summary(
     workspace_dir: &Path,
     top_res: &RaceOutcome<Vec<DirEntryInfo>>,
-    root_manifest: Option<(Vec<String>, RootManifestMeta)>,
+    root_manifest: Option<(Vec<ManifestHint>, RootManifestMeta)>,
     is_home_root: bool,
     deadline: tokio::time::Instant,
     cache: &SubdirCache,
     root_ignore_rules: &[GitignoreRule],
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> (Vec<ManifestHint>, Option<String>, Option<String>) {
     let root_known_files: Option<HashSet<String>> = match top_res {
         RaceOutcome::Ok(entries) => Some(
             entries
@@ -848,8 +883,8 @@ pub(super) async fn get_project_and_env_summary(
     };
 
     let (mut root_hints, root_meta) = root_manifest.unwrap_or_default();
-    root_hints.sort();
-    let mut sub_hints: Vec<String> = Vec::new();
+    root_hints.sort_by(|a, b| a.label.cmp(&b.label));
+    let mut sub_hints: Vec<ManifestHint> = Vec::new();
     let mut sub_cues: Vec<SubprojectEnvCue> = Vec::new();
 
     if !is_home_root
@@ -925,20 +960,18 @@ pub(super) async fn get_project_and_env_summary(
         }
     }
 
-    sub_hints.sort();
+    sub_hints.sort_by(|a, b| a.label.cmp(&b.label));
     sub_cues.sort_by(|a, b| {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
-    let all_hints: Vec<String> = root_hints.into_iter().chain(sub_hints).take(6).collect();
-    let project_summary = if all_hints.is_empty() {
-        None
-    } else {
-        let lines: Vec<String> = all_hints.iter().map(|h| format!("  - {h}")).collect();
-        Some(format!("Project:\n{}", lines.join("\n")))
-    };
+    let project_hints: Vec<ManifestHint> = root_hints
+        .into_iter()
+        .chain(sub_hints)
+        .take(MAX_PROJECT_HINTS)
+        .collect();
     let env_summary = if is_home_root {
         None
     } else {
@@ -949,5 +982,5 @@ pub(super) async fn get_project_and_env_summary(
     } else {
         format_workspaces_and_paths_summary(workspace_dir, &root_meta, cache, deadline).await
     };
-    (project_summary, env_summary, ws_summary)
+    (project_hints, env_summary, ws_summary)
 }

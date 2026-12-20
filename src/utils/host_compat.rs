@@ -752,7 +752,7 @@ pub fn format_session_start_compat_notice(compat: &ResolvedHostCompat) -> Option
     let mut notes = Vec::new();
     if compat.edits_format == ResolvedEditsFormat::String {
         notes.push(
-            "apply_edits.edits (lazy call_mcp_tool mode): pass as JSON array string (not native array) to avoid call_mcp_tool [] drops.",
+            "pass apply_edits.edits as a JSON array string, because call_mcp_tool drops native arrays.",
         );
     }
     if compat
@@ -760,16 +760,14 @@ pub fn format_session_start_compat_notice(compat: &ResolvedHostCompat) -> Option
         .iter()
         .any(|id| id == "agy-cli-1.6-mcp-tools-disabled")
     {
-        notes.push(
-            "if MCP tools are not enabled in this CLI session, use `agy-fast-mcp --cli` (search/outline/slice/edit/check) instead of retrying disabled MCP calls.",
-        );
+        notes.push("if MCP tools are not enabled, use `agy-fast-mcp --cli` and do not retry them.");
     }
     if notes.is_empty() {
         return None;
     }
     let host_label = format_host_label(&compat.identity);
     Some(format!(
-        "[agy-fast compat] host={host_label} | {}",
+        "[agy-fast compat] {host_label}: {}",
         notes.join(" ")
     ))
 }

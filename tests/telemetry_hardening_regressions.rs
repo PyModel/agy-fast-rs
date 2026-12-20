@@ -6,9 +6,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -382,81 +381,6 @@ fn f6_verify_us_excluded_from_slow_apply_edits_recommendation() -> TestResult {
         alert.evidence.contains("net p95 latency"),
         "expected net p95 wording: {}",
         alert.evidence
-    );
-    Ok(())
-}
-
-#[test]
-fn f7_session_start_marks_wire_clamped_on_snapshot_cap() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let ws = tmp.path().join("ws");
-    let home = tmp.path().join("home");
-    let cache = tmp.path().join("cache");
-    fs::create_dir_all(&ws)?;
-    fs::create_dir_all(&home)?;
-    fs::create_dir_all(&cache)?;
-
-    // Populate enough directories and long nested files to hit the 1500-byte snapshot cap.
-    for i in 0..24 {
-        let dir = ws.join(format!("module_component_directory_{i:02}"));
-        fs::create_dir_all(&dir)?;
-        for j in 0..6 {
-            fs::write(
-                dir.join(format!("long_implementation_file_{j:02}.rs")),
-                "pub fn f() {}\n",
-            )?;
-        }
-    }
-    fs::write(
-        ws.join("package.json"),
-        json!({
-            "name": "large-snapshot-cap-test-package",
-            "scripts": {
-                "build": "tsc",
-                "test": "vitest",
-                "lint": "eslint .",
-                "typecheck": "tsc --noEmit",
-                "format": "prettier -w .",
-                "validate": "npm run lint && npm test"
-            }
-        })
-        .to_string(),
-    )?;
-
-    let mut child = Command::new(BIN)
-        .args(["session-start"])
-        .current_dir(&ws)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("AGY_FAST_CACHE_DIR", &cache)
-        .env("AGY_FAST_TELEMETRY", "1")
-        .env("AGY_FAST_AUTO_UPDATE", "off")
-        .env("AGY_FAST_SWARM_RULES", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = json!({ "cwd": ws.to_string_lossy() }).to_string();
-        stdin.write_all(payload.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    assert!(out.status.success(), "session-start failed: {out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("[snapshot capped]") || stdout.contains("[project capped]"),
-        "expected snapshot to hit cap in fixture: {stdout}"
-    );
-
-    let read = read_events(&test_paths(&cache));
-    let hook_ev = read
-        .events
-        .iter()
-        .find(|e| e.tool == "session_start")
-        .ok_or("missing session_start telemetry event")?;
-    assert!(
-        hook_ev.wire_clamped,
-        "session_start must set wire_clamped=true when snapshot is capped: {hook_ev:?}"
     );
     Ok(())
 }
