@@ -14,6 +14,7 @@ use super::super::{
     native_binary_path,
 };
 use super::trust::{is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow};
+use crate::utils::exec_utils::find_binary_in_path_sync;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VersionStatus {
@@ -73,19 +74,37 @@ pub(super) fn versions_json(
     })
 }
 
-/// Configured executable and arguments of a copied profile, when they are safe to run.
-fn trusted_profile_command(plugin_dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+/// The executable and arguments that Antigravity launches for a copied profile, when they are
+/// safe to run. A profile without a `command` runs its bundled binary.
+fn trusted_profile_command(plugin_dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let cfg = config::read_json_safe(&plugin_dir.join("mcp_config.json"));
-    let command = cfg
+    let configured = cfg
         .as_ref()
         .and_then(|c| c.get("mcpServers")?.pointer("/fast/command")?.as_str())
         .map(str::trim)
-        .filter(|c| c.contains(['/', '\\']) && is_executable_file(Path::new(c)))
-        .map_or_else(|| native_binary_path(plugin_dir), PathBuf::from);
+        .filter(|c| !c.is_empty());
+    let command = match configured {
+        None => native_binary_path(plugin_dir),
+        Some(c)
+            if c.contains(['/', '\\']) && !c.contains('$') && is_executable_file(Path::new(c)) =>
+        {
+            PathBuf::from(c)
+        }
+        Some(c) if !c.contains(['/', '\\', '$']) => std::env::var("PATH")
+            .ok()
+            .and_then(|path| find_binary_in_path_sync(c, &path))
+            .ok_or_else(|| format!("the configured MCP command '{c}' is not on PATH"))?,
+        Some(c) => {
+            return Err(format!(
+                "the configured MCP command '{c}' is not an executable file"
+            ));
+        }
+    };
     let args = mcp_config::extract_configured_mcp_tools(cfg.as_ref()).mcp_raw_args;
     (is_trusted_native_mcp_executable_with_allow(&command, plugin_dir, None, None, None)
         && is_safe_mcp_server_args(&args))
     .then_some((command, args))
+    .ok_or_else(|| "refusing to execute an untrusted MCP command".to_owned())
 }
 
 /// Inspect one isolated profile and probe the binary it launches.
@@ -108,11 +127,8 @@ pub(super) fn inspect_isolated_profile(
         (global_version.map(str::to_owned), None)
     } else {
         match trusted_profile_command(&iso.plugin_dir) {
-            None => (
-                None,
-                Some("refusing to execute an untrusted MCP command".into()),
-            ),
-            Some((command, args)) => match agy_cli::verify_mcp_binary_live(&command, &args, None) {
+            Err(reason) => (None, Some(reason)),
+            Ok((command, args)) => match agy_cli::verify_mcp_binary_live(&command, &args, None) {
                 Ok(probe) => (probe.server_version, None),
                 Err(err) => (None, Some(err)),
             },

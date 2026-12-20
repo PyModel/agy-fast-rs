@@ -10,6 +10,20 @@ use super::{
     utf16_len,
 };
 
+/// Status lines of test runners around their results: cargo, pytest, Jest, Vitest and Go.
+static RUNNER_STATUS_RE: std::sync::LazyLock<Option<regex::Regex>> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:Running \S+(?: \S+)? \(target[/\\]\S+\)|Doc-tests \S+",
+            r"|=+ test session starts =+|platform \S+ -- Python \S+, pytest",
+            r"|(?:rootdir|configfile|plugins|cachedir|testpaths): |collect(?:ed|ing) \d+ items?",
+            r"|Snapshots:\s+\d+|Time:\s+[\d.]+ ?m?s|Ran all test suites",
+            r"|RUN\s+v\d\S*|Start at\s+[\d:]+|Duration\s+[\d.]+m?s",
+            r"|\?\s+\S+\s+\[no test files\])",
+        ))
+        .ok()
+    });
+
 fn is_invocation_banner_line(inner: &str) -> bool {
     re_is_match(&INVOCATION_BANNER_LINE_PATTERN, inner)
 }
@@ -259,22 +273,28 @@ fn finalize_pass_summary(lines: &[&str], base_summary: String) -> SummarizedPass
     }
 }
 
-/// `true` when most lines are not those of a known build, lint or test tool.
-fn is_mostly_unknown(lines: &[&str]) -> bool {
-    let known = lines
-        .iter()
-        .filter(|line| {
-            let (_, inner) = strip_monorepo_prefix(line);
-            is_invocation_banner_line(inner)
-                || is_individual_test_case_line(inner)
-                || is_green_build_or_pass_line(line)
-                || is_summary_line(inner)
-                || re_is_match(&EXIT0_TEST_HEADER_LINE_PATTERN, inner)
-                || re_is_match(&EXIT0_WARNING_LINE_PATTERN, inner)
-                || re_is_match(&NODE_TEST_SUMMARY_LINE_PATTERN, inner)
-        })
-        .count();
-    lines.len() > 3 && known * 2 < lines.len()
+/// `true` when a line is not one of a known build, lint or test tool. Such a line is data that
+/// the caller may need, so a summary alone would hide it.
+fn has_unknown_line(lines: &[&str]) -> bool {
+    lines.iter().any(|line| {
+        let (_, inner) = strip_monorepo_prefix(line);
+        !(is_invocation_banner_line(inner)
+            || is_individual_test_case_line(inner)
+            || is_green_build_or_pass_line(line)
+            || is_summary_line(inner)
+            || re_is_match(&TIMING_BREAKDOWN_LINE_PATTERN, inner)
+            || re_is_match(&RUNNER_STATUS_RE, inner)
+            || re_is_match(&EXIT0_TEST_HEADER_LINE_PATTERN, inner)
+            || re_is_match(&EXIT0_WARNING_LINE_PATTERN, inner)
+            || re_is_match(&NODE_TEST_SUMMARY_LINE_PATTERN, inner))
+    })
+}
+
+fn mark_mixed(lines: &[&str], mut summary: SummarizedPass) -> SummarizedPass {
+    if has_unknown_line(lines) {
+        summary.kind = PreparedOutputKind::PassMixed;
+    }
+    summary
 }
 
 pub(super) fn summarize_passing_output(combined: &str) -> SummarizedPass {
@@ -334,7 +354,7 @@ pub(super) fn summarize_passing_output(combined: &str) -> SummarizedPass {
             } else {
                 last.text.clone()
             };
-            return finalize_pass_summary(&lines, base);
+            return mark_mixed(&lines, finalize_pass_summary(&lines, base));
         }
         let start = summary_entries.len().saturating_sub(2);
         let picked: Vec<String> = summary_entries
@@ -351,11 +371,7 @@ pub(super) fn summarize_passing_output(combined: &str) -> SummarizedPass {
                 }
             })
             .collect();
-        let mut summary = finalize_pass_summary(&lines, picked.join(" | "));
-        if is_mostly_unknown(&lines) {
-            summary.kind = PreparedOutputKind::PassMixed;
-        }
-        return summary;
+        return mark_mixed(&lines, finalize_pass_summary(&lines, picked.join(" | ")));
     }
 
     let (base, kind) = if candidates.len() <= 2 {

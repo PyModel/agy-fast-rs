@@ -3,6 +3,7 @@ use crate::utils::output_filter::{
     format_exit_failure_label, normalize_terminal_output, prepare_compact_command_output,
     render_prepared_compact_command_output, truncate_head_tail_with_notice,
 };
+use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::utf16_len;
 
 use super::helpers::{
@@ -304,18 +305,20 @@ fn build_compact_prepared(
         let Some(ref res) = o.result else {
             continue;
         };
+        // The answer redacts secrets like the spill file does.
+        let stdout = scrub_secrets(&res.stdout).into_owned();
+        let stderr = scrub_secrets(&res.stderr).into_owned();
         if o.passed {
             let prepared_pass = prepare_compact_command_output(&FormatCompactCommandOutputParams {
-                stdout: res.stdout.clone(),
-                stderr: res.stderr.clone(),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
                 exit_code: res.exit_code.map(i64::from),
                 signal: res.signal.clone(),
                 timed_out: res.timed_out,
                 error: res.error.clone(),
                 max_chars: 300,
             });
-            let (body, signal_tag, truncated) =
-                render_pass_body(&prepared_pass, &res.stdout, &res.stderr);
+            let (body, signal_tag, truncated) = render_pass_body(&prepared_pass, &stdout, &stderr);
             let compact_header = format!("- [PASS {}ms] {}", res.duration_ms, o.spec.name);
             let safe_cmd = cap_cmd_display(&sanitize_one_line_cmd(&o.spec.command), 120, 120);
             let full_block = join_pass_body(&format!("{compact_header} (`{safe_cmd}`)"), &body);
@@ -348,8 +351,8 @@ fn build_compact_prepared(
         );
         let header = format!("{badge_line}\n$ {echo_cmd}\n");
         let prepared = prepare_compact_command_output(&FormatCompactCommandOutputParams {
-            stdout: res.stdout.clone(),
-            stderr: res.stderr.clone(),
+            stdout,
+            stderr,
             exit_code: res.exit_code.map(i64::from),
             signal: res.signal.clone(),
             timed_out: res.timed_out,

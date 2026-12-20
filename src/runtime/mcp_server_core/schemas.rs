@@ -279,6 +279,7 @@ pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
                     "minimum": 1,
                     "maximum": MCP_CALL_BUDGET_SEC
                 },
+                "outputMode": { "type": "string", "enum": ["compact", "full"] },
                 "failFast": { "type": "boolean" },
                 "maxChars": { "type": "integer", "minimum": 500, "maximum": DEFAULT_INLINE_MAX_BYTES }
             },

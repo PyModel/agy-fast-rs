@@ -316,7 +316,7 @@ static ZERO_TESTS_RAN_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 static POSITIVE_TESTS_PASSED_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$|^\s*[1-9][0-9]*\s+(?i-u:pass)$",
+        r"(?-u:\b)[1-9][0-9]*\s+(?:(?i-u:passed|passing)|(?i-u:tests?)\s+(?i-u:passed))(?-u:\b)|^(?:ℹ|#)\s+(?i-u:pass)\s+[1-9][0-9]*$|^\s*[1-9][0-9]*\s+(?i-u:pass)$|^ok\s+\S+\s+(?:[0-9.]+s|\(cached\))",
     )
     .ok()
 });
@@ -379,7 +379,8 @@ pub enum PreparedOutputKind {
     PassSummary,
     /// Passing output without any known summary line. `body_text` is only its last line.
     PassData,
-    /// Passing output with a summary line among mostly unknown lines. `body_text` is the summary.
+    /// Passing output with a summary line and other lines that no known tool prints. `body_text` is
+    /// the summary.
     PassMixed,
     FailEmpty,
     FailLines,

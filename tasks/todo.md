@@ -29,6 +29,21 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D14` Each `git` query forks the server process, so it gets slower as the search index grows.
 - [x] `D15` Preferences saved with `agy-fast config` do not reach isolated Gemini homes: T3 Code servers record telemetry after `--telemetry off` and ignore `--edits-format` and `--swarm-rules`.
 
+Found by two independent reviews of the branch (D16-D26 are new in this branch, D27 is older):
+
+- [x] `D16` Each ignore-rule chain copies every inherited rule and stays registered, so 2,000 directories under 3,000 root rules hold 3.6 GB, and 7 GB more after each edit of the root file (0.7.1: 15 MB). Chains now share their parent's rules, and the registry holds at most 32,768 rules: 20-29 MB.
+- [x] `D17` The index rules out a file that holds `ſ` or the Kelvin sign when a character class matches it, so `[ΩKÅ]/min` stops finding `5 K/min` after the first call.
+- [x] `D18` A regex that can cross lines makes the line scan quadratic: `(?s)INFO.*needle` on a 1.9 MB log takes 60 s and hits the time limit (now 0.02 s).
+- [x] `D19` A compact enclosing block shows only its first match, but the answer counts as complete, so the other matches of the block disappear without a notice.
+- [x] `D20` The background indexer does not count the bytes of binary files, and each new workspace starts another indexing thread.
+- [x] `D21` The session hook fits its layout line in quadratic time: 20,000 top-level directories take 11 s, past the 5 s hook limit.
+- [x] `D22` The `PATH` lookup that avoids a fork stops at a program that cannot start, where `execvp` tries the next entry or runs a script without `#!` with `sh`.
+- [x] `D23` `doctor` reports an ACP profile as `ok` with a probed version when its configured command is missing or holds an unexpanded `${PLUGIN_ROOT}`; it probed the bundled binary instead.
+- [x] `D24` `run_checks` compact mode hides data lines next to a test summary (also in 0.7.1), and reports "0 tests ran" for `go test` with one package without tests.
+- [x] `D25` `run_checks` compact mode shows tokens and passwords that the spill file redacts.
+- [x] `D26` A `doctor` probe that times out stops only its first process, so processes that it started keep running.
+- [x] `D27` (0.7.1) `telemetry: false` behind a byte order mark is ignored, and `uninstall` skips the Swarm cleanup when the plugin directory is already gone.
+
 ## Targets
 
 - [x] `session_start` p95 <=12 ms with 0 clamped, or the proven floor. 0 clamped. The hook adds about 5 ms to `git status`, which takes 12 ms here, 60 ms with 10,800 tracked files and 180 ms in the slowest local repository.

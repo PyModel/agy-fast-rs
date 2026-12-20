@@ -557,7 +557,9 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
     let cfg_path = paths.cache_dir.join("config.json");
     if let Ok(bytes) =
         read_regular_file_nofollow_bounded(&cfg_path, TELEMETRY_CONFIG_MAX_BYTES, false)
-        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(val) =
+            serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))
         && let Some(enabled) = val.get("telemetry").and_then(parse_telemetry_bool_value)
     {
         return enabled;

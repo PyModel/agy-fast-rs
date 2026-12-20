@@ -634,6 +634,10 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         if !opts.quiet {
             println!("Nothing to remove ({} does not exist).", dst.display());
         }
+        // Workspace rules outlive a plugin directory that was deleted by hand.
+        if !opts.dry_run {
+            clean_swarm_rules(opts);
+        }
         return Ok(());
     }
     let src_real =
@@ -744,6 +748,11 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
+    clean_swarm_rules(opts);
+    Ok(())
+}
+
+fn clean_swarm_rules(opts: &InstallerOptions) {
     let c = rules::cleanup_tracked_swarm_rules(
         !opts.skip_acp && !opts.is_project && !opts.is_custom_target,
     );
@@ -754,5 +763,4 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             c.deleted_files, c.cleaned_files, c.cleaned_excludes
         );
     }
-    Ok(())
 }

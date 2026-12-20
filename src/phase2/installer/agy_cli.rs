@@ -69,24 +69,40 @@ pub(crate) struct CapturedOutput {
     pub(crate) elapsed_ms: u64,
 }
 
-pub(crate) fn wait_child_with_timeout(
+/// Stops `child`, and with `group` every process in its process group.
+fn stop_child(child: &mut Child, group: bool) {
+    #[cfg(unix)]
+    if group
+        && let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .filter(|&pid| pid > 1)
+            .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
     label: &str,
+    group: bool,
 ) -> Result<ExitStatus, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => return Ok(st),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(child, group);
                 return Err(format!("{label} timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(child, group);
                 return Err(format!("Failed waiting for {label}: {e}"));
             }
         }
@@ -98,6 +114,29 @@ pub(crate) fn spawn_and_capture(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     label: &str,
+) -> Result<CapturedOutput, String> {
+    capture(cmd, stdin_bytes, timeout, label, false)
+}
+
+/// [`spawn_and_capture`] for a program under test. It runs in its own process group, so a
+/// timeout also stops the processes that it started.
+fn spawn_probe_and_capture(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<CapturedOutput, String> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    capture(cmd, stdin_bytes, timeout, label, cfg!(unix))
+}
+
+fn capture(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+    group: bool,
 ) -> Result<CapturedOutput, String> {
     let started = Instant::now();
     cmd.stdin(if stdin_bytes.is_some() {
@@ -124,7 +163,7 @@ pub(crate) fn spawn_and_capture(
     if let (Some(payload), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
         let _ = stdin.write_all(payload);
     }
-    let status = wait_child_with_timeout(&mut child, timeout, label)?;
+    let status = wait_child_with_timeout(&mut child, timeout, label, group)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
     let recv = |rx: Option<mpsc::Receiver<Vec<u8>>>, stream: &str| {
@@ -444,7 +483,7 @@ pub(crate) fn verify_mcp_binary_live(
         .env("AGY_FAST_TELEMETRY", "0")
         .env_remove("AGY_FAST_TOOLS")
         .env_remove("AGY_FAST_INVOKED_AS");
-    let cap = spawn_and_capture(
+    let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         AGY_CMD_TIMEOUT,
@@ -571,7 +610,7 @@ pub(crate) fn verify_session_start_hook_live(
     if workspace_dir.is_dir() {
         cmd.current_dir(workspace_dir);
     }
-    let cap = spawn_and_capture(
+    let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         AGY_CMD_TIMEOUT,

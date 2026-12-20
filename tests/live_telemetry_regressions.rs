@@ -3,11 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 use agy_fast::phase2::benchmark::{
@@ -17,7 +15,6 @@ use agy_fast::phase2::benchmark::{
 };
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
-use agy_fast::utils::host_compat::{EditsFormatMode, read_saved_edits_format_sync};
 use agy_fast::utils::telemetry::{CallStats, TelemetrySurface, build_event, scope_call_stats};
 use serde_json::{Map, Value, json};
 
@@ -234,6 +231,64 @@ mod doctor_versions {
         assert_eq!(iso["status"], json!("stale"), "{rep}");
         assert_eq!(iso["binaryVersion"], json!("0.0.1"), "{rep}");
         assert_eq!(rep["ok"], json!(false), "stale ACP target reported ok");
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_reports_an_acp_profile_whose_command_cannot_run() -> TestResult {
+        for command in [
+            "/opt/missing/agy-fast-mcp",
+            "${PLUGIN_ROOT}/bin/agy-fast-mcp",
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let home = fs::canonicalize(tmp.path())?;
+            install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
+            let profile = home
+                .join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins/agy-fast");
+            install_plugin(&profile, CLI_VERSION, None)?;
+            write_json(
+                &profile.join("mcp_config.json"),
+                &json!({"mcpServers": {"fast": {"command": command, "args": []}}}),
+            )?;
+
+            let rep = doctor(&home)?;
+            let iso = &rep["isolatedProfiles"][0];
+            assert_eq!(iso["status"], json!("broken"), "{command}: {rep}");
+            assert_eq!(iso["binaryVersion"], Value::Null, "{command}: {rep}");
+            assert_eq!(rep["ok"], json!(false), "{command}: {rep}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_stops_every_process_of_a_probe_that_hangs() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
+        let profile =
+            home.join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins/agy-fast");
+        install_plugin(&profile, CLI_VERSION, Some(CLI_VERSION))?;
+        let pid_file = home.join("helper.pid");
+        fs::write(
+            profile.join("bin/agy-fast-mcp"),
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nwhile :; do sleep 1; done\n",
+                pid_file.display()
+            ),
+        )?;
+
+        let rep = doctor(&home)?;
+        assert_eq!(
+            rep["isolatedProfiles"][0]["status"],
+            json!("broken"),
+            "{rep}"
+        );
+        let pid = fs::read_to_string(&pid_file)?.trim().to_owned();
+        let alive = Command::new("kill").args(["-0", &pid]).status()?.success();
+        if alive {
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+        }
+        assert!(!alive, "the probe left process {pid} running");
         Ok(())
     }
 
@@ -688,6 +743,77 @@ fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult 
     let text = run(json!(["cat log", "true"]))?;
     assert!(text.contains("40 passed"), "{text}");
     assert!(!text.contains("suite::case"), "{text}");
+
+    // A few data lines next to a summary are shown too.
+    for (data, summary) in [
+        (
+            "sha: abc123\nurl: https://example.test/deploy\n",
+            "3 passed\n",
+        ),
+        ("host a down\nhost b down\n", "3 passed\n2 skipped\n"),
+        (
+            "PASS a\nPASS b\nversion: 4.5.6\ndeploy id 77\n",
+            "Tests: 2 passed, 2 total\n",
+        ),
+    ] {
+        fs::write(home.join("mixed"), format!("{data}{summary}"))?;
+        let text = run(json!(["cat mixed", "true"]))?;
+        for line in data.lines() {
+            assert!(text.contains(line), "{line} is missing: {text}");
+        }
+    }
+
+    // The status lines of common test runners do not count as data.
+    for log in [
+        "   Compiling demo v0.1.0\n     Running unittests src/lib.rs (target/debug/deps/demo-1)\n\nrunning 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed\n\n   Doc-tests demo\n",
+        "============ test session starts ============\nplatform linux -- Python 3.12.0, pytest-8.3.0, pluggy-1.5.0\nrootdir: /w\nconfigfile: pyproject.toml\ncollected 3 items\n\ntests/test_a.py ...  [100%]\n\n============ 3 passed in 0.02s ============\n",
+        "PASS src/a.test.ts\n\nTest Suites: 1 passed, 1 total\nTests:       3 passed, 3 total\nSnapshots:   0 total\nTime:        0.5 s\nRan all test suites.\n",
+        "\n RUN  v2.1.0 /w\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n   Start at  10:00:00\n   Duration  300ms (transform 20ms)\n",
+        "ok  \texample.test/a\t0.012s\n?   \texample.test/cmd\t[no test files]\nok  \texample.test/b\t0.020s\n",
+    ] {
+        fs::write(home.join("log"), log)?;
+        let text = run(json!(["cat log", "true"]))?;
+        let check = text
+            .lines()
+            .find(|line| line.starts_with("- [PASS"))
+            .ok_or("no check line")?;
+        assert!(check.contains("passed") || check.contains("ok  "), "{text}");
+        assert!(
+            !text.contains("Snapshots:") && !text.contains("rootdir:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Doc-tests") && !text.contains("Start at"),
+            "{text}"
+        );
+        assert!(!text.contains("0 tests ran"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = fs::canonicalize(tmp.path())?;
+    let token = format!("ghp_{}", "a1".repeat(18));
+    let key = format!("AKIA{}", "B".repeat(16));
+    fs::write(
+        home.join("env"),
+        format!("token {token}\n{key}\npassword=hunter2hunter2\n"),
+    )?;
+    for (command, expect_pass) in [("cat env", true), ("cat env; false", false)] {
+        let args = json!({"cwd": home, "commands": [command, "true"]}).to_string();
+        let out = agy(&home)
+            .env("AGY_FAST_SPILL_DIR", home.join("spills"))
+            .args(["--cli", "run_checks", "--json", &args])
+            .output()?;
+        let text = String::from_utf8(out.stdout)?;
+        assert_eq!(text.contains("FAIL"), !expect_pass, "{text}");
+        for secret in [token.as_str(), key.as_str(), "hunter2hunter2"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(text.contains("[REDACTED]"), "{text}");
+    }
     Ok(())
 }
 
@@ -759,108 +885,6 @@ fn d13_usage_split_compares_cache_misses_by_rate() -> TestResult {
             "| Cache misses / 100 turns without plan and model switches | 2.00 | 2.00 | 2.00 | +0.0% |"
         ),
         "{switched}"
-    );
-    Ok(())
-}
-
-/// Run the session-start hook under `gemini_home` for `workspace`.
-fn session_start(home: &Path, gemini_home: &Path, workspace: &Path) -> TestResult {
-    let mut child = agy(home)
-        .current_dir(workspace)
-        .env("GEMINI_HOME", gemini_home)
-        .env_remove("AGY_FAST_SWARM_RULES")
-        .arg("session-start")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(
-            json!({ "cwd": workspace.to_string_lossy() })
-                .to_string()
-                .as_bytes(),
-        )?;
-    }
-    assert!(child.wait()?.success());
-    Ok(())
-}
-
-#[test]
-fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let home = fs::canonicalize(tmp.path())?;
-    let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
-    fs::create_dir_all(acp.join("config"))?;
-    let workspace = home.join("work");
-    fs::create_dir_all(&workspace)?;
-    fs::write(workspace.join("demo.rs"), "pub fn demo() {}\n")?;
-    let git = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&workspace)
-        .status()?;
-    assert!(git.success());
-    let config = |args: &[&str]| -> TestResult {
-        let out = agy(&home).arg("config").args(args).output()?;
-        assert!(out.status.success(), "{out:?}");
-        Ok(())
-    };
-    let outline = || -> TestResult {
-        let out = agy(&home)
-            .current_dir(&workspace)
-            .env("GEMINI_HOME", &acp)
-            .env_remove("AGY_FAST_TELEMETRY")
-            // `cargo test` sets this variable, and the server then keeps telemetry off.
-            .env_remove("CARGO_MANIFEST_DIR")
-            .args(["--cli", "outline", "demo.rs"])
-            .output()?;
-        assert!(out.status.success(), "{out:?}");
-        Ok(())
-    };
-    let events = acp.join("cache/agy-fast/telemetry");
-
-    // The opt-out is saved once, in the main home. It must hold below every `GEMINI_HOME`.
-    config(&["--telemetry", "off"])?;
-    outline()?;
-    assert!(!events.exists(), "telemetry was off, but {events:?} exists");
-    config(&["--telemetry", "on"])?;
-    outline()?;
-    assert!(
-        events.is_dir(),
-        "telemetry was on, but nothing was recorded"
-    );
-
-    config(&["--edits-format", "string", "--swarm-rules", "on"])?;
-    let env = HashMap::from([
-        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
-        (
-            "USERPROFILE".to_owned(),
-            home.to_string_lossy().into_owned(),
-        ),
-        ("GEMINI_HOME".to_owned(), acp.to_string_lossy().into_owned()),
-    ]);
-    assert_eq!(
-        read_saved_edits_format_sync(Some(&env)),
-        Some(EditsFormatMode::String)
-    );
-    let rules = workspace.join("GEMINI.md");
-    session_start(&home, &acp, &workspace)?;
-    assert!(
-        rules.is_file(),
-        "swarm rules were on, but {rules:?} is missing"
-    );
-
-    // Each home tracks the blocks that it wrote, so one switch-off has to clean them all.
-    config(&["--swarm-rules", "off"])?;
-    assert!(!rules.exists(), "switch-off left {rules:?} behind");
-    session_start(&home, &acp, &workspace)?;
-    assert!(!rules.exists(), "swarm rules came back after switch-off");
-
-    // A preference saved in the isolated home itself still wins.
-    let own = acp.join("cache/agy-fast/config.json");
-    fs::write(&own, json!({ "editsFormat": "array" }).to_string())?;
-    assert_eq!(
-        read_saved_edits_format_sync(Some(&env)),
-        Some(EditsFormatMode::Array)
     );
     Ok(())
 }

@@ -113,7 +113,7 @@ This installs to `/path/to/repo/.agents/plugins/agy-fast`. When a workspace plug
 
 ### T3 Code / Isolated `GEMINI_HOME` ACP Profiles
 
-Global installs automatically discover and sync isolated ACP profiles under `~/.t3/userdata/providers/antigravity/*` and `$GEMINI_HOME`. Pass `--no-acp` to skip isolated profile syncing. Preferences saved with `agy-fast config` apply to these profiles too, unless a profile has its own `cache/agy-fast/config.json`.
+Global installs automatically discover and sync isolated ACP profiles under `~/.t3/userdata/providers/antigravity/*` and `$GEMINI_HOME`. Pass `--no-acp` to skip isolated profile syncing. Preferences saved with `agy-fast config` apply to these profiles too. A key in a profile's own `cache/agy-fast/config.json` takes precedence for that key only.
 
 > [!NOTE]
 > Antigravity ACP `1.5.25+` can fail to load eager MCP tools in some hosts. If affected, run `agy-fast config --tool-loading lazy`.

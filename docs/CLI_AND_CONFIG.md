@@ -42,7 +42,7 @@ Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one 
 - A long path list is grouped by directory. `(+N more)` marks the paths that did not fit.
 - `... [truncated: …]` appears only when a match or a path is missing from the answer. The full output is then in the spill file that the message names.
 
-`run_checks` in compact mode shows the output of a passing command when it fits. It filters progress lines and test logs. Use `outputMode: "full"` only for a log that you must read line by line.
+`run_checks` in compact mode shows the output of a passing command when it fits in 2 KB. The log of a known test runner shrinks to its summary, unless it also holds other lines. Longer output shows its summary and says how many lines it leaves out. Secrets are redacted, as in the spill file. Use `outputMode: "full"` only for a log that you must read line by line.
 
 ### Editing and search options
 
