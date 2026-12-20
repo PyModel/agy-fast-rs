@@ -6,6 +6,7 @@ pub mod c_like;
 pub mod devops_schema;
 pub mod gdscript;
 pub mod go_rust;
+pub(crate) mod lex;
 pub mod markup_sfc;
 pub mod python;
 pub mod skeleton;

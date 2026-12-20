@@ -101,7 +101,7 @@ fn resolve_default_spill_paths(
 }
 
 fn resolve_spill_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedSpillPaths> {
-    let resolved = resolve_agy_fast_cache_dir(env, Some("spills"))?;
+    let resolved = resolve_agy_fast_cache_dir(env, Some("spills"), true)?;
     Some(ResolvedSpillPaths {
         cache_dir: resolved.cache_dir,
         spill_dir: resolved.target_dir,

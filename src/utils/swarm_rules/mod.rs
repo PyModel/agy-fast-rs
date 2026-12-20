@@ -144,7 +144,7 @@ struct ResolvedCachePaths {
 }
 
 fn resolve_cache_paths(env: Option<&HashMap<String, String>>) -> Option<ResolvedCachePaths> {
-    let resolved = resolve_agy_fast_cache_dir(env, None)?;
+    let resolved = resolve_agy_fast_cache_dir(env, None, false)?;
     Some(ResolvedCachePaths {
         cache_dir: resolved.cache_dir,
         strict_dirs: resolved.strict_dirs,

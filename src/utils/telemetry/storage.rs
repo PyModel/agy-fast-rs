@@ -112,7 +112,7 @@ pub fn resolve_telemetry_paths(env: Option<&HashMap<String, String>>) -> Option<
         }
     }
 
-    let resolved = resolve_agy_fast_cache_dir(env, Some("telemetry"))?;
+    let resolved = resolve_agy_fast_cache_dir(env, Some("telemetry"), true)?;
     Some(TelemetryPaths {
         cache_dir: resolved.cache_dir,
         telemetry_dir: resolved.target_dir,

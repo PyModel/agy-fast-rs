@@ -171,6 +171,7 @@ pub fn resolve_spill_cache_paths() -> Option<SpillCachePaths> {
     let resolved = resolve_agy_fast_cache_dir::<std::collections::hash_map::RandomState>(
         None,
         Some("spills"),
+        true,
     )?;
     Some(SpillCachePaths {
         cache_dir: resolved.cache_dir,

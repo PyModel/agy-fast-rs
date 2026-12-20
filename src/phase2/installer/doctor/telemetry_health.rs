@@ -39,21 +39,8 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     let mut corrupt_lines = 0u64;
 
     if let Some(ref p) = paths {
-        if let Ok(entries) = std::fs::read_dir(&p.telemetry_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str.starts_with("telemetry")
-                    && name_str.ends_with(".ndjson")
-                    && let Ok(meta) = std::fs::symlink_metadata(entry.path())
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                {
-                    storage_bytes = storage_bytes.saturating_add(meta.len());
-                }
-            }
-        }
         let read_res = read_events(p);
+        storage_bytes = read_res.total_bytes;
         let recent_events: Vec<_> = read_res
             .events
             .iter()

@@ -32,6 +32,7 @@ fn has_control_chars(s: &str) -> bool {
 
 fn private_home_dir<S: std::hash::BuildHasher>(
     env: Option<&HashMap<String, String, S>>,
+    fallback_process_home: bool,
 ) -> Option<PathBuf> {
     let raw = if cfg!(windows) {
         env_trimmed(env, "USERPROFILE")
@@ -50,7 +51,7 @@ fn private_home_dir<S: std::hash::BuildHasher>(
         }
         return Some(resolve_path(&val, None));
     }
-    if env.is_some() {
+    if env.is_some() && !fallback_process_home {
         return None;
     }
     home_dir()
@@ -66,7 +67,7 @@ pub(crate) fn resolve_gemini_base_dir<S: std::hash::BuildHasher>(
         }
         return Some(resolve_path(&raw, None));
     }
-    Some(private_home_dir(env)?.join(".gemini"))
+    Some(private_home_dir(env, false)?.join(".gemini"))
 }
 
 /// Resolve the private `agy-fast` cache directory (and optional `subdir` such as `"spills"`
@@ -74,6 +75,7 @@ pub(crate) fn resolve_gemini_base_dir<S: std::hash::BuildHasher>(
 pub(crate) fn resolve_agy_fast_cache_dir<S: std::hash::BuildHasher>(
     env: Option<&HashMap<String, String, S>>,
     subdir: Option<&str>,
+    fallback_process_home: bool,
 ) -> Option<ResolvedCacheDir> {
     if let Some(raw) = env_trimmed(env, "AGY_FAST_CACHE_DIR") {
         if has_control_chars(&raw) {
@@ -117,7 +119,7 @@ pub(crate) fn resolve_agy_fast_cache_dir<S: std::hash::BuildHasher>(
         });
     }
 
-    let home = private_home_dir(env)?;
+    let home = private_home_dir(env, fallback_process_home)?;
     let cache_parent = home.join(".gemini").join("cache");
     let cache_dir = cache_parent.join("agy-fast");
     let mut strict_dirs = vec![cache_parent, cache_dir.clone()];
