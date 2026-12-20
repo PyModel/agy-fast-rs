@@ -94,7 +94,7 @@
   },
   "budgets": {
     "antigravityRuleCapBytes": 24000,
-    "inlineResponseCapBytes": 8800,
+    "inlineResponseCapBytes": 9600,
     "schemas": {
       "fullStandard": {
         "bytes": 5561,

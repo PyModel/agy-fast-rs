@@ -156,7 +156,7 @@
         null,
         2
       ),
-      note: "Executes 1–12 commands concurrently with CI=1, compact filtering, failFast cancellation, and private spill-to-disk for >8.8 KB logs.",
+      note: "Executes 1–12 commands concurrently with CI=1, compact filtering, failFast cancellation, and private spill-to-disk for >9.6 KB logs.",
     },
   };
 

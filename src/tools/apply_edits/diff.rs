@@ -545,7 +545,7 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
         return joined;
     }
 
-    let footer = "\n... [diff truncated to fit 8800B budget; line stats above remain complete]";
+    let footer = "\n... [diff truncated to fit 9600B budget; line stats above remain complete]";
     if max_bytes < footer.len() + 80 {
         return String::new();
     }
@@ -593,7 +593,7 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
 
     if kept.is_empty() {
         return if truncated {
-            "... [diff omitted to fit 8800B budget; line stats above remain complete]".to_string()
+            "... [diff omitted to fit 9600B budget; line stats above remain complete]".to_string()
         } else {
             String::new()
         };

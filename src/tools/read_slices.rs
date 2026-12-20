@@ -41,7 +41,7 @@ use crate::utils::workspace_cache::{
 const MAX_OUTLINES: usize = 40;
 const MAX_SLICE_FILES: usize = 30;
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const SLICE_TRUNCATION_TIP: &str = "\n[tip: MCP responses are hard-capped <=8.8KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
+const SLICE_TRUNCATION_TIP: &str = "\n[tip: MCP responses are hard-capped <=9.6KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
 const OUTLINE_BATCH_TIP: &str = "batch <=5-8 files or use mode=\"skeleton\"";
 const SKELETON_BATCH_TIP: &str = "batch <=5-8 files or use read_file/batch_search";
 
@@ -752,28 +752,18 @@ fn run_read_slices_sync(
     let raw_max_chars = args
         .get("maxChars")
         .filter(|v| !v.is_null())
-        .map_or(8_500.0, js_to_f64);
+        .map_or(f64::INFINITY, js_to_f64);
     let max_chars = if raw_max_chars.is_finite() {
-        let clamped = raw_max_chars.trunc().clamp(
-            1000.0,
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "DEFAULT_INLINE_MAX_BYTES is 8800"
-            )]
-            {
-                DEFAULT_INLINE_MAX_BYTES as f64
-            },
-        );
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "clamped to [1000, DEFAULT_INLINE_MAX_BYTES]"
+            reason = "the cast saturates and the result is clamped"
         )]
         {
-            clamped as usize
+            (raw_max_chars as usize).clamp(1_000, DEFAULT_INLINE_MAX_BYTES)
         }
     } else {
-        8_500
+        DEFAULT_INLINE_MAX_BYTES
     };
     let fallback = match args.get("skeletonFallback") {
         None => false,

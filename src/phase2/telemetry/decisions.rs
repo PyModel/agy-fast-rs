@@ -94,7 +94,7 @@ pub fn evaluate_telemetry_decisions_with_context(
             id: "telemetry-wire-clamp-no-spill".to_owned(),
             severity: "warn".to_owned(),
             evidence: format!(
-                "{} tool responses hit the 8.8 KB inline cap while spill cache is disabled.",
+                "{} tool responses hit the 9.6 KB inline cap while spill cache is disabled.",
                 summary.wire_clamped_total
             ),
             command: format!("agy-fast config --spill on{target_flag}"),

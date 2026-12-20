@@ -14,7 +14,8 @@ mod symbol;
 
 pub(crate) use comments::strip_comments_preserving_strings;
 pub(crate) use related::{run_related_queries_fused, run_related_query};
-pub(crate) use symbol::{SymbolModeOpts, build_enclosing_section, build_symbol_section};
+pub(super) use symbol::build_enclosing_section;
+pub(crate) use symbol::{SymbolModeOpts, build_symbol_section};
 
 pub const MAX_ENCLOSING_FILES: usize = 20;
 pub const MAX_ENCLOSING_CONCURRENCY: usize = 6;

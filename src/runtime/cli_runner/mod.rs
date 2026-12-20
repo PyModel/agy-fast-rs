@@ -154,7 +154,7 @@ pub fn format_cli_usage() -> String {
         "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
         "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
         "  --cwd <dir>             Override working directory (defaults to shell CWD)",
-        "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)",
+        "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 9600 bytes)",
     ]
     .join("\n")
 }

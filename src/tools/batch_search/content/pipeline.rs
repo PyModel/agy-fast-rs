@@ -8,6 +8,7 @@ use super::{
     TextFileEncoding, build_file_matches, build_scan_plan, clamp_usize_opt, cmp_utf16,
     read_scannable_file, relative_file, scan_file_bytes,
 };
+use crate::tools::batch_search::fit::{DEFAULT_TEXT_MATCHES, MAX_LOCATED_MATCHES};
 use crate::utils::telemetry::{
     TelemetryCacheKind, record_cache_event, record_concurrency_saved_us,
 };
@@ -31,17 +32,21 @@ pub(super) struct ContentSpec {
 }
 
 impl ContentSpec {
-    /// A directory search also caps matches per file, so that one file cannot use up the results.
+    /// A directory search with a requested maximum also caps the matches per file, so that one
+    /// file cannot use up the results.
     pub(super) fn compile(
         query: &SearchQuery,
         filter: Option<CompiledContentFilter>,
         is_file_target: bool,
     ) -> Result<Self, String> {
-        let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
-        let per_file_cap = if is_file_target {
-            max_results
-        } else {
-            max_results.min(50)
+        let requested = query
+            .max_results
+            .as_ref()
+            .map(|max| clamp_usize_opt(Some(max), 1, 200, DEFAULT_TEXT_MATCHES));
+        let max_results = requested.unwrap_or(MAX_LOCATED_MATCHES);
+        let per_file_cap = match requested {
+            Some(max) if !is_file_target => max.min(50),
+            _ => max_results,
         };
         let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
         Ok(Self {

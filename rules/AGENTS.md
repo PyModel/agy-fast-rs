@@ -9,7 +9,7 @@ Built-in `read_file` is locally allowlisted (0 cloud review, ~7ms, 46 KB / 800 l
 | `1-2` known-small files `<=800` lines (cap `<=3`, no blind fan-out) | Built-in `read_file` (parallel, whole file) |
 | Known ranges (4-8 scattered) or `>800`-line sections | `read_file` with `StartLine`/`EndLine` (`<=200` pinpoint, 400-800 contiguous) |
 | Unknown-length, `>800` lines, or `>=3` files (prefer 5-8, max 40) | `quick_outline` (`mode: "skeleton"`) or `batch_search` first, then ranged `read_file` (`read_slices` for `symbols` or `<=120`-line slices) |
-| `>=2` `text`/`regex`/`symbol`/`related`/`glob`/`fuzzy`/read-only `git` queries | `batch_search` (pack all same-turn queries; `<=8.8 KB`) |
+| `>=2` `text`/`regex`/`symbol`/`related`/`glob`/`fuzzy`/read-only `git` queries | `batch_search` (pack all same-turn queries; `<=9.6 KB`) |
 | `>=2` hunks in 1 file, `>=2` files, or edit + inline `verify` | `apply_edits` (`bestEffort: true` for `>=3` files; omit bounds on unique blocks) |
 | `>=2` independent checks, builds, or lints (or 1 cmd emitting `>10 KB` noise) | `run_checks` (prints data, summarizes logs) |
 
@@ -24,7 +24,7 @@ Built-in `read_file` is locally allowlisted (0 cloud review, ~7ms, 46 KB / 800 l
 
 ## Schemas
 
-Full schemas come from MCP `tools/list` (including lazy mode). Core shapes (all accept optional `cwd`; `maxChars` up to 8,800):
+Full schemas come from MCP `tools/list` (including lazy mode). Core shapes (all accept optional `cwd`; `maxChars` up to 9,600):
 
 - `batch_search`: `{queries: [{type: "text"|"regex"|"glob"|"fuzzy"|"git"|"symbol"|"related", pattern, ...}]}` (1-20)
 - `apply_edits`: `{edits: [{path, create? XOR hunks?: [{target, replacement, startLine?, endLine?, replaceAll?}], overwrite?}], dryRun?, bestEffort?, diff?, verify?}` (1-50; on string-mode hosts CLI 1.5.0-1.5.7 pass `edits` as a JSON array string)

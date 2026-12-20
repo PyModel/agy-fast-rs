@@ -107,10 +107,10 @@ See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace
 
 | Tool | Purpose | Key Bounds |
 | :--- | :--- | :--- |
-| `batch_search` | Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call | 1–20 queries, `<= 8.8 KB` inline cap |
+| `batch_search` | Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call | 1–20 queries, `<= 9.6 KB` inline cap |
 | `apply_edits` | Apply 1–50 multi-hunk edits or file creations atomically (or `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` | `create` XOR `hunks`, scoped to `cwd` |
-| `quick_outline` | Extract symbol tables or compact skeletons across multiple files | Up to 40 files, `<= 8.8 KB` inline cap |
-| `read_slices` | Read targeted symbol bodies, line ranges, and outlines in one call | Up to 30 targets, `<= 8.8 KB` inline cap |
+| `quick_outline` | Extract symbol tables or compact skeletons across multiple files | Up to 40 files, `<= 9.6 KB` inline cap |
+| `read_slices` | Read targeted symbol bodies, line ranges, and outlines in one call | Up to 30 targets, `<= 9.6 KB` inline cap |
 | `run_checks` | Execute 1–12 checks concurrently with compact filtering, `CI=1`, `failFast`, and spill-to-disk for large logs | 1–12 commands, 150s shared budget |
 
 `read_slices` returns a `[rev:…]` token for ranges and symbol bodies. Pass its 12 hex digits as `expectedRev` on an edit to reject stale reads. Set `rollbackOnVerifyFail: true` to restore unchanged writes after a failed `verify`. See [editing and search options](docs/CLI_AND_CONFIG.md#editing-and-search-options).

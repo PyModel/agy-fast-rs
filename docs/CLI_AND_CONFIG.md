@@ -26,10 +26,10 @@
 
 ## MCP Tools
 
-1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call (`maxChars` 500–8,800).
+1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call (`maxChars` 500–9,600).
 2. **`apply_edits`** — Apply 1–50 multi-hunk edits or file creations atomically (or with `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` (`verifyTimeoutSec` max 150s; writes scoped to `cwd`).
 3. **`quick_outline`** — Extract symbol tables or compact skeletons across up to 40 files (`mode: "outline" | "skeleton"`).
-4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 8,800 B UTF-8 cap.
+4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 9,600 B UTF-8 cap.
 5. **`run_checks`** — Execute 1–12 commands concurrently (`concurrency` 1–8) with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
 
 ### Editing and search options

@@ -1,6 +1,7 @@
 //! Port of `src/tools/batch-search.ts`.
 
 pub mod content;
+mod fit;
 pub mod format;
 pub mod git;
 pub mod glob_fuzzy;
@@ -22,19 +23,19 @@ use crate::utils::arg_validation::{
 };
 use crate::utils::fs_utils::{DirCache, resolve_path};
 use crate::utils::gitignore::{DEFAULT_MAX_IGNORE_CACHE_ENTRIES, IgnoreCache};
-use crate::utils::output_filter::{
-    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
-};
-use crate::utils::spill::{SpillToolName, reserve_and_commit_spill_async};
+use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{SharedWalkResult, format_did_you_mean_suffix_sync};
 
 use self::content::{
-    ContentSearchResult, FileMatches, MAX_CONTEXT_LINES, PERMISSION_DENIED_WARNING,
-    format_matched_file_header, is_fusable_directory_content_query, run_content_search_in_process,
+    ContentSearchResult, MAX_CONTEXT_LINES, PERMISSION_DENIED_WARNING, format_matched_file_header,
+    is_fusable_directory_content_query, run_content_search_in_process,
     run_fused_content_searches_in_process, should_include_hidden,
 };
-use self::format::{BudgetedContentParams, format_budgeted_content_section, format_file_matches};
+use self::fit::{
+    BlockSection, DEFAULT_TEXT_MATCHES, FileLines, ListedPath, MatchSection, PathListing,
+    SectionBody, Size, render_reply,
+};
 use self::git::run_git_query;
 use self::glob_fuzzy::{has_glob_fallback_candidate, run_fuzzy_query, run_glob_query};
 use self::smart::{
@@ -242,60 +243,94 @@ fn non_null_non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<
         .filter(|v| !v.is_null() && v.as_str() != Some(""))
 }
 
-struct ExecutedContentResult {
-    files: Vec<FileMatches>,
-    total_matches: usize,
-    truncated: bool,
-    context_lines: usize,
-    permission_denied: bool,
-}
-
 struct ExecutedQuerySection {
     text: String,
-    header: String,
+    body: SectionBody,
     schema_error: bool,
-    custom_fit: Option<CustomFitFn>,
-    content_result: Option<ExecutedContentResult>,
 }
 
-fn wrap_custom_fit_with_perm_note(
-    custom_fit: Option<CustomFitFn>,
-    perm_note: &'static str,
-) -> Option<CustomFitFn> {
-    let fit = custom_fit?;
-    if perm_note.is_empty() {
-        return Some(fit);
-    }
-    let note_chars = utf16_len(perm_note);
-    let note_bytes = perm_note.len();
-    Some(Box::new(move |char_budget: usize, byte_budget: usize| {
-        if char_budget <= note_chars || byte_budget <= note_bytes {
-            return fit(char_budget, byte_budget);
+impl ExecutedQuerySection {
+    const fn fixed(text: String) -> Self {
+        Self {
+            text,
+            body: SectionBody::Fixed,
+            schema_error: false,
         }
-        fit(char_budget - note_chars, byte_budget - note_bytes)
-            .map(|fitted| format!("{fitted}{perm_note}"))
-    }))
-}
+    }
 
-fn schema_err(header: String, msg: &str) -> ExecutedQuerySection {
-    let full = with_validation_example(msg, EXAMPLE_BATCH_SEARCH);
-    ExecutedQuerySection {
-        text: format!("{header}\nERROR: {full}"),
-        header,
-        schema_error: true,
-        custom_fit: None,
-        content_result: None,
+    fn with_custom_fit(text: String, custom_fit: Option<CustomFitFn>) -> Self {
+        Self {
+            text,
+            body: custom_fit.map_or(SectionBody::Fixed, SectionBody::Custom),
+            schema_error: false,
+        }
+    }
+
+    /// Adds a warning that follows the answer, also when the answer has to shrink.
+    fn with_warning(mut self, warning: &'static str) -> Self {
+        if warning.is_empty() {
+            return self;
+        }
+        self.text.push_str(warning);
+        self.body = match self.body {
+            SectionBody::Custom(fit) => SectionBody::Custom(Box::new(move |chars, bytes| {
+                let room = (
+                    chars.saturating_sub(utf16_len(warning)),
+                    bytes.saturating_sub(warning.len()),
+                );
+                if room.0 == 0 || room.1 == 0 {
+                    return fit(chars, bytes);
+                }
+                fit(room.0, room.1).map(|fitted| format!("{fitted}{warning}"))
+            })),
+            SectionBody::Blocks(mut section) => {
+                section.footer.push_str(warning);
+                SectionBody::Blocks(section)
+            }
+            body => body,
+        };
+        self
     }
 }
 
-fn runtime_err(header: String, msg: &str) -> ExecutedQuerySection {
-    ExecutedQuerySection {
-        text: format!("{header}\nERROR: {msg}"),
-        header,
-        schema_error: false,
-        custom_fit: None,
-        content_result: None,
+impl From<BlockSection> for ExecutedQuerySection {
+    fn from(section: BlockSection) -> Self {
+        Self {
+            text: section.wanted_text(),
+            body: SectionBody::Blocks(section),
+            schema_error: false,
+        }
     }
+}
+
+impl From<MatchSection> for ExecutedQuerySection {
+    fn from(section: MatchSection) -> Self {
+        Self {
+            text: section.wanted_text(),
+            body: SectionBody::Matches(section),
+            schema_error: false,
+        }
+    }
+}
+
+impl From<PathListing> for ExecutedQuerySection {
+    fn from(listing: PathListing) -> Self {
+        let (text, section) = listing.prepare();
+        Self {
+            text,
+            body: SectionBody::Paths(section),
+            schema_error: false,
+        }
+    }
+}
+
+fn schema_err(header: &str, msg: &str) -> String {
+    let msg = with_validation_example(msg, EXAMPLE_BATCH_SEARCH);
+    format!("{header}\nERROR: {msg}")
+}
+
+fn runtime_err(header: &str, msg: &str) -> ExecutedQuerySection {
+    ExecutedQuerySection::fixed(format!("{header}\nERROR: {msg}"))
 }
 
 /// Executes 1–20 search queries concurrently with dual UTF-16/UTF-8 budgeting and spill support.
@@ -423,8 +458,12 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
     }
 
-    let max_chars = clamp_usize_opt(args.get("maxChars"), 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
-    let max_bytes = DEFAULT_INLINE_MAX_BYTES;
+    let max_chars = clamp_usize_opt(
+        args.get("maxChars"),
+        500,
+        DEFAULT_INLINE_MAX_BYTES,
+        DEFAULT_INLINE_MAX_BYTES,
+    );
 
     let query_maps: Vec<Map<String, Value>> = raw_queries
         .into_iter()
@@ -470,9 +509,12 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     for (idx, q) in query_maps.into_iter().enumerate() {
         match parse_raw_query(&q, idx, &base_cwd) {
             Ok(pq) => parsed_queries.push(pq),
-            Err(err_sec) => {
+            Err(text) => {
                 if let Some(slot) = ordered_opt.get_mut(idx) {
-                    *slot = Some(err_sec);
+                    *slot = Some(ExecutedQuerySection {
+                        schema_error: true,
+                        ..ExecutedQuerySection::fixed(text)
+                    });
                 }
             }
         }
@@ -558,14 +600,11 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
                             .cloned()
                             .unwrap_or_else(|| format!("## Query {}", idx + 1));
                         let sec = match res {
-                            Ok(related) => ExecutedQuerySection {
-                                text: related.text,
-                                header,
-                                schema_error: false,
-                                custom_fit: related.custom_fit,
-                                content_result: None,
-                            },
-                            Err(msg) => runtime_err(header, &msg),
+                            Ok(related) => ExecutedQuerySection::with_custom_fit(
+                                related.text,
+                                related.custom_fit,
+                            ),
+                            Err(msg) => runtime_err(&header, &msg),
                         };
                         (idx, sec)
                     })
@@ -663,242 +702,18 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         .enumerate()
         .map(|(idx, slot)| {
             slot.unwrap_or_else(|| {
-                let header = format!("## Query {}", idx + 1);
-                ExecutedQuerySection {
-                    text: format!("{header}\nError: {fallback_err}"),
-                    header,
-                    schema_error: false,
-                    custom_fit: None,
-                    content_result: None,
-                }
+                ExecutedQuerySection::fixed(format!("## Query {}\nError: {fallback_err}", idx + 1))
             })
         })
         .collect();
 
-    let separator = "\n\n";
-    let raw_sections: Vec<String> = executed.iter().map(|e| e.text.clone()).collect();
-    let joined = raw_sections.join(separator);
-    let joined_chars = utf16_len(&joined);
-    let joined_bytes = joined.len();
-    crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(joined_bytes).unwrap_or(u64::MAX),
-    );
-    let sep_count = raw_sections.len().saturating_sub(1);
-    let sep_chars = separator.len() * sep_count;
-    let sep_bytes = separator.len() * sep_count;
-    let raw_char_lens: Vec<usize> = raw_sections.iter().map(|s| utf16_len(s)).collect();
-    let raw_byte_lens: Vec<usize> = raw_sections.iter().map(String::len).collect();
-
-    let broad_scan_tip =
-        "\n... [tip: for broad scans, use outputMode: \"files_with_matches\" or \"count\"]";
-    let broad_scan_tip_chars = utf16_len(broad_scan_tip);
-    let broad_scan_tip_bytes = broad_scan_tip.len();
-    let over_base_chars = joined_chars > max_chars;
-    let over_base_bytes = joined_bytes > max_bytes;
-    let has_broad_content_truncation = executed.iter().any(|ex| {
-        ex.content_result.as_ref().is_some_and(|cr| {
-            (cr.truncated && cr.total_matches >= 40)
-                || ((over_base_chars || over_base_bytes)
-                    && (cr.total_matches >= 10
-                        || (cr.total_matches >= 4 && utf16_len(&ex.text) >= 1200)))
-        })
-    });
-
-    let render_fitted_sections = |target_max_chars: usize, target_max_bytes: usize| -> String {
-        let over_chars = joined_chars > target_max_chars;
-        let over_bytes = joined_bytes > target_max_bytes;
-
-        let final_sections: Vec<String> = if over_chars || over_bytes {
-            let byte_budgets = if over_bytes {
-                compute_water_fill_budgets(
-                    &raw_byte_lens,
-                    target_max_bytes.saturating_sub(sep_bytes),
-                )
-            } else {
-                vec![target_max_bytes; raw_byte_lens.len()]
-            };
-            let char_budgets = if over_chars {
-                compute_water_fill_budgets(
-                    &raw_char_lens,
-                    target_max_chars.saturating_sub(sep_chars),
-                )
-            } else {
-                let adj: Vec<usize> = raw_char_lens
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, &len)| {
-                        if raw_byte_lens.get(idx).copied().unwrap_or(0)
-                            > byte_budgets.get(idx).copied().unwrap_or(0)
-                        {
-                            target_max_chars
-                        } else {
-                            len
-                        }
-                    })
-                    .collect();
-                compute_water_fill_budgets(&adj, target_max_chars.saturating_sub(sep_chars))
-            };
-
-            executed
-                .iter()
-                .enumerate()
-                .map(|(idx, ex)| {
-                    let char_budget = char_budgets.get(idx).copied().unwrap_or(0);
-                    let byte_budget = byte_budgets.get(idx).copied().unwrap_or(0);
-                    if raw_char_lens.get(idx).copied().unwrap_or(0) <= char_budget
-                        && raw_byte_lens.get(idx).copied().unwrap_or(0) <= byte_budget
-                    {
-                        return ex.text.clone();
-                    }
-                    if let Some(ref fit) = ex.custom_fit {
-                        return fit(char_budget, byte_budget).unwrap_or_else(|| ex.text.clone());
-                    }
-                    let Some(ref cr) = ex.content_result else {
-                        return ex.text.clone();
-                    };
-                    let perm_note = if cr.permission_denied {
-                        PERMISSION_DENIED_WARNING
-                    } else {
-                        ""
-                    };
-                    let perm_chars = utf16_len(perm_note);
-                    let perm_bytes = perm_note.len();
-                    let reserve_perm = !perm_note.is_empty()
-                        && char_budget > perm_chars
-                        && byte_budget > perm_bytes;
-                    let budgeted = format_budgeted_content_section(&BudgetedContentParams {
-                        header: &ex.header,
-                        files: &cr.files,
-                        total_matches: cr.total_matches,
-                        max_results_truncated: cr.truncated,
-                        context_lines: cr.context_lines,
-                        char_budget: if reserve_perm {
-                            char_budget - perm_chars
-                        } else {
-                            char_budget
-                        },
-                        byte_budget: if reserve_perm {
-                            byte_budget - perm_bytes
-                        } else {
-                            byte_budget
-                        },
-                    });
-                    if let Some(b) = budgeted {
-                        return if reserve_perm {
-                            format!("{b}{perm_note}")
-                        } else {
-                            b
-                        };
-                    }
-                    if cr.context_lines > 0 {
-                        let match_only: Vec<FileMatches> = cr
-                            .files
-                            .iter()
-                            .map(|fm| FileMatches {
-                                file: fm.file.clone(),
-                                lines: fm.lines.iter().filter(|l| l.is_match).cloned().collect(),
-                                count: fm.count,
-                                encoding: fm.encoding,
-                            })
-                            .filter(|fm| !fm.lines.is_empty())
-                            .collect();
-                        if !match_only.is_empty() {
-                            return format!(
-                                "{}\n{}{perm_note}",
-                                ex.header,
-                                format_file_matches(&match_only, cr.total_matches, cr.truncated)
-                            );
-                        }
-                    }
-                    ex.text.clone()
-                })
-                .collect()
-        } else {
-            raw_sections.clone()
-        };
-
-        fit_sections_to_byte_budget(
-            &final_sections,
-            target_max_chars,
-            Some(target_max_bytes),
-            separator,
-            TruncateMode::Head,
-        )
+    let limit = Size {
+        chars: max_chars,
+        bytes: DEFAULT_INLINE_MAX_BYTES,
     };
-
-    let has_inline_hint = |text: &str| text.contains("use outputMode: \"files_with_matches\"]");
-    let all_schema_errors = !executed.is_empty() && executed.iter().all(|ex| ex.schema_error);
-
-    let initial_fitted = render_fitted_sections(max_chars, max_bytes);
-    let was_truncated = over_base_chars || over_base_bytes || initial_fitted != joined;
-
-    let render_with_optional_tip =
-        |target_max_chars: usize, target_max_bytes: usize, allow_shrink: bool| -> String {
-            if !allow_shrink {
-                if has_broad_content_truncation
-                    && !has_inline_hint(&initial_fitted)
-                    && utf16_len(&initial_fitted) + broad_scan_tip_chars <= target_max_chars
-                    && initial_fitted.len() + broad_scan_tip_bytes <= target_max_bytes
-                {
-                    return format!("{initial_fitted}{broad_scan_tip}");
-                }
-                return initial_fitted.clone();
-            }
-            if has_broad_content_truncation
-                && target_max_chars >= 400 + broad_scan_tip_chars
-                && target_max_bytes >= 400 + broad_scan_tip_bytes
-            {
-                let fitted = render_fitted_sections(
-                    target_max_chars - broad_scan_tip_chars,
-                    target_max_bytes - broad_scan_tip_bytes,
-                );
-                if !has_inline_hint(&fitted)
-                    && utf16_len(&fitted) + broad_scan_tip_chars <= target_max_chars
-                    && fitted.len() + broad_scan_tip_bytes <= target_max_bytes
-                {
-                    return format!("{fitted}{broad_scan_tip}");
-                }
-            }
-            render_fitted_sections(target_max_chars, target_max_bytes)
-        };
-
-    if was_truncated {
-        let spill_content = if joined.ends_with('\n') {
-            joined.clone()
-        } else {
-            format!("{joined}\n")
-        };
-        let available_body_chars = max_chars.saturating_sub(sep_chars);
-        let available_body_bytes = max_bytes.saturating_sub(sep_bytes);
-        let spill_result = reserve_and_commit_spill_async(
-            SpillToolName::BatchSearch,
-            spill_content,
-            max_chars,
-            max_bytes,
-            available_body_chars,
-            available_body_bytes,
-            None,
-        )
-        .await;
-        if let Some((footer_chars, footer_bytes, footer)) = spill_result {
-            let reduced_text = render_with_optional_tip(
-                max_chars.saturating_sub(footer_chars),
-                max_bytes.saturating_sub(footer_bytes),
-                true,
-            );
-            let with_footer = format!("{reduced_text}{footer}");
-            if utf16_len(&with_footer) <= max_chars && with_footer.len() <= max_bytes {
-                return McpToolResult {
-                    text: with_footer,
-                    is_error: all_schema_errors,
-                };
-            }
-        }
-    }
-
     McpToolResult {
-        text: render_with_optional_tip(max_chars, max_bytes, was_truncated),
-        is_error: all_schema_errors,
+        text: render_reply(&executed, limit).await,
+        is_error: !executed.is_empty() && executed.iter().all(|section| section.schema_error),
     }
 }
 

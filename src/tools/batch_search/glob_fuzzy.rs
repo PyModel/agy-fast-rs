@@ -16,7 +16,14 @@ use super::content::{
     FileTypeMatcher, glob_targets_dir, relative_file, resolve_file_type_globs,
     should_include_hidden,
 };
-use super::{QueryBudgetContext, SearchQuery, clamp_usize_opt};
+use super::{ListedPath, PathListing, QueryBudgetContext, SearchQuery, clamp_usize_opt};
+
+/// How many files a glob collects.
+const MAX_GLOB_FILES: usize = 2_000;
+/// The maximum that stands in for a `maxResults` that is not a number.
+const DEFAULT_REQUESTED_FILES: usize = 80;
+const OUT_OF_BUDGET: &str =
+    "(no files matched before scan budget reached — narrow 'path' or 'glob')";
 
 type GlobMatcher = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -121,14 +128,15 @@ fn lstat_mtime_ns(path: &Path) -> Option<i128> {
     }
 }
 
-async fn format_glob_walk_result(
+async fn list_walked_files(
+    header: String,
+    note: Option<&str>,
     walked: &WalkResult,
     search_root: &Path,
     base_cwd: &Path,
-    max_results: usize,
+    requested_max: Option<usize>,
     sort_by: Option<&str>,
-    note_prefix: Option<&str>,
-) -> String {
+) -> PathListing {
     let rel_prefix = to_posix_path(&relative_path(base_cwd, search_root));
     let sorted_files: Vec<String> = if sort_by == Some("mtime") {
         let root_owned = search_root.to_path_buf();
@@ -164,25 +172,32 @@ async fn format_glob_walk_result(
         files
     };
 
-    let items: Vec<String> = sorted_files
-        .iter()
-        .take(max_results)
-        .map(|f| {
-            if rel_prefix.is_empty() || rel_prefix == "." {
-                f.clone()
-            } else {
-                format!("{rel_prefix}/{f}")
-            }
-        })
-        .collect();
-    let truncated = walked.truncated || sorted_files.len() > max_results;
-    let header = note_prefix.map_or_else(String::new, |n| format!("{n}\n"));
-    if !truncated {
-        return format!("{header}{}", items.join("\n"));
+    let shown = requested_max.unwrap_or(usize::MAX).min(sorted_files.len());
+    let mut listing = PathListing {
+        header: note.map_or_else(|| header.clone(), |note| format!("{header}\n{note}")),
+        paths: sorted_files
+            .iter()
+            .take(shown)
+            .map(|file| ListedPath {
+                path: if rel_prefix.is_empty() || rel_prefix == "." {
+                    file.clone()
+                } else {
+                    format!("{rel_prefix}/{file}")
+                },
+                count: None,
+            })
+            .collect(),
+        count_unit: "",
+        is_ranked: sort_by == Some("mtime"),
+        is_requested: requested_max.is_some(),
+        footer: String::new(),
+    };
+    if !walked.truncated && shown == sorted_files.len() {
+        return listing;
     }
 
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
-    for f in sorted_files.iter().skip(max_results) {
+    for f in sorted_files.iter().skip(shown) {
         let bucket = match f.find('/') {
             Some(slash) => format!("{}/", f.get(..slash).unwrap_or(f)),
             None => "(root)".to_string(),
@@ -211,10 +226,9 @@ async fn format_glob_walk_result(
     } else {
         ""
     };
-    format!(
-        "{header}{}\n... [truncated at {max_results} of {total_label} files{dir_summary}{budget_note}]",
-        items.join("\n")
-    )
+    listing.footer =
+        format!("\n... [truncated at {shown} of {total_label} files{dir_summary}{budget_note}]");
+    listing
 }
 
 fn glob_matches_candidate(
@@ -234,14 +248,18 @@ fn glob_matches_candidate(
     false
 }
 
-pub(crate) async fn run_glob_query(
+pub(super) async fn run_glob_query(
+    header: String,
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
     is_file_target: bool,
     budget: &QueryBudgetContext,
-) -> Result<String, String> {
-    let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 300, 80);
+) -> Result<PathListing, String> {
+    let requested_max = query
+        .max_results
+        .as_ref()
+        .map(|max| clamp_usize_opt(Some(max), 1, 300, DEFAULT_REQUESTED_FILES));
     let trimmed = js_trim(&query.pattern);
     let pattern = if trimmed.is_empty() { "**/*" } else { trimmed };
     let is_negated = pattern.starts_with('!');
@@ -262,7 +280,7 @@ pub(crate) async fn run_glob_query(
 
     if is_file_target {
         if !matches_type.matches_path(search_root) {
-            return Ok("(no files matched)".to_string());
+            return Ok(PathListing::empty(header, "(no files matched)"));
         }
         let rel = relative_file(base_cwd, search_root);
         let base = search_root
@@ -271,26 +289,23 @@ pub(crate) async fn run_glob_query(
             .unwrap_or(&rel);
         let hit = glob_matches_candidate(&matcher, match_basename, &rel, &rel);
         if if is_negated { !hit } else { hit } {
-            return Ok(rel);
+            return Ok(PathListing::single(header, rel));
         }
         if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
             return Ok(if (fallback.match_fn)(&rel, base) {
-                format!("{}\n{rel}", fallback.matched_note)
+                PathListing::single(format!("{header}\n{}", fallback.matched_note), rel)
             } else {
-                fallback.empty_message
+                PathListing::empty(header, &fallback.empty_message)
             });
         }
-        return Ok("(no files matched)".to_string());
+        return Ok(PathListing::empty(header, "(no files matched)"));
     }
 
     let walk_remaining_ms = budget.effective_walk_timeout_ms();
     if walk_remaining_ms == 0 {
-        return Ok(
-            "(no files matched before scan budget reached — narrow 'path' or 'glob')".to_string(),
-        );
+        return Ok(PathListing::empty(header, OUT_OF_BUDGET));
     }
 
-    let scan_limit = (max_results + 1).max(2000);
     let pattern_owned = effective_pattern.to_string();
     let literal_override =
         !is_negated && !match_basename && !effective_pattern.contains(['*', '?', '[', '{', '}']);
@@ -328,7 +343,7 @@ pub(crate) async fn run_glob_query(
         walk_files_sync(
             &root_owned,
             &WalkOptions {
-                max_files: scan_limit,
+                max_files: MAX_GLOB_FILES,
                 include_hidden,
                 timeout_ms: Some(walk_remaining_ms),
                 max_dirs: Some(max_dirs),
@@ -349,29 +364,25 @@ pub(crate) async fn run_glob_query(
     walked.record_reuse();
 
     if !walked.files.is_empty() {
-        return Ok(format_glob_walk_result(
+        return Ok(list_walked_files(
+            header,
+            None,
             &walked,
             search_root,
             base_cwd,
-            max_results,
+            requested_max,
             query.sort_by.as_deref(),
-            None,
         )
         .await);
     }
     if walked.timed_out || walked.dirs_truncated {
-        return Ok(
-            "(no files matched before scan budget reached — narrow 'path' or 'glob')".to_string(),
-        );
+        return Ok(PathListing::empty(header, OUT_OF_BUDGET));
     }
 
     if !is_negated && let Some(fallback) = build_glob_fallback_plan(&pattern_owned) {
         let fallback_remaining_ms = budget.effective_walk_timeout_ms();
         if fallback_remaining_ms == 0 {
-            return Ok(
-                "(no files matched before scan budget reached — narrow 'path' or 'glob')"
-                    .to_string(),
-            );
+            return Ok(PathListing::empty(header, OUT_OF_BUDGET));
         }
         let root_owned = search_root.to_path_buf();
         let cwd_owned = base_cwd.to_path_buf();
@@ -394,7 +405,7 @@ pub(crate) async fn run_glob_query(
             walk_files_sync(
                 &root_owned,
                 &WalkOptions {
-                    max_files: scan_limit,
+                    max_files: MAX_GLOB_FILES,
                     include_hidden,
                     timeout_ms: Some(fallback_remaining_ms),
                     max_dirs: Some(max_dirs),
@@ -414,26 +425,24 @@ pub(crate) async fn run_glob_query(
         fallback_walked.record_reuse();
 
         if !fallback_walked.files.is_empty() {
-            return Ok(format_glob_walk_result(
+            return Ok(list_walked_files(
+                header,
+                Some(&fallback.matched_note),
                 &fallback_walked,
                 search_root,
                 base_cwd,
-                max_results,
+                requested_max,
                 query.sort_by.as_deref(),
-                Some(&fallback.matched_note),
             )
             .await);
         }
         if fallback_walked.timed_out || fallback_walked.dirs_truncated {
-            return Ok(
-                "(no files matched before scan budget reached — narrow 'path' or 'glob')"
-                    .to_string(),
-            );
+            return Ok(PathListing::empty(header, OUT_OF_BUDGET));
         }
-        return Ok(fallback.empty_message);
+        return Ok(PathListing::empty(header, &fallback.empty_message));
     }
 
-    Ok("(no files matched)".to_string())
+    Ok(PathListing::empty(header, "(no files matched)"))
 }
 
 pub(crate) async fn run_fuzzy_query(

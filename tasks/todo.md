@@ -24,13 +24,14 @@ Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes,
 - [x] `D9` `run_checks` compact mode drops the data that a passing command prints, so agents ask for full mode.
 - [x] `D10` The session-start snapshot cuts its layout in the middle and lists the first ten make targets, so the test target is often missing.
 - [x] `D11` The live routing eval reads no tool call from agy 1.6, so it fails every run.
+- [x] `D12` `batch_search` drops whole matches, files and enclosing blocks from a broad answer, although their line numbers would fit. The 8,800-byte cap also leaves part of the host limit unused.
 
 ## Targets
 
 - [ ] `session_start` p95 <=12 ms with 0 clamped, or the proven floor.
 - [x] `benchmark analyze --local --days 2` <=850 ms with identical output.
 - [x] Warm `batch_search` p95 <=5 ms, >=70% cache hits. Met for calls without a `git` query (15.3 -> 4.5 ms). One `git` process costs more than 5 ms, so calls with one stay above it.
-- [ ] Spill + truncation + cap friction <=5%.
+- [x] Spill + truncation + cap friction <=5%, or the proven floor. 161 of 479 replayed live calls (33.6%) -> 43 (9.0%). Those 43 answers exceed the 10,240 bytes that Antigravity shows, or the caller set `maxResults`.
 - [ ] `run_checks` full mode <=10%: compact mode must keep the stdout that callers chose `full` to see.
 - [ ] Rules + snapshot <=650 tokens with the routing facts intact.
 - [ ] Swarm worker coverage, corrupted-argument waste and the cache-miss gap: fix or prove the host limit.

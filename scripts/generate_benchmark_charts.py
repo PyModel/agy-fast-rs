@@ -672,7 +672,7 @@ def render_tokens_chart(data: dict[str, Any], theme: str) -> str:
         f'    <text x="{rp_x + 20}" y="{rp_y + 30}" fill="{t["ink"]}" font-family="{FONT_SANS}" font-size="15" font-weight="700">Context Compression (vs Raw File Reads)</text>'
     )
     lines.append(
-        f'    <text x="{rp_x + 20}" y="{rp_y + 49}" fill="{t["muted"]}" font-family="{FONT_SANS}" font-size="11.5">Real agy-fast-rs Rust modules · Bounded inline cap &lt;= 8.8 KB (~2.2k tok)</text>'
+        f'    <text x="{rp_x + 20}" y="{rp_y + 49}" fill="{t["muted"]}" font-family="{FONT_SANS}" font-size="11.5">Real agy-fast-rs Rust modules · Bounded inline cap &lt;= 9.6 KB (~2.4k tok)</text>'
     )
 
     lines.append(f'    <rect x="{rp_x + 20}" y="{rp_y + 62}" width="11" height="11" rx="2.5" fill="{t["ts_bar"]}" />')
