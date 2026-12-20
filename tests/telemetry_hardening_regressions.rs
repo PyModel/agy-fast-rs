@@ -119,6 +119,9 @@ async fn f2_batch_search_and_apply_edits_rollback_propagate_call_stats() -> Test
         "pub fn unique_telemetry_marker() -> i32 {\n    let value = 41;\n    value + 1\n}\n",
     )?;
 
+    // A directory changed this recently is read again instead of trusted.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
     let mut search_args = Map::new();
     search_args.insert(
         "queries".to_owned(),

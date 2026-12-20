@@ -151,6 +151,13 @@ impl BatchWalkCache {
     }
 }
 
+/// Runs one task of a batch and returns how long it took along with its output.
+async fn timed<T>(task: impl Future<Output = T>) -> (Duration, T) {
+    let started = Instant::now();
+    let output = task.await;
+    (started.elapsed(), output)
+}
+
 #[derive(Clone)]
 pub(crate) struct QueryBudgetContext {
     pub call_deadline: Instant,
@@ -518,7 +525,8 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
     }
 
-    let mut join_set: JoinSet<Vec<(usize, ExecutedQuerySection)>> = JoinSet::new();
+    let started = Instant::now();
+    let mut join_set: JoinSet<(Duration, Vec<(usize, ExecutedQuerySection)>)> = JoinSet::new();
     let call_stats = crate::utils::telemetry::current_call_stats();
     for (search_root, mut group) in fused_related_groups {
         if group.len() < 2 {
@@ -532,7 +540,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         let stats_clone = call_stats.clone();
         join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
             stats_clone,
-            async move {
+            timed(async move {
                 let headers: HashMap<usize, String> = group
                     .iter()
                     .map(|pq| (pq.index, pq.header.clone()))
@@ -562,7 +570,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
                         (idx, sec)
                     })
                     .collect()
-            },
+            }),
         ));
     }
     for ((search_root, include_hidden), mut group) in fused_groups {
@@ -577,7 +585,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         let stats_clone = call_stats.clone();
         join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
             stats_clone,
-            async move {
+            timed(async move {
                 let mut exec_queries = Vec::with_capacity(group.len());
                 let mut meta = Vec::with_capacity(group.len());
                 for pq in group {
@@ -608,7 +616,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
                     out.push((idx, sec));
                 }
                 out
-            },
+            }),
         ));
     }
 
@@ -619,17 +627,19 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         let stats_clone = call_stats.clone();
         join_set.spawn(crate::utils::telemetry::scope_optional_call_stats(
             stats_clone,
-            async move {
+            timed(async move {
                 let sec = execute_parsed_query(pq, &cwd_clone, &budget_clone).await;
                 vec![(idx, sec)]
-            },
+            }),
         ));
     }
 
     let mut worker_errors: Vec<String> = Vec::new();
+    let mut task_time = Duration::ZERO;
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(batch) => {
+            Ok((elapsed, batch)) => {
+                task_time += elapsed;
                 for (idx, sec) in batch {
                     if let Some(slot) = ordered_opt.get_mut(idx) {
                         *slot = Some(sec);
@@ -639,6 +649,10 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
             Err(join_err) => worker_errors.push(format!("query task failed: {join_err}")),
         }
     }
+    let saved = task_time.saturating_sub(started.elapsed());
+    crate::utils::telemetry::record_concurrency_saved_us(
+        u64::try_from(saved.as_micros()).unwrap_or(u64::MAX),
+    );
     let fallback_err = if worker_errors.is_empty() {
         "query task exited without producing a result".to_string()
     } else {

@@ -1,0 +1,494 @@
+//! Scans a list of files for one or more queries: one read per file, in display order, on a
+//! bounded set of workers, skipping every file that the content index rules out.
+
+use super::{
+    Arc, AtomicBool, AtomicUsize, BTreeMap, CompiledContentFilter, ContentSearchResult,
+    FileMatches, Instant, JoinSet, LazyDecodedBuffer, MAX_CONTEXT_LINES, Ordering, OutputMode,
+    Path, PathBuf, PermissionDenied, ScanPlan, ScannedFile, SearchQuery, SharedWalkResult,
+    TextFileEncoding, build_file_matches, build_scan_plan, clamp_usize_opt, cmp_utf16,
+    read_scannable_file, relative_file, scan_file_bytes,
+};
+use crate::utils::telemetry::{
+    TelemetryCacheKind, record_cache_event, record_concurrency_saved_us,
+};
+use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile};
+use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
+use std::borrow::Cow;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+const FILES_PER_BATCH: usize = 64;
+
+/// One query, compiled for scanning.
+pub(super) struct ContentSpec {
+    max_results: usize,
+    context_lines: usize,
+    summary: bool,
+    /// Absent when the file list already satisfies the query's path filters.
+    filter: Option<CompiledContentFilter>,
+    plan: ScanPlan,
+    stop: AtomicBool,
+}
+
+impl ContentSpec {
+    /// A directory search also caps matches per file, so that one file cannot use up the results.
+    pub(super) fn compile(
+        query: &SearchQuery,
+        filter: Option<CompiledContentFilter>,
+        is_file_target: bool,
+    ) -> Result<Self, String> {
+        let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 40);
+        let per_file_cap = if is_file_target {
+            max_results
+        } else {
+            max_results.min(50)
+        };
+        let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
+        Ok(Self {
+            max_results,
+            context_lines,
+            summary: matches!(
+                query.output_mode,
+                OutputMode::Count | OutputMode::FilesWithMatches
+            ),
+            filter,
+            plan: build_scan_plan(query, per_file_cap, context_lines)?,
+            stop: AtomicBool::new(false),
+        })
+    }
+}
+
+/// The files to scan, in the order their matches are reported.
+pub(super) struct ScanFiles {
+    root: PathBuf,
+    files: Arc<[String]>,
+    /// Positions in `files`, sorted by display path.
+    order: Vec<usize>,
+    display: Display,
+    /// Whether results may come from, and feed, the content index.
+    indexed: bool,
+}
+
+enum Display {
+    /// Every display path is this prefix plus the path below the root.
+    Prefixed(String),
+    Each(Vec<String>),
+}
+
+impl ScanFiles {
+    pub(super) fn single(file: &Path, display: String) -> Self {
+        Self {
+            root: file.to_path_buf(),
+            files: Arc::from([String::new()]),
+            order: vec![0],
+            display: Display::Each(vec![display]),
+            indexed: false,
+        }
+    }
+
+    /// `prefix` is the root relative to the workspace, or `None` when it lies outside.
+    pub(super) fn under(
+        root: &Path,
+        files: Arc<[String]>,
+        base_cwd: &Path,
+        prefix: Option<&str>,
+    ) -> Self {
+        let mut order: Vec<usize> = (0..files.len()).collect();
+        let sort = |order: &mut Vec<usize>, paths: &[String]| {
+            order.sort_by(|&a, &b| match (paths.get(a), paths.get(b)) {
+                (Some(a), Some(b)) => cmp_utf16(a, b),
+                _ => a.cmp(&b),
+            });
+        };
+        let display = if let Some(prefix) = prefix {
+            sort(&mut order, &files);
+            Display::Prefixed(if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}/")
+            })
+        } else {
+            let each: Vec<String> = files
+                .iter()
+                .map(|rel| relative_file(base_cwd, &root.join(rel)))
+                .collect();
+            sort(&mut order, &each);
+            Display::Each(each)
+        };
+        Self {
+            root: root.to_path_buf(),
+            files,
+            order,
+            display,
+            // Without a change time no entry can be trusted, so indexing would be wasted work.
+            indexed: cfg!(unix),
+        }
+    }
+
+    fn relative(&self, idx: usize) -> &str {
+        self.files.get(idx).map_or("", String::as_str)
+    }
+
+    fn path(&self, idx: usize) -> PathBuf {
+        match self.relative(idx) {
+            "" => self.root.clone(),
+            rel => self.root.join(rel),
+        }
+    }
+
+    fn display(&self, idx: usize) -> String {
+        match &self.display {
+            Display::Prefixed(prefix) => format!("{prefix}{}", self.relative(idx)),
+            Display::Each(each) => each.get(idx).cloned().unwrap_or_default(),
+        }
+    }
+}
+
+/// State shared by every worker of one scan.
+struct Scan {
+    specs: Vec<ContentSpec>,
+    /// The gram condition of each query. Empty when the index is not in use.
+    conditions: Vec<Option<GramQuery>>,
+    files: ScanFiles,
+    deadline: Instant,
+    open_queries: AtomicUsize,
+    stop: AtomicBool,
+    reused: AtomicUsize,
+    indexed: AtomicUsize,
+    busy_us: AtomicU64,
+}
+
+/// The matches of each query, or the files it may not read.
+type BatchHits = Vec<(usize, Result<ScannedFile, PermissionDenied>)>;
+
+struct BatchOutput {
+    timed_out: bool,
+    hits: BatchHits,
+}
+
+impl Scan {
+    fn scan_batch(&self, range: std::ops::Range<usize>) -> BatchOutput {
+        let started = Instant::now();
+        let positions = self.files.order.get(range).unwrap_or(&[]);
+        let paths: Vec<PathBuf> = positions.iter().map(|&idx| self.files.path(idx)).collect();
+        let use_index = !self.conditions.is_empty();
+        let known = if use_index {
+            content_index::lookup(
+                paths.iter().map(|path| path.to_str().unwrap_or_default()),
+                &self.conditions,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut out = BatchOutput {
+            timed_out: false,
+            hits: Vec::new(),
+        };
+        let mut fresh: Vec<(String, IndexedFile)> = Vec::new();
+        let mut reread: Vec<(String, FileStamp, Arc<[u8]>)> = Vec::new();
+        let mut reused = 0usize;
+        for (n, (&idx, path)) in positions.iter().zip(&paths).enumerate() {
+            if self.stop.load(Ordering::Relaxed) || self.open_queries.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            if Instant::now() >= self.deadline {
+                out.timed_out = true;
+                break;
+            }
+            let known = known.get(n).and_then(Option::as_ref);
+            let wanted: Vec<usize> = self
+                .specs
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| {
+                    !spec.stop.load(Ordering::Relaxed)
+                        && spec
+                            .filter
+                            .as_ref()
+                            .is_none_or(|f| f.matches_rel(self.files.relative(idx), false))
+                })
+                .map(|(query, _)| query)
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let admitted = |query: &usize| known.is_none_or(|k| k.admits & (1 << *query) != 0);
+            let mut unchanged = false;
+            let mut text: Option<Cow<'_, [u8]>> = None;
+            if let Some(known) = known {
+                let ruled_out = !wanted.iter().any(admitted);
+                if (ruled_out || known.text.is_some())
+                    && FileStamp::read(path).is_some_and(|now| known.stamp.proves(&now))
+                {
+                    reused += 1;
+                    if ruled_out {
+                        continue;
+                    }
+                    unchanged = true;
+                    text = known.text.as_deref().map(Cow::Borrowed);
+                }
+            }
+            if !unchanged {
+                let Ok(read) = read_scannable_file(path, known.map(|k| k.stamp), use_index) else {
+                    out.hits
+                        .extend(wanted.into_iter().map(|q| (q, Err(PermissionDenied))));
+                    continue;
+                };
+                unchanged = read.unchanged;
+                reused += usize::from(unchanged);
+                text = read.text.map(Cow::Owned);
+                if let Some(key) = path.to_str() {
+                    if let Some(file) = read.fresh {
+                        fresh.push((key.to_owned(), file));
+                    } else if let (true, Some(known), Some(text)) = (unchanged, known, &text) {
+                        reread.push((key.to_owned(), known.stamp, Arc::from(text.as_ref())));
+                    }
+                }
+            }
+            let Some(buf) = text else {
+                continue;
+            };
+            let mut decoded = LazyDecodedBuffer::Unloaded;
+            for query in wanted {
+                let Some(spec) = self.specs.get(query) else {
+                    continue;
+                };
+                if (unchanged && !admitted(&query)) || spec.stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let display = self.files.display(idx);
+                if let Some(hit) = scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan) {
+                    out.hits.push((query, Ok(hit)));
+                }
+            }
+        }
+        self.reused.fetch_add(reused, Ordering::Relaxed);
+        self.indexed.fetch_add(fresh.len(), Ordering::Relaxed);
+        content_index::record(fresh);
+        content_index::record_texts(reread);
+        self.busy_us
+            .fetch_add(micros(started.elapsed()), Ordering::Relaxed);
+        out
+    }
+
+    fn finish_query(&self, query: usize) {
+        if self
+            .specs
+            .get(query)
+            .is_some_and(|spec| !spec.stop.swap(true, Ordering::Relaxed))
+            && self.open_queries.fetch_sub(1, Ordering::Relaxed) == 1
+        {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Collects one query's matches in display order until its result cap.
+#[derive(Default)]
+struct Collector {
+    files: Vec<FileMatches>,
+    total_matches: usize,
+    any_file_truncated: bool,
+    cap_reached: bool,
+    permission_denied: bool,
+}
+
+impl Collector {
+    fn add(&mut self, spec: &ContentSpec, item: ScannedFile) {
+        if spec.summary {
+            if self.files.len() == spec.max_results {
+                self.cap_reached = true;
+                return;
+            }
+            self.files.push(FileMatches {
+                file: item.rel_file,
+                lines: Vec::new(),
+                count: Some(item.count),
+                encoding: (item.encoding == TextFileEncoding::Gb18030).then_some(item.encoding),
+            });
+            return;
+        }
+        self.any_file_truncated |= item.file_truncated;
+        let room = spec.max_results.saturating_sub(self.total_matches);
+        self.cap_reached = item.matched_lines.len() > room;
+        let kept = item
+            .matched_lines
+            .get(..room)
+            .unwrap_or(&item.matched_lines);
+        if kept.is_empty() {
+            return;
+        }
+        self.total_matches += kept.len();
+        self.files.push(build_file_matches(
+            item.rel_file,
+            &item.lines,
+            kept,
+            spec.context_lines,
+            item.encoding,
+        ));
+    }
+
+    fn into_result(self, scan_timed_out: bool, discovery: &Discovery) -> ContentSearchResult {
+        // A query that reached its cap has its full answer, however the scan ended.
+        let timed_out = scan_timed_out && !self.cap_reached;
+        ContentSearchResult {
+            files: self.files,
+            total_matches: self.total_matches,
+            truncated: self.cap_reached
+                || timed_out
+                || self.any_file_truncated
+                || discovery.truncated,
+            budget_exceeded: discovery.budget_exceeded || timed_out,
+            permission_denied: self.permission_denied || discovery.permission_denied,
+        }
+    }
+}
+
+/// What finding the files already says about the completeness of the results.
+#[derive(Default)]
+pub(super) struct Discovery {
+    pub(super) truncated: bool,
+    budget_exceeded: bool,
+    permission_denied: bool,
+}
+
+impl From<&SharedWalkResult> for Discovery {
+    fn from(walked: &SharedWalkResult) -> Self {
+        Self {
+            truncated: walked.truncated,
+            budget_exceeded: walked.timed_out || walked.dirs_truncated,
+            permission_denied: walked.permission_denied_count > 0,
+        }
+    }
+}
+
+/// Runs `specs` over `files` and returns one result per query.
+pub(super) async fn scan_files(
+    specs: Vec<ContentSpec>,
+    files: ScanFiles,
+    discovery: &Discovery,
+    deadline: Instant,
+) -> Result<Vec<ContentSearchResult>, String> {
+    let conditions: Vec<Option<GramQuery>> = specs
+        .iter()
+        .map(|spec| spec.plan.required_grams.clone())
+        .collect();
+    let use_index = files.indexed
+        && conditions.len() <= MAX_INDEXED_QUERIES
+        && conditions.iter().any(Option::is_some);
+    let file_count = files.order.len();
+    let batch_count = file_count.div_ceil(FILES_PER_BATCH);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(batch_count.max(1));
+    let scan = Arc::new(Scan {
+        open_queries: AtomicUsize::new(specs.len()),
+        specs,
+        conditions: if use_index { conditions } else { Vec::new() },
+        files,
+        deadline,
+        stop: AtomicBool::new(false),
+        reused: AtomicUsize::new(0),
+        indexed: AtomicUsize::new(0),
+        busy_us: AtomicU64::new(0),
+    });
+    if use_index {
+        content_index::load_saved(&scan.files.root);
+    }
+
+    let started = Instant::now();
+    let mut collectors: Vec<Collector> = scan.specs.iter().map(|_| Collector::default()).collect();
+    let mut running: JoinSet<(usize, BatchOutput)> = JoinSet::new();
+    let mut waiting: BTreeMap<usize, BatchOutput> = BTreeMap::new();
+    let mut next_to_start = 0usize;
+    let mut next_to_collect = 0usize;
+    let mut timed_out = false;
+
+    let outcome = loop {
+        while next_to_start < batch_count
+            && running.len() + waiting.len() < workers
+            && !scan.stop.load(Ordering::Relaxed)
+        {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            let (batch, worker) = (next_to_start, Arc::clone(&scan));
+            running.spawn_blocking(move || {
+                let start = batch * FILES_PER_BATCH;
+                let end = (start + FILES_PER_BATCH).min(worker.files.order.len());
+                (batch, worker.scan_batch(start..end))
+            });
+            next_to_start += 1;
+        }
+        if timed_out {
+            break Ok(());
+        }
+        let joined = match tokio::time::timeout_at(deadline.into(), running.join_next()).await {
+            Ok(Some(joined)) => joined,
+            Ok(None) => break Ok(()),
+            Err(_) => {
+                timed_out = true;
+                break Ok(());
+            }
+        };
+        match joined {
+            Ok((batch, output)) => waiting.insert(batch, output),
+            Err(err) => break Err(format!("content scan batch failed: {err}")),
+        };
+        while let Some(output) = waiting.remove(&next_to_collect) {
+            next_to_collect += 1;
+            for (query, hit) in output.hits {
+                let (Some(spec), Some(collector)) =
+                    (scan.specs.get(query), collectors.get_mut(query))
+                else {
+                    continue;
+                };
+                if collector.cap_reached {
+                    continue;
+                }
+                match hit {
+                    Ok(item) => collector.add(spec, item),
+                    Err(PermissionDenied) => collector.permission_denied = true,
+                }
+                if collector.cap_reached {
+                    scan.finish_query(query);
+                }
+            }
+            timed_out |= output.timed_out;
+        }
+        if timed_out || scan.stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+    };
+    scan.stop.store(true, Ordering::Relaxed);
+    running.abort_all();
+    outcome?;
+
+    record_concurrency_saved_us(
+        scan.busy_us
+            .load(Ordering::Relaxed)
+            .saturating_sub(micros(started.elapsed())),
+    );
+    let (reused, indexed) = (
+        scan.reused.load(Ordering::Relaxed),
+        scan.indexed.load(Ordering::Relaxed),
+    );
+    if reused + indexed > 0 {
+        record_cache_event(TelemetryCacheKind::Trigram, reused > indexed);
+    }
+    if indexed > 0 {
+        let root = scan.files.root.clone();
+        let save = tokio::task::spawn_blocking(move || content_index::save(&root));
+        // The results are complete. A slow save must not hold them back past the deadline.
+        let _ = tokio::time::timeout_at(deadline.into(), save).await;
+    }
+    Ok(collectors
+        .into_iter()
+        .map(|collector| collector.into_result(timed_out, discovery))
+        .collect())
+}

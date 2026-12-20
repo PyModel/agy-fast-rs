@@ -12,6 +12,7 @@ use crate::protocol::mcp::{
     McpInitializeInfo, McpServerOptions, McpStdioServer, McpToolAnnotations, McpToolDefinition,
     McpToolDefinitionProvider, McpToolFuture, McpToolHandler, McpToolResult,
 };
+use crate::tools::batch_search::content::warm;
 use crate::utils::fs_utils::{normalize_lexical, resolve_path};
 use crate::utils::host_compat::{
     EditsFormatMode, HostSignals, MCP_CALL_BUDGET_SEC, ResolvedEditsFormat, ResolvedHostCompat,
@@ -771,7 +772,10 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                 Arc::clone(&resolver),
                 AgyFastToolName::BatchSearch,
                 |args_map, cwd| async move {
+                    let running = warm::ForegroundSearch::enter();
                     let res = crate::tools::batch_search::run_batch_search(&args_map, &cwd).await;
+                    drop(running);
+                    warm::index_workspace_in_background(&args_map, &cwd);
                     McpToolResult {
                         text: res.text,
                         is_error: res.is_error,

@@ -346,6 +346,7 @@ pub(crate) async fn run_glob_query(
     })
     .await
     .map_err(|e| format!("glob walk task failed: {e}"))?;
+    walked.record_reuse();
 
     if !walked.files.is_empty() {
         return Ok(format_glob_walk_result(
@@ -410,6 +411,7 @@ pub(crate) async fn run_glob_query(
         })
         .await
         .map_err(|e| format!("glob fallback walk task failed: {e}"))?;
+        fallback_walked.record_reuse();
 
         if !fallback_walked.files.is_empty() {
             return Ok(format_glob_walk_result(
@@ -525,6 +527,7 @@ pub(crate) async fn run_fuzzy_query(
         .await
         .map_err(|e| format!("fuzzy walk task failed: {e}"))?
     };
+    walked.record_reuse();
 
     let candidates: Vec<String> = if !is_file_target && search_root == base_cwd {
         walked.files

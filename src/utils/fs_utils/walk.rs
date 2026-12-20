@@ -1,269 +1,24 @@
-use super::{DEFAULT_IGNORE_DIRS, resolve_path};
-use crate::utils::utf16::cmp_utf16;
-use regex::Regex;
+//! Gitignore-aware directory walk over reusable listings.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::listing::{DirCache, DirListing, load_listing};
+use super::{DEFAULT_IGNORE_DIRS, resolve_path};
 use crate::utils::gitignore::{
-    GitignoreRule, IgnoreCache, is_gitignored, load_ancestor_ignore_context_sync,
+    EntryKind, IgnoreCache, RuleChain, is_gitignored, load_ancestor_ignore_context_sync,
     load_dir_ignore_rules_sync,
 };
-
-fn find_closing_bracket(chars: &[char], open_idx: usize) -> Option<usize> {
-    let mut i = open_idx + 1;
-    if matches!(chars.get(i).copied(), Some('!' | '^')) {
-        i += 1;
-    }
-    if chars.get(i).copied() == Some(']') {
-        i += 1;
-    }
-    while let Some(&c) = chars.get(i) {
-        if c == ']' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = open_idx;
-    while let Some(&c) = chars.get(i) {
-        if c == '['
-            && let Some(close) = find_closing_bracket(chars, i)
-        {
-            i = close + 1;
-            continue;
-        }
-        if c == '{' {
-            depth += 1;
-        } else if c == '}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn split_brace_alternatives(inner: &str) -> Vec<String> {
-    let chars: Vec<char> = inner.chars().collect();
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while let Some(&c) = chars.get(i) {
-        if c == '['
-            && let Some(close) = find_closing_bracket(&chars, i)
-        {
-            i = close + 1;
-            continue;
-        }
-        if c == '{' {
-            depth += 1;
-        } else if c == '}' {
-            depth = depth.saturating_sub(1);
-        } else if c == ',' && depth == 0 {
-            parts.push(chars.get(start..i).unwrap_or(&[]).iter().collect());
-            start = i + 1;
-        }
-        i += 1;
-    }
-    parts.push(chars.get(start..).unwrap_or(&[]).iter().collect());
-    parts
-}
-
-fn collapse_stars(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut star_run = 0usize;
-    for ch in s.chars() {
-        if ch == '*' {
-            star_run += 1;
-            if star_run <= 2 {
-                out.push('*');
-            }
-        } else {
-            star_run = 0;
-            out.push(ch);
-        }
-    }
-    while out.contains("**/**/") {
-        out = out.replace("**/**/", "**/");
-    }
-    out
-}
-
-const MAX_GLOB_BRACE_DEPTH: usize = 16;
-
-fn escape_glob_char_class_inner(rest: &str) -> String {
-    let chars: Vec<char> = rest.chars().collect();
-    let mut out = String::with_capacity(rest.len());
-    for (idx, &ch) in chars.iter().enumerate() {
-        match ch {
-            '\\' | ']' | '[' | '&' | '~' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '-' => {
-                let at_edge = idx == 0 || idx + 1 == chars.len();
-                let repeated = (idx > 0 && chars.get(idx - 1) == Some(&'-'))
-                    || chars.get(idx + 1) == Some(&'-');
-                if at_edge || repeated {
-                    out.push('\\');
-                }
-                out.push('-');
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn compile_glob_body(normalized: &str, depth: usize) -> Result<String, String> {
-    let chars: Vec<char> = normalized.chars().collect();
-    let mut re = String::new();
-    let mut i = 0usize;
-    while let Some(&ch) = chars.get(i) {
-        if ch == '*' {
-            if chars.get(i + 1).copied() == Some('*') {
-                if chars.get(i + 2).copied() == Some('/') {
-                    re.push_str("(?:.*/)?");
-                    i += 3;
-                } else {
-                    re.push_str(".*");
-                    i += 2;
-                }
-            } else {
-                re.push_str("[^/]*");
-                i += 1;
-            }
-        } else if ch == '?' {
-            re.push_str("[^/]");
-            i += 1;
-        } else if ch == '[' {
-            if let Some(close) = find_closing_bracket(&chars, i) {
-                let raw_inner: String = chars.get(i + 1..close).unwrap_or(&[]).iter().collect();
-                let (negated, rest) = if let Some(r) = raw_inner.strip_prefix('!') {
-                    (true, r)
-                } else if let Some(r) = raw_inner.strip_prefix('^') {
-                    (true, r)
-                } else {
-                    (false, raw_inner.as_str())
-                };
-                let escaped = escape_glob_char_class_inner(rest);
-                if negated {
-                    // Rewrite TS `(?!/)[^{inner}]` without lookahead.
-                    re.push_str("[^/");
-                    re.push_str(&escaped);
-                    re.push(']');
-                } else {
-                    re.push('[');
-                    re.push_str(&escaped);
-                    re.push(']');
-                }
-                i = close + 1;
-            } else {
-                re.push_str("\\[");
-                i += 1;
-            }
-        } else if ch == '{' {
-            if let Some(close) = find_matching_brace(&chars, i) {
-                if depth >= MAX_GLOB_BRACE_DEPTH {
-                    return Err(format!(
-                        "Glob brace nesting exceeds maximum depth of {MAX_GLOB_BRACE_DEPTH}"
-                    ));
-                }
-                let inner: String = chars.get(i + 1..close).unwrap_or(&[]).iter().collect();
-                let parts = split_brace_alternatives(&inner);
-                let mut compiled = Vec::with_capacity(parts.len());
-                for part in &parts {
-                    compiled.push(compile_glob_body(&collapse_stars(part), depth + 1)?);
-                }
-                re.push_str("(?:");
-                re.push_str(&compiled.join("|"));
-                re.push(')');
-                i = close + 1;
-            } else {
-                re.push_str("\\{");
-                i += 1;
-            }
-        } else if ".+^$()|\\".contains(ch) {
-            re.push('\\');
-            re.push(ch);
-            i += 1;
-        } else {
-            re.push(ch);
-            i += 1;
-        }
-    }
-    Ok(re)
-}
-
-pub fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
-    let trimmed = pattern.trim().replace('\\', "/");
-    let no_dot = trimmed.strip_prefix("./").unwrap_or(&trimmed);
-    let normalized = collapse_stars(no_dot);
-    let body = compile_glob_body(&normalized, 0)
-        .map_err(|e| format!("Invalid glob pattern '{pattern}': {e}"))?;
-    let full = format!("^{body}$");
-    Regex::new(&full).map_err(|e| format!("Invalid glob pattern '{pattern}': {e}"))
-}
-
-#[derive(Debug, Clone)]
-pub struct WalkDirEntry {
-    pub name: String,
-    pub is_directory: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
-}
-
-const DEFAULT_DIR_CACHE_MAX_ENTRIES: usize = 4096;
-
-#[derive(Debug)]
-pub struct DirCache {
-    inner: Mutex<HashMap<PathBuf, Option<Arc<[WalkDirEntry]>>>>,
-    max_entries: usize,
-}
-
-impl Default for DirCache {
-    fn default() -> Self {
-        Self::new(DEFAULT_DIR_CACHE_MAX_ENTRIES)
-    }
-}
-
-impl DirCache {
-    #[must_use]
-    pub fn new(max_entries: usize) -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-            max_entries,
-        }
-    }
-
-    pub fn get(&self, dir: &Path) -> Option<Option<Arc<[WalkDirEntry]>>> {
-        self.inner.lock().ok()?.get(dir).cloned()
-    }
-
-    pub fn insert(&self, dir: PathBuf, entries: Option<Arc<[WalkDirEntry]>>) {
-        if let Ok(mut guard) = self.inner.lock()
-            && guard.len() < self.max_entries
-        {
-            guard.insert(dir, entries);
-        }
-    }
-}
 
 pub struct WalkOptions<'a> {
     pub max_files: usize,
     pub max_depth: usize,
     pub include_hidden: bool,
     pub ignore_dirs: Option<&'a HashSet<String>>,
-    pub file_filter: Option<&'a dyn Fn(&str) -> bool>,
+    pub file_filter: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub timeout_ms: Option<u64>,
     pub max_dirs: Option<usize>,
     pub dir_cache: Option<&'a DirCache>,
@@ -302,7 +57,7 @@ impl std::fmt::Debug for WalkOptions<'_> {
     }
 }
 
-pub type DirUnignoreFn<'a> = &'a dyn Fn(&str, &str) -> bool;
+pub type DirUnignoreFn<'a> = &'a (dyn Fn(&str, &str) -> bool + Sync);
 
 impl Default for WalkOptions<'_> {
     fn default() -> Self {
@@ -332,6 +87,23 @@ pub struct WalkResult {
     pub timed_out: bool,
     pub dirs_truncated: bool,
     pub permission_denied_count: usize,
+    /// Directories listed from memory because they had not changed since an earlier call.
+    pub dirs_reused: usize,
+    /// Directories that had to be read.
+    pub dirs_read: usize,
+}
+
+impl WalkResult {
+    /// Counts this walk as a cache hit when it reused more listings than it read. A walk served
+    /// entirely by another query of the same call counts as neither.
+    pub(crate) fn record_reuse(&self) {
+        if self.dirs_reused + self.dirs_read > 0 {
+            crate::utils::telemetry::record_cache_event(
+                crate::utils::telemetry::TelemetryCacheKind::FileIndex,
+                self.dirs_reused > self.dirs_read,
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,15 +113,45 @@ enum IgnoreMode {
     All,
 }
 
-struct WalkState<'a> {
+/// A directory waiting to be expanded, with the ignore state its parent hands down.
+#[derive(Clone)]
+struct Frame {
+    dir: PathBuf,
+    rel: String,
+    depth: usize,
+    chain: RuleChain,
+    mode: IgnoreMode,
+}
+
+/// What one directory contributes to the walk, in output order.
+#[derive(Default)]
+struct Expanded {
+    files: Vec<String>,
+    subdirs: Vec<Frame>,
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else if name.is_empty() {
+        parent.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+struct Walker<'a> {
     opts: &'a WalkOptions<'a>,
     deadline: Option<Instant>,
     root_prefix: String,
-    visited_dirs: usize,
-    result: WalkResult,
+    denied: AtomicUsize,
+    reused: AtomicUsize,
+    read: AtomicUsize,
+    /// Set when the deadline cut a directory's own ignore rules short.
+    rules_cut: AtomicBool,
 }
 
-impl WalkState<'_> {
+impl Walker<'_> {
     fn is_expired(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
@@ -361,122 +163,86 @@ impl WalkState<'_> {
         }
     }
 
-    fn read_dir_entries(&mut self, dir: &Path) -> Option<Arc<[WalkDirEntry]>> {
+    fn list(&self, dir: &Path) -> Option<Arc<DirListing>> {
         if let Some(cache) = self.opts.dir_cache
             && let Some(hit) = cache.get(dir)
         {
             return hit;
         }
-        let read_res = std::fs::read_dir(dir);
-        let Ok(iter) = read_res else {
-            if let Err(err) = read_res
-                && err.kind() == std::io::ErrorKind::PermissionDenied
-            {
-                self.result.permission_denied_count += 1;
+        let listing = match load_listing(dir) {
+            Ok((listing, reused)) => {
+                let counter = if reused { &self.reused } else { &self.read };
+                counter.fetch_add(1, Ordering::Relaxed);
+                Some(listing)
             }
-            if let Some(cache) = self.opts.dir_cache {
-                cache.insert(dir.to_path_buf(), None);
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    self.denied.fetch_add(1, Ordering::Relaxed);
+                }
+                None
             }
-            return None;
         };
-        let mut entries = Vec::new();
-        for item in iter.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            if let Ok(ft) = item.file_type() {
-                entries.push(WalkDirEntry {
-                    name,
-                    is_directory: ft.is_dir(),
-                    is_file: ft.is_file(),
-                    is_symlink: ft.is_symlink(),
-                });
-            }
-        }
-        entries.sort_by(|a, b| cmp_utf16(&a.name, &b.name));
-        let arc: Arc<[WalkDirEntry]> = Arc::from(entries);
         if let Some(cache) = self.opts.dir_cache {
-            cache.insert(dir.to_path_buf(), Some(Arc::clone(&arc)));
+            cache.insert(dir.to_path_buf(), listing.clone());
         }
-        Some(arc)
+        listing
     }
 
-    fn visit(
-        &mut self,
-        dir: &Path,
-        rel_dir: &str,
-        depth: usize,
-        inherited_rules: &[GitignoreRule],
-        mut ignore_mode: IgnoreMode,
-    ) -> bool {
-        if depth > self.opts.max_depth {
-            return true;
-        }
-        if self.is_expired() {
-            self.result.timed_out = true;
-            self.result.truncated = true;
-            return false;
-        }
-        if let Some(max_d) = self.opts.max_dirs
-            && self.visited_dirs >= max_d
-        {
-            self.result.dirs_truncated = true;
-            self.result.truncated = true;
-            return false;
-        }
-        self.visited_dirs += 1;
-
-        let Some(entries) = self.read_dir_entries(dir) else {
-            return true;
+    /// Applies every filter to one directory. Depends only on `frame` and the filesystem, so
+    /// directories can be expanded in any order and on any thread.
+    fn expand(&self, frame: &Frame) -> Expanded {
+        let mut out = Expanded::default();
+        let Some(listing) = self.list(&frame.dir) else {
+            return out;
         };
-
-        let owned_rules;
-        let active_rules: &[GitignoreRule] = if ignore_mode == IgnoreMode::Off {
-            inherited_rules
-        } else {
-            let mut present = HashSet::new();
-            for e in entries.iter() {
-                if e.name == ".git" {
-                    ignore_mode = IgnoreMode::All;
-                }
-                if (e.is_file || e.is_symlink)
-                    && crate::utils::gitignore::IGNORE_FILENAMES.contains(&e.name.as_str())
-                {
-                    present.insert(e.name.clone());
-                }
+        let mut mode = frame.mode;
+        let mut chain = &frame.chain;
+        let with_local;
+        if mode != IgnoreMode::Off {
+            if listing.has_git {
+                mode = IgnoreMode::All;
             }
-            if ignore_mode == IgnoreMode::NonGit {
-                present.remove(".gitignore");
-            }
-            if present.is_empty() {
-                inherited_rules
-            } else {
-                let dir_base = if self.root_prefix.is_empty() {
-                    rel_dir.to_string()
-                } else if rel_dir.is_empty() {
-                    self.root_prefix.clone()
-                } else {
-                    format!("{}/{rel_dir}", self.root_prefix)
-                };
+            let present: HashSet<String> = listing
+                .ignore_files
+                .iter()
+                .filter(|name| mode == IgnoreMode::All || **name != ".gitignore")
+                .map(|name| (*name).to_string())
+                .collect();
+            if !present.is_empty() {
                 let local = load_dir_ignore_rules_sync(
-                    dir,
-                    &dir_base,
+                    &frame.dir,
+                    &join_rel(&self.root_prefix, &frame.rel),
                     &present,
                     self.opts.ignore_cache,
                     self.deadline,
                 );
-                if local.is_empty() {
-                    inherited_rules
-                } else {
-                    let mut combined = Vec::with_capacity(inherited_rules.len() + local.len());
-                    combined.extend_from_slice(inherited_rules);
-                    combined.extend(local);
-                    owned_rules = combined;
-                    &owned_rules
+                if self.is_expired() {
+                    self.rules_cut.store(true, Ordering::Relaxed);
                 }
+                with_local = frame.chain.child(&frame.dir, local);
+                chain = &with_local;
             }
+        }
+        let verdicts = (mode != IgnoreMode::Off && !chain.rules().is_empty()).then(|| {
+            listing.verdicts(chain.id(), |entry| {
+                !entry.is_symlink
+                    && is_gitignored(
+                        &join_rel(&frame.rel, &entry.name),
+                        EntryKind::from_is_dir(entry.is_directory),
+                        chain.rules(),
+                        &self.root_prefix,
+                    )
+            })
+        });
+        let is_ignored = |idx: usize| {
+            verdicts
+                .as_ref()
+                .is_some_and(|v| v.get(idx).copied().unwrap_or(false))
         };
+        let filter_beats_ignore =
+            self.opts.file_filter.is_some() && self.opts.file_filter_overrides_ignore;
 
-        let mut subdirs: Vec<(PathBuf, String, IgnoreMode)> = Vec::new();
-        for entry in entries.iter() {
+        for (idx, entry) in listing.entries.iter().enumerate() {
             let name = entry.name.as_str();
             if !self.opts.include_hidden
                 && name.starts_with('.')
@@ -484,73 +250,218 @@ impl WalkState<'_> {
             {
                 continue;
             }
-            let rel_posix = if rel_dir.is_empty() {
-                name.to_string()
-            } else {
-                format!("{rel_dir}/{name}")
-            };
             if entry.is_directory {
-                if self.is_ignored_dir_name(name) {
+                if frame.depth >= self.opts.max_depth || self.is_ignored_dir_name(name) {
                     continue;
                 }
-                let mut child_mode = ignore_mode;
-                if ignore_mode != IgnoreMode::Off
-                    && !active_rules.is_empty()
-                    && is_gitignored(
-                        &rel_posix,
-                        crate::utils::gitignore::EntryKind::Dir,
-                        active_rules,
-                        &self.root_prefix,
-                    )
-                {
+                let rel = join_rel(&frame.rel, name);
+                let mut child_mode = mode;
+                if is_ignored(idx) {
                     if self
                         .opts
                         .unignore_gitignore_dir
-                        .is_some_and(|f| f(name, &rel_posix))
+                        .is_some_and(|f| f(name, &rel))
                     {
                         child_mode = IgnoreMode::Off;
                     } else {
                         continue;
                     }
                 }
-                subdirs.push((dir.join(name), rel_posix, child_mode));
+                out.subdirs.push(Frame {
+                    dir: frame.dir.join(name),
+                    rel,
+                    depth: frame.depth + 1,
+                    chain: chain.clone(),
+                    mode: child_mode,
+                });
             } else if entry.is_file {
-                let skip_ignore =
-                    self.opts.file_filter.is_some() && self.opts.file_filter_overrides_ignore;
-                if ignore_mode != IgnoreMode::Off
-                    && !skip_ignore
-                    && !active_rules.is_empty()
-                    && is_gitignored(
-                        &rel_posix,
-                        crate::utils::gitignore::EntryKind::File,
-                        active_rules,
-                        &self.root_prefix,
-                    )
-                {
+                if !filter_beats_ignore && is_ignored(idx) {
                     continue;
                 }
-                if let Some(filter) = self.opts.file_filter
-                    && !filter(&rel_posix)
-                {
-                    continue;
+                let rel = join_rel(&frame.rel, name);
+                if self.opts.file_filter.is_none_or(|filter| filter(&rel)) {
+                    out.files.push(rel);
                 }
-                if self.result.files.len() >= self.opts.max_files {
-                    self.result.truncated = true;
-                    return false;
-                }
-                self.result.files.push(rel_posix);
             }
         }
+        out
+    }
 
-        if depth >= self.opts.max_depth {
+    /// Expands directories ahead of [`Self::assemble`]. Small trees stay on this thread.
+    fn prefetch(&self, root: Frame) -> HashMap<PathBuf, Expanded> {
+        let limit = self.opts.max_dirs.unwrap_or(usize::MAX);
+        let mut done = HashMap::new();
+        let mut files = 0usize;
+        let mut pending = vec![root];
+        while done.len() < limit && files <= self.opts.max_files && !self.is_expired() {
+            let Some(frame) = pending.pop() else {
+                break;
+            };
+            let node = self.expand(&frame);
+            files += node.files.len();
+            pending.extend(node.subdirs.iter().rev().cloned());
+            done.insert(frame.dir, node);
+            if done.len() >= SERIAL_DIRS && pending.len() >= MIN_PARALLEL_FRONTIER {
+                let frontier = Frontier::new(pending, limit.saturating_sub(done.len()));
+                done.extend(self.expand_in_parallel(&frontier));
+                break;
+            }
+        }
+        done
+    }
+
+    fn expand_in_parallel(&self, frontier: &Frontier) -> Vec<(PathBuf, Expanded)> {
+        let drain = || {
+            let mut out = Vec::new();
+            while let Some(mut batch) = frontier.take() {
+                for frame in std::mem::take(&mut batch.frames) {
+                    if self.is_expired() {
+                        frontier.close();
+                        break;
+                    }
+                    let node = self.expand(&frame);
+                    batch.children.extend(node.subdirs.iter().cloned());
+                    out.push((frame.dir, node));
+                }
+            }
+            out
+        };
+        std::thread::scope(|scope| {
+            // A thread that cannot start only leaves more work for the others.
+            let helpers: Vec<_> = (1..WALK_WORKERS)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, drain).ok())
+                .collect();
+            let mut all = drain();
+            for helper in helpers {
+                all.extend(helper.join().unwrap_or_default());
+            }
+            all
+        })
+    }
+
+    /// Replays the expansions depth-first, so that limits cut the same files whatever order the
+    /// directories were read in. Returns `false` once a limit ends the walk.
+    fn assemble(
+        &self,
+        frame: &Frame,
+        done: &mut HashMap<PathBuf, Expanded>,
+        visited: &mut usize,
+        result: &mut WalkResult,
+    ) -> bool {
+        let ready = done.remove(&frame.dir);
+        if ready.is_none() && self.is_expired() {
+            result.timed_out = true;
+            result.truncated = true;
+            // Keep going: later directories that were read in time still hold valid results.
             return true;
         }
-        for (sub_abs, sub_rel, child_mode) in subdirs {
-            if !self.visit(&sub_abs, &sub_rel, depth + 1, active_rules, child_mode) {
+        if self.opts.max_dirs.is_some_and(|max| *visited >= max) {
+            result.dirs_truncated = true;
+            result.truncated = true;
+            return false;
+        }
+        *visited += 1;
+        let node = ready.unwrap_or_else(|| self.expand(frame));
+        for file in node.files {
+            if result.files.len() >= self.opts.max_files {
+                result.truncated = true;
                 return false;
             }
+            result.files.push(file);
         }
-        true
+        node.subdirs
+            .iter()
+            .all(|sub| self.assemble(sub, done, visited, result))
+    }
+}
+
+/// Directories to expand on this thread before paying for helpers.
+const SERIAL_DIRS: usize = 64;
+const MIN_PARALLEL_FRONTIER: usize = 16;
+const WALK_WORKERS: usize = 8;
+
+struct FrontierState {
+    queue: Vec<Frame>,
+    active_batches: usize,
+    remaining: usize,
+}
+
+/// The shared list of directories still to expand.
+struct Frontier {
+    state: Mutex<FrontierState>,
+    changed: Condvar,
+}
+
+impl Frontier {
+    const fn new(queue: Vec<Frame>, remaining: usize) -> Self {
+        Self {
+            state: Mutex::new(FrontierState {
+                queue,
+                active_batches: 0,
+                remaining,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Waits for work. Returns `None` when no batch is left that could still add any.
+    fn take(&self) -> Option<Batch<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.remaining == 0 {
+                return None;
+            }
+            if !state.queue.is_empty() {
+                let share = state.queue.len().div_ceil(WALK_WORKERS * 2).min(16);
+                let count = share.min(state.remaining);
+                let start = state.queue.len().saturating_sub(count);
+                let frames: Vec<Frame> = state.queue.drain(start..).rev().collect();
+                state.remaining -= frames.len();
+                state.active_batches += 1;
+                return Some(Batch {
+                    frontier: self,
+                    frames,
+                    children: Vec::new(),
+                });
+            }
+            if state.active_batches == 0 {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remaining = 0;
+        self.changed.notify_all();
+    }
+}
+
+/// Work taken from a [`Frontier`]. Dropping it hands over the children, also while unwinding, so
+/// a panic in one worker cannot leave the others waiting.
+struct Batch<'f> {
+    frontier: &'f Frontier,
+    frames: Vec<Frame>,
+    children: Vec<Frame>,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .frontier
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.queue.extend(self.children.drain(..).rev());
+        state.active_batches -= 1;
+        drop(state);
+        self.frontier.changed.notify_all();
     }
 }
 
@@ -561,7 +472,7 @@ pub fn walk_files_sync(root_dir: &Path, opts: &WalkOptions<'_>) -> WalkResult {
         .timeout_ms
         .filter(|&ms| ms > 0)
         .map(|ms| Instant::now() + Duration::from_millis(ms));
-    let (root_prefix, initial_mode, initial_rules) = if opts.respect_gitignore {
+    let (root_prefix, mode, rules) = if opts.respect_gitignore {
         let ctx = load_ancestor_ignore_context_sync(
             &resolved_root,
             opts.ignore_cache,
@@ -577,44 +488,35 @@ pub fn walk_files_sync(root_dir: &Path, opts: &WalkOptions<'_>) -> WalkResult {
     } else {
         (String::new(), IgnoreMode::Off, Vec::new())
     };
-    let mut state = WalkState {
+    let mut base = resolved_root.clone();
+    for _ in root_prefix.split('/').filter(|seg| !seg.is_empty()) {
+        base.pop();
+    }
+    let walker = Walker {
         opts,
         deadline,
         root_prefix,
-        visited_dirs: 0,
-        result: WalkResult::default(),
+        denied: AtomicUsize::new(0),
+        reused: AtomicUsize::new(0),
+        read: AtomicUsize::new(0),
+        rules_cut: AtomicBool::new(false),
     };
-    state.visit(&resolved_root, "", 0, &initial_rules, initial_mode);
-    state.result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn glob_char_class_and_brace_depth_limits() {
-        let re = glob_to_regex("a[x[]b");
-        assert!(re.is_ok(), "expected a[x[]b to compile: {re:?}");
-        if let Ok(r) = re {
-            assert!(r.is_match("a[b"));
-            assert!(r.is_match("axb"));
-            assert!(!r.is_match("ab"));
-        }
-        assert!(glob_to_regex("a[a--z]b").is_ok());
-        assert!(glob_to_regex("a[a&&b]b").is_ok());
-        assert!(glob_to_regex("a[a~~b]b").is_ok());
-
-        let ok_nested = format!("{}x{}", "{".repeat(16), "}".repeat(16));
-        assert!(glob_to_regex(&ok_nested).is_ok());
-        let too_deep = format!("{}x{}", "{".repeat(17), "}".repeat(17));
-        assert!(glob_to_regex(&too_deep).is_err());
+    let root = Frame {
+        dir: resolved_root,
+        rel: String::new(),
+        depth: 0,
+        chain: RuleChain::root(&base, rules),
+        mode,
+    };
+    let mut done = walker.prefetch(root.clone());
+    let mut result = WalkResult::default();
+    walker.assemble(&root, &mut done, &mut 0, &mut result);
+    if walker.rules_cut.into_inner() {
+        result.timed_out = true;
+        result.truncated = true;
     }
-
-    #[test]
-    fn dir_cache_default_accepts_entries() {
-        let cache = DirCache::default();
-        cache.insert(PathBuf::from("/tmp/a"), None);
-        assert!(cache.get(Path::new("/tmp/a")).is_some());
-    }
+    result.permission_denied_count = walker.denied.into_inner();
+    result.dirs_reused = walker.reused.into_inner();
+    result.dirs_read = walker.read.into_inner();
+    result
 }

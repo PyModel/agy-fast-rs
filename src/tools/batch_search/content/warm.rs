@@ -1,0 +1,119 @@
+//! Indexes a repository in the background after its first content search, so that the first
+//! search of each further folder does not have to read it.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+use super::{QueryBudgetContext, read_scannable_file, walk_content_files_sync};
+use crate::tools::batch_search::{DEFAULT_WALK_MAX_DIRS, DEFAULT_WALK_TIMEOUT_MS};
+use crate::utils::arg_validation::{ParsedArrayResult, parse_maybe_json_array};
+use crate::utils::fs_utils::resolve_path;
+use crate::utils::gitignore::{DEFAULT_MAX_IGNORE_CACHE_ENTRIES, IgnoreCache};
+use crate::utils::workspace_cache::content_index;
+
+const MAX_DURATION: Duration = Duration::from_secs(30);
+const MAX_READ_BYTES: usize = 256 * 1024 * 1024;
+const FILES_PER_BATCH: usize = 64;
+
+static FOREGROUND_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds back background indexing while a search runs.
+pub(crate) struct ForegroundSearch(());
+
+impl ForegroundSearch {
+    pub(crate) fn enter() -> Self {
+        FOREGROUND_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for ForegroundSearch {
+    fn drop(&mut self) {
+        FOREGROUND_SEARCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Starts indexing the workspace of a finished `batch_search` call. Each workspace is indexed
+/// once per process, and only when the call searched contents inside a repository.
+pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_cwd: &Path) {
+    static STARTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    if !cfg!(unix) || !searches_contents(args) {
+        return;
+    }
+    let cwd = match args.get("cwd").and_then(Value::as_str) {
+        Some(cwd) if !cwd.is_empty() => resolve_path(cwd, Some(default_cwd)),
+        _ => default_cwd.to_path_buf(),
+    };
+    let is_new = STARTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(cwd.clone());
+    if is_new && cwd.ancestors().any(|dir| dir.join(".git").exists()) {
+        // Detached on purpose: the process never waits for it, and a failed start costs nothing.
+        let _ = std::thread::Builder::new()
+            .name("index-workspace".to_owned())
+            .spawn(move || index_workspace(&cwd));
+    }
+}
+
+fn searches_contents(args: &Map<String, Value>) -> bool {
+    let ParsedArrayResult::Ok(queries) = parse_maybe_json_array(args.get("queries")) else {
+        return false;
+    };
+    queries.iter().any(|query| {
+        matches!(
+            query.get("type").and_then(Value::as_str),
+            Some("text" | "regex" | "symbol")
+        )
+    })
+}
+
+fn index_workspace(root: &Path) {
+    let deadline = Instant::now() + MAX_DURATION;
+    let yield_to_searches = || {
+        while FOREGROUND_SEARCHES.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    yield_to_searches();
+    let budget = QueryBudgetContext {
+        call_deadline: deadline,
+        walk_timeout_ms: DEFAULT_WALK_TIMEOUT_MS,
+        walk_max_dirs: DEFAULT_WALK_MAX_DIRS,
+        dir_cache: None,
+        ignore_cache: Some(Arc::new(IgnoreCache::new(DEFAULT_MAX_IGNORE_CACHE_ENTRIES))),
+        walk_cache: None,
+    };
+    let walked = walk_content_files_sync(root, root, false, DEFAULT_WALK_TIMEOUT_MS, &budget);
+    let mut read_bytes = 0usize;
+    for batch in walked.files.chunks(FILES_PER_BATCH) {
+        let paths: Vec<PathBuf> = batch.iter().map(|rel| root.join(rel)).collect();
+        let known = content_index::lookup(
+            paths.iter().map(|path| path.to_str().unwrap_or_default()),
+            &[],
+        );
+        let mut fresh = Vec::new();
+        for (path, known) in paths.iter().zip(known) {
+            yield_to_searches();
+            if Instant::now() >= deadline || read_bytes >= MAX_READ_BYTES {
+                return;
+            }
+            if known.is_none()
+                && let Some(key) = path.to_str()
+                && let Ok(read) = read_scannable_file(path, None, true)
+            {
+                read_bytes += read.text.map_or(0, |text| text.len());
+                fresh.extend(read.fresh.map(|file| (key.to_owned(), file)));
+            }
+        }
+        // A full index starts over, which would undo the work for the files searched most.
+        if !content_index::record_if_room(fresh) {
+            return;
+        }
+    }
+}

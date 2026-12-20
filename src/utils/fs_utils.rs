@@ -9,13 +9,16 @@ use crate::utils::utf16::utf16_len;
 use encoding_rs::GB18030;
 
 mod cache_paths;
+mod glob;
+mod listing;
 mod strict_dir;
 mod walk;
 pub(crate) use cache_paths::{resolve_agy_fast_cache_dir, resolve_gemini_base_dir};
+pub use glob::glob_to_regex;
+pub use listing::{DirCache, DirListing, WalkDirEntry};
+pub(crate) use listing::{clear_listings, is_settled};
 pub(crate) use strict_dir::create_strict_dir_0700;
-pub use walk::{
-    DirCache, DirUnignoreFn, WalkDirEntry, WalkOptions, WalkResult, glob_to_regex, walk_files_sync,
-};
+pub use walk::{DirUnignoreFn, WalkOptions, WalkResult, walk_files_sync};
 
 pub const DEFAULT_IGNORE_DIR_LIST: &[&str] = &[
     ".git",

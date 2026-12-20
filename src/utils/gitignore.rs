@@ -13,6 +13,9 @@ use regex::Regex;
 
 use crate::utils::fs_utils::{home_dir, read_regular_file_nofollow_bounded};
 
+mod chain;
+pub(crate) use chain::RuleChain;
+
 pub type IgnoreRulePriority = u8; // 0, 1, 2, or 3
 
 pub const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
@@ -28,7 +31,7 @@ const STACK_PATH_SEGS_CAP: usize = 16;
 static GITDIR_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SegmentCharToken {
     Star,
     Qmark,
@@ -40,13 +43,13 @@ enum SegmentCharToken {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PatternSegment {
     Globstar { require_one: bool },
     Seg(Vec<SegmentCharToken>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FastMatcher {
     BasenameExact(String),
     BasenameSuffix(String),
@@ -54,7 +57,7 @@ enum FastMatcher {
     General,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitignoreRule {
     pub base_dir: String,
     pub negated: bool,
