@@ -194,6 +194,7 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
         fast.insert("command".into(), Value::String(cmd.into()));
     } else if existing_cmd.is_empty()
         || existing_cmd == NATIVE_MCP_COMMAND
+        || existing_cmd == "agy-fast-mcp"
         || existing_cmd == "agy-fast"
         || !is_native_mcp_command(&existing_cmd)
         || unexpanded
