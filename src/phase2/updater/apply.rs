@@ -43,7 +43,14 @@ pub(super) struct UpdateLockGuard {
     #[cfg(not(unix))]
     token: String,
     #[cfg(unix)]
-    _file: File,
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 #[cfg(not(unix))]
@@ -86,10 +93,11 @@ fn acquire_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
             .and_then(|()| f.flush())
             .is_err()
         {
+            let _ = flock(&f, FlockOperation::Unlock);
             let _ = fs::remove_file(lock_path);
             return Ok(None);
         }
-        Ok(Some(UpdateLockGuard { _file: f }))
+        Ok(Some(UpdateLockGuard { file: f }))
     }
 
     #[cfg(not(unix))]

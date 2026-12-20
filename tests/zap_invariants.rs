@@ -743,6 +743,96 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn s1_updater_lock_releases_under_concurrent_child_spawn() -> Result<(), Box<dyn std::error::Error>>
+{
+    use agy_fast::phase2::updater::{
+        EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateRunOptions, UpdateRunStatus,
+        run_plugin_update,
+    };
+
+    struct MockReleaseHttp;
+    impl HttpClient for MockReleaseHttp {
+        fn get(
+            &self,
+            url: &str,
+            _headers: &[(&str, &str)],
+            _timeout_ms: u64,
+        ) -> Result<HttpResponse, String> {
+            if url == "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest" {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"tag_name":"v0.9.9","html_url":"https://github.com/PyModel/agy-fast-rs/releases/tag/v0.9.9"}"#.to_string(),
+                })
+            } else {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                })
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let plugin_dir = tmp.path().join("plugin");
+    fs::create_dir_all(plugin_dir.join("rules"))?;
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.1.0"}"#,
+    )?;
+    fs::write(
+        plugin_dir.join("mcp_config.json"),
+        r#"{"mcpServers":{"fast":{"command":"/usr/bin/non-native-server","args":[]}}}"#,
+    )?;
+    fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#)?;
+
+    let mut env = EnvMap::new();
+    env.insert(
+        "AGY_FAST_CACHE_DIR".to_string(),
+        tmp.path().join("cache").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "HOME".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
+
+    let cwd = tmp.path().to_path_buf();
+    let spawner = std::thread::spawn(move || -> bool {
+        (0..20).all(|_| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", ":"])
+                .current_dir(&cwd)
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    });
+
+    let client = MockReleaseHttp;
+    for i in 0..10 {
+        let res = run_plugin_update(&UpdateRunOptions {
+            plugin_dir: plugin_dir.clone(),
+            check_only: false,
+            force: true,
+            background: false,
+            channel: Some(UpdateChannel::Release),
+            repo_url: Some("https://github.com/PyModel/agy-fast-rs".to_string()),
+            timeout_ms: Some(15_000),
+            env: Some(&env),
+            http_client: Some(&client),
+            checksums_text: None,
+        });
+        assert_eq!(
+            res.status,
+            UpdateRunStatus::Error,
+            "iteration {i} must not hit SkippedLocked: {res:?}"
+        );
+    }
+
+    assert!(spawner.join().is_ok_and(|ok| ok));
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 

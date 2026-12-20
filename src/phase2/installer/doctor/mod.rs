@@ -27,7 +27,9 @@ use crate::utils::telemetry::{
     dropped_event_count, is_telemetry_enabled, read_events, resolve_telemetry_paths,
 };
 
-pub(crate) use trust::{compute_regular_file_sha256_hex, project_workspace_from_target};
+pub(crate) use trust::{
+    compute_regular_file_sha256_hex, matches_running_exe, project_workspace_from_target,
+};
 use trust::{
     is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,
     resolve_trusted_hook_executable,

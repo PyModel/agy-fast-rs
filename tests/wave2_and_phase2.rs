@@ -15,6 +15,7 @@ use agy_fast::phase2::installer::rules::{
     apply_rules_profile_to_copied_plugin_dir, render_swarm_brief, restore_local_rule_files,
     snapshot_local_rule_files,
 };
+use agy_fast::phase2::installer::shims::{extract_legacy_ps1_shim_target, is_legacy_owned_ps1};
 use agy_fast::phase2::installer::{parse_args, tool_profile_tools, validate_command_options};
 use agy_fast::phase2::updater::{
     EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState, compare_semver,
@@ -427,5 +428,212 @@ fn installer_args_rules_preservation_and_status_doctor_cli() -> TestResult {
         doctor_json.as_object().is_some_and(|m| !m.is_empty()),
         "doctor --json must emit a non-empty JSON object, got: {doctor_json}"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> TestResult {
+    use agy_fast::phase2::installer::config::copied_plugin_skip_reason;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    // Missing directory returns Some("missing"), never None.
+    assert_eq!(
+        copied_plugin_skip_reason(&tmp.path().join("absent-plugin")),
+        Some("missing")
+    );
+
+    // Untrusted workspace-local PATH executable must NOT be executed during doctor.
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let ws = tmp.path().join("workspace");
+    let ws_bin = ws.join("tools");
+    let canary = tmp.path().join("canary-ran");
+    let mock_bin = tmp.path().join("mock-bin");
+    let mock_log = tmp.path().join("agy-no-enable.log");
+    for d in [&home, &ws_bin, &mock_bin] {
+        fs::create_dir_all(d)?;
+    }
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = ws_bin.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho agy-fast\n",
+                canary.display()
+            ),
+        )?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let mock_agy = mock_bin.join("agy");
+    fs::write(
+        &mock_agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in --version) echo '1.6.1';; esac\nexit 0\n",
+            mock_log.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:{}:/usr/bin:/bin", mock_bin.display(), ws_bin.display());
+
+    // Global install --no-enable must stay on filesystem path and never call `agy plugin install`.
+    let inst = Command::new(BIN)
+        .args(["install", "--no-enable", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "install --no-enable failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let agy_log = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !agy_log.contains("plugin install"),
+        "--no-enable must not delegate to agy plugin install, log:\n{agy_log}"
+    );
+
+    // Doctor must refuse to probe workspace-local PATH binaries.
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .output()?;
+    assert!(doc.status.success());
+    assert!(
+        !canary.exists(),
+        "doctor executed untrusted workspace PATH binary!"
+    );
+    let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
+    let shims = doc_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "unmanaged"),
+        "untrusted workspace PATH binary must be unmanaged: {shims:?}"
+    );
+
+    // Nested cwd inside a repo with `ws/.git` must still refuse `ws/tools` on PATH.
+    fs::create_dir_all(ws.join(".git"))?;
+    let nested = ws.join("a/b/nested");
+    fs::create_dir_all(&nested)?;
+    let doc_nested = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .output()?;
+    assert!(doc_nested.status.success());
+    assert!(
+        !canary.exists(),
+        "doctor executed untrusted repo-level PATH binary from nested cwd!"
+    );
+    let nested_json: Value = serde_json::from_slice(&doc_nested.stdout)?;
+    let nested_shims = nested_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        nested_shims.iter().all(|s| s["status"] == "unmanaged"),
+        "nested cwd must still report repo PATH binary as unmanaged: {nested_shims:?}"
+    );
+
+    // Trusted `$HOME/.cargo/bin` executable must be accepted as external even when cwd == $HOME.
+    let cargo_bin = home.join(".cargo/bin");
+    fs::create_dir_all(&cargo_bin)?;
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = cargo_bin.join(name);
+        fs::write(&p, "#!/bin/sh\necho agy-fast\n")?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let cargo_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        mock_bin.display(),
+        cargo_bin.display()
+    );
+    let doc_cargo = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &cargo_path)
+        .output()?;
+    assert!(doc_cargo.status.success());
+    let cargo_json: Value = serde_json::from_slice(&doc_cargo.stdout)?;
+    let cargo_shims = cargo_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        cargo_shims.iter().all(|s| s["status"] == "external"),
+        "trusted ~/.cargo/bin shims must be external even when cwd == HOME: {cargo_shims:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_ps1_shim_parses_unicode_json_target_and_rejects_sibling_prefix() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let plugin_dir = tmp.path().join("José-日本語").join("agy-fast");
+    let expected_bin = plugin_dir.join("bin").join("agy-fast-mcp");
+    let sibling_bin = tmp
+        .path()
+        .join("José-日本語")
+        .join("agy-fast-2")
+        .join("bin")
+        .join("agy-fast-mcp");
+    let shim_dir = tmp.path().join("shims");
+    fs::create_dir_all(&shim_dir)?;
+
+    let owned_json = serde_json::to_string(&expected_bin.to_string_lossy().into_owned())?;
+    let sibling_json = serde_json::to_string(&sibling_bin.to_string_lossy().into_owned())?;
+
+    let owned_txt = format!("# agy-fast-managed-shim\r\n# agy-fast-target: {owned_json}\r\n");
+    assert_eq!(
+        extract_legacy_ps1_shim_target(&owned_txt),
+        Some(expected_bin.clone())
+    );
+    let owned_path = shim_dir.join("owned.ps1");
+    fs::write(&owned_path, &owned_txt)?;
+    assert!(is_legacy_owned_ps1(&owned_path, &expected_bin, &plugin_dir));
+
+    let sibling_path = shim_dir.join("sibling.ps1");
+    fs::write(
+        &sibling_path,
+        format!("# agy-fast-managed-shim\r\n# agy-fast-target: {sibling_json}\r\n"),
+    )?;
+    assert!(!is_legacy_owned_ps1(
+        &sibling_path,
+        &expected_bin,
+        &plugin_dir
+    ));
+
+    let unmarked_path = shim_dir.join("unmarked.ps1");
+    fs::write(
+        &unmarked_path,
+        format!("# agy-fast-target: {owned_json}\r\n"),
+    )?;
+    assert_eq!(
+        extract_legacy_ps1_shim_target(&fs::read_to_string(&unmarked_path)?),
+        None
+    );
+    assert!(!is_legacy_owned_ps1(
+        &unmarked_path,
+        &expected_bin,
+        &plugin_dir
+    ));
+
+    let substring_only = shim_dir.join("substring.ps1");
+    fs::write(
+        &substring_only,
+        format!(
+            "# agy-fast-managed-shim\r\nWrite-Output \"{}\"\r\n",
+            expected_bin.display()
+        ),
+    )?;
+    assert!(!is_legacy_owned_ps1(
+        &substring_only,
+        &expected_bin,
+        &plugin_dir
+    ));
     Ok(())
 }

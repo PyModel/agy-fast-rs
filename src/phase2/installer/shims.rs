@@ -24,43 +24,20 @@ enum ShimKind {
     WindowsCmd,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ShimSpec {
-    logical_name: &'static str,
-    file_name: &'static str,
-    invoke_as_installer: bool,
-    kind: ShimKind,
-}
-
-const SHIM_SPECS: &[ShimSpec] = if cfg!(windows) {
+const SHIM_SPECS: &[(&str, &str, bool, ShimKind)] = if cfg!(windows) {
     &[
-        ShimSpec {
-            logical_name: "agy-fast-mcp",
-            file_name: "agy-fast-mcp.cmd",
-            invoke_as_installer: false,
-            kind: ShimKind::WindowsCmd,
-        },
-        ShimSpec {
-            logical_name: PLUGIN_NAME,
-            file_name: "agy-fast.cmd",
-            invoke_as_installer: true,
-            kind: ShimKind::WindowsCmd,
-        },
+        (
+            "agy-fast-mcp",
+            "agy-fast-mcp.cmd",
+            false,
+            ShimKind::WindowsCmd,
+        ),
+        (PLUGIN_NAME, "agy-fast.cmd", true, ShimKind::WindowsCmd),
     ]
 } else {
     &[
-        ShimSpec {
-            logical_name: "agy-fast-mcp",
-            file_name: "agy-fast-mcp",
-            invoke_as_installer: false,
-            kind: ShimKind::UnixSymlink,
-        },
-        ShimSpec {
-            logical_name: PLUGIN_NAME,
-            file_name: "agy-fast",
-            invoke_as_installer: true,
-            kind: ShimKind::UnixSymlink,
-        },
+        ("agy-fast-mcp", "agy-fast-mcp", false, ShimKind::UnixSymlink),
+        (PLUGIN_NAME, "agy-fast", true, ShimKind::UnixSymlink),
     ]
 };
 
@@ -91,23 +68,11 @@ pub fn is_dir_on_path(dir: &Path) -> bool {
     })
 }
 
-fn is_trusted_external_bin_path(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    let Ok(real) = fs::canonicalize(path) else {
-        return false;
-    };
-    if let Ok(cwd) = std::env::current_dir()
-        && let Ok(cwd_real) = fs::canonicalize(cwd)
-        && real.starts_with(&cwd_real)
-    {
-        return false;
-    }
+fn is_safe_external_file(real: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = fs::metadata(&real) else {
+        let Ok(meta) = fs::metadata(real) else {
             return false;
         };
         let uid = rustix::process::getuid().as_raw();
@@ -115,20 +80,83 @@ fn is_trusted_external_bin_path(path: &Path) -> bool {
         if !meta.is_file() || !ok_m(&meta) {
             return false;
         }
-        if let Some(p) = real.parent()
-            && !fs::metadata(p).is_ok_and(|pm| pm.is_dir() && ok_m(&pm))
-        {
-            return false;
-        }
+        real.parent()
+            .is_none_or(|p| fs::metadata(p).is_ok_and(|pm| pm.is_dir() && ok_m(&pm)))
     }
-    true
+    #[cfg(not(unix))]
+    {
+        fs::metadata(real).is_ok_and(|m| m.is_file())
+    }
+}
+
+fn is_trusted_external_root(real: &Path) -> bool {
+    let home = config::get_home_dir();
+    let home_real = fs::canonicalize(&home).unwrap_or(home);
+    #[cfg(unix)]
+    {
+        const SYS_ROOTS: &[&str] = &[
+            "/opt/homebrew/bin",
+            "/opt/homebrew/Cellar",
+            "/usr/local/bin",
+            "/usr/local/Cellar",
+            "/usr/bin",
+            "/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/home/linuxbrew/.linuxbrew/Cellar",
+            "/opt/local/bin",
+            "/nix/store",
+            "/run/current-system/sw/bin",
+            "/snap/bin",
+        ];
+        SYS_ROOTS.iter().any(|r| real.starts_with(r))
+            || [".cargo/bin", ".local/bin", ".nix-profile/bin"]
+                .iter()
+                .any(|rel| real.starts_with(home_real.join(rel)))
+    }
+    #[cfg(not(unix))]
+    {
+        let rc = canonicalize_entry_compare_path(real);
+        let under = |b: &Path| Path::new(&rc).starts_with(canonicalize_entry_compare_path(b));
+        [".cargo/bin", ".local/bin", "scoop"]
+            .iter()
+            .any(|rel| under(&home_real.join(rel)))
+            || [
+                ("LOCALAPPDATA", "Programs"),
+                ("LOCALAPPDATA", "Microsoft\\WinGet"),
+                ("ProgramData", "chocolatey"),
+                ("ProgramFiles", ""),
+                ("ProgramFiles(x86)", ""),
+            ]
+            .iter()
+            .any(|&(k, sub)| {
+                std::env::var_os(k)
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|v| {
+                        let b = PathBuf::from(v);
+                        under(&if sub.is_empty() { b } else { b.join(sub) })
+                    })
+            })
+    }
 }
 
 fn is_agy_fast_executable(path: &Path) -> bool {
-    if !is_trusted_external_bin_path(path) {
+    let Ok(real) = (if path.is_absolute() {
+        fs::canonicalize(path)
+    } else {
+        return false;
+    }) else {
+        return false;
+    };
+    if !is_safe_external_file(&real) {
         return false;
     }
-    let mut cmd = Command::new(path);
+    if super::doctor::matches_running_exe(&real) {
+        return true;
+    }
+    if !is_trusted_external_root(&real) {
+        return false;
+    }
+    let mut cmd = Command::new(&real);
     cmd.arg("--help");
     agy_cli::spawn_and_capture(
         &mut cmd,
@@ -275,23 +303,20 @@ pub fn sync_bin_shims(
     }
 
     let mut planned = Vec::with_capacity(SHIM_SPECS.len());
-    for spec in SHIM_SPECS {
-        let path = shim_dir.join(spec.file_name);
-        validate_shim_destination(&path, spec.kind, &target_bin, plugin_dir)?;
-        let body = if spec.kind == ShimKind::WindowsCmd {
-            Some(render_windows_cmd_shim(
-                &target_bin,
-                spec.invoke_as_installer,
-            )?)
+    for &(_logical, file_name, invoke_as_installer, kind) in SHIM_SPECS {
+        let path = shim_dir.join(file_name);
+        validate_shim_destination(&path, kind, &target_bin, plugin_dir)?;
+        let body = if kind == ShimKind::WindowsCmd {
+            Some(render_windows_cmd_shim(&target_bin, invoke_as_installer)?)
         } else {
             None
         };
-        planned.push((spec, path, body));
+        planned.push((file_name, kind, path, body));
     }
 
     let mut installed = Vec::with_capacity(planned.len());
-    for (spec, shim_path, body) in planned {
-        match spec.kind {
+    for (file_name, kind, shim_path, body) in planned {
+        match kind {
             ShimKind::WindowsCmd => {
                 if let Some(txt) = body {
                     write_file_atomically(&shim_path, &txt, None)?;
@@ -301,14 +326,13 @@ pub fn sync_bin_shims(
                 #[cfg(unix)]
                 {
                     let tmp = shim_dir.join(format!(
-                        ".{}.agy-shim-{}",
-                        spec.file_name,
+                        ".{file_name}.agy-shim-{}",
                         crate::utils::fs_utils::random_hex_bytes(8)
                     ));
                     let _ = fs::remove_file(&tmp);
                     std::os::unix::fs::symlink(&target_bin, &tmp).map_err(|e| {
                         format!(
-                            "Failed to create symlink {} -> {}: {e}",
+                            "Failed to symlink {} -> {}: {e}",
                             tmp.display(),
                             target_bin.display()
                         )
@@ -327,7 +351,7 @@ pub fn sync_bin_shims(
     }
 
     if !quiet {
-        let names: Vec<String> = installed
+        let names: Vec<_> = installed
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
@@ -352,79 +376,70 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
     let (default_on_path, expected_bin) =
         (is_dir_on_path(&shim_dir), native_binary_path(plugin_dir));
     let expected_cmp = canonicalize_entry_compare_path(&expected_bin);
-    SHIM_SPECS
-        .iter()
-        .map(|spec| {
-            let (mut path, mut dir, mut on_path) = (
-                shim_dir.join(spec.file_name),
-                shim_dir.clone(),
-                default_on_path,
-            );
-            let (status, target) = match lstat_safe(&path) {
-                None if explicit_dir.trim().is_empty() => {
-                    if let Some(ext) = find_executable_on_path(spec.logical_name) {
-                        if let Some(p) = ext.parent() {
-                            dir = p.to_path_buf();
-                        }
-                        let resolved = fs::canonicalize(&ext).unwrap_or_else(|_| ext.clone());
-                        let st = if is_agy_fast_executable(&ext) {
-                            "external"
-                        } else {
-                            "unmanaged"
-                        };
-                        path = ext;
-                        on_path = true;
-                        (st, Some(resolved.to_string_lossy().into_owned()))
-                    } else {
-                        ("missing", None)
-                    }
+    SHIM_SPECS.iter().map(|&(logical_name, file_name, _, kind)| {
+        let (mut path, mut dir, mut on_path) = (shim_dir.join(file_name), shim_dir.clone(), default_on_path);
+        let (status, target) = match lstat_safe(&path) {
+            None if explicit_dir.trim().is_empty() => match find_executable_on_path(logical_name) {
+                Some(ext) => {
+                    if let Some(p) = ext.parent() { dir = p.to_path_buf(); }
+                    let resolved = fs::canonicalize(&ext).unwrap_or_else(|_| ext.clone());
+                    let st = if is_agy_fast_executable(&ext) { "external" } else { "unmanaged" };
+                    (path, on_path) = (ext, true);
+                    (st, Some(resolved.to_string_lossy().into_owned()))
                 }
                 None => ("missing", None),
-                Some(st) if entry_matches_kind(&st, spec.kind) => {
-                    match read_managed_target(&path, spec.kind) {
-                        None => ("unmanaged", None),
-                        Some(t) => {
-                            let ts = t.to_string_lossy().into_owned();
-                            let exact = canonicalize_entry_compare_path(&t) == expected_cmp
-                                || to_compare_path(&t) == to_compare_path(&expected_bin);
-                            if exact && expected_bin.is_file() {
-                                ("ok", Some(ts))
-                            } else if is_owned_target_path(&t, &expected_bin, plugin_dir) {
-                                ("stale", Some(ts))
-                            } else {
-                                ("unmanaged", Some(ts))
-                            }
-                        }
-                    }
+            },
+            None => ("missing", None),
+            Some(st) if entry_matches_kind(&st, kind) => match read_managed_target(&path, kind) {
+                None => ("unmanaged", None),
+                Some(t) => {
+                    let exact = canonicalize_entry_compare_path(&t) == expected_cmp
+                        || to_compare_path(&t) == to_compare_path(&expected_bin);
+                    let st = if exact && expected_bin.is_file() {
+                        "ok"
+                    } else if is_owned_target_path(&t, &expected_bin, plugin_dir) {
+                        "stale"
+                    } else {
+                        "unmanaged"
+                    };
+                    (st, Some(t.to_string_lossy().into_owned()))
                 }
-                Some(_) => ("unmanaged", None),
-            };
-            json!({
-                "name": spec.logical_name, "path": path.to_string_lossy(),
-                "shimDir": dir.to_string_lossy(), "status": status, "target": target, "onPath": on_path,
-            })
+            },
+            Some(_) => ("unmanaged", None),
+        };
+        json!({
+            "name": logical_name, "path": path.to_string_lossy(),
+            "shimDir": dir.to_string_lossy(), "status": status, "target": target, "onPath": on_path,
         })
-        .collect()
+    }).collect()
 }
 
-#[cfg(windows)]
 const LEGACY_PS1_MARKER: &str = "# agy-fast-managed-shim";
+const LEGACY_PS1_TARGET_PREFIX: &str = "# agy-fast-target:";
 
-#[cfg(windows)]
-fn is_legacy_owned_ps1(path: &Path, expected_bin: &Path, plugin_dir: &Path) -> bool {
-    let Ok(bytes) = read_regular_file_nofollow_bounded(path, MAX_SHIM_FILE_BYTES, false) else {
-        return false;
-    };
-    let Ok(txt) = String::from_utf8(bytes) else {
-        return false;
-    };
-    if !txt.contains(LEGACY_PS1_MARKER) {
-        return false;
+#[must_use]
+pub fn extract_legacy_ps1_shim_target(txt: &str) -> Option<PathBuf> {
+    let (mut marked, mut target) = (false, None);
+    for line in txt.lines().map(str::trim) {
+        if line == LEGACY_PS1_MARKER {
+            marked = true;
+        } else if let Some(rest) = line.strip_prefix(LEGACY_PS1_TARGET_PREFIX)
+            && let Ok(parsed) = serde_json::from_str::<String>(rest.trim())
+            && !parsed.is_empty()
+        {
+            target = Some(PathBuf::from(parsed));
+        }
     }
-    let want_bin = to_compare_path(expected_bin);
-    let want_dir = to_compare_path(plugin_dir);
-    let low = txt.to_ascii_lowercase();
-    low.contains(&want_bin) || low.contains(&want_dir)
+    marked.then_some(target).flatten()
+}
+
+#[must_use]
+pub fn is_legacy_owned_ps1(path: &Path, expected_bin: &Path, plugin_dir: &Path) -> bool {
+    read_regular_file_nofollow_bounded(path, MAX_SHIM_FILE_BYTES, false)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|txt| extract_legacy_ps1_shim_target(&txt))
+        .is_some_and(|t| is_owned_target_path(&t, expected_bin, plugin_dir))
 }
 
 #[must_use]
@@ -433,13 +448,8 @@ pub fn has_owned_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> bool {
         resolve_bin_shim_dir(explicit_dir),
         native_binary_path(plugin_dir),
     );
-    let active = SHIM_SPECS.iter().any(|s| {
-        is_shim_owned_by_install(
-            &shim_dir.join(s.file_name),
-            s.kind,
-            &expected_bin,
-            plugin_dir,
-        )
+    let active = SHIM_SPECS.iter().any(|&(_, file_name, _, kind)| {
+        is_shim_owned_by_install(&shim_dir.join(file_name), kind, &expected_bin, plugin_dir)
     });
     #[cfg(windows)]
     if !active {
@@ -460,9 +470,9 @@ pub fn remove_bin_shims(
         native_binary_path(plugin_dir),
         Vec::new(),
     );
-    for spec in SHIM_SPECS {
-        let p = shim_dir.join(spec.file_name);
-        if is_shim_owned_by_install(&p, spec.kind, &expected_bin, plugin_dir) {
+    for &(_, file_name, _, kind) in SHIM_SPECS {
+        let p = shim_dir.join(file_name);
+        if is_shim_owned_by_install(&p, kind, &expected_bin, plugin_dir) {
             fs::remove_file(&p)
                 .map_err(|e| format!("Failed to remove bin shim {}: {e}", p.display()))?;
             removed.push(p);

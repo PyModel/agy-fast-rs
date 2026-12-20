@@ -70,7 +70,7 @@ pub(crate) fn compute_regular_file_sha256_hex(path: &Path) -> Option<String> {
     Some(hex::encode(h.finalize()))
 }
 
-fn matches_running_exe(real: &Path) -> bool {
+pub(crate) fn matches_running_exe(real: &Path) -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|e| fs::canonicalize(e).ok())
