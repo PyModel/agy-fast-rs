@@ -1,53 +1,48 @@
 //! `status` and `doctor` subcommands: plugin layout, manifest, config, `agy` CLI,
-//! bin shims, telemetry health, and live MCP / `SessionStart` runtime checks.
+//! bin shims, workspace shadow detection, telemetry health, and live MCP / `SessionStart` probes.
 
-mod probes;
-mod telemetry_health;
 mod trust;
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use super::super::updater;
 pub use super::agy_cli::{
     IsolatedProfile, discover_isolated_plugin_dirs, inspect_isolated_plugin_dir,
 };
 pub use super::doctor_report::inspect_spill_cache;
 use super::{
-    DEFAULT_REPO_URL, EXPECTED_MCP_TOOLS, INSTALLER_VERSION, MAX_CONFIG_FILE_BYTES, agy_cli,
-    compare_semver_simple, config, doctor_report, extract_semver_from_label, has_command, hygiene,
-    is_dir_safe, is_executable_file, lstat_safe, mcp_config, now_epoch_ms,
-    read_file_nofollow_bounded_string, rules, shims, tool_profile_tools_or_default,
+    DEFAULT_REPO_URL, EXPECTED_MCP_TOOLS, INSTALLER_VERSION, MAX_CONFIG_FILE_BYTES, PLUGIN_NAME,
+    agy_cli, canonicalize_entry_compare_path, config, doctor_report, extract_semver_from_label,
+    find_executable_on_path, has_command, hygiene, is_dir_safe, is_executable_file, lstat_safe,
+    mcp_config, native_binary_path, now_epoch_ms, read_file_nofollow_bounded_string, rules, shims,
+    tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
+use crate::utils::telemetry::{
+    dropped_event_count, is_telemetry_enabled, read_events, resolve_telemetry_paths,
+};
 
-use probes::{HookProbePlan, McpProbePlan, execute_live_probes, resolve_probe_plans};
-pub use telemetry_health::inspect_telemetry_status;
 pub(crate) use trust::{compute_regular_file_sha256_hex, project_workspace_from_target};
+use trust::{
+    is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,
+    resolve_trusted_hook_executable,
+};
 
-static HOST_OVERRIDE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:cli|desktop|app|antigravity|ide|unknown)(?:[@\-/\s]v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)?$").ok()
-});
+const TELEMETRY_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// Options controlling `doctor` / `status` checks and formatting.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DoctorOptions {
     pub check_isolated: bool,
-    pub allow_linked_isolated: bool,
     pub check_storage: bool,
     pub check_hygiene: bool,
     pub workspace_dir: PathBuf,
-    /// Explicit project workspace scope, only set for project-local installs.
     pub project_dir: Option<PathBuf>,
-    /// Optional freshly installed/updated managed native binary path explicitly trusted by
-    /// `install`/`update` post-checks; must remain `None` in standalone read-only `doctor`.
     pub trusted_target_bin: Option<PathBuf>,
-    /// Optional SHA-256 hex digest pinning `trusted_target_bin` against TOCTOU swaps between
-    /// installation/update and post-check verification.
     pub trusted_target_sha256: Option<String>,
     pub bin_shim_dir: String,
     pub check_bin_shims: bool,
@@ -56,87 +51,71 @@ pub struct DoctorOptions {
     pub tune: bool,
 }
 
-impl Default for DoctorOptions {
-    fn default() -> Self {
-        Self {
-            check_isolated: false,
-            allow_linked_isolated: false,
-            check_storage: false,
-            check_hygiene: false,
-            workspace_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            project_dir: None,
-            trusted_target_bin: None,
-            trusted_target_sha256: None,
-            bin_shim_dir: String::new(),
-            check_bin_shims: false,
-            skip_bin_shims: false,
-            json: false,
-            tune: false,
-        }
-    }
-}
-
-/// Structured result of running `doctor` / `status`.
 #[derive(Debug, Clone)]
 pub struct DoctorOutcome {
     pub ok: bool,
     pub report: Map<String, Value>,
 }
 
-fn build_base_report(
-    has_rg: bool,
-    agy_probe: &agy_cli::AgyProbe,
-    target_str: &str,
-    installed: bool,
-) -> Map<String, Value> {
-    let mut report = Map::new();
-    report.insert(String::from("ok"), Value::Bool(false));
-    report.insert(
-        String::from("nodeVersion"),
-        Value::String(format!("rust-{INSTALLER_VERSION}")),
-    );
-    report.insert(String::from("ripgrep"), Value::Bool(has_rg));
-    report.insert(String::from("agyCli"), Value::Bool(agy_probe.available));
-    report.insert(
-        String::from("agyCliVersion"),
-        agy_probe.version.clone().map_or(Value::Null, Value::String),
-    );
-    report.insert(
-        String::from("targetDir"),
-        Value::String(target_str.to_string()),
-    );
-    report.insert(String::from("installed"), Value::Bool(installed));
-    report.insert(String::from("brokenSymlink"), Value::Bool(false));
-    report.insert(String::from("notDirectory"), Value::Bool(false));
-    report.insert(String::from("error"), Value::Null);
-    report.insert(String::from("mcpError"), Value::Null);
-    report.insert(String::from("hookError"), Value::Null);
-    report.insert(String::from("version"), Value::Null);
-    report.insert(String::from("nodeCommand"), Value::Null);
-    report.insert(String::from("mcpCommandUnexpandedVar"), Value::Bool(false));
-    report.insert(String::from("mcpTools"), Value::Array(Vec::new()));
-    report.insert(String::from("hookLatencyMs"), Value::Null);
-    report.insert(String::from("hookBytes"), Value::Null);
-    report.insert(String::from("toolLoading"), Value::Null);
-    report.insert(String::from("toolProfile"), Value::Null);
-    report.insert(String::from("rulesProfile"), Value::Null);
-    report.insert(String::from("hostCompat"), Value::Null);
-    report.insert(String::from("updater"), Value::Null);
-    report.insert(String::from("agyValidated"), Value::Null);
-    report.insert(String::from("agyPluginEnabled"), Value::Null);
-    report.insert(String::from("surfaces"), Value::Null);
-    report.insert(String::from("isolatedProfiles"), Value::Array(Vec::new()));
-    report.insert(String::from("binShims"), Value::Array(Vec::new()));
-    report.insert(String::from("spillCache"), Value::Null);
-    report.insert(String::from("swarmRules"), Value::Null);
-    report.insert(String::from("telemetry"), Value::Null);
-    report.insert(String::from("localStorage"), Value::Null);
-    report.insert(String::from("hostHygiene"), Value::Null);
-    report.insert(String::from("localRules"), Value::Null);
-    report
+#[must_use]
+pub fn inspect_telemetry_status(now_ms: u64) -> Value {
+    let enabled = is_telemetry_enabled(None);
+    let paths = resolve_telemetry_paths(None);
+    let (mut bytes, mut calls, mut errs, mut corrupt) = (0u64, 0u64, 0u64, 0u64);
+    if enabled && let Some(ref p) = paths {
+        let since = now_ms.saturating_sub(TELEMETRY_WINDOW_MS);
+        let r = read_events(p);
+        bytes = r.total_bytes;
+        let rec: Vec<_> = r.events.iter().filter(|e| e.ts_ms >= since).collect();
+        calls = u64::try_from(rec.len()).unwrap_or(u64::MAX);
+        errs = u64::try_from(rec.iter().filter(|e| !e.ok).count()).unwrap_or(u64::MAX);
+        corrupt = u64::try_from(r.corrupt_lines).unwrap_or(u64::MAX);
+    }
+    #[expect(clippy::cast_precision_loss, reason = "bounded 24h error-rate ratio")]
+    let rate = if calls == 0 {
+        0.0
+    } else {
+        ((errs as f64 / calls as f64) * 10_000.0).round() / 10_000.0
+    };
+    json!({
+        "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
+        "storageBytes": bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
+        "droppedEvents": dropped_event_count(), "corruptLines": corrupt,
+    })
 }
 
-/// Executes live `doctor` / `status` checks for a plugin installation directory.
+fn is_valid_host_override(raw: &str) -> bool {
+    let lo = raw.to_ascii_lowercase();
+    ["cli", "desktop", "app", "antigravity", "ide", "unknown"]
+        .iter()
+        .any(|p| {
+            lo == *p
+                || lo
+                    .strip_prefix(p)
+                    .is_some_and(|r| r.starts_with(['@', '-', '/', ' ']))
+        })
+}
+
+fn add_env_ov(mut val: Value, env_ov: &Map<String, Value>, pairs: &[(&str, &str)]) -> Value {
+    if let Some(m) = val.as_object_mut() {
+        for &(dst, src) in pairs {
+            if let Some(v) = env_ov.get(src) {
+                m.insert(dst.into(), v.clone());
+            }
+        }
+    }
+    val
+}
+
+fn emit_json(rep: &Map<String, Value>) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Object(rep.clone()))
+            .map_err(|e| format!("Failed to serialize doctor JSON: {e}"))?
+    );
+    Ok(())
+}
+
 pub fn run_doctor(
     target_dir: &Path,
     quiet: bool,
@@ -149,701 +128,493 @@ pub(crate) fn run_doctor_with_agy_probe(
     target_dir: &Path,
     quiet: bool,
     opts: &DoctorOptions,
-    precomputed_agy_probe: Option<agy_cli::AgyProbe>,
+    pre_agy: Option<agy_cli::AgyProbe>,
 ) -> Result<DoctorOutcome, String> {
-    let emit_json = opts.json;
-    let print_text = !quiet && !emit_json;
-    let raw_env_path = std::env::var("PATH").unwrap_or_default();
-    let empty_path_isolation = raw_env_path.trim().is_empty();
-    let explicit_rg_raw = std::env::var("AGY_FAST_RG_PATH")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let explicit_rg =
-        if !explicit_rg_raw.is_empty() && is_executable_file(Path::new(&explicit_rg_raw)) {
-            Some(resolve_path(&explicit_rg_raw, None))
-        } else {
-            None
-        };
-    let need_rg_probe = explicit_rg_raw.is_empty() && !empty_path_isolation;
+    let ws_dir = if opts.workspace_dir.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        opts.workspace_dir.clone()
+    };
+    let (emit_j, print_t) = (opts.json, !quiet && !opts.json);
+    let empty_path = std::env::var("PATH").unwrap_or_default().trim().is_empty();
+    let rg_raw = config::env_trimmed("AGY_FAST_RG_PATH").unwrap_or_default();
+    let explicit_rg = (!rg_raw.is_empty() && is_executable_file(Path::new(&rg_raw)))
+        .then(|| resolve_path(&rg_raw, None));
+    let need_rg = rg_raw.is_empty() && !empty_path;
     let target_str = target_dir.to_string_lossy().into_owned();
-    let dst_lstat = lstat_safe(target_dir);
-
-    let probe_rg_and_agy = || -> (bool, agy_cli::AgyProbe) {
-        std::thread::scope(|s| {
-            let rg_handle = need_rg_probe.then(|| s.spawn(|| has_command("rg", &["--version"])));
-            let agy_probe = if let Some(p) = precomputed_agy_probe.clone() {
-                p
-            } else if empty_path_isolation {
+    let now_ms = u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX);
+    let probe_agy = |pre: Option<agy_cli::AgyProbe>| {
+        pre.unwrap_or_else(|| {
+            if empty_path {
                 agy_cli::AgyProbe {
                     available: false,
                     version: None,
                 }
             } else {
                 agy_cli::probe_agy_cli()
-            };
-            let has_path_rg = rg_handle.and_then(|h| h.join().ok()).unwrap_or(false);
-            (has_path_rg, agy_probe)
+            }
         })
     };
 
-    let emit_if_json = |rep: &Map<String, Value>| -> Result<(), String> {
-        if emit_json {
-            let s = serde_json::to_string_pretty(&Value::Object(rep.clone()))
-                .map_err(|e| format!("Failed to serialize doctor JSON: {e}"))?;
-            println!("{s}");
+    let finish_early = |installed: bool,
+                        broken_link: bool,
+                        not_dir: bool,
+                        err: Option<String>,
+                        text: String| {
+        let agy = probe_agy(pre_agy.clone());
+        let rep = json!({
+            "ok": false, "runtime": format!("rust-{INSTALLER_VERSION}"), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
+            "agyCli": agy.available, "agyCliVersion": agy.version, "targetDir": target_str,
+            "installed": installed, "brokenSymlink": broken_link, "notDirectory": not_dir,
+            "error": err, "telemetry": inspect_telemetry_status(now_ms),
+        }).as_object().cloned().unwrap_or_default();
+        if emit_j {
+            emit_json(&rep)?;
+        } else if print_t {
+            println!("{text}");
         }
-        Ok(())
+        Ok(DoctorOutcome {
+            ok: false,
+            report: rep,
+        })
     };
 
-    let now_ms = u64::try_from(now_epoch_ms()).unwrap_or(u64::MAX);
-    let Some(lstat) = dst_lstat else {
-        let (has_path_rg, agy_probe) = probe_rg_and_agy();
-        let has_rg = explicit_rg.is_some() || has_path_rg;
-        let mut report = build_base_report(has_rg, &agy_probe, &target_str, false);
-        report.insert(String::from("telemetry"), inspect_telemetry_status(now_ms));
-        if emit_json {
-            emit_if_json(&report)?;
-        } else if print_text {
-            println!("agy-fast is not installed at: {target_str}");
-        }
-        return Ok(DoctorOutcome { ok: false, report });
+    let Some(lstat) = lstat_safe(target_dir) else {
+        return finish_early(
+            false,
+            false,
+            false,
+            None,
+            format!("agy-fast is not installed at: {target_str}"),
+        );
     };
-
     let dst_meta = match fs::metadata(target_dir) {
         Ok(m) => m,
         Err(err) => {
-            let (has_path_rg, agy_probe) = probe_rg_and_agy();
-            let has_rg = explicit_rg.is_some() || has_path_rg;
-            let mut report = build_base_report(has_rg, &agy_probe, &target_str, true);
-            report.insert(String::from("telemetry"), inspect_telemetry_status(now_ms));
-            let msg = if lstat.file_type().is_symlink() {
-                report.insert(String::from("brokenSymlink"), Value::Bool(true));
-                match fs::read_link(target_dir) {
-                    Ok(link) => format!(
-                        "Broken symlink at {target_str} -> {} ({})",
-                        link.display(),
-                        err
-                    ),
-                    Err(_) => format!("Broken symlink at {target_str} ({err})"),
-                }
+            let is_link = lstat.file_type().is_symlink();
+            let msg = if is_link {
+                fs::read_link(target_dir).map_or_else(
+                    |_| format!("Broken symlink at {target_str} ({err})"),
+                    |l| format!("Broken symlink at {target_str} -> {} ({err})", l.display()),
+                )
             } else {
                 format!("Cannot access {target_str}: {err}")
             };
-            report.insert(String::from("error"), Value::String(msg.clone()));
-            if emit_json {
-                emit_if_json(&report)?;
-            } else if print_text {
-                println!("agy-fast installation is broken at: {target_str}");
-                println!("  - Error       : {msg}");
-            }
-            return Ok(DoctorOutcome { ok: false, report });
+            return finish_early(
+                true,
+                is_link,
+                false,
+                Some(msg.clone()),
+                format!(
+                    "agy-fast installation is broken at: {target_str}\n  - Error       : {msg}"
+                ),
+            );
         }
     };
-
     if !dst_meta.is_dir() {
-        let (has_path_rg, agy_probe) = probe_rg_and_agy();
-        let has_rg = explicit_rg.is_some() || has_path_rg;
-        let mut report = build_base_report(has_rg, &agy_probe, &target_str, true);
-        report.insert(String::from("telemetry"), inspect_telemetry_status(now_ms));
         let msg = format!("Plugin path is not a directory: {target_str}");
-        report.insert(String::from("notDirectory"), Value::Bool(true));
-        report.insert(String::from("error"), Value::String(msg.clone()));
-        if emit_json {
-            emit_if_json(&report)?;
-        } else if print_text {
-            println!("agy-fast installation is invalid at: {target_str}");
-            println!("  - Error       : {msg}");
-        }
-        return Ok(DoctorOutcome { ok: false, report });
+        return finish_early(
+            true,
+            false,
+            true,
+            Some(msg.clone()),
+            format!("agy-fast installation is invalid at: {target_str}\n  - Error       : {msg}"),
+        );
     }
 
-    let installed_mcp_cfg = config::read_json_safe(&target_dir.join("mcp_config.json"));
-    let installed_hooks_cfg = config::read_json_safe(&target_dir.join("hooks.json"));
-    let manifest = config::read_json_safe(&target_dir.join("plugin.json"));
-    let cache_dir = config::get_updater_cache_dir();
-    let state_path = config::get_updater_state_path(Some(target_dir));
-    let updater_cfg = config::read_json_safe(&cache_dir.join("config.json")).unwrap_or_default();
-    let updater_state = config::read_json_safe(&state_path).unwrap_or_default();
-
-    let planned = resolve_probe_plans(
-        target_dir,
-        installed_mcp_cfg.as_ref(),
-        installed_hooks_cfg.as_ref(),
-        opts,
+    let (mcp_cfg, hooks_cfg, manifest) = (
+        config::read_json_safe(&target_dir.join("mcp_config.json")),
+        config::read_json_safe(&target_dir.join("hooks.json")),
+        config::read_json_safe(&target_dir.join("plugin.json")),
     );
-    let live = execute_live_probes(
-        target_dir,
-        &opts.workspace_dir,
-        need_rg_probe,
-        empty_path_isolation,
-        precomputed_agy_probe,
-        &planned,
-    );
+    let upd_cfg = config::load_updater_config_map();
+    let upd_state = config::read_json_safe(&config::get_updater_state_path(Some(target_dir)))
+        .unwrap_or_default();
 
-    let has_rg = explicit_rg.is_some() || live.has_path_rg;
-    let mut report = build_base_report(has_rg, &live.agy_probe, &target_str, true);
+    let native_bin = native_binary_path(target_dir);
+    let mcp_cmd = mcp_cfg
+        .as_ref()
+        .and_then(|c| c.get("mcpServers")?.get("fast")?.get("command")?.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let unexpanded = (mcp_cmd.contains("${PLUGIN_ROOT}") || mcp_cmd.contains("${PLUGIN_DATA}"))
+        && !is_executable_file(Path::new(&mcp_cmd));
+    let extracted = mcp_config::extract_configured_mcp_tools(mcp_cfg.as_ref());
+    let mut live_args: Vec<String> = extracted
+        .mcp_raw_args
+        .iter()
+        .map(|a| a.replace("${PLUGIN_ROOT}", &target_str))
+        .collect();
+    if !extracted
+        .mcp_raw_args
+        .iter()
+        .any(|a| a == "--tools" || a.starts_with("--tools="))
+    {
+        live_args.extend(extracted.mcp_server_args.iter().cloned());
+    }
+    let cfg_tools: Vec<String> = extracted
+        .configured_tools
+        .clone()
+        .unwrap_or_else(|| EXPECTED_MCP_TOOLS.iter().map(|s| (*s).into()).collect());
+    let inst_prof = mcp_config::infer_tool_profile_from_list(extracted.configured_tools.as_deref());
+    let is_trusted = |c: &Path| {
+        is_trusted_native_mcp_executable_with_allow(
+            c,
+            target_dir,
+            opts.project_dir.as_deref(),
+            opts.trusted_target_bin.as_deref(),
+            opts.trusted_target_sha256.as_deref(),
+        )
+    };
 
-    let mut mcp_error: Option<String> = None;
-    let mut mcp_tools_found: Vec<String> = Vec::new();
-    let mut edits_schema_type = String::from("unknown");
-    match planned.mcp_plan {
-        McpProbePlan::Live { .. } => {
-            if let Some(res) = live.mcp_live_res {
-                match res {
-                    Ok(ok_res) => {
-                        mcp_tools_found = ok_res.tools;
-                        edits_schema_type = ok_res.apply_edits_schema_type;
-                    }
-                    Err(e) => mcp_error = Some(e),
-                }
+    let mut resolved_exe = None;
+    let mcp_plan: Result<PathBuf, String> = if unexpanded {
+        Err(format!(
+            "mcp_config.json command '{mcp_cmd}' uses unexpanded ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} (not expanded by Antigravity in 'command'); run 'agy-fast install' to heal."
+        ))
+    } else {
+        let cand = if mcp_cmd.is_empty() {
+            native_bin.clone()
+        } else if mcp_cmd.contains(['/', '\\']) {
+            PathBuf::from(&mcp_cmd)
+        } else if is_executable_file(&native_bin) {
+            native_bin.clone()
+        } else {
+            find_executable_on_path(&mcp_cmd).unwrap_or_else(|| PathBuf::from(&mcp_cmd))
+        };
+        if !is_executable_file(&cand) {
+            Err(format!(
+                "Configured MCP executable not found or not executable: {}",
+                cand.display()
+            ))
+        } else if !is_trusted(&cand) {
+            Err(format!(
+                "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
+                cand.display()
+            ))
+        } else if !is_safe_mcp_server_args(&live_args) {
+            Err("Refusing to execute MCP server with untrusted args in read-only doctor; run 'agy-fast install --force' to restore mcp_config.json.".into())
+        } else {
+            resolved_exe = Some(cand.clone());
+            Ok(cand)
+        }
+    };
+    let hook_cmd = hooks_cfg.as_ref().and_then(|c| {
+        c.get("agy-fast-snapshot")?
+            .pointer("/SessionStart/0/command")?
+            .as_str()
+    });
+    let hook_plan: Result<PathBuf, String> = if let Some(cmd_s) = hook_cmd {
+        resolve_trusted_hook_executable(cmd_s, target_dir, &native_bin, &is_trusted)
+    } else if let Some(exe) =
+        resolved_exe.or_else(|| is_trusted(&native_bin).then_some(native_bin.clone()))
+    {
+        Ok(exe)
+    } else {
+        Err(format!(
+            "Missing SessionStart hook configuration or executable: {}",
+            native_bin.display()
+        ))
+    };
+
+    let (has_rg, agy_probe, agy_val_res, agy_query, mcp_res, hook_res) = std::thread::scope(|s| {
+        let rg_h = need_rg.then(|| s.spawn(|| has_command("rg", &["--version"])));
+        let agy_h = s.spawn(|| {
+            let p = probe_agy(pre_agy);
+            if !p.available {
+                return (p, None, None);
             }
+            (
+                p,
+                Some(agy_cli::validate_plugin_with_agy(target_dir)),
+                Some(agy_cli::query_agy_plugin_status(PLUGIN_NAME)),
+            )
+        });
+        let mcp_h = mcp_plan.as_ref().ok().map(|c| {
+            let args = live_args.as_slice();
+            s.spawn(move || agy_cli::verify_mcp_binary_live(c, args, Some(target_dir)))
+        });
+        let hook_r = hook_plan
+            .as_ref()
+            .ok()
+            .map(|exe| agy_cli::verify_session_start_hook_live(exe, target_dir, &ws_dir));
+        let mcp_r = mcp_h.map(|h| h.join().unwrap_or(Err("MCP probe thread panicked".into())));
+        let (ap, av, aq) = agy_h.join().unwrap_or((
+            agy_cli::AgyProbe {
+                available: false,
+                version: None,
+            },
+            None,
+            None,
+        ));
+        (
+            rg_h.and_then(|h| h.join().ok()).unwrap_or(false),
+            ap,
+            av,
+            aq,
+            mcp_r,
+            hook_r,
+        )
+    });
+
+    let (mut mcp_err, mut mcp_tools, mut edits_schema) = (None, Vec::new(), "unknown".to_string());
+    match (mcp_plan, mcp_res) {
+        (Ok(_), Some(Ok(r))) => (mcp_tools, edits_schema) = (r.tools, r.apply_edits_schema_type),
+        (Ok(_), Some(Err(e))) | (Err(e), _) => mcp_err = Some(e),
+        _ => {}
+    }
+    let (mut hook_err, mut hook_bytes, mut hook_ms, mut hook_mode) = (None, 0usize, None, None);
+    match (hook_plan, hook_res) {
+        (Ok(_), Some(Ok((ms, b)))) => {
+            hook_mode = Some("executable");
+            hook_ms = Some(ms);
+            hook_bytes = b;
         }
-        McpProbePlan::StaticLegacyNode => {
-            mcp_tools_found.clone_from(&planned.mcp_config_tools);
-            edits_schema_type = if mcp_tools_found.iter().any(|t| t == "apply_edits") {
-                String::from("array")
-            } else {
-                String::from("disabled")
-            };
+        (Ok(_), Some(Err(e))) => {
+            hook_mode = Some("executable");
+            hook_err = Some(e);
         }
-        McpProbePlan::Error(msg) => mcp_error = Some(msg),
+        (Err(e), _) => hook_err = Some(e),
+        _ => {}
     }
 
-    let mut hook_error: Option<String> = None;
-    let mut hook_node_missing = String::new();
-    let mut hook_bytes: usize = 0;
-    let mut hook_latency_ms: Option<u64> = None;
-    let mut hook_probe_mode: Option<&str> = None;
-    match planned.hook_plan {
-        HookProbePlan::Executable(_) => {
-            if let Some((mode, res)) = live.hook_live_res {
-                hook_probe_mode = Some(mode);
-                match res {
-                    Ok((ms, bytes)) => {
-                        hook_latency_ms = Some(ms);
-                        hook_bytes = bytes;
-                    }
-                    Err(e) => hook_error = Some(e),
-                }
-            }
-        }
-        HookProbePlan::LegacyStatic {
-            bytes,
-            missing_node,
-        } => {
-            hook_bytes = bytes;
-            hook_node_missing = missing_node;
-        }
-        HookProbePlan::Error(msg) => hook_error = Some(msg),
-    }
-
-    let agy_validated = live.agy_val_res.as_ref().map(|r| r.ok);
-    let agy_validate_output = live.agy_val_res.map_or_else(String::new, |r| r.output);
-    let agy_plugin_entry = live
-        .agy_plugin_query
+    let agy_val = agy_val_res.as_ref().map(|r| r.ok);
+    let agy_val_out = agy_val_res.map_or_else(String::new, |r| r.output);
+    let agy_entry = agy_query
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .and_then(Option::as_ref);
-
-    let installed_version = manifest
+    let ver = manifest
         .as_ref()
-        .and_then(|m| m.get("version"))
-        .and_then(Value::as_str)
+        .and_then(|m| m.get("version")?.as_str())
         .unwrap_or("unknown");
-    let cfg_res = config::resolve_effective_config(&updater_cfg);
-    let eff = &cfg_res.effective;
-    let saved = &cfg_res.saved;
-    let env_ov = &cfg_res.env_overrides;
 
-    let eff_auto = eff
-        .get("autoUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("notify");
-    let eff_channel = eff
-        .get("channel")
-        .and_then(Value::as_str)
-        .unwrap_or("release");
-    let eff_repo = eff
-        .get("repoUrl")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_REPO_URL);
-    let eff_edits = eff
-        .get("editsFormat")
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let eff_loading = eff
-        .get("toolLoading")
-        .and_then(Value::as_str)
-        .unwrap_or("eager");
-    let eff_profile = eff
-        .get("toolProfile")
-        .and_then(Value::as_str)
-        .unwrap_or("full");
-    let eff_rules = eff
-        .get("rulesProfile")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let cfg_res = config::resolve_effective_config(&upd_cfg);
+    let (eff, saved, env_ov) = (&cfg_res.effective, &cfg_res.saved, &cfg_res.env_overrides);
+    let es = |k: &str, d: &'static str| eff.get(k).and_then(Value::as_str).unwrap_or(d);
+    let (eff_auto, eff_chan, eff_repo, eff_edits, eff_load, eff_prof, eff_rules) = (
+        es("autoUpdate", "notify"),
+        es("channel", "release"),
+        es("repoUrl", DEFAULT_REPO_URL),
+        es("editsFormat", "auto"),
+        es("toolLoading", "eager"),
+        es("toolProfile", "full"),
+        es("rulesProfile", "default"),
+    );
 
-    let installed_rules_content = read_file_nofollow_bounded_string(
-        &target_dir.join("rules").join("AGENTS.md"),
+    let rules_txt = read_file_nofollow_bounded_string(
+        &target_dir.join("rules/AGENTS.md"),
         MAX_CONFIG_FILE_BYTES,
         false,
     )
     .ok();
-    let installed_rules_profile =
-        detect_installed_rules_profile(installed_rules_content.as_deref()).as_str();
-    let installed_rules_bytes = installed_rules_content
-        .as_ref()
-        .map_or(0u64, |s| s.len() as u64);
-    let installed_rules_tokens = installed_rules_content
-        .as_deref()
-        .map_or(0, rules::estimate_rule_tokens);
-    let rules_mismatch = installed_rules_content.is_some() && installed_rules_profile != eff_rules;
+    let inst_rules = detect_installed_rules_profile(rules_txt.as_deref()).as_str();
+    let (rules_bytes, rules_tok) = (
+        rules_txt.as_ref().map_or(0u64, |s| s.len() as u64),
+        rules_txt.as_deref().map_or(0, rules::estimate_rule_tokens),
+    );
 
-    let eff_profile_tools = tool_profile_tools_or_default(eff_profile);
-    let installed_tools_map = installed_mcp_cfg
+    let eff_tools = tool_profile_tools_or_default(eff_prof);
+    let tools_map = mcp_cfg
         .as_ref()
-        .and_then(|c| c.get("mcpServers"))
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("fast"))
-        .and_then(Value::as_object)
-        .and_then(|f| f.get("tools"))
-        .and_then(Value::as_object);
-    let is_eager = |name: &str| -> bool {
-        installed_tools_map
-            .and_then(|m| m.get(name))
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("eager"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    };
-    let eager_count = planned
-        .mcp_config_tools
-        .iter()
-        .filter(|t| is_eager(t))
-        .count();
-    let extra_eager = EXPECTED_MCP_TOOLS
-        .iter()
-        .filter(|t| !planned.mcp_config_tools.iter().any(|c| c == *t) && is_eager(t))
-        .count();
-    let total_eager = eager_count + extra_eager;
-    let tool_loading_mismatch = (eff_loading == "lazy" && total_eager > 0)
-        || (eff_loading == "eager" && eager_count < planned.mcp_config_tools.len());
-    let profile_mismatch = !mcp_config::same_tool_set(&planned.mcp_config_tools, eff_profile_tools)
-        || (mcp_error.is_none() && !mcp_config::same_tool_set(&mcp_tools_found, eff_profile_tools));
+        .and_then(|c| c.get("mcpServers")?.get("fast")?.get("tools")?.as_object());
+    let is_eager =
+        |n: &str| tools_map.and_then(|m| m.get(n)?.get("eager")?.as_bool()) == Some(true);
+    let eager_cnt = cfg_tools.iter().filter(|t| is_eager(t)).count();
+    let total_eager = eager_cnt
+        + EXPECTED_MCP_TOOLS
+            .iter()
+            .filter(|t| !cfg_tools.iter().any(|c| c == *t) && is_eager(t))
+            .count();
+    let load_mismatch = (eff_load == "lazy" && total_eager > 0)
+        || (eff_load == "eager" && eager_cnt < cfg_tools.len());
+    let prof_mismatch = !mcp_config::same_tool_set(&cfg_tools, eff_tools)
+        || (mcp_err.is_none() && !mcp_config::same_tool_set(&mcp_tools, eff_tools));
 
-    let raw_host_override = std::env::var("AGY_FAST_HOST")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let valid_host_override = if HOST_OVERRIDE_RE
-        .as_ref()
-        .is_some_and(|re| re.is_match(&raw_host_override))
-    {
-        raw_host_override.as_str()
+    let raw_host = config::env_trimmed("AGY_FAST_HOST").unwrap_or_default();
+    let valid_host = if is_valid_host_override(&raw_host) {
+        raw_host.as_str()
     } else {
         ""
     };
-    let raw_ls_version = std::env::var("ANTIGRAVITY_LS_VERSION")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let host_env_label = if !valid_host_override.is_empty() {
-        valid_host_override
-    } else if !raw_ls_version.is_empty() {
-        raw_ls_version.as_str()
+    let raw_ls = config::env_trimmed("ANTIGRAVITY_LS_VERSION").unwrap_or_default();
+    let host_label = if !valid_host.is_empty() {
+        valid_host
+    } else if !raw_ls.is_empty() {
+        &raw_ls
     } else {
         "auto"
     };
 
-    let discovered_isolated = if opts.check_isolated {
+    let discovered = if opts.check_isolated {
         discover_isolated_plugin_dirs(target_dir)
     } else {
         Vec::new()
     };
-    let isolated_profiles: Vec<Value> = discovered_isolated
-        .iter()
-        .map(inspect_isolated_plugin_dir)
-        .collect();
-    let bin_shims: Vec<Value> = if opts.check_bin_shims && !opts.skip_bin_shims {
+    let iso_profiles: Vec<Value> = discovered.iter().map(inspect_isolated_plugin_dir).collect();
+    let bin_shims = if opts.check_bin_shims && !opts.skip_bin_shims {
         shims::inspect_bin_shims(target_dir, &opts.bin_shim_dir)
     } else {
         Vec::new()
     };
-    let surfaces = agy_cli::detect_antigravity_surfaces(
-        &config::get_home_dir(),
-        &live.agy_probe,
-        live.agy_plugin_query.as_ref(),
-        &discovered_isolated,
-    );
+    let home = config::get_home_dir();
+    let surfaces =
+        agy_cli::detect_antigravity_surfaces(&home, &agy_probe, agy_query.as_ref(), &discovered);
+    let proj_p = ws_dir.join(".agents/plugins").join(PLUGIN_NAME);
+    let proj_exists = lstat_safe(&proj_p).is_some();
+    let ws_shadow = json!({
+        "shadowsGlobal": proj_exists && canonicalize_entry_compare_path(&proj_p) != canonicalize_entry_compare_path(target_dir),
+        "projectPluginPath": proj_exists.then(|| proj_p.to_string_lossy().into_owned()),
+        "repoRootUnloaded": !proj_exists && config::read_json_safe(&ws_dir.join("plugin.json")).and_then(|m| m.get("name")?.as_str().map(str::to_string)).as_deref() == Some(PLUGIN_NAME),
+    });
 
-    let gemini_root_dir = std::env::var("GEMINI_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
+    let (gh_env, app_env) = (
+        std::env::var("GEMINI_HOME").ok(),
+        std::env::var("ANTIGRAVITY_APP_DATA_DIR").ok(),
+    );
+    let g_root = gh_env
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(
-            || config::get_home_dir().join(".gemini"),
-            |gh| resolve_path(&gh, None),
-        );
-    let has_acp_surface = isolated_profiles.iter().any(|iso| {
-        iso.get("label")
-            .and_then(Value::as_str)
-            .is_some_and(|l| l.to_ascii_lowercase().contains("acp"))
-            || iso
-                .get("pluginDir")
+        .map_or_else(|| home.join(".gemini"), |g| resolve_path(g, None));
+    let has_acp = iso_profiles.iter().any(|i| {
+        ["label", "pluginDir"].iter().any(|k| {
+            i.get(*k)
                 .and_then(Value::as_str)
-                .is_some_and(|p| p.to_ascii_lowercase().contains("antigravity-acp"))
-    }) || std::env::var("ANTIGRAVITY_APP_DATA_DIR").is_ok_and(|v| {
+                .is_some_and(|s| s.to_ascii_lowercase().contains("acp"))
+        })
+    }) || app_env.as_deref().is_some_and(|v| {
         v.trim()
             .trim_end_matches(['/', '\\'])
             .to_ascii_lowercase()
             .ends_with("antigravity-acp")
-    }) || host_env_label.to_ascii_lowercase().contains("acp")
-        || (opts.check_isolated && is_dir_safe(&gemini_root_dir.join("antigravity-acp")));
-
-    let detected_cli_semver = if valid_host_override.is_empty() {
-        live.agy_probe.version.clone()
+    }) || host_label.to_ascii_lowercase().contains("acp")
+        || (opts.check_isolated && is_dir_safe(&g_root.join("antigravity-acp")));
+    let cli_ver = if valid_host.is_empty() {
+        agy_probe.version.clone()
     } else {
-        let lower = valid_host_override.to_ascii_lowercase();
-        if lower.starts_with("cli") || lower.starts_with("acp") {
-            extract_semver_from_label(valid_host_override)
-        } else {
-            None
-        }
+        let lo = valid_host.to_ascii_lowercase();
+        (lo.starts_with("cli") || lo.starts_with("acp"))
+            .then(|| extract_semver_from_label(valid_host))
+            .flatten()
     };
-    let acp_eager_risk = total_eager > 0
-        && has_acp_surface
-        && detected_cli_semver
+    let acp_risk = total_eager > 0
+        && has_acp
+        && cli_ver
             .as_deref()
-            .is_none_or(|v| compare_semver_simple(v, "1.5.25").is_some_and(|c| c >= 0));
+            .is_none_or(|v| updater::compare_semver(v, "1.5.25") != Ordering::Less);
 
-    let avail_ver = updater_state
-        .get("availableVersion")
-        .and_then(Value::as_str);
-    let skip_ver = updater_state.get("skippedVersion").and_then(Value::as_str);
-    let avail_cmp = avail_ver.and_then(|v| compare_semver_simple(v, installed_version));
-    let has_fresh_semver = avail_ver.is_some() && avail_cmp.is_none_or(|c| c > 0);
-    let skip_cmp = skip_ver.and_then(|v| compare_semver_simple(v, installed_version));
-    let has_active_skip = skip_ver.is_some() && skip_cmp.is_none_or(|c| c > 0);
-    let avail_commit = updater_state.get("availableCommit").and_then(Value::as_str);
-    let last_commit = updater_state
-        .get("lastAppliedCommit")
-        .and_then(Value::as_str);
-    let has_main_update =
-        avail_ver.is_none() && avail_commit.is_some() && avail_commit != last_commit;
-    let has_unskipped_semver = has_fresh_semver && (!has_active_skip || avail_ver != skip_ver);
-
-    let mut updater_env_ov = Map::new();
-    for k in ["autoUpdate", "checkIntervalHours", "channel", "repoUrl"] {
-        if let Some(v) = env_ov.get(k) {
-            updater_env_ov.insert(k.to_string(), v.clone());
-        }
-    }
-
-    let spill_cache = doctor_report::inspect_spill_cache();
-    let swarm_rules = rules::inspect_swarm_rules_status();
-    let telemetry = inspect_telemetry_status(now_ms);
-    let local_rules = if opts.check_hygiene {
-        Some(rules::inspect_local_rule_files(target_dir))
-    } else {
-        None
+    let (av_ver, sk_ver, av_sha) = (
+        upd_state.get("availableVersion").and_then(Value::as_str),
+        upd_state.get("skippedVersion").and_then(Value::as_str),
+        upd_state.get("availableCommit").and_then(Value::as_str),
+    );
+    let gt_cur = |v: &str| {
+        updater::parse_semver(ver).is_none() || updater::compare_semver(v, ver) == Ordering::Greater
     };
-    let gemini_home_env = std::env::var("GEMINI_HOME").ok();
-    let app_data_env = std::env::var("ANTIGRAVITY_APP_DATA_DIR").ok();
-    let home_dir = config::get_home_dir();
-    let local_storage = if opts.check_storage {
-        Some(hygiene::inspect_local_antigravity_storage(
-            &home_dir,
-            gemini_home_env.as_deref(),
-            app_data_env.as_deref(),
-            now_ms,
-        ))
-    } else {
-        None
-    };
-    let host_hygiene = if opts.check_hygiene {
-        Some(hygiene::inspect_host_context_hygiene(
-            Some(&opts.workspace_dir),
-            &home_dir,
-            gemini_home_env.as_deref(),
-        ))
-    } else {
-        None
-    };
+    let (fresh_v, act_sk) = (av_ver.is_some_and(gt_cur), sk_ver.is_some_and(gt_cur));
+    let main_upd = av_ver.is_none()
+        && av_sha.is_some()
+        && av_sha != upd_state.get("lastAppliedCommit").and_then(Value::as_str);
+    let unsk_v = fresh_v && (!act_sk || av_ver != sk_ver);
 
-    let missing_tools: Vec<String> = planned
-        .mcp_config_tools
+    let missing: Vec<String> = cfg_tools
         .iter()
-        .filter(|t| !mcp_tools_found.iter().any(|f| f == *t))
+        .filter(|t| !mcp_tools.iter().any(|f| f == *t))
         .cloned()
         .collect();
-    let unexpected_tools: Vec<String> = mcp_tools_found
+    let unexpected: Vec<String> = mcp_tools
         .iter()
-        .filter(|t| !planned.mcp_config_tools.iter().any(|c| c == *t))
+        .filter(|t| !cfg_tools.iter().any(|c| c == *t))
         .cloned()
         .collect();
-    let has_all_tools = missing_tools.is_empty() && unexpected_tools.is_empty();
-    let has_broken_isolated = isolated_profiles.iter().any(|iso| {
-        let st = iso.get("status").and_then(Value::as_str).unwrap_or("");
-        st == "broken" || (st == "unsupported-link" && !opts.allow_linked_isolated)
+    let broken_iso = iso_profiles.iter().any(|i| {
+        matches!(
+            i.get("status").and_then(Value::as_str),
+            Some("broken" | "unsupported-link")
+        )
     });
-    let probe_errors: Vec<&str> = [mcp_error.as_deref(), hook_error.as_deref()]
+    let probe_errs: Vec<&str> = [mcp_err.as_deref(), hook_err.as_deref()]
         .into_iter()
         .flatten()
         .collect();
-    if !probe_errors.is_empty() {
-        report.insert(
-            String::from("error"),
-            Value::String(probe_errors.join("; ")),
-        );
-    }
-    let ok = mcp_error.is_none()
-        && hook_error.is_none()
-        && has_all_tools
+    let ok = mcp_err.is_none()
+        && hook_err.is_none()
+        && missing.is_empty()
+        && unexpected.is_empty()
         && hook_bytes > 0
-        && !has_broken_isolated
-        && agy_validated.is_none_or(|v| v);
+        && !broken_iso
+        && agy_val.is_none_or(|v| v);
 
-    let mut tl_obj = json!({
-        "effective": eff_loading,
-        "saved": saved.get("toolLoading").cloned().unwrap_or(Value::Null),
-        "eagerCount": eager_count,
-        "expectedCount": planned.mcp_config_tools.len(),
-        "mismatch": tool_loading_mismatch,
-        "acpEagerRisk": acp_eager_risk,
-        "profile": eff_profile,
-        "installedProfile": planned.installed_profile,
-        "profileMismatch": profile_mismatch,
-    });
-    if let Some(m) = tl_obj.as_object_mut() {
-        if let Some(v) = env_ov.get("toolLoading") {
-            m.insert(String::from("envOverride"), v.clone());
-        }
-        if let Some(v) = env_ov.get("toolProfile") {
-            m.insert(String::from("profileEnvOverride"), v.clone());
-        }
-    }
-
-    let mut tool_profile_obj = json!({
-        "effective": eff_profile,
-        "saved": saved.get("toolProfile").cloned().unwrap_or(Value::Null),
-        "installed": planned.installed_profile,
-        "expectedTools": eff_profile_tools,
-        "configuredTools": planned.mcp_config_tools,
-        "mismatch": profile_mismatch,
-    });
-    if let Some(m) = tool_profile_obj.as_object_mut()
-        && let Some(v) = env_ov.get("toolProfile")
-    {
-        m.insert(String::from("envOverride"), v.clone());
-    }
-
-    let mut rp_obj = json!({
-        "effective": eff_rules,
-        "saved": saved.get("rulesProfile").cloned().unwrap_or(Value::Null),
-        "installed": installed_rules_profile,
-        "bytes": installed_rules_bytes,
-        "estimatedTokens": installed_rules_tokens,
-        "mismatch": rules_mismatch,
-    });
-    if let Some(m) = rp_obj.as_object_mut()
-        && let Some(v) = env_ov.get("rulesProfile")
-    {
-        m.insert(String::from("envOverride"), v.clone());
-    }
-
-    let mut hc_obj = json!({
-        "editsFormat": eff_edits,
-        "activeEditsSchemaType": edits_schema_type,
-        "host": host_env_label,
-    });
-    if let Some(m) = hc_obj.as_object_mut()
-        && let Some(v) = env_ov.get("editsFormat")
-    {
-        m.insert(String::from("envOverride"), v.clone());
-    }
-
+    let upd_env: Map<String, Value> = ["autoUpdate", "checkIntervalHours", "channel", "repoUrl"]
+        .into_iter()
+        .filter_map(|k| env_ov.get(k).map(|v| (k.into(), v.clone())))
+        .collect();
     let mut upd_obj = json!({
-        "mode": eff_auto,
-        "intervalHours": eff.get("checkIntervalHours").cloned().unwrap_or_else(|| json!(4)),
-        "channel": eff_channel,
-        "repoUrl": eff_repo,
-        "isCustomRepo": eff_repo != DEFAULT_REPO_URL,
-        "envOverrides": updater_env_ov,
-        "lastCheckAt": updater_state.get("lastCheckAt").cloned().unwrap_or(Value::Null),
-        "availableVersion": if has_unskipped_semver { avail_ver.map_or(Value::Null, |s| json!(s)) } else { Value::Null },
-        "availableRef": if has_main_update { updater_state.get("availableRef").cloned().unwrap_or_else(|| json!("main")) } else { Value::Null },
-        "availableCommit": if has_main_update { avail_commit.map_or(Value::Null, |s| json!(s)) } else { Value::Null },
-        "availableReleaseUrl": if has_unskipped_semver || has_main_update { updater_state.get("availableReleaseUrl").cloned().unwrap_or(Value::Null) } else { Value::Null },
-        "skippedVersion": if has_active_skip { skip_ver.map_or(Value::Null, |s| json!(s)) } else { Value::Null },
-        "lastError": updater_state.get("lastError").cloned().unwrap_or(Value::Null),
+        "mode": eff_auto, "intervalHours": eff.get("checkIntervalHours").cloned().unwrap_or_else(|| json!(4)),
+        "channel": eff_chan, "repoUrl": eff_repo, "isCustomRepo": eff_repo != DEFAULT_REPO_URL, "envOverrides": upd_env,
+        "lastCheckAt": upd_state.get("lastCheckAt"), "availableVersion": unsk_v.then_some(av_ver).flatten(),
+        "availableRef": main_upd.then(|| upd_state.get("availableRef").cloned().unwrap_or_else(|| json!("main"))),
+        "availableCommit": main_upd.then_some(av_sha).flatten(),
+        "availableReleaseUrl": (unsk_v || main_upd).then(|| upd_state.get("availableReleaseUrl")).flatten(),
+        "skippedVersion": act_sk.then_some(sk_ver).flatten(), "lastError": upd_state.get("lastError"),
     });
-    if let Some(m) = upd_obj.as_object_mut()
-        && let Some(bad) = cfg_res
+    if let (Some(m), Some(bad)) = (
+        upd_obj.as_object_mut(),
+        cfg_res
             .invalid_env_overrides
             .get("repoUrl")
-            .and_then(|v| v.get("value"))
-    {
-        m.insert(String::from("invalidRepoEnv"), bad.clone());
+            .and_then(|v| v.get("value")),
+    ) {
+        m.insert("invalidRepoEnv".into(), bad.clone());
     }
 
-    report.insert(String::from("ok"), Value::Bool(ok));
-    report.insert(
-        String::from("mcpError"),
-        mcp_error.clone().map_or(Value::Null, Value::String),
-    );
-    report.insert(
-        String::from("hookError"),
-        hook_error.clone().map_or(Value::Null, Value::String),
-    );
-    report.insert(
-        String::from("version"),
-        Value::String(installed_version.to_string()),
-    );
-    report.insert(
-        String::from("nodeCommand"),
-        if planned.configured_mcp_cmd.is_empty() {
-            Value::Null
-        } else {
-            Value::String(planned.configured_mcp_cmd.clone())
-        },
-    );
-    report.insert(
-        String::from("mcpCommandUnexpandedVar"),
-        Value::Bool(planned.mcp_cmd_unexpanded_var),
-    );
-    report.insert(String::from("mcpTools"), json!(mcp_tools_found));
-    report.insert(
-        String::from("hookLatencyMs"),
-        hook_latency_ms.map_or(Value::Null, |ms| json!(ms)),
-    );
-    report.insert(
-        String::from("hookBytes"),
-        if hook_error.is_some() {
-            Value::Null
-        } else {
-            json!(hook_bytes)
-        },
-    );
-    report.insert(
-        String::from("hookProbeMode"),
-        hook_probe_mode.map_or(Value::Null, |m| Value::String(m.to_string())),
-    );
-    report.insert(String::from("toolLoading"), tl_obj);
-    report.insert(String::from("toolProfile"), tool_profile_obj);
-    report.insert(String::from("rulesProfile"), rp_obj);
-    report.insert(String::from("hostCompat"), hc_obj);
-    report.insert(String::from("updater"), upd_obj);
-    report.insert(
-        String::from("agyValidated"),
-        agy_validated.map_or(Value::Null, Value::Bool),
-    );
-    report.insert(
-        String::from("agyPluginEnabled"),
-        agy_plugin_entry.map_or(Value::Null, |e| Value::Bool(e.enabled)),
-    );
-    report.insert(String::from("surfaces"), surfaces);
-    if live.agy_probe.available {
-        report.insert(
-            String::from("agyValidateOutput"),
-            Value::String(agy_validate_output),
-        );
+    let mut report = json!({
+        "ok": ok, "runtime": format!("rust-{INSTALLER_VERSION}"), "ripgrep": explicit_rg.is_some() || has_rg,
+        "agyCli": agy_probe.available, "agyCliVersion": agy_probe.version,
+        "targetDir": target_str, "installed": true, "brokenSymlink": false, "notDirectory": false,
+        "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "version": ver,
+        "mcpCommand": (!mcp_cmd.is_empty()).then_some(mcp_cmd.as_str()), "mcpCommandUnexpandedVar": unexpanded,
+        "mcpTools": mcp_tools, "hookLatencyMs": hook_ms, "hookBytes": hook_err.is_none().then_some(hook_bytes), "hookProbeMode": hook_mode,
+        "toolLoading": add_env_ov(json!({ "effective": eff_load, "saved": saved.get("toolLoading"), "eagerCount": eager_cnt, "expectedCount": cfg_tools.len(), "mismatch": load_mismatch, "acpEagerRisk": acp_risk, "profile": eff_prof, "installedProfile": inst_prof, "profileMismatch": prof_mismatch }), env_ov, &[("envOverride", "toolLoading"), ("profileEnvOverride", "toolProfile")]),
+        "toolProfile": add_env_ov(json!({ "effective": eff_prof, "saved": saved.get("toolProfile"), "installed": inst_prof, "expectedTools": eff_tools, "configuredTools": cfg_tools, "mismatch": prof_mismatch }), env_ov, &[("envOverride", "toolProfile")]),
+        "rulesProfile": add_env_ov(json!({ "effective": eff_rules, "saved": saved.get("rulesProfile"), "installed": inst_rules, "bytes": rules_bytes, "estimatedTokens": rules_tok, "mismatch": rules_txt.is_some() && inst_rules != eff_rules }), env_ov, &[("envOverride", "rulesProfile")]),
+        "hostCompat": add_env_ov(json!({ "editsFormat": eff_edits, "activeEditsSchemaType": edits_schema, "host": host_label }), env_ov, &[("envOverride", "editsFormat")]),
+        "updater": upd_obj, "agyValidated": agy_val, "agyPluginEnabled": agy_entry.map(|e| e.enabled),
+        "agyPluginSource": agy_entry.and_then(|e| e.source.as_deref()), "surfaces": surfaces, "workspaceShadow": ws_shadow,
+        "isolatedProfiles": iso_profiles, "binShims": bin_shims, "spillCache": doctor_report::inspect_spill_cache(),
+        "swarmRules": rules::inspect_swarm_rules_status(), "telemetry": inspect_telemetry_status(now_ms),
+        "localStorage": opts.check_storage.then(|| hygiene::inspect_local_antigravity_storage(&home, gh_env.as_deref(), app_env.as_deref(), now_ms)),
+        "hostHygiene": opts.check_hygiene.then(|| hygiene::inspect_host_context_hygiene(Some(&ws_dir), &home, gh_env.as_deref())),
+    }).as_object().cloned().unwrap_or_default();
+    if agy_probe.available {
+        report.insert("agyValidateOutput".into(), Value::String(agy_val_out));
     }
-    report.insert(
-        String::from("isolatedProfiles"),
-        Value::Array(isolated_profiles.clone()),
-    );
-    report.insert(String::from("binShims"), Value::Array(bin_shims.clone()));
-    report.insert(String::from("spillCache"), spill_cache.clone());
-    report.insert(String::from("swarmRules"), swarm_rules.clone());
-    report.insert(String::from("telemetry"), telemetry.clone());
-    report.insert(
-        String::from("localStorage"),
-        local_storage.clone().unwrap_or(Value::Null),
-    );
-    report.insert(
-        String::from("hostHygiene"),
-        host_hygiene.clone().unwrap_or(Value::Null),
-    );
-    report.insert(
-        String::from("localRules"),
-        local_rules.clone().unwrap_or(Value::Null),
-    );
 
-    let tuning_recommendations = if opts.tune {
-        let report_val = Value::Object(report.clone());
+    let tuning = opts.tune.then(|| {
         let recs = crate::phase2::benchmark::suggest::generate_tuning_recommendations(
             None,
-            Some(&report_val),
+            Some(&Value::Object(report.clone())),
         );
-        let recs_json = serde_json::to_value(&recs).unwrap_or_else(|_| Value::Array(Vec::new()));
-        report.insert(String::from("tuningRecommendations"), recs_json);
-        Some(recs)
-    } else {
-        None
-    };
-
-    if emit_json {
-        emit_if_json(&report)?;
-        return Ok(DoctorOutcome { ok, report });
-    }
-    if !print_text {
-        return Ok(DoctorOutcome { ok, report });
-    }
-
-    let check_interval_display = eff
-        .get("checkIntervalHours")
-        .map_or_else(|| String::from("4"), Value::to_string);
-    doctor_report::print_doctor_text_report(&doctor_report::DoctorTextContext {
-        target_dir,
-        target_str: &target_str,
-        is_symlink: lstat.file_type().is_symlink(),
-        installed_version,
-        configured_mcp_cmd: &planned.configured_mcp_cmd,
-        explicit_rg: explicit_rg.as_deref(),
-        has_path_rg: live.has_path_rg,
-        mcp_error: mcp_error.as_deref(),
-        has_all_tools,
-        mcp_tools_found: &mcp_tools_found,
-        missing_tools: &missing_tools,
-        unexpected_tools: &unexpected_tools,
-        mcp_config_tools_len: planned.mcp_config_tools.len(),
-        eff_loading,
-        eager_count,
-        tool_loading_mismatch,
-        acp_eager_risk,
-        eff_rules,
-        installed_rules_profile,
-        installed_rules_bytes,
-        installed_rules_tokens,
-        rules_mismatch,
-        rules_env_override: env_ov.get("rulesProfile").and_then(Value::as_str),
-        eff_edits,
-        edits_schema_type: &edits_schema_type,
-        host_env_label,
-        hook_error: hook_error.as_deref(),
-        hook_latency_ms,
-        hook_bytes,
-        hook_probe_mode,
-        hook_node_missing: &hook_node_missing,
-        spill_cache: &spill_cache,
-        swarm_rules: &swarm_rules,
-        telemetry: &telemetry,
-        eff_auto,
-        eff_channel,
-        check_interval_display: &check_interval_display,
-        agy_available: live.agy_probe.available,
-        agy_validated,
-        agy_plugin_enabled: agy_plugin_entry.map(|e| e.enabled),
-        isolated_profiles: &isolated_profiles,
-        bin_shims: &bin_shims,
-        local_rules: local_rules.as_ref(),
-        local_storage: local_storage.as_ref(),
-        context_hygiene: host_hygiene.as_ref(),
-        check_storage: opts.check_storage,
-        tuning_recommendations: tuning_recommendations.as_deref(),
+        report.insert(
+            "tuningRecommendations".into(),
+            serde_json::to_value(&recs).unwrap_or_else(|_| json!([])),
+        );
+        recs
     });
-
+    if emit_j {
+        emit_json(&report)?;
+    } else if print_t {
+        doctor_report::print_doctor_text_report(
+            &report,
+            target_dir,
+            lstat.file_type().is_symlink(),
+            explicit_rg.as_deref(),
+            (&missing, &unexpected),
+            opts.check_storage,
+            tuning.as_deref(),
+        );
+    }
     Ok(DoctorOutcome { ok, report })
 }

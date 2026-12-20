@@ -630,53 +630,29 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
         run_plugin_update,
     };
 
-    struct EmptyHttp;
-    impl HttpClient for EmptyHttp {
+    struct MockReleaseHttp;
+    impl HttpClient for MockReleaseHttp {
         fn get(
             &self,
             url: &str,
             _headers: &[(&str, &str)],
             _timeout_ms: u64,
         ) -> Result<HttpResponse, String> {
-            Err(format!("unexpected URL: {url}"))
+            if url == "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest" {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"tag_name":"v0.9.9","html_url":"https://github.com/PyModel/agy-fast-rs/releases/tag/v0.9.9"}"#.to_string(),
+                })
+            } else {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                })
+            }
         }
     }
 
     let tmp = tempfile::tempdir()?;
-    let origin = tmp.path().join("origin");
-    fs::create_dir_all(origin.join("rules"))?;
-    fs::create_dir_all(origin.join("assets"))?;
-    fs::write(
-        origin.join("plugin.json"),
-        r#"{"name":"agy-fast","version":"0.9.9"}"#,
-    )?;
-    fs::write(
-        origin.join("mcp_config.json"),
-        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
-    )?;
-    fs::write(
-        origin.join("hooks.json"),
-        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
-    )?;
-    fs::write(origin.join("rules/AGENTS.md"), "# rules\n")?;
-    fs::write(origin.join("assets/logo.svg"), "<svg/>")?;
-    fs::write(origin.join("LICENSE"), "MIT\n")?;
-    fs::write(origin.join("README.md"), "# readme\n")?;
-    for args in [
-        &["init", "-b", "main"][..],
-        &["config", "user.email", "test@example.com"][..],
-        &["config", "user.name", "Test"][..],
-        &["add", "."][..],
-        &["commit", "-m", "v0.9.9"][..],
-        &["tag", "v0.9.9"][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&origin)
-            .output()?;
-        assert!(out.status.success(), "git {args:?} failed");
-    }
-
     let plugin_dir = tmp.path().join("plugin");
     fs::create_dir_all(plugin_dir.join("rules"))?;
     fs::write(
@@ -685,12 +661,9 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
     )?;
     fs::write(
         plugin_dir.join("mcp_config.json"),
-        r#"{"mcpServers":{"fast":{"command":"node","args":["mcp-server.mjs"]}}}"#,
+        r#"{"mcpServers":{"fast":{"command":"/usr/bin/non-native-server","args":[]}}}"#,
     )?;
-    fs::write(
-        plugin_dir.join("hooks.json"),
-        r#"{"agy-fast-snapshot":{"SessionStart":[{"type":"command","command":"node hook.mjs"}]}}"#,
-    )?;
+    fs::write(plugin_dir.join("hooks.json"), r#"{"hooks":{}}"#)?;
 
     let mut env = EnvMap::new();
     env.insert(
@@ -701,14 +674,14 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
         "HOME".to_string(),
         tmp.path().to_string_lossy().into_owned(),
     );
-    let client = EmptyHttp;
+    let client = MockReleaseHttp;
     let res = run_plugin_update(&UpdateRunOptions {
         plugin_dir: plugin_dir.clone(),
         check_only: false,
         force: true,
         background: false,
         channel: Some(UpdateChannel::Release),
-        repo_url: Some(origin.to_string_lossy().into_owned()),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".to_string()),
         timeout_ms: Some(15_000),
         env: Some(&env),
         http_client: Some(&client),
@@ -720,32 +693,70 @@ fn s1_non_native_update_fails_closed_when_checksums_missing()
         "expected fail-closed: {res:?}"
     );
     assert!(
-        res.message.contains("SHA256SUMS.txt verification required")
+        res.message
+            .contains("Refusing to update non-native plugin directory")
             || res
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("SHA256SUMS.txt verification required")),
+                .is_some_and(|e| e.contains("Refusing to update non-native plugin directory")),
         "unexpected error: {res:?}"
     );
     assert!(fs::read_to_string(plugin_dir.join("plugin.json"))?.contains("\"0.1.0\""));
+
+    // Native plugin directory also fails closed when release checksums are missing/mismatched.
+    let native_dir = tmp.path().join("native-plugin");
+    fs::create_dir_all(native_dir.join("bin"))?;
+    fs::create_dir_all(native_dir.join("rules"))?;
+    let bin_name = if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    };
+    fs::write(native_dir.join("bin").join(bin_name), b"fake-binary")?;
+    fs::write(
+        native_dir.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.1.0"}"#,
+    )?;
+    fs::write(
+        native_dir.join("mcp_config.json"),
+        r#"{"mcpServers":{"fast":{"command":"agy-fast-mcp","args":[]}}}"#,
+    )?;
+    fs::write(native_dir.join("hooks.json"), r#"{"hooks":{}}"#)?;
+    let native_res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: native_dir.clone(),
+        check_only: false,
+        force: true,
+        background: false,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".to_string()),
+        timeout_ms: Some(15_000),
+        env: Some(&env),
+        http_client: Some(&client),
+        checksums_text: None,
+    });
+    assert_eq!(
+        native_res.status,
+        UpdateRunStatus::Error,
+        "native update without checksums must fail closed: {native_res:?}"
+    );
+    assert!(fs::read_to_string(native_dir.join("plugin.json"))?.contains("\"0.1.0\""));
     Ok(())
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Windows `.cmd` and `.ps1` shim rendering and `encode_powershell_command` round-trip
+    /// Windows `.cmd` shim rendering and `encode_powershell_command` round-trip
     /// safely across spaces, parentheses, `%`, `&`, `^`, `!`, single quotes, and Unicode.
     #[test]
-    fn prop_windows_cmd_and_ps1_quoting_roundtrip(
+    fn prop_windows_cmd_quoting_roundtrip(
         dir_seg in "[A-Za-z0-9 _()!^&'%+-]{1,18}",
         file_stem in "[A-Za-z0-9 _()!^&'%+-]{1,16}",
         invoke_installer in any::<bool>(),
         ps_body in "[A-Za-z0-9 _()$'\"!@#%^&*+=/\\\\:-]{1,64}",
     ) {
         use agy_fast::phase2::installer::shims::{
-            extract_windows_ps1_shim_target, extract_windows_shim_target,
-            render_windows_cmd_shim, render_windows_ps1_shim,
+            extract_windows_shim_target, render_windows_cmd_shim,
         };
         use agy_fast::utils::exec_utils::windows::{
             build_windows_cmd_batch_script, encode_powershell_command,
@@ -760,12 +771,6 @@ proptest! {
         let extracted_cmd = extract_windows_shim_target(&cmd_txt)
             .ok_or_else(|| TestCaseError::fail(format!("cmd target extract failed:\n{cmd_txt}")))?;
         prop_assert_eq!(extracted_cmd.to_string_lossy(), raw_path.as_str());
-
-        let ps1_txt = render_windows_ps1_shim(path, invoke_installer)
-            .map_err(|e| TestCaseError::fail(format!("ps1 shim failed: {e}")))?;
-        let extracted_ps1 = extract_windows_ps1_shim_target(&ps1_txt)
-            .ok_or_else(|| TestCaseError::fail(format!("ps1 target extract failed:\n{ps1_txt}")))?;
-        prop_assert_eq!(extracted_ps1.to_string_lossy(), raw_path.as_str());
 
         // Base64 UTF-16LE PowerShell command encoding round-trips losslessly.
         let encoded = encode_powershell_command(&ps_body);

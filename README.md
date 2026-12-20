@@ -97,8 +97,8 @@ cd agy-fast-rs
 
 After installation:
 
-- **Antigravity CLI (`agy`)**: Start a new `agy` session and verify with `/plugin` and `/mcp`.
-- **Antigravity Desktop / IDE**: Open **Customizations > Installed** and confirm **agy-fast** is enabled.
+- **Antigravity CLI (`agy`)**: Start a new `agy` session and verify with `/plugin` and `/mcp` (`agy-fast_fast`).
+- **Antigravity Desktop / IDE**: Open **Plugins > Installed > agy-fast** (Software Engineering layout) and confirm **agy-fast** is enabled and `agy-fast_fast` is listed in the MCP tab.
 - **Health check**: Run `agy-fast doctor` (or `agy-fast doctor --json`). On Windows, pass `-AddToPath` to `.\scripts\install.ps1` and open a new terminal first, or invoke `& "$env:USERPROFILE\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe" doctor` directly.
 
 See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace installs (`--project`), Homebrew / `cargo-dist`, `agy plugin install`, SLSA provenance verification, upgrades, and clean uninstall.

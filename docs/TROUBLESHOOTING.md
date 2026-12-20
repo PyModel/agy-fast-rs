@@ -66,12 +66,20 @@ Concrete symptom-to-fix recipes for `agy-fast-rs` across Antigravity App, Antigr
 - **Cause:** Corrupted download, partial proxy response, or mismatched `--archive` / `--checksum` pair.
 - **Fix:** Never bypass checksum verification. Re-run the download or re-download both the `.tar.gz`/`.zip` and its matching `.sha256` file from the official GitHub Release.
 
-## 9. Clean Reset or Full Uninstall
+## 9. Plugin Not Visible in Antigravity Desktop App or Shadowed by Workspace
+
+- **Symptom:** `agy-fast` works in `agy` CLI, or shows an unexpected version inside one repository, or does not appear in the Desktop sidebar.
+- **Cause:**
+  1. In Antigravity Desktop App, installed plugins appear under **Plugins > Installed > agy-fast** (in the **Software Engineering** layout), and the MCP server appears as **`agy-fast_fast`** in the MCP panel.
+  2. A repository-local `.agents/plugins/agy-fast/` directory shadows the global `~/.gemini/config/plugins/agy-fast/` install.
+- **Fix:** Run `agy-fast doctor` to check `agyPluginSource` (`"antigravity"`), `agyPluginEnabled`, and `workspaceShadow`. Re-run `agy-fast-mcp install --force` if `agyPluginSource` is missing, or remove/update `.agents/plugins/agy-fast` if a workspace copy is shadowing your global install.
+
+## 10. Clean Reset or Full Uninstall
 
 ```sh
 # Reset saved agy-fast preferences (keeps plugin installed)
 agy-fast config --reset
 
-# Full clean removal (disables via agy, removes managed shims and plugin dir)
+# Full clean removal (uninstalls via agy, removes managed shims and plugin dir)
 agy-fast uninstall
 ```

@@ -20,7 +20,7 @@ Run the canonical gate before opening a pull request:
 ```
 
 This runs:
-1. `bash -n scripts/check.sh scripts/cutover.sh`
+1. `bash -n scripts/check.sh scripts/install.sh`
 2. `cargo fmt --all -- --check`
 3. `cargo clippy --all-targets --all-features --locked -- -D warnings`
 4. `cargo deny --locked check`

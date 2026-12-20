@@ -2,7 +2,7 @@
 
 ## Invocation Modes
 
-`agy-fast-mcp` is a single multi-mode binary. When invoked via a symlink named `agy-fast` (or with `AGY_FAST_INVOKED_AS=agy-fast` via Windows `.cmd` shims), installer subcommands (`install`, `update`, `uninstall`, `config`, `mcp-config`, `swarm-brief`, `status`, `doctor`, `--version`, `--help`) are dispatched directly while core modes (`--cli`, `session-start`, `updater`, `benchmark`, `--schema-compat=*`, `--tools=*`) continue through the standard front door.
+`agy-fast-mcp` is a single multi-mode binary. When invoked via a symlink named `agy-fast` (or with `AGY_FAST_INVOKED_AS=agy-fast` via Windows `.cmd` shims), installer subcommands (`install`, `update`, `uninstall`, `config`, `swarm-brief`, `status`, `doctor`, `--version`, `--help`) are dispatched directly while core modes (`--cli`, `session-start`, `updater`, `benchmark`, `--schema-compat=*`, `--tools=*`) continue through the standard front door.
 
 | Mode | Command | Purpose |
 | :--- | :--- | :--- |
@@ -11,19 +11,18 @@
 | SessionStart hook | `agy-fast-mcp session-start` | Fast workspace snapshot JSON (fail-open `{}`) |
 | Updater | `agy-fast-mcp updater [opts]` | Check for releases and manage update notices |
 | Benchmark | `agy-fast-mcp benchmark <cmd>` | Offline Antigravity transcript analysis |
-| Installer | `agy-fast-mcp <install\|update\|uninstall\|config\|mcp-config\|swarm-brief\|status\|doctor>` | Manage plugin installation, shims, configuration, and diagnostics |
+| Installer | `agy-fast-mcp <install\|update\|uninstall\|config\|swarm-brief\|status\|doctor>` | Manage plugin installation, shims, configuration, and diagnostics |
 
 ## Installer Subcommands & Key Flags
 
 | Subcommand | Description | Key Flags |
 | :--- | :--- | :--- |
-| `install` | Install or re-install the plugin from local checkout or embedded bundle | `--project [dir]`, `--target <dir>`, `--link`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--quiet` |
-| `update` | Check for newer releases and apply updates (native pure-Rust installs update in place) | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
-| `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
+| `install` | Install or re-install the plugin from local checkout or embedded bundle (delegating global installs to `agy plugin install`) | `--project [dir]`, `--target <dir>`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--force`, `--quiet` |
+| `update` | Check for newer releases and apply verified native binary updates in place | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
+| `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims + external `PATH` detection, `workspaceShadow`, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
 | `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
-| `mcp-config` | Print a host-ready `mcp_config.json` snippet or host-agnostic routing rules | `--host mcp-only\|json\|generic\|antigravity`, `--tools <list>`, `--profile <preset>`, `--schema-compat standard\|minimal`, `--rules` |
 | `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--tools <list>`, `--profile <preset>`, `--target <dir>` |
-| `uninstall` | Disable via `agy`, remove managed shims, remove plugin dir and tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
+| `uninstall` | Uninstall via `agy plugin uninstall agy-fast` (with fallback), remove managed shims, and clean tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
 
 ## MCP Tools
 
@@ -95,7 +94,7 @@ EOF
 | `AGY_FAST_ALLOW_OUTSIDE_CWD` | Set to `1` to opt out of `apply_edits` workspace-boundary enforcement |
 | `AGY_FAST_RG_PATH` | Explicit path to `rg` executable (optional; built-in pure-Rust multi-core search engine is active by default) |
 | `AGY_FAST_PLUGIN_SOURCE` | Set to `embedded` to force installing from the binary's compile-time embedded bundle |
-| `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd`/`.ps1` shims |
+| `AGY_FAST_INVOKED_AS` | Internal shim hint (`agy-fast`) used by Windows `.cmd` shims |
 
 The optional `index-cache/` stores relative paths, file metadata and searchable byte triplets. Treat this data as sensitive. Four slots hold up to 8 MiB each. A failed SHA-256 checksum or workspace mismatch causes a cache miss. Disabling the option stops reads and writes; existing cache files remain.
 

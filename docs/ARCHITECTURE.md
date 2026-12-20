@@ -17,9 +17,9 @@ flowchart TD
     CLI --> Tools
 
     Inst --> Bundle["Embedded Plugin Bundle (include_bytes!/include_str!)"]
-    Inst --> Stage["Atomic Stage-and-Swap + Local Rules Preservation"]
-    Inst --> Shims["Managed PATH Shims (~/.local/bin or %LOCALAPPDATA%)"]
-    Inst --> AgyCLI["agy CLI Integration (validate --strict, list --json, enable/disable)"]
+    Inst --> Stage["Stage Bundle + agy plugin install Delegation & Atomic Fallback"]
+    Inst --> Shims["Managed PATH Shims + Verified External PATH Detection"]
+    Inst --> AgyCLI["agy CLI Integration (plugin install/enable/uninstall, validate --strict, list --json)"]
 ```
 
 ## Core Design Decisions
@@ -27,20 +27,20 @@ flowchart TD
 ### 1. Single-Binary Embedded Plugin Bundle (`src/phase2/installer/bundle.rs`)
 - Standalone binaries distributed via `cargo-dist`, Homebrew, or GitHub Releases do not live inside a git checkout.
 - Embedding `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, SVG icons, `LICENSE`, and `README.md` at compile time allows `agy-fast-mcp install` to run from any directory with zero network calls or runtime files.
-- When invoked from a source checkout (or via `--link`), `resolve_plugin_source()` prefers the local checkout directory.
+- When invoked from a source checkout, `resolve_plugin_source()` prefers the local checkout directory.
 
 ### 2. Concrete Installed Paths & Cross-Surface Discovery
 - Antigravity App, Antigravity IDE, and `agy` CLI all discover global plugins from `~/.gemini/config/plugins/<dir>/` (and workspace plugins from `.agents/plugins/<dir>/`).
 - Antigravity does **not** expand `${PLUGIN_ROOT}` inside `mcp_config.json` `"command"`, and macOS GUI apps launched via `launchd` inherit a stripped `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`).
 - During staging, `apply_native_install_paths(stage_dir, final_plugin_dir, ...)` writes the concrete final path (`<final_plugin_dir>/bin/agy-fast-mcp(.exe)`) into `mcp_config.json` and an OS-native command (`sh` on Unix, `cmd.exe` on Windows) into `hooks.json`. Computing paths from `final_plugin_dir` guarantees temporary `.agy-fast-stage-*` paths never leak into installed configs.
 
-### 3. Atomic Stage-and-Swap with Rollback & File-Lock Resilience
-- Copy installs materialize into a sibling temporary directory (`.agy-fast-stage-*`), apply settings, restore any `rules/*.local.md` overrides, back up the existing directory via same-parent `rename`, and atomically swap into place.
-- On Windows or when a running MCP host holds a directory handle lock (`EACCES`/`EBUSY`/`ERROR_SHARING_VIOLATION`), `install` falls back to atomic per-file replacement writing `plugin.json` last so version markers never advance prematurely.
+### 3. Canonical `agy plugin install` Delegation & Atomic Fallback
+- Global installs materialize a clean staged plugin directory (`0644` for non-executable files, `0755` for `bin/agy-fast-mcp`, with no duplicate `bin/agy-fast` symlink inside the plugin directory), apply settings, restore any `rules/*.local.md` overrides, and delegate registration to `agy plugin install <stage_dir>` + `agy plugin enable agy-fast` so Antigravity records native `"source": "antigravity"` provenance.
+- When `agy` CLI is absent or `--no-enable` / project / custom targets are used, `install` falls back to same-parent atomic stage-and-swap with rollback. On Windows or when a running MCP host holds a directory handle lock (`EACCES`/`EBUSY`/`ERROR_SHARING_VIOLATION`), `install` falls back to atomic per-file replacement writing `plugin.json` last so version markers never advance prematurely.
 
 ### 4. Separation of Control Plane and User Config
 - `agy-fast` **never** reads or writes `~/.gemini/config/config.json` directly (which holds user settings, permission grants, and OAuth/MCP state).
-- Plugin enable/disable state is delegated strictly to `agy plugin enable/disable` when `agy` CLI is available, or left to the user in Antigravity Customizations UI.
+- Plugin lifecycle state is delegated strictly to `agy plugin install/enable/uninstall` when `agy` CLI is available, or left to the user in Antigravity (`Plugins > Installed > agy-fast`).
 
 ## Security Boundaries & Threat Model
 

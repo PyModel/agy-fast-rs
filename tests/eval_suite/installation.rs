@@ -291,12 +291,15 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
             concat!(
                 "#!/bin/sh\n",
                 "echo \"$*\" >> '{}'\n",
+                "DST=\"${{GEMINI_HOME:-$HOME/.gemini}}/config/plugins/agy-fast\"\n",
                 "case \"$1\" in\n",
                 "  --version) echo '1.6.0'; exit 0 ;;\n",
                 "  plugin)\n",
                 "    case \"$2\" in\n",
+                "      install) rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"; exit $? ;;\n",
+                "      uninstall) rm -rf \"$DST\"; exit 0 ;;\n",
                 "      enable|disable) exit 0 ;;\n",
-                "      list) echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"version\":\"0.1.0\"}}]'; exit 0 ;;\n",
+                "      list) if [ -f \"$DST/plugin.json\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"version\":\"0.7.0\",\"source\":\"antigravity\"}}]'; else echo '[]'; fi; exit 0 ;;\n",
                 "      validate) echo '{{\"findings\":[]}}'; exit 0 ;;\n",
                 "    esac ;;\n",
                 "esac\n",
@@ -322,6 +325,24 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
             "install with mock agy failed: {}",
             String::from_utf8_lossy(&m_inst.stderr)
         );
+        assert_eq!(
+            fs::metadata(plugin_dir.join("plugin.json"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(plugin_dir.join("bin/agy-fast-mcp"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(
+            plugin_dir.join("bin/agy-fast").symlink_metadata().is_err(),
+            "installed plugin dir must not contain duplicate bin/agy-fast"
+        );
         let m_doc = run_cmd(
             &standalone_bin,
             &["doctor", "--json", "--no-acp"],
@@ -333,6 +354,7 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
         let m_doc_json: Value = serde_json::from_slice(&m_doc.stdout)?;
         assert_eq!(m_doc_json["agyValidated"], Value::Bool(true));
         assert_eq!(m_doc_json["agyPluginEnabled"], Value::Bool(true));
+        assert_eq!(m_doc_json["agyPluginSource"], "antigravity");
         assert_eq!(
             m_doc_json["surfaces"]["agyCli"]["available"],
             Value::Bool(true)
@@ -348,8 +370,9 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
         )?;
         assert!(m_uninst.status.success());
         let agy_calls = fs::read_to_string(&mock_log)?;
+        assert!(agy_calls.contains("plugin install "));
         assert!(agy_calls.contains("plugin enable agy-fast"));
-        assert!(agy_calls.contains("plugin disable agy-fast"));
+        assert!(agy_calls.contains("plugin uninstall agy-fast"));
 
         // Offline scripts/install.sh archive + SHA-256 verification (positive & tampered).
         let pack_dir = tmp.path().join("pack");

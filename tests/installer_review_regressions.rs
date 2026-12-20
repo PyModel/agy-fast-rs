@@ -15,9 +15,8 @@ use agy_fast::phase2::installer::mcp_config::{
 use agy_fast::phase2::installer::parse_args;
 use agy_fast::phase2::installer::rules::apply_rules_profile_to_copied_plugin_dir;
 use agy_fast::phase2::installer::shims::{
-    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims,
-    probe_windows_powershell_execution_policy, remove_bin_shims, render_windows_cmd_shim,
-    sync_bin_shims,
+    extract_windows_shim_target, has_owned_bin_shims, inspect_bin_shims, remove_bin_shims,
+    render_windows_cmd_shim, sync_bin_shims,
 };
 use agy_fast::runtime::{ParsedServerCliArgs, SERVER_VERSION, parse_mcp_server_cli_args};
 use serde_json::{Value, json};
@@ -78,15 +77,9 @@ fn shims_enforce_ownership_preflight_and_sibling_isolation() -> TestResult {
     place_fake_native_binary(&plugin_a)?;
     place_fake_native_binary(&plugin_b)?;
 
-    // Install shims for plugin_a.
+    // Install shims for plugin_a (2 shims: agy-fast-mcp + agy-fast, or .cmd on Windows).
     let installed_a = sync_bin_shims(&plugin_a, &shim_dir, true)?;
-    let expected_shim_count =
-        if cfg!(windows) && probe_windows_powershell_execution_policy(None).allowed {
-            4
-        } else {
-            2
-        };
-    assert_eq!(installed_a.len(), expected_shim_count);
+    assert_eq!(installed_a.len(), 2);
     assert!(has_owned_bin_shims(&plugin_a, &shim_dir.to_string_lossy()));
     assert!(!has_owned_bin_shims(&plugin_b, &shim_dir.to_string_lossy()));
 
@@ -214,6 +207,7 @@ fn surfaces_distinguish_failed_or_skipped_query_from_unregistered() -> TestResul
         enabled: true,
         version: Some(String::from("0.1.0")),
         path: None,
+        source: Some(String::from("antigravity")),
     }));
     let present = detect_antigravity_surfaces(tmp.path(), &probe, Some(&present_q), &[]);
     assert_eq!(present["agyCli"]["pluginRegistered"], Value::Bool(true));
@@ -222,7 +216,7 @@ fn surfaces_distinguish_failed_or_skipped_query_from_unregistered() -> TestResul
 }
 
 #[test]
-fn mcp_config_rejects_directory_as_binary_and_safely_migrates_legacy_node_args() -> TestResult {
+fn mcp_config_rejects_directory_as_binary_and_repairs_non_absolute_commands() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let plugin = tmp.path().join("plugin");
     fs::create_dir_all(plugin.join("bin"))?;
@@ -236,7 +230,7 @@ fn mcp_config_rejects_directory_as_binary_and_safely_migrates_legacy_node_args()
     };
     fs::create_dir_all(plugin.join("bin").join(bin_name))?;
     let opts = parse_args(&[
-        String::from("mcp-config"),
+        String::from("swarm-brief"),
         String::from("--target"),
         plugin.to_string_lossy().into_owned(),
     ])?;
@@ -246,37 +240,46 @@ fn mcp_config_rejects_directory_as_binary_and_safely_migrates_legacy_node_args()
         "directory at binary path must not be treated as executable"
     );
 
-    // Replace directory with real binary to test legacy node arg migration.
+    // Replace directory with real binary to test command normalization.
     fs::remove_dir(plugin.join("bin").join(bin_name))?;
     place_fake_native_binary(&plugin)?;
 
-    // (a) Recognized .mjs entry script is stripped when switching from node -> native binary.
-    fs::write(
-        plugin.join("mcp_config.json"),
-        json!({
-            "mcpServers": {
-                "fast": {
-                    "command": "node",
-                    "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"]
+    // (a) Bare command and unexpanded ${PLUGIN_ROOT} are repaired to absolute installed path.
+    for raw_cmd in ["agy-fast-mcp", "${PLUGIN_ROOT}/bin/agy-fast-mcp"] {
+        fs::write(
+            plugin.join("mcp_config.json"),
+            json!({
+                "mcpServers": {
+                    "fast": {
+                        "command": raw_cmd,
+                        "args": []
+                    }
                 }
-            }
-        })
-        .to_string(),
-    )?;
-    let res = apply_tool_loading_to_copied_plugin_dir(&plugin, "lazy", "full", None)?;
-    assert!(res.applied);
-    let after: Value = serde_json::from_str(&fs::read_to_string(plugin.join("mcp_config.json"))?)?;
-    assert_ne!(after["mcpServers"]["fast"]["command"], "node");
-    assert_eq!(after["mcpServers"]["fast"]["args"], json!([]));
+            })
+            .to_string(),
+        )?;
+        let res = apply_tool_loading_to_copied_plugin_dir(&plugin, "lazy", "full", None)?;
+        assert!(res.applied);
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("mcp_config.json"))?)?;
+        let repaired = after["mcpServers"]["fast"]["command"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            repaired.contains("bin") && !repaired.contains("${PLUGIN_ROOT}"),
+            "expected repaired absolute native command for {raw_cmd}, got: {repaired}"
+        );
+        assert_eq!(after["mcpServers"]["fast"]["args"], json!([]));
+    }
 
-    // (b) Unrecognized positional script keeps node command & args intact.
+    // (b) Explicit custom native binary path is preserved intact.
     fs::write(
         plugin.join("mcp_config.json"),
         json!({
             "mcpServers": {
                 "fast": {
-                    "command": "node",
-                    "args": ["/custom/wrapper.cjs", "--flag"]
+                    "command": "/opt/custom/agy-fast-mcp",
+                    "args": ["--schema-compat=minimal"]
                 }
             }
         })
@@ -285,10 +288,13 @@ fn mcp_config_rejects_directory_as_binary_and_safely_migrates_legacy_node_args()
     let res2 = apply_tool_loading_to_copied_plugin_dir(&plugin, "lazy", "full", None)?;
     assert!(res2.applied);
     let after2: Value = serde_json::from_str(&fs::read_to_string(plugin.join("mcp_config.json"))?)?;
-    assert_eq!(after2["mcpServers"]["fast"]["command"], "node");
+    assert_eq!(
+        after2["mcpServers"]["fast"]["command"],
+        "/opt/custom/agy-fast-mcp"
+    );
     assert_eq!(
         after2["mcpServers"]["fast"]["args"],
-        json!(["/custom/wrapper.cjs", "--flag"])
+        json!(["--schema-compat=minimal"])
     );
 
     Ok(())
@@ -599,5 +605,274 @@ fn mcp_server_cli_supports_version_flag() -> TestResult {
         stdout.contains(SERVER_VERSION),
         "expected version {SERVER_VERSION} in output, got: {stdout}"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let plugin_dir = gemini.join("config/plugins/agy-fast");
+    let cache_dir = gemini.join("cache/agy-fast");
+    let mock_bin = tmp.path().join("mock-bin");
+    let ext_bin = tmp.path().join("homebrew-bin");
+    let foreign_bin = tmp.path().join("foreign-bin");
+    let workspace = tmp.path().join("workspace");
+    let mock_log = tmp.path().join("agy-calls.log");
+    for d in [
+        &home,
+        &cache_dir,
+        &mock_bin,
+        &ext_bin,
+        &foreign_bin,
+        &workspace,
+    ] {
+        fs::create_dir_all(d)?;
+    }
+
+    // Seed saved user config + existing plugin.json + local rule override before install.
+    let saved_cfg = r#"{"autoUpdate":"auto","toolLoading":"lazy"}"#;
+    fs::write(cache_dir.join("config.json"), saved_cfg)?;
+    fs::create_dir_all(plugin_dir.join("rules"))?;
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.6.0"}"#,
+    )?;
+    let local_rule = "---\ntrigger: always_on\n---\n# keep my local rule\n";
+    fs::write(plugin_dir.join("rules/AGENTS.local.md"), local_rule)?;
+
+    // Mock `agy` CLI implementing install/enable/list/validate/uninstall.
+    let mock_agy = mock_bin.join("agy");
+    let mock_script = format!(
+        concat!(
+            "#!/bin/sh\n",
+            "echo \"$*\" >> '{}'\n",
+            "DST=\"${{GEMINI_HOME:-$HOME/.gemini}}/config/plugins/agy-fast\"\n",
+            "case \"$1\" in\n",
+            "  --version) echo '1.6.0'; exit 0 ;;\n",
+            "  plugin)\n",
+            "    case \"$2\" in\n",
+            "      install) rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"; exit $? ;;\n",
+            "      uninstall) rm -rf \"$DST\"; exit 0 ;;\n",
+            "      enable|disable) exit 0 ;;\n",
+            "      list) if [ -f \"$DST/plugin.json\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"version\":\"0.7.0\",\"source\":\"antigravity\"}}]'; else echo '[]'; fi; exit 0 ;;\n",
+            "      validate) echo '{{\"findings\":[]}}'; exit 0 ;;\n",
+            "    esac ;;\n",
+            "esac\n",
+            "exit 0\n"
+        ),
+        mock_log.display()
+    );
+    fs::write(&mock_agy, mock_script)?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+
+    // Place verified external Homebrew-style binaries on PATH.
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = ext_bin.join(name);
+        fs::copy(BIN, &p)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let path_with_ext = format!(
+        "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+        mock_bin.display(),
+        ext_bin.display()
+    );
+
+    // 1. Global install delegates to `agy plugin install` + `agy plugin enable`.
+    let inst = Command::new(BIN)
+        .args(["install", "--force", "--no-acp"])
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_with_ext)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "install failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inst.stdout),
+        String::from_utf8_lossy(&inst.stderr)
+    );
+
+    // Permissions (0644 non-exec, 0755 binary) and NO duplicate bin/agy-fast symlink.
+    assert_eq!(
+        fs::metadata(plugin_dir.join("plugin.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(plugin_dir.join("mcp_config.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(plugin_dir.join("hooks.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(plugin_dir.join("bin/agy-fast-mcp"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(
+        plugin_dir.join("bin/agy-fast").symlink_metadata().is_err(),
+        "staged plugin dir must not contain duplicate bin/agy-fast"
+    );
+
+    // Local rule and saved user config preserved verbatim.
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("rules/AGENTS.local.md"))?,
+        local_rule
+    );
+    let after_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(cache_dir.join("config.json"))?)?;
+    assert_eq!(after_cfg["autoUpdate"], "auto");
+    assert_eq!(after_cfg["toolLoading"], "lazy");
+
+    // 2. Stripped macOS launchd PATH executes installed MCP server and SessionStart hook cleanly.
+    let installed_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json"))?)?;
+    let mcp_cmd = installed_mcp["mcpServers"]["fast"]["command"]
+        .as_str()
+        .ok_or("missing installed mcp command")?;
+    let mut mcp_child = Command::new(mcp_cmd)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = mcp_child.stdin.take() {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+        )?;
+    }
+    let mcp_out = mcp_child.wait_with_output()?;
+    assert!(
+        mcp_out.status.success(),
+        "MCP failed under stripped PATH: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&mcp_out.stdout).contains("batch_search"));
+
+    let installed_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(plugin_dir.join("hooks.json"))?)?;
+    let hook_cmd = installed_hooks["agy-fast-snapshot"]["SessionStart"][0]["command"]
+        .as_str()
+        .ok_or("missing hook command")?;
+    let mut hook_child = Command::new("/bin/sh")
+        .args(["-c", hook_cmd])
+        .current_dir(&workspace)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = hook_child.stdin.take() {
+        stdin.write_all(
+            json!({"cwd": workspace.to_string_lossy()})
+                .to_string()
+                .as_bytes(),
+        )?;
+    }
+    let hook_out = hook_child.wait_with_output()?;
+    assert!(hook_out.status.success());
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout)?;
+    assert!(hook_json.is_object());
+
+    // 3. Doctor detects external PATH shims, agyPluginSource, and workspaceShadow.
+    let ws_plugin = workspace.join(".agents/plugins/agy-fast");
+    fs::create_dir_all(&ws_plugin)?;
+    fs::write(
+        ws_plugin.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.7.0"}"#,
+    )?;
+
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_with_ext)
+        .output()?;
+    assert!(doc.status.success());
+    let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
+    assert_eq!(doc_json["agyPluginSource"], "antigravity");
+    assert_eq!(
+        doc_json["workspaceShadow"]["shadowsGlobal"],
+        Value::Bool(true)
+    );
+    let shims = doc_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "external"),
+        "expected verified external PATH shims, got: {shims:?}"
+    );
+
+    // Foreign executable on PATH must be classified as unmanaged (not external).
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = foreign_bin.join(name);
+        fs::write(&p, "#!/bin/sh\necho foreign-tool 1.0\n")?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let foreign_path = format!(
+        "{}:{}:/usr/bin:/bin",
+        mock_bin.display(),
+        foreign_bin.display()
+    );
+    let doc_foreign = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &foreign_path)
+        .output()?;
+    let doc_foreign_json: Value = serde_json::from_slice(&doc_foreign.stdout)?;
+    let foreign_shims = doc_foreign_json["binShims"].as_array().ok_or("binShims")?;
+    assert!(
+        foreign_shims.iter().all(|s| s["status"] == "unmanaged"),
+        "foreign PATH scripts must be reported as unmanaged: {foreign_shims:?}"
+    );
+
+    // 4. Global uninstall delegates to `agy plugin uninstall agy-fast`.
+    let uninst = Command::new(BIN)
+        .args(["uninstall", "--no-acp"])
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_with_ext)
+        .output()?;
+    assert!(uninst.status.success());
+    assert!(!plugin_dir.exists());
+
+    let calls = fs::read_to_string(&mock_log)?;
+    assert!(calls.contains("plugin install "));
+    assert!(calls.contains("plugin enable agy-fast"));
+    assert!(calls.contains("plugin uninstall agy-fast"));
     Ok(())
 }

@@ -1,62 +1,50 @@
-//! Port of `src/updater.ts` and `src/utils/updater-core.ts`.
-//!
-//! Pure-Rust plugin updater covering CLI argument parsing, update-channel/URL validation,
-//! semver comparison, lock management, state/config persistence, tag-hijack detection,
-//! `SHA256SUMS.txt` verification, offline-mockable GitHub API access, staged verification,
-//! and atomic runtime file sync.
+//! Pure-Rust plugin updater: internal CLI dispatch, semver/tag-hijack checks, lock & state
+//! persistence, bounded GitHub API access, and native release archive self-update.
 
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
+use crate::phase2::installer::{canonicalize_existing_path, has_control_chars, to_compare_path};
 use crate::utils::fs_utils::{home_dir, resolve_path};
 
 mod apply;
 mod checksum;
-mod cli;
 mod http;
 mod remote;
-mod state;
-#[cfg(test)]
-mod tests;
+pub(crate) mod state;
 mod types;
 
 pub use apply::run_plugin_update;
 pub use checksum::{
-    compare_semver, detect_tag_hijack, normalize_commit_sha, parse_semver, parse_sha256_sums,
-    pick_latest_semver_tag, verify_staged_checksums,
+    compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
 };
 pub(crate) use checksum::{constant_time_eq, merge_known_tag_commits};
-pub use cli::{run_updater_cli, spawn_background_update_check};
+pub(crate) use http::percent_encode_component;
 pub use http::{
-    HttpBytesResponse, HttpClient, HttpResponse, UreqHttpClient, fetch_release_checksums_asset,
-    validate_redirect_url,
+    HttpBytesResponse, HttpClient, HttpResponse, UreqHttpClient, validate_redirect_url,
 };
 pub use remote::{
     build_github_compare_url, build_github_release_url, detect_install_kind, extract_github_slug,
-    fetch_latest_remote_version, is_valid_repo_url_format, sync_runtime_files_atomically,
-    validate_repo_url, verify_staged_plugin,
+    fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
 };
-pub(crate) use remote::{exec_binary_with_timeout, run_mcp_smoke_check};
 pub use state::{
-    apply_node_command_to_hooks_config, apply_tool_loading_to_mcp_config, clear_skipped_version,
-    consume_snapshot_update_notice, parse_auto_update_mode, parse_tool_loading_mode,
-    parse_tool_profile, parse_update_channel, read_installed_version, read_update_state,
-    read_updater_config, resolve_updater_settings, should_trigger_background_check,
-    skip_update_version, write_update_state, write_updater_config,
+    clear_skipped_version, consume_snapshot_update_notice, parse_auto_update_mode,
+    parse_tool_loading_mode, parse_tool_profile, parse_update_channel, read_installed_version,
+    read_update_state, read_updater_config, resolve_updater_settings,
+    should_trigger_background_check, skip_update_version, write_update_state, write_updater_config,
 };
 pub use types::{
-    AutoUpdateMode, ChecksumVerifyResult, ChecksumsAssetResult, DEFAULT_CHECK_INTERVAL_HOURS,
-    DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL, EAGER_MCP_TOOLS, EnvMap, InstallKind, LOCK_STALE_MS,
-    ParsedSha256Sums, RemoteVersionInfo, RemoteVersionSource, ResolvedUpdaterSettings, SemverTag,
-    SkipUpdateResult, StagedVerifyResult, ToolLoadingMode, ToolProfile, UPDATER_OPTIONAL_FILES,
-    UPDATER_RUNTIME_FILES, UpdateChannel, UpdateRunOptions, UpdateRunResult, UpdateRunStatus,
-    UpdateState, UpdateStatePatch, UpdaterConfig, UpdaterPaths,
+    AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL,
+    EAGER_MCP_TOOLS, EnvMap, InstallKind, LOCK_STALE_MS, RemoteVersionInfo, RemoteVersionSource,
+    ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode, ToolProfile, UpdateChannel,
+    UpdateRunOptions, UpdateRunResult, UpdateRunStatus, UpdateState, UpdateStatePatch,
+    UpdaterConfig, UpdaterPaths,
 };
 
 #[must_use]
@@ -64,156 +52,205 @@ pub fn current_env() -> EnvMap {
     std::env::vars().collect()
 }
 
-pub(super) fn has_control_chars(value: &str) -> bool {
-    value.contains('\0') || value.contains('\r') || value.contains('\n')
-}
-
 pub(super) fn get_env<'a>(env: &'a EnvMap, key: &str) -> Option<&'a str> {
-    if let Some(val) = env.get(key) {
-        return Some(val.as_str());
-    }
-    if cfg!(windows) {
-        for (k, v) in env {
-            if k.eq_ignore_ascii_case(key) {
-                return Some(v.as_str());
-            }
-        }
-    }
-    None
+    env.get(key).map(String::as_str).or_else(|| {
+        cfg!(windows)
+            .then(|| {
+                env.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v.as_str())
+            })
+            .flatten()
+    })
 }
 
 pub(super) fn now_epoch_ms() -> u64 {
-    let millis = SystemTime::now()
+    let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    u64::try_from(millis).unwrap_or(u64::MAX)
+    u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
 pub(super) fn now_iso() -> String {
     let now = Timestamp::now();
-    let ts = Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now);
-    format!("{ts:.3}")
+    format!(
+        "{:.3}",
+        Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now)
+    )
 }
 
 pub(crate) fn get_home_dir(env: &EnvMap) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(profile) = get_env(env, "USERPROFILE").map(str::trim)
-            && !profile.is_empty()
-        {
-            return PathBuf::from(profile);
-        }
-        if let (Some(drive), Some(path)) = (get_env(env, "HOMEDRIVE"), get_env(env, "HOMEPATH")) {
-            let combined = format!("{drive}{path}");
-            let trimmed = combined.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        if let Some(home) = get_env(env, "HOME").map(str::trim)
-            && !home.is_empty()
-        {
-            return PathBuf::from(home);
-        }
+    let keys = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
     } else {
-        if let Some(home) = env.get("HOME").map(String::as_str).map(str::trim)
-            && !home.is_empty()
-        {
-            return PathBuf::from(home);
-        }
-        if let Some(profile) = env.get("USERPROFILE").map(String::as_str).map(str::trim)
-            && !profile.is_empty()
-        {
-            return PathBuf::from(profile);
-        }
+        ["HOME", "USERPROFILE"]
+    };
+    let pick = |k| {
+        get_env(env, k)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = pick(keys[0]) {
+        return p;
     }
-    home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn canonicalize_path_for_state_key(target_path: &Path) -> String {
-    let resolved = resolve_path(&target_path.to_string_lossy(), None);
-    let mut tail: Vec<String> = Vec::new();
-    let mut cur = resolved.as_path();
-    let mut canonical = resolved.clone();
-
-    loop {
-        match fs::canonicalize(cur) {
-            Ok(real) => {
-                let mut joined = real;
-                for part in tail.iter().rev() {
-                    joined.push(part);
-                }
-                canonical = joined;
-                break;
-            }
-            Err(err) => {
-                let kind = err.kind();
-                if kind != std::io::ErrorKind::NotFound && kind != std::io::ErrorKind::NotADirectory
-                {
-                    canonical.clone_from(&resolved);
-                    break;
-                }
-                let Some(parent) = cur.parent() else {
-                    canonical.clone_from(&resolved);
-                    break;
-                };
-                if parent == cur {
-                    canonical.clone_from(&resolved);
-                    break;
-                }
-                if let Some(name) = cur.file_name() {
-                    tail.push(name.to_string_lossy().into_owned());
-                }
-                cur = parent;
-            }
+    if cfg!(windows)
+        && let (Some(d), Some(p)) = (get_env(env, "HOMEDRIVE"), get_env(env, "HOMEPATH"))
+    {
+        let j = format!("{d}{p}");
+        if !j.trim().is_empty() {
+            return PathBuf::from(j.trim());
         }
     }
-
-    let normalized = resolve_path(&canonical.to_string_lossy(), None)
-        .to_string_lossy()
-        .into_owned();
-    if cfg!(any(windows, target_os = "macos")) {
-        normalized.to_lowercase()
-    } else {
-        normalized
-    }
+    pick(keys[1])
+        .or_else(home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdaterPaths {
     let custom = get_env(env, "AGY_FAST_CACHE_DIR")
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let cache_dir = if let Some(dir) = custom {
-        resolve_path(dir, None)
-    } else {
-        get_home_dir(env)
-            .join(".gemini")
-            .join("cache")
-            .join("agy-fast")
-    };
-
+    let cache_dir = custom.map_or_else(
+        || get_home_dir(env).join(".gemini/cache/agy-fast"),
+        |d| resolve_path(d, None),
+    );
     let mut state_dir = cache_dir.clone();
     if custom.is_none()
         && let Some(pdir) = plugin_dir
         && !pdir.to_string_lossy().trim().is_empty()
     {
-        let default_global = get_home_dir(env)
-            .join(".gemini")
-            .join("config")
-            .join("plugins")
-            .join("agy-fast");
-        let canon_plugin = canonicalize_path_for_state_key(pdir);
-        let canon_default = canonicalize_path_for_state_key(&default_global);
-        if canon_plugin != canon_default {
-            let digest = hex::encode(Sha256::digest(canon_plugin.as_bytes()));
-            let install_key = digest.get(..16).unwrap_or(&digest);
-            state_dir = cache_dir.join("installs").join(install_key);
+        let def = get_home_dir(env).join(".gemini/config/plugins/agy-fast");
+        let canon = to_compare_path(&canonicalize_existing_path(pdir));
+        if canon != to_compare_path(&canonicalize_existing_path(&def)) {
+            let dig = hex::encode(Sha256::digest(canon.as_bytes()));
+            state_dir = cache_dir
+                .join("installs")
+                .join(dig.get(..16).unwrap_or(&dig));
         }
     }
-
     UpdaterPaths {
         state_file: state_dir.join("update-state.json"),
         config_file: cache_dir.join("config.json"),
         lock_file: state_dir.join("update.lock"),
         cache_dir,
     }
+}
+
+#[must_use]
+pub fn spawn_background_update_check(plugin_dir: &Path, env: &EnvMap) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["updater", "--background", "--plugin-dir"])
+        .arg(plugin_dir)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
+    }
+    cmd.spawn().is_ok()
+}
+
+#[must_use]
+pub fn run_updater_cli(args: &[String]) -> u8 {
+    let mut pdir = std::env::current_exe()
+        .ok()
+        .and_then(|e| {
+            let p = e.parent()?;
+            Some(
+                if p.join("plugin.json").exists() {
+                    p
+                } else {
+                    p.parent().unwrap_or(p)
+                }
+                .to_path_buf(),
+            )
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let (mut bg, mut check, mut force, mut json, mut clear_skip, mut skip_ver) =
+        (false, false, false, false, false, None::<String>);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (f, eq) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+        let next = |idx: &mut usize| -> Option<String> {
+            let raw = eq.or_else(|| {
+                *idx += 1;
+                args.get(*idx).map(String::as_str)
+            })?;
+            let t = raw.trim();
+            (!t.is_empty() && !has_control_chars(t)).then(|| t.to_string())
+        };
+        match f {
+            "--background" => bg = true,
+            "--check" => check = true,
+            "--force" => force = true,
+            "--json" => json = true,
+            "--clear-skip" => clear_skip = true,
+            "--plugin-dir" => {
+                if let Some(v) = next(&mut i) {
+                    pdir = resolve_path(&v, None);
+                }
+            }
+            "--skip-version" => skip_ver = next(&mut i),
+            _ => {
+                if !bg {
+                    eprintln!("Error: Unknown updater option: {a}");
+                }
+                return u8::from(!bg);
+            }
+        }
+        i += 1;
+    }
+    let env = current_env();
+    if clear_skip {
+        return match clear_skipped_version(&env, Some(&pdir)) {
+            Ok(_) => {
+                println!("Cleared skipped agy-fast version preference.");
+                0
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                1
+            }
+        };
+    }
+    if let Some(sv) = &skip_ver {
+        return match skip_update_version(sv, &env, Some(&pdir)) {
+            Ok(sk) => {
+                println!("Skipped agy-fast v{}.", sk.version);
+                0
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                1
+            }
+        };
+    }
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: pdir,
+        background: bg,
+        check_only: check,
+        force,
+        env: Some(&env),
+        ..UpdateRunOptions::default()
+    });
+    if bg {
+        return 0;
+    }
+    if json {
+        if let Ok(s) = serde_json::to_string_pretty(&res) {
+            println!("{s}");
+        }
+    } else {
+        println!("{}", res.message);
+    }
+    u8::from(res.status == UpdateRunStatus::Error)
 }

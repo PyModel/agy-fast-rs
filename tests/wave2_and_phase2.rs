@@ -17,9 +17,9 @@ use agy_fast::phase2::installer::rules::{
 };
 use agy_fast::phase2::installer::{parse_args, tool_profile_tools, validate_command_options};
 use agy_fast::phase2::updater::{
-    ChecksumsAssetResult, EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState,
-    compare_semver, detect_tag_hijack, fetch_release_checksums_asset, parse_semver,
-    parse_sha256_sums, pick_latest_semver_tag, resolve_updater_settings, skip_update_version,
+    EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState, compare_semver,
+    detect_tag_hijack, fetch_latest_remote_version, parse_archive_checksums, parse_semver,
+    resolve_updater_settings, skip_update_version, validate_redirect_url,
 };
 use agy_fast::utils::rules_profile::COMPACT_RULES_MARKER;
 use serde_json::{Value, json};
@@ -166,18 +166,6 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
     assert!(compare_semver("0.4.0", "0.3.9").is_gt());
 
-    let ls_remote = concat!(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/v0.3.0\n",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/v0.4.0^{}\n",
-        "cccccccccccccccccccccccccccccccccccccccc\trefs/tags/v0.4.0\n",
-    );
-    let latest = pick_latest_semver_tag(ls_remote).ok_or("expected latest semver tag")?;
-    assert_eq!(latest.version, "0.4.0");
-    assert_eq!(
-        latest.commit_sha,
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    );
-
     let mut known = BTreeMap::new();
     known.insert(
         "v0.4.0".to_owned(),
@@ -207,11 +195,26 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     );
 
     let sha = "a".repeat(64);
-    let sums = parse_sha256_sums(&format!("{sha}  bin/agy-fast-mcp\n"))?;
+    let sums =
+        parse_archive_checksums(&format!("{sha}  agy-fast-rs-aarch64-apple-darwin.tar.gz\n"))?;
     assert_eq!(
-        sums.entries.get("bin/agy-fast-mcp").map(String::as_str),
+        sums.get("agy-fast-rs-aarch64-apple-darwin.tar.gz")
+            .map(String::as_str),
         Some(sha.as_str())
     );
+    assert!(parse_archive_checksums(&format!("{sha}  ../escape.tar.gz\n")).is_err());
+
+    // Redirect host allowlist rejects untrusted hosts and non-HTTPS URLs.
+    let allowed = ["github.com", "objects.githubusercontent.com"];
+    assert!(
+        validate_redirect_url(
+            "https://objects.githubusercontent.com/releases/v0.4.0/agy-fast-rs.tar.gz",
+            &allowed
+        )
+        .is_ok()
+    );
+    assert!(validate_redirect_url("https://evil.example/agy-fast-rs.tar.gz", &allowed).is_err());
+    assert!(validate_redirect_url("http://github.com/example/agy-fast", &allowed).is_err());
 
     let tmp = tempfile::tempdir()?;
     let mut env: EnvMap = BTreeMap::new();
@@ -223,64 +226,30 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     let skipped = skip_update_version("v0.5.0", &env, None)?;
     assert_eq!(skipped.version, "0.5.0");
 
-    // Mock HTTP: trusted GitHub release asset URL succeeds.
-    let api_url = "https://api.github.com/repos/example/agy-fast/releases/tags/v0.4.0";
-    let asset_url = "https://github.com/example/agy-fast/releases/download/v0.4.0/SHA256SUMS.txt";
+    // Mock HTTP: GitHub Releases API latest version discovery succeeds offline.
+    let api_url = "https://api.github.com/repos/example/agy-fast/releases/latest";
     let mut responses = BTreeMap::new();
     responses.insert(
         api_url.to_owned(),
         HttpResponse {
             status: 200,
             body: json!({
-                "assets": [{ "name": "SHA256SUMS.txt", "browser_download_url": asset_url }]
+                "tag_name": "v0.4.0",
+                "html_url": "https://github.com/example/agy-fast/releases/tag/v0.4.0"
             })
             .to_string(),
-        },
-    );
-    responses.insert(
-        asset_url.to_owned(),
-        HttpResponse {
-            status: 200,
-            body: format!("{sha}  bin/agy-fast-mcp\n"),
         },
     );
     let client = MockHttp { responses };
-    let found = fetch_release_checksums_asset(
+    let remote = fetch_latest_remote_version(
         "https://github.com/example/agy-fast",
-        "v0.4.0",
+        UpdateChannel::Release,
         5000,
-        &client,
-    );
-    assert_eq!(
-        found,
-        ChecksumsAssetResult::Found(format!("{sha}  bin/agy-fast-mcp\n"))
-    );
-
-    // Mock HTTP: untrusted host is rejected fatally.
-    let mut bad_responses = BTreeMap::new();
-    bad_responses.insert(
-        api_url.to_owned(),
-        HttpResponse {
-            status: 200,
-            body: json!({
-                "assets": [{ "name": "SHA256SUMS.txt", "browser_download_url": "https://evil.example/SHA256SUMS.txt" }]
-            })
-            .to_string(),
-        },
-    );
-    let bad_client = MockHttp {
-        responses: bad_responses,
-    };
-    let rejected = fetch_release_checksums_asset(
-        "https://github.com/example/agy-fast",
-        "v0.4.0",
-        5000,
-        &bad_client,
-    );
-    assert!(matches!(
-        rejected,
-        ChecksumsAssetResult::Error { fatal: true, .. }
-    ));
+        &env,
+        Some(&client),
+    )?;
+    assert_eq!(remote.git_ref, "v0.4.0");
+    assert_eq!(remote.version.as_deref(), Some("0.4.0"));
     Ok(())
 }
 

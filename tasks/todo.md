@@ -1,3 +1,16 @@
+# Standard-First Antigravity Integration & >=50% Install/Update Reduction
+
+Branch: `refactor/standard-plugin-integration` (base: `main`, `d16c70f`).
+
+- [x] Remove legacy Node.js install/update/hook/cutover paths (`0` legacy `node` references in `src/phase2/{installer,updater,native_update*}` and `scripts/{install.sh,install.ps1}`) and delete `scripts/cutover.sh`.
+- [x] Reduce total lines across `src/phase2/{installer,updater,native_update*}` + `scripts/{install.sh,install.ps1}` from `19,330` to `9,493` (`<= 9,665`, `-50.9%` cut across 25 files; max maintained file `657` lines `<= 1,000`).
+- [x] Route global `install`/`uninstall` through official `agy plugin install`/`enable`/`uninstall` (with verification + atomic fallback), enforce `0644`/`0755` permissions, and stop duplicating `bin/agy-fast` inside staged plugin dirs.
+- [x] Fix Homebrew/external `PATH` shim detection (`status: "external"` vs `"unmanaged"`), add `agyPluginSource` + Antigravity App/IDE/CLI/ACP/`workspaceShadow` surface reporting, and update UI/hook paths.
+- [x] Update tests (including `s22_native_install_surface_and_lifecycle_matrix` and eval installation lifecycle checks) and repository/user docs.
+- [x] Pass `./scripts/check.sh` (43s), `./evals/run_evals.sh` (3/3 pillars + `agy plugin validate --strict` 0 findings), line/grep proofs, and live workstation refresh (`./target/release/agy-fast-mcp install --force`, `"source": "antigravity"`, preserved `~/.gemini/cache/agy-fast/config.json`, stripped `launchd` `PATH` MCP + hook PASS).
+
+---
+
 # Compare MCP performance with INK-Q/agy-fast
 
 Base: v0.6.0 (`8dd107d`). Reference: INK-Q/agy-fast `572a694` (0.4.0).
