@@ -1,0 +1,139 @@
+//! Unified read view over every local telemetry store.
+//!
+//! Each Antigravity surface writes events below its own `GEMINI_HOME`, so T3 Code ACP
+//! profiles never share a directory with `~/.gemini`. Stores stay separate on disk; only
+//! readers (`telemetry`, `doctor`, `benchmark suggest`) merge them.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use super::TelemetryFilter;
+use crate::phase2::installer::{agy_cli, canonicalize_entry_compare_path, config};
+use crate::utils::telemetry::{
+    ReadEventsResult, TelemetryPaths, read_events, resolve_telemetry_paths,
+};
+
+/// One local telemetry store and the Antigravity surface that writes it.
+#[derive(Debug, Clone)]
+pub struct TelemetrySource {
+    pub label: String,
+    pub paths: TelemetryPaths,
+}
+
+/// Events read from one store.
+#[derive(Debug, Clone)]
+pub struct SourceEvents {
+    pub source: TelemetrySource,
+    pub read: ReadEventsResult,
+}
+
+/// Per-store share of a filtered telemetry view.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSummary {
+    pub label: String,
+    pub dir: String,
+    pub calls: usize,
+    pub errors: usize,
+    pub storage_bytes: u64,
+}
+
+fn paths_for_home(gemini_home: &Path) -> Option<TelemetryPaths> {
+    let env = HashMap::from([(
+        "GEMINI_HOME".to_owned(),
+        gemini_home.to_string_lossy().into_owned(),
+    )]);
+    resolve_telemetry_paths(Some(&env))
+}
+
+/// Every telemetry store on this machine, `~/.gemini` first.
+///
+/// An explicit `AGY_FAST_TELEMETRY_DIR` or `AGY_FAST_CACHE_DIR` pins the view to that one
+/// store. Isolated profiles without recorded telemetry are omitted.
+#[must_use]
+pub fn discover_telemetry_sources() -> Vec<TelemetrySource> {
+    let pinned = ["AGY_FAST_TELEMETRY_DIR", "AGY_FAST_CACHE_DIR"]
+        .iter()
+        .any(|key| config::env_trimmed(key).is_some_and(|v| !v.is_empty()));
+    if pinned {
+        return resolve_telemetry_paths(None)
+            .map(|paths| TelemetrySource {
+                label: "override".to_owned(),
+                paths,
+            })
+            .into_iter()
+            .collect();
+    }
+
+    let default_root = config::get_home_dir().join(".gemini");
+    let mut candidates = vec![("~/.gemini".to_owned(), paths_for_home(&default_root), true)];
+    for iso in agy_cli::discover_isolated_plugin_dirs(&config::get_global_plugin_dir()) {
+        let paths = paths_for_home(&iso.gemini_root);
+        candidates.push((iso.label, paths, false));
+    }
+    // A `GEMINI_HOME` without plugin directories is still the store this process writes.
+    candidates.push((
+        "GEMINI_HOME".to_owned(),
+        resolve_telemetry_paths(None),
+        false,
+    ));
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(label, paths, keep_empty)| {
+            let paths = paths?;
+            let first = seen.insert(canonicalize_entry_compare_path(&paths.telemetry_dir));
+            (first && (keep_empty || paths.telemetry_dir.is_dir()))
+                .then_some(TelemetrySource { label, paths })
+        })
+        .collect()
+}
+
+/// Read every discovered store.
+#[must_use]
+pub fn read_all_sources() -> Vec<SourceEvents> {
+    discover_telemetry_sources()
+        .into_iter()
+        .map(|source| SourceEvents {
+            read: read_events(&source.paths),
+            source,
+        })
+        .collect()
+}
+
+/// Merge stores into one chronological event stream.
+#[must_use]
+pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
+    let mut merged = ReadEventsResult::default();
+    for src in sources {
+        merged.events.extend(src.read.events.iter().cloned());
+        merged.corrupt_lines += src.read.corrupt_lines;
+        merged.files_read += src.read.files_read;
+        merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
+    }
+    if sources.len() > 1 {
+        merged.events.sort_by_key(|ev| ev.ts_ms);
+    }
+    merged
+}
+
+/// Per-store counts for the events selected by `filter`.
+#[must_use]
+pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> Vec<SourceSummary> {
+    sources
+        .iter()
+        .map(|src| {
+            let selected = || src.read.events.iter().filter(|ev| filter.matches(ev));
+            SourceSummary {
+                label: src.source.label.clone(),
+                dir: src.source.paths.telemetry_dir.display().to_string(),
+                calls: selected().count(),
+                errors: selected().filter(|ev| !ev.ok).count(),
+                storage_bytes: src.read.total_bytes,
+            }
+        })
+        .collect()
+}

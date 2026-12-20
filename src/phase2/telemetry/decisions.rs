@@ -16,6 +16,31 @@ pub struct TelemetryDecisionContext<'a> {
     pub target_flag: &'a str,
 }
 
+impl TelemetryDecisionContext<'_> {
+    /// The one config change that addresses collapsed `call_mcp_tool` arguments on this
+    /// host, as `(command, rationale)`.
+    #[must_use]
+    pub fn corrupted_args_fix(&self) -> (String, String) {
+        let target_flag = self.target_flag;
+        if self.tool_loading == Some("lazy") && self.acp_eager_risk != Some(true) {
+            (
+                format!("agy-fast config --tool-loading eager{target_flag}"),
+                "Switch from untyped lazy call_mcp_tool to typed eager tools so the MCP host stops collapsing nested arrays/objects.".to_owned(),
+            )
+        } else if self.edits_format == Some("string") {
+            (
+                "agy-fast telemetry errors --tool apply_edits".to_owned(),
+                "editsFormat=string is already active; inspect remaining call_mcp_tool argument corruption and fall back to built-in edit_file/write_file instead of retrying.".to_owned(),
+            )
+        } else {
+            (
+                format!("agy-fast config --edits-format string{target_flag}"),
+                "Switch apply_edits to string-mode JSON encoding so untyped MCP host calls stop collapsing nested arrays/objects.".to_owned(),
+            )
+        }
+    }
+}
+
 /// Evaluate a [`TelemetrySummary`] and emit deterministic, actionable recommendations.
 #[must_use]
 pub fn evaluate_telemetry_decisions(
@@ -52,24 +77,7 @@ pub fn evaluate_telemetry_decisions_with_context(
         .copied()
         .unwrap_or(0);
     if corrupted_count >= 2 {
-        let (command, rationale) = if ctx.tool_loading == Some("lazy")
-            && ctx.acp_eager_risk != Some(true)
-        {
-            (
-                    format!("agy-fast config --tool-loading eager{target_flag}"),
-                    "Switch from untyped lazy call_mcp_tool to typed eager tools so the MCP host stops collapsing nested arrays/objects.".to_owned(),
-                )
-        } else if ctx.edits_format == Some("string") {
-            (
-                    "agy-fast telemetry errors --tool apply_edits".to_owned(),
-                    "editsFormat=string is already active; inspect remaining call_mcp_tool argument corruption and fall back to built-in edit_file/write_file instead of retrying.".to_owned(),
-                )
-        } else {
-            (
-                    format!("agy-fast config --edits-format string{target_flag}"),
-                    "Switch apply_edits to string-mode JSON encoding so untyped MCP host calls stop collapsing nested arrays/objects.".to_owned(),
-                )
-        };
+        let (command, rationale) = ctx.corrupted_args_fix();
         recs.push(TuningRecommendation {
             id: "telemetry-corrupted-host-args".to_owned(),
             severity: "warn".to_owned(),

@@ -199,7 +199,16 @@ async fn parse_run_checks_args(
     if raw_commands.is_empty() {
         return Err(McpToolResult {
             text: with_validation_example(
-                "Error: 'commands' must be a non-empty array of check commands.",
+                &format_corrupted_array_error(
+                    "Error: 'commands' must be a non-empty array of check commands",
+                    "run_checks",
+                    &[CorruptedItem {
+                        label: "commands".to_string(),
+                        value: raw_cmds_val,
+                        expected: Some("1-12 command specs"),
+                    }],
+                    "immediately fall back to a single compound run_command call.",
+                ),
                 EXAMPLE_RUN_CHECKS,
             ),
             is_error: true,

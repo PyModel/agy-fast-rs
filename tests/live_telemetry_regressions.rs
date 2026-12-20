@@ -1,0 +1,480 @@
+//! Regression tests for defects found in live v0.7.x Antigravity telemetry: `doctor` version
+//! drift, split multi-home telemetry, corrupted-argument classification, and advisor conflicts.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use agy_fast::phase2::benchmark::{
+    LoadedSession, analyze_transcript_sessions, parse_transcript_jsonl,
+};
+use agy_fast::tools::batch_search::run_batch_search;
+use agy_fast::tools::run_checks::run_checks;
+use agy_fast::utils::telemetry::{CallStats, TelemetrySurface, build_event, scope_call_stats};
+use serde_json::{Map, Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `agy-fast-mcp` confined to a synthetic home so no test reads or writes the real one.
+fn agy(home: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PATH", if cfg!(windows) { "" } else { "/usr/bin:/bin" })
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_TELEMETRY", "1");
+    for key in [
+        "GEMINI_HOME",
+        "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_TELEMETRY_DIR",
+        "AGY_FAST_SPILL",
+        "AGY_FAST_SPILL_DIR",
+        "AGY_FAST_TOOL_LOADING",
+        "AGY_FAST_EDITS_FORMAT",
+        "AGY_FAST_HOST",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_LS_VERSION",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn run_json(cmd: &mut Command) -> Result<Value, Box<dyn std::error::Error>> {
+    let out = cmd.output()?;
+    serde_json::from_slice(&out.stdout).map_err(|e| {
+        format!(
+            "invalid JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into()
+    })
+}
+
+fn global_plugin_dir(home: &Path) -> PathBuf {
+    home.join(".gemini/config/plugins/agy-fast")
+}
+
+fn write_json(path: &Path, value: &Value) -> TestResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, value.to_string())?;
+    Ok(())
+}
+
+fn command_of<'a>(recs: &'a Value, id: &str) -> Option<&'a str> {
+    recs.as_array()?
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))?
+        .get("command")?
+        .as_str()
+}
+
+#[cfg(unix)]
+mod doctor_versions {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn set_exec(path: &Path) -> TestResult {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    /// Shell stand-in for an installed `agy-fast-mcp` that reports an arbitrary version.
+    fn fake_server(version: &str) -> String {
+        let tools: Vec<Value> = [
+            "batch_search",
+            "apply_edits",
+            "read_slices",
+            "quick_outline",
+            "run_checks",
+        ]
+        .iter()
+        .map(|name| {
+            json!({"name": name, "description": "t", "inputSchema": {
+                "type": "object", "properties": {"edits": {"type": "array"}}
+            }})
+        })
+        .collect();
+        let init = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "agy-fast", "version": version}
+        }});
+        let list = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}});
+        let call = json!({"jsonrpc": "2.0", "id": 3, "result": {
+            "content": [{"type": "text", "text": "ok"}]
+        }});
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = session-start ]; then cat >/dev/null; echo '{{\"ok\":1}}'; exit 0; fi\n\
+             while IFS= read -r line; do\n  case \"$line\" in\n\
+             *'\"id\":1'*) printf '%s\\n' '{init}';;\n\
+             *'\"id\":2'*) printf '%s\\n' '{list}';;\n\
+             *'\"id\":3'*) printf '%s\\n' '{call}';;\n  esac\ndone\n"
+        )
+    }
+
+    fn install_plugin(dir: &Path, manifest: &str, server: Option<&str>) -> TestResult {
+        fs::create_dir_all(dir.join("bin"))?;
+        fs::create_dir_all(dir.join("rules"))?;
+        let bin = dir.join("bin/agy-fast-mcp");
+        match server {
+            Some(version) => fs::write(&bin, fake_server(version))?,
+            None => {
+                fs::copy(BIN, &bin)?;
+            }
+        }
+        set_exec(&bin)?;
+        write_json(
+            &dir.join("plugin.json"),
+            &json!({"name": "agy-fast", "version": manifest}),
+        )?;
+        write_json(
+            &dir.join("mcp_config.json"),
+            &json!({"mcpServers": {"fast": {"command": bin.to_string_lossy(), "args": []}}}),
+        )?;
+        write_json(
+            &dir.join("hooks.json"),
+            &json!({"agy-fast-snapshot": {"SessionStart": [{
+                "type": "command",
+                "command": format!("\"{}\" session-start", bin.to_string_lossy()),
+                "timeout": 5
+            }]}}),
+        )?;
+        fs::write(dir.join("rules/AGENTS.md"), "# rules\n")?;
+        Ok(())
+    }
+
+    fn doctor(home: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+        run_json(agy(home).args(["doctor", "--json"]))
+    }
+
+    #[test]
+    fn d1_doctor_fails_when_the_configured_mcp_binary_is_older_than_the_cli() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        install_plugin(&global_plugin_dir(&home), "0.0.1", Some("0.0.1"))?;
+
+        let rep = doctor(&home)?;
+        assert_eq!(rep["mcpError"], Value::Null, "probe must run: {rep}");
+        assert_eq!(rep["ok"], json!(false), "stale binary reported ok: {rep}");
+        assert_eq!(
+            rep["runtime"],
+            json!("rust-0.0.1"),
+            "runtime must name the probed mcpCommand binary, not the CLI"
+        );
+        assert_eq!(rep["versions"]["binary"], json!("0.0.1"));
+        assert_eq!(rep["versions"]["cli"], json!(CLI_VERSION));
+        assert_eq!(rep["versions"]["status"], json!("stale-binary"));
+
+        let text = agy(&home).arg("doctor").output()?;
+        let text = String::from_utf8_lossy(&text.stdout).into_owned();
+        assert!(
+            text.contains("rust v0.0.1") && text.contains("install --force"),
+            "text report must show the drift and its remedy:\n{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_detects_a_stale_binary_behind_a_fresh_manifest() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        install_plugin(&global_plugin_dir(&home), CLI_VERSION, Some("0.0.1"))?;
+        let rep = doctor(&home)?;
+        assert_eq!(rep["ok"], json!(false), "{rep}");
+        assert_eq!(rep["versions"]["status"], json!("stale-binary"));
+        assert_eq!(rep["versions"]["manifest"], json!(CLI_VERSION));
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_accepts_matching_and_newer_binaries() -> TestResult {
+        for (server, expect) in [(None, "in-sync"), (Some("999.0.0"), "newer-binary")] {
+            let tmp = tempfile::tempdir()?;
+            let home = fs::canonicalize(tmp.path())?;
+            let manifest = server.unwrap_or(CLI_VERSION);
+            install_plugin(&global_plugin_dir(&home), manifest, server)?;
+            let rep = doctor(&home)?;
+            assert_eq!(rep["ok"], json!(true), "{rep}");
+            assert_eq!(rep["versions"]["status"], json!(expect), "{rep}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_probes_copied_acp_profile_binaries() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        install_plugin(&global_plugin_dir(&home), CLI_VERSION, None)?;
+        let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
+        install_plugin(
+            &acp.join("config/plugins/agy-fast"),
+            CLI_VERSION,
+            Some("0.0.1"),
+        )?;
+
+        let rep = doctor(&home)?;
+        let iso = &rep["isolatedProfiles"][0];
+        assert_eq!(iso["status"], json!("stale"), "{rep}");
+        assert_eq!(iso["binaryVersion"], json!("0.0.1"), "{rep}");
+        assert_eq!(rep["ok"], json!(false), "stale ACP target reported ok");
+        Ok(())
+    }
+
+    #[test]
+    fn d1_doctor_reuses_the_global_probe_for_a_linked_acp_profile() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        let global = global_plugin_dir(&home);
+        install_plugin(&global, CLI_VERSION, None)?;
+        let plugins = home.join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins");
+        fs::create_dir_all(&plugins)?;
+        std::os::unix::fs::symlink(&global, plugins.join("agy-fast"))?;
+
+        let rep = doctor(&home)?;
+        let iso = &rep["isolatedProfiles"][0];
+        assert_eq!(iso["status"], json!("ok"), "{rep}");
+        assert_eq!(iso["binaryVersion"], json!(CLI_VERSION), "{rep}");
+        assert_eq!(rep["ok"], json!(true), "{rep}");
+        Ok(())
+    }
+}
+
+#[test]
+fn d2_telemetry_summary_and_doctor_cover_every_gemini_home() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = fs::canonicalize(tmp.path())?;
+    fs::write(home.join("demo.rs"), "pub fn demo() {}\n")?;
+    let acp = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
+    fs::create_dir_all(acp.join("config"))?;
+
+    let outline = ["--cli", "outline", "demo.rs"];
+    assert!(agy(&home).args(outline).output()?.status.success());
+    for _ in 0..2 {
+        let mut cmd = agy(&home);
+        cmd.env("GEMINI_HOME", &acp).args(outline);
+        assert!(cmd.output()?.status.success());
+    }
+
+    let rep = run_json(agy(&home).args(["telemetry", "summary", "--json"]))?;
+    assert_eq!(
+        rep["summary"]["calls"],
+        json!(3),
+        "calls recorded under an isolated GEMINI_HOME must be visible: {rep}"
+    );
+    let sources = rep["sources"].as_array().ok_or("missing sources")?;
+    let calls: Vec<u64> = sources.iter().filter_map(|s| s["calls"].as_u64()).collect();
+    assert_eq!(calls, vec![1, 2], "{rep}");
+
+    // The view must not depend on which home the CLI happens to run under.
+    let mut from_acp = agy(&home);
+    from_acp
+        .env("GEMINI_HOME", &acp)
+        .args(["telemetry", "summary", "--json"]);
+    assert_eq!(run_json(&mut from_acp)?["summary"]["calls"], json!(3));
+
+    let doc = run_json(agy(&home).args(["doctor", "--json"]))?;
+    assert_eq!(doc["telemetry"]["calls"], json!(3), "{doc}");
+
+    // An explicit directory override stays authoritative.
+    let mut pinned = agy(&home);
+    pinned
+        .env("AGY_FAST_TELEMETRY_DIR", home.join("empty-telemetry"))
+        .args(["telemetry", "summary", "--json"]);
+    assert_eq!(run_json(&mut pinned)?["summary"]["calls"], json!(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn d3_collapsed_empty_arrays_are_classified_as_corrupted_host_args() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cwd = tmp.path().to_path_buf();
+    for (tool, key) in [("batch_search", "queries"), ("run_checks", "commands")] {
+        let mut args = Map::new();
+        args.insert(key.to_owned(), json!([]));
+        let stats = Arc::new(CallStats::default());
+        let res = scope_call_stats(Arc::clone(&stats), async {
+            if tool == "batch_search" {
+                run_batch_search(&args, &cwd).await
+            } else {
+                run_checks(&args, &cwd).await
+            }
+        })
+        .await;
+        assert!(res.is_error);
+        assert!(
+            res.text.contains("must be a non-empty array") && res.text.contains("Do NOT retry"),
+            "{tool}: {}",
+            res.text
+        );
+        let ev = build_event(
+            TelemetrySurface::Mcp,
+            tool,
+            &cwd,
+            10,
+            0,
+            2,
+            2,
+            &res.text,
+            true,
+            &stats,
+        );
+        assert_eq!(
+            ev.error_code.as_deref(),
+            Some("corrupted_host_args"),
+            "{tool}: {ev:?}"
+        );
+    }
+    Ok(())
+}
+
+fn call_step(step: u64, id: &str, tool: &str, args: &Value) -> String {
+    json!({
+        "step_index": step,
+        "type": "PLANNER_RESPONSE",
+        "created_at": "2026-12-20T01:00:00.000Z",
+        "tool_calls": [{
+            "id": id,
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "agy-fast_fast", "ToolName": tool, "Arguments": args}
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn d3_analyzer_counts_empty_queries_as_corrupted_like_empty_edits() {
+    let raw = [
+        call_step(0, "c1", "batch_search", &json!({"queries": []})),
+        call_step(1, "c2", "apply_edits", &json!({"edits": []})),
+        call_step(2, "c3", "run_checks", &json!({"commands": []})),
+        call_step(
+            3,
+            "c4",
+            "batch_search",
+            &json!({"queries": [{"type": "text", "pattern": "x"}]}),
+        ),
+    ]
+    .join("\n");
+    let metrics = analyze_transcript_sessions(&[LoadedSession::new(parse_transcript_jsonl(&raw))]);
+    assert_eq!(metrics.agy_corrupted_arg_calls, 3);
+}
+
+/// Seeds two host-corrupted calls and a transcript that shows the same corruption.
+fn seed_corrupted_home(home: &Path, with_acp: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    write_json(
+        &home.join(".gemini/cache/agy-fast/config.json"),
+        &json!({"toolLoading": "lazy"}),
+    )?;
+    if with_acp {
+        fs::create_dir_all(
+            home.join(".t3/userdata/providers/antigravity/abcd1234-0000/antigravity-acp"),
+        )?;
+    }
+    for _ in 0..2 {
+        let out = agy(home)
+            .args(["--cli", "batch_search", "--json", r#"{"queries":[true]}"#])
+            .output()?;
+        assert!(!out.status.success());
+    }
+    let transcript = home.join("transcript.jsonl");
+    let raw: Vec<String> = (0..4)
+        .map(|i| {
+            call_step(
+                i,
+                &format!("c{i}"),
+                "apply_edits",
+                &json!({"edits": [true]}),
+            )
+        })
+        .collect();
+    fs::write(&transcript, raw.join("\n"))?;
+    Ok(transcript)
+}
+
+#[test]
+fn d4_every_advisor_surface_gives_the_same_corrupted_args_command() -> TestResult {
+    for with_acp in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let home = fs::canonicalize(tmp.path())?;
+        let transcript = seed_corrupted_home(&home, with_acp)?;
+
+        let telemetry = run_json(agy(&home).args(["telemetry", "summary", "--json"]))?;
+        let from_telemetry = command_of(
+            &telemetry["recommendations"],
+            "telemetry-corrupted-host-args",
+        )
+        .ok_or_else(|| format!("no telemetry recommendation: {telemetry}"))?
+        .to_owned();
+
+        let suggest = run_json(
+            agy(&home)
+                .args(["benchmark", "suggest", "--json"])
+                .arg(&transcript),
+        )?;
+        let recs = suggest.get("recommendations").unwrap_or(&suggest);
+        let from_suggest = command_of(recs, "corrupted-host-args")
+            .ok_or_else(|| format!("no suggest recommendation: {suggest}"))?
+            .to_owned();
+
+        assert_eq!(
+            from_telemetry, from_suggest,
+            "advisors disagree (acp={with_acp})"
+        );
+        assert_eq!(
+            from_suggest.contains("--tool-loading eager"),
+            !with_acp,
+            "eager loading is only safe without an ACP host (acp={with_acp}): {from_suggest}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn d5_advisor_does_not_suggest_spill_when_the_default_already_enables_it() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = fs::canonicalize(tmp.path())?;
+    let transcript = home.join("transcript.jsonl");
+    let raw: Vec<String> = (0..4)
+        .map(|i| {
+            call_step(
+                i,
+                &format!("c{i}"),
+                "run_checks",
+                &json!({"commands": ["cargo test", "cargo build"], "outputMode": "full"}),
+            )
+        })
+        .collect();
+    fs::write(&transcript, raw.join("\n"))?;
+
+    let suggest = |off: bool| {
+        let mut cmd = agy(&home);
+        if off {
+            cmd.env("AGY_FAST_SPILL", "off");
+        }
+        run_json(
+            cmd.args(["benchmark", "suggest", "--json"])
+                .arg(&transcript),
+        )
+    };
+    let on = suggest(false)?;
+    assert!(
+        !on.to_string().contains("--spill on"),
+        "spill is on by default, so `--spill on` is a no-op: {on}"
+    );
+    let off = suggest(true)?;
+    assert!(
+        off.to_string().contains("--spill on"),
+        "the advice must stay when spill is really off: {off}"
+    );
+    Ok(())
+}

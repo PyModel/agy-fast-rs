@@ -1,3 +1,45 @@
+# Live telemetry hardening, latency and token efficiency
+
+Branch: `perf/live-telemetry-hardening` (base: `main`, `dbbb6b9`, v0.7.1).
+
+Measurement rule: "after" numbers use the 0.7.1 analyzer and its marker regexes, replaying the same live calls. A renamed marker or a reclassified call is not a gain.
+
+## Sync
+
+- [x] Fast-forward `main` to `dbbb6b9` and delete merged local branches.
+- [x] Refresh the global plugin and the T3 Code ACP link from 0.7.0 to released 0.7.1 (one binary hash on all three surfaces, saved config unchanged).
+- [x] Trash the 16 leaked test spills. Four real spills stay.
+- [ ] Install the final candidate and check live telemetry.
+
+## Defects
+
+- [x] `D1` `doctor` reports `ok: true` for an installed binary whose version differs from the running CLI, globally and for ACP targets.
+- [x] `D2` Telemetry written under another `GEMINI_HOME` is invisible to `telemetry` and `doctor`.
+- [x] `D3` `batch_search` with `queries: []` is classed `protocol_error`, while `apply_edits` with `edits: []` is `corrupted_host_args`.
+- [x] `D4` `telemetry` advises `--edits-format string` while `benchmark suggest` advises `--tool-loading eager` for the same evidence.
+- [x] `D5` `benchmark suggest` advises `--spill on` when spill is on by default.
+- [ ] `D6` `batch_search` never records `concurrency_saved_us`.
+- [ ] `D7` File-index and trigram caches expire after 5 s, so live calls that are minutes apart always miss.
+- [ ] `D8` `benchmark analyze --days N` parses every transcript on disk before it applies the time filter.
+
+## Targets
+
+- [ ] `session_start` p95 <=12 ms with 0 clamped, or the proven floor.
+- [ ] `benchmark analyze --local --days 2` <=850 ms with identical output.
+- [ ] Warm `batch_search` p95 <=5 ms, >=70% cache hits.
+- [ ] Spill + truncation + cap friction <=5%.
+- [ ] `run_checks` full mode <=10%: compact mode must keep the stdout that callers chose `full` to see.
+- [ ] Rules + snapshot <=650 tokens with the routing facts intact.
+- [ ] Swarm worker coverage, corrupted-argument waste and the cache-miss gap: fix or prove the host limit.
+
+## Gate
+
+- [ ] `CHECK_REQUIRE_WINDOWS_CLIPPY=1 ./scripts/check.sh`
+- [ ] `./evals/run_evals.sh`
+- [ ] `agy plugin validate --strict`
+
+---
+
 # Standard-First Antigravity Integration & >=50% Install/Update Reduction
 
 Branch: `refactor/standard-plugin-integration` (base: `main`, `577f88e`).

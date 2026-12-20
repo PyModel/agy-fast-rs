@@ -4,13 +4,18 @@ use std::fmt::Write as _;
 
 use serde_json::json;
 
-use crate::phase2::benchmark::suggest::format_recommendations_markdown;
+use crate::phase2::benchmark::suggest::{TuningRecommendation, format_recommendations_markdown};
 use crate::phase2::benchmark::{ParseTimeFilterOptions, parse_time_filter};
+use crate::phase2::host_tuning::HostTuning;
 use crate::utils::telemetry::{
-    TelemetrySurface, is_telemetry_enabled, prune_telemetry, read_events, resolve_telemetry_paths,
+    PruneReport, TelemetrySurface, is_telemetry_enabled, prune_telemetry, resolve_telemetry_paths,
 };
 
-use super::{TelemetryFilter, TelemetrySummary, aggregate_events, evaluate_telemetry_decisions};
+use super::{
+    SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, discover_telemetry_sources,
+    evaluate_telemetry_decisions_with_context, merge_source_events, read_all_sources,
+    summarize_sources,
+};
 
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -28,9 +33,11 @@ fn print_telemetry_help() {
             "  agy-fast telemetry prune     [--days <N> | --all] [--json]",
             "  agy-fast telemetry export    [--since <TIME>] [--days <N>] [--tool <NAME>] [--surface <mcp|cli|hook>]",
             "",
+            "Every command covers ~/.gemini and each isolated GEMINI_HOME (T3 Code ACP) store.",
+            "",
             "Environment / Config:",
             "  AGY_FAST_TELEMETRY=0|1       Disable or force-enable local telemetry (default: on)",
-            "  AGY_FAST_TELEMETRY_DIR       Override local telemetry storage directory",
+            "  AGY_FAST_TELEMETRY_DIR       Override local telemetry storage (restricts commands to it)",
             "  agy-fast config --telemetry on|off",
         ]
         .join("\n")
@@ -62,6 +69,8 @@ pub fn format_summary_markdown(
     summary: &TelemetrySummary,
     enabled: bool,
     dir_display: &str,
+    sources: &[SourceSummary],
+    recs: &[TuningRecommendation],
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# agy-fast Local Telemetry Summary");
@@ -75,6 +84,16 @@ pub fn format_summary_markdown(
         summary.corrupt_lines,
         summary.dropped_events,
     );
+    if sources.len() > 1 {
+        for s in sources {
+            let _ = writeln!(
+                out,
+                "- **{}:** {} calls, {} errors (`{}`)",
+                s.label, s.calls, s.errors, s.dir
+            );
+        }
+        out.push('\n');
+    }
     if summary.calls == 0 {
         out.push_str("No matching telemetry events recorded yet.\n");
         return out;
@@ -140,10 +159,9 @@ pub fn format_summary_markdown(
         }
     }
 
-    let recs = evaluate_telemetry_decisions(summary, None, "");
     if !recs.is_empty() {
         out.push('\n');
-        out.push_str(&format_recommendations_markdown(&recs));
+        out.push_str(&format_recommendations_markdown(recs));
     }
     out
 }
@@ -259,7 +277,14 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
 
     if subcmd == "prune" {
         let max_age_ms = prune_days.map(|d| d.saturating_mul(MS_PER_DAY));
-        let report = prune_telemetry(&paths, max_age_ms, prune_all);
+        let mut report = PruneReport::default();
+        for source in discover_telemetry_sources() {
+            let r = prune_telemetry(&source.paths, max_age_ms, prune_all);
+            report.removed_files += r.removed_files;
+            report.freed_bytes += r.freed_bytes;
+            report.remaining_files += r.remaining_files;
+            report.remaining_bytes += r.remaining_bytes;
+        }
         if json_mode {
             if let Ok(s) = serde_json::to_string_pretty(&report) {
                 println!("{s}");
@@ -276,7 +301,8 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         return 0;
     }
 
-    let read = read_events(&paths);
+    let stores = read_all_sources();
+    let read = merge_source_events(&stores);
     if subcmd == "export" {
         for ev in read.events.iter().filter(|e| filter.matches(e)) {
             if let Ok(line) = serde_json::to_string(ev) {
@@ -382,11 +408,16 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         _ => {
-            let recs = evaluate_telemetry_decisions(&summary, None, "");
+            let recs = evaluate_telemetry_decisions_with_context(
+                &summary,
+                &HostTuning::from_local_config().decision_context(""),
+            );
+            let sources = summarize_sources(&stores, &filter);
             if json_mode {
                 let payload = json!({
                     "enabled": enabled,
                     "telemetryDir": paths.telemetry_dir.display().to_string(),
+                    "sources": sources,
                     "summary": summary,
                     "recommendations": recs,
                 });
@@ -399,7 +430,9 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                     format_summary_markdown(
                         &summary,
                         enabled,
-                        &paths.telemetry_dir.display().to_string()
+                        &paths.telemetry_dir.display().to_string(),
+                        &sources,
+                        &recs,
                     )
                 );
             }

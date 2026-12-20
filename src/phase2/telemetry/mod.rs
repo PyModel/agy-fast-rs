@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod decisions;
+pub mod sources;
 
 use std::collections::BTreeMap;
 
@@ -15,6 +16,10 @@ pub use cli::run_telemetry_cli;
 pub use decisions::{
     TelemetryDecisionContext, evaluate_telemetry_decisions,
     evaluate_telemetry_decisions_with_context,
+};
+pub use sources::{
+    SourceEvents, SourceSummary, TelemetrySource, discover_telemetry_sources, merge_source_events,
+    read_all_sources, summarize_sources,
 };
 
 /// Filter criteria for aggregating or exporting local telemetry events.

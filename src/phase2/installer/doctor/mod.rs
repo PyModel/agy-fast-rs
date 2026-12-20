@@ -2,6 +2,7 @@
 //! bin shims, workspace shadow detection, telemetry health, and live MCP / `SessionStart` probes.
 
 mod trust;
+mod versions;
 
 use std::cmp::Ordering;
 use std::fs;
@@ -15,17 +16,18 @@ pub use super::agy_cli::{
 };
 pub use super::doctor_report::inspect_spill_cache;
 use super::{
-    DEFAULT_REPO_URL, EXPECTED_MCP_TOOLS, INSTALLER_VERSION, MAX_CONFIG_FILE_BYTES, PLUGIN_NAME,
-    agy_cli, canonicalize_entry_compare_path, config, doctor_report, extract_semver_from_label,
-    find_executable_on_path, has_command, hygiene, is_dir_safe, is_executable_file, lstat_safe,
-    mcp_config, native_binary_path, now_epoch_ms, read_file_nofollow_bounded_string, rules, shims,
+    DEFAULT_REPO_URL, EXPECTED_MCP_TOOLS, MAX_CONFIG_FILE_BYTES, PLUGIN_NAME, agy_cli,
+    canonicalize_entry_compare_path, config, doctor_report, extract_semver_from_label,
+    find_executable_on_path, has_command, hygiene, is_executable_file, lstat_safe, mcp_config,
+    native_binary_path, now_epoch_ms, read_file_nofollow_bounded_string, rules, shims,
     tool_profile_tools_or_default,
+};
+use crate::phase2::telemetry::{
+    SourceSummary, TelemetryFilter, merge_source_events, read_all_sources, summarize_sources,
 };
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
-use crate::utils::telemetry::{
-    dropped_event_count, is_telemetry_enabled, read_events, resolve_telemetry_paths,
-};
+use crate::utils::telemetry::{dropped_event_count, is_telemetry_enabled, resolve_telemetry_paths};
 
 pub(crate) use trust::{
     compute_regular_file_sha256_hex, matches_running_exe, project_workspace_from_target,
@@ -35,6 +37,7 @@ use trust::{
     is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,
     resolve_trusted_hook_executable,
 };
+use versions::VersionStatus;
 
 const TELEMETRY_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -64,16 +67,21 @@ pub struct DoctorOutcome {
 pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     let enabled = is_telemetry_enabled(None);
     let paths = resolve_telemetry_paths(None);
-    let (mut bytes, mut calls, mut errs, mut corrupt) = (0u64, 0u64, 0u64, 0u64);
-    if enabled && let Some(ref p) = paths {
-        let since = now_ms.saturating_sub(TELEMETRY_WINDOW_MS);
-        let r = read_events(p);
-        bytes = r.total_bytes;
-        let rec: Vec<_> = r.events.iter().filter(|e| e.ts_ms >= since).collect();
-        calls = u64::try_from(rec.len()).unwrap_or(u64::MAX);
-        errs = u64::try_from(rec.iter().filter(|e| !e.ok).count()).unwrap_or(u64::MAX);
-        corrupt = u64::try_from(r.corrupt_lines).unwrap_or(u64::MAX);
-    }
+    let window = TelemetryFilter {
+        since_ms: Some(now_ms.saturating_sub(TELEMETRY_WINDOW_MS)),
+        ..TelemetryFilter::default()
+    };
+    let stores = if enabled {
+        read_all_sources()
+    } else {
+        Vec::new()
+    };
+    let sources = summarize_sources(&stores, &window);
+    let merged = merge_source_events(&stores);
+    let sum = |f: fn(&SourceSummary) -> usize| {
+        u64::try_from(sources.iter().map(f).sum::<usize>()).unwrap_or(u64::MAX)
+    };
+    let (calls, errs) = (sum(|s| s.calls), sum(|s| s.errors));
     #[expect(clippy::cast_precision_loss, reason = "bounded 24h error-rate ratio")]
     let rate = if calls == 0 {
         0.0
@@ -82,8 +90,8 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     };
     json!({
         "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
-        "storageBytes": bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
-        "droppedEvents": dropped_event_count(), "corruptLines": corrupt,
+        "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
+        "droppedEvents": dropped_event_count(), "corruptLines": merged.corrupt_lines, "sources": sources,
     })
 }
 
@@ -166,7 +174,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                         text: String| {
         let agy = probe_agy(pre_agy.clone());
         let rep = json!({
-            "ok": false, "runtime": format!("rust-{INSTALLER_VERSION}"), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
+            "ok": false, "runtime": Value::Null, "versions": versions::versions_json(VersionStatus::Unverified, None, None), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
             "agyCli": agy.available, "agyCliVersion": agy.version, "targetDir": target_str,
             "installed": installed, "brokenSymlink": broken_link, "notDirectory": not_dir,
             "error": err, "telemetry": inspect_telemetry_status(now_ms),
@@ -362,8 +370,12 @@ pub(crate) fn run_doctor_with_agy_probe(
     });
 
     let (mut mcp_err, mut mcp_tools, mut edits_schema) = (None, Vec::new(), "unknown".to_string());
+    let mut live_version = None;
     match (mcp_plan, mcp_res) {
-        (Ok(_), Some(Ok(r))) => (mcp_tools, edits_schema) = (r.tools, r.apply_edits_schema_type),
+        (Ok(_), Some(Ok(r))) => {
+            (mcp_tools, edits_schema) = (r.tools, r.apply_edits_schema_type);
+            live_version = r.server_version;
+        }
         (Ok(_), Some(Err(e))) | (Err(e), _) => mcp_err = Some(e),
         _ => {}
     }
@@ -392,6 +404,8 @@ pub(crate) fn run_doctor_with_agy_probe(
         .as_ref()
         .and_then(|m| m.get("version")?.as_str())
         .unwrap_or("unknown");
+    let manifest_ver = updater::parse_semver(ver).is_some().then_some(ver);
+    let ver_status = VersionStatus::evaluate(live_version.as_deref(), manifest_ver);
 
     let cfg_res = config::resolve_effective_config(&upd_cfg);
     let (eff, saved, env_ov) = (&cfg_res.effective, &cfg_res.saved, &cfg_res.env_overrides);
@@ -455,7 +469,10 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else {
         Vec::new()
     };
-    let iso_profiles: Vec<Value> = discovered.iter().map(inspect_isolated_plugin_dir).collect();
+    let iso_profiles: Vec<Value> = discovered
+        .iter()
+        .map(|iso| versions::inspect_isolated_profile(iso, target_dir, live_version.as_deref()))
+        .collect();
     let bin_shims = if opts.check_bin_shims && !opts.skip_bin_shims {
         shims::inspect_bin_shims(target_dir, &opts.bin_shim_dir)
     } else {
@@ -481,19 +498,11 @@ pub(crate) fn run_doctor_with_agy_probe(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| home.join(".gemini"), |g| resolve_path(g, None));
-    let has_acp = iso_profiles.iter().any(|i| {
-        ["label", "pluginDir"].iter().any(|k| {
-            i.get(*k)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.to_ascii_lowercase().contains("acp"))
-        })
-    }) || app_env.as_deref().is_some_and(|v| {
-        v.trim()
-            .trim_end_matches(['/', '\\'])
-            .to_ascii_lowercase()
-            .ends_with("antigravity-acp")
-    }) || host_label.to_ascii_lowercase().contains("acp")
-        || (opts.check_isolated && is_dir_safe(&g_root.join("antigravity-acp")));
+    let has_acp = agy_cli::acp_host_present(
+        &discovered,
+        host_label,
+        opts.check_isolated.then_some(g_root.as_path()),
+    );
     let cli_ver = if valid_host.is_empty() {
         agy_probe.version.clone()
     } else {
@@ -502,11 +511,8 @@ pub(crate) fn run_doctor_with_agy_probe(
             .then(|| extract_semver_from_label(valid_host))
             .flatten()
     };
-    let acp_risk = total_eager > 0
-        && has_acp
-        && cli_ver
-            .as_deref()
-            .is_none_or(|v| updater::compare_semver(v, "1.5.25") != Ordering::Less);
+    let acp_eager_unsafe = agy_cli::acp_rejects_eager_tools(has_acp, cli_ver.as_deref());
+    let acp_risk = total_eager > 0 && acp_eager_unsafe;
 
     let (av_ver, sk_ver, av_sha) = (
         upd_state.get("availableVersion").and_then(Value::as_str),
@@ -535,7 +541,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     let broken_iso = iso_profiles.iter().any(|i| {
         matches!(
             i.get("status").and_then(Value::as_str),
-            Some("broken" | "unsupported-link")
+            Some("broken" | "unsupported-link" | "stale")
         )
     });
     let probe_errs: Vec<&str> = [mcp_err.as_deref(), hook_err.as_deref()]
@@ -547,6 +553,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         && missing.is_empty()
         && unexpected.is_empty()
         && hook_bytes > 0
+        && ver_status != VersionStatus::StaleBinary
         && !broken_iso
         && agy_val.is_none_or(|v| v);
 
@@ -573,21 +580,23 @@ pub(crate) fn run_doctor_with_agy_probe(
         m.insert("invalidRepoEnv".into(), bad.clone());
     }
 
+    let telemetry = inspect_telemetry_status(now_ms);
     let mut report = json!({
-        "ok": ok, "runtime": format!("rust-{INSTALLER_VERSION}"), "ripgrep": explicit_rg.is_some() || has_rg,
+        "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
+        "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver), "ripgrep": explicit_rg.is_some() || has_rg,
         "agyCli": agy_probe.available, "agyCliVersion": agy_probe.version,
         "targetDir": target_str, "installed": true, "brokenSymlink": false, "notDirectory": false,
         "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "version": ver,
         "mcpCommand": (!mcp_cmd.is_empty()).then_some(mcp_cmd.as_str()), "mcpCommandUnexpandedVar": unexpanded,
         "mcpTools": mcp_tools, "hookLatencyMs": hook_ms, "hookBytes": hook_err.is_none().then_some(hook_bytes), "hookProbeMode": hook_mode,
-        "toolLoading": add_env_ov(json!({ "effective": eff_load, "saved": saved.get("toolLoading"), "eagerCount": eager_cnt, "expectedCount": cfg_tools.len(), "mismatch": load_mismatch, "acpEagerRisk": acp_risk, "profile": eff_prof, "installedProfile": inst_prof, "profileMismatch": prof_mismatch }), env_ov, &[("envOverride", "toolLoading"), ("profileEnvOverride", "toolProfile")]),
+        "toolLoading": add_env_ov(json!({ "effective": eff_load, "saved": saved.get("toolLoading"), "eagerCount": eager_cnt, "expectedCount": cfg_tools.len(), "mismatch": load_mismatch, "acpEagerRisk": acp_risk, "acpEagerUnsafe": acp_eager_unsafe, "profile": eff_prof, "installedProfile": inst_prof, "profileMismatch": prof_mismatch }), env_ov, &[("envOverride", "toolLoading"), ("profileEnvOverride", "toolProfile")]),
         "toolProfile": add_env_ov(json!({ "effective": eff_prof, "saved": saved.get("toolProfile"), "installed": inst_prof, "expectedTools": eff_tools, "configuredTools": cfg_tools, "mismatch": prof_mismatch }), env_ov, &[("envOverride", "toolProfile")]),
         "rulesProfile": add_env_ov(json!({ "effective": eff_rules, "saved": saved.get("rulesProfile"), "installed": inst_rules, "bytes": rules_bytes, "estimatedTokens": rules_tok, "mismatch": rules_txt.is_some() && inst_rules != eff_rules }), env_ov, &[("envOverride", "rulesProfile")]),
         "hostCompat": add_env_ov(json!({ "editsFormat": eff_edits, "activeEditsSchemaType": edits_schema, "host": host_label }), env_ov, &[("envOverride", "editsFormat")]),
         "updater": upd_obj, "agyValidated": agy_val, "agyPluginEnabled": agy_entry.map(|e| e.enabled),
         "agyPluginSource": agy_entry.and_then(|e| e.source.as_deref()), "surfaces": surfaces, "workspaceShadow": ws_shadow,
         "isolatedProfiles": iso_profiles, "binShims": bin_shims, "spillCache": doctor_report::inspect_spill_cache(),
-        "swarmRules": rules::inspect_swarm_rules_status(), "telemetry": inspect_telemetry_status(now_ms),
+        "swarmRules": rules::inspect_swarm_rules_status(), "telemetry": telemetry,
         "localStorage": opts.check_storage.then(|| hygiene::inspect_local_antigravity_storage(&home, gh_env.as_deref(), app_env.as_deref(), now_ms)),
         "hostHygiene": opts.check_hygiene.then(|| hygiene::inspect_host_context_hygiene(Some(&ws_dir), &home, gh_env.as_deref())),
     }).as_object().cloned().unwrap_or_default();

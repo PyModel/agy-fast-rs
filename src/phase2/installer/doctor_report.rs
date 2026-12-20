@@ -152,10 +152,27 @@ pub(crate) fn print_doctor_text_report(
     };
     let on = |v| if v { "on" } else { "off" };
     println!(
-        "agy-fast health check:\n  - Plugin path : {} (v{}, rust v{INSTALLER_VERSION}, {kind}, search: {rg})",
+        "agy-fast health check:\n  - Plugin path : {} (v{}, rust v{}, {kind}, search: {rg})",
         s("targetDir"),
-        s("version")
+        s("version"),
+        sub("versions", "binary")
+            .and_then(Value::as_str)
+            .unwrap_or("unverified")
     );
+    if !ss("versions", "remedy").is_empty() {
+        println!(
+            "  - Version     : {} {} (CLI v{INSTALLER_VERSION}, manifest v{}, MCP binary v{}); {}",
+            if ss("versions", "status") == "stale-binary" {
+                "FAILED"
+            } else {
+                "WARNING"
+            },
+            ss("versions", "status"),
+            ss("versions", "manifest"),
+            ss("versions", "binary"),
+            ss("versions", "remedy")
+        );
+    }
     if !s("mcpCommand").is_empty() {
         println!("  - MCP command : {}", s("mcpCommand"));
     }

@@ -343,10 +343,21 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         }
     };
 
+    // Lazy `call_mcp_tool` hosts collapse nested objects to `[]`, so an empty array is host
+    // corruption, as it already is for `apply_edits`.
     if raw_queries.is_empty() {
         return McpToolResult {
             text: with_validation_example(
-                "Error: 'queries' must be a non-empty array of search queries.",
+                &format_corrupted_array_error(
+                    "Error: 'queries' must be a non-empty array of search queries",
+                    "batch_search",
+                    &[CorruptedItem {
+                        label: "queries".to_string(),
+                        value: raw_queries_val,
+                        expected: Some("1-20 query objects"),
+                    }],
+                    "split into smaller queries or use a single compound read-only run_command.",
+                ),
                 EXAMPLE_BATCH_SEARCH,
             ),
             is_error: true,
