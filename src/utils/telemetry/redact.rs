@@ -111,19 +111,66 @@ pub fn hash_workspace(cwd: &Path) -> String {
     ws_id
 }
 
+/// Strip embedded source-code snippets (`Closest match near line ...:` + indented body)
+/// and trailing `Example:` blocks so error classification only inspects diagnostic lines
+/// rather than user source identifiers (e.g., `brokenSymlink` or `fs::symlink`).
+fn extract_diagnostic_text(raw: &str) -> String {
+    let mut kept = Vec::new();
+    let mut in_snippet = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Example:") {
+            break;
+        }
+        if trimmed.starts_with("Closest match near line ") {
+            in_snippet = true;
+            continue;
+        }
+        if in_snippet {
+            if trimmed.is_empty() || line.starts_with("  ") || line.starts_with('\t') {
+                continue;
+            }
+            in_snippet = false;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+/// Extract a concise single-line summary from raw tool error output.
+/// When the first line is a generic wrapper heading ending in `:` (such as
+/// `"Atomic edit aborted (0 files modified):"`), append the first `- ` failure bullet
+/// so telemetry retains the actual failure cause.
+fn extract_summary_line(raw: &str) -> Cow<'_, str> {
+    let mut non_empty = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first_line) = non_empty.next() else {
+        return Cow::Borrowed("");
+    };
+    if first_line.ends_with(':') {
+        for line in non_empty {
+            if line.starts_with("Example:")
+                || line.starts_with("Closest match near line ")
+                || line.starts_with("Applied:")
+            {
+                break;
+            }
+            if line.starts_with("- ") {
+                return Cow::Owned(format!("{first_line} {line}"));
+            }
+        }
+    }
+    Cow::Borrowed(first_line)
+}
+
 /// Scrub secrets and absolute filesystem paths from a short diagnostic line, bounding
 /// the result to [`MAX_ERROR_SUMMARY_BYTES`] UTF-8 bytes with single-line whitespace.
 #[must_use]
 pub fn sanitize_diagnostic_summary(raw: &str) -> String {
-    let first_line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    if first_line.is_empty() {
+    let headline = extract_summary_line(raw);
+    if headline.is_empty() {
         return String::new();
     }
-    let scrubbed = scrub_secrets(first_line);
+    let scrubbed = scrub_secrets(&headline);
     let path_free = match ABS_PATH_RE.as_ref() {
         Some(re) => re.replace_all(&scrubbed, "<path>"),
         None => scrubbed,
@@ -139,6 +186,23 @@ pub fn sanitize_diagnostic_summary(raw: &str) -> String {
     }
 }
 
+fn is_apply_edits_hunk_miss(diag_lower: &str) -> bool {
+    diag_lower.contains("hunk #")
+        || diag_lower.contains("target not found")
+        || diag_lower.contains("not found")
+        || diag_lower.contains("multiple matches")
+        || diag_lower.contains("overlapping")
+}
+
+fn is_symlink_blocked_error(diag_lower: &str) -> bool {
+    diag_lower.contains("refusing to follow symlink")
+        || diag_lower.contains("dangling symlink")
+        || diag_lower.contains("unexpected symlink")
+        || diag_lower.contains("is a symlink")
+        || diag_lower.contains("symlinked")
+        || diag_lower.contains("escapes workspace")
+}
+
 /// Deterministically classify tool/protocol failures into a compact telemetry error code
 /// plus a scrubbed short diagnostic summary.
 #[must_use]
@@ -152,7 +216,8 @@ pub fn classify_error(
     if !is_error {
         return (None, None);
     }
-    let lower = output_text.to_ascii_lowercase();
+    let diag_text = extract_diagnostic_text(output_text);
+    let lower = diag_text.to_ascii_lowercase();
     let code = if corrupted_args
         || lower.contains("corrupted")
         || lower.contains("boolean/null")
@@ -168,17 +233,12 @@ pub fn classify_error(
         "rev_mismatch"
     } else if rollback_triggered || lower.contains("rolled back") || lower.contains("rollback") {
         "rollback_triggered"
-    } else if lower.contains("symlink") || lower.contains("escapes workspace") {
-        "symlink_blocked"
     } else if lower.contains("outside workspace cwd") || lower.contains("refusing to write outside")
     {
         "outside_cwd"
-    } else if tool == "apply_edits"
-        && (lower.contains("not found")
-            || lower.contains("multiple matches")
-            || lower.contains("overlapping")
-            || lower.contains("hunk #"))
-    {
+    } else if is_symlink_blocked_error(&lower) {
+        "symlink_blocked"
+    } else if tool == "apply_edits" && is_apply_edits_hunk_miss(&lower) {
         "hunk_miss"
     } else if tool == "run_checks"
         && (lower.contains("exit ")

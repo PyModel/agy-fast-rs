@@ -122,9 +122,13 @@ fn cli_suffix(m: &BenchmarkMetrics) -> String {
 }
 
 fn format_health_cell(m: &BenchmarkMetrics) -> String {
+    let spill_str = if m.agy_spill_calls > 0 {
+        format!("{} (agy:{})", m.mcp_spill_calls, m.agy_spill_calls)
+    } else {
+        m.mcp_spill_calls.to_string()
+    };
     format!(
-        "{} / {} / {} / {} / {}",
-        m.mcp_spill_calls,
+        "{spill_str} / {} / {} / {} / {}",
         m.agy_truncated_calls,
         m.agy_max_results_capped_calls,
         m.agy_error_calls,
@@ -584,12 +588,19 @@ pub fn format_compare_markdown(
             after.cache_miss_attribution.sustained_collapse_turns
         ));
     }
+    rows.push(cmp_u64_row(
+        "agy-fast MCP spills (output.txt)",
+        before.mcp_spill_calls,
+        after.mcp_spill_calls,
+    ));
+    if before.agy_spill_calls > 0 || after.agy_spill_calls > 0 {
+        rows.push(cmp_u64_row(
+            "agy-fast private spills (Full output saved)",
+            before.agy_spill_calls,
+            after.agy_spill_calls,
+        ));
+    }
     rows.extend([
-        cmp_u64_row(
-            "agy-fast MCP spills (output.txt)",
-            before.mcp_spill_calls,
-            after.mcp_spill_calls,
-        ),
         cmp_u64_row(
             "agy-fast budget truncations",
             before.agy_truncated_calls,

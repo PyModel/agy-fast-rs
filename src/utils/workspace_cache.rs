@@ -677,6 +677,10 @@ pub(crate) fn get_or_build_content_file_index_sync(
             let timed_out = entry.timed_out;
             let dirs_truncated = entry.dirs_truncated;
             cache.insert(key, (entry, inserted_at));
+            crate::utils::telemetry::record_cache_event(
+                crate::utils::telemetry::TelemetryCacheKind::FileIndex,
+                true,
+            );
             return SharedWalkResult {
                 files,
                 truncated,
@@ -686,6 +690,10 @@ pub(crate) fn get_or_build_content_file_index_sync(
             };
         }
     }
+    crate::utils::telemetry::record_cache_event(
+        crate::utils::telemetry::TelemetryCacheKind::FileIndex,
+        false,
+    );
     let start_gen = FILE_INDEX_GEN.load(Ordering::Acquire);
     let real_root = std::fs::canonicalize(&resolved).ok();
     let walked: SharedWalkResult = walk_files_sync(

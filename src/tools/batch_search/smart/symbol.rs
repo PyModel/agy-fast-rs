@@ -711,7 +711,12 @@ fn load_file_outline_sync(abs: &Path, use_cache: bool) -> Option<LoadedFileOutli
         false
     };
     let cached = if stable {
-        get_cached_outline(abs, fp1)
+        let hit = get_cached_outline(abs, fp1);
+        crate::utils::telemetry::record_cache_event(
+            crate::utils::telemetry::TelemetryCacheKind::Skeleton,
+            hit.is_some(),
+        );
+        hit
     } else {
         None
     };
@@ -789,6 +794,7 @@ pub(crate) async fn build_enclosing_section(
     let inspected_count = to_inspect.len();
 
     let sem = Arc::new(Semaphore::new(MAX_ENCLOSING_CONCURRENCY));
+    let call_stats = crate::utils::telemetry::current_call_stats();
     let mut join_set = JoinSet::new();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
     let mut enclosing_timed_out = false;
@@ -799,13 +805,16 @@ pub(crate) async fn build_enclosing_section(
         }
         let abs = resolve_path(&file, Some(base_cwd));
         let sem_clone = Arc::clone(&sem);
+        let stats_clone = call_stats.clone();
         join_set.spawn(async move {
             let Ok(permit) = sem_clone.acquire_owned().await else {
                 return (file, None);
             };
             let loaded = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                load_file_outline_sync(&abs, use_outline_cache)
+                crate::utils::telemetry::with_sync_call_stats(stats_clone, || {
+                    load_file_outline_sync(&abs, use_outline_cache)
+                })
             })
             .await
             .ok()

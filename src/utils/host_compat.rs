@@ -100,16 +100,28 @@ pub struct ResolvedHostCompat {
     pub reason: String,
 }
 
-pub const HOST_COMPAT_RULES: &[HostCompatRule] = &[HostCompatRule {
-    id: "agy-cli-1.5-call-mcp-tool-empty-edits",
-    surface: HostSurface::Cli,
-    min_version: Some("1.5.0"),
-    max_version_exclusive: Some("1.5.8"),
-    edits_format: Some(ResolvedEditsFormat::String),
-    call_budget_sec: None,
-    inline_max_bytes: None,
-    reason: "Pre-eager Antigravity CLI 1.5.0-1.5.7 loads tools lazily via call_mcp_tool where long native edits arrays can drop to []; JSON array string avoids payload loss",
-}];
+pub const HOST_COMPAT_RULES: &[HostCompatRule] = &[
+    HostCompatRule {
+        id: "agy-cli-1.5-call-mcp-tool-empty-edits",
+        surface: HostSurface::Cli,
+        min_version: Some("1.5.0"),
+        max_version_exclusive: Some("1.5.8"),
+        edits_format: Some(ResolvedEditsFormat::String),
+        call_budget_sec: None,
+        inline_max_bytes: None,
+        reason: "Pre-eager Antigravity CLI 1.5.0-1.5.7 loads tools lazily via call_mcp_tool where long native edits arrays can drop to []; JSON array string avoids payload loss",
+    },
+    HostCompatRule {
+        id: "agy-cli-1.6-mcp-tools-disabled",
+        surface: HostSurface::Cli,
+        min_version: Some("1.6.0"),
+        max_version_exclusive: None,
+        edits_format: None,
+        call_budget_sec: None,
+        inline_max_bytes: None,
+        reason: "Antigravity CLI 1.6+ may withhold plugin MCP tools from the model; use `agy-fast-mcp --cli` fallback instead of retrying disabled MCP tool calls",
+    },
+];
 
 struct ParsedSemver {
     major: u64,
@@ -737,12 +749,28 @@ pub fn format_host_label(identity: &HostIdentity) -> String {
 
 #[must_use]
 pub fn format_session_start_compat_notice(compat: &ResolvedHostCompat) -> Option<String> {
-    if compat.edits_format != ResolvedEditsFormat::String {
+    let mut notes = Vec::new();
+    if compat.edits_format == ResolvedEditsFormat::String {
+        notes.push(
+            "apply_edits.edits (lazy call_mcp_tool mode): pass as JSON array string (not native array) to avoid call_mcp_tool [] drops.",
+        );
+    }
+    if compat
+        .matched_rule_ids
+        .iter()
+        .any(|id| id == "agy-cli-1.6-mcp-tools-disabled")
+    {
+        notes.push(
+            "if MCP tools are not enabled in this CLI session, use `agy-fast-mcp --cli` (search/outline/slice/edit/check) instead of retrying disabled MCP calls.",
+        );
+    }
+    if notes.is_empty() {
         return None;
     }
     let host_label = format_host_label(&compat.identity);
     Some(format!(
-        "[agy-fast compat] host={host_label} | apply_edits.edits (lazy call_mcp_tool mode): pass as JSON array string (not native array) to avoid call_mcp_tool [] drops."
+        "[agy-fast compat] host={host_label} | {}",
+        notes.join(" ")
     ))
 }
 

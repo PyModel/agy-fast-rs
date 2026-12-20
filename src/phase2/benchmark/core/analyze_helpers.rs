@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::types::{
-    AGY_BUDGET_TRUNCATED_RE, AGY_ERROR_HEAD_RE, AGY_MAX_RESULTS_CAPPED_RE, AGY_VERIFY_FAILED_RE,
-    BenchmarkDiagnostic, BenchmarkMetrics, CLI_CHECKS_SUMMARY_RE, CLI_EXIT_CODE_RE,
-    HOST_METADATA_PREFIX_RE, HOST_SPILL_FIRST_LINE_RE, HOST_SPILL_MULTILINE_HEAD_RE,
-    TranscriptStep, TranscriptToolCall, UI_PROGRESS_TOOLS, parse_time_ms, re_is_match, u64_to_f64,
-    value_as_non_empty_str, value_to_i64_index,
+    AGY_BUDGET_TRUNCATED_RE, AGY_ERROR_HEAD_RE, AGY_MAX_RESULTS_CAPPED_RE, AGY_SPILL_FOOTER_RE,
+    AGY_VERIFY_FAILED_RE, BenchmarkDiagnostic, BenchmarkMetrics, CLI_CHECKS_SUMMARY_RE,
+    CLI_EXIT_CODE_RE, HOST_METADATA_PREFIX_RE, HOST_SPILL_FIRST_LINE_RE,
+    HOST_SPILL_MULTILINE_HEAD_RE, TranscriptStep, TranscriptToolCall, UI_PROGRESS_TOOLS,
+    parse_time_ms, re_is_match, u64_to_f64, value_as_non_empty_str, value_to_i64_index,
 };
 
 fn strip_host_metadata_prefix(res_text: &str) -> String {
@@ -128,6 +128,7 @@ pub(super) fn format_commas_u64(n: u64) -> String {
 pub(super) struct TurnResultDeltas {
     pub(super) agy_unpaired_result_calls: u64,
     pub(super) mcp_spill_calls: u64,
+    pub(super) agy_spill_calls: u64,
     pub(super) agy_truncated_calls: u64,
     pub(super) agy_max_results_capped_calls: u64,
     pub(super) agy_error_calls: u64,
@@ -153,6 +154,7 @@ pub(super) fn evaluate_turn_results_and_timing(
     let mut deltas = TurnResultDeltas {
         agy_unpaired_result_calls: 0,
         mcp_spill_calls: 0,
+        agy_spill_calls: 0,
         agy_truncated_calls: 0,
         agy_max_results_capped_calls: 0,
         agy_error_calls: 0,
@@ -293,6 +295,9 @@ pub(super) fn evaluate_turn_results_and_timing(
             if is_spill {
                 deltas.mcp_spill_calls += 1;
             } else {
+                if re_is_match(&AGY_SPILL_FOOTER_RE, body) {
+                    deltas.agy_spill_calls += 1;
+                }
                 if re_is_match(&AGY_BUDGET_TRUNCATED_RE, body) {
                     deltas.agy_truncated_calls += 1;
                 }
@@ -489,6 +494,18 @@ pub fn evaluate_benchmark_diagnostics(
                 cov.swarm_worker_sessions_with_agy_fast,
                 cov.swarm_worker_sessions,
                 pct(rate)
+            ),
+        });
+    }
+    if m.agy_corrupted_arg_calls >= 2 {
+        diagnostics.push(BenchmarkDiagnostic {
+            code: "corrupted-host-args",
+            severity: "warn",
+            message: format!(
+                "Host corrupted nested arguments on {} agy-fast call(s) (wasted {:.1}s, {} out tok); prefer eager tool loading when safe or switch apply_edits to string mode.",
+                m.agy_corrupted_arg_calls,
+                m.agy_corrupted_arg_wasted_sec,
+                format_commas_u64(m.agy_corrupted_arg_wasted_out_tokens)
             ),
         });
     }

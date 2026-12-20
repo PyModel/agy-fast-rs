@@ -15,7 +15,7 @@ Built-in `read_file` is locally allowlisted (0 cloud review, ~7ms, 46 KB / 800 l
 
 ## Rules
 
-1. **Direct call, `toolSummary`, `cwd`.** Use `mcp_agy-fast_fast_*` when eager, else `call_mcp_tool` (`ServerName: "agy-fast_fast"`; never read `mcp/agy-fast_fast/*.json`). Pass a brief `toolSummary` and explicit `cwd`; avoid 2 parallel calls to the same tool.
+1. **Direct call, `toolSummary`, `cwd`.** Use `mcp_agy-fast_fast_*` when eager, else `call_mcp_tool` (`ServerName: "agy-fast_fast"`; never read `mcp/agy-fast_fast/*.json`). If MCP tools are unavailable or `not enabled`, switch immediately to `agy-fast-mcp --cli` without retrying. Pass a brief `toolSummary` and explicit `cwd`; avoid 2 parallel calls to the same tool.
 2. **No blind reads, no `batch=1`.** Read the `SessionStart` snapshot before `ls`/`git status`. Outline or search before dumping unknown-length files. Pack `>=2` queries into `batch_search`; start broad scans with `files_with_matches`/`count`. Read `Full output saved:` spill paths with ranged `read_file` or `batch_search`.
 3. **Image hygiene.** 1-2 screenshots are fine under 150k tokens. Past 150k tokens or on bulk image audits, delegate to a subagent returning text-only findings (avoids a 3-7x TTFT cliff).
 4. **Context, cache, SSE.** Keep subagent reports concise and checks fast (`<=45s`; no servers/watchers; defer `>60s` suites). `run_checks` sets `CI=1`; override with empty `CI=`: `CI= <cmd>` or `set "CI=" && <cmd>`. Avoid mid-session model/effort/Plan-Mode toggles and solo `update_steps` turns. Split large writes (~4-6k output tokens/turn) to stay under 120s SSE drops. Past ~150k-250k tokens, suggest `/compact` or a fresh session.

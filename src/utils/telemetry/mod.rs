@@ -98,6 +98,8 @@ pub struct TelemetryEvent {
     pub tool: String,
     pub ws: String,
     pub total_us: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub verify_us: u64,
     #[serde(default = "default_batch_size")]
     pub batch_size: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -161,6 +163,7 @@ pub struct CallStats {
     pub skeleton_hits: AtomicU32,
     pub skeleton_misses: AtomicU32,
     pub concurrency_saved_us: AtomicU64,
+    pub verify_us: AtomicU64,
     pub drift_recovered: AtomicU32,
     pub rollback_triggered: AtomicBool,
     pub corrupted_args: AtomicBool,
@@ -200,6 +203,23 @@ impl Drop for SyncCallStatsGuard {
 /// Run an async future with an active per-call [`CallStats`] scope.
 pub async fn scope_call_stats<F: Future>(stats: Arc<CallStats>, fut: F) -> F::Output {
     ASYNC_CALL_STATS.scope(stats, fut).await
+}
+
+/// Run an async future inside the caller's active [`CallStats`] scope when present.
+pub async fn scope_optional_call_stats<F: Future>(
+    stats: Option<Arc<CallStats>>,
+    fut: F,
+) -> F::Output {
+    match stats {
+        Some(s) => scope_call_stats(s, fut).await,
+        None => fut.await,
+    }
+}
+
+/// Run a synchronous closure with `stats` bound on the current thread when present.
+pub fn with_sync_call_stats<R>(stats: Option<Arc<CallStats>>, f: impl FnOnce() -> R) -> R {
+    let _guard = stats.map(SyncCallStatsGuard::enter);
+    f()
 }
 
 /// Clone the active [`CallStats`] from either the current Tokio task or sync thread.
@@ -272,6 +292,15 @@ pub fn record_concurrency_saved_us(us: u64) {
         && let Some(stats) = current_call_stats()
     {
         stats.concurrency_saved_us.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn record_verify_us(us: u64) {
+    if us > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.verify_us.fetch_add(us, Ordering::Relaxed);
     }
 }
 
@@ -415,7 +444,10 @@ pub fn build_event(
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
-    let raw_bytes = raw_recorded.max(emitted_bytes.saturating_add(spilled_bytes));
+    // Spill files hold the full pre-truncation body, while `emitted_bytes` is the
+    // truncated inline preview plus footer — never sum them or tokens_saved double-counts.
+    let raw_bytes = raw_recorded.max(emitted_bytes).max(spilled_bytes);
+    let verify_us = stats.verify_us.load(Ordering::Relaxed).min(total_us);
     let tokens_in = estimate_tokens_from_bytes(input_bytes);
     let tokens_out = estimate_tokens_from_bytes(emitted_bytes);
     let tokens_saved = estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes));
@@ -445,6 +477,7 @@ pub fn build_event(
         tool: tool.to_owned(),
         ws: hash_workspace(cwd),
         total_us,
+        verify_us,
         batch_size: batch_size.max(1),
         round_trips_saved: batch_size.saturating_sub(1),
         input_bytes,

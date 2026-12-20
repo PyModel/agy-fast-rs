@@ -106,7 +106,8 @@ static SNAPSHOT_COLLAPSE_DIRS_LOWER: LazyLock<HashSet<&'static str>> = LazyLock:
 
 static SNAPSHOT_PRIORITY_SUBDIRS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
-        "src", "app", "lib", "packages", "server", "web", "client", "api", "tests", "test",
+        "src", "app", "apps", "lib", "packages", "crates", "cmd", "internal", "pkg", "services",
+        "modules", "server", "backend", "web", "frontend", "client", "api", "tests", "test",
         "scripts",
     ]
     .into_iter()
@@ -215,7 +216,20 @@ static SNAPSHOT_SKIP_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 
 static MANIFEST_SKIP_SUBDIRS_LOWER: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     let mut set: HashSet<&'static str> = [
-        "docs", "doc", "assets", "scripts", "test", "tests", "fixtures", "examples",
+        "docs",
+        "doc",
+        "assets",
+        "scripts",
+        "test",
+        "tests",
+        "fixtures",
+        "examples",
+        "evals",
+        "eval",
+        "bench",
+        "benches",
+        "benchmarks",
+        "target",
     ]
     .into_iter()
     .collect();

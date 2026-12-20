@@ -385,9 +385,14 @@ pub(super) async fn execute_parsed_query(
             let hint = if err.kind() == std::io::ErrorKind::NotFound {
                 let sr = search_root.clone();
                 let bc = base_cwd.to_path_buf();
-                tokio::task::spawn_blocking(move || format_did_you_mean_suffix_sync(&sr, &bc, true))
-                    .await
-                    .unwrap_or_default()
+                let call_stats = crate::utils::telemetry::current_call_stats();
+                tokio::task::spawn_blocking(move || {
+                    crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+                        format_did_you_mean_suffix_sync(&sr, &bc, true)
+                    })
+                })
+                .await
+                .unwrap_or_default()
             } else {
                 String::new()
             };

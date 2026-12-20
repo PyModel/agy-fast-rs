@@ -364,8 +364,13 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             } else {
                 println!("# agy-fast Slowest Invocations\n");
                 for s in slow {
+                    let verify_note = if s.verify_us > 0 {
+                        format!(" (verify={})", format_ms_from_us(s.verify_us))
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "- {:>10} | `{}` ({}) batch={} emitted={}B ok={}",
+                        "- {:>10}{verify_note} | `{}` ({}) batch={} emitted={}B ok={}",
                         format_ms_from_us(s.total_us),
                         s.tool,
                         s.surface.as_str(),
