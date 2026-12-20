@@ -1,8 +1,9 @@
 //! Secret redaction, workspace hashing, and deterministic error classification for local telemetry.
 
 use std::borrow::Cow;
-use std::path::Path;
-use std::sync::LazyLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -10,6 +11,10 @@ use sha2::{Digest, Sha256};
 use crate::utils::utf16::slice_utf8_bytes;
 
 pub const MAX_ERROR_SUMMARY_BYTES: usize = 160;
+const WS_HASH_CACHE_CAP: usize = 64;
+
+static WS_HASH_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static SECRET_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -82,15 +87,28 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
     current
 }
 
-/// Produce a short, irreversible workspace identifier (`ws:<12-hex>`) from a directory path.
+/// Produce a short, irreversible workspace identifier (`ws:<12-hex>`) from a directory path,
+/// memoizing canonicalization + SHA-256 across repeated calls in the same workspace.
 #[must_use]
 pub fn hash_workspace(cwd: &Path) -> String {
+    if let Ok(cache) = WS_HASH_CACHE.lock()
+        && let Some(hit) = cache.get(cwd)
+    {
+        return hit.clone();
+    }
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string_lossy().as_bytes());
     let digest = hex::encode(hasher.finalize());
     let prefix = digest.get(..12).unwrap_or(&digest);
-    format!("ws:{prefix}")
+    let ws_id = format!("ws:{prefix}");
+    if let Ok(mut cache) = WS_HASH_CACHE.lock() {
+        if cache.len() >= WS_HASH_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(cwd.to_path_buf(), ws_id.clone());
+    }
+    ws_id
 }
 
 /// Scrub secrets and absolute filesystem paths from a short diagnostic line, bounding

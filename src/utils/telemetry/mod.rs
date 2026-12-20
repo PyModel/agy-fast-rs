@@ -291,6 +291,52 @@ pub const fn estimate_tokens_from_bytes(bytes: u64) -> u64 {
     if bytes == 0 { 0 } else { bytes.div_ceil(4) }
 }
 
+/// Estimate serialized JSON byte length without heap allocation on the MCP hot path.
+#[must_use]
+pub fn estimate_json_map_bytes(map: &Map<String, Value>) -> u64 {
+    fn value_bytes(val: &Value, depth: u8) -> u64 {
+        if depth > 16 {
+            return 8;
+        }
+        match val {
+            Value::Null => 4,
+            Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(_) => 8,
+            Value::String(s) => u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(2),
+            Value::Array(arr) => arr
+                .iter()
+                .map(|v| value_bytes(v, depth + 1).saturating_add(1))
+                .sum::<u64>()
+                .saturating_add(2),
+            Value::Object(obj) => obj
+                .iter()
+                .map(|(k, v)| {
+                    u64::try_from(k.len())
+                        .unwrap_or(0)
+                        .saturating_add(value_bytes(v, depth + 1))
+                        .saturating_add(4)
+                })
+                .sum::<u64>()
+                .saturating_add(2),
+        }
+    }
+    map.iter()
+        .map(|(k, v)| {
+            u64::try_from(k.len())
+                .unwrap_or(0)
+                .saturating_add(value_bytes(v, 1))
+                .saturating_add(4)
+        })
+        .sum::<u64>()
+        .saturating_add(2)
+}
+
 /// Extract batch operation count from MCP tool arguments.
 #[must_use]
 pub fn extract_batch_size(tool: &str, args: &Map<String, Value>) -> u32 {
@@ -355,10 +401,14 @@ pub fn build_event(
     let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
+    let tail_bytes = output_text
+        .as_bytes()
+        .get(output_text.len().saturating_sub(512)..)
+        .unwrap_or(output_text.as_bytes());
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
-        || output_text.contains("Full output saved:")
-        || output_text.contains("[truncated:")
-        || output_text.contains("[output truncated");
+        || memchr::memmem::find(tail_bytes, b"Full output saved:").is_some()
+        || memchr::memmem::find(tail_bytes, b"[truncated:").is_some()
+        || memchr::memmem::find(tail_bytes, b"[output truncated").is_some();
     let (error_code, error_summary) = classify_error(
         tool,
         output_text,

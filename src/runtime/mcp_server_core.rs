@@ -549,8 +549,7 @@ where
                 crate::utils::telemetry::extract_batch_size(tool_name.as_str(), &args)
             });
             let input_bytes = telemetry_paths.as_ref().map_or(0, |_| {
-                serde_json::to_string(&args)
-                    .map_or(0, |s| u64::try_from(s.len()).unwrap_or(u64::MAX))
+                crate::utils::telemetry::estimate_json_map_bytes(&args)
             });
             match resolver.resolve(tool_name, args) {
                 Ok((resolved_args, effective_cwd)) => {

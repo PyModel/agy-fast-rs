@@ -77,12 +77,12 @@ proptest! {
 
         let clamped = clamp_text_to_wire_bytes(&input, limit, overhead);
         let clamped_json_len = serde_json::to_string(&clamped).map_or(usize::MAX, |s| s.len());
-        let total = overhead + clamped_json_len.saturating_sub(2);
+        let total = overhead + clamped_json_len;
         prop_assert!(
             total <= limit,
             "wire bytes {total} exceeded limit {limit} (overhead={overhead})"
         );
-        if overhead + encoded_exact.saturating_sub(2) <= limit {
+        if overhead + encoded_exact <= limit {
             prop_assert_eq!(&clamped, &input);
         } else if !FenceTracker::scan(&input).is_open() {
             prop_assert!(
