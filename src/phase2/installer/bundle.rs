@@ -203,30 +203,7 @@ pub fn sync_runtime_files_from_source_atomically(
                 })
                 .chain(["mcp_config.json", "hooks.json", "plugin.json"])
                 .collect();
-            validate_sync_destination_layout(dst_root, &rels)?;
-
-            let guard = swap_native_binary_with_backup(None, dst_root)?;
-            let backup_root = stage.path().join(".agy-fast-orig");
-            let mut runtime_rollback = RuntimeRollback::new();
-            let pid = std::process::id();
-            let mut seq = 0usize;
-            for rel in rels {
-                if let Err(write_err) = write_staged_runtime_file(
-                    stage.path(),
-                    dst_root,
-                    rel,
-                    pid,
-                    &mut seq,
-                    &backup_root,
-                    &mut runtime_rollback,
-                ) {
-                    let runtime_res = runtime_rollback.rollback();
-                    let binary_res = guard.rollback();
-                    return Err(combine_rollback_results(write_err, runtime_res, binary_res));
-                }
-            }
-            guard.commit();
-            Ok(())
+            install::sync_staged_dir_in_place_atomically(stage.path(), dst_root, None, &rels)
         }
     }
 }

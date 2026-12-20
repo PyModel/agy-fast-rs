@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::utils::utf16::utf16_len;
 use encoding_rs::GB18030;
 
+mod strict_dir;
 mod walk;
+pub(crate) use strict_dir::create_strict_dir_0700;
 pub use walk::{
     DirCache, DirUnignoreFn, WalkDirEntry, WalkOptions, WalkResult, glob_to_regex, walk_files_sync,
 };
@@ -230,139 +232,6 @@ pub(crate) fn read_regular_file_bounded(
         ));
     }
     Ok((buf, file, meta))
-}
-
-#[cfg(unix)]
-fn verify_and_chmod_dir_0700(path: &Path) -> bool {
-    use rustix::fs::{Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::ACCESS) => {
-            // Heal a user-owned non-symlink directory missing read permission (e.g., 0o300)
-            // then re-open with O_DIRECTORY | O_NOFOLLOW and verify ownership on the fd.
-            let Ok(meta) = std::fs::symlink_metadata(path) else {
-                return false;
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() || !is_owned_by_current_user(&meta) {
-                return false;
-            }
-            if rustix::fs::chmod(path, Mode::RWXU).is_err() {
-                return false;
-            }
-            let Ok(reopened) = rustix::fs::open(path, flags, Mode::empty()) else {
-                return false;
-            };
-            reopened
-        }
-        Err(_) => return false,
-    };
-    let Ok(stat) = rustix::fs::fstat(&fd) else {
-        return false;
-    };
-    if stat.st_uid != rustix::process::geteuid().as_raw() {
-        return false;
-    }
-    rustix::fs::fchmod(&fd, Mode::RWXU).is_ok()
-}
-
-/// Verifies existing `strict_ancestors` are non-symlink owned directories before creating
-/// missing components of `target_dir` step-wise with mode `0o700` on Unix. Fails closed on
-/// permission or symlink errors and returns the canonicalized directory path.
-pub(crate) fn create_strict_dir_0700(
-    target_dir: &Path,
-    strict_ancestors: &[PathBuf],
-) -> Option<PathBuf> {
-    let target_norm = normalize_lexical(target_dir);
-    let strict_set: HashSet<PathBuf> = strict_ancestors
-        .iter()
-        .map(|p| normalize_lexical(p))
-        .collect();
-
-    // First verify every already-existing strict ancestor before mutating the filesystem.
-    for anc in &strict_set {
-        match std::fs::symlink_metadata(anc) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || !meta.is_dir()
-                    || !is_owned_by_current_user(&meta)
-                {
-                    return None;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-
-    let mut cur = PathBuf::new();
-    let mut inside_strict = false;
-    for comp in target_norm.components() {
-        cur.push(comp.as_os_str());
-        if strict_set.contains(&cur) || cur == target_norm {
-            inside_strict = true;
-        }
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if inside_strict
-                    && (meta.file_type().is_symlink()
-                        || !meta.is_dir()
-                        || !is_owned_by_current_user(&meta))
-                {
-                    return None;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.mode(0o700);
-                    match builder.create(&cur) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => return None,
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    match std::fs::create_dir(&cur) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => return None,
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    if inside_strict {
-                        if !verify_and_chmod_dir_0700(&cur) {
-                            return None;
-                        }
-                    } else if !verify_real_dir_owned(&cur) {
-                        return None;
-                    }
-                }
-                #[cfg(not(unix))]
-                if !verify_real_dir_owned(&cur) {
-                    return None;
-                }
-                inside_strict = true;
-            }
-            Err(_) => return None,
-        }
-    }
-
-    #[cfg(unix)]
-    if !verify_and_chmod_dir_0700(&target_norm) {
-        return None;
-    }
-    #[cfg(not(unix))]
-    if !verify_real_dir_owned(&target_norm) {
-        return None;
-    }
-    std::fs::canonicalize(&target_norm)
-        .ok()
-        .filter(|p| verify_real_dir_owned(p))
 }
 
 /// Generates `byte_len` cryptographically random bytes encoded as lowercase hex.
