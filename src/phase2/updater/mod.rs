@@ -159,6 +159,20 @@ pub fn spawn_background_update_check(plugin_dir: &Path, env: &EnvMap) -> bool {
 }
 
 #[must_use]
+fn emit_cli_err(bg: bool, json: bool, msg: &str) -> u8 {
+    if !bg {
+        if json {
+            let p = serde_json::json!({ "status": "error", "error": msg, "message": msg });
+            if let Ok(s) = serde_json::to_string_pretty(&p) {
+                println!("{s}");
+            }
+        } else {
+            eprintln!("Error: {msg}");
+        }
+    }
+    u8::from(!bg)
+}
+
 pub fn run_updater_cli(args: &[String]) -> u8 {
     let mut pdir = std::env::current_exe()
         .ok()
@@ -174,38 +188,41 @@ pub fn run_updater_cli(args: &[String]) -> u8 {
             )
         })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let (mut bg, mut check, mut force, mut json, mut clear_skip, mut skip_ver) =
-        (false, false, false, false, false, None::<String>);
+    let json = args.iter().any(|a| a == "--json");
+    let bg = args.iter().any(|a| a == "--background");
+    let (mut check, mut force, mut clear_skip, mut skip_ver) =
+        (false, false, false, None::<String>);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         let (f, eq) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
-        let next = |idx: &mut usize| -> Option<String> {
-            let raw = eq.or_else(|| {
-                *idx += 1;
-                args.get(*idx).map(String::as_str)
-            })?;
+        let next = |idx: &mut usize| -> Result<String, String> {
+            let raw = eq
+                .or_else(|| {
+                    *idx += 1;
+                    args.get(*idx).map(String::as_str)
+                })
+                .ok_or_else(|| format!("Missing value for {f}"))?;
             let t = raw.trim();
-            (!t.is_empty() && !has_control_chars(t)).then(|| t.to_string())
+            if t.is_empty() || has_control_chars(t) || (eq.is_none() && t.starts_with('-')) {
+                return Err(format!("Invalid or missing value for {f}"));
+            }
+            Ok(t.to_string())
         };
         match f {
-            "--background" => bg = true,
+            "--background" | "--json" => {}
             "--check" => check = true,
             "--force" => force = true,
-            "--json" => json = true,
             "--clear-skip" => clear_skip = true,
-            "--plugin-dir" => {
-                if let Some(v) = next(&mut i) {
-                    pdir = resolve_path(&v, None);
-                }
-            }
-            "--skip-version" => skip_ver = next(&mut i),
-            _ => {
-                if !bg {
-                    eprintln!("Error: Unknown updater option: {a}");
-                }
-                return u8::from(!bg);
-            }
+            "--plugin-dir" => match next(&mut i) {
+                Ok(v) => pdir = resolve_path(&v, None),
+                Err(e) => return emit_cli_err(bg, json, &e),
+            },
+            "--skip-version" => match next(&mut i) {
+                Ok(v) => skip_ver = Some(v),
+                Err(e) => return emit_cli_err(bg, json, &e),
+            },
+            _ => return emit_cli_err(bg, json, &format!("Unknown updater option: {a}")),
         }
         i += 1;
     }
@@ -213,25 +230,29 @@ pub fn run_updater_cli(args: &[String]) -> u8 {
     if clear_skip {
         return match clear_skipped_version(&env, Some(&pdir)) {
             Ok(_) => {
-                println!("Cleared skipped agy-fast version preference.");
+                if json {
+                    println!(r#"{{"status":"ok","cleared":true}}"#);
+                } else {
+                    println!("Cleared skipped agy-fast version preference.");
+                }
                 0
             }
-            Err(e) => {
-                eprintln!("Error: {e}");
-                1
-            }
+            Err(e) => emit_cli_err(bg, json, &e),
         };
     }
     if let Some(sv) = &skip_ver {
         return match skip_update_version(sv, &env, Some(&pdir)) {
             Ok(sk) => {
-                println!("Skipped agy-fast v{}.", sk.version);
+                if json {
+                    if let Ok(s) = serde_json::to_string_pretty(&sk) {
+                        println!("{s}");
+                    }
+                } else {
+                    println!("Skipped agy-fast v{}.", sk.version);
+                }
                 0
             }
-            Err(e) => {
-                eprintln!("Error: {e}");
-                1
-            }
+            Err(e) => emit_cli_err(bg, json, &e),
         };
     }
     let res = run_plugin_update(&UpdateRunOptions {

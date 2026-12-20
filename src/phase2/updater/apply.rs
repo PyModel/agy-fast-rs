@@ -221,10 +221,14 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             &remote.git_ref,
             remote.commit_sha.as_deref(),
         );
-        let newer = remote
-            .version
-            .as_deref()
-            .is_some_and(|v| compare_semver(v, &cur) == Ordering::Greater);
+        let newer = if channel == super::types::UpdateChannel::Main {
+            remote.commit_sha.is_some() && remote.commit_sha != prev.last_applied_commit
+        } else {
+            remote
+                .version
+                .as_deref()
+                .is_some_and(|v| compare_semver(v, &cur) == Ordering::Greater)
+        };
 
         if !opts.force && !newer {
             let clear_skip = prev

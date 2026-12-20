@@ -245,8 +245,15 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
     );
     let current = read_file_nofollow_bounded_string(&rules_path, MAX_CONFIG_FILE_BYTES, false).ok();
     let (mut def_text, mut from_bak, mut bak_err) = (None, false, None);
+    let src_bak = default_source_path.and_then(|dsp| {
+        let p = dsp.parent()?;
+        (p.file_name().and_then(std::ffi::OsStr::to_str) == Some("rules"))
+            .then(|| p.parent().map(|r| r.join("scripts/.rules-default.md")))
+            .flatten()
+    });
     for cand in [
         default_source_path,
+        src_bak.as_deref(),
         Some(rules_path.as_path()),
         Some(backup_path.as_path()),
     ]
@@ -429,6 +436,39 @@ pub fn inspect_swarm_rules_status() -> Value {
     out
 }
 
+fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
+    let (Some(si), Some(ei)) = (
+        raw.find(SWARM_RULES_EXCLUDE_START),
+        raw.find(SWARM_RULES_EXCLUDE_END),
+    ) else {
+        return (false, raw.to_string());
+    };
+    if ei <= si {
+        return (false, raw.to_string());
+    }
+    let body_start = si + SWARM_RULES_EXCLUDE_START.len();
+    let kept: Vec<&str> = raw[body_start..ei]
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && t != item
+        })
+        .collect();
+    if kept.is_empty() {
+        let r = strip_marked_block(raw, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+        return (r.removed, r.content);
+    }
+    let updated = format!(
+        "{}{}\n{}\n{}{}",
+        &raw[..si],
+        SWARM_RULES_EXCLUDE_START,
+        kept.join("\n"),
+        SWARM_RULES_EXCLUDE_END,
+        &raw[ei + SWARM_RULES_EXCLUDE_END.len()..]
+    );
+    (updated != raw, updated)
+}
+
 pub fn cleanup_tracked_swarm_rules_from_cache() -> SwarmCleanupSummary {
     let mut s = SwarmCleanupSummary::default();
     let Some(paths) = config::resolve_spill_cache_paths() else {
@@ -486,9 +526,18 @@ pub fn cleanup_tracked_swarm_rules_from_cache() -> SwarmCleanupSummary {
                 && is_reg(ep)
                 && let Ok(ex) = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
             {
-                let res =
-                    strip_marked_block(&ex, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
-                if res.removed && write_file_atomically(ep, &res.content, None).is_ok() {
+                let item = entry
+                    .get("excludeEntry")
+                    .and_then(Value::as_str)
+                    .map_or("", str::trim);
+                let (changed, next) = if item.is_empty() {
+                    let r =
+                        strip_marked_block(&ex, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+                    (r.removed, r.content)
+                } else {
+                    strip_exclude_entry(&ex, item)
+                };
+                if changed && write_file_atomically(ep, &next, None).is_ok() {
                     s.cleaned_excludes += 1;
                 }
             }

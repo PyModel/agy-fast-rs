@@ -1,7 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Windows PowerShell bootstrap installer for agy-fast-rs.
-  Verifies SHA-256 on release archives and delegates plugin registration to `agy-fast-mcp.exe install`.
+  Windows PowerShell bootstrap installer for agy-fast-rs (SHA-256 verified -> `agy-fast-mcp.exe install`).
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +14,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 function Write-Info([string]$Message) { if (-not $Quiet) { Write-Host $Message } }
-
 function Verify-Sha256([string]$FilePath, [string]$ChecksumPath) {
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { throw "Archive not found: $FilePath" }
     if (-not (Test-Path -LiteralPath $ChecksumPath -PathType Leaf)) { throw "Checksum file not found: $ChecksumPath" }
@@ -25,16 +23,12 @@ function Verify-Sha256([string]$FilePath, [string]$ChecksumPath) {
     if ($actual -ne $expected) { throw "SHA-256 mismatch for $FilePath (expected $expected, got $actual)" }
     Write-Info ("Verified SHA-256 checksum: " + $actual.Substring(0, 16) + "...")
 }
-
 function Download-ReleaseFile([string]$Uri, [string]$OutFile) {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
-        try {
-            Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -Headers @{ "User-Agent" = "agy-fast-installer" }
-            return 200
-        } catch {
-            $code = 0
-            try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
+        try { Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -Headers @{ "User-Agent" = "agy-fast-installer" }; return 200 }
+        catch {
+            $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
             if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
             if ($code -eq 404) { return 404 }
             if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
@@ -44,12 +38,8 @@ function Download-ReleaseFile([string]$Uri, [string]$OutFile) {
     }
     return 0
 }
-
 function Find-LatestTagWithAssets([string]$RepoName, [string]$ArchiveName, [string]$ChecksumName) {
-    try {
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=10" -UseBasicParsing `
-            -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "agy-fast-installer" }
-    } catch { return "" }
+    try { $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases?per_page=10" -UseBasicParsing -Headers @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "agy-fast-installer" } } catch { return "" }
     foreach ($rel in @($releases)) {
         if (-not $rel -or ($rel.PSObject.Properties['draft'] -and [bool]$rel.draft) -or ($rel.PSObject.Properties['prerelease'] -and [bool]$rel.prerelease)) { continue }
         $names = if ($rel.PSObject.Properties['assets'] -and $rel.assets) { @($rel.assets | ForEach-Object { $_.name }) } else { @() }
@@ -57,7 +47,6 @@ function Find-LatestTagWithAssets([string]$RepoName, [string]$ArchiveName, [stri
     }
     return ""
 }
-
 function Get-WindowsTargetTriple {
     $arch = ""
     try { $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
@@ -65,42 +54,31 @@ function Get-WindowsTargetTriple {
     if ($arch -match '^(?i)arm64$') { return "aarch64-pc-windows-msvc" }
     return "x86_64-pc-windows-msvc"
 }
-
 function Resolve-ShimDir([string]$InputDir) {
     $t = if ($InputDir) { $InputDir.Trim() } else { "" }
     if ($t) {
-        if ($t -eq "~") { $t = $env:USERPROFILE }
-        elseif ($t.StartsWith("~/") -or $t.StartsWith("~\")) { $t = Join-Path $env:USERPROFILE $t.Substring(2) }
+        if ($t -eq "~") { $t = $env:USERPROFILE } elseif ($t.StartsWith("~/") -or $t.StartsWith("~\")) { $t = Join-Path $env:USERPROFILE $t.Substring(2) }
         return [System.IO.Path]::GetFullPath($t)
     }
     if ($env:LOCALAPPDATA) { return [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs\agy-fast\bin")) }
     return [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE ".local\bin"))
 }
-
 $geminiHome = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $env:USERPROFILE ".gemini" }
 $pathMarkerFile = Join-Path $geminiHome "cache\agy-fast\windows-added-path.txt"
 $resolvedBinShimDir = if ($BinShimDir) { Resolve-ShimDir $BinShimDir } else { "" }
-
 $forwardArgs = New-Object System.Collections.Generic.List[string]
-if ($Project) { $forwardArgs.Add("--project"); $forwardArgs.Add($Project) }
-if ($Target) { $forwardArgs.Add("--target"); $forwardArgs.Add($Target) }
-if ($ToolLoading) { $forwardArgs.Add("--tool-loading"); $forwardArgs.Add($ToolLoading) }
-if ($ToolProfile) { $forwardArgs.Add("--profile"); $forwardArgs.Add($ToolProfile) }
-if ($RulesProfile) { $forwardArgs.Add("--rules-profile"); $forwardArgs.Add($RulesProfile) }
-if ($resolvedBinShimDir) { $forwardArgs.Add("--bin-shim-dir"); $forwardArgs.Add($resolvedBinShimDir) }
-if ($NoEnable) { $forwardArgs.Add("--no-enable") }
-if ($NoAcp) { $forwardArgs.Add("--no-acp") }
-if ($DryRun) { $forwardArgs.Add("--dry-run") }
-if ($Force) { $forwardArgs.Add("--force") }
-if ($Quiet) { $forwardArgs.Add("--quiet") }
-
+foreach ($kv in @(@("--project",$Project),@("--target",$Target),@("--tool-loading",$ToolLoading),@("--profile",$ToolProfile),@("--rules-profile",$RulesProfile),@("--bin-shim-dir",$resolvedBinShimDir))) {
+    if ($kv[1]) { $forwardArgs.Add($kv[0]); $forwardArgs.Add($kv[1]) }
+}
+foreach ($sw in @(@("--no-enable",$NoEnable),@("--no-acp",$NoAcp),@("--dry-run",$DryRun),@("--force",$Force),@("--quiet",$Quiet))) {
+    if ($sw[1]) { $forwardArgs.Add($sw[0]) }
+}
 if ($Uninstall) {
     $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
     $cmd = Get-Command agy-fast-mcp.exe -ErrorAction SilentlyContinue
     $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } else { "" }
     if (-not $exe) { throw "agy-fast-mcp.exe not found; remove $geminiHome\config\plugins\agy-fast manually if present." }
-    & $exe uninstall --bin-shim @forwardArgs
-    $exitCode = $LASTEXITCODE
+    & $exe uninstall --bin-shim @forwardArgs; $exitCode = $LASTEXITCODE
     if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
         $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()
         if ($trackedDir -and $trackedDir.TrimEnd('\').Equals((Resolve-ShimDir $BinShimDir).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -115,7 +93,6 @@ if ($Uninstall) {
     }
     exit $exitCode
 }
-
 $workDir = $null; $useEmbeddedBundle = $false; $pushedRunCwd = $false
 $hadPrevSource = Test-Path env:AGY_FAST_PLUGIN_SOURCE; $prevSource = if ($hadPrevSource) { $env:AGY_FAST_PLUGIN_SOURCE } else { $null }
 $hadPrevRoot = Test-Path env:PLUGIN_ROOT; $prevRoot = if ($hadPrevRoot) { $env:PLUGIN_ROOT } else { $null }
@@ -129,8 +106,7 @@ try {
         if (-not $Checksum) { throw "-Archive requires -Checksum for fail-closed SHA-256 verification." }
         Verify-Sha256 $Archive $Checksum
         $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-fast-install-" + [System.Guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-        Expand-Archive -LiteralPath $Archive -DestinationPath $workDir -Force
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null; Expand-Archive -LiteralPath $Archive -DestinationPath $workDir -Force
         $found = Get-ChildItem -Path $workDir -Filter "agy-fast-mcp.exe" -Recurse -File | Select-Object -First 1
         if (-not $found) { throw "Archive did not contain agy-fast-mcp.exe" }
         $resolvedBin = $found.FullName; $useEmbeddedBundle = $true
@@ -139,17 +115,11 @@ try {
         if ($Version -eq "latest") { $baseUrl = "https://github.com/$Repo/releases/latest/download" }
         else { $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }; $baseUrl = "https://github.com/$Repo/releases/download/$tag" }
         $archiveUrl = "$baseUrl/$archiveName"; $checksumUrl = "$baseUrl/$checksumName"
-        if ($DryRun) {
-            Write-Info "[dry-run] Would download $archiveUrl"
-            Write-Info "[dry-run] Would verify SHA-256 against $checksumUrl"
-            Write-Info ("[dry-run] Would run: agy-fast-mcp.exe install --bin-shim " + ($forwardArgs -join " "))
-            exit 0
-        }
+        if ($DryRun) { Write-Info "[dry-run] Would download $archiveUrl"; Write-Info "[dry-run] Would verify SHA-256 against $checksumUrl"; Write-Info ("[dry-run] Would run: agy-fast-mcp.exe install --bin-shim " + ($forwardArgs -join " ")); exit 0 }
         $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-fast-install-" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $workDir -Force | Out-Null
         $archivePath = Join-Path $workDir $archiveName; $checksumPath = Join-Path $workDir $checksumName
-        Write-Info "Downloading $archiveName ($Version) from $Repo..."
-        $httpCode = Download-ReleaseFile $archiveUrl $archivePath
+        Write-Info "Downloading $archiveName ($Version) from $Repo..."; $httpCode = Download-ReleaseFile $archiveUrl $archivePath
         if ($httpCode -eq 404 -and $triple -eq "aarch64-pc-windows-msvc") {
             Write-Info "Windows ARM64 archive not published for $Version; falling back to x86_64-pc-windows-msvc..."
             $triple = "x86_64-pc-windows-msvc"; $archiveName = "agy-fast-rs-$triple.zip"; $checksumName = "$archiveName.sha256"
@@ -161,22 +131,17 @@ try {
             $fallbackTag = Find-LatestTagWithAssets $Repo $archiveName $checksumName
             if ($fallbackTag) {
                 Write-Info "Latest release is missing $archiveName; falling back to $fallbackTag..."
-                $baseUrl = "https://github.com/$Repo/releases/download/$fallbackTag"
-                $archiveUrl = "$baseUrl/$archiveName"; $checksumUrl = "$baseUrl/$checksumName"
+                $baseUrl = "https://github.com/$Repo/releases/download/$fallbackTag"; $archiveUrl = "$baseUrl/$archiveName"; $checksumUrl = "$baseUrl/$checksumName"
                 $httpCode = Download-ReleaseFile $archiveUrl $archivePath
             }
         }
         if ($httpCode -lt 200 -or $httpCode -ge 300) {
-            if ($httpCode -eq 404) {
-                $hint = if ($Version -eq "latest") { "https://github.com/$Repo/releases" } else { "https://github.com/$Repo/releases/tag/$tag" }
-                throw "Release asset not found (HTTP 404): $archiveUrl — check $hint"
-            }
+            if ($httpCode -eq 404) { $hint = if ($Version -eq "latest") { "https://github.com/$Repo/releases" } else { "https://github.com/$Repo/releases/tag/$tag" }; throw "Release asset not found (HTTP 404): $archiveUrl — check $hint" }
             throw "Failed to download $archiveUrl (HTTP $httpCode)"
         }
         $checksumCode = Download-ReleaseFile $checksumUrl $checksumPath
         if ($checksumCode -lt 200 -or $checksumCode -ge 300) { throw "Failed to download SHA-256 checksum $checksumUrl (HTTP $checksumCode)" }
-        Verify-Sha256 $archivePath $checksumPath
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $workDir -Force
+        Verify-Sha256 $archivePath $checksumPath; Expand-Archive -LiteralPath $archivePath -DestinationPath $workDir -Force
         $found = Get-ChildItem -Path $workDir -Filter "agy-fast-mcp.exe" -Recurse -File | Select-Object -First 1
         if (-not $found) { throw "Downloaded archive did not contain agy-fast-mcp.exe" }
         $resolvedBin = $found.FullName; $useEmbeddedBundle = $true
@@ -186,12 +151,10 @@ try {
         $env:AGY_FAST_PLUGIN_SOURCE = "embedded"
         Remove-Item env:PLUGIN_ROOT -ErrorAction SilentlyContinue; Remove-Item env:AGY_PLUGIN_ROOT -ErrorAction SilentlyContinue
         if (-not $Project -and -not $Target -and -not $BinShimDir -and $workDir) {
-            $runCwd = Join-Path $workDir "run-cwd"; New-Item -ItemType Directory -Path $runCwd -Force | Out-Null
-            Push-Location -LiteralPath $runCwd; $pushedRunCwd = $true
+            $runCwd = Join-Path $workDir "run-cwd"; New-Item -ItemType Directory -Path $runCwd -Force | Out-Null; Push-Location -LiteralPath $runCwd; $pushedRunCwd = $true
         }
     }
-    & $resolvedBin install --bin-shim @forwardArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $resolvedBin install --bin-shim @forwardArgs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     if ($AddToPath -and -not $DryRun) {
         $shimDir = if ($resolvedBinShimDir) { $resolvedBinShimDir } else { Resolve-ShimDir "" }
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

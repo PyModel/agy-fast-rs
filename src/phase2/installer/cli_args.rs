@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{INSTALLER_VERSION, KNOWN_COMMANDS, PLUGIN_NAME, config, rules, tool_profile_tools};
+use super::{INSTALLER_VERSION, KNOWN_COMMANDS, PLUGIN_NAME, config, tool_profile_tools};
 use crate::utils::fs_utils::resolve_path;
 
 /// Parsed command-line options for the installer CLI.
@@ -224,20 +224,7 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
                 debug_assert!(tool_profile_tools(&opts.tool_profile).is_some());
             }
             "--rules-profile" => {
-                let val = take_val(
-                    args,
-                    &mut i,
-                    flag,
-                    eq,
-                    "Invalid value after --rules-profile (expected: default | compact)",
-                )?;
-                opts.rules_profile = rules::parse_rules_profile_value(&val)
-                    .ok_or_else(|| {
-                        format!(
-                            "Invalid value after --rules-profile '{val}' (expected: default | compact)"
-                        )
-                    })?
-                    .into();
+                opts.rules_profile = take_enum(args, &mut i, flag, eq, &["default", "compact"])?;
             }
             "--spill" => {
                 opts.spill = Some(take_bool(
@@ -374,7 +361,7 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
     let checks: &[(bool, &str)] = &[
         (
             opts.is_project && opts.is_custom_target,
-            "Cannot combine --project with --target or --dir; specify one or the other.",
+            "Cannot combine --project with --target or --dir.",
         ),
         (
             cmd == "update" && opts.prompt_update && opts.check_only,
@@ -392,7 +379,7 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
         ),
         (
             opts.reset && cmd != "config",
-            "--reset is only supported with the 'config' command.",
+            "--reset is only supported with 'config'.",
         ),
         (
             !opts.tool_loading.is_empty() && !is_cfg,
@@ -412,11 +399,11 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
                     || !opts.tool_loading.is_empty()
                     || !opts.tool_profile.is_empty()
                     || !opts.rules_profile.is_empty()),
-            "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --spill, --swarm-rules, --telemetry).",
+            "--reset cannot be combined with config modification flags.",
         ),
         (
             opts.skip_enable && !matches!(cmd, "install" | "uninstall"),
-            "--no-enable is only supported with the 'install' or 'uninstall' commands.",
+            "--no-enable is only supported with 'install' or 'uninstall'.",
         ),
         (
             opts.skip_acp
@@ -428,11 +415,11 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
         ),
         (
             opts.json && !matches!(cmd, "doctor" | "status" | "config"),
-            "--json is only supported with the 'doctor', 'status', or 'config' commands.",
+            "--json is only supported with 'doctor', 'status', or 'config'.",
         ),
         (
             opts.tune && !matches!(cmd, "doctor" | "status"),
-            "--tune is only supported with the 'doctor' or 'status' commands.",
+            "--tune is only supported with 'doctor' or 'status'.",
         ),
         (
             (opts.bin_shim || !opts.bin_shim_dir.is_empty())
@@ -440,7 +427,7 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
                     cmd,
                     "install" | "update" | "status" | "doctor" | "uninstall"
                 ),
-            "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
+            "--bin-shim/--bin-shim-dir only support install, update, status, doctor, uninstall.",
         ),
     ];
     for &(bad, msg) in checks {

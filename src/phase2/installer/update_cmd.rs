@@ -80,9 +80,6 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     if !opts.skip_version.is_empty() {
         return run_skip(&opts.skip_version);
     }
-    if !opts.check_only {
-        let _ = config::persist_config_patch_from_opts(opts, true)?;
-    }
 
     let ch = (!opts.channel.is_empty())
         .then(|| UpdateChannel::from_str_opt(&opts.channel))
@@ -157,6 +154,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let res = prefetched.unwrap_or_else(|| updater::run_plugin_update(&make(opts.check_only)));
+    if !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status) {
+        let _ = config::persist_config_patch_from_opts(opts, true)?;
+    }
     let prefs =
         config::resolve_install_prefs(&opts.tool_loading, &opts.tool_profile, &opts.rules_profile);
     let reapply = !opts.tool_loading.is_empty()

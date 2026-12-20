@@ -41,7 +41,28 @@ pub fn detect_tag_hijack(
     obs_sha: Option<&str>,
     obs_tag_sha: Option<&str>,
 ) -> Option<String> {
-    let norm_obs = normalize_commit_sha(obs_sha)?;
+    let Some(norm_obs) = normalize_commit_sha(obs_sha) else {
+        if let Some((a, b, c)) = parse_semver(tag) {
+            let t = tag.trim();
+            let ver = format!("{a}.{b}.{c}");
+            let known = prev_state
+                .known_tag_commits
+                .as_ref()
+                .and_then(|m| normalize_commit_sha(m.get(t).map(String::as_str)))
+                .is_some()
+                || (prev_state.latest_ref.as_deref() == Some(t)
+                    && prev_state.last_applied_version.as_deref() == Some(ver.as_str())
+                    && normalize_commit_sha(prev_state.last_applied_commit.as_deref()).is_some())
+                || (prev_state.available_ref.as_deref() == Some(t)
+                    && normalize_commit_sha(prev_state.available_commit.as_deref()).is_some());
+            if known {
+                return Some(format!(
+                    "Security check failed: could not verify commit SHA for previously observed release tag '{t}'. Refusing update."
+                ));
+            }
+        }
+        return None;
+    };
     let (a, b, c) = parse_semver(tag)?;
     let (t, ver) = (tag.trim(), format!("{a}.{b}.{c}"));
     if let Some(rec) = prev_state
@@ -70,7 +91,9 @@ pub(crate) fn merge_known_tag_commits(
     tag: &str,
     commit_sha: Option<&str>,
 ) -> Option<BTreeMap<String, String>> {
-    let norm_sha = normalize_commit_sha(commit_sha)?;
+    let Some(norm_sha) = normalize_commit_sha(commit_sha) else {
+        return existing.cloned();
+    };
     if parse_semver(tag).is_none() {
         return existing.cloned();
     }

@@ -876,3 +876,91 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
     assert!(calls.contains("plugin uninstall agy-fast"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> TestResult {
+    use agy_fast::phase2::installer::config::copied_plugin_skip_reason;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    // Missing directory returns Some("missing"), never None.
+    assert_eq!(
+        copied_plugin_skip_reason(&tmp.path().join("absent-plugin")),
+        Some("missing")
+    );
+
+    // Untrusted workspace-local PATH executable must NOT be executed during doctor.
+    let home = tmp.path().join("home");
+    let gemini = home.join(".gemini");
+    let ws = tmp.path().join("workspace");
+    let ws_bin = ws.join("tools");
+    let canary = tmp.path().join("canary-ran");
+    let mock_bin = tmp.path().join("mock-bin");
+    let mock_log = tmp.path().join("agy-no-enable.log");
+    for d in [&home, &ws_bin, &mock_bin] {
+        fs::create_dir_all(d)?;
+    }
+    for name in ["agy-fast-mcp", "agy-fast"] {
+        let p = ws_bin.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\necho agy-fast\n",
+                canary.display()
+            ),
+        )?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    let mock_agy = mock_bin.join("agy");
+    fs::write(
+        &mock_agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in --version) echo '1.6.1';; esac\nexit 0\n",
+            mock_log.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let path_env = format!("{}:{}:/usr/bin:/bin", mock_bin.display(), ws_bin.display());
+
+    // Global install --no-enable must stay on filesystem path and never call `agy plugin install`.
+    let inst = Command::new(BIN)
+        .args(["install", "--no-enable", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+        .output()?;
+    assert!(
+        inst.status.success(),
+        "install --no-enable failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let agy_log = fs::read_to_string(&mock_log).unwrap_or_default();
+    assert!(
+        !agy_log.contains("plugin install"),
+        "--no-enable must not delegate to agy plugin install, log:\n{agy_log}"
+    );
+
+    // Doctor must refuse to probe workspace-local PATH binaries.
+    let doc = Command::new(BIN)
+        .args(["doctor", "--json", "--no-acp"])
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("GEMINI_HOME", &gemini)
+        .env("PATH", &path_env)
+        .output()?;
+    assert!(doc.status.success());
+    assert!(
+        !canary.exists(),
+        "doctor executed untrusted workspace PATH binary!"
+    );
+    let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
+    let shims = doc_json["binShims"].as_array().ok_or("binShims array")?;
+    assert!(
+        shims.iter().all(|s| s["status"] == "unmanaged"),
+        "untrusted workspace PATH binary must be unmanaged: {shims:?}"
+    );
+    Ok(())
+}

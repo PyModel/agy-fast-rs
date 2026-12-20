@@ -226,8 +226,12 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     let skipped = skip_update_version("v0.5.0", &env, None)?;
     assert_eq!(skipped.version, "0.5.0");
 
-    // Mock HTTP: GitHub Releases API latest version discovery succeeds offline.
+    // Mock HTTP: GitHub Releases API latest version discovery resolves tag commit SHA.
     let api_url = "https://api.github.com/repos/example/agy-fast/releases/latest";
+    let ref_url = "https://api.github.com/repos/example/agy-fast/git/ref/tags/v0.4.0";
+    let main_url = "https://api.github.com/repos/example/agy-fast/commits/main";
+    let tag_sha = "3333333333333333333333333333333333333333";
+    let main_sha = "4444444444444444444444444444444444444444";
     let mut responses = BTreeMap::new();
     responses.insert(
         api_url.to_owned(),
@@ -240,6 +244,20 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
             .to_string(),
         },
     );
+    responses.insert(
+        ref_url.to_owned(),
+        HttpResponse {
+            status: 200,
+            body: json!({ "object": { "type": "commit", "sha": tag_sha } }).to_string(),
+        },
+    );
+    responses.insert(
+        main_url.to_owned(),
+        HttpResponse {
+            status: 200,
+            body: json!({ "sha": main_sha, "html_url": "https://github.com/example/agy-fast/commit/4444" }).to_string(),
+        },
+    );
     let client = MockHttp { responses };
     let remote = fetch_latest_remote_version(
         "https://github.com/example/agy-fast",
@@ -250,6 +268,52 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
     )?;
     assert_eq!(remote.git_ref, "v0.4.0");
     assert_eq!(remote.version.as_deref(), Some("0.4.0"));
+    assert_eq!(remote.commit_sha.as_deref(), Some(tag_sha));
+    assert!(detect_tag_hijack(&prev, "v0.4.0", None, None).is_some());
+
+    let main_remote = fetch_latest_remote_version(
+        "https://github.com/example/agy-fast",
+        UpdateChannel::Main,
+        5000,
+        &env,
+        Some(&client),
+    )?;
+    assert_eq!(main_remote.git_ref, "main");
+    assert_eq!(main_remote.commit_sha.as_deref(), Some(main_sha));
+
+    // Per-field config parsing preserves valid preferences when one field is malformed.
+    let cfg_path = tmp.path().join(".gemini/cache/agy-fast/config.json");
+    if let Some(p) = cfg_path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    fs::write(
+        &cfg_path,
+        r#"{"autoUpdate":false,"toolProfile":"readonly","checkIntervalHours":"bad"}"#,
+    )?;
+    let parsed_cfg = agy_fast::phase2::updater::read_updater_config(&env);
+    assert_eq!(parsed_cfg.auto_update, Some(Value::Bool(false)));
+    assert_eq!(parsed_cfg.tool_profile.as_deref(), Some("readonly"));
+    assert_eq!(parsed_cfg.check_interval_hours, None);
+
+    // Updater CLI rejects missing --skip-version with JSON error and preserves JSON on --clear-skip.
+    let bad_skip = run_bin(
+        &["updater", "--json", "--skip-version"],
+        tmp.path(),
+        tmp.path(),
+        None,
+    )?;
+    assert!(!bad_skip.status.success());
+    let bad_json: Value = serde_json::from_slice(&bad_skip.stdout)?;
+    assert_eq!(bad_json["status"], "error");
+    let clear_ok = run_bin(
+        &["updater", "--json", "--clear-skip"],
+        tmp.path(),
+        tmp.path(),
+        None,
+    )?;
+    assert!(clear_ok.status.success());
+    let clear_json: Value = serde_json::from_slice(&clear_ok.stdout)?;
+    assert_eq!(clear_json["cleared"], Value::Bool(true));
     Ok(())
 }
 

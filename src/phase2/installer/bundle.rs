@@ -179,14 +179,8 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
 }
 
 fn resolve_native_binary_source(src: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(p) = src {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        let staged = native_binary_path(p);
-        if staged.is_file() {
-            return Ok(staged);
-        }
+    if let Some(p) = src.filter(|p| p.is_file()) {
+        return Ok(p.to_path_buf());
     }
     if let Ok(exe) = std::env::current_exe()
         && let Ok(real) = fs::canonicalize(&exe)
@@ -195,9 +189,13 @@ fn resolve_native_binary_source(src: Option<&Path>) -> Result<PathBuf, String> {
         return Ok(real);
     }
     if let Some(root) = src {
-        let rel = root.join("target/release").join(NATIVE_BIN_NAME);
-        if rel.is_file() {
-            return Ok(rel);
+        for cand in [
+            native_binary_path(root),
+            root.join("target/release").join(NATIVE_BIN_NAME),
+        ] {
+            if cand.is_file() {
+                return Ok(cand);
+            }
         }
         return Err(format!(
             "Cannot locate native {NATIVE_BIN_NAME} binary in {}.",
@@ -419,29 +417,55 @@ pub(crate) fn sync_staged_dir_in_place_atomically(
         Ok(())
     })();
     if let Err(primary) = sync_res {
+        let mut rb_errs = Vec::new();
         for op in ops.into_iter().rev() {
             match op {
                 BackupOp::Remove(d) => {
-                    let _ = fs::remove_file(d);
+                    if let Err(e) = fs::remove_file(&d)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        rb_errs.push(format!("remove {}: {e}", d.display()));
+                    }
                 }
                 BackupOp::RestoreFile(d, b) => {
-                    let _ = fs::copy(&b, &d);
+                    if let Err(e) = fs::copy(&b, &d) {
+                        rb_errs.push(format!("restore {}: {e}", d.display()));
+                    }
                 }
                 BackupOp::RestoreLink(d, t) => {
-                    let _ = fs::remove_file(&d);
+                    if let Err(e) = fs::remove_file(&d)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        rb_errs.push(format!("remove {}: {e}", d.display()));
+                    }
                     #[cfg(unix)]
-                    let _ = std::os::unix::fs::symlink(t, d);
+                    if let Err(e) = std::os::unix::fs::symlink(&t, &d) {
+                        rb_errs.push(format!("restore link {}: {e}", d.display()));
+                    }
                     #[cfg(not(unix))]
                     let _ = t;
                 }
             }
         }
         if bin_created {
-            let _ = fs::remove_file(&dst_bin);
+            if let Err(e) = fs::remove_file(&dst_bin)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                rb_errs.push(format!("remove {}: {e}", dst_bin.display()));
+            }
         } else if let Some(b) = bin_bak {
             #[cfg(windows)]
             let _ = fs::remove_file(&dst_bin);
-            let _ = fs::rename(b, &dst_bin);
+            if let Err(e) = fs::rename(&b, &dst_bin) {
+                rb_errs.push(format!("restore {}: {e}", dst_bin.display()));
+            }
+        }
+        if !rb_errs.is_empty() {
+            return Err(io::Error::other(format!(
+                "{primary}; rollback incomplete ({}); backups preserved in {}",
+                rb_errs.join("; "),
+                bak_root.display()
+            )));
         }
         return Err(primary);
     }

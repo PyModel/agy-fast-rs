@@ -179,7 +179,7 @@ fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> boo
         && restored.iter().all(|n| dst.join("rules").join(n).is_file())
 }
 
-fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool), String> {
+fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option<String>), String> {
     let parent = parent_or_dot(req.dst);
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
@@ -220,11 +220,17 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool), Strin
         let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(mode));
     }
 
-    if req.prefer_agy
-        && agy_cli::install_plugin_via_agy(stage.path()).is_ok()
-        && verify_agy_materialized(stage.path(), req.dst, &restored)
-    {
-        return Ok((restored, false, true));
+    let mut agy_fallback = None;
+    if req.prefer_agy {
+        match agy_cli::install_plugin_via_agy(stage.path()) {
+            Ok(()) if verify_agy_materialized(stage.path(), req.dst, &restored) => {
+                return Ok((restored, false, true, None));
+            }
+            Ok(()) => {
+                agy_fallback = Some("post-install verification failed".to_string());
+            }
+            Err(e) => agy_fallback = Some(e),
+        }
     }
 
     let backup = backup_path_for(req.dst);
@@ -236,18 +242,23 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool), Strin
                 .is_some_and(|st| st.is_dir() && !st.file_type().is_symlink())
             && is_locked_err(&err)
         {
-            bundle::collect_staged_sync_rel_paths(stage.path())
-                .and_then(|rels| {
-                    let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
-                    bundle::sync_staged_dir_in_place_atomically(
-                        stage.path(),
-                        req.dst,
-                        Some(stage.path()),
-                        &refs,
-                    )
-                })
-                .map_err(|e| map_fs_err("sync files to", req.dst, &e))?;
-            return Ok((restored, true, false));
+            let res = bundle::collect_staged_sync_rel_paths(stage.path()).and_then(|rels| {
+                let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+                bundle::sync_staged_dir_in_place_atomically(
+                    stage.path(),
+                    req.dst,
+                    Some(&native_binary_path(stage.path())),
+                    &refs,
+                )
+            });
+            if let Err(e) = res {
+                let msg = e.to_string();
+                if msg.contains("rollback incomplete") {
+                    let _ = stage.keep();
+                }
+                return Err(map_fs_err("sync files to", req.dst, &e));
+            }
+            return Ok((restored, true, false, agy_fallback));
         }
         return Err(map_fs_err("back up existing", req.dst, &err));
     }
@@ -275,7 +286,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool), Strin
             backup.display()
         );
     }
-    Ok((restored, false, false))
+    Ok((restored, false, false, agy_fallback))
 }
 
 fn sync_isolated(
@@ -430,22 +441,29 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     } else {
         assert_removable_target(&dst)?;
         let (preserved, skipped) = rules::snapshot_local_rule_files(&dst);
-        let (restored, in_place, via_agy) = stage_and_swap(&StageReq {
+        let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
             source: &source,
             dst: &dst,
             prefs: &prefs,
             preserved: &preserved,
             in_place_fallback: true,
-            prefer_agy: is_global && agy_probe.available,
+            prefer_agy: is_global && !opts.skip_enable && agy_probe.available,
             quiet: opts.quiet,
         })?;
         if !opts.quiet {
             let via = if via_agy {
                 " (via agy plugin install)"
+            } else if agy_fallback.is_some() {
+                " (filesystem fallback)"
             } else {
                 ""
             };
             println!("Installed agy-fast to {}{via}", dst.display());
+            if let Some(reason) = agy_fallback {
+                eprintln!(
+                    "Warning: native 'agy plugin install' registration did not complete ({reason}); installed via filesystem fallback. Run 'agy plugin list' to verify registration."
+                );
+            }
             if in_place {
                 println!(
                     "Note: {} was locked; updated files atomically in-place. Reload your host window.",
@@ -564,7 +582,13 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     };
     let check_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty() || is_global;
     let has_owned = check_shims && shims::has_owned_bin_shims(&dst, &opts.bin_shim_dir);
-    if dst_stat.is_none() && existing_iso.is_empty() && !has_owned {
+    let agy_avail = is_global && !opts.skip_enable && agy_cli::probe_agy_cli().available;
+    let agy_registered = agy_avail
+        && agy_cli::query_agy_plugin_status(PLUGIN_NAME)
+            .ok()
+            .flatten()
+            .is_some();
+    if dst_stat.is_none() && existing_iso.is_empty() && !has_owned && !agy_registered {
         if !opts.quiet {
             println!("Nothing to remove ({} does not exist).", dst.display());
         }
@@ -624,19 +648,24 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     }
-    if dst_stat.is_some() {
+    if dst_stat.is_some() || agy_registered {
         let mut via_agy = false;
-        if is_global && !opts.skip_enable && agy_cli::probe_agy_cli().available {
+        if agy_avail {
             if agy_cli::uninstall_plugin_via_agy(PLUGIN_NAME) && lstat_safe(&dst).is_none() {
                 via_agy = true;
             } else {
                 let _ = agy_cli::disable_plugin_via_agy(PLUGIN_NAME);
+                if agy_registered && !opts.quiet {
+                    eprintln!(
+                        "Warning: 'agy plugin uninstall {PLUGIN_NAME}' did not confirm registry removal; rerun 'agy-fast uninstall' after agy recovers."
+                    );
+                }
             }
         }
-        if !via_agy {
+        if !via_agy && dst_stat.is_some() {
             remove_target_path(&dst, opts.quiet).map_err(|e| map_fs_err("remove", &dst, &e))?;
         }
-        if !opts.quiet {
+        if !opts.quiet && (dst_stat.is_some() || via_agy) {
             let via = if via_agy {
                 " (via agy plugin uninstall)"
             } else {

@@ -21,7 +21,7 @@
 | `update` | Check for newer releases and apply verified native binary updates in place | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
 | `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims + external `PATH` detection, `workspaceShadow`, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
 | `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
-| `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--tools <list>`, `--profile <preset>`, `--target <dir>` |
+| `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--profile <preset>`, `--target <dir>` |
 | `uninstall` | Uninstall via `agy plugin uninstall agy-fast` (with fallback), remove managed shims, and clean tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
 
 ## MCP Tools

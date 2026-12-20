@@ -358,15 +358,16 @@ pub(crate) fn apply_native_release_update(
     }
     bundle::sync_staged_dir_in_place_atomically(&stage, ctx.plugin_dir, Some(&staged_bin), &rels)
         .map_err(|err| format!("Failed while updating live plugin dir: {err}"))?;
+    let mut post_warn = String::new();
     if !stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
         let old_backup = ctx.plugin_dir.join(RULES_DEFAULT_BACKUP_REL);
         if let Err(err) = fs::remove_file(&old_backup)
             && err.kind() != io::ErrorKind::NotFound
         {
-            return Err(format!(
-                "Failed to remove stale backup {}: {err}",
+            post_warn = format!(
+                " (warning: failed to remove stale backup {}: {err})",
                 old_backup.display()
-            ));
+            );
         }
     }
 
@@ -391,9 +392,9 @@ pub(crate) fn apply_native_release_update(
         ctx.env,
         Some(ctx.plugin_dir),
     ) {
-        Ok(_) => String::new(),
+        Ok(_) => post_warn,
         Err(err) => format!(
-            " (warning: failed to persist update receipt: {err}; reload Desktop/IDE manually if MCP was running)"
+            "{post_warn} (warning: failed to persist update receipt: {err}; reload Desktop/IDE manually if MCP was running)"
         ),
     };
     let mut outcome = UpdateRunResult::from_remote(

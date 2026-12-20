@@ -91,7 +91,43 @@ pub fn is_dir_on_path(dir: &Path) -> bool {
     })
 }
 
+fn is_trusted_external_bin_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(real) = fs::canonicalize(path) else {
+        return false;
+    };
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(cwd_real) = fs::canonicalize(cwd)
+        && real.starts_with(&cwd_real)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(&real) else {
+            return false;
+        };
+        let uid = rustix::process::getuid().as_raw();
+        let ok_m = |m: &fs::Metadata| (m.uid() == uid || m.uid() == 0) && (m.mode() & 0o002 == 0);
+        if !meta.is_file() || !ok_m(&meta) {
+            return false;
+        }
+        if let Some(p) = real.parent()
+            && !fs::metadata(p).is_ok_and(|pm| pm.is_dir() && ok_m(&pm))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_agy_fast_executable(path: &Path) -> bool {
+    if !is_trusted_external_bin_path(path) {
+        return false;
+    }
     let mut cmd = Command::new(path);
     cmd.arg("--help");
     agy_cli::spawn_and_capture(
@@ -371,20 +407,47 @@ pub fn inspect_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(windows)]
+const LEGACY_PS1_MARKER: &str = "# agy-fast-managed-shim";
+
+#[cfg(windows)]
+fn is_legacy_owned_ps1(path: &Path, expected_bin: &Path, plugin_dir: &Path) -> bool {
+    let Ok(bytes) = read_regular_file_nofollow_bounded(path, MAX_SHIM_FILE_BYTES, false) else {
+        return false;
+    };
+    let Ok(txt) = String::from_utf8(bytes) else {
+        return false;
+    };
+    if !txt.contains(LEGACY_PS1_MARKER) {
+        return false;
+    }
+    let want_bin = to_compare_path(expected_bin);
+    let want_dir = to_compare_path(plugin_dir);
+    let low = txt.to_ascii_lowercase();
+    low.contains(&want_bin) || low.contains(&want_dir)
+}
+
 #[must_use]
 pub fn has_owned_bin_shims(plugin_dir: &Path, explicit_dir: &str) -> bool {
     let (shim_dir, expected_bin) = (
         resolve_bin_shim_dir(explicit_dir),
         native_binary_path(plugin_dir),
     );
-    SHIM_SPECS.iter().any(|s| {
+    let active = SHIM_SPECS.iter().any(|s| {
         is_shim_owned_by_install(
             &shim_dir.join(s.file_name),
             s.kind,
             &expected_bin,
             plugin_dir,
         )
-    })
+    });
+    #[cfg(windows)]
+    if !active {
+        return ["agy-fast-mcp.ps1", "agy-fast.ps1"]
+            .iter()
+            .any(|n| is_legacy_owned_ps1(&shim_dir.join(n), &expected_bin, plugin_dir));
+    }
+    active
 }
 
 pub fn remove_bin_shims(
@@ -402,6 +465,15 @@ pub fn remove_bin_shims(
         if is_shim_owned_by_install(&p, spec.kind, &expected_bin, plugin_dir) {
             fs::remove_file(&p)
                 .map_err(|e| format!("Failed to remove bin shim {}: {e}", p.display()))?;
+            removed.push(p);
+        }
+    }
+    #[cfg(windows)]
+    for n in ["agy-fast-mcp.ps1", "agy-fast.ps1"] {
+        let p = shim_dir.join(n);
+        if is_legacy_owned_ps1(&p, &expected_bin, plugin_dir) {
+            fs::remove_file(&p)
+                .map_err(|e| format!("Failed to remove legacy shim {}: {e}", p.display()))?;
             removed.push(p);
         }
     }

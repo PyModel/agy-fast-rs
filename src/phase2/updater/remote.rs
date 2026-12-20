@@ -155,9 +155,38 @@ fn gh_get_json(
     ))
 }
 
+fn resolve_tag_commits(
+    http: &dyn HttpClient,
+    slug: &str,
+    tag: &str,
+    timeout_ms: u64,
+) -> (Option<String>, Option<String>) {
+    let enc = super::percent_encode_component(tag);
+    let url = format!("https://api.github.com/repos/{slug}/git/ref/tags/{enc}");
+    let Ok(Some(rf)) = gh_get_json(http, &url, timeout_ms, "git ref", slug) else {
+        return (None, None);
+    };
+    let Some(obj_sha) = rf.pointer("/object/sha").and_then(Value::as_str) else {
+        return (None, None);
+    };
+    if rf.pointer("/object/type").and_then(Value::as_str) == Some("tag") {
+        let tu = format!(
+            "https://api.github.com/repos/{slug}/git/tags/{}",
+            super::percent_encode_component(obj_sha)
+        );
+        if let Ok(Some(to)) = gh_get_json(http, &tu, timeout_ms, "git tag", slug)
+            && let Some(csha) = to.pointer("/object/sha").and_then(Value::as_str)
+        {
+            return (Some(csha.to_string()), Some(obj_sha.to_string()));
+        }
+        return (None, Some(obj_sha.to_string()));
+    }
+    (Some(obj_sha.to_string()), None)
+}
+
 pub fn fetch_latest_remote_version(
     repo_url: &str,
-    _channel: UpdateChannel,
+    channel: UpdateChannel,
     timeout_ms: u64,
     _env: &EnvMap,
     client: Option<&dyn HttpClient>,
@@ -167,6 +196,32 @@ pub fn fetch_latest_remote_version(
         .ok_or_else(|| format!("Native updater requires a GitHub repository URL: {repo}"))?;
     let default_client = UreqHttpClient;
     let http = client.unwrap_or(&default_client);
+
+    if channel == UpdateChannel::Main {
+        let json = gh_get_json(
+            http,
+            &format!("https://api.github.com/repos/{slug}/commits/main"),
+            timeout_ms,
+            "commits",
+            &slug,
+        )?
+        .ok_or_else(|| format!("GitHub commits API returned empty response for {slug}"))?;
+        let sha = json
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("GitHub commits API missing sha for {slug}"))?
+            .to_string();
+        let fb = format!("https://github.com/{slug}/tree/main");
+        return Ok(RemoteVersionInfo {
+            git_ref: "main".into(),
+            version: None,
+            commit_sha: Some(sha),
+            tag_object_sha: None,
+            release_url: sanitize_gh_url(json.get("html_url").and_then(Value::as_str), Some(fb)),
+            published_at: None,
+            source: RemoteVersionSource::GithubApi,
+        });
+    }
 
     if let Some(json) = gh_get_json(
         http,
@@ -178,12 +233,13 @@ pub fn fetch_latest_remote_version(
         && let Some((a, b, c)) = parse_semver(tag_raw)
     {
         let tag = tag_raw.trim().to_string();
-        let fb = build_github_release_url(&repo, Some(&tag), None);
+        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms);
+        let fb = build_github_release_url(&repo, Some(&tag), commit_sha.as_deref());
         return Ok(RemoteVersionInfo {
             git_ref: tag,
             version: Some(format!("{a}.{b}.{c}")),
-            commit_sha: None,
-            tag_object_sha: None,
+            commit_sha,
+            tag_object_sha,
             release_url: sanitize_gh_url(json.get("html_url").and_then(Value::as_str), fb),
             published_at: json
                 .get("published_at")

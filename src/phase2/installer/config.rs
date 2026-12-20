@@ -428,7 +428,9 @@ pub(crate) fn resolve_install_prefs(tl: &str, tp: &str, rp: &str) -> ResolvedIns
 
 #[must_use]
 pub fn copied_plugin_skip_reason(plugin_dir: &Path) -> Option<&'static str> {
-    let st = lstat_safe(plugin_dir)?;
+    let Some(st) = lstat_safe(plugin_dir) else {
+        return Some("missing");
+    };
     if st.file_type().is_symlink() {
         return Some("symlink");
     }

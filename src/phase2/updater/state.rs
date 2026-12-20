@@ -104,10 +104,24 @@ fn write_private_json<T: Serialize>(file_path: &Path, data: &T) -> Result<(), St
     write_bytes_atomically(file_path, text.as_bytes(), 0o600, true)
 }
 
+fn config_from_map(m: &Map<String, Value>) -> UpdaterConfig {
+    let gs = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+    UpdaterConfig {
+        auto_update: m.get("autoUpdate").cloned(),
+        check_interval_hours: m.get("checkIntervalHours").and_then(Value::as_f64),
+        channel: gs("channel"),
+        repo_url: gs("repoUrl"),
+        edits_format: gs("editsFormat"),
+        tool_loading: gs("toolLoading"),
+        tool_profile: gs("toolProfile"),
+        rules_profile: gs("rulesProfile"),
+    }
+}
+
 #[must_use]
 pub fn read_updater_config(env: &EnvMap) -> UpdaterConfig {
     read_json_map(&get_updater_paths(env, None).config_file, true)
-        .and_then(|m| serde_json::from_value(Value::Object(m)).ok())
+        .map(|m| config_from_map(&m))
         .unwrap_or_default()
 }
 
@@ -135,7 +149,8 @@ pub(crate) fn write_updater_config_map(
             cfg_file.display()
         ));
     }
-    let mut map = match read_regular_file_nofollow_bounded(&cfg_file, 64 * 1024, true) {
+    let mut map = match read_regular_file_nofollow_bounded(&cfg_file, MAX_UPDATER_JSON_BYTES, true)
+    {
         Ok(b) => std::str::from_utf8(&b)
             .ok()
             .and_then(|s| {
@@ -143,17 +158,10 @@ pub(crate) fn write_updater_config_map(
             })
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default(),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-            ) =>
-        {
-            Map::new()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
         Err(e) => {
             return Err(format!(
-                "Refusing to read unsafe config {}: {e}",
+                "Refusing to read unsafe or oversized config {}: {e}",
                 cfg_file.display()
             ));
         }
@@ -177,7 +185,7 @@ pub fn write_updater_config(
     env: &EnvMap,
 ) -> Result<UpdaterConfig, String> {
     let (_, m) = write_updater_config_map(patch, &[], env)?;
-    Ok(serde_json::from_value(Value::Object(m)).unwrap_or_default())
+    Ok(config_from_map(&m))
 }
 
 #[must_use]
