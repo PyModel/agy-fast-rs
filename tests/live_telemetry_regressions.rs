@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+#[cfg(unix)]
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// `agy-fast-mcp` confined to a synthetic home so no test reads or writes the real one.
@@ -60,6 +61,7 @@ fn run_json(cmd: &mut Command) -> Result<Value, Box<dyn std::error::Error>> {
     })
 }
 
+#[cfg(unix)]
 fn global_plugin_dir(home: &Path) -> PathBuf {
     home.join(".gemini/config/plugins/agy-fast")
 }
