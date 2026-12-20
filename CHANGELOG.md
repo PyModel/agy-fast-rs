@@ -9,20 +9,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Bug Fixes
 
-* **installer,updater:** resolve PR [#24](https://github.com/PyModel/agy-fast-rs/issues/24) CodeRabbit findings ([b4abaf2](https://github.com/PyModel/agy-fast-rs/commit/b4abaf230874ab0a3b90b477fffe11cc9d38a289))
-* **installer:** address CodeRabbit review findings on PR [#24](https://github.com/PyModel/agy-fast-rs/issues/24) ([6c583c9](https://github.com/PyModel/agy-fast-rs/commit/6c583c9a38328f3940465fd00b39e938c3cbe923))
-* **installer:** normalize bare agy-fast-mcp command on Windows ([0deecb2](https://github.com/PyModel/agy-fast-rs/commit/0deecb255537f6f0db1cd825fd5424fb4e5e10e9))
-* **telemetry,windows:** harden tracing, spills, and Windows CI gates ([e4c5114](https://github.com/PyModel/agy-fast-rs/commit/e4c5114364112cc4bc18462c9f453a0766dc9dfa))
-* **telemetry/windows:** harden tracing, spills, and Windows CI gates ([577f88e](https://github.com/PyModel/agy-fast-rs/commit/577f88ec20d087e65a2b9650f0458b418bbd3d7e))
-* tighten external shim roots, dst symlinks, and raw ctrl chars ([719c931](https://github.com/PyModel/agy-fast-rs/commit/719c931de5735e65d00cc4e3cabd44868666b1ce))
-* unlock unix updater flock on drop and tighten shim checks ([482a818](https://github.com/PyModel/agy-fast-rs/commit/482a818142a1e7143e91813685bc504b745b3dad))
-* verify content hash on racy outline and skeleton cache hits ([9485588](https://github.com/PyModel/agy-fast-rs/commit/9485588fbb1e11f4c9d163d6ac131cecd9866dd2))
-* **windows:** remove needless return in win_sys32_bin ([a8cd972](https://github.com/PyModel/agy-fast-rs/commit/a8cd9720cb75122612a08e264f1aa943faa60518))
+* **installer,updater:** resolve PR [#24](https://github.com/PyModel/agy-fast-rs/issues/24) CodeRabbit findings ([b4abaf2](https://github.com/PyModel/agy-fast-rs/commit/b4abaf230874ab0a3b90b477fffe11cc9d38a289)) by @elkaix
+* **installer:** address CodeRabbit review findings on PR [#24](https://github.com/PyModel/agy-fast-rs/issues/24) ([6c583c9](https://github.com/PyModel/agy-fast-rs/commit/6c583c9a38328f3940465fd00b39e938c3cbe923)) by @elkaix
+* **installer:** normalize bare agy-fast-mcp command on Windows ([0deecb2](https://github.com/PyModel/agy-fast-rs/commit/0deecb255537f6f0db1cd825fd5424fb4e5e10e9)) by @elkaix
+* **telemetry,windows:** harden tracing, spills, and Windows CI gates ([e4c5114](https://github.com/PyModel/agy-fast-rs/commit/e4c5114364112cc4bc18462c9f453a0766dc9dfa)) by @elkaix
+* **telemetry/windows:** harden tracing, spills, and Windows CI gates ([577f88e](https://github.com/PyModel/agy-fast-rs/commit/577f88ec20d087e65a2b9650f0458b418bbd3d7e)) by @elkaix
+* tighten external shim roots, dst symlinks, and raw ctrl chars ([719c931](https://github.com/PyModel/agy-fast-rs/commit/719c931de5735e65d00cc4e3cabd44868666b1ce)) by @elkaix
+* unlock unix updater flock on drop and tighten shim checks ([482a818](https://github.com/PyModel/agy-fast-rs/commit/482a818142a1e7143e91813685bc504b745b3dad)) by @elkaix
+* verify content hash on racy outline and skeleton cache hits ([9485588](https://github.com/PyModel/agy-fast-rs/commit/9485588fbb1e11f4c9d163d6ac131cecd9866dd2)) by @elkaix
+* **windows:** remove needless return in win_sys32_bin ([a8cd972](https://github.com/PyModel/agy-fast-rs/commit/a8cd9720cb75122612a08e264f1aa943faa60518)) by @elkaix
 
 
 ### Code Refactoring
 
-* **installer:** use native agy lifecycle and halve install stack ([33b6df0](https://github.com/PyModel/agy-fast-rs/commit/33b6df040cc827d3794899e57890d00a4932fa68))
+* **installer:** use native agy lifecycle and halve install stack ([33b6df0](https://github.com/PyModel/agy-fast-rs/commit/33b6df040cc827d3794899e57890d00a4932fa68)) by @elkaix
 
 ## [0.7.0](https://github.com/PyModel/agy-fast-rs/compare/v0.6.0...v0.7.0) (2026-12-20)
 
