@@ -25,6 +25,24 @@ class WindowsPortabilityTests(unittest.TestCase):
         in_string = 'fn demo() { let s = "std::os::unix::fs::symlink"; }\n'
         self.assertEqual(wp.check_file(Path("tests/a.rs"), "tests/a.rs", in_string), [])
 
+    def test_flags_ungated_canonicalize_in_tests(self) -> None:
+        bad = "#[test]\nfn demo() {\n    let home = fs::canonicalize(tmp.path()).unwrap();\n}\n"
+        self.assertEqual(len(wp.check_file(Path("tests/t.rs"), "tests/t.rs", bad)), 1)
+
+        good = (
+            "fn real_home(tmp: &TempDir) -> io::Result<PathBuf> {\n"
+            "    if cfg!(windows) {\n"
+            "        Ok(tmp.path().to_path_buf())\n"
+            "    } else {\n"
+            "        fs::canonicalize(tmp.path())\n"
+            "    }\n"
+            "}\n"
+        )
+        self.assertEqual(wp.check_file(Path("tests/t.rs"), "tests/t.rs", good), [])
+
+        gated = "#[cfg(unix)]\n#[test]\nfn demo() {\n    let home = fs::canonicalize(tmp.path()).unwrap();\n}\n"
+        self.assertEqual(wp.check_file(Path("tests/t.rs"), "tests/t.rs", gated), [])
+
     def test_flags_cross_platform_test_home_without_userprofile(self) -> None:
         bad = (
             "#[test]\n"

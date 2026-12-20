@@ -36,6 +36,7 @@ CMD_ENV_HOME_RE = re.compile(r'\.env\(\s*"HOME"\s*,')
 CMD_ENV_USERPROFILE_RE = re.compile(r'\.env\(\s*"USERPROFILE"\s*,')
 SRC_RAW_HOME_RE = re.compile(r'std::env::var(?:_os)?\(\s*"HOME"\s*\)')
 SRC_HARDCODED_BIN_RE = re.compile(r'\.join\(\s*"agy-fast-mcp"\s*\)')
+CANONICALIZE_RE = re.compile(r"\bcanonicalize\(")
 POSIX_FILE_URI_RE = re.compile(r'"file:///(?![A-Za-z]:)[^"\s]*"')
 MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
 
@@ -213,6 +214,13 @@ def check_file(path: Path, rel: str, text: str) -> list[str]:
             if "agy-fast-mcp.exe" not in window and not has_windows_cfg(window):
                 errors.append(
                     f"{rel}:{lineno}: hardcoded `.join(\"agy-fast-mcp\")` breaks Windows `.exe` lookup; use `native_binary_path()`"
+                )
+
+        if is_test and CANONICALIZE_RE.search(code) and not find_enclosing_cfg_unix(lines, idx):
+            window = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 6)])
+            if not has_windows_cfg(window):
+                errors.append(
+                    f"{rel}:{lineno}: ungated `canonicalize` in cross-platform test; on Windows it returns a verbatim `\\\\?\\` path that strict cache checks refuse, so keep the plain path under `cfg!(windows)`"
                 )
 
         if (
