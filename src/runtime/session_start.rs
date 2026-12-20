@@ -33,7 +33,7 @@ const MAX_STDIN_BYTES: usize = 256 * 1024;
 /// Limit for the whole message, notices included.
 const MAX_MESSAGE_BYTES: usize = 1500;
 /// Limit for the snapshot alone. Every later turn of the session pays for it.
-const MAX_SNAPSHOT_BYTES: usize = 840;
+pub const MAX_SNAPSHOT_BYTES: usize = 840;
 const DEFAULT_STDIN_TIMEOUT_MS: u64 = 1500;
 
 static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);

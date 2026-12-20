@@ -356,17 +356,17 @@ pub fn resolve_swarm_cli_command(
 }
 
 /// Renders the marked markdown block for `GEMINI.md`.
+///
+/// Swarm workers get `GEMINI.md`, but no MCP tools, plugin rules or snapshot. Main sessions read the
+/// block too, so it holds only the commands that a worker needs.
 #[must_use]
 pub fn render_workspace_swarm_rules_block(cli_cmd: &str) -> String {
     [
-        SWARM_RULES_START_MARKER.to_owned(),
-        "## agy-fast Worker CLI (only when `mcp_agy-fast_fast_*` tools are absent)".to_owned(),
-        "If `mcp_agy-fast_fast_*` MCP tools are NOT mounted (e.g., Swarm workers / subagents), batch multi-op calls via `run_command` instead of serial `rg`/`find`/multi-`edit_file` turns (keep parallel `read_file` for `<=3` known-small files or known line ranges):".to_owned(),
-        format!("- `{cli_cmd} search --path <dir> --text \"foo\" --git \"status --short\"` (per-query modifiers precede each query)"),
-        format!("- `{cli_cmd} outline --skeleton a.ts b.ts` (before reading `>800`-line or `>=3` unknown files)"),
-        format!("- `{cli_cmd} slice a.ts:1-60 b.ts::Sym` | `{cli_cmd} edit --best-effort --stdin` (omit `startLine`/`endLine` on unique blocks) | `{cli_cmd} check --compact \"c1\" \"c2\"`"),
-        format!("If `mcp_agy-fast_fast_*` IS mounted, follow plugin rules instead (`{cli_cmd} --help` for full flags)."),
-        SWARM_RULES_END_MARKER.to_owned(),
+        SWARM_RULES_START_MARKER,
+        &format!(
+            "No agy-fast MCP tools? Use one `{cli_cmd}` call instead of `rg`, `find` and `git` chains: `search --path src --text foo --symbol Bar --git \"status --short\"`, `outline a b`, `slice a:1-60`, `check \"c1\" \"c2\"`."
+        ),
+        SWARM_RULES_END_MARKER,
     ]
     .join("\n")
 }
