@@ -38,6 +38,13 @@ detect_target_triple() {
     *) die "Unsupported OS: $os (use scripts/install.ps1 on Windows)" ;;
   esac
 }
+make_work_dir() { mktemp -d "${TMPDIR:-/tmp}/agy-fast-install.XXXXXX" 2>/dev/null || mktemp -d /tmp/agy-fast-install.XXXXXX || die "Cannot create a temporary directory in ${TMPDIR:-/tmp} or /tmp"; }
+# Gatekeeper kills a quarantined binary, so say why before the install fails without a cause.
+assert_not_quarantined() {
+  if [[ "$(uname -s)" == "Darwin" ]] && xattr -p com.apple.quarantine "$1" >/dev/null 2>&1; then
+    die "macOS quarantined $1, because a browser or Finder unpacked it, and will not run it. Use the one-line installer from the README, or pass the downloaded .tar.gz with --archive and --checksum."
+  fi
+}
 verify_sha256() {
   local archive="$1" checksum_file="$2" expected actual
   [[ -f "$archive" ]] || die "Archive not found: $archive"
@@ -81,12 +88,13 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then exec "$LOCAL_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif [[ -x "$LIVE_BIN" ]]; then exec "$LIVE_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
   elif command -v agy-fast-mcp >/dev/null 2>&1; then exec agy-fast-mcp uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-  else die "agy-fast-mcp binary not found; remove ${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast manually if present."; fi
+  elif [[ ! -e "${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast" ]]; then log "Nothing to remove (agy-fast is not installed)."; exit 0
+  else die "agy-fast-mcp binary not found; run the installer again and then --uninstall, or remove ${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast manually."; fi
 fi
 WORK_DIR="" RESOLVED_BIN=""
 trap 'if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi' EXIT
 if [[ -n "$LOCAL_BIN" ]]; then
-  [[ -f "$LOCAL_BIN" && -x "$LOCAL_BIN" ]] || die "Local binary not found or not executable: $LOCAL_BIN"; RESOLVED_BIN="$LOCAL_BIN"
+  [[ -f "$LOCAL_BIN" && -x "$LOCAL_BIN" ]] || die "Local binary not found or not executable: $LOCAL_BIN"; assert_not_quarantined "$LOCAL_BIN"; RESOLVED_BIN="$LOCAL_BIN"
 elif [[ "$FROM_SOURCE" -eq 1 ]]; then
   REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; [[ -f "$REPO_ROOT/Cargo.toml" ]] || die "--from-source must be run from an agy-fast-rs checkout"
   if [[ "$DRY_RUN" -eq 1 ]]; then log "[dry-run] Would run: cargo build --manifest-path \"$REPO_ROOT/Cargo.toml\" --release --locked --bin agy-fast-mcp"; log "[dry-run] Would run: \"$REPO_ROOT/target/release/agy-fast-mcp\" install --bin-shim ${FORWARD_ARGS[*]:-}"; exit 0; fi
@@ -95,7 +103,7 @@ elif [[ "$FROM_SOURCE" -eq 1 ]]; then
   cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --locked --bin agy-fast-mcp; RESOLVED_BIN="$REPO_ROOT/target/release/agy-fast-mcp"
 elif [[ -n "$LOCAL_ARCHIVE" ]]; then
   [[ -n "$LOCAL_CHECKSUM" ]] || die "--archive requires --checksum for fail-closed SHA-256 verification"
-  verify_sha256 "$LOCAL_ARCHIVE" "$LOCAL_CHECKSUM"; WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-fast-install.XXXXXX")"
+  verify_sha256 "$LOCAL_ARCHIVE" "$LOCAL_CHECKSUM"; WORK_DIR="$(make_work_dir)"
   extract_archive_safely "$LOCAL_ARCHIVE" "$WORK_DIR"; RESOLVED_BIN="$(find "$WORK_DIR" -type f -name 'agy-fast-mcp' | head -n 1 || true)"
   [[ -n "$RESOLVED_BIN" ]] || die "Archive did not contain an agy-fast-mcp binary"; chmod 0755 "$RESOLVED_BIN"; USE_EMBEDDED_BUNDLE=1
 else
@@ -105,7 +113,7 @@ else
   else TAG="$VERSION"; if [[ "$TAG" != v* ]]; then TAG="v${TAG}"; fi; BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"; fi
   ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}" CHECKSUM_URL="${BASE_URL}/${CHECKSUM_NAME}"
   if [[ "$DRY_RUN" -eq 1 ]]; then log "[dry-run] Would download ${ARCHIVE_URL}"; log "[dry-run] Would verify SHA-256 against ${CHECKSUM_URL}"; log "[dry-run] Would run: agy-fast-mcp install --bin-shim ${FORWARD_ARGS[*]:-}"; exit 0; fi
-  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-fast-install.XXXXXX")"; log "Downloading ${ARCHIVE_NAME} (${VERSION}) from ${REPO}..."
+  WORK_DIR="$(make_work_dir)"; log "Downloading ${ARCHIVE_NAME} (${VERSION}) from ${REPO}..."
   HTTP_CODE="$(download_release_file "$ARCHIVE_URL" "$WORK_DIR/$ARCHIVE_NAME")"
   if [[ "$HTTP_CODE" == "404" && "$VERSION" == "latest" && "$TRIPLE" == *-unknown-linux-musl ]] && linux_host_supports_glibc; then
     GNU_TRIPLE="${TRIPLE%-musl}-gnu" GNU_ARCHIVE="agy-fast-rs-${GNU_TRIPLE}.tar.gz"; GNU_CODE="$(download_release_file "${BASE_URL}/${GNU_ARCHIVE}" "$WORK_DIR/$GNU_ARCHIVE")"
@@ -128,6 +136,7 @@ else
       if [[ "$VERSION" == "latest" ]]; then die "Release asset not found (HTTP 404): ${ARCHIVE_URL} — check https://github.com/${REPO}/releases or pass --version <tag>"
       else die "Release asset not found (HTTP 404): ${ARCHIVE_URL} — check https://github.com/${REPO}/releases/tag/${TAG}"; fi
     fi
+    if [[ "$HTTP_CODE" == "000" ]]; then die "Cannot reach ${ARCHIVE_URL}. Check the network and proxy settings, or install offline with --archive <tar.gz> --checksum <sha256 file>."; fi
     die "Failed to download ${ARCHIVE_URL} (HTTP ${HTTP_CODE})"
   fi
   CHECKSUM_CODE="$(download_release_file "$CHECKSUM_URL" "$WORK_DIR/$CHECKSUM_NAME")"

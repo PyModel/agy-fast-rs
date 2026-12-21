@@ -37,7 +37,7 @@ use super::types::{
 };
 use super::{current_env, get_updater_paths, now_epoch_ms, now_iso};
 
-pub(super) struct UpdateLockGuard {
+pub(crate) struct UpdateLockGuard {
     #[cfg(not(unix))]
     lock_path: PathBuf,
     #[cfg(not(unix))]
@@ -64,7 +64,8 @@ impl Drop for UpdateLockGuard {
     }
 }
 
-fn acquire_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
+/// `Ok(None)` means that another process holds the lock.
+pub(crate) fn acquire_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
     if let Some(parent) = lock_path.parent() {
         ensure_private_cache_dir(parent)?;
     }

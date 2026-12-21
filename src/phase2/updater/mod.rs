@@ -22,6 +22,7 @@ pub(crate) mod state;
 mod types;
 
 pub use apply::run_plugin_update;
+pub(crate) use apply::{UpdateLockGuard, acquire_lock};
 pub use checksum::{
     compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
 };

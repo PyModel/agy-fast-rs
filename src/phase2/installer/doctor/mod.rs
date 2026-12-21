@@ -161,6 +161,14 @@ fn add_env_ov(mut val: Value, env_ov: &Map<String, Value>, pairs: &[(&str, &str)
     val
 }
 
+/// A probe failure and the command that restores the files it ran.
+fn with_repair(error: &str, repair: &str) -> String {
+    format!(
+        "{}; run '{repair}' to restore the installed files",
+        error.trim_end_matches([':', ' '])
+    )
+}
+
 fn emit_json(rep: &Map<String, Value>) -> Result<(), String> {
     println!(
         "{}",
@@ -417,7 +425,8 @@ pub(crate) fn run_doctor_with_agy_probe(
             (mcp_tools, edits_schema) = (r.tools, r.apply_edits_schema_type);
             live_version = r.server_version;
         }
-        (Ok(_), Some(Err(e))) | (Err(e), _) => mcp_err = Some(e),
+        (Ok(_), Some(Err(e))) => mcp_err = Some(with_repair(&e, &repair)),
+        (Err(e), _) => mcp_err = Some(e),
         _ => {}
     }
     let (mut hook_err, mut hook_bytes, mut hook_ms, mut hook_mode) = (None, 0usize, None, None);
@@ -429,7 +438,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         }
         (Ok(_), Some(Err(e))) => {
             hook_mode = Some("executable");
-            hook_err = Some(e);
+            hook_err = Some(with_repair(&e, &repair));
         }
         (Err(e), _) => hook_err = Some(e),
         _ => {}

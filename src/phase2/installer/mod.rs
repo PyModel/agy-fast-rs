@@ -9,6 +9,7 @@ pub mod doctor_report;
 pub mod hygiene;
 pub mod install;
 pub mod mcp_config;
+mod recovery;
 pub mod rules;
 pub mod shims;
 pub mod update_cmd;
@@ -126,6 +127,12 @@ fn dispatch_inner(args: &[String], json_mode: &mut Option<bool>) -> Result<u8, S
     let cmd = opts.command.as_str();
     *json_mode = Some(opts.json && matches!(cmd, "doctor" | "status" | "config"));
     validate_command_options(&opts)?;
+    if matches!(cmd, "install" | "update" | "config" | "uninstall")
+        && !opts.is_project
+        && !opts.is_custom_target
+    {
+        recovery::require_home()?;
+    }
     match cmd {
         "install" => install::run_install(&opts).map(|()| 0),
         "update" => update_cmd::run_update(&opts).map(|()| 0),

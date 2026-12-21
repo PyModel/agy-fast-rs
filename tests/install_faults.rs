@@ -1,11 +1,13 @@
-//! Damaged installs: `doctor` must not call a plugin healthy that the host cannot load, and it
-//! must name the damaged file and the command that repairs it.
+//! Damaged, interrupted, parallel and blocked installs.
+//!
+//! `doctor` must not call a plugin healthy that the host cannot load, and it must name the damaged
+//! file and the command that repairs it. `install` must then repair every such state.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -17,14 +19,20 @@ struct Install {
 }
 
 impl Install {
-    /// Installs the built plugin into an empty home directory.
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    /// An empty home directory.
+    fn empty() -> std::io::Result<Self> {
         let this = Self {
             tmp: tempfile::tempdir()?,
         };
         for dir in ["home", "path", "work"] {
             fs::create_dir_all(this.tmp.path().join(dir))?;
         }
+        Ok(this)
+    }
+
+    /// Installs the built plugin into an empty home directory.
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let this = Self::empty()?;
         let out = this.run(&["install"])?;
         assert!(out.status.success(), "install: {}", text(&out));
         Ok(this)
@@ -42,8 +50,12 @@ impl Install {
             .join("agy-fast")
     }
 
-    /// Runs the CLI with a scratch home and a `PATH` that has only the `path` directory.
     fn run(&self, args: &[&str]) -> std::io::Result<Output> {
+        self.command(args).output()
+    }
+
+    /// The CLI with a scratch home and a `PATH` that has only the `path` directory.
+    fn command(&self, args: &[&str]) -> Command {
         let home = self.home();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"));
         for (key, _) in std::env::vars_os() {
@@ -60,8 +72,20 @@ impl Install {
             .env("USERPROFILE", &home)
             .env("LOCALAPPDATA", home.join("AppData").join("Local"))
             .env("PATH", self.tmp.path().join("path"))
-            .current_dir(self.tmp.path().join("work"))
-            .output()
+            .current_dir(self.tmp.path().join("work"));
+        cmd
+    }
+
+    /// Names beside the plugin directory that only an unfinished install leaves.
+    fn leftovers(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.plugin().parent().ok_or("no parent")?)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     fn doctor(&self) -> Result<(bool, Value), Box<dyn std::error::Error>> {
@@ -86,6 +110,14 @@ fn cut_in_half(path: &Path) -> std::io::Result<()> {
     fs::write(path, &bytes[..bytes.len() / 2])
 }
 
+fn binary(plugin: &Path) -> PathBuf {
+    plugin.join("bin").join(if cfg!(windows) {
+        "agy-fast-mcp.exe"
+    } else {
+        "agy-fast-mcp"
+    })
+}
+
 /// Each state stops the host from loading the server, the hooks or the plugin.
 const HOST_CANNOT_LOAD: &[(&str, &str, Damage)] = &[
     ("mcp cut", "mcp_config.json", |p| {
@@ -105,6 +137,10 @@ const HOST_CANNOT_LOAD: &[(&str, &str, Damage)] = &[
             p.join("mcp_config.json"),
             r#"{"mcpServers":{"fast":{"command":"agy-fast-mcp","args":[]}}}"#,
         )
+    }),
+    ("binary empty", "MCP server", |p| fs::write(binary(p), "")),
+    ("binary missing", "agy-fast-mcp", |p| {
+        fs::remove_file(binary(p))
     }),
     ("hooks cut", "hooks.json", |p| {
         cut_in_half(&p.join("hooks.json"))
@@ -132,10 +168,14 @@ fn doctor_is_never_healthy_when_the_host_cannot_load_the_plugin() -> TestResult 
     for file in ["plugin.json", "mcp_config.json", "hooks.json"] {
         good.push((plugin.join(file), fs::read(plugin.join(file))?));
     }
+    // A copy keeps the mode of the binary.
+    let spare = install.tmp.path().join("spare-binary");
+    fs::copy(binary(&plugin), &spare)?;
     for (name, file, damage) in HOST_CANNOT_LOAD {
         for (path, bytes) in &good {
             fs::write(path, bytes)?;
         }
+        fs::copy(&spare, binary(&plugin))?;
         damage(&plugin)?;
         let (ok, report) = install.doctor()?;
         assert!(!ok, "{name}: doctor called a broken plugin healthy");
@@ -182,6 +222,120 @@ fn doctor_warns_about_lost_rules_and_unreadable_settings() -> TestResult {
     assert!(warnings.contains("config.json"), "{warnings}");
     let shown = text(&install.run(&["doctor"])?);
     assert!(shown.contains("rules/AGENTS.md is missing"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn install_repairs_every_damaged_state_and_keeps_local_rules() -> TestResult {
+    let install = Install::new()?;
+    let rule = install.plugin().join("rules").join("mine.local.md");
+    fs::write(&rule, "my rule")?;
+    for (name, _, damage) in HOST_CANNOT_LOAD {
+        damage(&install.plugin())?;
+        let out = install.run(&["install"])?;
+        assert!(out.status.success(), "{name}: {}", text(&out));
+        let (ok, report) = install.doctor()?;
+        assert!(ok, "{name}: {}", report["error"]);
+        assert_eq!(fs::read_to_string(&rule)?, "my rule", "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn install_never_deletes_a_directory_with_foreign_files() -> TestResult {
+    let install = Install::new()?;
+    let note = install.plugin().join("notes.txt");
+    fs::write(&note, "mine")?;
+    fs::remove_file(install.plugin().join("plugin.json"))?;
+    for command in ["install", "uninstall"] {
+        let out = install.run(&[command])?;
+        assert!(!out.status.success(), "{command} must refuse");
+        assert!(text(&out).contains("Move the directory away"), "{command}");
+        assert_eq!(fs::read_to_string(&note)?, "mine", "{command}");
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_first_installs_all_succeed() -> TestResult {
+    let install = Install::empty()?;
+    let mut running = Vec::new();
+    for _ in 0..6 {
+        let mut cmd = install.command(&["install", "--bin-shim"]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        running.push(cmd.spawn()?);
+    }
+    for child in running {
+        let out = child.wait_with_output()?;
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    assert!(install.doctor()?.0);
+    assert_eq!(install.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_install_loses_no_local_rule_and_leaves_no_copies() -> TestResult {
+    let install = Install::new()?;
+    let plugin = install.plugin();
+    let rule = plugin.join("rules").join("mine.local.md");
+    fs::write(&rule, "my rule")?;
+    let plugins = plugin.parent().ok_or("no parent")?.to_path_buf();
+    // The state after a kill between the two renames of an install.
+    fs::rename(&plugin, plugins.join(".agy-fast.agy-backup-1-aa"))?;
+    fs::create_dir_all(plugins.join(".agy-fast-stage-zz").join("bin"))?;
+
+    let out = install.run(&["install"])?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(fs::read_to_string(&rule)?, "my rule");
+    assert_eq!(install.leftovers()?, Vec::<String>::new());
+    assert!(install.doctor()?.0);
+    Ok(())
+}
+
+#[test]
+fn a_missing_home_directory_never_installs_into_the_current_directory() -> TestResult {
+    let install = Install::empty()?;
+    for home in [None, Some("relative/home")] {
+        for command in ["install", "uninstall"] {
+            let mut cmd = install.command(&[command]);
+            for key in ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"] {
+                cmd.env_remove(key);
+            }
+            if let Some(home) = home {
+                cmd.env("HOME", home).env("USERPROFILE", home);
+            }
+            let out = cmd.output()?;
+            assert!(!out.status.success(), "{command} with HOME={home:?}");
+            assert!(text(&out).contains("home directory"), "{}", text(&out));
+        }
+    }
+    let work = install.tmp.path().join("work");
+    assert_eq!(fs::read_dir(work)?.count(), 0, "nothing was written");
+    Ok(())
+}
+
+#[test]
+fn a_blocked_path_command_does_not_stop_the_plugin() -> TestResult {
+    let install = Install::empty()?;
+    let blocked = install.tmp.path().join("shims");
+    fs::write(&blocked, "a file, not a directory")?;
+    let dir = blocked.to_string_lossy().into_owned();
+    let out = install.run(&["install", "--bin-shim-dir", &dir, "--tool-loading", "lazy"])?;
+    let shown = text(&out);
+    assert!(
+        !out.status.success(),
+        "the lost command is an error: {shown}"
+    );
+    assert!(shown.contains("installed and works"), "{shown}");
+    assert!(
+        shown.contains("--bin-shim-dir"),
+        "names the repair: {shown}"
+    );
+    let (ok, report) = install.doctor()?;
+    assert!(ok, "{}", report["error"]);
+    assert_eq!(report["toolLoading"]["saved"], "lazy", "settings are kept");
+    assert_eq!(fs::read_to_string(&blocked)?, "a file, not a directory");
     Ok(())
 }
 

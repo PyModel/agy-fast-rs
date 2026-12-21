@@ -33,7 +33,7 @@ function Download-ReleaseFile([string]$Uri, [string]$OutFile) {
             if ($code -eq 404) { return 404 }
             if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
             if ($code -gt 0) { return $code }
-            throw "Failed to download ${Uri}: $($_.Exception.Message)"
+            throw "Cannot reach ${Uri}: $($_.Exception.Message) Check the network and proxy settings, or install offline with -Archive <zip> -Checksum <sha256 file>."
         }
     }
     return 0
@@ -77,7 +77,8 @@ if ($Uninstall) {
     $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
     $cmd = Get-Command agy-fast-mcp.exe -ErrorAction SilentlyContinue
     $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } else { "" }
-    if (-not $exe) { throw "agy-fast-mcp.exe not found; remove $geminiHome\config\plugins\agy-fast manually if present." }
+    if (-not $exe -and -not (Test-Path -LiteralPath (Join-Path $geminiHome "config\plugins\agy-fast"))) { Write-Info "Nothing to remove (agy-fast is not installed)."; exit 0 }
+    if (-not $exe) { throw "agy-fast-mcp.exe not found; run the installer again and then -Uninstall, or remove $geminiHome\config\plugins\agy-fast manually." }
     & $exe uninstall --bin-shim @forwardArgs; $exitCode = $LASTEXITCODE
     if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
         $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()

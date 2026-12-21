@@ -14,7 +14,8 @@ pub use super::update_cmd::run_update;
 use super::{
     InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_executable_file,
     is_strict_ancestor_path, lstat_safe, mcp_config, native_binary_path, now_epoch_ms, path_exists,
-    resolve_source_repo_root, rules, shims, to_compare_path, tool_profile_tools_or_default,
+    recovery, resolve_source_repo_root, rules, shims, to_compare_path,
+    tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
 
@@ -99,7 +100,7 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     }
     if !st.is_dir() {
         return Err(format!(
-            "Refusing to delete {}: target exists and is not an {PLUGIN_NAME} directory or symlink.",
+            "Refusing to delete {}: target exists and is not an {PLUGIN_NAME} directory or symlink. Move it away, then run the command again.",
             target.display()
         ));
     }
@@ -112,9 +113,9 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     }
     let name = config::read_json_safe(&target.join("plugin.json"))
         .and_then(|m| m.get("name")?.as_str().map(str::to_string));
-    if name.as_deref() != Some(PLUGIN_NAME) {
+    if name.as_deref() != Some(PLUGIN_NAME) && !recovery::is_damaged_bundle(target) {
         return Err(format!(
-            "Refusing to delete non-empty directory {}: missing plugin.json with name \"{PLUGIN_NAME}\".",
+            "Refusing to delete non-empty directory {}: missing plugin.json with name \"{PLUGIN_NAME}\". Move the directory away, then run the command again.",
             target.display()
         ));
     }
@@ -209,12 +210,13 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
     let dst_stat = lstat_safe(req.dst);
+    let base = req.dst.file_name().unwrap_or_else(|| PLUGIN_NAME.as_ref());
     let stage = tempfile::Builder::new()
-        .prefix(".agy-fast-stage-")
+        .prefix(&format!(".{}.agy-stage-", base.to_string_lossy()))
         .tempdir_in(parent)
         .map_err(|e| {
             format!(
-                "Failed to create staging directory in {}: {e}",
+                "Failed to create staging directory in {}: {e}. Make that directory writable and free some disk space, then run the command again.",
                 parent.display()
             )
         })?;
@@ -460,6 +462,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let is_global = !opts.is_project && !opts.is_custom_target;
     let agy_probe = agy_cli::probe_agy_cli();
+    let lock = recovery::lock_plugin(&dst, opts.quiet);
     if same_dir {
         if !opts.quiet {
             println!(
@@ -468,6 +471,9 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     } else {
+        if lock.is_some() {
+            recovery::clean_up_interrupted_install(&dst, opts.quiet);
+        }
         assert_removable_target(&dst)?;
         let (preserved, skipped) = rules::snapshot_local_rule_files(&dst);
         let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
@@ -537,13 +543,18 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let want_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty();
-    if want_shims {
-        let _ = shims::sync_bin_shims(
-            &dst,
-            &shims::resolve_bin_shim_dir(&opts.bin_shim_dir),
-            opts.quiet,
-        )?;
-    }
+    // The plugin works without its PATH commands, so a conflict there must not leave the install
+    // half done. It is reported at the end.
+    let shim_error = want_shims
+        .then(|| {
+            shims::sync_bin_shims(
+                &dst,
+                &shims::resolve_bin_shim_dir(&opts.bin_shim_dir),
+                opts.quiet,
+            )
+            .err()
+        })
+        .flatten();
     let sync_iso = is_global && !opts.skip_acp;
     let iso_targets = if sync_iso {
         agy_cli::discover_isolated_plugin_dirs(&dst)
@@ -551,8 +562,12 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         Vec::new()
     };
     for iso in &iso_targets {
+        if lock.is_some() {
+            recovery::clean_up_interrupted_install(&iso.plugin_dir, opts.quiet);
+        }
         sync_isolated(&source, &dst, &prefs, opts.quiet, iso)?;
     }
+    drop(lock);
     if is_global && !opts.skip_enable && agy_probe.available {
         let enabled = agy_cli::enable_plugin_via_agy(PLUGIN_NAME);
         if !opts.quiet {
@@ -573,6 +588,12 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         return Err(format!(
             "Post-install health check failed: {}",
             outcome.failure_cause()
+        ));
+    }
+    if let Some(error) = shim_error {
+        return Err(format!(
+            "The plugin is installed and works, but its PATH commands are not: {error} Move that file away and run '{} install --bin-shim', or choose another directory with --bin-shim-dir <dir>.",
+            native_binary_path(&dst).display()
         ));
     }
     if !opts.quiet {
@@ -694,6 +715,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         }
         return Ok(());
     }
+    let lock = recovery::lock_plugin(&dst, opts.quiet);
     if check_shims {
         let _ = shims::remove_bin_shims(&dst, &opts.bin_shim_dir, opts.quiet)?;
     }
@@ -751,6 +773,10 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
+    if lock.is_some() {
+        recovery::remove_leftovers(&dst);
+    }
+    drop(lock);
     clean_swarm_rules(opts);
     Ok(())
 }
