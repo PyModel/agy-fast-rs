@@ -5,7 +5,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -200,7 +199,7 @@ fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
     agy_cli::spawn_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
-        Duration::from_secs(6),
+        agy_cli::PROBE_TIMEOUT,
         "updater smoke",
     )
     .is_ok_and(|cap| {

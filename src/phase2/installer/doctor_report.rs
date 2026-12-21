@@ -12,8 +12,8 @@ use crate::phase2::benchmark::suggest::TuningRecommendation;
 
 use super::{
     INSTALLER_VERSION, SPILL_SCAN_MAX_ENTRIES, SPILL_TTL_MS, canonicalize_entry_compare_path,
-    config, escape_posix_double_quoted, format_byte_size, is_safe_owned_entry, lstat_safe,
-    now_epoch_ms, path_exists,
+    config, doctor::host_files, format_byte_size, is_safe_owned_entry, lstat_safe, now_epoch_ms,
+    path_exists,
 };
 
 static SPILL_RE: LazyLock<Option<Regex>> =
@@ -177,6 +177,15 @@ pub(crate) fn print_doctor_text_report(
     if !s("mcpCommand").is_empty() {
         println!("  - MCP command : {}", s("mcpCommand"));
     }
+    for problem in rep
+        .get("problems")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        println!("  - Plugin      : FAILED ({problem})");
+    }
     println!("  - MCP server  : {mcp_line}");
     println!(
         "  - Tool loading: {} ({}/{} eager) | Rules: {} ({}, ~{} tok) | Host: {} ({})",
@@ -211,39 +220,31 @@ pub(crate) fn print_doctor_text_report(
         ss("updater", "channel")
     );
 
-    let fmt_scope_path = |p: &Path| {
-        let norm = p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
-        if cfg!(windows) {
-            norm
-        } else {
-            escape_posix_double_quoted(&norm)
-        }
-    };
     let non_global = canonicalize_entry_compare_path(target_dir)
         != canonicalize_entry_compare_path(&config::get_global_plugin_dir());
 
     if sb("routingReminders", "enabled") && !sb("routingReminders", "hookInstalled") {
-        let repair_cmd = if let Some(proj) = project_dir {
-            format!(
-                "agy-fast install --project \"{}\" --force",
-                fmt_scope_path(proj)
-            )
-        } else if non_global {
-            format!(
-                "agy-fast install --target \"{}\" --force",
-                fmt_scope_path(Path::new(s("targetDir")))
-            )
-        } else {
-            "agy-fast install --force".to_owned()
-        };
-        println!("      Warning: routing hook missing from hooks.json; run '{repair_cmd}'.");
+        println!(
+            "      Warning: routing hook missing from hooks.json; run '{}'.",
+            host_files::repair_command(target_dir, project_dir)
+        );
+    }
+
+    for warning in rep
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        println!("  - Warning     : {warning}");
     }
 
     if b("agyCli") {
-        let val = if b("agyValidated") {
-            "PASSED (--strict)"
-        } else {
-            "FAILED"
+        let val = match rep.get("agyValidated").and_then(Value::as_bool) {
+            Some(true) => "PASSED (--strict)",
+            Some(false) => "FAILED",
+            None => "skipped",
         };
         let plug = rep
             .get("agyPluginEnabled")
@@ -339,7 +340,7 @@ pub(crate) fn print_doctor_text_report(
         );
     }
     if check_storage {
-        let tref = fmt_scope_path(Path::new(s("targetDir")));
+        let tref = host_files::quotable_path(Path::new(s("targetDir")));
         println!(
             "  - Swarm brief : agy-fast swarm-brief{}",
             if non_global {

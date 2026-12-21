@@ -246,8 +246,12 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             sync_iso,
             opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed,
         );
-        if !doctor::run_doctor(&dst, opts.quiet, &doc)?.ok {
-            return Err("Post-update health check failed.".into());
+        let outcome = doctor::run_doctor(&dst, opts.quiet, &doc)?;
+        if !outcome.ok {
+            return Err(format!(
+                "Post-update health check failed: {}",
+                outcome.failure_cause()
+            ));
         }
         if !opts.quiet {
             println!(

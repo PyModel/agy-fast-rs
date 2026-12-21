@@ -20,8 +20,11 @@ use super::{
 use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::resolve_path;
 
-const AGY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
-const AGY_INSTALL_TIMEOUT: Duration = Duration::from_secs(15);
+// A healthy program answers in milliseconds. The limits only bound a hang, so they leave room for
+// a busy machine and for the first start of a new binary, which macOS scans.
+const AGY_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_INSTALL_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const AGY_PIPE_CAP_BYTES: u64 = 512 * 1024;
 const AGY_PIPE_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -41,7 +44,8 @@ pub struct AgyProbe {
 
 #[derive(Debug, Clone)]
 pub struct AgyValidateResult {
-    pub ok: bool,
+    /// `None` when `agy` gave no verdict: it timed out, or it is too old for this check.
+    pub verdict: Option<bool>,
     pub output: String,
     pub error_count: usize,
     pub warning_count: usize,
@@ -352,17 +356,19 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
         Ok(res) => res,
         Err(err) => {
             return AgyValidateResult {
-                ok: false,
+                verdict: None,
                 output: err,
-                error_count: 1,
+                error_count: 0,
                 warning_count: 0,
             };
         }
     };
     let (mut error_count, mut warning_count) = (0usize, 0usize);
+    let mut verdict = ok.then_some(true);
     if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(findings) = parsed.get("findings").and_then(Value::as_array)
     {
+        verdict = Some(ok);
         for f in findings {
             match f.get("severity").and_then(Value::as_str) {
                 Some("error") => error_count += 1,
@@ -377,7 +383,7 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
         .collect::<Vec<_>>()
         .join("\n");
     AgyValidateResult {
-        ok,
+        verdict,
         output,
         error_count,
         warning_count,
@@ -567,7 +573,7 @@ pub(crate) fn verify_mcp_binary_live(
     let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
-        AGY_CMD_TIMEOUT,
+        PROBE_TIMEOUT,
         "MCP server",
     )?;
     let (stdout, stderr) = (
@@ -694,7 +700,7 @@ pub(crate) fn verify_session_start_hook_live(
     let cap = spawn_probe_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
-        AGY_CMD_TIMEOUT,
+        PROBE_TIMEOUT,
         "SessionStart hook",
     )?;
     if !cap.status.success() {

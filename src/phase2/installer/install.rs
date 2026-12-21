@@ -570,7 +570,10 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let doc = post_action_doctor_options(&dst, opts, sync_iso, want_shims);
     let outcome = doctor::run_doctor_with_agy_probe(&dst, opts.quiet, &doc, Some(agy_probe))?;
     if !outcome.ok {
-        return Err("Post-install health check failed.".into());
+        return Err(format!(
+            "Post-install health check failed: {}",
+            outcome.failure_cause()
+        ));
     }
     if !opts.quiet {
         println!(

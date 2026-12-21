@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 
 use super::super::super::updater::compare_semver;
 use super::super::{
-    INSTALLER_VERSION, agy_cli, agy_cli::IsolatedProfile, config, is_executable_file, mcp_config,
-    native_binary_path,
+    INSTALLER_VERSION, agy_cli, agy_cli::IsolatedProfile, is_executable_file, mcp_config,
 };
+use super::host_files::{HostFiles, mcp_command};
 use super::trust::{is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow};
 use crate::utils::exec_utils::find_binary_in_path_sync;
 
@@ -75,16 +75,14 @@ pub(super) fn versions_json(
 }
 
 /// The executable and arguments that Antigravity launches for a copied profile, when they are
-/// safe to run. A profile without a `command` runs its bundled binary.
+/// safe to run.
 fn trusted_profile_command(plugin_dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
-    let cfg = config::read_json_safe(&plugin_dir.join("mcp_config.json"));
-    let configured = cfg
-        .as_ref()
-        .and_then(|c| c.get("mcpServers")?.pointer("/fast/command")?.as_str())
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
-    let command = match configured {
-        None => native_binary_path(plugin_dir),
+    let files = HostFiles::read(plugin_dir, "agy-fast install --force");
+    files.manifest?;
+    files.hooks?;
+    let cfg = files.mcp?;
+    let command = match mcp_command(&cfg) {
+        None => return Err("mcp_config.json has no server command".to_owned()),
         Some(c)
             if c.contains(['/', '\\']) && !c.contains('$') && is_executable_file(Path::new(c)) =>
         {
@@ -100,7 +98,7 @@ fn trusted_profile_command(plugin_dir: &Path) -> Result<(PathBuf, Vec<String>), 
             ));
         }
     };
-    let args = mcp_config::extract_configured_mcp_tools(cfg.as_ref()).mcp_raw_args;
+    let args = mcp_config::extract_configured_mcp_tools(Some(&cfg)).mcp_raw_args;
     (is_trusted_native_mcp_executable_with_allow(&command, plugin_dir, None, None, None)
         && is_safe_mcp_server_args(&args))
     .then_some((command, args))

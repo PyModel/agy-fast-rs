@@ -101,3 +101,10 @@ agy-fast uninstall
 - **Symptom:** `agy-fast doctor` finds all tools, and `/mcp` lists `agy-fast_fast`. In a session, the model has no `call_mcp_tool`, or a call fails with `tool batch_search is not enabled for server agy-fast_fast`. This applies to every MCP server. `agy-fast doctor` prints `CLI skills  : WARNING`.
 - **Cause:** `~/.gemini/antigravity-cli/skills` holds skills with too much description text. `agy` 1.6.1 then does not declare `call_mcp_tool`. In tests, 45.6 KB of descriptions kept the tools and 51.8 KB removed them; the number of skills did not matter. Skill managers often link the same skills into `~/.gemini/antigravity-cli/skills` and `~/.gemini/config/skills`.
 - **Fix:** Keep the skills in `~/.gemini/config/skills`, which does not have this effect, and reduce `~/.gemini/antigravity-cli/skills`. Running sessions can still read skill files through the old path, so change it when they are done. If a skill manager fills the directory, remove it from that tool's targets. Then start a new session.
+
+## 14. `doctor` Reports a Damaged, Unreachable or Disabled Plugin
+
+- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that Antigravity has the plugin disabled.
+- **Cause:** Antigravity cannot load the plugin in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`.
+- **Fix:** Run the command in the message: `agy-fast install --force` restores the files, and `agy plugin enable agy-fast` enables the plugin. Then start a new session.
+- **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
