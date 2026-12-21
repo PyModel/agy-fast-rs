@@ -3,6 +3,7 @@
 //! spans, MCP framing fragmentation, and compact diagnostics survival.
 //! All tests run strictly offline inside temporary directories.
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -229,7 +230,7 @@ fn mcp_content_length_framing_survives_arbitrary_chunk_splits() -> TestResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn_busy_retry()?;
     let Some(mut stdin) = child.stdin.take() else {
         return Err("missing child stdin".into());
     };

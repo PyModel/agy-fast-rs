@@ -1,0 +1,32 @@
+# cargo-nextest configuration. CI pins the nextest version in .github/workflows/ci.yml.
+#
+# Local runs use the default profile: no retries, so an intermittent failure
+# shows up where it happens. CI uses the `ci` profile below.
+
+[profile.default]
+# Per-test timeout: report a test as slow after 60 s and kill it after 3 periods
+# plus a 10 s grace (190 s), so a hung test fails on its own instead of eating
+# the job timeout. Slowest test seen: 130 s on a macOS Intel runner.
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[profile.ci]
+fail-fast = false
+# Retry a failed test up to 2 more times. A test that passes on a retry is
+# reported as FLAKY (nextest output, JUnit <flakyFailure>, and a warning
+# annotation from scripts/ci_test_report.py). It still counts as a pass.
+retries = { backoff = "exponential", count = 2, delay = "2s", max-delay = "10s", jitter = true }
+flaky-result = "pass"
+failure-output = "immediate-final"
+final-status-level = "flaky"
+# Timeouts nest so the JUnit report is always written:
+#   one hung test, 3 attempts x 190 s + backoff  ~ 9.6 min
+#   < this global timeout                          11 min
+#   < CI Test step (tests prebuilt)                13 min
+#   < check.sh test step (includes the build)      15 min
+global-timeout = "11m"
+
+[profile.ci.junit]
+# Written to target/nextest/ci/junit.xml.
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true

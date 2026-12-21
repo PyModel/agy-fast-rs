@@ -4,6 +4,16 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1](https://github.com/PyModel/agy-fast-rs/compare/v0.8.0...v0.8.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **telemetry:** account for every event a server fails to record ([92df54e](https://github.com/PyModel/agy-fast-rs/commit/92df54e443a6e77c3a3df1bca1ebb9e805fd6450)) by @elkaix
+* **telemetry:** account for every event a server fails to record ([429032f](https://github.com/PyModel/agy-fast-rs/commit/429032f8e0102e2879c1ba5699b1f113fd422be1)) by @elkaix
+* **telemetry:** address review of drop accounting ([4caf4e1](https://github.com/PyModel/agy-fast-rs/commit/4caf4e1ff8e51cc0ffd3506523e789425f523f3e)) by @elkaix
+* **telemetry:** treat a short write as final ([95d46d5](https://github.com/PyModel/agy-fast-rs/commit/95d46d5f76edf6786f09b05cf40b74cc08226be6)) by @elkaix
+
 ## [0.8.0](https://github.com/PyModel/agy-fast-rs/compare/v0.7.2...v0.8.0) (2026-12-21)
 
 

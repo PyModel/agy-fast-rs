@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::fs;
 
 use agy_fast::tools::apply_edits::run_apply_edits;
@@ -440,7 +442,7 @@ fn disk_index_rescans_external_changes_across_processes() -> TestResult {
             .env("AGY_FAST_CACHE_DIR", &cache)
             .env("AGY_FAST_INDEX_DISK_CACHE", "1")
             .args(["--cli", "search", "--text", "needle"])
-            .output()?;
+            .output_busy_retry()?;
         assert!(out.status.success(), "{out:?}");
         Ok(String::from_utf8(out.stdout)?)
     };
