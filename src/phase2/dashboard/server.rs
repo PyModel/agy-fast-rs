@@ -532,11 +532,6 @@ impl DashboardServer {
                         continue;
                     };
                     if accept_state.active_http.load(Ordering::Relaxed) >= MAX_HTTP_CONNS {
-                        eprintln!(
-                            "DASHDIAG port {} accept: 503 at active_http {}",
-                            accept_state.port,
-                            accept_state.active_http.load(Ordering::Relaxed)
-                        );
                         let mut s = stream;
                         respond_text(
                             &mut s,
@@ -548,18 +543,12 @@ impl DashboardServer {
                     }
                     let conn_state = Arc::clone(&accept_state);
                     accept_state.active_http.fetch_add(1, Ordering::Relaxed);
-                    let spawned = thread::Builder::new()
+                    let _ = thread::Builder::new()
                         .name("agy-fast-dash-conn".to_owned())
                         .spawn(move || {
                             handle_connection(stream, &conn_state);
                             conn_state.active_http.fetch_sub(1, Ordering::Relaxed);
                         });
-                    if let Err(err) = spawned {
-                        eprintln!(
-                            "DASHDIAG port {} accept: conn thread spawn failed: {err}",
-                            accept_state.port
-                        );
-                    }
                 }
             })
             .map_err(|err| format!("Failed to start dashboard HTTP thread: {err}"))?;
@@ -897,20 +886,8 @@ fn write_json_error(stream: &mut TcpStream, msg: &str, head_only: bool) {
 fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
     let req = match read_http_request(&mut stream) {
         Ok(Some(req)) => req,
-        Ok(None) => {
-            eprintln!(
-                "DASHDIAG port {} conn {:?}: empty request (EOF before any line)",
-                state.port,
-                stream.peer_addr()
-            );
-            return;
-        }
+        Ok(None) => return,
         Err(status) => {
-            eprintln!(
-                "DASHDIAG port {} conn {:?}: read_http_request -> {status}",
-                state.port,
-                stream.peer_addr()
-            );
             respond_text(&mut stream, status, status.as_bytes(), false);
             return;
         }
