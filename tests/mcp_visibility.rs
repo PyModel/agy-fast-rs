@@ -121,6 +121,40 @@ fn description_size_covers_folded_text_and_skips_other_keys_and_the_body() -> Te
     Ok(())
 }
 
+#[test]
+fn a_scan_that_misses_description_text_reports_partial() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let long = tmp.path().join("long");
+    let huge = |_: usize| format!("description: {}", "d".repeat(30_000));
+    install_skills(&long.join("store"), &cli_dir(&long), 1, &huge)?;
+    let got = cli_skills(&long);
+    assert_eq!(got["partial"], true, "the front matter is cut: {got}");
+
+    let plain = tmp.path().join("plain");
+    install_skills(&plain.join("store"), &cli_dir(&plain), 1, &|_| {
+        "description: short".to_owned()
+    })?;
+    fs::create_dir_all(cli_dir(&plain).join("no-skill-file"))?;
+    fs::write(cli_dir(&plain).join("README.md"), "text")?;
+    let got = cli_skills(&plain);
+    assert_eq!(got["partial"], false, "other entries are normal: {got}");
+
+    // The scan does not follow a linked `SKILL.md`, so it must say that it skipped one.
+    #[cfg(unix)]
+    {
+        let linked = cli_dir(&plain).join("linked-file");
+        fs::create_dir_all(&linked)?;
+        std::os::unix::fs::symlink(
+            plain.join("store").join("skill-000").join("SKILL.md"),
+            linked.join("SKILL.md"),
+        )?;
+        let got = cli_skills(&plain);
+        assert_eq!(got["skills"], 1, "{got}");
+        assert_eq!(got["partial"], true, "{got}");
+    }
+    Ok(())
+}
+
 fn recommendation_ids(report: &Value) -> Vec<String> {
     generate_tuning_recommendations_with_telemetry(None, Some(report), None)
         .into_iter()

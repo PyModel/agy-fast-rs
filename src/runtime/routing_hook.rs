@@ -230,10 +230,16 @@ fn cli_reminder_text(searches: usize, cli: &str) -> String {
     };
     let full = text(cli);
     if full.len() < MAX_REMINDER_BYTES {
-        full
-    } else {
-        text("agy-fast-mcp --cli")
+        return full;
     }
+    // Keep a long path if any text can hold it: it means that the bare name is not on `PATH`.
+    let short = format!(
+        "agy-fast: {searches} shell searches. Batch them: `{cli} search --text foo --git \"log -5\"`."
+    );
+    if short.len() < MAX_REMINDER_BYTES {
+        return short;
+    }
+    text("agy-fast-mcp --cli")
 }
 
 fn reminder_text(searches: usize, cli: &str) -> String {
@@ -479,10 +485,18 @@ mod tests {
         assert!(fallback.contains("batch_search"));
         assert!(!fallback.contains("agy-fast-mcp --cli"));
 
-        let cli_only = cli_reminder_text(12, &long);
-        assert!(cli_only.len() < MAX_REMINDER_BYTES, "{}", cli_only.len());
-        assert!(cli_only.contains("agy-fast-mcp --cli search"));
-        assert!(!cli_only.contains("batch_search"));
+        // The CLI-only text also keeps a long path while it fits, because the bare name may not be
+        // on `PATH`.
+        for (cli, shown) in [
+            ("agy-fast-mcp --cli", "agy-fast-mcp --cli"),
+            (long.as_str(), long.as_str()),
+            (ultra_long.as_str(), "agy-fast-mcp --cli"),
+        ] {
+            let text = cli_reminder_text(12, cli);
+            assert!(text.len() < MAX_REMINDER_BYTES, "{}: {text}", text.len());
+            assert!(text.contains(&format!("`{shown} search ")), "{text}");
+            assert!(!text.contains("batch_search"), "{text}");
+        }
     }
 
     #[test]

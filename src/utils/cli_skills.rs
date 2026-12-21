@@ -7,6 +7,7 @@
 //! servers. Skills in `<gemini>/config/skills` do not have this effect.
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -27,7 +28,7 @@ pub(crate) struct CliSkills {
     pub dir: PathBuf,
     pub skills: usize,
     pub description_bytes: u64,
-    /// The scan stopped early, so the real numbers are higher.
+    /// The scan stopped early or could not read some text, so the real numbers may be higher.
     pub partial: bool,
 }
 
@@ -37,17 +38,18 @@ impl CliSkills {
     }
 }
 
-/// Bytes of the `description` value in the YAML front matter, with folded lines included.
-fn description_bytes(head: &str) -> usize {
+/// Bytes of the `description` value in the YAML front matter, with folded lines included, and
+/// whether the front matter ends inside `head`.
+fn description_bytes(head: &str) -> (usize, bool) {
     let mut lines = head.lines();
     if lines.next().map(str::trim_end) != Some("---") {
-        return 0;
+        return (0, true);
     }
     let mut total = 0usize;
     let mut in_description = false;
     for line in lines {
         if line.trim_end() == "---" {
-            break;
+            return (total, true);
         }
         if line.starts_with([' ', '\t']) || line.trim().is_empty() {
             if in_description {
@@ -66,7 +68,15 @@ fn description_bytes(head: &str) -> usize {
             }
         });
     }
-    total
+    (total, false)
+}
+
+/// Whether a failed read of `SKILL.md` means only that the entry is not a skill.
+fn is_not_a_skill(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput
+    )
 }
 
 /// Measures `<app_dir>/skills`; `None` when the directory does not exist.
@@ -79,12 +89,20 @@ pub(crate) fn measure_cli_skills(
     stop_at: Option<u64>,
 ) -> Option<CliSkills> {
     let dir = app_dir.join("skills");
-    let entries = std::fs::read_dir(&dir).ok()?;
+    let entries = std::fs::read_dir(&dir);
     let mut found = CliSkills {
         dir,
         skills: 0,
         description_bytes: 0,
         partial: false,
+    };
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(err) if is_not_a_skill(err.kind()) => return None,
+        Err(_) => {
+            found.partial = true;
+            return Some(found);
+        }
     };
     for (seen, entry) in entries.enumerate() {
         if seen >= MAX_SKILLS
@@ -95,13 +113,19 @@ pub(crate) fn measure_cli_skills(
             break;
         }
         // Skill managers link each skill directory, so the entry type says nothing here.
-        let Ok(head) = entry.and_then(|e| {
+        let head = match entry.and_then(|e| {
             read_regular_file_nofollow_prefix(&e.path().join("SKILL.md"), MAX_FRONT_MATTER_BYTES)
-        }) else {
-            continue;
+        }) {
+            Ok(head) => head,
+            Err(err) => {
+                found.partial |= !is_not_a_skill(err.kind());
+                continue;
+            }
         };
         found.skills += 1;
-        let bytes = description_bytes(&String::from_utf8_lossy(&head));
+        let (bytes, complete) = description_bytes(&String::from_utf8_lossy(&head));
+        let cut = u64::try_from(head.len()).is_ok_and(|n| n >= MAX_FRONT_MATTER_BYTES);
+        found.partial |= cut && !complete;
         found.description_bytes = found
             .description_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
@@ -129,18 +153,21 @@ mod tests {
 
     #[test]
     fn description_bytes_reads_the_front_matter_only() {
-        assert_eq!(description_bytes("---\ndescription: abc\n---\n"), 3);
-        assert_eq!(description_bytes("---\r\ndescription: abc\r\n---\r\n"), 3);
-        assert_eq!(
-            description_bytes("---\ndescription: |\n  ab\n\n  cd\nname: x\n  y\n---\n"),
-            4
-        );
-        assert_eq!(
-            description_bytes("---\nname: abc\n---\ndescription: x\n"),
-            0
-        );
-        assert_eq!(description_bytes("description: abc\n"), 0);
-        assert_eq!(description_bytes(""), 0);
+        for (head, bytes, complete) in [
+            ("---\ndescription: abc\n---\n", 3, true),
+            ("---\r\ndescription: abc\r\n---\r\n", 3, true),
+            (
+                "---\ndescription: |\n  ab\n\n  cd\nname: x\n  y\n---\n",
+                4,
+                true,
+            ),
+            ("---\nname: abc\n---\ndescription: x\n", 0, true),
+            ("---\ndescription: abc", 3, false),
+            ("description: abc\n", 0, true),
+            ("", 0, true),
+        ] {
+            assert_eq!(description_bytes(head), (bytes, complete), "{head:?}");
+        }
     }
 
     #[test]

@@ -15,6 +15,14 @@ Branch: `fix/cli-mcp-visibility` (from `origin/main` `4fdf38c`).
 - The size decides, not the number of skills, so the check measures description bytes.
 - Replay of 172 recorded sessions through both hook binaries: 185 reminders before, 76 after.
 
+- Interactive mode (`--prompt-interactive`) gives the same results: tools offered with 99 linked skills (32 KB) plus 619 in `config/skills`, missing with 617 linked skills.
+
+## Review Fixes (PR #44)
+
+- [x] `R1` The `--cli`-only reminder keeps a long resolved path in a shorter text before it uses the bare name.
+- [x] `R2` `cliSkills.partial` is `true` when an entry or the directory cannot be read, and when the front matter is longer than the 16 KiB prefix.
+- Declined: record the reminder only after the skill scan. A stalled disk would then delay every model call; now it can delay at most three calls per conversation.
+
 ## Open
 
 - `S4` (candidate) The "1-1.5 s review" figure in the rules needs a timing per permission mode.
