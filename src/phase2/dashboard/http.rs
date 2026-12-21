@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
     ParseTimeFilterOptions, SessionKind, parse_positive_int, parse_time_filter,
@@ -15,6 +15,7 @@ use super::{DashboardQueryFilter, DashboardTimeWindow};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const LIVE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 pub(super) const SSE_RESPONSE_HEADER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
 
@@ -31,6 +32,7 @@ pub(super) struct ParsedRequest {
 pub(super) fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<Option<ParsedRequest>, &'static str> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let max_read = u64::try_from(MAX_HEADER_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     let limited = stream
@@ -41,10 +43,22 @@ pub(super) fn read_http_request(
     let mut total_bytes = 0usize;
     let mut lines = Vec::new();
     loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("408 Request Timeout");
+        };
+        let _ = reader
+            .get_ref()
+            .get_ref()
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         let mut buf = Vec::new();
         let read = reader
             .read_until(b'\n', &mut buf)
-            .map_err(|_| "400 Bad Request")?;
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    "408 Request Timeout"
+                }
+                _ => "400 Bad Request",
+            })?;
         if read == 0 {
             return if lines.is_empty() {
                 Ok(None)
@@ -173,6 +187,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[inline(never)]
 pub(super) fn parse_query_filter(
     query: &str,
     default_window: DashboardTimeWindow,
@@ -260,35 +275,39 @@ pub(super) fn parse_query_filter(
         if days.is_some() && since_ms.is_some() {
             return Err("Cannot combine days and since".to_owned());
         }
-        if days.is_some()
-            && until_ms.is_none()
-            && default_window.days == days
-            && default_window.until_ms.is_none()
-        {
-            default_window
-        } else {
-            let resolved_since = if let Some(d) = days {
-                let now = std::time::SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .and_then(|dur| i64::try_from(dur.as_millis()).ok())
-                    .unwrap_or(0);
-                // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
-                let bucketed_now = now - now.rem_euclid(60_000);
-                Some(
-                    bucketed_now
-                        .saturating_sub(i64::try_from(d).unwrap_or(7).saturating_mul(86_400_000)),
-                )
+        if let Some(d) = days {
+            let now = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|dur| i64::try_from(dur.as_millis()).ok())
+                .unwrap_or(0);
+            // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
+            let bucketed_now = now - now.rem_euclid(60_000);
+            let expected_since = bucketed_now
+                .saturating_sub(i64::try_from(d).unwrap_or(7).saturating_mul(86_400_000));
+            if until_ms.is_none()
+                && default_window.days == days
+                && default_window.until_ms.is_none()
+                && default_window
+                    .since_ms
+                    .is_some_and(|s| expected_since.saturating_sub(s).abs() < 60_000)
+            {
+                default_window
             } else {
-                since_ms
-            };
-            if let (Some(s), Some(u)) = (resolved_since, until_ms)
+                DashboardTimeWindow {
+                    since_ms: Some(expected_since),
+                    until_ms,
+                    days,
+                }
+            }
+        } else {
+            if let (Some(s), Some(u)) = (since_ms, until_ms)
                 && s > u
             {
                 return Err("since must be <= until".to_owned());
             }
             DashboardTimeWindow {
-                since_ms: resolved_since,
+                since_ms,
                 until_ms,
                 days,
             }
@@ -318,6 +337,7 @@ pub(super) fn write_simple_response(
     body: &[u8],
     head_only: bool,
 ) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\

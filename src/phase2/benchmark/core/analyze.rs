@@ -29,6 +29,71 @@ pub fn analyze_single_session(
     surface: &str,
     session_id: &str,
 ) -> AnalyzedSession {
+    let session_kind = session.identity.kind;
+    if session.steps.is_empty() {
+        return AnalyzedSession {
+            session_id: session_id.to_owned(),
+            surface: surface.to_owned(),
+            kind: session_kind,
+            uses_agy_fast: false,
+            first_ts_ms: None,
+            last_ts_ms: None,
+            bench: SessionBenchAccum {
+                kind: session_kind,
+                has_startup_snapshot: session.identity.has_startup_snapshot,
+                ..SessionBenchAccum::default()
+            },
+            model_benches: Vec::new(),
+            turns: Vec::new(),
+        };
+    }
+
+    let (acc, turns, first_ts_ms, last_ts_ms) = analyze_session_inner(session, None);
+    let mut distinct_models: Vec<String> = Vec::new();
+    for t in &turns {
+        if !distinct_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&t.model))
+        {
+            distinct_models.push(t.model.clone());
+        }
+    }
+    let model_benches = if distinct_models.len() > 1 {
+        distinct_models
+            .into_iter()
+            .map(|m| {
+                let (b, ..) = analyze_session_inner(session, Some(&m));
+                (m, b)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let uses_agy_fast = acc.session_fast_calls > 0;
+    AnalyzedSession {
+        session_id: session_id.to_owned(),
+        surface: surface.to_owned(),
+        kind: session_kind,
+        uses_agy_fast,
+        first_ts_ms,
+        last_ts_ms,
+        bench: acc,
+        model_benches,
+        turns,
+    }
+}
+
+#[inline(never)]
+fn analyze_session_inner(
+    session: &LoadedSession,
+    model_filter: Option<&str>,
+) -> (
+    SessionBenchAccum,
+    Vec<TurnTokenRecord>,
+    Option<i64>,
+    Option<i64>,
+) {
     let steps = &session.steps;
     let session_kind = session.identity.kind;
     let mut acc = SessionBenchAccum {
@@ -39,19 +104,6 @@ pub fn analyze_single_session(
     let mut turns: Vec<TurnTokenRecord> = Vec::new();
     let mut first_ts_ms: Option<i64> = None;
     let mut last_ts_ms: Option<i64> = None;
-
-    if steps.is_empty() {
-        return AnalyzedSession {
-            session_id: session_id.to_owned(),
-            surface: surface.to_owned(),
-            kind: session_kind,
-            uses_agy_fast: false,
-            first_ts_ms: None,
-            last_ts_ms: None,
-            bench: acc,
-            turns,
-        };
-    }
 
     let mut first_turn_ctx_recorded = false;
     let mut session_media_count = 0u64;
@@ -118,7 +170,9 @@ pub fn analyze_single_session(
         }
         if st == "ERROR_MESSAGE" {
             between_cache_error = true;
-            if has_network_disconnect_error(step.error.as_ref(), step.content.as_ref()) {
+            if model_filter.is_none()
+                && has_network_disconnect_error(step.error.as_ref(), step.content.as_ref())
+            {
                 acc.network_error_count += 1;
             }
             continue;
@@ -127,10 +181,70 @@ pub fn analyze_single_session(
             continue;
         }
 
+        let t_planner = parse_time_ms(step.created_at.as_deref());
+        let safe_out_tok = value_to_non_neg_f64(step.output_tokens.as_ref());
+        let safe_in_tok = value_to_non_neg_f64(step.input_tokens.as_ref());
+        let safe_cache_tok = value_to_non_neg_f64(step.cache_read_tokens.as_ref());
+        let ctx_tok = safe_in_tok + safe_cache_tok;
+        let cur_model = step
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let calls: &[TranscriptToolCall] = step.tool_calls.as_deref().unwrap_or(&[]);
+        let has_blocking_tool = calls.iter().any(|c| {
+            c.name
+                .as_deref()
+                .is_some_and(|n| BLOCKING_TOOLS.contains(&n))
+        });
+        let has_plan_mode_tool = calls.iter().any(|c| {
+            c.name
+                .as_deref()
+                .is_some_and(|n| PLAN_MODE_TOOLS.contains(&n))
+        });
+
+        let cur_model_label = cur_model.as_deref().unwrap_or("(unknown)");
+        if model_filter.is_some_and(|want| !cur_model_label.eq_ignore_ascii_case(want)) {
+            prev_turn_had_user_input_between = false;
+            if t_planner.is_some() {
+                prev_planner_ms = t_planner;
+            }
+            prev_single_tool_name = None;
+            prev_turn_had_calls = !calls.is_empty();
+            if ctx_tok > 0.0 {
+                flush_miss_streak(&mut miss_streak, &mut acc.cache_miss);
+                prev_cache_ctx_tok = Some(ctx_tok);
+                prev_cache_planner_ms = t_planner;
+                prev_cache_model = cur_model;
+                prev_cache_had_calls = !calls.is_empty();
+                prev_cache_had_blocking_tool = has_blocking_tool;
+                prev_cache_had_plan_switch = has_plan_mode_tool;
+                between_cache_user_input = false;
+                between_cache_sys_msg = false;
+                between_cache_plan_notice = false;
+                between_cache_error = step.status.as_deref() == Some("ERROR");
+            } else if step.status.as_deref() == Some("ERROR") {
+                between_cache_error = true;
+            } else {
+                flush_miss_streak(&mut miss_streak, &mut acc.cache_miss);
+                prev_cache_ctx_tok = None;
+                prev_cache_planner_ms = None;
+                prev_cache_model = None;
+                prev_cache_had_calls = false;
+                prev_cache_had_blocking_tool = false;
+                prev_cache_had_plan_switch = false;
+                between_cache_user_input = false;
+                between_cache_sys_msg = false;
+                between_cache_plan_notice = false;
+                between_cache_error = false;
+            }
+            continue;
+        }
+
         acc.has_planner = true;
         acc.llm_turns += 1;
 
-        let t_planner = parse_time_ms(step.created_at.as_deref());
         if let Some(ms) = t_planner {
             first_ts_ms = Some(first_ts_ms.map_or(ms, |cur| cur.min(ms)));
             last_ts_ms = Some(last_ts_ms.map_or(ms, |cur| cur.max(ms)));
@@ -152,24 +266,12 @@ pub fn analyze_single_session(
             prev_planner_ms = t_planner;
         }
 
-        let safe_out_tok = value_to_non_neg_f64(step.output_tokens.as_ref());
-        let safe_in_tok = value_to_non_neg_f64(step.input_tokens.as_ref());
-        let safe_cache_tok = value_to_non_neg_f64(step.cache_read_tokens.as_ref());
-        let ctx_tok = safe_in_tok + safe_cache_tok;
         let in_tok = non_neg_f64_to_u64(safe_in_tok);
         let cache_tok = non_neg_f64_to_u64(safe_cache_tok);
         let out_tok = non_neg_f64_to_u64(safe_out_tok);
         acc.total_input_tokens = acc.total_input_tokens.saturating_add(in_tok);
         acc.total_cache_read_tokens = acc.total_cache_read_tokens.saturating_add(cache_tok);
         acc.total_output_tokens = acc.total_output_tokens.saturating_add(out_tok);
-
-        let cur_model = step
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let calls: &[TranscriptToolCall] = step.tool_calls.as_deref().unwrap_or(&[]);
 
         let mut est_thinking_tok = 0u64;
         if safe_out_tok > 0.0 {
@@ -222,17 +324,6 @@ pub fn analyze_single_session(
             acc.first_turn_context = Some(ctx_tok);
             first_turn_ctx_recorded = true;
         }
-
-        let has_blocking_tool = calls.iter().any(|c| {
-            c.name
-                .as_deref()
-                .is_some_and(|n| BLOCKING_TOOLS.contains(&n))
-        });
-        let has_plan_mode_tool = calls.iter().any(|c| {
-            c.name
-                .as_deref()
-                .is_some_and(|n| PLAN_MODE_TOOLS.contains(&n))
-        });
 
         let mut turn_cache_miss = false;
         if ctx_tok > 0.0 {
@@ -559,17 +650,7 @@ pub fn analyze_single_session(
         acc.tool_media_count = session_tool_media_count;
     }
 
-    let uses_agy_fast = acc.session_fast_calls > 0;
-    AnalyzedSession {
-        session_id: session_id.to_owned(),
-        surface: surface.to_owned(),
-        kind: session_kind,
-        uses_agy_fast,
-        first_ts_ms,
-        last_ts_ms,
-        bench: acc,
-        turns,
-    }
+    (acc, turns, first_ts_ms, last_ts_ms)
 }
 
 pub fn analyze_transcript_sessions(sessions: &[LoadedSession]) -> BenchmarkMetrics {

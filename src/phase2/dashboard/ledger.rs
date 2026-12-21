@@ -143,11 +143,22 @@ fn upsert_acc<'l, 'k>(
 
 #[inline(never)]
 fn sort_token_accums(list: &mut [(&str, TokenAccum)]) {
-    list.sort_by(|a, b| {
-        b.1.total_tokens()
-            .cmp(&a.1.total_tokens())
-            .then_with(|| a.0.cmp(b.0))
-    });
+    for i in 1..list.len() {
+        let mut j = i;
+        while j > 0 {
+            let (a, b) = (&list[j - 1], &list[j]);
+            let ord =
+                b.1.total_tokens()
+                    .cmp(&a.1.total_tokens())
+                    .then_with(|| a.0.cmp(b.0));
+            if ord.is_gt() {
+                list.swap(j - 1, j);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 fn upsert_bucket<'a>(
@@ -699,7 +710,7 @@ pub fn build_dashboard_snapshot(
         });
     }
 
-    session_rows.sort_by(|a, b| {
+    session_rows.sort_unstable_by(|a, b| {
         b.last_ts_ms
             .cmp(&a.last_ts_ms)
             .then_with(|| b.total_tokens.cmp(&a.total_tokens))

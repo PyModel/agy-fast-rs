@@ -213,6 +213,7 @@ pub struct AnalyzedSession {
     pub first_ts_ms: Option<i64>,
     pub last_ts_ms: Option<i64>,
     pub bench: SessionBenchAccum,
+    pub model_benches: Vec<(String, SessionBenchAccum)>,
     pub turns: Vec<TurnTokenRecord>,
 }
 
@@ -685,6 +686,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
 
 /// Build a per-session accumulator restricted strictly to turns matching `model`.
 #[must_use]
+#[inline(never)]
 pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) -> SessionBenchAccum {
     if session
         .turns
@@ -692,6 +694,13 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
         .all(|t| t.model.eq_ignore_ascii_case(model))
     {
         return session.bench.clone();
+    }
+    if let Some((_, bench)) = session
+        .model_benches
+        .iter()
+        .find(|(m, _)| m.eq_ignore_ascii_case(model))
+    {
+        return bench.clone();
     }
     let mut acc = SessionBenchAccum {
         kind: session.kind,

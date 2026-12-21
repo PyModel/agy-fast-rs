@@ -606,3 +606,52 @@ fn non_initial_cached_window_refreshes_and_window_cache_stays_bounded()
     server.shutdown();
     Ok(())
 }
+
+#[test]
+fn stale_default_relative_window_refreshes_on_explicit_days_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    let telem_root = tempfile::tempdir()?;
+    let brain_root = tempfile::tempdir()?;
+    let src = make_telem_source(telem_root.path());
+    fs::create_dir_all(&src.paths.telemetry_dir)?;
+
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let stale_since = now_ms - 9 * 86_400_000;
+
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow {
+            since_ms: Some(stale_since),
+            until_ms: None,
+            days: Some(7),
+        },
+        sources: DashboardDataSources {
+            telemetry_sources: Some(vec![src]),
+            transcript_roots: Some(vec![brain_root.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 50,
+    })?;
+    let addr = server.addr();
+
+    let (st, _, body) = http_request(addr, "GET", "/api/snapshot?sync=1&days=7", &[])?;
+    assert!(st.contains("200"), "unexpected status: {st}");
+    let snap: DashboardSnapshot = serde_json::from_str(&body)?;
+    let got_since = snap.window.since_ms.ok_or("missing since_ms")?;
+    let expected_since = now_ms - 7 * 86_400_000;
+    assert!(
+        got_since > stale_since + 86_400_000,
+        "expected fresh 7-day bound, got stale {got_since} (stale={stale_since})"
+    );
+    assert!(
+        (got_since - expected_since).abs() < 120_000,
+        "expected since near {expected_since}, got {got_since}"
+    );
+
+    server.shutdown();
+    Ok(())
+}

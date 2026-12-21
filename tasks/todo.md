@@ -16,14 +16,15 @@ Baseline (`main` `6b8b51e`, macOS arm64):
 - [x] `D4` Zero-dependency loopback HTTP/1.1 + live SSE server (`src/phase2/dashboard/{http,server,export}.rs`) with `Host`/`Origin`/`Sec-Fetch-Site` validation, strict CSP, `/favicon.svg` route, version-keyed pre-serialized snapshot cache, `< 200 ms` live telemetry updates (covered by the SSE latency test; transcript refreshes poll on a slower cadence), and atomic offline HTML export with `<script>` escaping and `/favicon.svg` link stripping.
 - [x] `D5` CLI front-door (`agy-fast dashboard`), `--json`, `--export`, `--port`, `--days`/`--since`/`--until`, `--no-open`, bundled `/token-dashboard` Antigravity plugin skill (`skills/token-dashboard/SKILL.md`), full AGY FAST brand standardization (deleted legacy `assets/banner*.svg` and `site/assets/logo-*.svg`, added `assets/banners/`, `assets/icons/`, `site/assets/{banners,icons}/`, recolored `assets/bench-*.svg`), and doc updates (`README.md`, `site/`, `plugin.json`, `docs/CLI_AND_CONFIG.md`, `docs/INSTALL_AND_INTEGRATION.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`).
 - [x] `D6` `proptest` conservation (`16` checks including per-bucket `by_surface` and `by_tool_saved` `BTreeMap` conservation), `SlimGenericStep` differential equivalence, CLI/API cross-reconciliation, `< 200 ms` SSE latency, security/zero-URL, read-only, warm `< 20 ms` refresh, `/token-dashboard` bundle installation, and offline export tests (`tests/dashboard_reconciliation_props.rs`, `tests/dashboard_invariants.rs`, `tests/eval_suite/installation.rs`).
-- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+251,136 B` (`+245.25 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
+- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+250,928 B` (`+245.05 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
+- [x] `D8` Resolved PR #29 CodeRabbit review findings: bounded HTTP header read deadline (`408 Request Timeout`), `5s` response write timeout, stale default relative-window expiry check, `Arc`-pinned window snapshots during concurrent eviction, per-model `model_benches` reconstruction preserving tool/timing counters, `.hero-banner img` shared `display` removed, `/token-dashboard` server reuse limited to default window, and `driftsort` replaced in 3 dashboard sort call sites (`sort_token_accums` insertion sort + `sort_unstable_by`).
 
 ## Verification
 
 | Check | Result | Evidence |
 | :--- | :--- | :--- |
 | New crates (`Cargo.toml` / `Cargo.lock`) | PASS | `git diff --stat Cargo.toml Cargo.lock` empty (`0` new crates) |
-| Release binary size delta | PASS | `9,170,976 B` -> `9,422,112 B` (`+251,136 B`, `+245.25 KiB` vs `<= 250.00 KiB` cap; `__TEXT` `8,716,288 B`, `__text` `6,509,676 B`) |
+| Release binary size delta | PASS | `9,170,976 B` -> `9,421,904 B` (`+250,928 B`, `+245.05 KiB` vs `<= 250.00 KiB` cap; `__TEXT` `8,716,288 B`, `__text` `6,505,452 B`) |
 | Embedded assets + JS syntax + brand invariants | PASS | `index.html` `9,032 B`, `style.css` `11,224 B`, `app.js` `23,312 B` (`43,568 B` total); `node --check: OK`; zero `http://`/`https://` literals; zero `innerHTML` sinks; theme-adaptive `var(--p0)`..`var(--p6)` chart palette verified |
 | Chrome CDP visual & geometry check | PASS | 3-surface fixture (`CLI`, `Desktop 2.0`, `IDE`) with `30` synthetic `events.jsonl` calls (`conservation.ok=true`, `16` checks): dark `CLI` `rgb(112, 163, 243)`, `Desktop 2.0` `rgb(101, 194, 156)`, `IDE` `rgb(204, 124, 94)`; light `CLI` `rgb(52, 111, 208)`, `Desktop 2.0` `rgb(43, 140, 103)`, `IDE` `rgb(181, 99, 69)`; hairline `1px` stacked bars, dark/light (`1440×960`), offline export (`file://`), top/scrolled junction crops (`12px` gap, `16px` radius), open `#fts` dropdown crop (`6px` gap, `0px` drift, `0px` chevron offset, copper check `rgb(232, 122, 66)`); `0` JS errors |
 | Live local daemon (`http://127.0.0.1:4878/`) | PASS | Rebuilt binary serving `/api/health` (`200`), `/favicon.svg` (`200`, `image/svg+xml`, `#F97330`), `/app.js` (`var(--p`), `/app.css` (`#111111`/`#191919`/`#70a3f3`/`#65c29c`/`#cc7c5e`), `/api/snapshot?sync=1` (`conservation.ok=true`, `16` checks, `0` drift) |
@@ -33,13 +34,13 @@ Baseline (`main` `6b8b51e`, macOS arm64):
 | Warm cached `/api/snapshot` | PASS | `1.97 ms` median (`[1.94, 2.52, 3.35, 1.97, 1.79] ms`; measured on `8da864b`) |
 | Real-corpus reconciliation (`--days 7`) | PASS | `calls=515/515`, `saved=1946107/1946107`, `sessions=537/537`, `turns=87554/87554`, `conservation.ok=True`, `drift=0` (measured on `8da864b`) |
 | `cargo fmt`, portability, source size, Python (24/24), Clippy, rustdoc | PASS | All exit `0`, zero warnings (`-D warnings`) |
-| `cargo test --locked --no-fail-fast` | PASS | `24` suites, `264/264` tests pass (`0` failed, `0` ignored) |
+| `cargo test --locked --no-fail-fast` | PASS | `24` suites, `265/265` tests pass (`0` failed, `0` ignored), including `stale_default_relative_window_refreshes_on_explicit_days_query` and extended mixed-model assertions |
 | `cargo +1.88.0 check --locked` | PASS | Exit `0` (incremental in `target/msrv-1.88`) |
 | `./evals/run_evals.sh` | PASS | 3/3 pillars (`9.40s` on `182a97b`); `agy` CLI not on `PATH` |
 | Windows cross-target Clippy (`zig` / `mingw`) | NOT_RUN | Neither `zig` nor `x86_64-w64-mingw32-gcc` installed |
 | `cargo-deny` | NOT_RUN | `cargo-deny` not installed |
 | `agy` CLI live validation | NOT_RUN | `agy` binary not installed on `PATH` |
-| Remote CI on PR #29 (clean reference palette commit) | PENDING | Will run after push to `origin/feat/telemetry-dashboard` |
+| Remote CI on PR #29 (review-fix commit) | PENDING | Will run after push to `origin/feat/telemetry-dashboard` |
 
 ---
 

@@ -97,7 +97,7 @@ struct SharedDashboardState {
     telemetry_version: AtomicU64,
     corpus_caches: Mutex<Vec<(WindowKey, WindowCacheEntry)>>,
     window_access_seq: AtomicU64,
-    windows: RwLock<Vec<(WindowKey, CachedWindowSnapshot)>>,
+    windows: RwLock<Vec<(WindowKey, Arc<CachedWindowSnapshot>)>>,
     cached_unfiltered_json: RwLock<Option<CachedSerializedJson>>,
     initial_window: DashboardTimeWindow,
     transcript_ready: AtomicBool,
@@ -198,34 +198,42 @@ impl SharedDashboardState {
     }
 
     #[inline(never)]
-    fn ensure_window_loaded(&self, window: DashboardTimeWindow, force_sync: bool) {
+    fn ensure_window_loaded(
+        &self,
+        window: DashboardTimeWindow,
+        force_sync: bool,
+    ) -> Option<Arc<CachedWindowSnapshot>> {
         let key = (window.since_ms, window.until_ms);
         let already = self
             .windows
             .read()
-            .is_ok_and(|list| list.iter().any(|(k, _)| *k == key));
-        if already && !force_sync {
+            .ok()
+            .and_then(|list| find_window(&list, key));
+        if let Some(pinned) = already
+            && !force_sync
+        {
             if let Ok(mut caches) = self.corpus_caches.lock()
                 && let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key)
             {
                 entry.last_used = self.next_access_seq();
             }
-            return;
+            return Some(pinned);
         }
         let Ok(mut caches) = self.corpus_caches.lock() else {
-            return;
+            return None;
         };
         // Re-check under lock to avoid duplicate cold scans from concurrent tabs.
         if !force_sync
-            && self
+            && let Some(pinned) = self
                 .windows
                 .read()
-                .is_ok_and(|list| list.iter().any(|(k, _)| *k == key))
+                .ok()
+                .and_then(|list| find_window(&list, key))
         {
             if let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key) {
                 entry.last_used = self.next_access_seq();
             }
-            return;
+            return Some(pinned);
         }
         let existing_pos = caches.iter().position(|(k, _)| *k == key);
         let evicted = if existing_pos.is_some() {
@@ -239,8 +247,9 @@ impl SharedDashboardState {
             .cache
             .refresh_corpus(&self.transcript_roots, window, None);
         let changed = result.changed;
+        let pinned = snap_from_refresh(result);
         if let Ok(mut list) = self.windows.write() {
-            upsert_window(&mut list, key, snap_from_refresh(result));
+            upsert_window(&mut list, key, Arc::clone(&pinned));
         }
         if key == (self.initial_window.since_ms, self.initial_window.until_ms) {
             self.transcript_ready.store(true, Ordering::Release);
@@ -248,6 +257,7 @@ impl SharedDashboardState {
         if changed || evicted {
             self.transcript_version.fetch_add(1, Ordering::AcqRel);
         }
+        Some(pinned)
     }
 
     fn build_snapshot(
@@ -255,49 +265,56 @@ impl SharedDashboardState {
         filter: &DashboardQueryFilter,
         wait_for_transcripts: bool,
     ) -> DashboardSnapshot {
+        self.build_snapshot_with_window(filter, wait_for_transcripts, None)
+    }
+
+    #[inline(never)]
+    fn build_snapshot_with_window(
+        &self,
+        filter: &DashboardQueryFilter,
+        wait_for_transcripts: bool,
+        pinned: Option<Arc<CachedWindowSnapshot>>,
+    ) -> DashboardSnapshot {
         let key = (filter.window.since_ms, filter.window.until_ms);
-        if wait_for_transcripts {
-            self.ensure_window_loaded(filter.window, false);
-        } else if key != (self.initial_window.since_ms, self.initial_window.until_ms) {
-            let has_key = self
-                .windows
+        let mut cached_win = pinned.or_else(|| {
+            self.windows
                 .read()
-                .is_ok_and(|list| list.iter().any(|(k, _)| *k == key));
-            if !has_key {
-                self.ensure_window_loaded(filter.window, false);
-            }
+                .ok()
+                .and_then(|list| find_window(&list, key))
+        });
+        if cached_win.is_none()
+            && (wait_for_transcripts
+                || key != (self.initial_window.since_ms, self.initial_window.until_ms))
+        {
+            cached_win = self.ensure_window_loaded(filter.window, false);
         }
 
         let telemetry_ms = self.telemetry_ms.lock().map_or(0.0, |g| *g);
         let stores_guard = self.telemetry_stores.read().ok();
         let stores_slice: &[SourceEvents] = stores_guard.as_deref().map_or(&[], Vec::as_slice);
-        let windows_guard = self.windows.read().ok();
-        let cached_win = windows_guard
-            .as_deref()
-            .and_then(|list| find_window(list, key));
-        let (sessions, skipped, progress, walk_ms, parse_ms, status) = if let Some(cw) = cached_win
-        {
-            (
-                cw.sessions.as_slice(),
-                cw.skipped_files.as_slice(),
-                cw.progress.clone(),
-                cw.walk_ms,
-                cw.parse_ms,
-                TranscriptStatus::Ready,
-            )
-        } else {
-            let prog = self
-                .scan_progress
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let st = if self.transcript_ready.load(Ordering::Acquire) {
-                TranscriptStatus::Ready
+        let (sessions, skipped, progress, walk_ms, parse_ms, status) =
+            if let Some(cw) = cached_win.as_deref() {
+                (
+                    cw.sessions.as_slice(),
+                    cw.skipped_files.as_slice(),
+                    cw.progress.clone(),
+                    cw.walk_ms,
+                    cw.parse_ms,
+                    TranscriptStatus::Ready,
+                )
             } else {
-                TranscriptStatus::Scanning
+                let prog = self
+                    .scan_progress
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let st = if self.transcript_ready.load(Ordering::Acquire) {
+                    TranscriptStatus::Ready
+                } else {
+                    TranscriptStatus::Scanning
+                };
+                (&[][..], &[][..], prog, 0.0, 0.0, st)
             };
-            (&[][..], &[][..], prog, 0.0, 0.0, st)
-        };
 
         build_dashboard_snapshot(
             stores_slice,
@@ -330,11 +347,13 @@ impl SharedDashboardState {
             && filter.session_kind.is_none();
         let key = (filter.window.since_ms, filter.window.until_ms);
         if is_unfiltered {
-            if wait_for_transcripts
+            let pinned = if wait_for_transcripts
                 || key != (self.initial_window.since_ms, self.initial_window.until_ms)
             {
-                self.ensure_window_loaded(filter.window, false);
-            }
+                self.ensure_window_loaded(filter.window, false)
+            } else {
+                None
+            };
             let cache_key = (
                 key,
                 self.telemetry_version.load(Ordering::Acquire),
@@ -347,7 +366,7 @@ impl SharedDashboardState {
             {
                 return Ok(hit.json.clone());
             }
-            let snap = self.build_snapshot(filter, false);
+            let snap = self.build_snapshot_with_window(filter, false, pinned);
             let json = serialize_snapshot_compact(&snap)?;
             if let Ok(mut guard) = self.cached_unfiltered_json.write() {
                 *guard = Some(CachedSerializedJson {
@@ -652,20 +671,20 @@ fn cache_entry_for(
     entry
 }
 
-fn snap_from_refresh(result: super::ledger::CorpusRefreshResult) -> CachedWindowSnapshot {
-    CachedWindowSnapshot {
+fn snap_from_refresh(result: super::ledger::CorpusRefreshResult) -> Arc<CachedWindowSnapshot> {
+    Arc::new(CachedWindowSnapshot {
         sessions: result.sessions,
         skipped_files: result.skipped_files,
         progress: result.progress,
         walk_ms: result.walk_ms,
         parse_ms: result.parse_ms,
-    }
+    })
 }
 
 fn upsert_window(
-    list: &mut Vec<(WindowKey, CachedWindowSnapshot)>,
+    list: &mut Vec<(WindowKey, Arc<CachedWindowSnapshot>)>,
     key: WindowKey,
-    snap: CachedWindowSnapshot,
+    snap: Arc<CachedWindowSnapshot>,
 ) {
     if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == key) {
         *existing = snap;
@@ -675,10 +694,12 @@ fn upsert_window(
 }
 
 fn find_window(
-    list: &[(WindowKey, CachedWindowSnapshot)],
+    list: &[(WindowKey, Arc<CachedWindowSnapshot>)],
     key: WindowKey,
-) -> Option<&CachedWindowSnapshot> {
-    list.iter().find(|(k, _)| *k == key).map(|(_, snap)| snap)
+) -> Option<Arc<CachedWindowSnapshot>> {
+    list.iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, snap)| Arc::clone(snap))
 }
 
 fn run_watcher_loop(
@@ -719,7 +740,7 @@ fn run_watcher_loop(
             && let Ok(mut caches) = state.corpus_caches.lock()
         {
             let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
-            let mut updates: Vec<(WindowKey, CachedWindowSnapshot)> = Vec::new();
+            let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
             let mut init_progress: Option<ScanProgress> = None;
             for (key, entry) in caches.iter_mut() {
                 let result =

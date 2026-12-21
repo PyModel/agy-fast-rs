@@ -243,7 +243,7 @@ impl TranscriptCorpusCache {
         let mut sessions = Vec::new();
         let mut skipped_files = walk_skipped;
         skipped_files.extend(fresh_skipped);
-        skipped_files.sort_by(|a, b| {
+        skipped_files.sort_unstable_by(|a, b| {
             a.path
                 .cmp(&b.path)
                 .then_with(|| a.code.cmp(&b.code))

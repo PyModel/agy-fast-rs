@@ -725,6 +725,8 @@ fn model_filter_aligns_metrics_usage_split_and_savings() -> Result<(), Box<dyn s
     assert_eq!(snap_b.transcripts.totals.llm_turns, 1);
     assert_eq!(snap_b.transcripts.totals.input_tokens, 2000);
     assert_eq!(snap_b.transcripts.metrics.llm_turns, 1);
+    assert_eq!(snap_b.transcripts.metrics.tool_turns, 1);
+    assert_eq!(snap_b.transcripts.metrics.total_tool_calls, 1);
     assert_eq!(snap_b.transcripts.metrics.total_input_tokens, 2000);
     assert_eq!(snap_b.transcripts.usage_split.with_agy_fast.sessions, 0);
     assert_eq!(snap_b.transcripts.usage_split.without_agy_fast.sessions, 1);
