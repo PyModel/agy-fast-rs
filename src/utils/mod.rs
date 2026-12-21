@@ -1,6 +1,7 @@
 //! Shared utility modules for `agy-fast`.
 
 pub mod arg_validation;
+pub(crate) mod cli_skills;
 pub mod env_flags;
 pub mod error_hydrate;
 pub mod exec_utils;

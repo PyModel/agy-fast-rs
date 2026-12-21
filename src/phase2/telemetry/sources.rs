@@ -12,8 +12,14 @@ use serde::Serialize;
 use super::TelemetryFilter;
 use crate::phase2::installer::{agy_cli, canonicalize_entry_compare_path, config};
 use crate::utils::telemetry::{
-    ReadEventsResult, TelemetryPaths, read_events, resolve_telemetry_paths,
+    ReadEventsResult, TelemetryPaths, TelemetrySurface, read_events, resolve_telemetry_paths,
 };
+
+/// Fewer session starts than this say nothing about the host: one swarm run can cause them.
+const MIN_SESSION_STARTS: usize = 10;
+const MIN_CLI_CALLS: usize = 10;
+/// `--cli` calls per MCP call from which the fallback looks like the only way that works.
+const CLI_CALLS_PER_MCP_CALL: usize = 10;
 
 /// One local telemetry store and the Antigravity surface that writes it.
 #[derive(Debug, Clone)]
@@ -38,6 +44,11 @@ pub struct SourceSummary {
     pub calls: usize,
     pub errors: usize,
     pub storage_bytes: u64,
+    pub session_starts: usize,
+    pub mcp_calls: usize,
+    pub cli_calls: usize,
+    /// Agents use agy-fast, but almost only through `--cli`: the host may hide the MCP tools.
+    pub mcp_rarely_used: bool,
 }
 
 fn paths_for_home(gemini_home: &Path) -> Option<TelemetryPaths> {
@@ -131,12 +142,21 @@ pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> 
         .iter()
         .map(|src| {
             let selected = || src.read.events.iter().filter(|ev| filter.matches(ev));
+            let on = |surface| selected().filter(|ev| ev.surface == surface).count();
+            let session_starts = selected().filter(|ev| ev.tool == "session_start").count();
+            let (mcp_calls, cli_calls) = (on(TelemetrySurface::Mcp), on(TelemetrySurface::Cli));
             SourceSummary {
                 label: src.source.label.clone(),
                 dir: src.source.paths.telemetry_dir.display().to_string(),
                 calls: selected().count(),
                 errors: selected().filter(|ev| !ev.ok).count(),
                 storage_bytes: src.read.total_bytes,
+                session_starts,
+                mcp_calls,
+                cli_calls,
+                mcp_rarely_used: session_starts >= MIN_SESSION_STARTS
+                    && cli_calls >= MIN_CLI_CALLS
+                    && mcp_calls.saturating_mul(CLI_CALLS_PER_MCP_CALL) <= cli_calls,
             }
         })
         .collect()

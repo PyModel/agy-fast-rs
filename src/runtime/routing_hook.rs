@@ -1,8 +1,9 @@
 //! `routing-hook`: keeps long sessions on agy-fast.
 //!
 //! Live sessions call agy-fast early and then drift back to shell searches. On `PostToolUse` the
-//! hook records each read-only shell search (the `benchmark analyze` definition) and each
-//! agy-fast call in a per-conversation marker file. On `PreInvocation` it injects one short system
+//! hook records each lone read-only shell search (the `benchmark analyze` definition, one search per
+//! pipeline) and each agy-fast call in a per-conversation marker file. A script with two or more
+//! searches is batched already, so it does not count. On `PreInvocation` it injects one short system
 //! message once the searches since the last agy-fast call or reminder cross a threshold that
 //! doubles after every reminder. Every path fails open with `{}`: a routing hint must never stop
 //! or slow a turn.
@@ -13,8 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::phase2::benchmark::core::{is_agy_fast_cli_command, is_readonly_search_shell};
+use crate::phase2::benchmark::core::{count_readonly_searches, is_agy_fast_cli_command};
 use crate::runtime::mcp_server_core::default_plugin_root;
+use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
     create_strict_dir_0700, open_append_nofollow, read_regular_file_nofollow_bounded,
@@ -41,6 +43,8 @@ const MAX_PRUNE_SCAN: usize = 256;
 const MAX_CONVERSATION_ID_LEN: usize = 128;
 /// Injected text persists in the trajectory, so every later turn pays for it.
 const MAX_REMINDER_BYTES: usize = 400;
+/// Time to look for skills that hide the MCP tools. The hook itself must end within 2 s.
+const MCP_CHECK_BUDGET: Duration = Duration::from_millis(200);
 const EMPTY: &str = "{}\n";
 
 /// What a finished tool call means for routing.
@@ -101,7 +105,7 @@ fn observe(tool_call: &Value) -> Observed {
             };
             if is_agy_fast_cli_command(cmd) {
                 Observed::AgyFast
-            } else if is_readonly_search_shell(cmd) {
+            } else if count_readonly_searches(cmd) == 1 {
                 Observed::Search
             } else {
                 Observed::Other
@@ -217,6 +221,21 @@ fn record(conversation: &str, marker: u8) {
     }
 }
 
+/// The reminder for a session that has no MCP tools: naming one would cost a failed call.
+fn cli_reminder_text(searches: usize, cli: &str) -> String {
+    let text = |cli: &str| {
+        format!(
+            "agy-fast: {searches} shell searches since its last use. Put the next searches and git reads in one command: `{cli} search --text foo --symbol Bar --git \"log -5\"`. Read files with `read_file`."
+        )
+    };
+    let full = text(cli);
+    if full.len() < MAX_REMINDER_BYTES {
+        full
+    } else {
+        text("agy-fast-mcp --cli")
+    }
+}
+
 fn reminder_text(searches: usize, cli: &str) -> String {
     let with_cli = format!(
         "agy-fast: {searches} shell searches since its last use. Put the next searches and git reads in one `batch_search` call (`queries`; `cwd` for another repo) and read files with `read_file`. No MCP tools? Run `{cli} search --text foo --git \"log -5\"`."
@@ -283,8 +302,17 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     }
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
+    let lacks_mcp = payload
+        .get("transcriptPath")
+        .and_then(Value::as_str)
+        .is_some_and(|p| cli_session_may_lack_mcp(Path::new(p), Instant::now() + MCP_CHECK_BUDGET));
+    let text = if lacks_mcp {
+        cli_reminder_text(t.since, &cli)
+    } else {
+        reminder_text(t.since, &cli)
+    };
     let response = json!({
-        "injectSteps": [{ "systemMessage": { "systemMessage": reminder_text(t.since, &cli) } }]
+        "injectSteps": [{ "systemMessage": { "systemMessage": text } }]
     });
     let line = format!("{response}\n");
     emit_reminder_telemetry(payload, started, line.len());
@@ -386,6 +414,8 @@ mod tests {
             Observed::Search
         );
         assert_eq!(run("git log --oneline -5"), Observed::Search);
+        assert_eq!(run("rg -n foo src | head -20"), Observed::Search);
+        assert_eq!(run("rg -n foo src; rg -n bar src"), Observed::Other);
         assert_eq!(run("cargo test --locked"), Observed::Other);
         assert_eq!(run("cargo fmt && grep -n x Cargo.toml"), Observed::Other);
         assert_eq!(run("rg 'agy-fast --cli' README.md"), Observed::Search);
@@ -448,6 +478,11 @@ mod tests {
         assert!(fallback.len() < MAX_REMINDER_BYTES, "{}", fallback.len());
         assert!(fallback.contains("batch_search"));
         assert!(!fallback.contains("agy-fast-mcp --cli"));
+
+        let cli_only = cli_reminder_text(12, &long);
+        assert!(cli_only.len() < MAX_REMINDER_BYTES, "{}", cli_only.len());
+        assert!(cli_only.contains("agy-fast-mcp --cli search"));
+        assert!(!cli_only.contains("batch_search"));
     }
 
     #[test]

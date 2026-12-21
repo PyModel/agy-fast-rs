@@ -95,3 +95,9 @@ agy-fast config --reset
 # Full clean removal (uninstalls via agy, removes managed shims and plugin dir)
 agy-fast uninstall
 ```
+
+## 13. `agy` CLI Lists the MCP Servers, but the Model Cannot Call Them
+
+- **Symptom:** `agy-fast doctor` finds all tools, and `/mcp` lists `agy-fast_fast`. In a session, the model has no `call_mcp_tool`, or a call fails with `tool batch_search is not enabled for server agy-fast_fast`. This applies to every MCP server. `agy-fast doctor` prints `CLI skills  : WARNING`.
+- **Cause:** `~/.gemini/antigravity-cli/skills` holds skills with too much description text. `agy` 1.6.1 then does not declare `call_mcp_tool`. In tests, 45.6 KB of descriptions kept the tools and 51.8 KB removed them; the number of skills did not matter. Skill managers often link the same skills into `~/.gemini/antigravity-cli/skills` and `~/.gemini/config/skills`.
+- **Fix:** Keep the skills in `~/.gemini/config/skills`, which does not have this effect, and reduce `~/.gemini/antigravity-cli/skills`. Running sessions can still read skill files through the old path, so change it when they are done. If a skill manager fills the directory, remove it from that tool's targets. Then start a new session.

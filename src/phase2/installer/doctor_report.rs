@@ -327,6 +327,17 @@ pub(crate) fn print_doctor_text_report(
     if ov > 0 || sm > 0 {
         println!("  - Host hygiene: {ov} oversized rule(s) >24KB, {sm} stale disabled MCP dir(s)");
     }
+    if let Some(skills) = sub("hostHygiene", "cliSkills")
+        .filter(|v| v.get("mayHideMcpTools").and_then(Value::as_bool) == Some(true))
+    {
+        let n = |k: &str| skills.get(k).and_then(Value::as_u64).unwrap_or(0);
+        println!(
+            "  - CLI skills  : WARNING {} skill(s) with {} of descriptions in {} can hide all MCP tools from agy CLI sessions; keep them in config/skills only",
+            n("skills"),
+            format_byte_size(n("descriptionBytes")),
+            skills.get("dir").and_then(Value::as_str).unwrap_or("")
+        );
+    }
     if check_storage {
         let tref = fmt_scope_path(Path::new(s("targetDir")));
         println!(
