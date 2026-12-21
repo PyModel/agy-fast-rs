@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agy-fast-rs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "encoding_rs",
