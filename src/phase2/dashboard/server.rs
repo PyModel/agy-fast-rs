@@ -18,8 +18,8 @@ use crate::phase2::telemetry::{
 use crate::utils::telemetry::{is_telemetry_enabled, read_events};
 
 use super::http::{
-    SSE_RESPONSE_HEADER, parse_query_filter, read_http_request, validate_local_request,
-    write_simple_response, write_sse_event,
+    SSE_RESPONSE_HEADER, parse_query_filter, read_http_request, respond_text,
+    validate_local_request, write_json_error, write_simple_response, write_sse_event,
 };
 use super::ledger::{
     DashboardSnapshot, ScanProgress, StageTimings, TranscriptCorpusCache, TranscriptStatus,
@@ -85,6 +85,24 @@ type SnapshotCacheKey = (WindowKey, u64, u64, bool);
 struct CachedSerializedJson {
     key: SnapshotCacheKey,
     json: String,
+}
+
+/// One `active_http` slot. Dropping it releases the slot, so a connection
+/// thread that panics, or never starts (its closure is dropped unrun), cannot
+/// leak the slot and push the server toward permanent 503s.
+struct HttpSlot(Arc<SharedDashboardState>);
+
+impl HttpSlot {
+    fn acquire(state: &Arc<SharedDashboardState>) -> Self {
+        state.active_http.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for HttpSlot {
+    fn drop(&mut self) {
+        self.0.active_http.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct SharedDashboardState {
@@ -541,13 +559,11 @@ impl DashboardServer {
                         );
                         continue;
                     }
-                    let conn_state = Arc::clone(&accept_state);
-                    accept_state.active_http.fetch_add(1, Ordering::Relaxed);
+                    let slot = HttpSlot::acquire(&accept_state);
                     let _ = thread::Builder::new()
                         .name("agy-fast-dash-conn".to_owned())
                         .spawn(move || {
-                            handle_connection(stream, &conn_state);
-                            conn_state.active_http.fetch_sub(1, Ordering::Relaxed);
+                            handle_connection(stream, &slot.0);
                         });
                 }
             })
@@ -799,11 +815,6 @@ fn run_watcher_loop(
     }
 }
 
-#[inline(never)]
-fn respond_text(stream: &mut TcpStream, status: &str, body: &[u8], head_only: bool) {
-    let _ = write_simple_response(stream, status, "text/plain; charset=utf-8", body, head_only);
-}
-
 fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &DashboardQueryFilter) {
     if state.active_sse.load(Ordering::Relaxed) >= MAX_SSE_CONNS {
         respond_text(
@@ -869,18 +880,6 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &Dash
         }
     }
     state.active_sse.fetch_sub(1, Ordering::Relaxed);
-}
-
-fn write_json_error(stream: &mut TcpStream, msg: &str, head_only: bool) {
-    let escaped = serde_json::to_string(msg).unwrap_or_else(|_| "\"bad request\"".to_owned());
-    let body = format!("{{\"error\":{escaped}}}");
-    let _ = write_simple_response(
-        stream,
-        "400 Bad Request",
-        "application/json; charset=utf-8",
-        body.as_bytes(),
-        head_only,
-    );
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {

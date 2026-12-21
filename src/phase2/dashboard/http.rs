@@ -330,6 +330,23 @@ pub(super) fn parse_query_filter(
 }
 
 #[inline(never)]
+pub(super) fn respond_text(stream: &mut TcpStream, status: &str, body: &[u8], head_only: bool) {
+    let _ = write_simple_response(stream, status, "text/plain; charset=utf-8", body, head_only);
+}
+
+pub(super) fn write_json_error(stream: &mut TcpStream, msg: &str, head_only: bool) {
+    let escaped = serde_json::to_string(msg).unwrap_or_else(|_| "\"bad request\"".to_owned());
+    let body = format!("{{\"error\":{escaped}}}");
+    let _ = write_simple_response(
+        stream,
+        "400 Bad Request",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        head_only,
+    );
+}
+
+#[inline(never)]
 pub(super) fn write_simple_response(
     stream: &mut TcpStream,
     status: &str,
