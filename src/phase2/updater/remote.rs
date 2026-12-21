@@ -469,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_used_up_rate_limit_names_the_cause_and_the_way_out() {
+    fn a_used_up_rate_limit_names_the_cause_and_the_way_out() -> Result<(), String> {
         let url = "https://api.github.com/repos/example/repo/releases/latest";
         let error = |status, body: &str| {
             let page = HttpPageResponse {
@@ -481,19 +481,22 @@ mod tests {
                 pages: BTreeMap::from([(url.into(), page)]),
             };
             gh_get_json(&http, url, 1_000, "releases", "example/repo")
+                .err()
+                .ok_or_else(|| format!("HTTP {status} must be an error"))
         };
         let limited = r#"{"message":"API rate limit exceeded for 192.0.2.1."}"#;
         for status in [403, 429] {
-            let message = error(status, limited).unwrap_err();
+            let message = error(status, limited)?;
             assert!(message.contains("60 anonymous requests"), "{message}");
             assert!(message.contains("one-line installer"), "{message}");
             assert!(!message.contains("192.0.2.1"), "{message}");
         }
-        let other = error(403, r#"{"message":"Forbidden"}"#).unwrap_err();
+        let other = error(403, r#"{"message":"Forbidden"}"#)?;
         assert_eq!(
             other,
             "GitHub releases API returned HTTP 403 for example/repo"
         );
+        Ok(())
     }
 
     #[test]
