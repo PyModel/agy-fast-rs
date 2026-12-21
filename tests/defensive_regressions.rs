@@ -1,6 +1,7 @@
 //! Defensive-design and property-based regression suite covering S1–S22.
 //! All tests run strictly offline inside temporary directories.
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -251,7 +252,7 @@ fn s6_and_s8_agy_fast_symlink_dispatch_and_pure_rust_config_doctor() -> TestResu
     let bench = Command::new(&agy_link)
         .args(["benchmark", "--help"])
         .env("HOME", &home)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         bench.status.success(),
         "agy-fast benchmark --help failed: {}",
@@ -262,7 +263,7 @@ fn s6_and_s8_agy_fast_symlink_dispatch_and_pure_rust_config_doctor() -> TestResu
     let _cfg = Command::new(&agy_link)
         .args(["config", "--reset"])
         .env("HOME", &home)
-        .output()?;
+        .output_busy_retry()?;
     let mcp_after = fs::read_to_string(plugin.join("mcp_config.json"))?;
     let parsed: Value = serde_json::from_str(&mcp_after)?;
     let cmd = parsed["mcpServers"]["fast"]["command"]
@@ -280,7 +281,7 @@ fn s6_and_s8_agy_fast_symlink_dispatch_and_pure_rust_config_doctor() -> TestResu
     let doc = Command::new(&agy_link)
         .args(["doctor", "--json"])
         .env("HOME", &home)
-        .output()?;
+        .output_busy_retry()?;
     let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
     assert!(doc_json.is_object(), "doctor --json must emit JSON object");
     Ok(())
@@ -344,7 +345,7 @@ fn s8_doctor_handles_large_mcp_pipe_output_without_deadlock() -> TestResult {
     let doc = Command::new(&bin_dest)
         .args(["doctor", "--json"])
         .env("HOME", &home)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "doctor deadlocked on >64 KiB MCP output: {:?}",
@@ -889,7 +890,7 @@ fn s20_session_start_emits_pending_update_notice() -> TestResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = child.stdin.take() {
         let payload = json!({ "cwd": work.to_string_lossy() }).to_string();
         stdin.write_all(payload.as_bytes())?;

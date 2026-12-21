@@ -9,6 +9,7 @@
 //!   schema & rule token budgets (`< 24,000 B` cap), batch compression ratio,
 //!   and optional JSON + Markdown scorecard output (`AGY_FAST_EVAL_REPORT`).
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -72,7 +73,7 @@ fn run_cmd(
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_busy_retry()?;
     if let Some(bytes) = stdin_bytes
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -140,7 +141,7 @@ fn seed_eval_workspace(work: &Path) -> EvalResult {
             .current_dir(work)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &git_global_cfg)
-            .status()?)
+            .status_busy_retry()?)
     };
     assert!(
         run_git(&["init", "-q"])?.success(),
@@ -182,7 +183,7 @@ fn mcp_roundtrip_single_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = child.stdin.take() {
         for req in requests {
             writeln!(stdin, "{req}")?;
@@ -222,7 +223,7 @@ fn eval_pillar2_declarative_tool_scenarios() -> EvalResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     let mut stdin = child.stdin.take().ok_or("failed to open MCP stdin")?;
     let stdout = child.stdout.take().ok_or("failed to open MCP stdout")?;
     let mut reader = BufReader::new(stdout);
@@ -386,7 +387,7 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     let mut stdin = child.stdin.take().ok_or("stdin")?;
     let stdout = child.stdout.take().ok_or("stdout")?;
     let mut reader = BufReader::new(stdout);

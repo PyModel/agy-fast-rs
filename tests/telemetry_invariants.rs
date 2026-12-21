@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -479,7 +480,9 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
     };
 
     // 1) --cli outline emits a CLI telemetry event.
-    let out = base_cmd().args(["--cli", "outline", "demo.rs"]).output()?;
+    let out = base_cmd()
+        .args(["--cli", "outline", "demo.rs"])
+        .output_busy_retry()?;
     assert!(out.status.success(), "cli outline failed: {out:?}");
 
     // 1b) session-start hook emits a Hook telemetry event.
@@ -488,7 +491,7 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = hook_child.stdin.take() {
         use std::io::Write;
         let payload = serde_json::to_string(&json!({
@@ -505,7 +508,7 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
     // 2) telemetry summary --json reports both CLI and Hook events.
     let sum_out = base_cmd()
         .args(["telemetry", "summary", "--json"])
-        .output()?;
+        .output_busy_retry()?;
     assert!(sum_out.status.success());
     let sum_json: Value = serde_json::from_slice(&sum_out.stdout)?;
     assert_eq!(
@@ -532,14 +535,14 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
         &["telemetry", "errors", "--json"][..],
         &["telemetry", "slow", "--json"][..],
     ] {
-        let res = base_cmd().args(args).output()?;
+        let res = base_cmd().args(args).output_busy_retry()?;
         assert!(res.status.success(), "subcmd {args:?} failed: {res:?}");
     }
 
     // 4) prune --all clears events cleanly.
     let prune_out = base_cmd()
         .args(["telemetry", "prune", "--all", "--json"])
-        .output()?;
+        .output_busy_retry()?;
     assert!(prune_out.status.success());
     let prune_json: Value = serde_json::from_slice(&prune_out.stdout)?;
     assert_eq!(
@@ -558,7 +561,7 @@ fn cli_hook_telemetry_commands_and_config_toggle_roundtrip()
         .env("HOME", ws.path())
         .env("USERPROFILE", ws.path())
         .args(["config", "--telemetry", "off", "--json"])
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         cfg_off.status.success(),
         "config --telemetry off failed: {cfg_off:?}"
@@ -601,7 +604,7 @@ fn s1_cli_outline_records_exact_emitted_bytes_and_tokens_saved()
         .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["--cli", "outline", "big.rs"])
-        .output()?;
+        .output_busy_retry()?;
     assert!(out.status.success(), "cli outline failed: {out:?}");
     let stdout_len = u64::try_from(out.stdout.len())?;
     assert!(stdout_len > 0);
@@ -694,7 +697,7 @@ fn multiprocess_concurrent_ndjson_burst_and_rotation_zero_corrupt_lines()
             .args(["--cli", "outline", "demo.rs"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .spawn_busy_retry()?;
         children.push(child);
     }
     for mut child in children {
@@ -761,7 +764,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["--cli", "outline", "demo.rs"])
-        .output()?;
+        .output_busy_retry()?;
     assert!(cli.status.success());
 
     // doctor --json with telemetry enabled must report real calls & storageBytes.
@@ -772,7 +775,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["doctor", "--json"])
-        .output()?;
+        .output_busy_retry()?;
     let on_json: Value = serde_json::from_slice(&doc_on.stdout)?;
     assert_eq!(
         on_json
@@ -811,7 +814,7 @@ fn doctor_json_exposes_telemetry_health_section() -> Result<(), Box<dyn std::err
         .env("USERPROFILE", home.path())
         .current_dir(ws.path())
         .args(["doctor", "--json"])
-        .output()?;
+        .output_busy_retry()?;
     let off_json: Value = serde_json::from_slice(&doc_off.stdout)?;
     assert_eq!(
         off_json

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -296,7 +297,7 @@ fn f4_doctor_live_probes_do_not_pollute_telemetry() -> TestResult {
         .env("AGY_FAST_CACHE_DIR", &cache)
         .env("AGY_FAST_TELEMETRY", "1")
         .env("AGY_FAST_AUTO_UPDATE", "off")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         doc.status.success() || !doc.stdout.is_empty(),
         "doctor failed: {doc:?}"

@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
 use crate::phase2::installer::{canonicalize_existing_path, has_control_chars, to_compare_path};
+use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::{home_dir, resolve_path};
 
 mod apply;
@@ -156,7 +157,7 @@ pub fn spawn_background_update_check(plugin_dir: &Path, env: &EnvMap) -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000 | 0x0000_0008);
     }
-    cmd.spawn().is_ok()
+    cmd.spawn_busy_retry().is_ok()
 }
 
 #[must_use]

@@ -1,6 +1,7 @@
 //! Integration tests for Wave 2 (`--cli` runner, `session-start`) and Phase 2
 //! (`updater`, `benchmark`, `installer`). All tests run offline inside temp dirs.
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -48,7 +49,7 @@ fn run_bin(
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn_busy_retry()?;
     if let Some(bytes) = stdin_bytes
         && let Some(mut stdin) = child.stdin.take()
     {
@@ -485,7 +486,7 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_env)
         .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         inst.status.success(),
         "install --no-enable failed: {}",
@@ -504,7 +505,7 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_env)
-        .output()?;
+        .output_busy_retry()?;
     assert!(doc.status.success());
     assert!(
         !canary.exists(),
@@ -527,7 +528,7 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_env)
-        .output()?;
+        .output_busy_retry()?;
     assert!(doc_nested.status.success());
     assert!(
         !canary.exists(),
@@ -571,7 +572,7 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &cargo_repo_path)
-        .output()?;
+        .output_busy_retry()?;
     assert!(doc_cargo_repo.status.success());
     assert!(
         !nested_cargo_canary.exists(),
@@ -603,7 +604,7 @@ fn coderabbit_regressions_skip_reason_no_enable_and_untrusted_path_shim() -> Tes
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &cargo_path)
-        .output()?;
+        .output_busy_retry()?;
     assert!(doc_cargo.status.success());
     let cargo_json: Value = serde_json::from_slice(&doc_cargo.stdout)?;
     let cargo_shims = cargo_json["binShims"].as_array().ok_or("binShims array")?;
@@ -775,7 +776,7 @@ fn default_shim_dir_recognizes_external_binary_without_owning_it() -> TestResult
         .env("PATH", &path_env)
         .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
         .env_remove("GEMINI_HOME")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         inst.status.success(),
         "{}",
@@ -795,7 +796,7 @@ fn default_shim_dir_recognizes_external_binary_without_owning_it() -> TestResult
         .env("USERPROFILE", &home)
         .env("PATH", &path_env)
         .env_remove("GEMINI_HOME")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         doc.status.success(),
         "{}",
@@ -815,7 +816,7 @@ fn default_shim_dir_recognizes_external_binary_without_owning_it() -> TestResult
         .env("USERPROFILE", &home)
         .env("PATH", &path_env)
         .env_remove("GEMINI_HOME")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         uninst.status.success(),
         "{}",
@@ -883,7 +884,7 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
         .env("PATH", &path_env)
         .env("MOCK_STALE_RULES", "1")
         .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         inst.status.success(),
         "{}",
@@ -910,7 +911,7 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
         .env("PATH", &path_env)
         .env("MOCK_LIST_UNMANAGED", "1")
         .env_remove("GEMINI_HOME")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         !guarded.status.success(),
         "must refuse unmanaged registry path"
@@ -926,7 +927,7 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
         .env("MOCK_LIST_FAIL", "1")
         .env("MOCK_UNINST_FAIL", "1")
         .env_remove("GEMINI_HOME")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         !unconfirmed.status.success(),
         "must fail instead of claiming Nothing to remove when list and uninstall fail"

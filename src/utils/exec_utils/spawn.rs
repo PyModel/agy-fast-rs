@@ -12,6 +12,7 @@ use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+use crate::utils::exec_utils::busy_retry::retry_busy_async;
 use crate::utils::exec_utils::decode::decode_process_output;
 use crate::utils::exec_utils::{DEFAULT_MAX_OUTPUT_BYTES, ExecOptions, ExecResult};
 use crate::utils::fs_utils::{home_dir, normalize_lexical, resolve_path};
@@ -552,14 +553,14 @@ pub(crate) async fn spawn_and_collect_with_env(
     };
     configure(&mut cmd);
 
-    let spawned = match cmd.spawn() {
+    let spawned = match retry_busy_async(|| cmd.spawn()).await {
         // `execvp` tries later `PATH` entries when a program cannot start, and runs a script
         // without `#!` with `sh`. Only the program name, as before, gets that behavior.
         Err(err) if looked_up && environment::execvp_would_go_on(&err) => {
             let mut by_name = Command::new(command_or_bin);
             by_name.args(args);
             configure(&mut by_name);
-            by_name.spawn()
+            retry_busy_async(|| by_name.spawn()).await
         }
         spawned => spawned,
     };
