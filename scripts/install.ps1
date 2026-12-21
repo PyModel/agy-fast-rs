@@ -80,12 +80,15 @@ foreach ($sw in @(@("--no-enable",$NoEnable),@("--no-acp",$NoAcp),@("--dry-run",
 if ($Uninstall) {
     $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
     $cmd = Get-Command agy-fast-mcp.exe -ErrorAction SilentlyContinue
-    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } else { "" }
-    if (-not $exe -and -not (Test-Path -LiteralPath (Join-Path $geminiHome "config\plugins\agy-fast"))) { Write-Info "Nothing to remove (agy-fast is not installed)."; exit 0 }
-    if (-not $exe) { throw "agy-fast-mcp.exe not found; run the installer again and then -Uninstall, or remove $geminiHome\config\plugins\agy-fast manually." }
+    $pluginDir = if ($Project) { Join-Path $Project ".agents\plugins\agy-fast" } elseif ($Target) { $Target } else { Join-Path $geminiHome "config\plugins\agy-fast" }
+    $targetBin = if ($Target) { Join-Path $Target "bin\agy-fast-mcp.exe" } else { "" }
+    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } elseif ($targetBin -and (Test-Path -LiteralPath $targetBin)) { $targetBin } else { "" }
+    if (-not $exe -and -not (Test-Path -LiteralPath $pluginDir)) { Write-Info "Nothing to remove (agy-fast is not installed in $pluginDir)."; exit 0 }
+    if (-not $exe -and $Project) { throw "No agy-fast-mcp.exe outside the project, and the one in $pluginDir is not started, because a project can bring its own. Pass a program that you trust with -Bin, or delete $pluginDir." }
+    if (-not $exe) { throw "agy-fast-mcp.exe not found; run the installer again and then -Uninstall, or remove $pluginDir manually." }
     & $exe uninstall --bin-shim @forwardArgs; $exitCode = $LASTEXITCODE
     # Windows cannot delete a program that runs, so the uninstall moved it to the temporary directory.
-    Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter "agy-fast-removed-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (-not $DryRun) { Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter "agy-fast-removed-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
         $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()
         if ($trackedDir -and $trackedDir.TrimEnd('\').Equals((Resolve-ShimDir $BinShimDir).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {

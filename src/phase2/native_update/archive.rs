@@ -261,7 +261,8 @@ pub(super) fn extract_archive(
     Ok(())
 }
 
-fn win_sys32_bin(rel: &str) -> Option<String> {
+/// The path of a program in the Windows system directory, without a search on `PATH`.
+pub(in crate::phase2) fn win_sys32_bin(rel: &str) -> Option<String> {
     #[cfg(windows)]
     {
         let root = std::env::var("SystemRoot")

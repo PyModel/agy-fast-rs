@@ -19,7 +19,7 @@ type JsonMap = Map<String, Value>;
 ///
 /// An explicit `--target` stays, also for the global directory: without it, `install` registers
 /// the plugin with Antigravity and syncs isolated profiles, which the user did not ask for.
-pub(super) fn scope_flag(target_dir: &Path, opts: &DoctorOptions) -> String {
+pub(crate) fn scope_flag(target_dir: &Path, opts: &DoctorOptions) -> String {
     if let Some(project) = &opts.project_dir {
         format!(" --project {}", quoted_path(project))
     } else if opts.is_custom_target || !is_global_plugin_dir(target_dir) {
@@ -40,7 +40,7 @@ fn is_global_plugin_dir(dir: &Path) -> bool {
 }
 
 /// `path` with `/` separators, quoted for a command that a person copies.
-fn quoted_path(path: &Path) -> String {
+pub(crate) fn quoted_path(path: &Path) -> String {
     let text = path
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");

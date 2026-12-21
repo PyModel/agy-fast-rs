@@ -30,9 +30,10 @@ use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
 use crate::utils::telemetry::{dropped_event_count, is_telemetry_enabled, resolve_telemetry_paths};
 
+pub(crate) use host_files::{quoted_path, repair_command, scope_flag};
 pub(crate) use trust::{
-    compute_regular_file_sha256_hex, matches_running_exe, project_workspace_from_target,
-    regular_file_len,
+    compute_regular_file_sha256_hex, is_trusted_program, matches_running_exe,
+    project_workspace_from_target, regular_file_len,
 };
 use trust::{
     is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,
@@ -67,7 +68,7 @@ pub struct DoctorOutcome {
     pub ok: bool,
     pub report: Map<String, Value>,
     /// The option that selects the checked install again.
-    scope: String,
+    pub(crate) scope: String,
 }
 
 impl DoctorOutcome {
