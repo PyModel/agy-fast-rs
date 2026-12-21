@@ -57,6 +57,8 @@ impl Default for RotationPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct ReadEventsResult {
     pub events: Vec<TelemetryEvent>,
+    /// `telemetry_gap` records: not calls, only carriers of [`TelemetryEvent::dropped`].
+    pub gap_markers: Vec<TelemetryEvent>,
     pub corrupt_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
@@ -166,10 +168,16 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     let Ok(mut file) = open_append_nofollow(&active_path) else {
         return false;
     };
-    let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+    // A short write (full disk) can leave a fragment at the tail. End it first, so it stays one
+    // corrupt line instead of swallowing this record; a clean file gets no blank lines.
+    let tail_len = file.metadata().map_or(0, |m| m.len());
+    let mut payload = Vec::with_capacity(line.len().saturating_add(2));
+    if ends_mid_record(&active_path, tail_len) {
+        payload.push(b'\n');
+    }
     payload.extend_from_slice(line.as_bytes());
     payload.push(b'\n');
-    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 1 = 2049 B) on an O_APPEND fd keeps
+    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 2 = 2050 B) on an O_APPEND fd keeps
     // concurrent multi-process NDJSON lines atomic and free of interleaving.
     if file.write_all(&payload).is_err() {
         return false;
@@ -180,6 +188,28 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
         rotate_and_enforce_budget(real_dir, policy);
     }
     true
+}
+
+/// True when the first `len` bytes of `path` do not end with a newline.
+fn ends_mid_record(path: &Path, len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(last) = len.checked_sub(1) else {
+        return false;
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let Ok(mut file) = opts.open(path) else {
+        return false;
+    };
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(last))
+        .and_then(|_| file.read_exact(&mut byte))
+        .is_ok_and(|()| byte != *b"\n")
 }
 
 /// Ensure the telemetry directory exists with strict `0o700` permissions and append one line.
@@ -412,6 +442,7 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
                 continue;
             }
             match serde_json::from_str::<TelemetryEvent>(trimmed) {
+                Ok(ev) if ev.is_gap_marker() => result.gap_markers.push(ev),
                 Ok(ev) => result.events.push(ev),
                 Err(_) => result.corrupt_lines += 1,
             }

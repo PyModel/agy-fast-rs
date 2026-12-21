@@ -91,7 +91,7 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     json!({
         "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
         "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
-        "droppedEvents": dropped_event_count(), "corruptLines": merged.corrupt_lines, "sources": sources,
+        "droppedEvents": dropped_event_count(merged.events.iter().chain(&merged.gap_markers).filter(|ev| window.matches(ev))), "corruptLines": merged.corrupt_lines, "sources": sources,
     })
 }
 

@@ -24,6 +24,8 @@ enum WriterMsg {
         policy: RotationPolicy,
     },
     Flush(mpsc::SyncSender<()>),
+    /// Final drain: also writes a gap marker for losses no later event will carry.
+    Close(mpsc::SyncSender<()>),
 }
 
 struct BackgroundWriter {
@@ -43,32 +45,34 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
         .name("agy-fast-telem".to_owned())
         .spawn(move || {
             let mut cached_dir: Option<(PathBuf, PathBuf)> = None;
+            let mut last_target: Option<(TelemetryPaths, RotationPolicy, String)> = None;
             while let Ok(msg) = rx.recv() {
                 match msg {
                     WriterMsg::Event {
-                        event,
+                        mut event,
                         paths,
                         policy,
                     } => {
-                        let Some(line) = serialize_event_bounded(&event) else {
-                            continue;
-                        };
-                        let verified = match &cached_dir {
-                            Some((key, real)) if key == &paths.telemetry_dir => Some(real.clone()),
-                            _ => create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs)
-                                .inspect(|real| {
-                                    cached_dir = Some((paths.telemetry_dir.clone(), real.clone()));
-                                }),
-                        };
-                        let Some(real_dir) = verified else {
-                            continue;
-                        };
-                        if !append_line_to_verified_dir(&real_dir, &line, policy) {
-                            // Directory may have been removed or replaced; clear cache and fail open.
-                            cached_dir = None;
+                        let carried = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
+                        event.dropped = event.dropped.saturating_add(carried);
+                        if !record_event(&event, &paths, policy, &mut cached_dir) {
+                            DROPPED_EVENTS.fetch_add(carried.saturating_add(1), Ordering::Relaxed);
                         }
+                        last_target = Some((paths, policy, event.ws));
                     }
                     WriterMsg::Flush(ack) => {
+                        let _ = ack.try_send(());
+                    }
+                    WriterMsg::Close(ack) => {
+                        let pending = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
+                        if pending > 0
+                            && let Some((paths, policy, ws)) = &last_target
+                        {
+                            let marker = TelemetryEvent::gap_marker(ws.clone(), pending);
+                            if !record_event(&marker, paths, *policy, &mut cached_dir) {
+                                DROPPED_EVENTS.fetch_add(pending, Ordering::Relaxed);
+                            }
+                        }
                         let _ = ack.try_send(());
                     }
                 }
@@ -77,12 +81,41 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
     spawned.ok().map(|_| BackgroundWriter { tx })
 }
 
+/// Append one event through the cached verified directory. Returns `false` when nothing was
+/// written, so the caller can count the loss.
+fn record_event(
+    event: &TelemetryEvent,
+    paths: &TelemetryPaths,
+    policy: RotationPolicy,
+    cached_dir: &mut Option<(PathBuf, PathBuf)>,
+) -> bool {
+    let Some(line) = serialize_event_bounded(event) else {
+        return false;
+    };
+    let verified = match cached_dir.as_ref() {
+        Some((key, real)) if key == &paths.telemetry_dir => Some(real.clone()),
+        _ => create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs).inspect(|real| {
+            *cached_dir = Some((paths.telemetry_dir.clone(), real.clone()));
+        }),
+    };
+    let Some(real_dir) = verified else {
+        return false;
+    };
+    let written = append_line_to_verified_dir(&real_dir, &line, policy);
+    if !written {
+        // The directory may have been removed or replaced; verify it again next time.
+        *cached_dir = None;
+    }
+    written
+}
+
 fn get_background_writer() -> Option<&'static BackgroundWriter> {
     BG_WRITER.get_or_init(spawn_background_writer).as_ref()
 }
 
 /// Non-blocking enqueue onto the bounded background MCP telemetry thread (`< 1 us` hot path).
-/// Never blocks the caller; increments the drop counter if the channel is saturated.
+/// Never blocks the caller. A saturated channel counts the event as dropped; the next event this
+/// process records carries the count in [`TelemetryEvent::dropped`].
 pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
     let Some(writer) = get_background_writer() else {
         DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -116,8 +149,23 @@ pub fn flush_background(timeout: Duration) {
     }
 }
 
-/// Number of telemetry events dropped due to bounded channel saturation.
+/// Drain the queue before the process exits, waiting at most `timeout`. Losses that no later event
+/// carried are written as one gap marker.
+pub fn close_background(timeout: Duration) {
+    let Some(Some(writer)) = BG_WRITER.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if writer.tx.try_send(WriterMsg::Close(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
+    }
+}
+
+/// Sum of [`TelemetryEvent::dropped`] over events and gap markers: what MCP servers failed to
+/// record. A loss is uncounted only when neither a later event nor the shutdown marker landed.
 #[must_use]
-pub fn dropped_event_count() -> u64 {
-    DROPPED_EVENTS.load(Ordering::Relaxed)
+pub fn dropped_event_count<'a>(events: impl IntoIterator<Item = &'a TelemetryEvent>) -> u64 {
+    events
+        .into_iter()
+        .fold(0u64, |acc, ev| acc.saturating_add(ev.dropped))
 }

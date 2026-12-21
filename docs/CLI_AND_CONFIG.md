@@ -105,6 +105,10 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
+`droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted.
+
+Every `session-start` run writes one `session_start` event. If the run injected nothing, the event has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), or `no_workspace` (no workspace path exists).
+
 A cache hit is a search, outline or slice that reused an index or a parsed file after a check of the file metadata. `concurrency_saved_us` is the time that a batch saved because its queries ran at the same time.
 
 ## Live Local Dashboard

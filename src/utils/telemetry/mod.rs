@@ -31,7 +31,9 @@ pub use storage::{
     append_line_strict, prune_telemetry, read_events, resolve_telemetry_paths,
     serialize_event_bounded,
 };
-pub use writer::{dropped_event_count, enqueue_mcp_event, flush_background, write_oneshot_event};
+pub use writer::{
+    close_background, dropped_event_count, enqueue_mcp_event, flush_background, write_oneshot_event,
+};
 
 /// Current NDJSON telemetry event schema version.
 pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
@@ -144,6 +146,57 @@ pub struct TelemetryEvent {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_summary: Option<String>,
+    /// Events this process failed to record since its previous recorded event (full queue, unusable
+    /// directory, failed append). Carried by the next event that lands, so readers can sum it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dropped: u64,
+}
+
+/// Tool name of a gap marker: written once at shutdown by a server that lost events after its
+/// last recorded one, so the loss still reaches the store. Readers keep markers out of call stats.
+pub const GAP_MARKER_TOOL: &str = "telemetry_gap";
+
+impl TelemetryEvent {
+    #[must_use]
+    pub fn gap_marker(ws: String, dropped: u64) -> Self {
+        Self {
+            v: TELEMETRY_SCHEMA_VERSION,
+            ts_ms: storage::now_epoch_ms(),
+            surface: TelemetrySurface::Mcp,
+            tool: GAP_MARKER_TOOL.to_owned(),
+            ws,
+            total_us: 0,
+            verify_us: 0,
+            batch_size: 1,
+            round_trips_saved: 0,
+            input_bytes: 0,
+            raw_bytes: 0,
+            emitted_bytes: 0,
+            spilled_bytes: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_saved: 0,
+            file_index_hits: 0,
+            file_index_misses: 0,
+            trigram_hits: 0,
+            trigram_misses: 0,
+            skeleton_hits: 0,
+            skeleton_misses: 0,
+            concurrency_saved_us: 0,
+            wire_clamped: false,
+            drift_recovered: 0,
+            rollback_triggered: false,
+            ok: true,
+            error_code: None,
+            error_summary: None,
+            dropped,
+        }
+    }
+
+    #[must_use]
+    pub fn is_gap_marker(&self) -> bool {
+        self.tool == GAP_MARKER_TOOL
+    }
 }
 
 const fn default_batch_size() -> u32 {
@@ -501,6 +554,7 @@ pub fn build_event(
         ok: !is_error,
         error_code,
         error_summary,
+        dropped: 0,
     }
 }
 
@@ -570,5 +624,5 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
 
 /// Flush pending background telemetry events on process exit.
 pub fn flush_on_shutdown() {
-    flush_background(Duration::from_millis(200));
+    close_background(Duration::from_millis(200));
 }

@@ -76,6 +76,7 @@ fn sample_apply_edits_event(total_us: u64, verify_us: u64) -> TelemetryEvent {
         ok: true,
         error_code: None,
         error_summary: None,
+        dropped: 0,
     }
 }
 

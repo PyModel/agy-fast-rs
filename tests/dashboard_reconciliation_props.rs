@@ -44,6 +44,7 @@ fn make_source_events(dir: &Path, label: &str, events: Vec<TelemetryEvent>) -> S
             files_read: 1,
             total_bytes: 512,
             read_errors: 0,
+            gap_markers: Vec::new(),
         },
     }
 }
@@ -355,6 +356,7 @@ proptest! {
                     ok: *ok,
                     error_code: (!ok).then(|| "tool_error".to_owned()),
                     error_summary: (!ok).then(|| "err".to_owned()),
+                    dropped: 0,
                 }
             })
             .collect();
@@ -526,6 +528,7 @@ fn cli_and_dashboard_json_reconcile_with_zero_drift() -> Result<(), Box<dyn std:
         ok: true,
         error_code: None,
         error_summary: None,
+        dropped: 0,
     };
     fs::write(
         telem_dir.join(ACTIVE_SEGMENT_NAME),
