@@ -373,14 +373,18 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
 
     let mut cache = TranscriptCorpusCache::new();
     let roots = vec![dir.path().to_path_buf()];
+    let cold_start = Instant::now();
     let cold = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(cold.sessions.len(), 120);
     assert_eq!(cold.progress.files_parsed, 120);
     assert_eq!(cold.progress.files_cached, 0);
 
-    // The budget applies to the fastest of several warm refreshes. One wall-clock
-    // sample also measures scheduler noise from sibling tests (it went to 28 ms on
-    // a loaded Windows runner); a refresh that re-parses files is slow every time.
+    // The parse counters below prove the warm refresh re-parses nothing. The
+    // timing budget is the fastest of 5 warm refreshes: under 20 ms, or, when the
+    // machine is slow right now, under a third of the cold refresh measured in
+    // the same run. Locally cold is ~12 ms and warm ~2.4 ms; on a loaded Windows
+    // runner every warm sample ran 20-26 ms in about 0.3% of 2000 runs.
     let mut warm_samples_ms = Vec::with_capacity(5);
     for _ in 0..5 {
         let warm_start = Instant::now();
@@ -396,9 +400,9 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
         .copied()
         .fold(f64::INFINITY, f64::min);
     assert!(
-        warm_ms < 20.0,
-        "expected warm cache refresh < 20ms for 120 files, best of 5 was {warm_ms:.2}ms \
-         (samples {warm_samples_ms:.2?})"
+        warm_ms < 20.0 || warm_ms < cold_ms / 3.0,
+        "expected warm cache refresh < 20ms, or < 1/3 of cold ({cold_ms:.2}ms), for 120 \
+         files; best of 5 was {warm_ms:.2}ms (samples {warm_samples_ms:.2?})"
     );
 
     // Mutate 1 file and verify incremental refresh only re-parses that 1 file.
