@@ -215,8 +215,26 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     if res.status == UpdateRunStatus::Error {
         return Err(res.error.unwrap_or(res.message));
     }
-    if res.status == UpdateRunStatus::Updated {
-        let has_managed = shims::inspect_bin_shims(&dst, &opts.bin_shim_dir)
+    if opts.check_only {
+        return Ok(());
+    }
+    settle(res.status, &dst, opts, &prefs)
+}
+
+/// Finishes an update, or proves that an earlier one is finished.
+///
+/// The updater records a release as applied when its files are in place. A later step can still
+/// fail, and the next run then finds nothing to update, so it must check the installation again.
+fn settle(
+    status: UpdateRunStatus,
+    dst: &Path,
+    opts: &InstallerOptions,
+    prefs: &config::ResolvedInstallPrefs,
+) -> Result<(), String> {
+    let sync_isolated = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
+    let check_shims = opts.bin_shim
+        || !opts.bin_shim_dir.is_empty()
+        || shims::inspect_bin_shims(dst, &opts.bin_shim_dir)
             .iter()
             .any(|s| {
                 matches!(
@@ -224,40 +242,46 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                     Some("ok" | "stale")
                 )
             });
-        if opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed {
-            let sd = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
-            shims::sync_bin_shims(&dst, &sd, opts.quiet).map_err(|e| {
-                format!(
-                    "Plugin update completed, but failed to sync PATH bin shims in {}: {e}.",
-                    sd.display()
-                )
-            })?;
-        }
-        let sync_iso = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
-        if sync_iso && let Ok(lt) = fs::canonicalize(&dst) {
-            let src = bundle::PluginSource::Directory(lt.clone());
-            for iso in agy_cli::discover_isolated_plugin_dirs(&dst) {
-                let _ = install::sync_isolated_profile_public(&src, &lt, &prefs, opts.quiet, &iso);
+    let check = |quiet| {
+        let doc = install::post_action_doctor_options(dst, opts, sync_isolated, check_shims);
+        doctor::run_doctor(dst, quiet, &doc)
+    };
+    match status {
+        UpdateRunStatus::Updated => {}
+        UpdateRunStatus::UpToDate if check(true)?.ok => return Ok(()),
+        UpdateRunStatus::UpToDate => {
+            if !opts.quiet {
+                println!("The installed release is not healthy. Finishing the update...");
             }
         }
-        let doc = install::post_action_doctor_options(
-            &dst,
-            opts,
-            sync_iso,
-            opts.bin_shim || !opts.bin_shim_dir.is_empty() || has_managed,
+        _ => return Ok(()),
+    }
+    if check_shims {
+        let sd = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+        shims::sync_bin_shims(dst, &sd, opts.quiet).map_err(|e| {
+            format!(
+                "Plugin update completed, but failed to sync PATH bin shims in {}: {e}.",
+                sd.display()
+            )
+        })?;
+    }
+    if sync_isolated && let Ok(lt) = fs::canonicalize(dst) {
+        let src = bundle::PluginSource::Directory(lt.clone());
+        for iso in agy_cli::discover_isolated_plugin_dirs(dst) {
+            let _ = install::sync_isolated_profile_public(&src, &lt, prefs, opts.quiet, &iso);
+        }
+    }
+    let outcome = check(opts.quiet)?;
+    if !outcome.ok {
+        return Err(format!(
+            "Post-update health check failed: {}",
+            outcome.failure_cause()
+        ));
+    }
+    if !opts.quiet {
+        println!(
+            "\nUpdate complete. Start a new session (or reload Desktop/IDE window) to load the updated MCP server."
         );
-        let outcome = doctor::run_doctor(&dst, opts.quiet, &doc)?;
-        if !outcome.ok {
-            return Err(format!(
-                "Post-update health check failed: {}",
-                outcome.failure_cause()
-            ));
-        }
-        if !opts.quiet {
-            println!(
-                "\nUpdate complete. Start a new session (or reload Desktop/IDE window) to load the updated MCP server."
-            );
-        }
     }
     Ok(())
 }
@@ -286,5 +310,28 @@ mod tests {
             Err("oversized config".into()),
         );
         assert_eq!(err.err().as_deref(), Some("oversized config"));
+    }
+
+    /// A release that is in place but does not work must fail again on the next run.
+    #[test]
+    fn a_retry_checks_an_applied_release() -> Result<(), Box<dyn std::error::Error>> {
+        let plugin = tempfile::tempdir()?;
+        fs::write(plugin.path().join("plugin.json"), r#"{"name":"agy-fast"}"#)?;
+        let opts = InstallerOptions {
+            quiet: true,
+            is_custom_target: true,
+            target_dir: plugin.path().to_path_buf(),
+            ..InstallerOptions::default()
+        };
+        let prefs = config::resolve_install_prefs("", "", "");
+        for status in [UpdateRunStatus::Updated, UpdateRunStatus::UpToDate] {
+            let error = settle(status, plugin.path(), &opts, &prefs)
+                .err()
+                .ok_or("a broken installation passed")?;
+            assert!(error.contains("mcp_config.json is missing"), "{error}");
+            assert!(error.contains("--target"), "{error}");
+        }
+        assert!(settle(UpdateRunStatus::SkippedLocked, plugin.path(), &opts, &prefs).is_ok());
+        Ok(())
     }
 }

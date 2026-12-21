@@ -186,9 +186,12 @@ pub(super) fn resolve_trusted_hook_executable(
     target_dir: &Path,
     native_bin: &Path,
     is_trusted: &dyn Fn(&Path) -> bool,
+    repair: &str,
 ) -> Result<PathBuf, String> {
     let untrusted = || {
-        "Refusing to execute untrusted SessionStart hook command in read-only doctor; run 'agy-fast install --force' to restore the managed native hook.".to_string()
+        format!(
+            "Refusing to execute untrusted SessionStart hook command in read-only doctor; run '{repair}' to restore the managed native hook."
+        )
     };
     let trimmed = cmd_str.trim();
     let matches_inst = bundle::render_installed_native_hook_command(target_dir)
