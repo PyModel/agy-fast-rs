@@ -61,9 +61,10 @@ verify_sha256() {
 extract_archive_safely() {
   local archive="$1" dest="$2" listing types
   listing="$(tar -tzf "$archive")" || die "Failed to list archive: $archive"
-  if printf '%s\n' "$listing" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then die "Archive contains unsafe path entries: $archive"; fi
+  # Not a pipe: grep -q stops at the first match, and pipefail then reports the killed printf as no match.
+  if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$listing"; then die "Archive contains unsafe path entries: $archive"; fi
   types="$(LC_ALL=C tar -tvzf "$archive")" || die "Failed to inspect archive members: $archive"
-  if printf '%s\n' "$types" | grep -Eq '^[^d-]'; then die "Archive contains links or special files: $archive"; fi
+  if grep -Eq '^[^d-]' <<<"$types"; then die "Archive contains links or special files: $archive"; fi
   tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$dest" 2>/dev/null || tar -xzf "$archive" -C "$dest"
 }
 download_release_file() {
@@ -72,7 +73,7 @@ download_release_file() {
   if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then rm -f "$dest"; fi
   printf '%s' "${code:-000}"
 }
-linux_host_supports_glibc() { (command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qiE 'glibc|gnu libc') || [[ -e /lib64/ld-linux-x86-64.so.2 || -e /lib/ld-linux-aarch64.so.1 || -e /lib/x86_64-linux-gnu/libc.so.6 || -e /lib/aarch64-linux-gnu/libc.so.6 ]]; }
+linux_host_supports_glibc() { (command -v ldd >/dev/null 2>&1 && grep -qiE 'glibc|gnu libc' <<<"$(ldd --version 2>&1)") || [[ -e /lib64/ld-linux-x86-64.so.2 || -e /lib/ld-linux-aarch64.so.1 || -e /lib/x86_64-linux-gnu/libc.so.6 || -e /lib/aarch64-linux-gnu/libc.so.6 ]]; }
 find_latest_tag_with_assets() {
   local payload=""
   payload="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 15 -H 'Accept: application/vnd.github+json' -H 'User-Agent: agy-fast-installer' "https://api.github.com/repos/$1/releases?per_page=10" 2>/dev/null || true)"
@@ -83,13 +84,36 @@ find_latest_tag_with_assets() {
     printf '%s' "$payload" | jq -r --arg a "$2" --arg c "$3" '[.[]|select((.draft|not) and (.prerelease|not) and (.assets|map(.name)|index($a))!=null and (.assets|map(.name)|index($c))!=null)][0].tag_name//empty' 2>/dev/null || true
   fi
 }
+# Sets SELECTED_DIR to the plugin directory that --project, --target or --dir selects, as the CLI reads them.
+SELECTED_DIR="" SELECTED_KIND=""
+select_dir() {
+  local arg prev=""
+  for arg in ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"} ""; do
+    case "$prev" in
+      --project) SELECTED_KIND=project SELECTED_DIR="."; if [[ -n "$arg" && "$arg" != -* ]]; then SELECTED_DIR="$arg"; fi ;;
+      --target|--dir) SELECTED_KIND=target SELECTED_DIR="$arg" ;;
+    esac
+    case "$arg" in
+      --project=*) SELECTED_KIND=project SELECTED_DIR="${arg#--project=}" ;;
+      --target=*|--dir=*) SELECTED_KIND=target SELECTED_DIR="${arg#--*=}" ;;
+    esac
+    prev="$arg"
+  done
+  case "$SELECTED_DIR" in '~') SELECTED_DIR="$HOME" ;; '~/'*) SELECTED_DIR="$HOME/${SELECTED_DIR#"~/"}" ;; esac
+  if [[ "$SELECTED_KIND" == project ]]; then SELECTED_DIR="$SELECTED_DIR/.agents/plugins/agy-fast"; fi
+}
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  LIVE_BIN="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"
-  if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then exec "$LOCAL_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-  elif [[ -x "$LIVE_BIN" ]]; then exec "$LIVE_BIN" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-  elif command -v agy-fast-mcp >/dev/null 2>&1; then exec agy-fast-mcp uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
-  elif [[ ! -e "${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast" ]]; then log "Nothing to remove (agy-fast is not installed)."; exit 0
-  else die "agy-fast-mcp binary not found; run the installer again and then --uninstall, or remove ${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast manually."; fi
+  GLOBAL_DIR="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast" UNINSTALLER=""
+  select_dir
+  if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then UNINSTALLER="$LOCAL_BIN"
+  elif [[ -x "$GLOBAL_DIR/bin/agy-fast-mcp" ]]; then UNINSTALLER="$GLOBAL_DIR/bin/agy-fast-mcp"
+  elif command -v agy-fast-mcp >/dev/null 2>&1; then UNINSTALLER="agy-fast-mcp"
+  elif [[ "$SELECTED_KIND" == target && -x "$SELECTED_DIR/bin/agy-fast-mcp" ]]; then UNINSTALLER="$SELECTED_DIR/bin/agy-fast-mcp"; fi
+  if [[ -n "$UNINSTALLER" ]]; then exec "$UNINSTALLER" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}; fi
+  PLUGIN_DIR="${SELECTED_DIR:-$GLOBAL_DIR}"
+  if [[ ! -e "$PLUGIN_DIR" && ! -L "$PLUGIN_DIR" ]]; then log "Nothing to remove (agy-fast is not installed in $PLUGIN_DIR)."; exit 0; fi
+  if [[ "$SELECTED_KIND" == project ]]; then die "No agy-fast-mcp outside the project, and the one in $PLUGIN_DIR is not started, because a project can bring its own. Pass a program that you trust with --bin, or delete $PLUGIN_DIR."; fi
+  die "agy-fast-mcp binary not found; run the installer again and then --uninstall, or remove $PLUGIN_DIR manually."
 fi
 WORK_DIR="" RESOLVED_BIN=""
 trap 'if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi' EXIT
