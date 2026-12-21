@@ -501,10 +501,15 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     ] {
         assert!(default_rules.contains(tool), "the rules must route {tool}");
     }
-    // `agy -p` and swarm workers have no MCP tools. Without a ready command they ask for `--help`.
+    // Swarm workers and some CLI sessions have no MCP tools. Without a ready command they ask for
+    // `--help`.
     for text in [&default_rules, &compact_rules, &swarm_block] {
         assert!(text.contains("agy-fast-mcp --cli"), "{text}");
         assert!(text.contains("search "), "{text}");
+        assert!(
+            !text.contains("agy -p"),
+            "print mode has MCP tools, so the fallback must not name it: {text}"
+        );
     }
 
     // 6. Batch compression ratio: 5 queries in 1 call = 5.0x.

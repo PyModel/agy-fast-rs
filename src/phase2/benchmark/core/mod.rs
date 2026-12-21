@@ -27,7 +27,7 @@ pub use ledger::{
     filter_session_bench_for_model, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
-pub(crate) use shell::is_readonly_search_shell;
+pub(crate) use shell::count_readonly_searches;
 
 #[must_use]
 pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
@@ -52,7 +52,7 @@ mod tests {
     use super::cli_ops::count_cli_logical_ops;
     use super::cli_parse::extract_agy_fast_cli_invocation;
     use super::markdown::format_delta;
-    use super::shell::is_readonly_search_shell;
+    use super::shell::{count_readonly_searches, is_readonly_search_shell};
     use super::transcript::parse_transcript_jsonl_file_detailed;
     use super::types::{MAX_TRANSCRIPT_LINE_BYTES, value_to_non_neg_f64};
     use super::*;
@@ -98,6 +98,18 @@ mod tests {
         ));
         assert!(!is_readonly_search_shell("sed -i 's/a/b/' file.txt"));
         assert!(!is_readonly_search_shell("rg foo > out.txt"));
+        for (script, searches) in [
+            ("rg foo src/ | head -n 20 2>/dev/null", 1),
+            ("cd src && rg foo | sort |\n uniq", 1),
+            ("rg a; rg b", 2),
+            ("rg a | head || rg b | head", 2),
+            ("echo x | cat a", 1),
+            ("rg a; cargo test", 0),
+            ("echo only", 0),
+            ("", 0),
+        ] {
+            assert_eq!(count_readonly_searches(script), searches, "{script:?}");
+        }
 
         let inv =
             extract_agy_fast_cli_invocation("agy-fast-mcp --cli search --text foo --text bar");

@@ -95,6 +95,42 @@ fn pre(home: &Path, conv: &str) -> Result<String, Box<dyn std::error::Error>> {
     hook_with(agy(home), payload.to_string().as_bytes())
 }
 
+/// `PreInvocation` as a host with its data in `<gemini>/<app>` sends it.
+fn pre_from(
+    home: &Path,
+    gemini: &Path,
+    app: &str,
+    conv: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let logs = gemini
+        .join(app)
+        .join("brain")
+        .join(conv)
+        .join(".system_generated")
+        .join("logs");
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    hook_with(agy(home), payload.to_string().as_bytes())
+}
+
+/// Writes `count` skills whose descriptions have `description_bytes` bytes each.
+fn write_skills(dir: &Path, count: usize, description_bytes: usize) -> std::io::Result<()> {
+    for i in 0..count {
+        let skill = dir.join(format!("skill-{i:03}"));
+        fs::create_dir_all(&skill)?;
+        let text = "d".repeat(description_bytes);
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\nname: skill-{i:03}\ndescription: {text}\n---\n\n# Body\n"),
+        )?;
+    }
+    Ok(())
+}
+
 /// The injected system message, or `None` when the hook printed `{}`.
 fn reminder(out: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let parsed: Value = serde_json::from_str(out.trim())?;
@@ -227,6 +263,93 @@ fn other_commands_do_not_count_and_agy_fast_use_resets_the_count() -> TestResult
     );
     shell(&home, "rg -n g")?;
     assert!(reminder(&pre(&home, CONV)?)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_command_that_already_batches_its_searches_does_not_count() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    for cmd in [
+        "rg -n a src; rg -n b src; rg -n c src",
+        "git status --short && git log --oneline -5",
+        "echo '--- a'\ncat a.txt | head -5\necho '--- b'\ncat b.txt | head -5",
+    ] {
+        shell(&home, cmd)?;
+    }
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "scripts with two or more searches are batched already"
+    );
+    // One pipeline is one search, whatever filters it.
+    for cmd in [
+        "rg -n foo src | head -20 | wc -l",
+        "cd src && rg -n bar | sort",
+        "echo start; git log --oneline |\n head -5",
+    ] {
+        shell(&home, cmd)?;
+    }
+    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after three lone searches")?;
+    assert!(text.contains("3 shell searches"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_cli_session_whose_skills_hide_mcp_gets_the_shell_command_only() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let remind =
+        |gemini: &Path, app: &str, conv: &str| -> Result<String, Box<dyn std::error::Error>> {
+            for _ in 0..3 {
+                post(
+                    &home,
+                    conv,
+                    "run_command",
+                    &json!({"CommandLine": "rg -n a"}),
+                )?;
+            }
+            Ok(reminder(&pre_from(&home, gemini, app, conv)?)?.ok_or("no reminder")?)
+        };
+
+    // The host can run on another Gemini root than `~/.gemini`: its transcript path names it.
+    let crowded = home.join("other-gemini");
+    write_skills(&crowded.join("antigravity-cli").join("skills"), 60, 1_000)?;
+    write_skills(&crowded.join("antigravity").join("skills"), 60, 1_000)?;
+    let text = remind(
+        &crowded,
+        "antigravity-cli",
+        "c0ffee00-0000-4000-8000-00000000000a",
+    )?;
+    assert!(text.contains("--cli search"), "{text}");
+    assert!(
+        !text.contains("batch_search"),
+        "no MCP tool to call: {text}"
+    );
+    assert!(text.contains("3 shell searches"), "{text}");
+    assert!(text.len() < 400, "{} bytes: {text}", text.len());
+
+    let text = remind(
+        &crowded,
+        "antigravity",
+        "c0ffee00-0000-4000-8000-00000000000b",
+    )?;
+    assert!(
+        text.contains("`batch_search` call"),
+        "Desktop keeps MCP: {text}"
+    );
+
+    let light = home.join("light-gemini");
+    write_skills(&light.join("antigravity-cli").join("skills"), 200, 100)?;
+    let text = remind(
+        &light,
+        "antigravity-cli",
+        "c0ffee00-0000-4000-8000-00000000000c",
+    )?;
+    assert!(
+        text.contains("`batch_search` call"),
+        "many small skills fit: {text}"
+    );
     Ok(())
 }
 

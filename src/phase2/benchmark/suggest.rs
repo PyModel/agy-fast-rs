@@ -53,6 +53,54 @@ fn format_target_flag(report: &Value) -> String {
     format_target_flag_for_platform(target, cfg!(windows))
 }
 
+/// Signs that the host does not offer the MCP tools to its sessions, which a probe of the server
+/// itself cannot see.
+fn mcp_visibility_recommendations(report: &Value, target_flag: &str) -> Vec<TuningRecommendation> {
+    let mut recs = Vec::new();
+    let command = format!("agy-fast doctor --json{target_flag}");
+    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if let Some(skills) = report.pointer("/hostHygiene/cliSkills")
+        && skills.get("mayHideMcpTools").and_then(Value::as_bool) == Some(true)
+    {
+        recs.push(TuningRecommendation {
+            id: "cli-skills-hide-mcp".to_owned(),
+            severity: "warn".to_owned(),
+            evidence: format!(
+                "{} skill(s) in `{}` have {} bytes of descriptions; agy CLI sessions can lose every MCP tool.",
+                count(skills, "skills"),
+                skills.get("dir").and_then(Value::as_str).unwrap_or(""),
+                count(skills, "descriptionBytes"),
+            ),
+            command: command.clone(),
+            rationale: "agy 1.6.1 stops offering call_mcp_tool when these descriptions reach about 50 KB. Keep the skills in the config/skills directory of the same Gemini root, which does not have this effect, then start a new session.".to_owned(),
+        });
+    }
+    let sources = report
+        .pointer("/telemetry/sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    if let Some(source) = sources
+        .into_iter()
+        .find(|s| s.get("mcpRarelyUsed").and_then(Value::as_bool) == Some(true))
+    {
+        recs.push(TuningRecommendation {
+            id: "mcp-tools-unused".to_owned(),
+            severity: "info".to_owned(),
+            evidence: format!(
+                "{}: {} --cli call(s) but {} MCP call(s) in {} session start(s) during the last 24 hours.",
+                source.get("label").and_then(Value::as_str).unwrap_or(""),
+                count(source, "cliCalls"),
+                count(source, "mcpCalls"),
+                count(source, "sessionStarts"),
+            ),
+            command,
+            rationale: "Agents fall back to --cli when the host does not offer the MCP tools. Check hostHygiene.cliSkills and /mcp in a new session. Swarm workers have no MCP tools, so many of them give the same numbers.".to_owned(),
+        });
+    }
+    recs
+}
+
 /// Generate concrete local configuration and routing recommendations from
 /// optional transcript [`BenchmarkMetrics`] and optional `doctor` JSON report,
 /// merging live local telemetry decisions when telemetry is active.
@@ -202,6 +250,8 @@ pub fn generate_tuning_recommendations_with_telemetry(
                 rationale: "Inspect hostHygiene.staleDisabledMcp and remove unused plugin schema directories manually.".to_owned(),
             });
         }
+
+        recs.extend(mcp_visibility_recommendations(report, &target_flag));
 
         if report
             .pointer("/spillCache/enabled")

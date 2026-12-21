@@ -1,5 +1,6 @@
 //! Read-only `doctor` diagnostics for local Antigravity storage health
-//! and host context hygiene (oversized rules vs 24,000 B cap and stale disabled MCP dirs).
+//! and host context hygiene (oversized rules vs 24,000 B cap, stale disabled MCP dirs, and CLI
+//! skills that hide the MCP tools).
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,6 +14,7 @@ use super::{
     ANTIGRAVITY_RULE_CAP_BYTES, ANTIGRAVITY_RULE_NEAR_CAP_BYTES, MAX_CONFIG_FILE_BYTES,
     canonicalize_entry_compare_path,
 };
+use crate::utils::cli_skills::{CLI_APP_DIR, CLI_SKILLS_WARN_BYTES, measure_cli_skills};
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 
 pub const STORAGE_SCAN_BUDGET_MS: u64 = 1_500;
@@ -338,10 +340,17 @@ pub fn inspect_host_context_hygiene(
             surfaces.push(json!({"label": label, "serverCount": cnt, "totalBytes": tot_b}));
         }
     }
+    let cli_skills = measure_cli_skills(&g_root.join(CLI_APP_DIR), deadline, None);
+    partial |= cli_skills.as_ref().is_some_and(|s| s.partial);
     json!({
         "ruleCapBytes": ANTIGRAVITY_RULE_CAP_BYTES,
         "oversizedRules": oversized.into_iter().map(|(l, b, t)| json!({"label": l, "bytes": b, "truncatedBytes": t})).collect::<Vec<_>>(),
         "nearCapRules": near_cap.into_iter().map(|(l, b)| json!({"label": l, "bytes": b})).collect::<Vec<_>>(),
-        "mcpSurfaces": surfaces, "staleDisabledMcp": stale_mcp, "partial": partial,
+        "mcpSurfaces": surfaces, "staleDisabledMcp": stale_mcp,
+        "cliSkills": cli_skills.map(|s| json!({
+            "dir": s.dir.to_string_lossy(), "skills": s.skills, "descriptionBytes": s.description_bytes,
+            "warnBytes": CLI_SKILLS_WARN_BYTES, "mayHideMcpTools": s.may_hide_mcp_tools(), "partial": s.partial,
+        })),
+        "partial": partial,
     })
 }

@@ -117,10 +117,38 @@ fn read_shell_word(chars: &[char], i: &mut usize) -> Option<ShellToken> {
     }
 }
 
-fn parse_safe_shell_segments(cmd: &str) -> Option<Vec<Vec<ShellToken>>> {
+/// One simple command of a script.
+struct ShellSegment {
+    tokens: Vec<ShellToken>,
+    /// Reads the output of the segment before it.
+    piped: bool,
+}
+
+/// Collects segments and remembers which separator came before each one.
+#[derive(Default)]
+struct SegmentList {
+    done: Vec<ShellSegment>,
+    after_pipe: bool,
+}
+
+impl SegmentList {
+    /// Ends the current segment. An empty one keeps the last separator: `a |` may continue on the
+    /// next line.
+    fn end(&mut self, current: &mut Vec<ShellToken>, with_pipe: bool) {
+        if !current.is_empty() {
+            self.done.push(ShellSegment {
+                tokens: std::mem::take(current),
+                piped: self.after_pipe,
+            });
+            self.after_pipe = with_pipe;
+        }
+    }
+}
+
+fn parse_safe_shell_segments(cmd: &str) -> Option<Vec<ShellSegment>> {
     let chars: Vec<char> = cmd.chars().collect();
     let len = chars.len();
-    let mut segments: Vec<Vec<ShellToken>> = Vec::new();
+    let mut segments = SegmentList::default();
     let mut current: Vec<ShellToken> = Vec::new();
     let mut i = 0usize;
 
@@ -149,28 +177,19 @@ fn parse_safe_shell_segments(cmd: &str) -> Option<Vec<Vec<ShellToken>>> {
             continue;
         }
         if matches!(ch, '\n' | '\r' | ';') {
-            if !current.is_empty() {
-                segments.push(std::mem::take(&mut current));
-            }
+            segments.end(&mut current, false);
             i += 1;
             continue;
         }
         if ch == '|' {
-            if !current.is_empty() {
-                segments.push(std::mem::take(&mut current));
-            }
-            i += if chars.get(i + 1).copied() == Some('|') {
-                2
-            } else {
-                1
-            };
+            let is_or = chars.get(i + 1).copied() == Some('|');
+            segments.end(&mut current, !is_or);
+            i += if is_or { 2 } else { 1 };
             continue;
         }
         if ch == '&' {
             if chars.get(i + 1).copied() == Some('&') {
-                if !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
-                }
+                segments.end(&mut current, false);
                 i += 2;
                 continue;
             }
@@ -263,10 +282,8 @@ fn parse_safe_shell_segments(cmd: &str) -> Option<Vec<Vec<ShellToken>>> {
         }
     }
 
-    if !current.is_empty() {
-        segments.push(current);
-    }
-    Some(segments)
+    segments.end(&mut current, false);
+    Some(segments.done)
 }
 
 fn normalize_command_name(raw: &str) -> &str {
@@ -640,23 +657,30 @@ fn classify_shell_segment(tokens: &[ShellToken]) -> ShellSegmentKind {
     ShellSegmentKind::Other
 }
 
-pub(crate) fn is_readonly_search_shell(cmd: &str) -> bool {
-    if cmd.trim().is_empty() {
-        return false;
-    }
+/// Number of searches in a script that only reads: each pipeline with a read-only search counts
+/// once, so `rg foo | head` is one search. `0` when any part of the script does something else.
+pub(crate) fn count_readonly_searches(cmd: &str) -> usize {
     let Some(segments) = parse_safe_shell_segments(cmd) else {
-        return false;
+        return 0;
     };
-    if segments.is_empty() {
-        return false;
-    }
-    let mut has_readonly = false;
+    let mut searches = 0usize;
+    let mut pipeline_counted = false;
     for seg in &segments {
-        match classify_shell_segment(seg) {
-            ShellSegmentKind::Other => return false,
-            ShellSegmentKind::ReadonlySearch => has_readonly = true,
-            ShellSegmentKind::BenignGlue => {}
+        if !seg.piped {
+            pipeline_counted = false;
+        }
+        match classify_shell_segment(&seg.tokens) {
+            ShellSegmentKind::Other => return 0,
+            ShellSegmentKind::ReadonlySearch if !pipeline_counted => {
+                pipeline_counted = true;
+                searches += 1;
+            }
+            ShellSegmentKind::ReadonlySearch | ShellSegmentKind::BenignGlue => {}
         }
     }
-    has_readonly
+    searches
+}
+
+pub(crate) fn is_readonly_search_shell(cmd: &str) -> bool {
+    count_readonly_searches(cmd) > 0
 }

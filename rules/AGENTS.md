@@ -9,7 +9,7 @@
 
 Call `mcp_agy-fast_fast_<tool>`, or `call_mcp_tool` with `ServerName: "agy-fast_fast"` and an absolute `cwd`. Never open its schema files.
 
-Tools missing or disabled (`agy -p`, swarm workers)? Run the batch in the shell, without `--help` first: `agy-fast-mcp --cli search --path src --text foo --symbol Bar --git "status --short"`, `outline --skeleton a b`, `edit --stdin`, `check "c1" "c2"`.
+Tools missing or disabled? Run the batch in the shell, without `--help` first: `agy-fast-mcp --cli search --path src --text foo --symbol Bar --git "status --short"`, `outline --skeleton a b`, `edit --stdin`, `check "c1" "c2"`.
 
 - Use the startup snapshot instead of `ls` and `git status`.
 - If `edits` arrives as `[]`, `true` or `null`, do not retry: use `edit_file`.

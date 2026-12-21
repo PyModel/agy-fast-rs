@@ -95,13 +95,13 @@ Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup sna
 
 ## Routing reminders
 
-In a long session, a model can forget the agy-fast rules and search with shell commands again. The `agy-fast-routing` hook counts these searches. `PostToolUse` sees each `run_command` and agy-fast MCP call. A read-only search such as `rg`, `grep` or `git log` adds one; a call to agy-fast resets the count. Before the next model call, `PreInvocation` injects one short system message after 3 searches. The next reminders come after 6 and 12 searches, and a conversation gets at most 3. The message names `batch_search` and the `agy-fast-mcp --cli` fallback.
+In a long session, a model can forget the agy-fast rules and search with shell commands again. The `agy-fast-routing` hook counts these searches. `PostToolUse` sees each `run_command` and agy-fast MCP call. A command with one read-only search, such as `rg`, `grep` or `git log`, adds one, also when it pipes the result into `head` or `sort`. A script with two or more searches is batched already and adds nothing. A call to agy-fast resets the count. Before the next model call, `PreInvocation` injects one short system message after 3 searches. The next reminders come after 6 and 12 searches, and a conversation gets at most 3. The message names `batch_search` and the `agy-fast-mcp --cli` fallback. It names only the `--cli` command in an `agy` CLI session whose skills can hide the MCP tools (see [Troubleshooting](TROUBLESHOOTING.md), section 13).
 
 Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are pruned opportunistically when a new conversation starts. Each reminder writes one telemetry event (`hook` / `routing_reminder`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn reminders off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
 
 ## Telemetry
 
-`agy-fast-mcp telemetry` and `agy-fast doctor` read the events of every Gemini home that they find: `~/.gemini`, `$GEMINI_HOME`, and the homes that T3 Code creates for its Antigravity providers. Each source is listed with its number of calls. Set `AGY_FAST_TELEMETRY_DIR` to read one directory only.
+`agy-fast-mcp telemetry` and `agy-fast doctor` read the events of every Gemini home that they find: `~/.gemini`, `$GEMINI_HOME`, and the homes that T3 Code creates for its Antigravity providers. Each source is listed with its number of calls. In `doctor --json`, `mcpRarelyUsed` is `true` for a source with at least 10 session starts and 10 `--cli` calls, and at least 10 `--cli` calls per MCP call: the host may not offer the MCP tools to its sessions. Set `AGY_FAST_TELEMETRY_DIR` to read one directory only.
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
