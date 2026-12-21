@@ -10,7 +10,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -74,14 +74,38 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
     }
 }
 
+static HTTP_REQUEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Sends one `Connection: close` request and returns `(status line, head, body)`.
+///
+/// Errors name the failing stage (connect, write or read), the per-process
+/// request number and the bytes that arrived before the failure, so a
+/// connection reset shows which server path closed the socket.
 fn http_request(
     addr: std::net::SocketAddr,
     method: &str,
     target: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<(String, String, String), Box<dyn std::error::Error>> {
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let seq = HTTP_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let fail = |stage: &str, err: &std::io::Error, received: &[u8]| -> Box<dyn std::error::Error> {
+        let shown = &received[..received.len().min(256)];
+        format!(
+            "http_request #{seq} {method} {target} to {addr}: {stage} failed after {:?}: \
+             {err} (kind {:?}, os {:?}); {} response bytes received: {:?}",
+            started.elapsed(),
+            err.kind(),
+            err.raw_os_error(),
+            received.len(),
+            String::from_utf8_lossy(shown),
+        )
+        .into()
+    };
+    let mut stream = TcpStream::connect(addr).map_err(|err| fail("connect", &err, &[]))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| fail("set_read_timeout", &err, &[]))?;
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     let has_host = extra_headers
         .iter()
@@ -93,9 +117,20 @@ fn http_request(
         let _ = write!(req, "{k}: {v}\r\n");
     }
     req.push_str("Connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes())?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| fail("write", &err, &[]))?;
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(fail("read", &err, &received)),
+        }
+    }
+    let raw = String::from_utf8(received)?;
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     let status = head.lines().next().unwrap_or("").to_owned();
     Ok((status, head.to_owned(), body.to_owned()))
@@ -165,27 +200,34 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
     let initial = read_next_sse_snapshot(&mut reader)?;
     assert_eq!(initial.telemetry.summary.calls, 0);
 
-    let ev = make_event(1_797_700_000_000, 777, None);
-    let line = serialize_event_bounded(&ev).ok_or("serialize failed")?;
-    let started = Instant::now();
-    assert!(append_line_strict(
-        &src.paths,
-        &line,
-        RotationPolicy::default()
-    ));
-
-    let updated = loop {
-        let snap = read_next_sse_snapshot(&mut reader)?;
-        if snap.telemetry.summary.calls == 1 {
-            break snap;
-        }
-    };
-    let elapsed = started.elapsed();
-    assert_eq!(updated.telemetry.summary.tokens_saved, 777);
+    // Every append must reach the client; the 200 ms budget applies to the
+    // fastest of 3. One sample also measured runner load: it reached 224 and
+    // 311 ms in 2 of 2000 loaded Windows runs. A broken push path (missed
+    // change, slow poll) is slow on every append.
+    let mut latencies = Vec::with_capacity(3);
+    for k in 1..=3u64 {
+        let ev = make_event(1_797_700_000_000 + k, 777, None);
+        let line = serialize_event_bounded(&ev).ok_or("serialize failed")?;
+        let started = Instant::now();
+        assert!(append_line_strict(
+            &src.paths,
+            &line,
+            RotationPolicy::default()
+        ));
+        let updated = loop {
+            let snap = read_next_sse_snapshot(&mut reader)?;
+            if snap.telemetry.summary.calls == k {
+                break snap;
+            }
+        };
+        latencies.push(started.elapsed());
+        assert_eq!(updated.telemetry.summary.tokens_saved, 777 * k);
+    }
+    let fastest = latencies.iter().min().copied().unwrap_or(Duration::MAX);
     assert!(
-        elapsed < Duration::from_millis(200),
-        "expected SSE update < 200ms, got {}ms",
-        elapsed.as_millis()
+        fastest < Duration::from_millis(200),
+        "expected SSE update < 200ms, fastest of 3 was {}ms (all: {latencies:?})",
+        fastest.as_millis()
     );
     server.shutdown();
     Ok(())
@@ -338,21 +380,37 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
 
     let mut cache = TranscriptCorpusCache::new();
     let roots = vec![dir.path().to_path_buf()];
+    let cold_start = Instant::now();
     let cold = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(cold.sessions.len(), 120);
     assert_eq!(cold.progress.files_parsed, 120);
     assert_eq!(cold.progress.files_cached, 0);
 
-    let warm_start = Instant::now();
-    let warm = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
-    let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(warm.sessions.len(), 120);
-    assert_eq!(warm.progress.files_parsed, 0);
-    assert_eq!(warm.progress.files_cached, 120);
-    assert!(!warm.changed);
+    // The parse counters below prove the warm refresh re-parses nothing. The
+    // timing budget applies to the fastest of 5 warm refreshes. A warm refresh
+    // is 120 metadata calls, which cost far more on Windows (NTFS, Defender):
+    // over 6000 loaded Windows CI runs the fastest of 5 reached 25 ms and the
+    // cold refresh only 35-44 ms. Locally (macOS) warm is ~2.4 ms, cold ~12 ms.
+    let warm_budget_ms = if cfg!(windows) { 40.0 } else { 20.0 };
+    let mut warm_samples_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let warm_start = Instant::now();
+        let warm = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+        warm_samples_ms.push(warm_start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(warm.sessions.len(), 120);
+        assert_eq!(warm.progress.files_parsed, 0);
+        assert_eq!(warm.progress.files_cached, 120);
+        assert!(!warm.changed);
+    }
+    let warm_ms = warm_samples_ms
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     assert!(
-        warm_ms < 20.0,
-        "expected warm cache refresh < 20ms for 120 files, got {warm_ms:.2}ms"
+        warm_ms < warm_budget_ms,
+        "expected warm cache refresh < {warm_budget_ms}ms for 120 files; best of 5 was \
+         {warm_ms:.2}ms (samples {warm_samples_ms:.2?}, cold {cold_ms:.2}ms)"
     );
 
     // Mutate 1 file and verify incremental refresh only re-parses that 1 file.
@@ -374,6 +432,55 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
     assert_eq!(inc.progress.files_parsed, 1);
     assert_eq!(inc.progress.files_cached, 119);
     assert!(inc.changed);
+    Ok(())
+}
+
+/// A client still sending when the server rejects its request must receive the
+/// rejection. Closing a socket with unread input sends RST, which throws away
+/// the response already written (os error 10054 on Windows, 54/104 on Unix).
+#[test]
+fn early_rejection_reaches_a_client_that_is_still_sending() -> Result<(), Box<dyn std::error::Error>>
+{
+    let telem_root = tempfile::tempdir()?;
+    let server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow::default(),
+        sources: DashboardDataSources {
+            telemetry_sources: Some(vec![make_telem_source(telem_root.path())]),
+            transcript_roots: Some(Vec::new()),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 50,
+    })?;
+    let addr = server.addr();
+    for attempt in 0..20 {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut writer = stream.try_clone()?;
+        let port = addr.port();
+        let sender = std::thread::spawn(move || {
+            let head = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Big: ");
+            let _ = writer.write_all(head.as_bytes());
+            let chunk = [b'a'; 4096];
+            for _ in 0..64 {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = stream;
+        let mut received = Vec::new();
+        let read = reader.read_to_end(&mut received);
+        let _ = sender.join();
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.starts_with("HTTP/1.1 431"),
+            "attempt {attempt}: expected the 431 response, got read result {read:?} \
+             and {} bytes: {:?}",
+            received.len(),
+            text.lines().next()
+        );
+    }
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
@@ -16,6 +16,8 @@ use super::{DashboardQueryFilter, DashboardTimeWindow};
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
+const LINGER_MAX_BYTES: usize = 256 * 1024;
 pub(super) const LIVE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 pub(super) const SSE_RESPONSE_HEADER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
 
@@ -327,6 +329,72 @@ pub(super) fn parse_query_filter(
         },
         sync,
     ))
+}
+
+/// Closes a connection without losing the response already written to it.
+///
+/// Closing a socket that still holds unread input (a request rejected before
+/// it was read in full) sends RST instead of FIN, and Windows then discards
+/// the response the client has not read yet (WSAECONNRESET, os error 10054;
+/// seen on a CI runner for 1 in about 4600 rejected requests). So send FIN
+/// first, then discard input until the client closes, for at most
+/// `LINGER_TIMEOUT` and `LINGER_MAX_BYTES`.
+pub(super) fn finish_connection(mut stream: TcpStream) {
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + LINGER_TIMEOUT;
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < LINGER_MAX_BYTES {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
+/// [`finish_connection`] for the accept thread, which must not block: drains
+/// only the input that has already arrived. Input that arrives later can
+/// still reset the connection; this path runs only at the connection cap.
+pub(super) fn finish_rejected_connection_nonblocking(mut stream: TcpStream) {
+    if stream.shutdown(Shutdown::Write).is_err() || stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    while drained < LINGER_MAX_BYTES {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
+#[inline(never)]
+pub(super) fn respond_text(stream: &mut TcpStream, status: &str, body: &[u8], head_only: bool) {
+    let _ = write_simple_response(stream, status, "text/plain; charset=utf-8", body, head_only);
+}
+
+pub(super) fn write_json_error(stream: &mut TcpStream, msg: &str, head_only: bool) {
+    let escaped = serde_json::to_string(msg).unwrap_or_else(|_| "\"bad request\"".to_owned());
+    let body = format!("{{\"error\":{escaped}}}");
+    let _ = write_simple_response(
+        stream,
+        "400 Bad Request",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+        head_only,
+    );
 }
 
 #[inline(never)]
