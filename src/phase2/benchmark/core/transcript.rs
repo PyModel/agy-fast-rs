@@ -7,13 +7,17 @@ use std::time::UNIX_EPOCH;
 use memchr::memmem;
 use serde::Deserialize;
 
-use super::analyze::{analyze_transcript_sessions, analyze_transcript_sessions_refs};
-use super::cli_parse::{IdentityScan, TimeWindow, session_uses_agy_fast};
+use super::analyze::analyze_single_session;
+use super::cli_parse::{IdentityScan, TimeWindow, extract_agy_fast_tool_name};
 use super::discover::collect_transcript_files;
+use super::ledger::{
+    AnalyzedSession, SessionBenchAccum, build_usage_split_from_analyzed,
+    classify_transcript_surface, merge_session_bench, redact_session_id,
+};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
-    MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SessionKind, SkippedTranscriptFile,
-    TranscriptStep, UsageSplitBucket, UsageSplitByKind, UsageSplitMetrics, parse_time_ms,
+    MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
+    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
 };
 
 const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
@@ -128,10 +132,44 @@ struct WindowedTranscript {
     malformed: u64,
 }
 
+/// Minimal fields needed for non-`agy-fast` `GENERIC` steps so `serde_json` skips large tool
+/// result bodies without heap allocations while still validating JSON syntax.
+#[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct SlimGenericStep {
+    step_index: Option<serde_json::Value>,
+    id: Option<serde_json::Value>,
+    call_id: Option<serde_json::Value>,
+    tool_call_id: Option<serde_json::Value>,
+    #[serde(rename = "type")]
+    step_type: Option<String>,
+    status: Option<String>,
+    created_at: Option<String>,
+    media: Option<Vec<TranscriptMedia>>,
+}
+
+impl SlimGenericStep {
+    fn into_transcript_step(self) -> TranscriptStep {
+        TranscriptStep {
+            step_index: self.step_index,
+            id: self.id,
+            call_id: self.call_id,
+            tool_call_id: self.tool_call_id,
+            step_type: self.step_type,
+            status: self.status,
+            created_at: self.created_at,
+            media: self.media,
+            ..TranscriptStep::default()
+        }
+    }
+}
+
 /// Loads the steps inside `window`.
 ///
 /// Most bytes are tool results, so a line outside the window is decoded in full only when
-/// it can affect the session identity.
+/// it can affect the session identity, and `GENERIC` replies to non-`agy-fast` turns drop
+/// their body strings immediately.
 fn load_windowed_transcript(
     file_path: &Path,
     window: TimeWindow,
@@ -139,6 +177,8 @@ fn load_windowed_transcript(
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
+    let mut last_planner_had_agy_fast = false;
+    let mut last_planner_had_calls = false;
     let malformed = for_each_transcript_line(file_path, |line| {
         if has_valid_step
             && !window.is_unbounded()
@@ -148,11 +188,41 @@ fn load_windowed_transcript(
         {
             return true;
         }
+        if has_valid_step
+            && !last_planner_had_agy_fast
+            && memmem::find(line.as_bytes(), b"\"GENERIC\"").is_some()
+            && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(line)
+            && slim.step_type.as_deref() == Some("GENERIC")
+        {
+            let step = slim.into_transcript_step();
+            if window.contains(step.created_at.as_deref()) {
+                steps.push(step);
+            }
+            return true;
+        }
         match parse_transcript_jsonl_line(line) {
             ParsedJsonlLine::Step(step) => {
                 has_valid_step = true;
                 scan.observe(&step);
-                if window.contains(step.created_at.as_deref()) {
+                let in_window = window.contains(step.created_at.as_deref());
+                if in_window {
+                    match step.step_type.as_deref() {
+                        Some("USER_INPUT") => {
+                            last_planner_had_agy_fast = false;
+                            last_planner_had_calls = false;
+                        }
+                        Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
+                            last_planner_had_agy_fast = false;
+                        }
+                        Some("PLANNER_RESPONSE") => {
+                            let calls = step.tool_calls.as_deref().unwrap_or(&[]);
+                            last_planner_had_calls = !calls.is_empty();
+                            last_planner_had_agy_fast = calls
+                                .iter()
+                                .any(|c| extract_agy_fast_tool_name(c).is_some());
+                        }
+                        _ => {}
+                    }
                     steps.push(*step);
                 }
                 true
@@ -245,7 +315,10 @@ pub(super) fn make_skipped_entry(file_path: &str, err: &io::Error) -> SkippedTra
 
 fn normalize_read_concurrency(concurrency: Option<usize>) -> Result<usize, String> {
     let Some(c) = concurrency else {
-        return Ok(DEFAULT_TRANSCRIPT_READ_CONCURRENCY);
+        return Ok(std::thread::available_parallelism()
+            .map_or(DEFAULT_TRANSCRIPT_READ_CONCURRENCY, |n| {
+                n.get().clamp(4, 16)
+            }));
     };
     if c < 1 {
         return Err("concurrency must be a positive integer".to_string());
@@ -396,10 +469,43 @@ pub fn load_sessions_from_files(
     Ok(sessions)
 }
 
-fn load_filtered_sessions(
+/// Result of loading and analyzing a single transcript file in one pass.
+#[derive(Debug, Clone)]
+pub enum AnalyzedFileOutcome {
+    Session(Box<AnalyzedSession>),
+    Empty,
+    Skipped(SkippedTranscriptFile),
+}
+
+/// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
+/// drop the raw [`LoadedSession`] before returning.
+#[must_use]
+pub fn load_single_analyzed_file(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> AnalyzedFileOutcome {
+    let window = TimeWindow { since_ms, until_ms };
+    match load_single_transcript_file(file, window) {
+        LoadedOutcome::Session(session) => {
+            let path = Path::new(file);
+            let surface = classify_transcript_surface(path);
+            let session_id = redact_session_id(path);
+            AnalyzedFileOutcome::Session(Box::new(analyze_single_session(
+                &session,
+                &surface,
+                &session_id,
+            )))
+        }
+        LoadedOutcome::Empty => AnalyzedFileOutcome::Empty,
+        LoadedOutcome::Skipped(sk) => AnalyzedFileOutcome::Skipped(sk),
+    }
+}
+
+fn load_analyzed_sessions(
     inputs: &[String],
     options: &mut AnalyzeOptions,
-) -> Result<Vec<LoadedSession>, String> {
+) -> Result<Vec<AnalyzedSession>, String> {
     if options.recent == Some(0) {
         return Err("recent must be a positive integer".to_string());
     }
@@ -408,88 +514,106 @@ fn load_filtered_sessions(
     {
         return Err("sinceMs must be less than or equal to untilMs".to_string());
     }
-    let _ = normalize_read_concurrency(options.concurrency)?;
+    let concurrency = normalize_read_concurrency(options.concurrency)?;
     let files = collect_transcript_files(inputs, &mut options.skipped_files);
     let ordered = if options.recent.is_some() {
         sort_files_by_recent_mtime(&files, &mut options.skipped_files)
     } else {
         files
     };
-    load_sessions_from_files(&ordered, options)
+    let since_ms = options.since_ms;
+    let until_ms = options.until_ms;
+
+    let mut analyzed = Vec::new();
+    if concurrency <= 1 || ordered.len() <= 1 {
+        for file in &ordered {
+            if let Some(limit) = options.recent
+                && analyzed.len() >= limit
+            {
+                break;
+            }
+            match load_single_analyzed_file(file, since_ms, until_ms) {
+                AnalyzedFileOutcome::Session(s) => analyzed.push(*s),
+                AnalyzedFileOutcome::Skipped(sk) => options.skipped_files.push(sk),
+                AnalyzedFileOutcome::Empty => {}
+            }
+        }
+        return Ok(analyzed);
+    }
+
+    let batch_size = if let Some(limit) = options.recent {
+        concurrency.max(limit).min(ordered.len())
+    } else {
+        ordered.len()
+    };
+
+    let mut offset = 0usize;
+    while offset < ordered.len() {
+        if let Some(limit) = options.recent
+            && analyzed.len() >= limit
+        {
+            break;
+        }
+        let remaining_needed = options.recent.map_or(batch_size, |lim| {
+            lim.saturating_sub(analyzed.len()).max(concurrency)
+        });
+        let end = (offset + remaining_needed).min(ordered.len());
+        let slice = &ordered[offset..end];
+        let worker_count = concurrency.min(slice.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<AnalyzedFileOutcome>>> = (0..slice.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = slice.get(i) else {
+                            break;
+                        };
+                        let outcome = load_single_analyzed_file(file, since_ms, until_ms);
+                        if let Some(slot) = results.get(i)
+                            && let Ok(mut guard) = slot.lock()
+                        {
+                            *guard = Some(outcome);
+                        }
+                    }
+                });
+            }
+        });
+
+        for slot in results {
+            if let Some(limit) = options.recent
+                && analyzed.len() >= limit
+            {
+                break;
+            }
+            match slot.into_inner().ok().flatten() {
+                Some(AnalyzedFileOutcome::Session(s)) => analyzed.push(*s),
+                Some(AnalyzedFileOutcome::Skipped(sk)) => options.skipped_files.push(sk),
+                Some(AnalyzedFileOutcome::Empty) | None => {}
+            }
+        }
+        offset = end;
+    }
+    Ok(analyzed)
 }
 
 pub fn analyze_paths(
     inputs: &[String],
     options: &mut AnalyzeOptions,
 ) -> Result<BenchmarkMetrics, String> {
-    let sessions = load_filtered_sessions(inputs, options)?;
-    Ok(analyze_transcript_sessions(&sessions))
-}
-
-/// Analyzes each group on its own thread. Every group keeps its session order, so float
-/// sums match a serial run.
-fn analyze_groups<const N: usize>(groups: &[Vec<&LoadedSession>; N]) -> [BenchmarkMetrics; N] {
-    std::thread::scope(|scope| {
-        groups
-            .each_ref()
-            .map(|group| scope.spawn(|| analyze_transcript_sessions_refs(group)))
-            .map(|worker| match worker.join() {
-                Ok(metrics) => metrics,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-    })
+    let sessions = load_analyzed_sessions(inputs, options)?;
+    let accs: Vec<&SessionBenchAccum> = sessions.iter().map(|s| &s.bench).collect();
+    Ok(merge_session_bench(&accs))
 }
 
 pub fn analyze_paths_by_usage(
     inputs: &[String],
     options: &mut AnalyzeOptions,
 ) -> Result<UsageSplitMetrics, String> {
-    let sessions = load_filtered_sessions(inputs, options)?;
-    let uses_fast: Vec<bool> = sessions
-        .iter()
-        .map(|s| session_uses_agy_fast(&s.steps))
-        .collect();
-    let select = |kind: Option<SessionKind>, fast: Option<bool>| -> Vec<&LoadedSession> {
-        sessions
-            .iter()
-            .zip(&uses_fast)
-            .filter(|(s, used)| {
-                kind.is_none_or(|k| s.identity.kind == k) && fast.is_none_or(|f| **used == f)
-            })
-            .map(|(s, _)| s)
-            .collect()
-    };
-    let [all, main, subagent, swarm] = [
-        None,
-        Some(SessionKind::Main),
-        Some(SessionKind::Subagent),
-        Some(SessionKind::Swarm),
-    ]
-    .map(|kind| [None, Some(true), Some(false)].map(|fast| select(kind, fast)));
-
-    let [all, main, subagent, swarm] = std::thread::scope(|scope| {
-        [&all, &main, &subagent, &swarm]
-            .map(|groups| scope.spawn(|| analyze_groups(groups)))
-            .map(|worker| {
-                let [overall, with_agy_fast, without_agy_fast] = match worker.join() {
-                    Ok(metrics) => metrics,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                };
-                UsageSplitBucket {
-                    overall,
-                    with_agy_fast,
-                    without_agy_fast,
-                }
-            })
-    });
-    Ok(UsageSplitMetrics {
-        overall: all.overall,
-        with_agy_fast: all.with_agy_fast,
-        without_agy_fast: all.without_agy_fast,
-        by_session_kind: Some(UsageSplitByKind {
-            main,
-            subagent,
-            swarm,
-        }),
-    })
+    let sessions = load_analyzed_sessions(inputs, options)?;
+    Ok(build_usage_split_from_analyzed(&sessions))
 }

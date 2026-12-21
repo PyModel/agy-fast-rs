@@ -48,6 +48,10 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
         .and_then(Value::as_str)
         .ok_or("plugin.json missing logo")?;
     assert!(repo.join(logo_rel).is_file(), "logo missing: {logo_rel}");
+    assert!(
+        repo.join("skills/token-dashboard/SKILL.md").is_file(),
+        "bundled /token-dashboard skill missing"
+    );
     let prompts = obj
         .get("suggestedPrompts")
         .and_then(Value::as_array)
@@ -123,6 +127,15 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     );
 
     let plugin_dir = home.join(".gemini/config/plugins/agy-fast");
+    let skill_path = plugin_dir.join("skills/token-dashboard/SKILL.md");
+    assert!(
+        skill_path.is_file(),
+        "installed plugin missing skills/token-dashboard/SKILL.md"
+    );
+    assert!(
+        fs::read_to_string(&skill_path)?.contains("name: token-dashboard"),
+        "installed skill missing frontmatter name"
+    );
     let installed_mcp: Value =
         serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json"))?)?;
     let installed_cmd = installed_mcp["mcpServers"]["fast"]["command"]

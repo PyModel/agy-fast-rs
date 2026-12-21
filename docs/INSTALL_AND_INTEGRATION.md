@@ -94,12 +94,14 @@ Antigravity automatically shares `~/.gemini/config/plugins/agy-fast` across Anti
 2. Run `/plugin` (or `agy plugin list`) to confirm `agy-fast` is listed and `enabled`.
 3. Run `/mcp` to confirm the `agy-fast_fast` server is connected (`✓`) with its expected tools.
 4. Run `/hooks` to confirm `agy-fast-snapshot` (`SessionStart`) and `agy-fast-routing` (`PostToolUse`, `PreInvocation`) are active.
+5. Run `/token-dashboard` to launch or open the local live token and telemetry dashboard (`skills/token-dashboard/SKILL.md` is staged automatically on install and update).
 
 ### Antigravity Desktop App & Antigravity IDE
 
 1. Open **Plugins > Installed > agy-fast** (in Software Engineering layout, or **... > Customizations > Plugins** in IDE) and confirm **agy-fast** is enabled.
 2. In the MCP panel/tab, look for the **`agy-fast_fast`** server (`plugin_name` + `_` + `server_name`).
 3. Because `agy-fast-mcp install` writes the concrete absolute binary path into `mcp_config.json`, macOS GUI launches (which inherit a minimal `launchd` `PATH`) start the MCP server reliably without needing shell profile edits.
+4. Type `/token-dashboard` in chat to launch or open the local live token and telemetry dashboard (or pass `--days 30` / `--export report.html`).
 
 ### Workspace-Scoped (Project) Install
 

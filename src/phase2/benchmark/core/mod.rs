@@ -11,20 +11,26 @@ mod cache_misses;
 mod cli_ops;
 mod cli_parse;
 mod discover;
+mod ledger;
 mod markdown;
 mod shell;
 mod transcript;
 mod types;
 
-pub use analyze::analyze_transcript_sessions;
+pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
 pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub use discover::collect_transcript_files;
+pub use ledger::{
+    AnalyzedSession, SessionBenchAccum, TurnTokenRecord, build_usage_split_from_analyzed,
+    build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,
+    filter_session_bench_for_model, merge_session_bench, redact_session_id,
+};
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
 pub(crate) use shell::is_readonly_search_shell;
 pub use transcript::{
-    analyze_paths, analyze_paths_by_usage, load_sessions_from_files, parse_transcript_jsonl,
-    parse_transcript_jsonl_file,
+    AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,
+    load_single_analyzed_file, parse_transcript_jsonl, parse_transcript_jsonl_file,
 };
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,

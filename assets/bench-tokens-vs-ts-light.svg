@@ -2,21 +2,21 @@
   <defs>
     <linearGradient id="bg-tok-light" x1="0" y1="0" x2="1200" y2="680" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="55%" stop-color="#F8FAFC" />
-      <stop offset="100%" stop-color="#F1F5F9" />
+      <stop offset="55%" stop-color="#F4F2ED" />
+      <stop offset="100%" stop-color="#EBE7DF" />
     </linearGradient>
     <linearGradient id="top-tok-light" x1="80" y1="0" x2="1120" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A88FF" stop-opacity="0" />
-      <stop offset="30%" stop-color="#1A88FF" stop-opacity="0.9" />
-      <stop offset="70%" stop-color="#00ACC1" stop-opacity="0.9" />
-      <stop offset="100%" stop-color="#00ACC1" stop-opacity="0" />
+      <stop offset="0%" stop-color="#B4420A" stop-opacity="0" />
+      <stop offset="30%" stop-color="#B4420A" stop-opacity="0.9" />
+      <stop offset="70%" stop-color="#F97330" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#F97330" stop-opacity="0" />
     </linearGradient>
     <linearGradient id="rsbar-tok-light" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#1A88FF" />
-      <stop offset="100%" stop-color="#00ACC1" />
+      <stop offset="0%" stop-color="#B4420A" />
+      <stop offset="100%" stop-color="#F97330" />
     </linearGradient>
     <pattern id="dots-tok-light" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="12" cy="12" r="0.9" fill="#CBD5E1" fill-opacity="0.50" />
+      <circle cx="12" cy="12" r="0.9" fill="#D5CEC2" fill-opacity="0.50" />
     </pattern>
     <clipPath id="clip-tok-light">
       <rect width="1200" height="680" rx="18" />
@@ -26,99 +26,99 @@
     <rect width="1200" height="680" rx="18" fill="url(#bg-tok-light)" />
     <rect width="1200" height="680" fill="url(#dots-tok-light)" />
     <rect x="0" y="0" width="1200" height="2.5" fill="url(#top-tok-light)" />
-    <rect x="0.75" y="0.75" width="1198.5" height="678.5" rx="17.25" stroke="#DCE5F0" stroke-width="1.5" />
-    <text x="40" y="50" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="26" font-weight="750" letter-spacing="-0.5">Token Savings: <tspan fill="#1A88FF">agy-fast-rs</tspan> vs TypeScript &amp; Raw File Reads</text>
-    <text x="40" y="75" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5">Exact measured bytes &amp; estimated tokens (ceil(bytes / 4)) · v0.6.0 vs INK-Q/agy-fast v0.4.0 on real repository files</text>
-    <rect x="40.0" y="94" width="268.0" height="82" rx="12" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1.2" />
-    <text x="56.0" y="127" fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">-51.1% rules</text>
-    <text x="56.0" y="148" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Always-on rules vs TS</text>
-    <text x="56.0" y="165" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">2,020 -&gt; 989 tok (-66.2% compact)</text>
-    <rect x="324.0" y="94" width="268.0" height="82" rx="12" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1.2" />
-    <text x="340.0" y="127" fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">-69.0k tok</text>
-    <text x="340.0" y="148" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Saved per 40-turn session</text>
-    <text x="340.0" y="165" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">-51.2%/turn vs TS (compact+min)</text>
-    <rect x="608.0" y="94" width="268.0" height="82" rx="12" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1.2" />
-    <text x="624.0" y="127" fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">22.9x fewer</text>
-    <text x="624.0" y="148" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">quick_outline (-95.6%)</text>
-    <text x="624.0" y="165" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">48,322 -&gt; 2,107 tok (6 files)</text>
-    <rect x="892.0" y="94" width="268.0" height="82" rx="12" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1.2" />
-    <text x="908.0" y="127" fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">8.0x fewer</text>
-    <text x="908.0" y="148" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">read_slices (-87.6%)</text>
-    <text x="908.0" y="165" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">16,943 -&gt; 2,107 tok (2 symbols)</text>
-    <rect x="40" y="196" width="560" height="426" rx="14" fill="#FFFFFF" stroke="#DCE5F0" stroke-width="1.2" />
-    <text x="60" y="226" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Per-Turn Prompt Overhead (TS vs Rust)</text>
-    <text x="60" y="245" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Paid on every model turn: rules/AGENTS.md + tools/list MCP schema</text>
-    <rect x="60" y="258" width="11" height="11" rx="2.5" fill="#0097A7" />
-    <text x="77" y="268" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">rules/AGENTS.md</text>
-    <rect x="198" y="258" width="11" height="11" rx="2.5" fill="#1A88FF" />
-    <text x="215" y="268" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">tools/list MCP schema</text>
+    <rect x="0.75" y="0.75" width="1198.5" height="678.5" rx="17.25" stroke="#DDD7CC" stroke-width="1.5" />
+    <text x="40" y="50" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="26" font-weight="750" letter-spacing="-0.5">Token Savings: <tspan fill="#B4420A">agy-fast-rs</tspan> vs TypeScript &amp; Raw File Reads</text>
+    <text x="40" y="75" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5">Exact measured bytes &amp; estimated tokens (ceil(bytes / 4)) · v0.6.0 vs INK-Q/agy-fast v0.4.0 on real repository files</text>
+    <rect x="40.0" y="94" width="268.0" height="82" rx="12" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="56.0" y="127" fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">-51.1% rules</text>
+    <text x="56.0" y="148" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Always-on rules vs TS</text>
+    <text x="56.0" y="165" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">2,020 -&gt; 989 tok (-66.2% compact)</text>
+    <rect x="324.0" y="94" width="268.0" height="82" rx="12" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="340.0" y="127" fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">-69.0k tok</text>
+    <text x="340.0" y="148" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Saved per 40-turn session</text>
+    <text x="340.0" y="165" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">-51.2%/turn vs TS (compact+min)</text>
+    <rect x="608.0" y="94" width="268.0" height="82" rx="12" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="624.0" y="127" fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">22.9x fewer</text>
+    <text x="624.0" y="148" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">quick_outline (-95.6%)</text>
+    <text x="624.0" y="165" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">48,322 -&gt; 2,107 tok (6 files)</text>
+    <rect x="892.0" y="94" width="268.0" height="82" rx="12" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="908.0" y="127" fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700">8.0x fewer</text>
+    <text x="908.0" y="148" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">read_slices (-87.6%)</text>
+    <text x="908.0" y="165" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">16,943 -&gt; 2,107 tok (2 symbols)</text>
+    <rect x="40" y="196" width="560" height="426" rx="14" fill="#FFFFFF" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="60" y="226" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Per-Turn Prompt Overhead (TS vs Rust)</text>
+    <text x="60" y="245" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Paid on every model turn: rules/AGENTS.md + tools/list MCP schema</text>
+    <rect x="60" y="258" width="11" height="11" rx="2.5" fill="#F97330" />
+    <text x="77" y="268" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">rules/AGENTS.md</text>
+    <rect x="198" y="258" width="11" height="11" rx="2.5" fill="#B4420A" />
+    <text x="215" y="268" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">tools/list MCP schema</text>
     <rect x="364" y="258" width="11" height="11" rx="2.5" fill="#64748B" />
-    <text x="381" y="268" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">TypeScript baseline</text>
-    <line x1="60.0" y1="280" x2="60.0" y2="594" stroke="#E2E8F0" stroke-width="1" />
-    <text x="60.0" y="608" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">0</text>
-    <line x1="157.5" y1="280" x2="157.5" y2="594" stroke="#E2E8F0" stroke-width="1" />
-    <text x="157.5" y="608" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">1,000</text>
-    <line x1="255.0" y1="280" x2="255.0" y2="594" stroke="#E2E8F0" stroke-width="1" />
-    <text x="255.0" y="608" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">2,000</text>
-    <line x1="352.5" y1="280" x2="352.5" y2="594" stroke="#E2E8F0" stroke-width="1" />
-    <text x="352.5" y="608" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">3,000</text>
-    <line x1="450.0" y1="280" x2="450.0" y2="594" stroke="#E2E8F0" stroke-width="1" />
-    <text x="450.0" y="608" text-anchor="middle" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">4,000</text>
+    <text x="381" y="268" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">TypeScript baseline</text>
+    <line x1="60.0" y1="280" x2="60.0" y2="594" stroke="#E5E0D6" stroke-width="1" />
+    <text x="60.0" y="608" text-anchor="middle" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">0</text>
+    <line x1="157.5" y1="280" x2="157.5" y2="594" stroke="#E5E0D6" stroke-width="1" />
+    <text x="157.5" y="608" text-anchor="middle" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">1,000</text>
+    <line x1="255.0" y1="280" x2="255.0" y2="594" stroke="#E5E0D6" stroke-width="1" />
+    <text x="255.0" y="608" text-anchor="middle" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">2,000</text>
+    <line x1="352.5" y1="280" x2="352.5" y2="594" stroke="#E5E0D6" stroke-width="1" />
+    <text x="352.5" y="608" text-anchor="middle" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">3,000</text>
+    <line x1="450.0" y1="280" x2="450.0" y2="594" stroke="#E5E0D6" stroke-width="1" />
+    <text x="450.0" y="608" text-anchor="middle" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">4,000</text>
     <text x="60" y="302" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">agy-fast TS v0.4.0 (default)</text>
-    <text x="60" y="318" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 2,020 + Schema 1,353 tok</text>
+    <text x="60" y="318" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 2,020 + Schema 1,353 tok</text>
     <rect x="60" y="326" width="196.9" height="20" rx="4" fill="#64748B" />
     <rect x="258.9" y="326" width="131.9" height="20" rx="4" fill="#94A3B8" />
     <text x="398.9" y="340" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">3,373 tok</text>
-    <rect x="508" y="290" width="72" height="22" rx="11" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1" />
-    <text x="544" y="305" text-anchor="middle" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">Baseline</text>
-    <text x="60" y="376" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs v0.6.0 (default)</text>
-    <text x="60" y="392" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 989 + Schema 1,391 tok · -39.7k/40 turns</text>
-    <rect x="60" y="400" width="96.4" height="20" rx="4" fill="#0097A7" />
-    <rect x="158.4" y="400" width="135.6" height="20" rx="4" fill="#1A88FF" />
-    <text x="302.1" y="414" fill="#0F172A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,380 tok</text>
+    <rect x="508" y="290" width="72" height="22" rx="11" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1" />
+    <text x="544" y="305" text-anchor="middle" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600">Baseline</text>
+    <text x="60" y="376" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs v0.6.0 (default)</text>
+    <text x="60" y="392" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 989 + Schema 1,391 tok · -39.7k/40 turns</text>
+    <rect x="60" y="400" width="96.4" height="20" rx="4" fill="#F97330" />
+    <rect x="158.4" y="400" width="135.6" height="20" rx="4" fill="#B4420A" />
+    <text x="302.1" y="414" fill="#101318" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,380 tok</text>
     <rect x="508" y="364" width="72" height="22" rx="11" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1" />
     <text x="544" y="379" text-anchor="middle" fill="#15803D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">-29.4%</text>
-    <text x="60" y="450" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs (compact + minimal 3-tool)</text>
-    <text x="60" y="466" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 683 + Schema 964 tok · -69.0k/40 turns</text>
-    <rect x="60" y="474" width="66.6" height="20" rx="4" fill="#0097A7" />
-    <rect x="128.6" y="474" width="94.0" height="20" rx="4" fill="#1A88FF" />
-    <text x="230.6" y="488" fill="#0F172A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">1,647 tok</text>
+    <text x="60" y="450" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs (compact + minimal 3-tool)</text>
+    <text x="60" y="466" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 683 + Schema 964 tok · -69.0k/40 turns</text>
+    <rect x="60" y="474" width="66.6" height="20" rx="4" fill="#F97330" />
+    <rect x="128.6" y="474" width="94.0" height="20" rx="4" fill="#B4420A" />
+    <text x="230.6" y="488" fill="#101318" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">1,647 tok</text>
     <rect x="508" y="438" width="72" height="22" rx="11" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1" />
     <text x="544" y="453" text-anchor="middle" fill="#15803D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">-51.2%</text>
-    <text x="60" y="524" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs (compact + readonly 3-tool)</text>
-    <text x="60" y="540" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 683 + Schema 745 tok · -77.8k/40 turns</text>
-    <rect x="60" y="548" width="66.6" height="20" rx="4" fill="#0097A7" />
-    <rect x="128.6" y="548" width="72.6" height="20" rx="4" fill="#1A88FF" />
-    <text x="209.2" y="562" fill="#0F172A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">1,428 tok</text>
+    <text x="60" y="524" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">agy-fast-rs (compact + readonly 3-tool)</text>
+    <text x="60" y="540" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">Rules 683 + Schema 745 tok · -77.8k/40 turns</text>
+    <rect x="60" y="548" width="66.6" height="20" rx="4" fill="#F97330" />
+    <rect x="128.6" y="548" width="72.6" height="20" rx="4" fill="#B4420A" />
+    <text x="209.2" y="562" fill="#101318" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">1,428 tok</text>
     <rect x="508" y="512" width="72" height="22" rx="11" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1" />
     <text x="544" y="527" text-anchor="middle" fill="#15803D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">-57.7%</text>
-    <rect x="618" y="196" width="542" height="426" rx="14" fill="#FFFFFF" stroke="#DCE5F0" stroke-width="1.2" />
-    <text x="638" y="226" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Context Compression (vs Raw File Reads)</text>
-    <text x="638" y="245" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Real agy-fast-rs Rust modules · Bounded inline cap &lt;= 9.6 KB (~2.4k tok)</text>
+    <rect x="618" y="196" width="542" height="426" rx="14" fill="#FFFFFF" stroke="#DDD7CC" stroke-width="1.2" />
+    <text x="638" y="226" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15" font-weight="700">Context Compression (vs Raw File Reads)</text>
+    <text x="638" y="245" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Real agy-fast-rs Rust modules · Bounded inline cap &lt;= 9.6 KB (~2.4k tok)</text>
     <rect x="638" y="258" width="11" height="11" rx="2.5" fill="#94A3B8" />
-    <text x="655" y="268" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Full file reads (est. tokens)</text>
+    <text x="655" y="268" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5">Full file reads (est. tokens)</text>
     <rect x="833" y="258" width="11" height="11" rx="2.5" fill="url(#rsbar-tok-light)" />
-    <text x="850" y="268" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="650">agy-fast-rs output</text>
-    <text x="638" y="306" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">quick_outline (6 installer .rs files)</text>
-    <text x="638" y="323" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">193.3 KB raw -&gt; 8.4 KB skeleton</text>
+    <text x="850" y="268" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="650">agy-fast-rs output</text>
+    <text x="638" y="306" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">quick_outline (6 installer .rs files)</text>
+    <text x="638" y="323" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">193.3 KB raw -&gt; 8.4 KB skeleton</text>
     <rect x="994" y="293" width="146" height="23" rx="11.5" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1" />
     <text x="1067" y="308" text-anchor="middle" fill="#15803D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">22.9x fewer (-95.6%)</text>
     <rect x="638" y="334" width="327.8" height="18" rx="5" fill="#94A3B8" />
     <text x="973.8" y="347" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">48,322 tok</text>
     <rect x="638" y="358" width="14.3" height="18" rx="5" fill="url(#rsbar-tok-light)" />
-    <text x="660.3" y="371" fill="#0F172A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,107 tok</text>
-    <text x="638" y="414" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">read_slices (2 symbols from 2 .rs files)</text>
-    <text x="638" y="431" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">67.8 KB raw -&gt; 8.4 KB targeted slices</text>
+    <text x="660.3" y="371" fill="#101318" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,107 tok</text>
+    <text x="638" y="414" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">read_slices (2 symbols from 2 .rs files)</text>
+    <text x="638" y="431" fill="#5B646F" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">67.8 KB raw -&gt; 8.4 KB targeted slices</text>
     <rect x="994" y="401" width="146" height="23" rx="11.5" fill="#DCFCE7" stroke="#86EFAC" stroke-width="1" />
     <text x="1067" y="416" text-anchor="middle" fill="#15803D" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700">8.0x fewer (-87.6%)</text>
     <rect x="638" y="442" width="114.9" height="18" rx="5" fill="#94A3B8" />
     <text x="760.9" y="455" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">16,943 tok</text>
     <rect x="638" y="466" width="14.3" height="18" rx="5" fill="url(#rsbar-tok-light)" />
-    <text x="660.3" y="479" fill="#0F172A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,107 tok</text>
-    <rect x="638" y="512" width="502" height="90" rx="12" fill="#F8FAFC" stroke="#D8E2EE" stroke-width="1" />
-    <text x="654" y="537" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Batch Round-Trip &amp; Spill Protection</text>
-    <text x="654" y="559" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">• <tspan fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="700">5x</tspan> fewer cloud-reviewed calls (5 searches in 1 call)</text>
-    <text x="654" y="579" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">• <tspan fill="#1A88FF" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="700">2.95x</tspan> concurrent check speedup · Auto spill-to-disk past 9.6 KB</text>
-    <text x="40" y="660" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Source: site/data/benchmarks.json · Generated by scripts/generate_benchmark_charts.py · Rust 1bd792ccea20 vs TS 572a694ec766 · 2026-12-20T02:47:00Z</text>
+    <text x="660.3" y="479" fill="#101318" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700">2,107 tok</text>
+    <rect x="638" y="512" width="502" height="90" rx="12" fill="#FAF9F6" stroke="#DDD7CC" stroke-width="1" />
+    <text x="654" y="537" fill="#101318" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Batch Round-Trip &amp; Spill Protection</text>
+    <text x="654" y="559" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">• <tspan fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="700">5x</tspan> fewer cloud-reviewed calls (5 searches in 1 call)</text>
+    <text x="654" y="579" fill="#5B646F" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12">• <tspan fill="#B4420A" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="700">2.95x</tspan> concurrent check speedup · Auto spill-to-disk past 9.6 KB</text>
+    <text x="40" y="660" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">Source: site/data/benchmarks.json · Generated by scripts/generate_benchmark_charts.py · Rust 1bd792ccea20 vs TS 572a694ec766 · 2026-12-20T02:47:00Z</text>
   </g>
 </svg>
