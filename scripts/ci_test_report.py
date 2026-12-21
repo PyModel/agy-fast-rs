@@ -134,6 +134,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("junit", type=Path, help="nextest JUnit XML report")
     parser.add_argument("--label", default=os.environ.get("RUNNER_OS", "local"))
+    parser.add_argument(
+        "--started-marker",
+        type=Path,
+        help="file written when the test run starts; without it a missing report "
+        "means the tests never ran (notice, exit 0) instead of an error",
+    )
+    parser.add_argument(
+        "--run-outcome",
+        choices=("success", "failure", "unknown"),
+        default="unknown",
+        help="how the test run ended; a failed run whose report lists no failed "
+        "test (global timeout during a retry, runner crash) is reported as an error",
+    )
     args = parser.parse_args(argv)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -144,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
                 fh.write(text)
         else:
             sys.stdout.write(text)
+
+    if args.started_marker is not None and not args.started_marker.exists() and not args.junit.exists():
+        message = "tests did not start: an earlier step failed first"
+        print(f"::notice title={_escape_property(args.label + ': no test report')}::{_escape_data(message)}")
+        emit_summary(f"### Tests ({args.label})\n\n{message}\n")
+        return 0
 
     try:
         report = parse_report(args.junit.read_text(encoding="utf-8"))
@@ -156,6 +175,14 @@ def main(argv: list[str] | None = None) -> int:
     for command in annotations(report, args.label):
         print(command)
     emit_summary(markdown(report, args.label))
+    if args.run_outcome == "failure" and not report.failed:
+        message = (
+            "the test run failed, but its report lists no failed test. A test was "
+            "probably cut by the global timeout between retries (nextest leaves it "
+            "out of JUnit) or the run crashed. See the test step log."
+        )
+        print(f"::error title={_escape_property(args.label + ': unexplained test run failure')}::{_escape_data(message)}")
+        emit_summary(f"\n**Unexplained failure:** {message}\n")
     return 0
 
 

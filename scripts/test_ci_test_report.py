@@ -96,6 +96,39 @@ class MainTests(unittest.TestCase):
             self.assertIn("::error title=macOS%3A test report missing::", out)
             self.assertIn("no readable nextest JUnit report", summary.read_text(encoding="utf-8"))
 
+    def test_missing_report_before_tests_started_is_a_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            summary = Path(tmp) / "summary.md"
+            argv = [str(Path(tmp) / "absent.xml"), "--label", "Gate", "--started-marker", str(Path(tmp) / "tests-started")]
+            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), redirect_stdout(out):
+                code = rep.main(argv)
+            self.assertEqual(code, 0)
+            self.assertIn("::notice title=Gate%3A no test report::", out.getvalue())
+
+    def test_missing_report_after_tests_started_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "tests-started"
+            marker.write_text("", encoding="utf-8")
+            out = io.StringIO()
+            argv = [str(Path(tmp) / "absent.xml"), "--label", "Gate", "--started-marker", str(marker)]
+            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(Path(tmp) / "s.md")}), redirect_stdout(out):
+                code = rep.main(argv)
+            self.assertEqual(code, 1)
+            self.assertIn("::error title=Gate%3A test report missing::", out.getvalue())
+
+    def test_failed_run_with_clean_report_is_flagged(self) -> None:
+        clean = '<testsuites><testsuite><testcase name="a" classname="s" time="1"/></testsuite></testsuites>'
+        with tempfile.TemporaryDirectory() as tmp:
+            junit = Path(tmp) / "junit.xml"
+            junit.write_text(clean, encoding="utf-8")
+            for outcome, expected in (("failure", 1), ("success", 0), ("unknown", 0)):
+                out = io.StringIO()
+                argv = [str(junit), "--label", "Linux", "--run-outcome", outcome]
+                with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(Path(tmp) / "s.md")}), redirect_stdout(out):
+                    self.assertEqual(rep.main(argv), 0)
+                self.assertEqual(out.getvalue().count("unexplained test run failure"), expected, outcome)
+
     def test_malformed_report_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "junit.xml"

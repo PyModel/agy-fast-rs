@@ -136,7 +136,14 @@ run_step 300 "Rustdoc" env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --lock
 # .config/nextest.toml; NEXTEST_PROFILE=ci (set by CI) adds bounded retries.
 # nextest does not run doctests, so they run separately.
 if cargo nextest --version >/dev/null 2>&1; then
-  run_step 600 "Tests (lib, bin, integration; nextest profile ${NEXTEST_PROFILE:-default})" cargo nextest run --locked --no-fail-fast --no-tests=fail
+  # A report left by an earlier run must not stand in for this one. The marker
+  # lets CI tell "tests never started" from "tests ran but wrote no report".
+  NEXTEST_STORE="target/nextest/${NEXTEST_PROFILE:-default}"
+  rm -f "$NEXTEST_STORE/junit.xml" "$NEXTEST_STORE/tests-passed"
+  mkdir -p "$NEXTEST_STORE" && : > "$NEXTEST_STORE/tests-started"
+  # 900 s stays above the ci profile's 11 min global timeout plus the build.
+  run_step 900 "Tests (lib, bin, integration; nextest profile ${NEXTEST_PROFILE:-default})" cargo nextest run --locked --no-fail-fast --no-tests=fail
+  : > "$NEXTEST_STORE/tests-passed"
   run_step 300 "Doctests" cargo test --doc --locked
 elif [[ "${CHECK_REQUIRE_NEXTEST:-0}" == "1" ]]; then
   CURRENT_STEP="Tests"

@@ -23,7 +23,8 @@ jobs:
   gate:
     name: Workspace Gate & MSRV
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # Gate step (25) plus setup, Homebrew render and the dist build.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -73,7 +74,9 @@ jobs:
           tool: cargo-deny@0.22.3,cargo-dist@0.34.0,cargo-nextest@0.9.154
 
       - name: Run canonical gate
-        timeout-minutes: 18
+        id: gate
+        # Holds check.sh's 15 min test step plus its other steps.
+        timeout-minutes: 25
         env:
           CHECK_REQUIRE_DIST: "1"
           CHECK_REQUIRE_NEXTEST: "1"
@@ -108,9 +111,21 @@ jobs:
           ./target/dist/agy-fast-mcp --help
 
       - name: Test report
-        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        if: always() && steps.gate.outcome != 'skipped'
         timeout-minutes: 2
-        run: python3 scripts/ci_test_report.py target/nextest/ci/junit.xml --label "Gate (Linux)"
+        shell: bash
+        run: |
+          store=target/nextest/ci
+          outcome=unknown
+          if [ -f "$store/tests-passed" ]; then
+            outcome=success
+          elif [ -f "$store/tests-started" ]; then
+            outcome=failure
+          fi
+          python3 scripts/ci_test_report.py "$store/junit.xml" \
+            --label "Gate (Linux)" \
+            --started-marker "$store/tests-started" \
+            --run-outcome "$outcome"
 
       - name: Cleanup ephemeral build artifacts
         if: always()
@@ -136,7 +151,7 @@ jobs:
   test:
     name: Test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -186,9 +201,17 @@ jobs:
       # Per-test timeout, bounded retries and flaky reporting come from the
       # ci profile in .config/nextest.toml. A test that passes only on a
       # retry gets a warning annotation from the Test report step.
+      - name: Build tests
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          rm -f target/nextest/ci/junit.xml
+          cargo test --all-features --locked --no-run
+
+      # 13 min holds the ci profile's 11 min global timeout; the build is done.
       - name: Test
         id: tests
-        timeout-minutes: 15
+        timeout-minutes: 13
         run: cargo nextest run --profile ci --all-features --locked --no-tests=fail
 
       - name: Doctests
@@ -201,9 +224,10 @@ jobs:
         shell: bash
         env:
           LABEL: ${{ matrix.label }}
+          OUTCOME: ${{ steps.tests.outcome == 'cancelled' && 'failure' || steps.tests.outcome }}
         run: |
           py="$(command -v python3 || command -v python)"
-          "$py" scripts/ci_test_report.py target/nextest/ci/junit.xml --label "$LABEL"
+          "$py" scripts/ci_test_report.py target/nextest/ci/junit.xml --label "$LABEL" --run-outcome "$OUTCOME"
 
       - name: Upload JUnit report
         if: always() && steps.tests.outcome != 'skipped'
