@@ -9,40 +9,42 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::super::{
-    PLUGIN_NAME, canonicalize_entry_compare_path, config, escape_posix_double_quoted, lstat_safe,
+    PLUGIN_NAME, canonicalize_entry_compare_path, config, lstat_safe, quote_shell_arg,
 };
+use super::DoctorOptions;
 
 type JsonMap = Map<String, Value>;
 
-/// The install command that restores the plugin at `target_dir`.
-pub(crate) fn repair_command(target_dir: &Path, project_dir: Option<&Path>) -> String {
-    if let Some(project) = project_dir {
-        format!(
-            "agy-fast install --project \"{}\" --force",
-            quotable_path(project)
-        )
-    } else if canonicalize_entry_compare_path(target_dir)
-        == canonicalize_entry_compare_path(&config::get_global_plugin_dir())
-    {
-        "agy-fast install --force".to_owned()
+/// The option that selects the checked install again, with a leading space.
+///
+/// An explicit `--target` stays, also for the global directory: without it, `install` registers
+/// the plugin with Antigravity and syncs isolated profiles, which the user did not ask for.
+pub(super) fn scope_flag(target_dir: &Path, opts: &DoctorOptions) -> String {
+    if let Some(project) = &opts.project_dir {
+        format!(" --project {}", quoted_path(project))
+    } else if opts.is_custom_target || !is_global_plugin_dir(target_dir) {
+        format!(" --target {}", quoted_path(target_dir))
     } else {
-        format!(
-            "agy-fast install --target \"{}\" --force",
-            quotable_path(target_dir)
-        )
+        String::new()
     }
 }
 
-/// `path` with `/` separators, escaped for use between double quotes in a shell command.
-pub(crate) fn quotable_path(path: &Path) -> String {
+/// The install command that restores the plugin that `scope` selects.
+pub(crate) fn repair_command(scope: &str) -> String {
+    format!("agy-fast install{scope} --force")
+}
+
+fn is_global_plugin_dir(dir: &Path) -> bool {
+    canonicalize_entry_compare_path(dir)
+        == canonicalize_entry_compare_path(&config::get_global_plugin_dir())
+}
+
+/// `path` with `/` separators, quoted for a command that a person copies.
+fn quoted_path(path: &Path) -> String {
     let text = path
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
-    if cfg!(windows) {
-        text
-    } else {
-        escape_posix_double_quoted(&text)
-    }
+    quote_shell_arg(&text, cfg!(windows))
 }
 
 /// Reads one JSON file of the plugin, or says why the host cannot use it.

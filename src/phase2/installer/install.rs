@@ -411,6 +411,7 @@ pub(crate) fn post_action_doctor_options(
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| dst.to_path_buf())),
         project_dir: ws,
+        is_custom_target: opts.is_custom_target,
         trusted_target_sha256: doctor::compute_regular_file_sha256_hex(&bin),
         trusted_target_bin: Some(bin),
         bin_shim_dir: opts.bin_shim_dir.clone(),

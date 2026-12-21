@@ -11,9 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::phase2::benchmark::suggest::TuningRecommendation;
 
 use super::{
-    INSTALLER_VERSION, SPILL_SCAN_MAX_ENTRIES, SPILL_TTL_MS, canonicalize_entry_compare_path,
-    config, doctor::host_files, format_byte_size, is_safe_owned_entry, lstat_safe, now_epoch_ms,
-    path_exists,
+    INSTALLER_VERSION, SPILL_SCAN_MAX_ENTRIES, SPILL_TTL_MS, config, doctor::host_files,
+    format_byte_size, is_safe_owned_entry, lstat_safe, now_epoch_ms, path_exists,
 };
 
 static SPILL_RE: LazyLock<Option<Regex>> =
@@ -90,14 +89,13 @@ pub fn inspect_spill_cache() -> Value {
 
 pub(crate) fn print_doctor_text_report(
     rep: &Map<String, Value>,
-    targets: (&Path, Option<&Path>),
+    (target_dir, scope): (&Path, &str),
     is_symlink: bool,
     explicit_rg: Option<&Path>,
     tool_diff: (&[String], &[String]),
     check_storage: bool,
     tuning: Option<&[TuningRecommendation]>,
 ) {
-    let (target_dir, project_dir) = targets;
     let (missing, unexpected) = tool_diff;
     let s = |k: &str| rep.get(k).and_then(Value::as_str).unwrap_or("");
     let b = |k: &str| rep.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -220,13 +218,10 @@ pub(crate) fn print_doctor_text_report(
         ss("updater", "channel")
     );
 
-    let non_global = canonicalize_entry_compare_path(target_dir)
-        != canonicalize_entry_compare_path(&config::get_global_plugin_dir());
-
     if sb("routingReminders", "enabled") && !sb("routingReminders", "hookInstalled") {
         println!(
             "      Warning: routing hook missing from hooks.json; run '{}'.",
-            host_files::repair_command(target_dir, project_dir)
+            host_files::repair_command(scope)
         );
     }
 
@@ -340,15 +335,7 @@ pub(crate) fn print_doctor_text_report(
         );
     }
     if check_storage {
-        let tref = host_files::quotable_path(Path::new(s("targetDir")));
-        println!(
-            "  - Swarm brief : agy-fast swarm-brief{}",
-            if non_global {
-                format!(" --target \"{tref}\"")
-            } else {
-                String::new()
-            }
-        );
+        println!("  - Swarm brief : agy-fast swarm-brief{scope}");
     }
     if let Some(recs) = tuning {
         if recs.is_empty() {

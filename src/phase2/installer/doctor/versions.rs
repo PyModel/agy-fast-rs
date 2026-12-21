@@ -12,7 +12,7 @@ use super::super::super::updater::compare_semver;
 use super::super::{
     INSTALLER_VERSION, agy_cli, agy_cli::IsolatedProfile, is_executable_file, mcp_config,
 };
-use super::host_files::{HostFiles, mcp_command};
+use super::host_files::{HostFiles, mcp_command, repair_command};
 use super::trust::{is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow};
 use crate::utils::exec_utils::find_binary_in_path_sync;
 
@@ -52,13 +52,13 @@ impl VersionStatus {
         }
     }
 
-    fn remedy(self) -> Option<&'static str> {
+    fn remedy(self, repair: &str) -> Option<String> {
         match self {
             Self::InSync | Self::Unverified => None,
             Self::StaleBinary | Self::ManifestMismatch => {
-                Some("run 'agy-fast install --force', then start a new session")
+                Some(format!("run '{repair}', then start a new session"))
             }
-            Self::NewerBinary => Some("upgrade this CLI to match the installed plugin"),
+            Self::NewerBinary => Some("upgrade this CLI to match the installed plugin".to_owned()),
         }
     }
 }
@@ -67,17 +67,18 @@ pub(super) fn versions_json(
     status: VersionStatus,
     binary: Option<&str>,
     manifest: Option<&str>,
+    repair: &str,
 ) -> Value {
     json!({
         "status": status.as_str(), "cli": INSTALLER_VERSION, "binary": binary,
-        "manifest": manifest, "remedy": status.remedy(),
+        "manifest": manifest, "remedy": status.remedy(repair),
     })
 }
 
 /// The executable and arguments that Antigravity launches for a copied profile, when they are
 /// safe to run.
 fn trusted_profile_command(plugin_dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
-    let files = HostFiles::read(plugin_dir, "agy-fast install --force");
+    let files = HostFiles::read(plugin_dir, &repair_command(""));
     files.manifest?;
     files.hooks?;
     let cfg = files.mcp?;

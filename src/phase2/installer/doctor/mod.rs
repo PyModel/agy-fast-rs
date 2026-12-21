@@ -49,6 +49,8 @@ pub struct DoctorOptions {
     pub check_hygiene: bool,
     pub workspace_dir: PathBuf,
     pub project_dir: Option<PathBuf>,
+    /// The user selected the plugin directory with `--target`.
+    pub is_custom_target: bool,
     pub trusted_target_bin: Option<PathBuf>,
     pub trusted_target_sha256: Option<String>,
     pub bin_shim_dir: String,
@@ -64,6 +66,8 @@ pub struct DoctorOptions {
 pub struct DoctorOutcome {
     pub ok: bool,
     pub report: Map<String, Value>,
+    /// The option that selects the checked install again.
+    scope: String,
 }
 
 impl DoctorOutcome {
@@ -80,7 +84,10 @@ impl DoctorOutcome {
                 version("remedy").unwrap_or_default()
             );
         }
-        "run 'agy-fast doctor' to see the failed check".to_owned()
+        format!(
+            "run 'agy-fast doctor{}' to see the failed check",
+            self.scope
+        )
     }
 }
 
@@ -204,6 +211,8 @@ pub(crate) fn run_doctor_with_agy_probe(
         })
     };
 
+    let scope = host_files::scope_flag(target_dir, opts);
+    let repair = host_files::repair_command(&scope);
     let finish_early = |installed: bool,
                         broken_link: bool,
                         not_dir: bool,
@@ -211,7 +220,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                         text: String| {
         let agy = probe_agy(pre_agy.clone());
         let rep = json!({
-            "ok": false, "runtime": Value::Null, "versions": versions::versions_json(VersionStatus::Unverified, None, None), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
+            "ok": false, "runtime": Value::Null, "versions": versions::versions_json(VersionStatus::Unverified, None, None, &repair), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
             "agyCli": agy.available, "agyCliVersion": agy.version, "targetDir": target_str,
             "installed": installed, "brokenSymlink": broken_link, "notDirectory": not_dir,
             "error": err, "telemetry": inspect_telemetry_status(now_ms),
@@ -224,6 +233,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         Ok(DoctorOutcome {
             ok: false,
             report: rep,
+            scope: scope.clone(),
         })
     };
 
@@ -270,7 +280,6 @@ pub(crate) fn run_doctor_with_agy_probe(
         );
     }
 
-    let repair = host_files::repair_command(target_dir, opts.project_dir.as_deref());
     let files = host_files::HostFiles::read(target_dir, &repair);
     let (mcp_cfg, hooks_cfg, manifest) = (
         files.mcp.as_ref().ok(),
@@ -322,7 +331,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         Err(problem.clone())
     } else if unexpanded {
         Err(format!(
-            "mcp_config.json command '{mcp_cmd}' uses unexpanded ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} (not expanded by Antigravity in 'command'); run 'agy-fast install' to heal."
+            "mcp_config.json command '{mcp_cmd}' uses unexpanded ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} (not expanded by Antigravity in 'command'); run '{repair}' to heal."
         ))
     } else {
         // The host looks up a bare command on PATH only, never in the plugin directory.
@@ -345,11 +354,13 @@ pub(crate) fn run_doctor_with_agy_probe(
             })
         } else if !is_trusted(&cand) {
             Err(format!(
-                "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
+                "Refusing to execute untrusted MCP command '{}' in read-only doctor; run '{repair}' to restore the managed native binary.",
                 cand.display()
             ))
         } else if !is_safe_mcp_server_args(&live_args) {
-            Err("Refusing to execute MCP server with untrusted args in read-only doctor; run 'agy-fast install --force' to restore mcp_config.json.".into())
+            Err(format!(
+                "Refusing to execute MCP server with untrusted args in read-only doctor; run '{repair}' to restore mcp_config.json."
+            ))
         } else {
             Ok(cand)
         }
@@ -360,6 +371,7 @@ pub(crate) fn run_doctor_with_agy_probe(
             target_dir,
             &native_bin,
             &is_trusted,
+            &repair,
         ),
         Err(problem) => Err(problem.clone()),
     };
@@ -661,7 +673,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     let telemetry = inspect_telemetry_status(now_ms);
     let mut report = json!({
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
-        "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver), "ripgrep": explicit_rg.is_some() || has_rg,
+        "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver, &repair), "ripgrep": explicit_rg.is_some() || has_rg,
         "agyCli": agy_probe.available, "agyCliVersion": agy_probe.version,
         "targetDir": target_str, "installed": true, "brokenSymlink": false, "notDirectory": false,
         "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "problems": problems, "warnings": warnings, "version": ver,
@@ -699,7 +711,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else if print_t {
         doctor_report::print_doctor_text_report(
             &report,
-            (target_dir, opts.project_dir.as_deref()),
+            (target_dir, &scope),
             lstat.file_type().is_symlink(),
             explicit_rg.as_deref(),
             (&missing, &unexpected),
@@ -707,5 +719,5 @@ pub(crate) fn run_doctor_with_agy_probe(
             tuning.as_deref(),
         );
     }
-    Ok(DoctorOutcome { ok, report })
+    Ok(DoctorOutcome { ok, report, scope })
 }
