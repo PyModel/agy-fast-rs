@@ -2,8 +2,6 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
-#[cfg(not(unix))]
-use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -71,11 +69,6 @@ pub(crate) fn read_json_map(file_path: &Path, require_owner: bool) -> Option<Map
         Value::Object(map) => Some(map),
         _ => None,
     }
-}
-
-#[cfg(not(unix))]
-pub(super) fn read_json_object<T: for<'de> Deserialize<'de>>(file_path: &Path) -> Option<T> {
-    serde_json::from_value(Value::Object(read_json_map(file_path, false)?)).ok()
 }
 
 pub(super) fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {

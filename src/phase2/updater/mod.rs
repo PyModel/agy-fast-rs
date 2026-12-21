@@ -44,7 +44,7 @@ pub use state::{
 };
 pub use types::{
     AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL,
-    EAGER_MCP_TOOLS, EnvMap, InstallKind, LOCK_STALE_MS, RemoteVersionInfo, RemoteVersionSource,
+    EAGER_MCP_TOOLS, EnvMap, InstallKind, RemoteVersionInfo, RemoteVersionSource,
     ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode, ToolProfile, UpdateChannel,
     UpdateRunOptions, UpdateRunResult, UpdateRunStatus, UpdateState, UpdateStatePatch,
     UpdaterConfig, UpdaterPaths,
