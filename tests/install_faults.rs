@@ -349,11 +349,14 @@ fn a_directory_of_another_plugin_is_moved_and_not_replaced() -> TestResult {
     let (ok, report) = install.doctor()?;
     assert!(!ok);
     let problem = report["problems"][0].as_str().ok_or("no problem")?;
-    let steps = format!(
-        "move {} away, then run 'agy-fast install --force'",
-        install.plugin().display()
-    );
-    assert!(problem.contains(&steps), "{problem}");
+    for part in [
+        "names the plugin 'someone-else'",
+        "move ",
+        "/.gemini/config/plugins/agy-fast",
+        " away, then run 'agy-fast install --force'",
+    ] {
+        assert!(problem.contains(part), "{part:?} is not in {problem}");
+    }
 
     assert!(!install.run(&["install", "--force"])?.status.success());
     assert!(fs::read_to_string(&manifest)?.contains("someone-else"));
