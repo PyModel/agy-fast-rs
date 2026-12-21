@@ -75,7 +75,7 @@ impl HostFiles {
                 // `install` never replaces a directory that names another plugin.
                 Some(other) => Err(format!(
                     "plugin.json names the plugin '{other}', not {PLUGIN_NAME}; move {} away, then run '{repair}' to install {PLUGIN_NAME}.",
-                    plugin_dir.display()
+                    quoted_path(plugin_dir)
                 )),
             }
         });
