@@ -70,12 +70,13 @@ struct CachedWindowSnapshot {
     progress: ScanProgress,
     walk_ms: f64,
     parse_ms: f64,
+    last_used: Arc<AtomicU64>,
 }
 
 struct WindowCacheEntry {
     window: DashboardTimeWindow,
     cache: TranscriptCorpusCache,
-    last_used: u64,
+    last_used: Arc<AtomicU64>,
 }
 
 type WindowKey = (Option<i64>, Option<i64>);
@@ -172,20 +173,15 @@ impl SharedDashboardState {
         let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
         let mut evicted = false;
         while caches.len() >= MAX_CACHED_WINDOWS {
-            let victim = caches
-                .iter()
-                .enumerate()
-                .filter(|(_, (k, _))| *k != keep && *k != init_key)
-                .min_by_key(|(_, (_, entry))| entry.last_used)
-                .or_else(|| {
-                    caches
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (k, _))| *k != keep)
-                        .min_by_key(|(_, (_, entry))| entry.last_used)
-                })
-                .map(|(idx, (k, _))| (idx, *k));
-            let Some((idx, victim_key)) = victim else {
+            let oldest = |skip_init: bool| {
+                caches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (k, _))| *k != keep && (!skip_init || *k != init_key))
+                    .min_by_key(|(_, (_, e))| e.last_used.load(Ordering::Relaxed))
+                    .map(|(i, (k, _))| (i, *k))
+            };
+            let Some((idx, victim_key)) = oldest(true).or_else(|| oldest(false)) else {
                 break;
             };
             caches.swap_remove(idx);
@@ -212,11 +208,9 @@ impl SharedDashboardState {
         if let Some(pinned) = already
             && !force_sync
         {
-            if let Ok(mut caches) = self.corpus_caches.lock()
-                && let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key)
-            {
-                entry.last_used = self.next_access_seq();
-            }
+            pinned
+                .last_used
+                .store(self.next_access_seq(), Ordering::Relaxed);
             return Some(pinned);
         }
         let Ok(mut caches) = self.corpus_caches.lock() else {
@@ -230,9 +224,9 @@ impl SharedDashboardState {
                 .ok()
                 .and_then(|list| find_window(&list, key))
         {
-            if let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key) {
-                entry.last_used = self.next_access_seq();
-            }
+            pinned
+                .last_used
+                .store(self.next_access_seq(), Ordering::Relaxed);
             return Some(pinned);
         }
         let existing_pos = caches.iter().position(|(k, _)| *k == key);
@@ -247,7 +241,7 @@ impl SharedDashboardState {
             .cache
             .refresh_corpus(&self.transcript_roots, window, None);
         let changed = result.changed;
-        let pinned = snap_from_refresh(result);
+        let pinned = snap_from_refresh(result, Arc::clone(&entry.last_used));
         if let Ok(mut list) = self.windows.write() {
             upsert_window(&mut list, key, Arc::clone(&pinned));
         }
@@ -335,6 +329,14 @@ impl SharedDashboardState {
         )
     }
 
+    fn snapshot_versions(&self) -> (u64, u64, bool) {
+        (
+            self.telemetry_version.load(Ordering::Acquire),
+            self.transcript_version.load(Ordering::Acquire),
+            self.transcript_ready.load(Ordering::Acquire),
+        )
+    }
+
     fn build_snapshot_json(
         &self,
         filter: &DashboardQueryFilter,
@@ -347,28 +349,37 @@ impl SharedDashboardState {
             && filter.session_kind.is_none();
         let key = (filter.window.since_ms, filter.window.until_ms);
         if is_unfiltered {
-            let pinned = if wait_for_transcripts
+            let ensured = if wait_for_transcripts
                 || key != (self.initial_window.since_ms, self.initial_window.until_ms)
             {
                 self.ensure_window_loaded(filter.window, false)
             } else {
                 None
             };
-            let cache_key = (
-                key,
-                self.telemetry_version.load(Ordering::Acquire),
-                self.transcript_version.load(Ordering::Acquire),
-                self.transcript_ready.load(Ordering::Acquire),
-            );
+            let versions = self.snapshot_versions();
+            let cache_key = (key, versions.0, versions.1, versions.2);
             if let Ok(guard) = self.cached_unfiltered_json.read()
                 && let Some(hit) = guard.as_ref()
                 && hit.key == cache_key
             {
                 return Ok(hit.json.clone());
             }
+            // Re-read after capturing versions so we never pair a stale window with a newer version.
+            let fresh_win = self
+                .windows
+                .read()
+                .ok()
+                .and_then(|list| find_window(&list, key));
+            let used_evicted_fallback = fresh_win.is_none() && ensured.is_some();
+            let pinned = fresh_win.or(ensured);
+            let has_window = pinned.is_some();
             let snap = self.build_snapshot_with_window(filter, false, pinned);
             let json = serialize_snapshot_compact(&snap)?;
-            if let Ok(mut guard) = self.cached_unfiltered_json.write() {
+            if !used_evicted_fallback
+                && (versions.2 || has_window)
+                && self.snapshot_versions() == versions
+                && let Ok(mut guard) = self.cached_unfiltered_json.write()
+            {
                 *guard = Some(CachedSerializedJson {
                     key: cache_key,
                     json: json.clone(),
@@ -481,7 +492,11 @@ impl DashboardServer {
                             .refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
                     let progress = result.progress.clone();
                     if let Ok(mut list) = scan_state.windows.write() {
-                        upsert_window(&mut list, key, snap_from_refresh(result));
+                        upsert_window(
+                            &mut list,
+                            key,
+                            snap_from_refresh(result, Arc::clone(&entry.last_used)),
+                        );
                     }
                     if let Ok(mut g) = scan_state.scan_progress.write() {
                         *g = progress;
@@ -660,24 +675,28 @@ fn cache_entry_for(
             WindowCacheEntry {
                 window,
                 cache: TranscriptCorpusCache::new(),
-                last_used: seq,
+                last_used: Arc::new(AtomicU64::new(seq)),
             },
         ));
         caches.len() - 1
     };
     let entry = &mut caches[pos].1;
     entry.window = window;
-    entry.last_used = seq;
+    entry.last_used.store(seq, Ordering::Relaxed);
     entry
 }
 
-fn snap_from_refresh(result: super::ledger::CorpusRefreshResult) -> Arc<CachedWindowSnapshot> {
+fn snap_from_refresh(
+    result: super::ledger::CorpusRefreshResult,
+    last_used: Arc<AtomicU64>,
+) -> Arc<CachedWindowSnapshot> {
     Arc::new(CachedWindowSnapshot {
         sessions: result.sessions,
         skipped_files: result.skipped_files,
         progress: result.progress,
         walk_ms: result.walk_ms,
         parse_ms: result.parse_ms,
+        last_used,
     })
 }
 
@@ -755,7 +774,10 @@ fn run_watcher_loop(
                         if *key == init_key {
                             init_progress = Some(result.progress.clone());
                         }
-                        updates.push((*key, snap_from_refresh(result)));
+                        updates.push((
+                            *key,
+                            snap_from_refresh(result, Arc::clone(&entry.last_used)),
+                        ));
                     }
                 }
                 if !updates.is_empty() {
@@ -901,41 +923,20 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
     }
 
     match req.path.as_str() {
-        "/" | "/index.html" => {
-            let _ = write_simple_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                EMBED_INDEX_HTML.as_bytes(),
-                head_only,
-            );
-        }
-        "/app.css" => {
-            let _ = write_simple_response(
-                &mut stream,
-                "200 OK",
-                "text/css; charset=utf-8",
-                EMBED_STYLE_CSS.as_bytes(),
-                head_only,
-            );
-        }
-        "/app.js" => {
-            let _ = write_simple_response(
-                &mut stream,
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                EMBED_APP_JS.as_bytes(),
-                head_only,
-            );
-        }
-        "/favicon.svg" => {
-            let _ = write_simple_response(
-                &mut stream,
-                "200 OK",
-                "image/svg+xml; charset=utf-8",
-                crate::phase2::installer::bundle::EMBEDDED_LOGO_SVG,
-                head_only,
-            );
+        "/" | "/index.html" | "/app.css" | "/app.js" | "/favicon.svg" => {
+            let (ct, body) = match req.path.as_str() {
+                "/app.css" => ("text/css; charset=utf-8", EMBED_STYLE_CSS.as_bytes()),
+                "/app.js" => (
+                    "application/javascript; charset=utf-8",
+                    EMBED_APP_JS.as_bytes(),
+                ),
+                "/favicon.svg" => (
+                    "image/svg+xml; charset=utf-8",
+                    crate::phase2::installer::bundle::EMBEDDED_LOGO_SVG,
+                ),
+                _ => ("text/html; charset=utf-8", EMBED_INDEX_HTML.as_bytes()),
+            };
+            let _ = write_simple_response(&mut stream, "200 OK", ct, body, head_only);
         }
         "/api/health" => {
             let body = format!(
