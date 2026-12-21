@@ -261,6 +261,16 @@ mod tests {
         let untrusted_child = untrusted_parent.join("cache");
         std::fs::create_dir(&untrusted_child)?;
         std::fs::set_permissions(&untrusted_child, std::fs::Permissions::from_mode(0o300))?;
+        // The refusal below is about the EACCES heal path. Root (or any process with
+        // CAP_DAC_OVERRIDE) can read a 0o300 directory, gets no EACCES, and never
+        // reaches that path, so the case cannot be set up there.
+        if std::fs::read_dir(&untrusted_child).is_ok() {
+            eprintln!(
+                "skipping the world-writable case: this process bypasses directory permissions"
+            );
+            std::fs::set_permissions(&untrusted_child, std::fs::Permissions::from_mode(0o700))?;
+            return Ok(());
+        }
         let rejected =
             create_strict_dir_0700(&untrusted_child, std::slice::from_ref(&untrusted_child));
         assert!(
