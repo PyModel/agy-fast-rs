@@ -62,6 +62,7 @@ fn sample_event(tool: &str, ok: bool, error_code: Option<&str>, total_us: u64) -
         ok,
         error_code: error_code.map(str::to_owned),
         error_summary: error_code.map(|c| format!("simulated {c}")),
+        dropped: 0,
     }
 }
 
@@ -430,6 +431,7 @@ fn closed_loop_decision_engine_fires_expected_recommendations() {
         files_read: 1,
         total_bytes: 2048,
         read_errors: 0,
+        gap_markers: Vec::new(),
     };
     let summary = aggregate_events(&read, &TelemetryFilter::default());
     let recs = evaluate_telemetry_decisions(&summary, Some(false), "");

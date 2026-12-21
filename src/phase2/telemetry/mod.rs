@@ -405,7 +405,12 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         corrupt_lines: read.corrupt_lines,
         files_read: read.files_read,
         storage_bytes: read.total_bytes,
-        dropped_events: dropped_event_count(),
+        dropped_events: dropped_event_count(
+            read.events
+                .iter()
+                .chain(&read.gap_markers)
+                .filter(|ev| filter.matches(ev)),
+        ),
         calls,
         errors,
         error_rate: if calls > 0 {

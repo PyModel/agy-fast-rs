@@ -141,11 +141,14 @@ pub async fn run_session_start() -> u8 {
     run_session_start_with_payload(payload.as_ref(), started).await
 }
 
+/// Records the run. Every `session-start` run leaves exactly one event, so a session that got no
+/// snapshot shows why: `error_code` names a run that could not inject anything.
 fn emit_session_start_telemetry(
     workspace_dir: &std::path::Path,
     started: std::time::Instant,
     emitted_bytes: usize,
     truncated: bool,
+    error_code: Option<&'static str>,
 ) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
@@ -161,7 +164,7 @@ fn emit_session_start_telemetry(
     }
     let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let emitted = u64::try_from(emitted_bytes).unwrap_or(u64::MAX);
-    let ev = crate::utils::telemetry::build_event(
+    let mut ev = crate::utils::telemetry::build_event(
         crate::utils::telemetry::TelemetrySurface::Hook,
         "session_start",
         workspace_dir,
@@ -173,7 +176,16 @@ fn emit_session_start_telemetry(
         false,
         &stats,
     );
+    if let Some(code) = error_code {
+        ev.ok = false;
+        ev.error_code = Some(code.to_owned());
+    }
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
+fn emit_session_start_skip(started: std::time::Instant, error_code: &'static str) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    emit_session_start_telemetry(&cwd, started, 0, false, Some(error_code));
 }
 
 /// Joins the stable sections, the notices and then the Git state, which changes the most. The second
@@ -216,12 +228,19 @@ async fn run_session_start_with_payload(
 ) -> u8 {
     let Some(payload) = payload_opt else {
         write_payload("{}\n");
+        let code = if STDIN_READ_TIMED_OUT.load(Ordering::Acquire) {
+            "stdin_timeout"
+        } else {
+            "no_payload"
+        };
+        emit_session_start_skip(started, code);
         return 0;
     };
 
     let plugin_dir = default_plugin_root();
     let Some(workspace_dir) = resolve_session_workspace_dir(payload, &plugin_dir, None) else {
         write_payload("{}\n");
+        emit_session_start_skip(started, "no_workspace");
         return 0;
     };
 
@@ -332,6 +351,7 @@ async fn run_session_start_with_payload(
     let (message_text, truncated) = assemble_message(snapshot_opt, &notices);
     if message_text.is_empty() {
         write_payload("{}\n");
+        emit_session_start_telemetry(&workspace_dir, started, 0, false, None);
         return 0;
     }
 
@@ -352,6 +372,6 @@ async fn run_session_start_with_payload(
         write_payload("{}\n");
         3
     };
-    emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated);
+    emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated, None);
     0
 }

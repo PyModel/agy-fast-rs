@@ -110,6 +110,9 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
     let mut merged = ReadEventsResult::default();
     for src in sources {
         merged.events.extend(src.read.events.iter().cloned());
+        merged
+            .gap_markers
+            .extend(src.read.gap_markers.iter().cloned());
         merged.corrupt_lines += src.read.corrupt_lines;
         merged.files_read += src.read.files_read;
         merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);

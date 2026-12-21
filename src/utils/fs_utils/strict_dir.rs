@@ -293,14 +293,15 @@ mod tests {
     }
 }
 
-/// Opens `path` for appending, creating it `0o600` on Unix, without following a symlink, and
-/// refuses anything but a regular file owned by the current user.
+/// Opens `path` for appending and reading, creating it `0o600` on Unix, without following a
+/// symlink, and refuses anything but a regular file owned by the current user. Read access lets a
+/// caller inspect the tail of the same file it appends to.
 pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags};
 
-        let flags = OFlags::WRONLY
+        let flags = OFlags::RDWR
             | OFlags::APPEND
             | OFlags::CREATE
             | OFlags::NOFOLLOW
@@ -332,6 +333,7 @@ pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File
         }
         std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(path)?
     };

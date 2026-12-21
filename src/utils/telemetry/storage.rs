@@ -57,6 +57,8 @@ impl Default for RotationPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct ReadEventsResult {
     pub events: Vec<TelemetryEvent>,
+    /// `telemetry_gap` records: not calls, only carriers of [`TelemetryEvent::dropped`].
+    pub gap_markers: Vec<TelemetryEvent>,
     pub corrupt_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
@@ -166,12 +168,19 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     let Ok(mut file) = open_append_nofollow(&active_path) else {
         return false;
     };
-    let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+    // A short write (full disk) can leave a fragment at the tail. End it first, so it stays one
+    // corrupt line instead of swallowing this record; a clean file gets no blank lines. The check
+    // reads through the append handle, so it inspects the file that this record goes to.
+    let tail_len = file.metadata().map_or(0, |m| m.len());
+    let mut payload = Vec::with_capacity(line.len().saturating_add(2));
+    if ends_mid_record(&file, tail_len) {
+        payload.push(b'\n');
+    }
     payload.extend_from_slice(line.as_bytes());
     payload.push(b'\n');
-    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 1 = 2049 B) on an O_APPEND fd keeps
-    // concurrent multi-process NDJSON lines atomic and free of interleaving.
-    if file.write_all(&payload).is_err() {
+    // One bounded write (<= MAX_EVENT_LINE_BYTES + 2 = 2050 B) on an O_APPEND fd keeps concurrent
+    // multi-process NDJSON lines atomic and free of interleaving.
+    if !write_record(&mut file, &payload) {
         return false;
     }
     let current_len = file.metadata().map_or(0, |m| m.len());
@@ -180,6 +189,41 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
         rotate_and_enforce_budget(real_dir, policy);
     }
     true
+}
+
+/// Writes `payload`, which ends with the record's newline, in one write. Returns `true` when the
+/// record is stored, also when only that newline is missing: readers accept a complete record at
+/// the end of the file, and the next append supplies its delimiter. Counting it as lost would count
+/// it twice. A short write is final: a second write could land after another process's append and
+/// split the record.
+fn write_record(out: &mut impl Write, payload: &[u8]) -> bool {
+    let record_end = payload.len().saturating_sub(1);
+    loop {
+        match out.write(payload) {
+            Ok(n) => return n > 0 && n >= record_end,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// True when the first `len` bytes of `file` do not end with a newline.
+fn ends_mid_record(file: &fs::File, len: u64) -> bool {
+    let Some(last) = len.checked_sub(1) else {
+        return false;
+    };
+    let mut byte = [0u8; 1];
+    #[cfg(unix)]
+    let read = std::os::unix::fs::FileExt::read_exact_at(file, &mut byte, last);
+    #[cfg(windows)]
+    let read = std::os::windows::fs::FileExt::seek_read(file, &mut byte, last).and_then(|n| {
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    });
+    read.is_ok_and(|()| byte != *b"\n")
 }
 
 /// Ensure the telemetry directory exists with strict `0o700` permissions and append one line.
@@ -412,6 +456,7 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
                 continue;
             }
             match serde_json::from_str::<TelemetryEvent>(trimmed) {
+                Ok(ev) if ev.is_gap_marker() => result.gap_markers.push(ev),
                 Ok(ev) => result.events.push(ev),
                 Err(_) => result.corrupt_lines += 1,
             }
@@ -453,4 +498,76 @@ pub fn prune_telemetry(
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+
+    use super::write_record;
+
+    /// Accepts `room` bytes, then fails like a full disk.
+    struct FullDisk {
+        stored: Vec<u8>,
+        room: usize,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.room.saturating_sub(self.stored.len()));
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "full"));
+            }
+            self.stored.extend(buf.iter().take(n));
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stored_with_room(room: usize) -> bool {
+        let mut out = FullDisk {
+            stored: Vec::new(),
+            room,
+        };
+        write_record(&mut out, b"{\"x\":1}\n")
+    }
+
+    #[test]
+    fn a_record_counts_as_stored_only_when_its_json_is_complete() {
+        assert!(stored_with_room(8), "whole record");
+        assert!(stored_with_room(7), "complete JSON without its newline");
+        assert!(!stored_with_room(6), "truncated JSON");
+        assert!(!stored_with_room(0), "nothing written");
+    }
+
+    /// Accepts at most `chunk` bytes per write and never fails.
+    struct ShortWrites {
+        stored: Vec<u8>,
+        chunk: usize,
+    }
+
+    impl Write for ShortWrites {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.chunk);
+            self.stored.extend(buf.iter().take(n));
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_short_write_is_not_continued_by_a_second_write() {
+        let mut out = ShortWrites {
+            stored: Vec::new(),
+            chunk: 3,
+        };
+        assert!(!write_record(&mut out, b"{\"x\":1}\n"), "partial record");
+        assert_eq!(out.stored, b"{\"x");
+    }
 }
