@@ -1,16 +1,20 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-    <img alt="agy-fast-rs — Pure-Rust MCP Server & CLI Accelerator for Google Antigravity" src="assets/banner.svg" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banners/agy-github-banner-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banners/agy-github-banner-light.png" />
+    <img alt="AGY FAST — Built in Rust. Move faster. Use fewer tokens." src="assets/banners/agy-github-banner-dark.png" width="100%" />
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/PyModel/agy-fast-rs/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PyModel/agy-fast-rs/ci.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=CI" alt="CI" /></a>
-  <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/total?style=flat-square&logo=github&logoColor=white&label=Release%20Downloads&color=1A88FF" alt="Release Downloads" /></a>
-  <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Google%20Antigravity-App%20%7C%20IDE%20%7C%20agy%20CLI-1A88FF?style=flat-square&logo=google&logoColor=white" alt="Google Antigravity & agy CLI" /></a>
+  <a href="https://github.com/PyModel/agy-fast-rs/releases"><img src="https://img.shields.io/github/downloads/PyModel/agy-fast-rs/total?style=flat-square&logo=github&logoColor=white&label=Release%20Downloads&color=E85A12" alt="Release Downloads" /></a>
+  <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Google%20Antigravity-App%20%7C%20IDE%20%7C%20agy%20CLI-525760?style=flat-square&logo=google&logoColor=white" alt="Google Antigravity & agy CLI" /></a>
 </p>
+
+# AGY FAST
+
+**Built in Rust. Move faster. Use fewer tokens.**
 
 A single-binary, pure-Rust MCP server, CLI accelerator, and self-contained Antigravity plugin (`agy-fast-mcp`) maintained by Elkaix — PyModel LLC.
 
@@ -85,7 +89,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyM
 
 ### From a Local Binary or Source Checkout
 
-`agy-fast-mcp` embeds its full plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, icons, and license), so `install` works from any directory without a git checkout:
+`agy-fast-mcp` embeds its full plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/token-dashboard/SKILL.md`, icons, and license), so `install` works from any directory without a git checkout:
 
 ```sh
 # Build from source (requires Rust 1.88.0+)
@@ -118,6 +122,16 @@ See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace
 `read_slices` returns a `[rev:…]` token for ranges and symbol bodies. Pass its 12 hex digits as `expectedRev` on an edit to reject stale reads. Set `rollbackOnVerifyFail: true` to restore unchanged writes after a failed `verify`. See [editing and search options](docs/CLI_AND_CONFIG.md#editing-and-search-options).
 
 Repeated MCP searches reuse an in-memory trigram index. The index stays until a file or directory changes, and the server refreshes it in the background. One server keeps at most 64 MiB of index and 32 MiB of file text, for all workspaces together. The session hook places Git status last and skips it for subagents. Set `AGY_FAST_STABLE_PREFIX_ONLY=1` to skip it for every session.
+
+## Live Token Dashboard (`/token-dashboard`)
+
+Installed plugins include the `/token-dashboard` slash command (`skills/token-dashboard/SKILL.md`) for Antigravity App, IDE, and `agy` CLI. Type `/token-dashboard` to launch the loopback-only, read-only dashboard at `http://127.0.0.1:4878/`, or run it from a terminal:
+
+```sh
+agy-fast dashboard --days 30
+agy-fast dashboard --export report.html --days 30
+agy-fast dashboard --json --days 7
+```
 
 ## Verification & Evals
 

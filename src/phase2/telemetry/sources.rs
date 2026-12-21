@@ -113,6 +113,7 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
         merged.corrupt_lines += src.read.corrupt_lines;
         merged.files_read += src.read.files_read;
         merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
+        merged.read_errors += src.read.read_errors;
     }
     if sources.len() > 1 {
         merged.events.sort_by_key(|ev| ev.ts_ms);

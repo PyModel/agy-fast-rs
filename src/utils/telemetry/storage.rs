@@ -58,6 +58,7 @@ pub struct ReadEventsResult {
     pub corrupt_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
+    pub read_errors: usize,
 }
 
 /// Result of pruning local telemetry segments.
@@ -253,18 +254,32 @@ struct SegmentMeta {
 }
 
 fn list_verified_segments(real_dir: &Path) -> Vec<SegmentMeta> {
+    list_verified_segments_checked(real_dir).0
+}
+
+fn list_verified_segments_checked(real_dir: &Path) -> (Vec<SegmentMeta>, usize) {
     let Ok(entries) = fs::read_dir(real_dir) else {
-        return Vec::new();
+        return (Vec::new(), 1);
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    let mut read_errors = 0usize;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            read_errors += 1;
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if !is_telemetry_segment_name(&name) {
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                read_errors += 1;
+                continue;
+            }
         };
         if meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta) {
             continue;
@@ -289,7 +304,7 @@ fn list_verified_segments(real_dir: &Path) -> Vec<SegmentMeta> {
             .then_with(|| a.mtime_ms.cmp(&b.mtime_ms))
             .then_with(|| a.path.cmp(&b.path))
     });
-    out
+    (out, read_errors)
 }
 
 const ROTATE_LOCK_NAME: &str = ".rotate.lock";
@@ -409,18 +424,31 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
 #[must_use]
 pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
     let mut result = ReadEventsResult::default();
+    match fs::symlink_metadata(&paths.telemetry_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return result,
+        Err(_) => {
+            result.read_errors += 1;
+            return result;
+        }
+    }
     if !verify_real_dir_owned(&paths.telemetry_dir) {
+        result.read_errors += 1;
         return result;
     }
     let Ok(real_dir) = fs::canonicalize(&paths.telemetry_dir) else {
+        result.read_errors += 1;
         return result;
     };
     if !verify_real_dir_owned(&real_dir) {
+        result.read_errors += 1;
         return result;
     }
-    let segments = list_verified_segments(&real_dir);
+    let (segments, list_errors) = list_verified_segments_checked(&real_dir);
+    result.read_errors += list_errors;
     for seg in segments {
         let Ok(file) = fs::File::open(&seg.path) else {
+            result.read_errors += 1;
             continue;
         };
         result.files_read += 1;

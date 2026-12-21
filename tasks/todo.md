@@ -1,3 +1,49 @@
+# Embedded Live Telemetry & Token Dashboard
+
+Branch: `feat/telemetry-dashboard` (base: `main`, `6b8b51e`, v0.7.2).
+
+Baseline (`main` `6b8b51e`, macOS arm64):
+- `target/release/agy-fast-mcp`: `9,170,976` bytes (`8.75 MiB`).
+- `telemetry summary --json`: `21.4 ms`.
+- `benchmark analyze --local --days 7 --split-usage --json`: `3,456.5 ms` (`538` files, `1,466.9 MiB`).
+- `benchmark analyze --local --days 30 --split-usage --json`: `10,047.9 ms`.
+
+## Acceptance Checklist
+
+- [x] `D1` Single-pass transcript monoid (`src/phase2/benchmark/core/ledger.rs`), canonical `u64` token totals (`total_input_tokens`, `total_cache_read_tokens`, `total_estimated_thinking_tokens`), and `SlimGenericStep` zero-drift speedup.
+- [x] `D2` Unified dashboard ledger (`src/phase2/dashboard/{mod,ledger_types,corpus_cache,ledger}.rs`), two-channel savings (measured direct vs modeled turn-elimination), UTC time-series with explicit `undated` bucket, and incremental `TranscriptCorpusCache`.
+- [x] `D3` Embedded zero-CDN frontend (`src/phase2/dashboard/assets/{index.html,style.css,app.js}`, `43,568 B` total) combining the seamless rounded floating sidebar + rounded sticky top navbar shell (`16px` radius, `12px` uniform gutter, solid canvas backdrop behind all four corners), custom aligned dropdown menus with centered rotating chevrons (auto right-edge flip), reference-grounded neutral `#111111`/`#191919` dark and `#f7f7f8`/`#ffffff` light palette with theme-adaptive `light-dark()` series tokens `--p0`..`--p6` (`CLI` `#70a3f3`/`#346fd0`, `Desktop 2.0` `#65c29c`/`#2b8c67`, `IDE` `#cc7c5e`/`#b56345`, plus `#ea7987`/`#62baf3`/`#f2c14b`/`#868a96`), hairline `1px` stacked-bar separation, translucent `14%` copper active nav pill `.nb.on`, `/favicon.svg` live brand icon plus offline `XMLSerializer` synthesized favicon, Usage / Contributions (52-week blue heatmap `#263c5a`–`#8ab5e3`) / 5-column Overview / rounded Token breakdown / Habits (12-month weekday chart), separated two-channel `AGY FAST token savings` cards, keyboard-accessible sort buttons, zero `innerHTML` sinks, CLI window hydration, partial-read footer warnings, download invalidation during pending filter changes, and offline export hydration with filters and custom dropdown triggers disabled.
+- [x] `D4` Zero-dependency loopback HTTP/1.1 + live SSE server (`src/phase2/dashboard/{http,server,export}.rs`) with `Host`/`Origin`/`Sec-Fetch-Site` validation, strict CSP, `/favicon.svg` route, version-keyed pre-serialized snapshot cache, `< 200 ms` live telemetry updates (covered by the SSE latency test; transcript refreshes poll on a slower cadence), and atomic offline HTML export with `<script>` escaping and `/favicon.svg` link stripping.
+- [x] `D5` CLI front-door (`agy-fast dashboard`), `--json`, `--export`, `--port`, `--days`/`--since`/`--until`, `--no-open`, bundled `/token-dashboard` Antigravity plugin skill (`skills/token-dashboard/SKILL.md`), full AGY FAST brand standardization (deleted legacy `assets/banner*.svg` and `site/assets/logo-*.svg`, added `assets/banners/`, `assets/icons/`, `site/assets/{banners,icons}/`, recolored `assets/bench-*.svg`), and doc updates (`README.md`, `site/`, `plugin.json`, `docs/CLI_AND_CONFIG.md`, `docs/INSTALL_AND_INTEGRATION.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`).
+- [x] `D6` `proptest` conservation (`16` checks including per-bucket `by_surface` and `by_tool_saved` `BTreeMap` conservation), `SlimGenericStep` differential equivalence, CLI/API cross-reconciliation, `< 200 ms` SSE latency, security/zero-URL, read-only, warm `< 20 ms` refresh, `/token-dashboard` bundle installation, and offline export tests (`tests/dashboard_reconciliation_props.rs`, `tests/dashboard_invariants.rs`, `tests/eval_suite/installation.rs`).
+- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+250,928 B` (`+245.05 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
+- [x] `D8` Resolved PR #29 CodeRabbit review findings: bounded HTTP header read deadline (`408 Request Timeout`), `5s` response write timeout, stale default relative-window expiry check, `Arc`-pinned window snapshots during concurrent eviction, per-model `model_benches` reconstruction preserving tool/timing counters, `.hero-banner img` shared `display` removed, `/token-dashboard` server reuse limited to default window, and `driftsort` replaced in 3 dashboard sort call sites (`sort_token_accums` insertion sort + `sort_unstable_by`).
+
+## Verification
+
+| Check | Result | Evidence |
+| :--- | :--- | :--- |
+| New crates (`Cargo.toml` / `Cargo.lock`) | PASS | `git diff --stat Cargo.toml Cargo.lock` empty (`0` new crates) |
+| Release binary size delta | PASS | `9,170,976 B` -> `9,421,904 B` (`+250,928 B`, `+245.05 KiB` vs `<= 250.00 KiB` cap; `__TEXT` `8,716,288 B`, `__text` `6,505,452 B`) |
+| Embedded assets + JS syntax + brand invariants | PASS | `index.html` `9,032 B`, `style.css` `11,224 B`, `app.js` `23,312 B` (`43,568 B` total); `node --check: OK`; zero `http://`/`https://` literals; zero `innerHTML` sinks; theme-adaptive `var(--p0)`..`var(--p6)` chart palette verified |
+| Chrome CDP visual & geometry check | PASS | 3-surface fixture (`CLI`, `Desktop 2.0`, `IDE`) with `30` synthetic `events.jsonl` calls (`conservation.ok=true`, `16` checks): dark `CLI` `rgb(112, 163, 243)`, `Desktop 2.0` `rgb(101, 194, 156)`, `IDE` `rgb(204, 124, 94)`; light `CLI` `rgb(52, 111, 208)`, `Desktop 2.0` `rgb(43, 140, 103)`, `IDE` `rgb(181, 99, 69)`; hairline `1px` stacked bars, dark/light (`1440×960`), offline export (`file://`), top/scrolled junction crops (`12px` gap, `16px` radius), open `#fts` dropdown crop (`6px` gap, `0px` drift, `0px` chevron offset, copper check `rgb(232, 122, 66)`); `0` JS errors |
+| Live local daemon (`http://127.0.0.1:4878/`) | PASS | Rebuilt binary serving `/api/health` (`200`), `/favicon.svg` (`200`, `image/svg+xml`, `#F97330`), `/app.js` (`var(--p`), `/app.css` (`#111111`/`#191919`/`#70a3f3`/`#65c29c`/`#cc7c5e`), `/api/snapshot?sync=1` (`conservation.ok=true`, `16` checks, `0` drift) |
+| Cold `dashboard --days 7 --json` | PASS | `528.2 ms` wall (`telemetryMs=0.9`, `walkMs=103.5`, `parseMs=360.2`, `aggregateMs=18.5`, `totalMs=483.1`, `2,969` files; measured on `8da864b`) |
+| `benchmark analyze --local --days 7 --split-usage` | PASS | `664.7 ms` (baseline `3,456.5 ms`; `425.1 ms` best measured run; measured on `8da864b`) |
+| First-paint `/api/snapshot` | PASS | `12.1 ms` (`status=scanning`, `calls=515`; measured on `8da864b`) |
+| Warm cached `/api/snapshot` | PASS | `1.97 ms` median (`[1.94, 2.52, 3.35, 1.97, 1.79] ms`; measured on `8da864b`) |
+| Real-corpus reconciliation (`--days 7`) | PASS | `calls=515/515`, `saved=1946107/1946107`, `sessions=537/537`, `turns=87554/87554`, `conservation.ok=True`, `drift=0` (measured on `8da864b`) |
+| `cargo fmt`, portability, source size, Python (24/24), Clippy, rustdoc | PASS | All exit `0`, zero warnings (`-D warnings`) |
+| `cargo test --locked --no-fail-fast` | PASS | `24` suites, `265/265` tests pass (`0` failed, `0` ignored), including `stale_default_relative_window_refreshes_on_explicit_days_query` and extended mixed-model assertions |
+| `cargo +1.88.0 check --locked` | PASS | Exit `0` (incremental in `target/msrv-1.88`) |
+| `./evals/run_evals.sh` | PASS | 3/3 pillars (`9.40s` on `182a97b`); `agy` CLI not on `PATH` |
+| Windows cross-target Clippy (`zig` / `mingw`) | NOT_RUN | Neither `zig` nor `x86_64-w64-mingw32-gcc` installed |
+| `cargo-deny` | NOT_RUN | `cargo-deny` not installed |
+| `agy` CLI live validation | NOT_RUN | `agy` binary not installed on `PATH` |
+| Remote CI on PR #29 (review-fix commit) | PENDING | Will run after push to `origin/feat/telemetry-dashboard` |
+
+---
+
 # Live telemetry hardening, latency and token efficiency
 
 Branch: `perf/live-telemetry-hardening` (base: `main`, `dbbb6b9`, v0.7.1).

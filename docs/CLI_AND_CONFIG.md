@@ -11,6 +11,7 @@
 | SessionStart hook | `agy-fast-mcp session-start` | Fast workspace snapshot JSON (fail-open `{}`) |
 | Updater | `agy-fast-mcp updater [opts]` | Check for releases and manage update notices |
 | Benchmark | `agy-fast-mcp benchmark <cmd>` | Offline Antigravity transcript analysis |
+| Dashboard | `agy-fast-mcp dashboard [opts]` | Live loopback HTTP/SSE telemetry & token ledger (or `--export` / `--json`) |
 | Installer | `agy-fast-mcp <install\|update\|uninstall\|config\|swarm-brief\|status\|doctor>` | Manage plugin installation, shims, configuration, and diagnostics |
 
 ## Installer Subcommands & Key Flags
@@ -99,6 +100,22 @@ Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup sna
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
 A cache hit is a search, outline or slice that reused an index or a parsed file after a check of the file metadata. `concurrency_saved_us` is the time that a batch saved because its queries ran at the same time.
+
+## Live Local Dashboard
+
+`agy-fast dashboard` embeds a zero-dependency, read-only observability dashboard directly into `agy-fast-mcp`. It binds strictly to loopback (`127.0.0.1:4878`, falling back to an ephemeral port), rejects non-loopback `Host`/`Origin` headers and cross-site fetches, enforces a strict Content Security Policy with zero external assets, and pushes live telemetry updates over SSE.
+
+Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a running default-window server, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
+
+```sh
+agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
+agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --json [--days 7]
+```
+
+Token savings are reported in two strictly separated channels and are never merged into one unlabeled total:
+- **Measured direct savings**: byte compression across telemetry events (`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`).
+- **Modeled turn-elimination savings**: avoided LLM turns anchored to With-vs-Without `agy-fast` turns per 10 logical ops, reported as an uncached-input floor to total-context ceiling.
 
 ## Environment Variables
 

@@ -429,6 +429,7 @@ fn closed_loop_decision_engine_fires_expected_recommendations() {
         corrupt_lines: 0,
         files_read: 1,
         total_bytes: 2048,
+        read_errors: 0,
     };
     let summary = aggregate_events(&read, &TelemetryFilter::default());
     let recs = evaluate_telemetry_decisions(&summary, Some(false), "");
