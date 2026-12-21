@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -653,5 +655,128 @@ fn stale_default_relative_window_refreshes_on_explicit_days_query()
     );
 
     server.shutdown();
+    Ok(())
+}
+
+#[test]
+fn concurrent_polling_never_poisons_cached_snapshot_on_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let telem_root = tempfile::tempdir()?;
+    let brain_root = tempfile::tempdir()?;
+    let src = make_telem_source(telem_root.path());
+    fs::create_dir_all(&src.paths.telemetry_dir)?;
+
+    let filler_count = 40u64;
+    for i in 0..filler_count {
+        let sdir = brain_root.path().join(format!("sess-filler-{i:02}"));
+        fs::create_dir_all(&sdir)?;
+        let line = json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-pro",
+            "created_at": "2026-12-19T12:00:00Z",
+            "input_tokens": 10,
+            "cache_read_tokens": 0,
+            "output_tokens": 1
+        });
+        fs::write(sdir.join("transcript.jsonl"), format!("{line}\n"))?;
+    }
+
+    let target_dir = brain_root.path().join("sess-target");
+    fs::create_dir_all(&target_dir)?;
+    let tx_path = target_dir.join("transcript.jsonl");
+    let mut content = format!(
+        "{}\n",
+        json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-pro",
+            "created_at": "2026-12-19T12:00:00Z",
+            "input_tokens": 1000,
+            "cache_read_tokens": 0,
+            "output_tokens": 50
+        })
+    );
+    fs::write(&tx_path, &content)?;
+
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow {
+            since_ms: Some(1_797_638_400_000),
+            until_ms: None,
+            days: Some(7),
+        },
+        sources: DashboardDataSources {
+            telemetry_sources: Some(vec![src]),
+            transcript_roots: Some(vec![brain_root.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 15,
+    })?;
+    let addr = server.addr();
+
+    let q = "/api/snapshot?sync=1&since=2026-12-18T00:00:00Z";
+    let base_tokens = 1000 + filler_count * 10;
+    let (st, _, body0) = http_request(addr, "GET", q, &[])?;
+    assert!(st.contains("200"), "unexpected status: {st}");
+    let snap0: DashboardSnapshot = serde_json::from_str(&body0)?;
+    assert_eq!(snap0.transcripts.totals.input_tokens, base_tokens);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let stop_flag = Arc::clone(&stop);
+        readers.push(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let _ = http_request(addr, "GET", q, &[]);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+    }
+
+    let mut failure: Option<String> = None;
+    for step in 1u64..=3 {
+        let next = json!({
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-pro",
+            "created_at": format!("2026-12-19T12:{step:02}:00Z"),
+            "input_tokens": 500,
+            "cache_read_tokens": 0,
+            "output_tokens": 25
+        });
+        let _ = writeln!(content, "{next}");
+        fs::write(&tx_path, &content)?;
+
+        let expected = base_tokens + step * 500;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed = 0u64;
+        while Instant::now() < deadline {
+            if let Ok((_, _, body)) = http_request(addr, "GET", q, &[])
+                && let Ok(snap) = serde_json::from_str::<DashboardSnapshot>(&body)
+            {
+                observed = snap.transcripts.totals.input_tokens;
+                if observed == expected {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if observed != expected {
+            failure = Some(format!(
+                "cached snapshot poisoned or stale after write {step}: got {observed}, expected {expected}"
+            ));
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    for handle in readers {
+        let _ = handle.join();
+    }
+    server.shutdown();
+    if let Some(msg) = failure {
+        return Err(msg.into());
+    }
     Ok(())
 }
