@@ -53,6 +53,15 @@ pub(super) fn read_http_request(
         let mut buf = Vec::new();
         let read = reader
             .read_until(b'\n', &mut buf)
+            .map_err(|err| {
+                eprintln!(
+                    "DASHDIAG read_http_request read_until error after {} lines: {err} (kind {:?}, os {:?})",
+                    lines.len(),
+                    err.kind(),
+                    err.raw_os_error()
+                );
+                err
+            })
             .map_err(|err| match err.kind() {
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
                     "408 Request Timeout"
