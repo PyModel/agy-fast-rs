@@ -199,6 +199,32 @@ fn other_commands_do_not_count_and_agy_fast_use_resets_the_count() -> TestResult
         None,
         "an MCP call resets the count"
     );
+    post(
+        &home,
+        CONV,
+        "call_mcp_tool",
+        &json!({ "ServerName": "agy-fast_fast", "ToolName": "read_slices" }),
+    )?;
+    shell(&home, "rg -n e2")?;
+    shell(&home, "rg -n f2")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "a call_mcp_tool call resets the count"
+    );
+    post(
+        &home,
+        CONV,
+        "mcp_agy-fast_fast_batch_search",
+        &json!({ "queries": [] }),
+    )?;
+    shell(&home, "rg -n e3")?;
+    shell(&home, "rg -n f3")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "an eager mcp_agy-fast_* call resets the count"
+    );
     shell(&home, "rg -n g")?;
     assert!(reminder(&pre(&home, CONV)?)?.is_some());
     Ok(())

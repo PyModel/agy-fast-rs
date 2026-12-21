@@ -84,7 +84,7 @@ pub const ROUTING_HOOK_NAME: &str = "agy-fast-routing";
 pub fn routing_hook_spec(command: &str) -> Value {
     let handler = json!({ "type": "command", "command": command, "timeout": 2 });
     json!({
-        "PostToolUse": [{ "matcher": "run_command|mcp_tool", "hooks": [handler] }],
+        "PostToolUse": [{ "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*", "hooks": [handler] }],
         "PreInvocation": [handler],
     })
 }

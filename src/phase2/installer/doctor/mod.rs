@@ -621,7 +621,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else if print_t {
         doctor_report::print_doctor_text_report(
             &report,
-            target_dir,
+            (target_dir, opts.project_dir.as_deref()),
             lstat.file_type().is_symlink(),
             explicit_rg.as_deref(),
             (&missing, &unexpected),

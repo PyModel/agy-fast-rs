@@ -97,7 +97,7 @@ Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup sna
 
 In a long session, a model can forget the agy-fast rules and search with shell commands again. The `agy-fast-routing` hook counts these searches. `PostToolUse` sees each `run_command` and agy-fast MCP call. A read-only search such as `rg`, `grep` or `git log` adds one; a call to agy-fast resets the count. Before the next model call, `PreInvocation` injects one short system message after 3 searches. The next reminders come after 6 and 12 searches, and a conversation gets at most 3. The message names `batch_search` and the `agy-fast-mcp --cli` fallback.
 
-Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are removed. Each reminder writes one telemetry event (`hook` / `routing_reminder`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn reminders off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
+Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are pruned opportunistically when a new conversation starts. Each reminder writes one telemetry event (`hook` / `routing_reminder`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn reminders off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
 
 ## Telemetry
 

@@ -271,20 +271,70 @@ mod tests {
         std::fs::set_permissions(&untrusted_child, std::fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
+
+    #[test]
+    fn open_append_nofollow_rejects_fifo_without_blocking_and_symlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("target.txt");
+        std::fs::write(&target, b"ok")?;
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert!(open_append_nofollow(&link).is_err(), "must reject symlink");
+
+        let fifo = tmp.path().join("pipe");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "mkfifo failed");
+        assert!(
+            open_append_nofollow(&fifo).is_err(),
+            "must reject readerless FIFO without blocking"
+        );
+        Ok(())
+    }
 }
 
 /// Opens `path` for appending, creating it `0o600` on Unix, without following a symlink, and
 /// refuses anything but a regular file owned by the current user.
 pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc_o_nofollow());
-    }
-    let file = opts.open(path)?;
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let flags = OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let fd =
+            rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR).map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match std::fs::symlink_metadata(path) {
+            Ok(lmeta) => {
+                if lmeta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to follow symlink",
+                    ));
+                }
+                if !lmeta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "not a user-owned regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+    };
     let meta = file.metadata()?;
     if !meta.is_file() || !is_owned_by_current_user(&meta) {
         return Err(std::io::Error::new(

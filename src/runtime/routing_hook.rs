@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::phase2::benchmark::core::is_readonly_search_shell;
+use crate::phase2::benchmark::core::{is_agy_fast_cli_command, is_readonly_search_shell};
 use crate::runtime::mcp_server_core::default_plugin_root;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
@@ -99,7 +99,7 @@ fn observe(tool_call: &Value) -> Observed {
             else {
                 return Observed::Other;
             };
-            if mentions_agy_fast(cmd) && cmd.contains("--cli") {
+            if is_agy_fast_cli_command(cmd) {
                 Observed::AgyFast
             } else if is_readonly_search_shell(cmd) {
                 Observed::Search
@@ -108,7 +108,8 @@ fn observe(tool_call: &Value) -> Observed {
             }
         }
         // The hook matcher names the step `mcp_tool`; transcripts call it `call_mcp_tool`. The
-        // server shows up in its arguments (`ServerName: "agy-fast_fast"`).
+        // server shows up in its arguments (`ServerName: "agy-fast_fast"`). Eager tools start with
+        // `mcp_agy-fast_`.
         Some("mcp_tool" | "call_mcp_tool") => {
             let calls_agy_fast = args.and_then(Value::as_object).is_some_and(|a| {
                 a.values()
@@ -121,6 +122,7 @@ fn observe(tool_call: &Value) -> Observed {
                 Observed::Other
             }
         }
+        Some(name) if name.starts_with("mcp_agy-fast_") => Observed::AgyFast,
         _ => Observed::Other,
     }
 }
@@ -222,7 +224,14 @@ fn reminder_text(searches: usize, cli: &str) -> String {
     if with_cli.len() < MAX_REMINDER_BYTES {
         return with_cli;
     }
-    reminder_text(searches, "agy-fast-mcp --cli")
+    let short_cli =
+        format!("agy-fast: {searches} shell searches. Use `batch_search` or `{cli} search`.");
+    if short_cli.len() < MAX_REMINDER_BYTES {
+        return short_cli;
+    }
+    format!(
+        "agy-fast: {searches} shell searches. Batch next searches and git reads in `batch_search`, and read files with `read_file`."
+    )
 }
 
 fn workspace_of(payload: &Value) -> PathBuf {
@@ -379,10 +388,13 @@ mod tests {
         assert_eq!(run("git log --oneline -5"), Observed::Search);
         assert_eq!(run("cargo test --locked"), Observed::Other);
         assert_eq!(run("cargo fmt && grep -n x Cargo.toml"), Observed::Other);
+        assert_eq!(run("rg 'agy-fast --cli' README.md"), Observed::Search);
+        assert_eq!(run("rg 'agy-fast-mcp --cli search' src"), Observed::Search);
         assert_eq!(
             run("\"/opt/x/agy-fast-mcp\" --cli search --text a"),
             Observed::AgyFast
         );
+        assert_eq!(run("agy-fast --cli outline src/lib.rs"), Observed::AgyFast);
         let mcp = |args: Value| observe(&json!({"name": "mcp_tool", "args": args}));
         assert_eq!(
             mcp(json!({"ServerName": "agy-fast_fast", "ToolName": "batch_search"})),
@@ -393,6 +405,10 @@ mod tests {
             observe(&json!({"name": "call_mcp_tool", "args": {
                 "ServerName": "agy-fast_fast", "ToolName": "batch_search", "Arguments": {"queries": []}
             }})),
+            Observed::AgyFast
+        );
+        assert_eq!(
+            observe(&json!({"name": "mcp_agy-fast_fast_batch_search", "args": {}})),
             Observed::AgyFast
         );
         assert_eq!(
@@ -425,7 +441,13 @@ mod tests {
         let text = reminder_text(12, &long);
         assert!(text.len() < MAX_REMINDER_BYTES, "{}", text.len());
         assert!(text.contains("12 shell searches"));
-        assert!(text.contains("agy-fast-mcp --cli search"));
+        assert!(text.contains(&long));
+
+        let ultra_long = format!("\"/{}/agy-fast-mcp\" --cli", "d".repeat(420));
+        let fallback = reminder_text(12, &ultra_long);
+        assert!(fallback.len() < MAX_REMINDER_BYTES, "{}", fallback.len());
+        assert!(fallback.contains("batch_search"));
+        assert!(!fallback.contains("agy-fast-mcp --cli"));
     }
 
     #[test]

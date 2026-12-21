@@ -171,7 +171,7 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     let routing = &installed_hooks["agy-fast-routing"];
     assert_eq!(
         routing["PostToolUse"][0]["matcher"].as_str(),
-        Some("run_command|mcp_tool")
+        Some("run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*")
     );
     let post_cmd = routing["PostToolUse"][0]["hooks"][0]["command"]
         .as_str()
@@ -562,6 +562,7 @@ fn run_installed_hook(
         .env("PLUGIN_ROOT", plugin_dir)
         .env("AGY_FAST_AUTO_UPDATE", "off")
         .env_remove("AGY_FAST_ROUTING_REMINDERS")
+        .env_remove("AGY_FAST_CACHE_DIR")
         .env_remove("GEMINI_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
