@@ -67,12 +67,16 @@ pub(super) struct HostFiles {
 impl HostFiles {
     pub(super) fn read(plugin_dir: &Path, repair: &str) -> Self {
         let manifest = load(plugin_dir, "plugin.json", repair).and_then(|m| {
-            if m.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME) {
-                Ok(m)
-            } else {
-                Err(format!(
-                    "plugin.json does not name the {PLUGIN_NAME} plugin; run '{repair}' to restore it."
-                ))
+            match m.get("name").and_then(Value::as_str) {
+                Some(PLUGIN_NAME) => Ok(m),
+                None => Err(format!(
+                    "plugin.json has no plugin name; run '{repair}' to restore it."
+                )),
+                // `install` never replaces a directory that names another plugin.
+                Some(other) => Err(format!(
+                    "plugin.json names the plugin '{other}', not {PLUGIN_NAME}; move {} away, then run '{repair}' to install {PLUGIN_NAME}.",
+                    plugin_dir.display()
+                )),
             }
         });
         let mcp = load(plugin_dir, "mcp_config.json", repair).and_then(|m| {

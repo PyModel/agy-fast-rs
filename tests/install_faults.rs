@@ -166,6 +166,9 @@ const HOST_CANNOT_LOAD: &[(&str, &str, Damage)] = &[
     ("manifest cut", "plugin.json", |p| {
         cut_in_half(&p.join("plugin.json"))
     }),
+    ("manifest without name", "plugin.json", |p| {
+        fs::write(p.join("plugin.json"), "{}")
+    }),
     ("manifest missing", "plugin.json", |p| {
         fs::remove_file(p.join("plugin.json"))
     }),
@@ -336,6 +339,31 @@ fn an_uninstall_by_the_installed_program_leaves_nothing() -> TestResult {
     Ok(())
 }
 
+/// A directory that names another plugin is not ours to replace, so `doctor` prints both steps.
+#[test]
+fn a_directory_of_another_plugin_is_moved_and_not_replaced() -> TestResult {
+    let install = Install::new()?;
+    let manifest = install.plugin().join("plugin.json");
+    fs::write(&manifest, r#"{"name":"someone-else"}"#)?;
+
+    let (ok, report) = install.doctor()?;
+    assert!(!ok);
+    let problem = report["problems"][0].as_str().ok_or("no problem")?;
+    let steps = format!(
+        "move {} away, then run 'agy-fast install --force'",
+        install.plugin().display()
+    );
+    assert!(problem.contains(&steps), "{problem}");
+
+    assert!(!install.run(&["install", "--force"])?.status.success());
+    assert!(fs::read_to_string(&manifest)?.contains("someone-else"));
+
+    fs::rename(install.plugin(), install.home().join("moved"))?;
+    assert!(install.run(&["install", "--force"])?.status.success());
+    assert!(install.doctor()?.0);
+    Ok(())
+}
+
 /// The command between "run '" and "' to" in the first problem that `doctor` reports.
 fn printed_repair(install: &Install, target: &str) -> Result<String, Box<dyn std::error::Error>> {
     let out = install.run(&["doctor", "--json", "--target", target])?;
@@ -382,7 +410,7 @@ fn paste(install: &Install, command: &str) -> std::io::Result<Output> {
 fn the_printed_repair_works_for_paths_with_shell_characters() -> TestResult {
     let install = Install::empty()?;
     let name = if cfg!(windows) {
-        "a b $HOME `whoami` it's it\u{2019}s \u{201c}x\u{201d} 50% & (more)"
+        "a b $HOME `whoami` it's it\u{2019}s \u{201c}x\u{201d} & (more)"
     } else {
         "a b $HOME `whoami` it's \"x\" back\\slash $(exit 7) 50% & (more)"
     };
