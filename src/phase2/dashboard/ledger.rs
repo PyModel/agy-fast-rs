@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -138,6 +139,15 @@ fn upsert_acc<'l, 'k>(
         list.len() - 1
     });
     &mut list[pos].1
+}
+
+#[inline(never)]
+fn sort_token_accums(list: &mut [(&str, TokenAccum)]) {
+    list.sort_by(|a, b| {
+        b.1.total_tokens()
+            .cmp(&a.1.total_tokens())
+            .then_with(|| a.0.cmp(b.0))
+    });
 }
 
 fn upsert_bucket<'a>(
@@ -376,6 +386,7 @@ struct ConservationInputs<'a> {
     savings: &'a TokenSavingsLedger,
 }
 
+#[inline(never)]
 fn push_check(checks: &mut Vec<String>, drift_count: &mut usize, name: &str, lhs: u64, rhs: u64) {
     if lhs == rhs {
         checks.push(format!("ok:{name}"));
@@ -400,6 +411,20 @@ fn empty_bucket(label: String, ts_ms: Option<i64>, granularity: &str) -> TimeBuc
         telemetry_errors: 0,
         telemetry_tokens_saved: 0,
         telemetry_round_trips_saved: 0,
+        by_surface: BTreeMap::new(),
+        by_tool_saved: BTreeMap::new(),
+    }
+}
+
+#[inline(never)]
+fn add_bucket_kv(map: &mut BTreeMap<String, u64>, key: &str, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(val) = map.get_mut(key) {
+        *val = val.saturating_add(delta);
+    } else {
+        map.insert(key.to_owned(), delta);
     }
 }
 
@@ -407,7 +432,7 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
     let totals = inp.totals;
     let telem = inp.telem;
     let mut drift_count = 0usize;
-    let mut checks = Vec::with_capacity(14);
+    let mut checks = Vec::with_capacity(16);
 
     let (mut m_tok, mut m_turns) = (0u64, 0u64);
     for m in inp.by_model {
@@ -429,12 +454,19 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
         row_tok = row_tok.saturating_add(s.total_tokens);
         row_turns = row_turns.saturating_add(s.llm_turns);
     }
-    let (mut ts_tok, mut ts_calls, mut ts_saved, mut ts_rt) = (0u64, 0u64, 0u64, 0u64);
+    let (mut ts_tok, mut ts_calls, mut ts_saved, mut ts_rt, mut ts_surf, mut ts_tool) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for b in inp.series {
         ts_tok = ts_tok.saturating_add(b.total_tokens);
         ts_calls = ts_calls.saturating_add(b.telemetry_calls);
         ts_saved = ts_saved.saturating_add(b.telemetry_tokens_saved);
         ts_rt = ts_rt.saturating_add(b.telemetry_round_trips_saved);
+        for &v in b.by_surface.values() {
+            ts_surf = ts_surf.saturating_add(v);
+        }
+        for &v in b.by_tool_saved.values() {
+            ts_tool = ts_tool.saturating_add(v);
+        }
     }
 
     let pairs = [
@@ -471,6 +503,8 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
             ts_rt,
             telem.round_trips_saved,
         ),
+        ("time_series.by_surface", ts_surf, totals.total_tokens),
+        ("time_series.by_tool_saved", ts_tool, telem.tokens_saved),
     ];
     for (name, lhs, rhs) in pairs {
         push_check(&mut checks, &mut drift_count, name, lhs, rhs);
@@ -586,7 +620,7 @@ pub fn build_dashboard_snapshot(
 
     let mut by_model_acc: Vec<(&str, TokenAccum)> = Vec::new();
     let mut by_surface_acc: Vec<(&str, TokenAccum)> = Vec::new();
-    let mut by_kind_acc: Vec<(&'static str, TokenAccum)> = Vec::new();
+    let mut by_kind_acc: Vec<(&str, TokenAccum)> = Vec::new();
     let mut session_rows: Vec<SessionLedgerRow> = Vec::with_capacity(filtered_sessions.len());
     let mut total_acc = TokenAccum::default();
     let mut min_ts: Option<i64> = None;
@@ -709,11 +743,12 @@ pub fn build_dashboard_snapshot(
             b.input_tokens = b.input_tokens.saturating_add(t.input_tokens);
             b.cache_read_tokens = b.cache_read_tokens.saturating_add(t.cache_read_tokens);
             b.output_tokens = b.output_tokens.saturating_add(t.output_tokens);
-            b.total_tokens = b
-                .total_tokens
-                .saturating_add(t.input_tokens)
+            let turn_tot = t
+                .input_tokens
                 .saturating_add(t.cache_read_tokens)
                 .saturating_add(t.output_tokens);
+            b.total_tokens = b.total_tokens.saturating_add(turn_tot);
+            add_bucket_kv(&mut b.by_surface, &s.surface, turn_tot);
             b.estimated_thinking_tokens = b
                 .estimated_thinking_tokens
                 .saturating_add(t.estimated_thinking_tokens);
@@ -731,13 +766,18 @@ pub fn build_dashboard_snapshot(
             b.telemetry_errors = b.telemetry_errors.saturating_add(1);
         }
         b.telemetry_tokens_saved = b.telemetry_tokens_saved.saturating_add(ev.tokens_saved);
+        add_bucket_kv(&mut b.by_tool_saved, &ev.tool, ev.tokens_saved);
         b.telemetry_round_trips_saved = b
             .telemetry_round_trips_saved
             .saturating_add(u64::from(ev.round_trips_saved));
     }
     let time_series: Vec<TimeBucketStats> = buckets.into_iter().map(|(_, v)| v).collect();
 
-    let mut by_model: Vec<ModelTokenStats> = by_model_acc
+    sort_token_accums(&mut by_model_acc);
+    sort_token_accums(&mut by_surface_acc);
+    sort_token_accums(&mut by_kind_acc);
+
+    let by_model: Vec<ModelTokenStats> = by_model_acc
         .into_iter()
         .map(|(model, acc)| ModelTokenStats {
             model: model.to_owned(),
@@ -752,13 +792,8 @@ pub fn build_dashboard_snapshot(
             agy_fast_calls: acc.agy_fast_calls,
         })
         .collect();
-    by_model.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| a.model.cmp(&b.model))
-    });
 
-    let mut by_surface: Vec<SurfaceTokenStats> = by_surface_acc
+    let by_surface: Vec<SurfaceTokenStats> = by_surface_acc
         .into_iter()
         .map(|(surface, acc)| SurfaceTokenStats {
             surface: surface.to_owned(),
@@ -774,13 +809,8 @@ pub fn build_dashboard_snapshot(
             agy_fast_logical_ops: acc.agy_fast_logical_ops,
         })
         .collect();
-    by_surface.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| a.surface.cmp(&b.surface))
-    });
 
-    let mut by_session_kind: Vec<SessionKindTokenStats> = by_kind_acc
+    let by_session_kind: Vec<SessionKindTokenStats> = by_kind_acc
         .into_iter()
         .map(|(kind, acc)| SessionKindTokenStats {
             kind: kind.to_owned(),
@@ -795,11 +825,6 @@ pub fn build_dashboard_snapshot(
             agy_fast_calls: acc.agy_fast_calls,
         })
         .collect();
-    by_session_kind.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| a.kind.cmp(&b.kind))
-    });
 
     let totals = TokenTotals {
         sessions: total_acc.sessions,

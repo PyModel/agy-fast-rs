@@ -278,55 +278,29 @@ fn wait_for_exit_signal() {
     });
 }
 
-/// Execute `agy-fast dashboard`.
-pub fn run_dashboard_cli(args: &[String]) -> u8 {
-    let parsed = match parse_cli_args(args) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("Error: {msg}");
-            return 1;
-        }
-    };
+fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
+    let parsed = parse_cli_args(args)?;
     if parsed.show_help {
         print_dashboard_help();
-        return 0;
+        return Ok(());
     }
-    let window = match resolve_window(&parsed) {
-        Ok(w) => w,
-        Err(msg) => {
-            eprintln!("Error: {msg}");
-            return 1;
-        }
-    };
+    let window = resolve_window(&parsed)?;
 
     if parsed.json_mode {
         let snapshot = build_sync_snapshot(window);
-        let text = match serialize_snapshot_compact(&snapshot) {
-            Ok(text) => text,
-            Err(err) => {
-                eprintln!("Error: {err}");
-                return 1;
-            }
-        };
+        let text = serialize_snapshot_compact(&snapshot)?;
         println!("{text}");
-        return 0;
+        return Ok(());
     }
 
     if let Some(export_path) = parsed.export_path {
         let snapshot = build_sync_snapshot(window);
-        return match write_offline_export_file(&export_path, &snapshot) {
-            Ok(bytes) => {
-                println!(
-                    "Exported self-contained dashboard ({bytes} B) to {}",
-                    export_path.display()
-                );
-                0
-            }
-            Err(err) => {
-                eprintln!("Error: {err}");
-                1
-            }
-        };
+        let bytes = write_offline_export_file(&export_path, &snapshot)?;
+        println!(
+            "Exported self-contained dashboard ({bytes} B) to {}",
+            export_path.display()
+        );
+        return Ok(());
     }
 
     let server_window =
@@ -341,18 +315,12 @@ pub fn run_dashboard_cli(args: &[String]) -> u8 {
             window
         };
 
-    let mut server = match DashboardServer::start(DashboardServerConfig {
+    let mut server = DashboardServer::start(DashboardServerConfig {
         port: parsed.port,
         initial_window: server_window,
         sources: DashboardDataSources::default(),
         poll_interval_ms: 50,
-    }) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("Error: {err}");
-            return 1;
-        }
-    };
+    })?;
 
     let url = server.url();
     println!("agy-fast dashboard listening on {url}");
@@ -365,5 +333,16 @@ pub fn run_dashboard_cli(args: &[String]) -> u8 {
     }
     wait_for_exit_signal();
     server.shutdown();
-    0
+    Ok(())
+}
+
+/// Execute `agy-fast dashboard`.
+pub fn run_dashboard_cli(args: &[String]) -> u8 {
+    match run_dashboard_inner(args) {
+        Ok(()) => 0,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            1
+        }
+    }
 }

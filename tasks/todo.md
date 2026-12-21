@@ -12,20 +12,20 @@ Baseline (`main` `6b8b51e`, macOS arm64):
 
 - [x] `D1` Single-pass transcript monoid (`src/phase2/benchmark/core/ledger.rs`), canonical `u64` token totals (`total_input_tokens`, `total_cache_read_tokens`, `total_estimated_thinking_tokens`), and `SlimGenericStep` zero-drift speedup.
 - [x] `D2` Unified dashboard ledger (`src/phase2/dashboard/{mod,ledger_types,corpus_cache,ledger}.rs`), two-channel savings (measured direct vs modeled turn-elimination), UTC time-series with explicit `undated` bucket, and incremental `TranscriptCorpusCache`.
-- [x] `D3` Embedded zero-CDN frontend (`src/phase2/dashboard/assets/{index.html,style.css,app.js}`, `36,026 B` total) matching the Gemini MCP Gateway design (`light-dark()` OS-following theme, floating rounded sidebar, sticky glass header, 4 pulse KPI cards, unified filter card, 2x2 inset stat tiles, separated two-channel savings cards, dashed-grid timeline SVG, interactive `.qbar` breakdown bars, semantic badges, keyboard-accessible sort buttons, zero `innerHTML` sinks, CLI window hydration, partial-read footer warnings, download invalidation during pending filter changes, and offline export hydration with filters disabled). Collapsible sidebar rail omitted to stay within the `<= 250 KiB` release binary cap.
+- [x] `D3` Embedded zero-CDN frontend (`src/phase2/dashboard/assets/{index.html,style.css,app.js}`, `43,352 B` total) combining the seamless rounded floating sidebar + rounded sticky top navbar shell (`16px` radius, `12px` uniform gutter, solid canvas backdrop behind all four corners), custom aligned dropdown menus with centered rotating chevrons (auto right-edge flip), and the obsidian Usage / Contributions (52-week heatmap) / 5-column Overview / rounded Token breakdown / Habits (12-month weekday chart) replica with `light-dark()` OS-following theme, separated two-channel savings cards, keyboard-accessible sort buttons, zero `innerHTML` sinks, CLI window hydration, partial-read footer warnings, download invalidation during pending filter changes, and offline export hydration with filters and custom dropdown triggers disabled.
 - [x] `D4` Zero-dependency loopback HTTP/1.1 + live SSE server (`src/phase2/dashboard/{http,server,export}.rs`) with `Host`/`Origin`/`Sec-Fetch-Site` validation, strict CSP, version-keyed pre-serialized snapshot cache, `< 200 ms` live telemetry updates (covered by the SSE latency test; transcript refreshes poll on a slower cadence), and atomic offline HTML export with `<script>` escaping.
 - [x] `D5` CLI front-door (`agy-fast dashboard`), `--json`, `--export`, `--port`, `--days`/`--since`/`--until`, `--no-open`, and doc updates (`docs/CLI_AND_CONFIG.md`, `AGENTS.md`).
-- [x] `D6` `proptest` conservation, `SlimGenericStep` differential equivalence, CLI/API cross-reconciliation, `< 200 ms` SSE latency, security/zero-URL, read-only, warm `< 20 ms` refresh, and offline export tests (`tests/dashboard_reconciliation_props.rs`, `tests/dashboard_invariants.rs`).
-- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+252,224 B` (`+246.31 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
+- [x] `D6` `proptest` conservation (`16` checks including per-bucket `by_surface` and `by_tool_saved` `BTreeMap` conservation), `SlimGenericStep` differential equivalence, CLI/API cross-reconciliation, `< 200 ms` SSE latency, security/zero-URL, read-only, warm `< 20 ms` refresh, and offline export tests (`tests/dashboard_reconciliation_props.rs`, `tests/dashboard_invariants.rs`).
+- [x] `D7` `0` new crates (`Cargo.toml`/`Cargo.lock` untouched), release binary delta `+251,696 B` (`+245.80 KiB <= 250.00 KiB`), cold scan `528.2 ms` (`< 1.0 s`), first-paint `12.1 ms` (`< 50 ms`), warm cached `/api/snapshot` `1.97 ms` median (`< 20 ms`), exact `0` drift on real local corpus.
 
 ## Verification
 
 | Check | Result | Evidence |
 | :--- | :--- | :--- |
 | New crates (`Cargo.toml` / `Cargo.lock`) | PASS | `git diff --stat Cargo.toml Cargo.lock` empty (`0` new crates) |
-| Release binary size delta | PASS | `9,170,976 B` -> `9,423,200 B` (`+252,224 B`, `+246.31 KiB` vs `<= 250.00 KiB` cap; `__TEXT` `532.00` pages) |
-| Embedded assets + JS syntax | PASS | `index.html` `8,578 B`, `style.css` `10,236 B`, `app.js` `17,212 B` (`36,026 B` total); `node --check: OK`; zero `http://`/`https://` literals; zero `innerHTML` sinks |
-| Chrome CDP visual & runtime check | PASS | Light (`1440×960`), dark (`1440×960`), and offline export (`file://`) verified on synthetic fixtures; `scrollWidth == innerWidth == 1440`, `.sg` display `grid`, `0` JS errors |
+| Release binary size delta | PASS | `9,170,976 B` -> `9,422,672 B` (`+251,696 B`, `+245.80 KiB` vs `<= 250.00 KiB` cap; `__TEXT` `8,716,288 B` / `532.00` pages, `__text` `6,512,556 B`) |
+| Embedded assets + JS syntax | PASS | `index.html` `8,754 B`, `style.css` `11,393 B`, `app.js` `23,205 B` (`43,352 B` total); `node --check: OK`; zero `http://`/`https://` literals; zero `innerHTML` sinks |
+| Chrome CDP visual & geometry check | PASS | Dark (`1440×960`), light (`1440×960`), offline export (`file://`), top/scrolled sidebar-topbar junction crops (`12px` gap, `16px` radius, zero corner bleed), and open `#fts`/`#wsel` dropdown crops (`6px` gap below trigger, `0px` left drift, `0px` vertical chevron offset, `10.36px` inset, `#wsel` flipped flush at `1428px`); `0` JS errors; `Conservation: 0 drift (16)` |
 | Cold `dashboard --days 7 --json` | PASS | `528.2 ms` wall (`telemetryMs=0.9`, `walkMs=103.5`, `parseMs=360.2`, `aggregateMs=18.5`, `totalMs=483.1`, `2,969` files) |
 | `benchmark analyze --local --days 7 --split-usage` | PASS | `664.7 ms` (baseline `3,456.5 ms`; `425.1 ms` best measured run) |
 | First-paint `/api/snapshot` | PASS | `12.1 ms` (`status=scanning`, `calls=515`) |
@@ -33,9 +33,9 @@ Baseline (`main` `6b8b51e`, macOS arm64):
 | Real-corpus reconciliation (`--days 7`) | PASS | `calls=515/515`, `saved=1946107/1946107`, `sessions=537/537`, `turns=87554/87554`, `conservation.ok=True`, `drift=0` |
 | Dashboard test suites (11/11) | PASS | `dashboard_invariants` (6/6), `dashboard_reconciliation_props` (5/5) |
 | `cargo fmt`, portability, source size, Python (24/24), Clippy, rustdoc | PASS | All exit `0`, zero warnings (`-D warnings`) |
-| `cargo test --locked --no-fail-fast` | PASS | 264/264 tests pass under default T3 Code env (including `wave0_utils_and_outliners` 7/7 with inherited `GEMINI_HOME`) |
-| `cargo +1.88.0 check --locked` | PASS | `3.84s` (incremental in `target/msrv-1.88`) |
-| `./evals/run_evals.sh` | PASS | 3/3 pillars (`9.40s`); `agy` CLI not on `PATH` |
+| `cargo test --locked --no-fail-fast` | PASS | 264/264 tests pass (`0` failed) under default T3 Code env |
+| `cargo +1.88.0 check --locked` | PASS | `3.87s` (incremental in `target/msrv-1.88`) |
+| `./evals/run_evals.sh` | PASS | 3/3 pillars (`9.40s` on `182a97b`); `agy` CLI not on `PATH` |
 | Windows cross-target Clippy (`zig` / `mingw`) | NOT_RUN | Neither `zig` nor `x86_64-w64-mingw32-gcc` installed |
 | `cargo-deny` | NOT_RUN | `cargo-deny` not installed |
 

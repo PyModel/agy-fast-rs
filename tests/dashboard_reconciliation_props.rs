@@ -241,6 +241,20 @@ fn assert_snapshot_conservation(snap: &DashboardSnapshot) -> Result<(), TestCase
         snap.savings.measured_direct.tokens_saved,
         snap.telemetry.summary.tokens_saved
     );
+    for b in &snap.time_series {
+        prop_assert_eq!(
+            b.by_surface
+                .values()
+                .fold(0u64, |a, &v| a.saturating_add(v)),
+            b.total_tokens
+        );
+        prop_assert_eq!(
+            b.by_tool_saved
+                .values()
+                .fold(0u64, |a, &v| a.saturating_add(v)),
+            b.telemetry_tokens_saved
+        );
+    }
     Ok(())
 }
 

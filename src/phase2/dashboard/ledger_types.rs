@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::phase2::benchmark::suggest::TuningRecommendation;
@@ -292,6 +294,10 @@ pub struct TimeBucketStats {
     pub telemetry_errors: u64,
     pub telemetry_tokens_saved: u64,
     pub telemetry_round_trips_saved: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_surface: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_tool_saved: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
