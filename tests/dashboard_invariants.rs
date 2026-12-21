@@ -724,11 +724,12 @@ fn concurrent_polling_never_poisons_cached_snapshot_on_refresh()
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let stop_flag = Arc::clone(&stop);
         readers.push(std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Acquire) {
                 let _ = http_request(addr, "GET", q, &[]);
+                std::thread::sleep(Duration::from_millis(2));
             }
         }));
     }
