@@ -19,11 +19,12 @@ use super::ledger_types::ScanProgress;
 
 const PARSE_BATCH_SIZE: usize = 256;
 
-/// A file modified this close to a scan may have been read while a writer was
-/// still filling it, yet carry the length and mtime of the finished write
-/// (observed on Windows). Such a read is cached but parsed again on the next
-/// refresh, until the file has been quiet this long. 2 s also covers the
-/// coarsest common mtime granularity (FAT).
+/// A file read less than this long after its mtime may have been read while a
+/// writer was still filling it, yet carry the length and mtime of the finished
+/// write (observed on Windows). Such a read is cached but parsed again on the
+/// next refresh, until a read happens this long after the mtime. An mtime later
+/// than the read is never trusted. 2 s also covers the coarsest common mtime
+/// granularity (FAT).
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +44,7 @@ struct CachedTranscriptEntry {
     mtime_ns: u128,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-    /// False when the file changed within `RACY_WINDOW` of the scan that read it.
+    /// True only when the file was read at least `RACY_WINDOW` after its mtime.
     settled: bool,
     outcome: CachedOutcome,
 }
@@ -61,7 +62,7 @@ pub struct CorpusRefreshResult {
 
 /// Stateful mtime + size cache avoiding re-parsing unchanged Antigravity transcripts.
 ///
-/// Files modified within `RACY_WINDOW` of a scan are parsed again on the next refresh.
+/// Files read less than `RACY_WINDOW` after their mtime are parsed again on the next refresh.
 /// Transient read failures (`Skipped`) are never cached so subsequent refreshes retry them.
 #[derive(Debug, Default)]
 pub struct TranscriptCorpusCache {
@@ -82,6 +83,18 @@ impl TranscriptCorpusCache {
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
     ) -> CorpusRefreshResult {
+        self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns)
+    }
+
+    /// `now_ns` reads the wall clock (nanoseconds since the Unix epoch) just
+    /// before each file is parsed; tests pass a fixed clock.
+    fn refresh_corpus_with_clock(
+        &mut self,
+        roots: &[PathBuf],
+        window: DashboardTimeWindow,
+        progress_cb: Option<&dyn Fn(ScanProgress)>,
+        now_ns: &(dyn Fn() -> u128 + Sync),
+    ) -> CorpusRefreshResult {
         let walk_start = Instant::now();
         let root_strs: Vec<String> = roots
             .iter()
@@ -96,9 +109,6 @@ impl TranscriptCorpusCache {
         let walk_ms = duration_ms(walk_start);
 
         let total_files = files.len();
-        let scan_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
         let mut to_parse: Vec<(PathBuf, String, u64, u128)> = Vec::new();
         let mut files_cached = 0usize;
 
@@ -180,6 +190,7 @@ impl TranscriptCorpusCache {
                             let Some((path, file_str, file_len, mtime_ns)) = chunk.get(i) else {
                                 break;
                             };
+                            let read_ns = now_ns();
                             let slot_val = match load_single_analyzed_file(
                                 file_str,
                                 window.since_ms,
@@ -201,8 +212,9 @@ impl TranscriptCorpusCache {
                                         CachedTranscriptEntry {
                                             file_len: *file_len,
                                             mtime_ns: *mtime_ns,
-                                            settled: scan_ns.abs_diff(*mtime_ns)
-                                                >= RACY_WINDOW.as_nanos(),
+                                            settled: read_ns
+                                                .checked_sub(*mtime_ns)
+                                                .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
                                             since_ms: window.since_ms,
                                             until_ms: window.until_ms,
                                             outcome,
@@ -299,6 +311,12 @@ impl TranscriptCorpusCache {
     }
 }
 
+fn system_now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
 fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
     (raw * 10.0).round() / 10.0
@@ -307,9 +325,13 @@ fn duration_ms(start: Instant) -> f64 {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::time::{Duration, SystemTime};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::{DashboardTimeWindow, TranscriptCorpusCache};
+    use super::{CorpusRefreshResult, DashboardTimeWindow, RACY_WINDOW, TranscriptCorpusCache};
+
+    /// Fixed file mtime; every scan below states its own clock relative to it.
+    const MTIME_SECS: u64 = 1_700_000_000;
 
     fn planner_line(input_tokens: u64) -> String {
         format!(
@@ -319,13 +341,36 @@ mod tests {
         )
     }
 
-    fn write_with_mtime(
-        path: &std::path::Path,
-        body: &str,
-        mtime: SystemTime,
-    ) -> std::io::Result<()> {
+    fn write_at_fixed_mtime(path: &Path, body: &str) -> std::io::Result<()> {
         fs::write(path, body)?;
-        File::options().write(true).open(path)?.set_modified(mtime)
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(MTIME_SECS))
+    }
+
+    /// Scan with the clock at the fixed mtime plus `offset_ns` (negative: mtime in the future).
+    fn refresh_at(
+        cache: &mut TranscriptCorpusCache,
+        roots: &[PathBuf],
+        offset_ns: i128,
+    ) -> CorpusRefreshResult {
+        let mtime_ns = i128::from(MTIME_SECS) * 1_000_000_000;
+        let now_ns = u128::try_from(mtime_ns + offset_ns).unwrap_or(0);
+        cache.refresh_corpus_with_clock(roots, DashboardTimeWindow::default(), None, &|| now_ns)
+    }
+
+    fn one_transcript() -> std::io::Result<(tempfile::TempDir, PathBuf, Vec<PathBuf>)> {
+        let dir = tempfile::tempdir()?;
+        let sdir = dir.path().join("sess-a");
+        fs::create_dir_all(&sdir)?;
+        let path = sdir.join("transcript.jsonl");
+        let roots = vec![dir.path().to_path_buf()];
+        Ok((dir, path, roots))
+    }
+
+    fn racy_window_ns() -> i128 {
+        i128::try_from(RACY_WINDOW.as_nanos()).unwrap_or(i128::MAX)
     }
 
     /// A refresh can read a file while a writer is still filling it, yet see
@@ -334,23 +379,18 @@ mod tests {
     /// again even though its length and mtime have not changed since.
     #[test]
     fn recently_modified_file_is_parsed_again_with_unchanged_metadata() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let sdir = dir.path().join("sess-a");
-        fs::create_dir_all(&sdir)?;
-        let path = sdir.join("transcript.jsonl");
-        let roots = vec![dir.path().to_path_buf()];
-        let window = DashboardTimeWindow::default();
-        let mtime = SystemTime::now();
-
-        write_with_mtime(&path, &planner_line(100), mtime)?;
+        let (_dir, path, roots) = one_transcript()?;
         let mut cache = TranscriptCorpusCache::new();
-        let first = cache.refresh_corpus(&roots, window, None);
+        let just_written = racy_window_ns() - 1;
+
+        write_at_fixed_mtime(&path, &planner_line(100))?;
+        let first = refresh_at(&mut cache, &roots, just_written);
         assert_eq!(first.sessions.len(), 1);
 
         // Same length, same mtime, different content: what a torn read leaves.
-        write_with_mtime(&path, &planner_line(200), mtime)?;
-        let second = cache.refresh_corpus(&roots, window, None);
-        let expected = TranscriptCorpusCache::new().refresh_corpus(&roots, window, None);
+        write_at_fixed_mtime(&path, &planner_line(200))?;
+        let second = refresh_at(&mut cache, &roots, just_written);
+        let expected = refresh_at(&mut TranscriptCorpusCache::new(), &roots, just_written);
         assert_eq!(second.progress.files_parsed, 1);
         assert_eq!(second.sessions, expected.sessions);
         assert_ne!(second.sessions, first.sessions);
@@ -358,38 +398,72 @@ mod tests {
         Ok(())
     }
 
-    /// A file whose mtime is well in the past is trusted on length and mtime
-    /// alone, and parsing a file again without a different result is not a change.
+    /// An mtime later than the scan clock (a write during a slow scan, or clock
+    /// skew) is never proof that the file has been quiet.
+    #[test]
+    fn mtime_later_than_the_scan_clock_is_not_trusted() -> std::io::Result<()> {
+        let (_dir, path, roots) = one_transcript()?;
+        let mut cache = TranscriptCorpusCache::new();
+        let far_future = -10 * racy_window_ns();
+
+        write_at_fixed_mtime(&path, &planner_line(100))?;
+        let first = refresh_at(&mut cache, &roots, far_future);
+        write_at_fixed_mtime(&path, &planner_line(200))?;
+        let second = refresh_at(&mut cache, &roots, far_future);
+        assert_eq!(second.progress.files_parsed, 1);
+        assert_ne!(second.sessions, first.sessions);
+        Ok(())
+    }
+
+    /// A file read at least `RACY_WINDOW` after its mtime is trusted on length
+    /// and mtime alone, and parsing a file again without a different result is
+    /// not a change.
     #[test]
     fn settled_file_is_cached_and_reparse_without_new_content_is_not_a_change()
     -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let sdir = dir.path().join("sess-a");
-        fs::create_dir_all(&sdir)?;
-        let path = sdir.join("transcript.jsonl");
-        let roots = vec![dir.path().to_path_buf()];
-        let window = DashboardTimeWindow::default();
+        let (_dir, path, roots) = one_transcript()?;
         let mut cache = TranscriptCorpusCache::new();
+        let just_written = racy_window_ns() - 1;
 
-        write_with_mtime(&path, &planner_line(100), SystemTime::now())?;
-        let first = cache.refresh_corpus(&roots, window, None);
+        write_at_fixed_mtime(&path, &planner_line(100))?;
+        let first = refresh_at(&mut cache, &roots, just_written);
         assert!(first.changed);
-        let again = cache.refresh_corpus(&roots, window, None);
+        let again = refresh_at(&mut cache, &roots, just_written);
         assert_eq!(again.progress.files_parsed, 1);
         assert!(!again.changed);
 
-        let old = SystemTime::now()
-            .checked_sub(Duration::from_secs(3600))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        File::options().write(true).open(&path)?.set_modified(old)?;
-        let settled = cache.refresh_corpus(&roots, window, None);
+        let settled = refresh_at(&mut cache, &roots, racy_window_ns());
         assert_eq!(settled.progress.files_parsed, 1);
         assert!(!settled.changed);
-        let cached = cache.refresh_corpus(&roots, window, None);
+        let cached = refresh_at(&mut cache, &roots, racy_window_ns());
         assert_eq!(cached.progress.files_parsed, 0);
         assert_eq!(cached.progress.files_cached, 1);
         assert!(!cached.changed);
         assert_eq!(cached.sessions, first.sessions);
+        Ok(())
+    }
+
+    #[test]
+    fn public_refresh_uses_the_system_clock() -> std::io::Result<()> {
+        let (_dir, path, roots) = one_transcript()?;
+        write_at_fixed_mtime(&path, &planner_line(100))?;
+        let mut cache = TranscriptCorpusCache::new();
+        let window = DashboardTimeWindow::default();
+        assert!(SystemTime::now() > UNIX_EPOCH + Duration::from_secs(MTIME_SECS + 2));
+        assert_eq!(
+            cache
+                .refresh_corpus(&roots, window, None)
+                .progress
+                .files_parsed,
+            1
+        );
+        assert_eq!(
+            cache
+                .refresh_corpus(&roots, window, None)
+                .progress
+                .files_cached,
+            1
+        );
         Ok(())
     }
 }

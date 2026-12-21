@@ -36,7 +36,7 @@ This file is the single record for the branches off `main` `92df54e`:
 - `D3`: the server ends every connection with a lingering close (`shutdown(Write)`, then a drain bounded at 500 ms and 256 KiB), so Windows does not send RST over a response the client has not read. The 503 path uses a nonblocking variant so the accept loop never waits.
 - `D2`: an `HttpSlot` guard owns the `active_http` count and releases it on drop, also when the thread fails to start.
 - The temporary Windows loop workflow and the server diagnostics were removed before review. The `http_request` test helper keeps its stage, sequence and elapsed-time context.
-- `D4` follows git's racily-clean rule: an entry read within 2 s of the file's mtime is not trusted, so the next refresh parses it again. A file being written changes length anyway, so the extra cost is one parse per refresh for 2 s after the last write. A parse with an unchanged result is not a change, so no extra version bump or SSE push.
+- `D4` follows git's racily-clean rule: an entry read less than 2 s after the file's mtime, or with an mtime later than the read, is not trusted, so the next refresh parses it again. A file being written changes length anyway, so the extra cost is one parse per refresh for 2 s after the last write. A parse with an unchanged result is not a change, so no extra version bump or SSE push.
 - Infrastructure retries already exist and stay: `CARGO_NET_RETRY=5`, the MSRV toolchain install loop, `retry_with_timeout` for cargo-deny, `ci-retry.yml` for runner starvation.
 
 ## Evidence
