@@ -1,4 +1,5 @@
 use super::*;
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 
 #[test]
 fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
@@ -431,7 +432,7 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
                 &pack_dir.to_string_lossy(),
                 "agy-fast-mcp",
             ])
-            .status()?;
+            .status_busy_retry()?;
         assert!(tar_st.success(), "tar failed");
 
         let archive_bytes = fs::read(&archive_path)?;
@@ -567,7 +568,7 @@ fn run_installed_hook(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = hook_child.stdin.take() {
         stdin.write_all(payload.to_string().as_bytes())?;
     }

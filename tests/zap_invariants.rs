@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -537,7 +538,7 @@ async fn r9_snapshot_extreme_budgets_and_empty_static_header() -> TestRes {
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(tmp.path())
-        .status()?;
+        .status_busy_retry()?;
     assert!(status.success());
 
     for budget in [0usize, 64, 512, 1500, usize::MAX / 2, usize::MAX] {
@@ -803,7 +804,7 @@ fn s1_updater_lock_releases_under_concurrent_child_spawn() -> Result<(), Box<dyn
             std::process::Command::new("/bin/sh")
                 .args(["-c", ":"])
                 .current_dir(&cwd)
-                .status()
+                .status_busy_retry()
                 .is_ok_and(|s| s.success())
         })
     });

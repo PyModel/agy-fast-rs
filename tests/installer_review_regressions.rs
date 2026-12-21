@@ -1,6 +1,7 @@
 //! Targeted offline regression tests for PR #6 review findings across
 //! `shims`, `bundle`, `rules`, `doctor`, `agy_cli`, `mcp_config`, `install`, and `scripts/install.sh`.
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -343,7 +344,7 @@ fn uninstall_cleans_owned_shims_even_when_plugin_dir_is_already_absent() -> Test
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env_remove("AGY_FAST_INVOKED_AS")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         out.status.success(),
         "uninstall failed: {}",
@@ -364,7 +365,7 @@ fn install_sh_from_source_dry_run_skips_cargo_build() -> TestResult {
             "--dry-run",
         ])
         .current_dir(repo)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         out.status.success(),
         "install.sh --from-source --dry-run failed: {}",
@@ -406,7 +407,7 @@ fn install_sh_detects_rosetta_apple_silicon() -> TestResult {
         ])
         .env("PATH", path_env)
         .current_dir(repo)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         out.status.success(),
         "install.sh --dry-run failed under Rosetta mock: {}",
@@ -462,7 +463,7 @@ fn install_sh_404_diagnostics_and_releases_api_fallback_with_embedded_bundle() -
             &tmp.path().join("stage").to_string_lossy(),
             &format!("agy-fast-rs-{triple}"),
         ])
-        .status()?;
+        .status_busy_retry()?;
     assert!(tar_status.success(), "failed to pack test archive");
 
     let archive_bytes = fs::read(&archive_path)?;
@@ -531,7 +532,7 @@ esac
         .env("MOCK_MODE", "empty")
         .env("MOCK_ARCHIVE_NAME", &archive_name)
         .env("MOCK_CHECKSUM_NAME", &checksum_name)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         !empty_out.status.success(),
         "expected failure when no release exists"
@@ -576,7 +577,7 @@ esac
         .env("MOCK_CHECKSUM_NAME", &checksum_name)
         .env("MOCK_ARCHIVE_PATH", &archive_path)
         .env("MOCK_CHECKSUM_PATH", &checksum_path)
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         fallback_out.status.success(),
         "expected fallback install to succeed:\nstdout={}\nstderr={}",
@@ -609,7 +610,7 @@ fn mcp_server_cli_supports_version_flag() -> TestResult {
         parse_mcp_server_cli_args(&["-V".to_string()], None),
         Ok(ParsedServerCliArgs::Version)
     );
-    let out = Command::new(BIN).arg("--version").output()?;
+    let out = Command::new(BIN).arg("--version").output_busy_retry()?;
     assert!(
         out.status.success(),
         "agy-fast-mcp --version failed: {}",
@@ -707,7 +708,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_with_ext)
         .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
-        .output()?;
+        .output_busy_retry()?;
     assert!(
         inst.status.success(),
         "install failed: stdout={} stderr={}",
@@ -772,7 +773,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = mcp_child.stdin.take() {
         writeln!(
             stdin,
@@ -819,7 +820,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_busy_retry()?;
     if let Some(mut stdin) = hook_child.stdin.take() {
         stdin.write_all(
             json!({"cwd": workspace.to_string_lossy()})
@@ -846,7 +847,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_with_ext)
-        .output()?;
+        .output_busy_retry()?;
     assert!(doc.status.success());
     let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
     assert_eq!(doc_json["agyPluginSource"], "antigravity");
@@ -877,7 +878,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &foreign_path)
-        .output()?;
+        .output_busy_retry()?;
     let doc_foreign_json: Value = serde_json::from_slice(&doc_foreign.stdout)?;
     let foreign_shims = doc_foreign_json["binShims"].as_array().ok_or("binShims")?;
     assert!(
@@ -892,7 +893,7 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
         .env("HOME", &home)
         .env("GEMINI_HOME", &gemini)
         .env("PATH", &path_with_ext)
-        .output()?;
+        .output_busy_retry()?;
     assert!(uninst.status.success());
     assert!(!plugin_dir.exists());
 

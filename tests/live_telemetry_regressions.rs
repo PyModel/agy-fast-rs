@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,7 +63,7 @@ fn agy(home: &Path) -> Command {
 }
 
 fn run_json(cmd: &mut Command) -> Result<Value, Box<dyn std::error::Error>> {
-    let out = cmd.output()?;
+    let out = cmd.output_busy_retry()?;
     serde_json::from_slice(&out.stdout).map_err(|e| {
         format!(
             "invalid JSON ({e}): stdout={} stderr={}",
@@ -190,7 +191,7 @@ mod doctor_versions {
         assert_eq!(rep["versions"]["cli"], json!(CLI_VERSION));
         assert_eq!(rep["versions"]["status"], json!("stale-binary"));
 
-        let text = agy(&home).arg("doctor").output()?;
+        let text = agy(&home).arg("doctor").output_busy_retry()?;
         let text = String::from_utf8_lossy(&text.stdout).into_owned();
         assert!(
             text.contains("rust v0.0.1") && text.contains("install --force"),
@@ -295,9 +296,12 @@ mod doctor_versions {
             "{rep}"
         );
         let pid = fs::read_to_string(&pid_file)?.trim().to_owned();
-        let alive = Command::new("kill").args(["-0", &pid]).status()?.success();
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .status_busy_retry()?
+            .success();
         if alive {
-            let _ = Command::new("kill").args(["-9", &pid]).status();
+            let _ = Command::new("kill").args(["-9", &pid]).status_busy_retry();
         }
         assert!(!alive, "the probe left process {pid} running");
         Ok(())
@@ -331,11 +335,17 @@ fn d2_telemetry_summary_and_doctor_cover_every_gemini_home() -> TestResult {
     fs::create_dir_all(acp.join("config"))?;
 
     let outline = ["--cli", "outline", "demo.rs"];
-    assert!(agy(&home).args(outline).output()?.status.success());
+    assert!(
+        agy(&home)
+            .args(outline)
+            .output_busy_retry()?
+            .status
+            .success()
+    );
     for _ in 0..2 {
         let mut cmd = agy(&home);
         cmd.env("GEMINI_HOME", &acp).args(outline);
-        assert!(cmd.output()?.status.success());
+        assert!(cmd.output_busy_retry()?.status.success());
     }
 
     let rep = run_json(agy(&home).args(["telemetry", "summary", "--json"]))?;
@@ -456,7 +466,7 @@ fn seed_corrupted_home(home: &Path, with_acp: bool) -> Result<PathBuf, Box<dyn s
     for _ in 0..2 {
         let out = agy(home)
             .args(["--cli", "batch_search", "--json", r#"{"queries":[true]}"#])
-            .output()?;
+            .output_busy_retry()?;
         assert!(!out.status.success());
     }
     let transcript = home.join("transcript.jsonl");
@@ -707,7 +717,7 @@ fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult 
         let out = agy(&home)
             .env("AGY_FAST_SPILL_DIR", home.join("spills"))
             .args(["--cli", "run_checks", "--json", &args])
-            .output()?;
+            .output_busy_retry()?;
         Ok(String::from_utf8(out.stdout)?)
     };
 
@@ -822,7 +832,7 @@ fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
         let out = agy(&home)
             .env("AGY_FAST_SPILL_DIR", home.join("spills"))
             .args(["--cli", "run_checks", "--json", &args])
-            .output()?;
+            .output_busy_retry()?;
         let text = String::from_utf8(out.stdout)?;
         assert_eq!(text.contains("FAIL"), !expect_pass, "{text}");
         for secret in [token.as_str(), key.as_str(), "hunter2hunter2"] {
