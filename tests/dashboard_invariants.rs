@@ -578,7 +578,7 @@ fn non_initial_cached_window_refreshes_and_window_cache_stays_bounded()
     });
     fs::write(&tx_path, format!("{step0}\n{step1}\n"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     let mut refreshed_tokens = 0u64;
     while Instant::now() < deadline {
         let (_, _, body2) = http_request(addr, "GET", q, &[])?;

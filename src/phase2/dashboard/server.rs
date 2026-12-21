@@ -36,8 +36,8 @@ const MAX_SSE_CONNS: usize = 16;
 const MAX_CACHED_WINDOWS: usize = 4;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const DEFAULT_POLL_MS: u64 = 50;
-const TRANSCRIPT_POLL_EVERY_TICKS: u64 = 40;
-const REDISCOVER_EVERY_TICKS: u64 = 20;
+const TRANSCRIPT_POLL_EVERY_TICKS: u32 = 40;
+const REDISCOVER_EVERY_TICKS: u32 = 20;
 
 /// Configuration for [`DashboardServer`].
 #[derive(Debug, Clone)]
@@ -708,18 +708,21 @@ fn run_watcher_loop(
     mut last_fp: TelemetryFingerprint,
 ) {
     let mut sources = state.active_telemetry_sources();
-    let mut tick = 0u64;
+    let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
+    let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
+    let mut last_rediscover = Instant::now();
+    let mut last_transcript = Instant::now();
 
     while !state.shutdown.load(Ordering::Acquire) {
         thread::sleep(interval);
         if state.shutdown.load(Ordering::Acquire) {
             break;
         }
-        tick = tick.saturating_add(1);
-        if tick.is_multiple_of(REDISCOVER_EVERY_TICKS)
-            && state.sources_cfg.telemetry_sources.is_none()
-        {
-            sources = state.active_telemetry_sources();
+        if last_rediscover.elapsed() >= rediscover_every {
+            last_rediscover = Instant::now();
+            if state.sources_cfg.telemetry_sources.is_none() {
+                sources = state.active_telemetry_sources();
+            }
         }
         let fp = compute_telemetry_fingerprint(&sources);
         if fp != last_fp {
@@ -735,38 +738,40 @@ fn run_watcher_loop(
             state.bump_notify();
         }
 
-        if tick.is_multiple_of(TRANSCRIPT_POLL_EVERY_TICKS)
+        if last_transcript.elapsed() >= transcript_every
             && state.transcript_ready.load(Ordering::Acquire)
-            && let Ok(mut caches) = state.corpus_caches.lock()
         {
-            let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
-            let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
-            let mut init_progress: Option<ScanProgress> = None;
-            for (key, entry) in caches.iter_mut() {
-                let result =
-                    entry
-                        .cache
-                        .refresh_corpus(&state.transcript_roots, entry.window, None);
-                if result.changed {
-                    if *key == init_key {
-                        init_progress = Some(result.progress.clone());
-                    }
-                    updates.push((*key, snap_from_refresh(result)));
-                }
-            }
-            if !updates.is_empty() {
-                if let Ok(mut list) = state.windows.write() {
-                    for (key, snap) in updates {
-                        upsert_window(&mut list, key, snap);
+            last_transcript = Instant::now();
+            if let Ok(mut caches) = state.corpus_caches.lock() {
+                let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
+                let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
+                let mut init_progress: Option<ScanProgress> = None;
+                for (key, entry) in caches.iter_mut() {
+                    let result =
+                        entry
+                            .cache
+                            .refresh_corpus(&state.transcript_roots, entry.window, None);
+                    if result.changed {
+                        if *key == init_key {
+                            init_progress = Some(result.progress.clone());
+                        }
+                        updates.push((*key, snap_from_refresh(result)));
                     }
                 }
-                if let Some(prog) = init_progress
-                    && let Ok(mut g) = state.scan_progress.write()
-                {
-                    *g = prog;
+                if !updates.is_empty() {
+                    if let Ok(mut list) = state.windows.write() {
+                        for (key, snap) in updates {
+                            upsert_window(&mut list, key, snap);
+                        }
+                    }
+                    if let Some(prog) = init_progress
+                        && let Ok(mut g) = state.scan_progress.write()
+                    {
+                        *g = prog;
+                    }
+                    state.transcript_version.fetch_add(1, Ordering::AcqRel);
+                    state.bump_notify();
                 }
-                state.transcript_version.fetch_add(1, Ordering::AcqRel);
-                state.bump_notify();
             }
         }
     }
