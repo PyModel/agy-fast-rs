@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(unix)]
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -213,7 +215,7 @@ impl Server {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .spawn_busy_retry()?;
         let replies = std::io::BufReader::new(process.stdout.take().ok_or("no stdout")?);
         let mut server = Self {
             process,

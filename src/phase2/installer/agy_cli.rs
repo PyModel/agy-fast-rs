@@ -17,6 +17,7 @@ use super::{
     extract_semver_from_label, is_dir_safe, is_executable_file, lstat_safe, native_binary_path,
     to_compare_path,
 };
+use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::resolve_path;
 
 const AGY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,7 +148,7 @@ fn capture(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd
-        .spawn()
+        .spawn_busy_retry()
         .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
     let spawn_rd = |mut p: Box<dyn Read + Send>| {
         let (tx, rx) = mpsc::channel();

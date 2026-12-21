@@ -4,6 +4,7 @@
 //! - G3: `doctor` read-only local Antigravity storage health (`conversations/` + `brain/`)
 //! - G4: `doctor` host context hygiene (`24,000 B` workspace/global rules + disabled-plugin MCP schema residue)
 
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,7 +103,7 @@ fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str)
         );
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &cmd_str])
-            .status();
+            .status_busy_retry();
         assert!(
             status.is_ok_and(|s| s.success()),
             "Compress-Archive failed to build test zip"
@@ -117,7 +118,7 @@ fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str)
                 &parent.to_string_lossy(),
                 "agy-fast-rs-pkg",
             ])
-            .status();
+            .status_busy_retry();
         assert!(
             status.is_ok_and(|s| s.success()),
             "tar failed to build test tar.gz"
@@ -650,7 +651,7 @@ fn windows_cmd_shim_executes_and_reports_missing_target() {
 
     let ver_out = Command::new("cmd.exe")
         .args(["/d", "/c", &ok_shim.to_string_lossy(), "--version"])
-        .output();
+        .output_busy_retry();
     assert!(ver_out.is_ok());
     if let Ok(out) = ver_out {
         assert!(
@@ -671,7 +672,7 @@ fn windows_cmd_shim_executes_and_reports_missing_target() {
     assert!(fs::write(&bad_shim, bad_rendered).is_ok());
     let missing_out = Command::new("cmd.exe")
         .args(["/d", "/c", &bad_shim.to_string_lossy()])
-        .output();
+        .output_busy_retry();
     assert!(missing_out.is_ok());
     if let Ok(out) = missing_out {
         assert!(!out.status.success());
