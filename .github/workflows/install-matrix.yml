@@ -106,7 +106,8 @@ jobs:
   report:
     name: Install Matrix Report
     needs: lifecycle
-    if: always()
+    # A run that a newer push cancels has no results to report.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

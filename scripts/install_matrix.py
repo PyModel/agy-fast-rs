@@ -334,15 +334,39 @@ class Matrix:
         need(report["ok"], "doctor is not ok after the version change")
         need(report["spillCache"]["enabled"] is False, "the version change lost a saved preference")
         home.run([home.plugin / "bin" / EXE, "uninstall"])
+        if WINDOWS and second != "candidate":
+            # Releases up to v0.8.2 leave their own copy behind on Windows. The candidate must remove it.
+            put("candidate")
+            home.run([home.plugin / "bin" / EXE, "uninstall"])
         self.no_leftovers(home, before)
 
-    def published_update(self, home: Home, shell: str, old: str) -> None:
-        self.script(home, shell, "--version", old)
-        done = home.run([home.plugin / "bin" / EXE, "update", "--prompt"], stdin="y\n", check=False, timeout=600)
+    @staticmethod
+    def update(home: Home, *flags: str, stdin: str | None = None) -> tuple[int, str]:
+        done = home.run([home.plugin / "bin" / EXE, "update", *flags], stdin=stdin, check=False, timeout=600)
         said = done.stdout + done.stderr
         if "HTTP 403" in said or "HTTP 429" in said:
             raise NotRun("the GitHub API rate limit of this address is used up")
-        need(done.returncode == 0, f"update exit {done.returncode}: {said[-1500:]}")
+        return done.returncode, said
+
+    def update_when_current(self, home: Home) -> None:
+        """With nothing to download, `update` still says whether the installation works."""
+        home.run([self.binary, "install"])
+        code, said = self.update(home, "--check")
+        if "already up to date" not in said:
+            raise NotRun("a newer release than this source is published")
+        need(code == 0, f"update --check exit {code}: {said[-900:]}")
+        code, said = self.update(home)
+        need(code == 0, f"update of a healthy installation exit {code}: {said[-900:]}")
+        (home.plugin / "hooks.json").unlink()
+        code, said = self.update(home)
+        need(code != 0 and "agy-fast install --force" in said, f"update of a damaged installation exit {code}: {said[-900:]}")
+        home.run([self.binary, "install", "--force"])
+        host_view(home)
+
+    def published_update(self, home: Home, shell: str, old: str) -> None:
+        self.script(home, shell, "--version", old)
+        code, said = self.update(home, "--prompt", stdin="y\n")
+        need(code == 0, f"update exit {code}: {said[-1500:]}")
         version = read_json(home.plugin / "plugin.json")["version"]
         need(f"v{version}" != old, f"update stayed on {version}")
         host_view(home)
@@ -397,6 +421,7 @@ class Matrix:
         yield "options/readonly-compact-lazy", "home", lambda h: self.lifecycle(
             h, lambda: self.script(h, self.shells[0], *arch, "--profile", "readonly", "--rules-profile", "compact", "--tool-loading", "lazy"),
             tools=READONLY_TOOLS, prefs={"toolProfile": "readonly", "rulesProfile": "compact", "toolLoading": "lazy"})
+        yield "update/when-current", "home", self.update_when_current
         if not WINDOWS:
             yield "home/dotfiles-symlink", "home", self.dotfiles
         for shell in self.shells:
