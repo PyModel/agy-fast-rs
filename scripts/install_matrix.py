@@ -300,7 +300,8 @@ class Matrix:
         self.no_leftovers(home, before)
 
     def no_leftovers(self, home: Home, before: dict[str, str]) -> None:
-        after = {k: v for k, v in tree(home.dir).items() if "cache/agy-fast/" not in k}  # saved preferences stay by design
+        # Saved preferences stay by design, and PowerShell keeps its own start-up cache.
+        after = {k: v for k, v in tree(home.dir).items() if "cache/agy-fast/" not in k and "AppData/Local/Microsoft/" not in k}
         changed = sorted(k for k in before if after.get(k) != before[k])
         extra = sorted(k for k in after if k not in before)
         need(not changed, f"uninstall changed files of the user: {changed}")
