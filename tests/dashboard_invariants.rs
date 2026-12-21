@@ -10,7 +10,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -74,14 +74,38 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
     }
 }
 
+static HTTP_REQUEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Sends one `Connection: close` request and returns `(status line, head, body)`.
+///
+/// Errors name the failing stage (connect, write or read), the per-process
+/// request number and the bytes that arrived before the failure, so a
+/// connection reset shows which server path closed the socket.
 fn http_request(
     addr: std::net::SocketAddr,
     method: &str,
     target: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<(String, String, String), Box<dyn std::error::Error>> {
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let seq = HTTP_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let fail = |stage: &str, err: &std::io::Error, received: &[u8]| -> Box<dyn std::error::Error> {
+        let shown = &received[..received.len().min(256)];
+        format!(
+            "http_request #{seq} {method} {target} to {addr}: {stage} failed after {:?}: \
+             {err} (kind {:?}, os {:?}); {} response bytes received: {:?}",
+            started.elapsed(),
+            err.kind(),
+            err.raw_os_error(),
+            received.len(),
+            String::from_utf8_lossy(shown),
+        )
+        .into()
+    };
+    let mut stream = TcpStream::connect(addr).map_err(|err| fail("connect", &err, &[]))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| fail("set_read_timeout", &err, &[]))?;
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     let has_host = extra_headers
         .iter()
@@ -93,9 +117,20 @@ fn http_request(
         let _ = write!(req, "{k}: {v}\r\n");
     }
     req.push_str("Connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes())?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| fail("write", &err, &[]))?;
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(fail("read", &err, &received)),
+        }
+    }
+    let raw = String::from_utf8(received)?;
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     let status = head.lines().next().unwrap_or("").to_owned();
     Ok((status, head.to_owned(), body.to_owned()))
