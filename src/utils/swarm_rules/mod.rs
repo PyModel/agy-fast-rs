@@ -162,15 +162,7 @@ pub fn resolve_swarm_rules_cache_dir(env: Option<&HashMap<String, String>>) -> O
 /// Parses a boolean or string (`1`/`on`/`true`/`yes`, `0`/`off`/`false`/`no`) config value.
 #[must_use]
 pub fn parse_swarm_rules_config_value(val: &Value) -> Option<bool> {
-    match val {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => Some(true),
-            "0" | "off" | "false" | "no" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
+    crate::utils::env_flags::parse_bool_value(val)
 }
 
 pub(super) fn is_real_dir(dir: &Path) -> bool {

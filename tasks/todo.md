@@ -1,3 +1,36 @@
+# Routing reminders for long sessions
+
+Branch: `feat/routing-reminders` (base: `main`, `6b8b51e`, v0.7.2). Owner go-ahead: 2026-12-20.
+
+Problem: live sessions call agy-fast early, then drift back to shell searches. One session used `batch_search` for 10 minutes, then ran 19 `git grep` calls; another made no agy-fast call after its fourth minute; some ran up to 98 shell searches with no agy-fast call.
+
+Contract (agy 1.6.1 hooks, checked live with a throwaway workspace hook): `PostToolUse` with `matcher` gets `toolCall.{name,args.CommandLine}`, `conversationId`, `cwd`; a `PreInvocation` `injectSteps` system message reaches the model mid-turn; `agy -p` sessions list no agy-fast MCP tools.
+
+## Acceptance
+
+- [x] `R1` `routing-hook` on `PostToolUse` counts a read-only shell search (the `benchmark analyze` definition), ignores other commands, and resets on an agy-fast MCP or `--cli` call. It always prints `{}`.
+- [x] `R2` `routing-hook` on `PreInvocation` prints `{}` until 3 searches since the last reset or reminder, then injects one system message under 400 bytes with the count, `batch_search` and a CLI form that resolves. Thresholds double (3, 6, 12); at most 3 reminders per conversation.
+- [x] `R3` Fail open: no stdin, bad JSON, an unsafe `conversationId`, an unsafe cache dir, a panic, or the off switch all print `{}` and exit 0.
+- [x] `R4` Off switch `routingReminders` (default on): `agy-fast config --routing-reminders on|off`, `AGY_FAST_ROUTING_REMINDERS`, honored in T3 Code homes.
+- [x] `R5` `hooks.json` and every install carry `agy-fast-routing` (`PostToolUse` on `run_command|mcp_tool`, `PreInvocation`, 2 s timeouts), with installed POSIX and Windows commands; `doctor` reports a missing routing hook.
+- [x] `R6` One telemetry event per injected reminder (`hook`/`routing_reminder`), none for a no-op. A reminder counts as one call and adds no `round_trips_saved`.
+- [x] `R7` State: one append-only file per conversation under the verified cache dir, pruned after 7 days, capped at 64 KiB.
+- [x] `R8` No-op `PreInvocation` p95 <= 10 ms (hyperfine, direct binary).
+- [x] `R9` Full gate `./scripts/check.sh`, Windows portability and target Clippy.
+- [x] `R10` Live proof: a workspace hook on the candidate build injects the reminder in a real `agy -p` turn after 3 shell searches.
+
+## Evidence
+
+- `tests/routing_hook.rs` (8 tests) went red first: all failed while `routing-hook` did not exist. Two defects found in review were each reproduced red before the fix: the state file grew past its read bound (65537 bytes), and a reminder reported `batch_size` 3, which `telemetry summary` adds up as 2 saved round trips.
+- `R5`: `s22_native_install_surface_and_lifecycle_matrix` fails when the install step does not write the routing hook. `eval_pillar1` runs the installed `PostToolUse` and `PreInvocation` commands through the OS shell and gets the reminder; `doctor --json` reports `routingReminders: {enabled: true, hookInstalled: true}`.
+- `R8` (release build, hyperfine 2.0, `-N`, 20 warm-up): on the first candidate, no-op `PreInvocation` p95 6.14 ms, non-search `PostToolUse` p95 4.00 ms, search `PostToolUse` p95 4.56 ms (300 runs each). On the final code, at host load average 40-50 from other sessions: run 1 no-op p95 11.25 ms (over the limit; it overlapped a release build and a live session start), run 2 p95 9.52 ms, run 3 (500 runs) wall p95 4.82 ms and CPU p95 3.52 ms, against `/usr/bin/true` wall p95 2.61 ms in the same run. The hook's own cost is the CPU time; the spread in wall time is scheduling under load.
+- `R10` (agy 1.6.1, `agy -p`, scratch workspace hook, scratch cache and telemetry): 4 `grep` calls. `PreInvocation` 0-2 printed `{}`, invocation 3 injected the reminder, invocation 4 printed `{}`. The model quoted the reminder verbatim. State `sssrs`; one `hook`/`routing_reminder` event with `batch_size` 1 and no `round_trips_saved`.
+- `R10` through the shipped plugin: `install --project` of the candidate into a scratch workspace (sandboxed HOME and shim dir), then the same `agy -p` turn. The installed `agy-fast-routing` hook injected the reminder; its telemetry has `session_start` and one `routing_reminder`. `agy plugin validate --strict` on a sandboxed install: 2 hooks, 0 findings.
+- MCP reset (`R1`): `agy -p` lists no MCP tools, so no live hook payload for an MCP call was seen. Local transcripts name the step `call_mcp_tool` with `ServerName` `agy-fast_fast`, `ToolName` and `Arguments`; the hook matcher uses the step type name `mcp_tool`. `routing-hook` accepts both names. First check after install: an MCP `batch_search` call in an app session resets the count.
+- Not covered: whether reminders change model behaviour in long sessions. Measure after release with `benchmark analyze` (shell searches per session before and after).
+
+---
+
 # Embedded Live Telemetry & Token Dashboard
 
 Branch: `feat/telemetry-dashboard` (base: `main`, `6b8b51e`, v0.7.2).

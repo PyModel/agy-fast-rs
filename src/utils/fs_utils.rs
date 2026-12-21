@@ -19,7 +19,9 @@ pub(crate) use cache_paths::{
 pub use glob::glob_to_regex;
 pub use listing::{DirCache, DirListing, WalkDirEntry};
 pub(crate) use listing::{clear_listings, is_settled};
-pub(crate) use strict_dir::create_strict_dir_0700;
+#[cfg(unix)]
+pub(crate) use strict_dir::libc_o_nofollow;
+pub(crate) use strict_dir::{create_strict_dir_0700, open_append_nofollow};
 pub use walk::{DirUnignoreFn, WalkOptions, WalkResult, walk_files_sync};
 
 pub const DEFAULT_IGNORE_DIR_LIST: &[&str] = &[

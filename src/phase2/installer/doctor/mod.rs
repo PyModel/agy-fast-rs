@@ -597,6 +597,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         "agyPluginSource": agy_entry.and_then(|e| e.source.as_deref()), "surfaces": surfaces, "workspaceShadow": ws_shadow,
         "isolatedProfiles": iso_profiles, "binShims": bin_shims, "spillCache": doctor_report::inspect_spill_cache(),
         "swarmRules": rules::inspect_swarm_rules_status(), "telemetry": telemetry,
+        "routingReminders": { "enabled": crate::runtime::routing_hook::reminders_enabled(), "hookInstalled": hooks_cfg.as_ref().is_some_and(super::bundle::has_routing_hook) },
         "localStorage": opts.check_storage.then(|| hygiene::inspect_local_antigravity_storage(&home, gh_env.as_deref(), app_env.as_deref(), now_ms)),
         "hostHygiene": opts.check_hygiene.then(|| hygiene::inspect_host_context_hygiene(Some(&ws_dir), &home, gh_env.as_deref())),
     }).as_object().cloned().unwrap_or_default();
@@ -620,7 +621,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else if print_t {
         doctor_report::print_doctor_text_report(
             &report,
-            target_dir,
+            (target_dir, opts.project_dir.as_deref()),
             lstat.file_type().is_symlink(),
             explicit_rg.as_deref(),
             (&missing, &unexpected),

@@ -7,5 +7,26 @@
         "timeout": 5
       }
     ]
+  },
+  "agy-fast-routing": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for d in \".\" \"${PLUGIN_ROOT:-}\" \"${AGY_PLUGIN_ROOT:-}\" \"${GEMINI_HOME:+$GEMINI_HOME/config/plugins/agy-fast}\" \"${HOME:+$HOME/.gemini/config/plugins/agy-fast}\" \".agents/plugins/agy-fast\"; do [ -n \"$d\" ] || continue; b=\"$d/bin/agy-fast-mcp\"; if [ -f \"$b\" ] && [ -x \"$b\" ] && [ -f \"$d/plugin.json\" ]; then exec \"$b\" routing-hook; fi; done; for b in /opt/homebrew/bin/agy-fast-mcp /usr/local/bin/agy-fast-mcp \"${HOME:+$HOME/.local/bin/agy-fast-mcp}\" \"${HOME:+$HOME/.cargo/bin/agy-fast-mcp}\"; do [ -n \"$b\" ] && [ -f \"$b\" ] && [ -x \"$b\" ] && exec \"$b\" routing-hook; done; if command -v agy-fast-mcp >/dev/null 2>&1; then exec agy-fast-mcp routing-hook; fi; printf '{}\\n'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "for d in \".\" \"${PLUGIN_ROOT:-}\" \"${AGY_PLUGIN_ROOT:-}\" \"${GEMINI_HOME:+$GEMINI_HOME/config/plugins/agy-fast}\" \"${HOME:+$HOME/.gemini/config/plugins/agy-fast}\" \".agents/plugins/agy-fast\"; do [ -n \"$d\" ] || continue; b=\"$d/bin/agy-fast-mcp\"; if [ -f \"$b\" ] && [ -x \"$b\" ] && [ -f \"$d/plugin.json\" ]; then exec \"$b\" routing-hook; fi; done; for b in /opt/homebrew/bin/agy-fast-mcp /usr/local/bin/agy-fast-mcp \"${HOME:+$HOME/.local/bin/agy-fast-mcp}\" \"${HOME:+$HOME/.cargo/bin/agy-fast-mcp}\"; do [ -n \"$b\" ] && [ -f \"$b\" ] && [ -x \"$b\" ] && exec \"$b\" routing-hook; done; if command -v agy-fast-mcp >/dev/null 2>&1; then exec agy-fast-mcp routing-hook; fi; printf '{}\\n'",
+        "timeout": 2
+      }
+    ]
   }
 }

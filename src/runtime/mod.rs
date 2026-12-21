@@ -4,6 +4,7 @@
 
 pub mod cli_runner;
 pub mod mcp_server_core;
+pub mod routing_hook;
 pub mod session_start;
 
 use std::ffi::OsString;
@@ -28,6 +29,8 @@ pub use session_start::run_session_start;
 
 const CLI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const HOOK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+/// `PreInvocation` runs before every model call, so the payload read stays short.
+const ROUTING_STDIN_TIMEOUT_MS: u64 = 1000;
 
 fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
@@ -89,6 +92,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 | "--schema-compat"
                 | "--tools"
                 | "session-start"
+                | "routing-hook"
                 | "updater"
                 | "benchmark"
                 | "telemetry"
@@ -202,6 +206,24 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 rt.shutdown_timeout(HOOK_SHUTDOWN_TIMEOUT);
             }
             ExitCode::from(code)
+        }
+        Some("routing-hook") => {
+            let started = std::time::Instant::now();
+            let line = catch_unwind(AssertUnwindSafe(|| {
+                let payload = build_current_thread_runtime().ok().and_then(|rt| {
+                    let payload = rt.block_on(session_start::read_stdin_payload_with_timeout(
+                        ROUTING_STDIN_TIMEOUT_MS,
+                    ));
+                    rt.shutdown_timeout(Duration::from_millis(5));
+                    payload
+                });
+                routing_hook::routing_hook_response(payload.as_ref(), started)
+            }))
+            .unwrap_or_else(|_| "{}\n".to_owned());
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(line.as_bytes());
+            let _ = stdout.flush();
+            ExitCode::SUCCESS
         }
         Some("updater") => {
             let sub = rest_args.get(1..).unwrap_or(&[]);

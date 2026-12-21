@@ -1,0 +1,434 @@
+//! The `routing-hook` command: `PostToolUse` counts shell searches per conversation and
+//! `PreInvocation` reminds the model of agy-fast once a threshold is crossed.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+const CONV: &str = "c0ffee00-0000-4000-8000-000000000001";
+
+/// A temporary home whose path has no symlink, as the strict cache checks require. On Windows,
+/// `canonicalize` gives a verbatim `\\?\` path, which no real home has.
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
+
+fn agy(home: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PATH", if cfg!(windows) { "" } else { "/usr/bin:/bin" })
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_TELEMETRY", "1");
+    for key in [
+        "GEMINI_HOME",
+        "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_TELEMETRY_DIR",
+        "AGY_FAST_ROUTING_REMINDERS",
+        "AGY_FAST_INVOKED_AS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn hook_with(mut cmd: Command, stdin: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
+    let mut child = cmd
+        .arg("routing-hook")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(stdin)?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "routing-hook exited {:?}", out.status);
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn post(
+    home: &Path,
+    conv: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": conv,
+        "cwd": home.to_string_lossy(),
+        "toolCall": { "id": "call_1", "name": tool, "args": args },
+    });
+    hook_with(agy(home), payload.to_string().as_bytes())
+}
+
+fn shell(home: &Path, command: &str) -> Result<String, Box<dyn std::error::Error>> {
+    post(
+        home,
+        CONV,
+        "run_command",
+        &json!({ "CommandLine": command }),
+    )
+}
+
+fn pre(home: &Path, conv: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv,
+        "cwd": home.to_string_lossy(),
+        "invocationNum": 1,
+    });
+    hook_with(agy(home), payload.to_string().as_bytes())
+}
+
+/// The injected system message, or `None` when the hook printed `{}`.
+fn reminder(out: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let parsed: Value = serde_json::from_str(out.trim())?;
+    if parsed == json!({}) {
+        return Ok(None);
+    }
+    let text = parsed
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .and_then(Value::as_str)
+        .ok_or("output is neither {} nor one injected system message")?;
+    assert_eq!(
+        parsed.as_object().map(serde_json::Map::len),
+        Some(1),
+        "strict hook schema allows injectSteps only: {parsed}"
+    );
+    Ok(Some(text.to_owned()))
+}
+
+fn state_dir(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("cache")
+        .join("agy-fast")
+        .join("routing")
+}
+
+#[test]
+fn reminds_after_three_searches_then_doubles_the_threshold() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    for cmd in ["rg -n foo src", "grep -rn bar ."] {
+        assert_eq!(reminder(&shell(&home, cmd)?)?, None);
+    }
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "two searches stay below the threshold"
+    );
+    shell(&home, "cd src && git grep -n baz")?;
+    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after three searches")?;
+    assert!(text.contains("3 shell searches"), "{text}");
+    assert!(text.contains("batch_search"), "{text}");
+    assert!(text.contains("--cli search"), "{text}");
+    assert!(text.len() < 400, "{} bytes: {text}", text.len());
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "one reminder per crossing"
+    );
+
+    for _ in 0..5 {
+        shell(&home, "rg -n qux")?;
+    }
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "the second threshold is 6"
+    );
+    shell(&home, "rg -n qux")?;
+    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after six more searches")?;
+    assert!(text.contains("6 shell searches"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn other_commands_do_not_count_and_agy_fast_use_resets_the_count() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    for cmd in [
+        "cargo test --locked",
+        "cargo fmt --all && grep -n x Cargo.toml",
+        "rg -n foo | xargs sed -i s/a/b/",
+    ] {
+        shell(&home, cmd)?;
+    }
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "builds and edits are not searches"
+    );
+
+    shell(&home, "rg -n a")?;
+    shell(&home, "rg -n b")?;
+    shell(&home, "agy-fast-mcp --cli search --text foo")?;
+    shell(&home, "rg -n c")?;
+    shell(&home, "rg -n d")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "the --cli call resets the count"
+    );
+
+    post(
+        &home,
+        CONV,
+        "mcp_tool",
+        &json!({ "ServerName": "agy-fast_fast", "ToolName": "batch_search" }),
+    )?;
+    shell(&home, "rg -n e")?;
+    shell(&home, "rg -n f")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "an MCP call resets the count"
+    );
+    post(
+        &home,
+        CONV,
+        "call_mcp_tool",
+        &json!({ "ServerName": "agy-fast_fast", "ToolName": "read_slices" }),
+    )?;
+    shell(&home, "rg -n e2")?;
+    shell(&home, "rg -n f2")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "a call_mcp_tool call resets the count"
+    );
+    post(
+        &home,
+        CONV,
+        "mcp_agy-fast_fast_batch_search",
+        &json!({ "queries": [] }),
+    )?;
+    shell(&home, "rg -n e3")?;
+    shell(&home, "rg -n f3")?;
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "an eager mcp_agy-fast_* call resets the count"
+    );
+    shell(&home, "rg -n g")?;
+    assert!(reminder(&pre(&home, CONV)?)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn conversations_are_counted_apart() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let other = "c0ffee00-0000-4000-8000-000000000002";
+    for _ in 0..3 {
+        shell(&home, "rg -n foo")?;
+    }
+    assert_eq!(reminder(&pre(&home, other)?)?, None);
+    assert!(reminder(&pre(&home, CONV)?)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn bad_input_fails_open() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    for stdin in [
+        &b""[..],
+        b"not json",
+        b"[]",
+        br#"{"hookEventName":"PreInvocation"}"#,
+    ] {
+        assert_eq!(reminder(&hook_with(agy(&home), stdin)?)?, None);
+    }
+    let long = "x".repeat(200);
+    for conv in ["../escape", "a/b", "", long.as_str()] {
+        for _ in 0..3 {
+            assert_eq!(
+                reminder(&post(
+                    &home,
+                    conv,
+                    "run_command",
+                    &json!({"CommandLine": "rg -n a"})
+                )?)?,
+                None
+            );
+        }
+        assert_eq!(reminder(&pre(&home, conv)?)?, None, "unsafe id {conv:?}");
+    }
+    assert!(
+        !home
+            .join(".gemini")
+            .join("cache")
+            .join("agy-fast")
+            .join("escape")
+            .exists()
+    );
+    let entries = fs::read_dir(state_dir(&home)).map_or(0, Iterator::count);
+    assert_eq!(entries, 0, "no state file for an unsafe conversation id");
+    Ok(())
+}
+
+#[test]
+fn off_switch_holds_from_env_and_from_saved_config_in_another_home() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let run = |env: Option<(&str, &str)>, gemini_home: Option<&Path>, payload: Value| {
+        let mut cmd = agy(&home);
+        if let Some((k, v)) = env {
+            cmd.env(k, v);
+        }
+        if let Some(gh) = gemini_home {
+            cmd.env("GEMINI_HOME", gh);
+        }
+        hook_with(cmd, payload.to_string().as_bytes())
+    };
+    let search = |conv: &str| {
+        json!({"hookEventName": "PostToolUse", "conversationId": conv,
+               "toolCall": {"name": "run_command", "args": {"CommandLine": "rg -n a"}}})
+    };
+    let pre_payload =
+        |conv: &str| json!({"hookEventName": "PreInvocation", "conversationId": conv});
+
+    for _ in 0..3 {
+        run(
+            Some(("AGY_FAST_ROUTING_REMINDERS", "off")),
+            None,
+            search(CONV),
+        )?;
+    }
+    assert_eq!(
+        reminder(&run(
+            Some(("AGY_FAST_ROUTING_REMINDERS", "off")),
+            None,
+            pre_payload(CONV)
+        )?)?,
+        None
+    );
+    assert!(
+        !state_dir(&home).join(CONV).exists(),
+        "the off switch writes no state"
+    );
+
+    let status = agy(&home)
+        .env("AGY_FAST_INVOKED_AS", "agy-fast")
+        .args(["config", "--routing-reminders", "off"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    assert!(status.success());
+    let t3_home = home.join("t3-home");
+    fs::create_dir_all(&t3_home)?;
+    let conv = "c0ffee00-0000-4000-8000-000000000003";
+    for _ in 0..3 {
+        run(None, Some(&t3_home), search(conv))?;
+    }
+    assert_eq!(
+        reminder(&run(None, Some(&t3_home), pre_payload(conv))?)?,
+        None,
+        "saved off holds in a T3 home"
+    );
+    Ok(())
+}
+
+#[test]
+fn telemetry_records_one_event_per_reminder_and_none_for_a_no_op() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let events = || -> Vec<Value> {
+        let path = home
+            .join(".gemini")
+            .join("cache")
+            .join("agy-fast")
+            .join("telemetry")
+            .join("events.jsonl");
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    pre(&home, CONV)?;
+    shell(&home, "rg -n a")?;
+    assert!(
+        events().is_empty(),
+        "no event for no-op runs: {:?}",
+        events()
+    );
+    shell(&home, "rg -n b")?;
+    shell(&home, "rg -n c")?;
+    assert!(reminder(&pre(&home, CONV)?)?.is_some());
+    pre(&home, CONV)?;
+    let got = events();
+    assert_eq!(got.len(), 1, "{got:?}");
+    let ev = got.first().ok_or("no event")?;
+    assert_eq!(ev["surface"], "hook");
+    assert_eq!(ev["tool"], "routing_reminder");
+    // A reminder is one hook call: it must not add to the round trips that batching saved.
+    assert_eq!(ev["batch_size"], 1);
+    assert!(
+        ev.get("round_trips_saved").is_none_or(|v| v == 0),
+        "a reminder saves no round trips: {ev}"
+    );
+    assert!(ev["emitted_bytes"].as_u64().is_some_and(|b| b > 0));
+    Ok(())
+}
+
+#[test]
+fn state_files_older_than_a_week_are_pruned() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    shell(&home, "rg -n a")?;
+    let dir = state_dir(&home);
+    let stale = dir.join("c0ffee00-0000-4000-8000-0000000000ff");
+    fs::write(&stale, b"sss")?;
+    let old = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&stale)?
+        .set_modified(old)?;
+    post(
+        &home,
+        "c0ffee00-0000-4000-8000-000000000004",
+        "run_command",
+        &json!({"CommandLine": "rg -n a"}),
+    )?;
+    assert!(
+        !stale.exists(),
+        "a week-old state file is pruned when a new one starts"
+    );
+    assert!(dir.join(CONV).exists(), "a fresh state file stays");
+    Ok(())
+}
+
+#[test]
+fn state_file_stops_growing_at_its_size_cap() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    shell(&home, "rg -n a")?;
+    let path = state_dir(&home).join(CONV);
+    let cap = 64 * 1024;
+    fs::write(&path, vec![b'a'; cap])?;
+    shell(&home, "rg -n b")?;
+    assert_eq!(
+        fs::metadata(&path)?.len(),
+        u64::try_from(cap)?,
+        "a full state file takes no more markers"
+    );
+    assert_eq!(reminder(&pre(&home, CONV)?)?, None);
+    Ok(())
+}

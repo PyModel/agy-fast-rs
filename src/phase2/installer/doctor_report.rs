@@ -90,13 +90,14 @@ pub fn inspect_spill_cache() -> Value {
 
 pub(crate) fn print_doctor_text_report(
     rep: &Map<String, Value>,
-    target_dir: &Path,
+    targets: (&Path, Option<&Path>),
     is_symlink: bool,
     explicit_rg: Option<&Path>,
     tool_diff: (&[String], &[String]),
     check_storage: bool,
     tuning: Option<&[TuningRecommendation]>,
 ) {
+    let (target_dir, project_dir) = targets;
     let (missing, unexpected) = tool_diff;
     let s = |k: &str| rep.get(k).and_then(Value::as_str).unwrap_or("");
     let b = |k: &str| rep.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -195,12 +196,13 @@ pub(crate) fn print_doctor_text_report(
     }
     println!("  - SessionStart: {hook_line}");
     println!(
-        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | telemetry={} ({} calls/{} err) | update={} ({}h, {})",
+        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | routing={} | telemetry={} ({} calls/{} err) | update={} ({}h, {})",
         on(sb("spillCache", "enabled")),
         su("spillCache", "fileCount"),
         format_byte_size(su("spillCache", "totalBytes")),
         on(sb("swarmRules", "enabled")),
         su("swarmRules", "activeCount"),
+        on(sb("routingReminders", "enabled")),
         on(sb("telemetry", "enabled")),
         su("telemetry", "calls"),
         su("telemetry", "recentErrors"),
@@ -208,6 +210,34 @@ pub(crate) fn print_doctor_text_report(
         sub("updater", "intervalHours").map_or_else(|| "4".into(), Value::to_string),
         ss("updater", "channel")
     );
+
+    let fmt_scope_path = |p: &Path| {
+        let norm = p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        if cfg!(windows) {
+            norm
+        } else {
+            escape_posix_double_quoted(&norm)
+        }
+    };
+    let non_global = canonicalize_entry_compare_path(target_dir)
+        != canonicalize_entry_compare_path(&config::get_global_plugin_dir());
+
+    if sb("routingReminders", "enabled") && !sb("routingReminders", "hookInstalled") {
+        let repair_cmd = if let Some(proj) = project_dir {
+            format!(
+                "agy-fast install --project \"{}\" --force",
+                fmt_scope_path(proj)
+            )
+        } else if non_global {
+            format!(
+                "agy-fast install --target \"{}\" --force",
+                fmt_scope_path(Path::new(s("targetDir")))
+            )
+        } else {
+            "agy-fast install --force".to_owned()
+        };
+        println!("      Warning: routing hook missing from hooks.json; run '{repair_cmd}'.");
+    }
 
     if b("agyCli") {
         let val = if b("agyValidated") {
@@ -298,14 +328,7 @@ pub(crate) fn print_doctor_text_report(
         println!("  - Host hygiene: {ov} oversized rule(s) >24KB, {sm} stale disabled MCP dir(s)");
     }
     if check_storage {
-        let non_global = canonicalize_entry_compare_path(target_dir)
-            != canonicalize_entry_compare_path(&config::get_global_plugin_dir());
-        let tp = s("targetDir").replace(std::path::MAIN_SEPARATOR, "/");
-        let tref = if cfg!(windows) {
-            tp
-        } else {
-            escape_posix_double_quoted(&tp)
-        };
+        let tref = fmt_scope_path(Path::new(s("targetDir")));
         println!(
             "  - Swarm brief : agy-fast swarm-brief{}",
             if non_global {

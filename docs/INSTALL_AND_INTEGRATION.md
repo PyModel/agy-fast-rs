@@ -69,7 +69,7 @@ Or download and run with explicit parameters:
 3. Runs `agy-fast-mcp install --bin-shim`, which:
    - Stages the plugin bundle with clean permissions (`0644` for config/rule/asset files, `0755` for `bin/agy-fast-mcp`, with no duplicate `bin/agy-fast` symlink inside the plugin directory) and delegates global registration to `agy plugin install <stage_dir>` + `agy plugin enable agy-fast` so Antigravity records native `"source": "antigravity"` provenance (falling back to atomic stage-and-swap when `agy` is unavailable or `--no-enable` / project targets are used).
    - Writes the **concrete absolute path** to `<plugin_dir>/bin/agy-fast-mcp(.exe)` in `mcp_config.json` (never unexpanded `${PLUGIN_ROOT}` in `"command"`).
-   - Writes an **OS-native** `SessionStart` hook in `hooks.json` (POSIX `sh` on Unix, `cmd.exe` on Windows) with fail-open `{}` fallback.
+   - Writes **OS-native** `SessionStart` and routing hooks in `hooks.json` (POSIX `sh` on Unix, `cmd.exe` on Windows) with fail-open `{}` fallback.
    - Preserves any personal `rules/*.local.md` files and saved preferences (`~/.gemini/cache/agy-fast/config.json`) across re-installs.
    - Creates managed `PATH` shims (`agy-fast` and `agy-fast-mcp` in `~/.local/bin` on Unix; `.cmd` wrappers in `%LOCALAPPDATA%\Programs\agy-fast\bin` on Windows) without clobbering unrelated binaries. Homebrew or Cargo binaries already on `PATH` are detected as verified external shims (`status: "external"`) in `agy-fast doctor`.
    - Syncs isolated T3 Code ACP / `GEMINI_HOME` profiles (unless `--no-acp`).
@@ -93,7 +93,7 @@ Antigravity automatically shares `~/.gemini/config/plugins/agy-fast` across Anti
 1. Start a new `agy` session.
 2. Run `/plugin` (or `agy plugin list`) to confirm `agy-fast` is listed and `enabled`.
 3. Run `/mcp` to confirm the `agy-fast_fast` server is connected (`✓`) with its expected tools.
-4. Run `/hooks` to confirm `agy-fast-snapshot` (`SessionStart`) is active.
+4. Run `/hooks` to confirm `agy-fast-snapshot` (`SessionStart`) and `agy-fast-routing` (`PostToolUse`, `PreInvocation`) are active.
 5. Run `/token-dashboard` to launch or open the local live token and telemetry dashboard (`skills/token-dashboard/SKILL.md` is staged automatically on install and update).
 
 ### Antigravity Desktop App & Antigravity IDE
