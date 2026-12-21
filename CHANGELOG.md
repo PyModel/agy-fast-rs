@@ -4,6 +4,33 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2](https://github.com/PyModel/agy-fast-rs/compare/v0.8.1...v0.8.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **dashboard:** close connections gracefully so responses are not reset ([d6ec275](https://github.com/PyModel/agy-fast-rs/commit/d6ec275bc0fd3b0c8bc1965e3cd7e211c79d873a))
+* **dashboard:** close connections gracefully so Windows clients get the full response ([8dbae82](https://github.com/PyModel/agy-fast-rs/commit/8dbae82aa74ccf102208a042e0413176ae512b31))
+* **dashboard:** never trust an mtime later than the read and test with a fixed clock ([e5324ca](https://github.com/PyModel/agy-fast-rs/commit/e5324ca99058a8cf0f1596eadb0b6e657a462e25))
+* **dashboard:** parse recently written transcripts again so a torn read cannot stick ([abd6d6a](https://github.com/PyModel/agy-fast-rs/commit/abd6d6aa47be21b49a21756d851ad60ac449fcc8))
+* **dashboard:** parse recently written transcripts again so a torn read cannot stick ([fa1e42e](https://github.com/PyModel/agy-fast-rs/commit/fa1e42e13a60cb5545f91557c743fc60377eb9c4))
+* **dashboard:** release a connection slot even when its thread never runs ([d937c3e](https://github.com/PyModel/agy-fast-rs/commit/d937c3efe29ed82403f7e06e3956c3103278b0d9))
+* **exec:** retry process starts that fail with ETXTBSY ([16e5160](https://github.com/PyModel/agy-fast-rs/commit/16e516066251ca996d8442d75d789ff31cdf609e))
+* **exec:** retry process starts that fail with ETXTBSY ([0991cad](https://github.com/PyModel/agy-fast-rs/commit/0991cadbf4e0f3547deea5e0ec2661f79b81b9a6))
+* **telemetry:** address CodeRabbit review and robustness findings ([07a3a15](https://github.com/PyModel/agy-fast-rs/commit/07a3a156b27355a2e8de63991b6b16af7cd5c022))
+* **telemetry:** harden CLI telemetry, flag aliases, and host routing ([9904930](https://github.com/PyModel/agy-fast-rs/commit/99049301d7f1cda3ebf4dd8b0bffcdd40230dadc))
+* **telemetry:** harden CLI telemetry, flag aliases, and host routing ([5a65928](https://github.com/PyModel/agy-fast-rs/commit/5a6592811615c3efca4b70915c64887084ce8939))
+
+
+### Documentation
+
+* **tasks:** record the dashboard findings and their evidence ([f70c848](https://github.com/PyModel/agy-fast-rs/commit/f70c8482e9d7b8f111c0f86300d4e24cff8eb28d))
+
+
+### Code Refactoring
+
+* **dashboard:** move the background watcher into its own module ([bc9b648](https://github.com/PyModel/agy-fast-rs/commit/bc9b648bef942dbb7a0cadee334a3f04b383457e))
+
 ## [0.8.1](https://github.com/PyModel/agy-fast-rs/compare/v0.8.0...v0.8.1) (2026-12-21)
 
 
