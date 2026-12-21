@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::Value;
+
 use super::super::updater::{self, UpdateLockGuard};
 use super::{
     PLUGIN_NAME, RUNTIME_FILES, config, is_owned_by_current_user, lstat_safe, native_binary_path,
@@ -176,13 +178,14 @@ pub(super) fn is_bundle_entry(name: &str) -> bool {
             .any(|f| f.split('/').next() == Some(name))
 }
 
-/// Whether `dir` is a plugin bundle whose `plugin.json` was lost or cut, which every repair must
-/// be able to replace.
+/// Whether `dir` is a plugin bundle whose `plugin.json` was lost, cut or has no name, which every
+/// repair must be able to replace. A manifest with a name belongs to the plugin that it names.
 ///
 /// The directory must hold a plugin binary or hook file and nothing that a bundle does not have,
 /// so a directory with foreign content never qualifies.
 pub(super) fn is_damaged_bundle(dir: &Path) -> bool {
-    if config::read_json_safe(&dir.join("plugin.json")).is_some() {
+    let manifest = config::read_json_safe(&dir.join("plugin.json"));
+    if manifest.is_some_and(|m| m.get("name").is_some_and(Value::is_string)) {
         return false;
     }
     let Ok(entries) = fs::read_dir(dir) else {
