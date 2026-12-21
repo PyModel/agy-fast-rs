@@ -78,6 +78,8 @@ pub struct AvailableFilters {
 pub struct TelemetrySection {
     pub enabled: bool,
     pub telemetry_dir: String,
+    #[serde(default)]
+    pub telemetry_read_errors: usize,
     pub sources: Vec<SourceSummaryView>,
     pub summary: TelemetrySummary,
 }
@@ -90,6 +92,8 @@ pub struct SourceSummaryView {
     pub dir: String,
     pub calls: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub read_errors: usize,
     pub storage_bytes: u64,
 }
 
@@ -100,6 +104,7 @@ impl From<SourceSummary> for SourceSummaryView {
             dir: s.dir,
             calls: s.calls,
             errors: s.errors,
+            read_errors: 0,
             storage_bytes: s.storage_bytes,
         }
     }

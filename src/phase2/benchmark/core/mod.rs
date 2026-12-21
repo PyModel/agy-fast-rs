@@ -23,8 +23,8 @@ pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_ag
 pub use discover::collect_transcript_files;
 pub use ledger::{
     AnalyzedSession, SessionBenchAccum, TurnTokenRecord, build_usage_split_from_analyzed,
-    build_usage_split_from_refs, classify_transcript_surface, merge_session_bench,
-    redact_session_id,
+    build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,
+    filter_session_bench_for_model, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
 pub use transcript::{

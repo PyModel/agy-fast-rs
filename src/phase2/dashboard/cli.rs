@@ -23,26 +23,20 @@ use super::{DashboardDataSources, DashboardQueryFilter, DashboardTimeWindow};
 
 fn print_dashboard_help() {
     println!(
-        "{}",
-        [
-            "agy-fast dashboard — zero-dependency live local telemetry & token ledger",
-            "",
-            "Usage:",
-            "  agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]",
-            "  agy-fast dashboard --export <FILE.html> [--days <N> | --since <TIME>] [--until <TIME>]",
-            "  agy-fast dashboard --json [--days <N> | --since <TIME>] [--until <TIME>]",
-            "",
-            "Options:",
-            "  --port <N>          Loopback port on 127.0.0.1 (default: 4878, fallback ephemeral)",
-            "  --days <N>          Rolling window in days (1..3650; default: 7; cannot combine with --since)",
-            "  --since <TIME>      ISO-8601 date/timestamp or relative window (e.g. 24h, 7d, today)",
-            "  --until <TIME>      Inclusive upper time bound",
-            "  --no-open           Do not attempt to open the system browser",
-            "  --export <FILE>     Write a self-contained offline HTML report and exit",
-            "  --json              Emit the unified DashboardSnapshot JSON and exit",
-            "  -h, --help          Show this help text",
-        ]
-        .join("\n")
+        "agy-fast dashboard — zero-dependency live local telemetry & token ledger\n\n\
+         Usage:\n  \
+         agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]\n  \
+         agy-fast dashboard --export <FILE.html> [--days <N> | --since <TIME>] [--until <TIME>]\n  \
+         agy-fast dashboard --json [--days <N> | --since <TIME>] [--until <TIME>]\n\n\
+         Options:\n  \
+         --port <N>          Loopback port on 127.0.0.1 (default: 4878, fallback ephemeral)\n  \
+         --days <N>          Rolling window in days (1..3650; default: 7 live, all-time for --json/--export; not with --since)\n  \
+         --since <TIME>      ISO-8601 date/timestamp or relative window (e.g. 24h, 7d, today)\n  \
+         --until <TIME>      Inclusive upper time bound\n  \
+         --no-open           Do not attempt to open the system browser\n  \
+         --export <FILE>     Write a self-contained offline HTML report and exit\n  \
+         --json              Emit the unified DashboardSnapshot JSON and exit\n  \
+         -h, --help          Show this help text"
     );
 }
 
@@ -307,15 +301,7 @@ pub fn run_dashboard_cli(args: &[String]) -> u8 {
 
     if parsed.json_mode {
         let snapshot = build_sync_snapshot(window);
-        let text = match serialize_snapshot_compact(&snapshot)
-            .and_then(|compact| {
-                serde_json::from_str::<serde_json::Value>(&compact)
-                    .map_err(|e| format!("failed to re-parse snapshot: {e}"))
-            })
-            .and_then(|val| {
-                serde_json::to_string_pretty(&val)
-                    .map_err(|err| format!("failed to serialize dashboard snapshot: {err}"))
-            }) {
+        let text = match serialize_snapshot_compact(&snapshot) {
             Ok(text) => text,
             Err(err) => {
                 eprintln!("Error: {err}");

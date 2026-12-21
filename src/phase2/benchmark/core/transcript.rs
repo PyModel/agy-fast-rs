@@ -205,25 +205,24 @@ fn load_windowed_transcript(
                 has_valid_step = true;
                 scan.observe(&step);
                 let in_window = window.contains(step.created_at.as_deref());
-                match step.step_type.as_deref() {
-                    Some("USER_INPUT") => {
-                        last_planner_had_agy_fast = false;
-                        last_planner_had_calls = false;
-                    }
-                    Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
-                        last_planner_had_agy_fast = false;
-                    }
-                    Some("PLANNER_RESPONSE") => {
-                        let calls = step.tool_calls.as_deref().unwrap_or(&[]);
-                        last_planner_had_calls = !calls.is_empty();
-                        last_planner_had_agy_fast = in_window
-                            && calls
+                if in_window {
+                    match step.step_type.as_deref() {
+                        Some("USER_INPUT") => {
+                            last_planner_had_agy_fast = false;
+                            last_planner_had_calls = false;
+                        }
+                        Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
+                            last_planner_had_agy_fast = false;
+                        }
+                        Some("PLANNER_RESPONSE") => {
+                            let calls = step.tool_calls.as_deref().unwrap_or(&[]);
+                            last_planner_had_calls = !calls.is_empty();
+                            last_planner_had_agy_fast = calls
                                 .iter()
                                 .any(|c| extract_agy_fast_tool_name(c).is_some());
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                if in_window {
                     steps.push(*step);
                 }
                 true

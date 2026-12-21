@@ -331,6 +331,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
     let mut run_command_calls = 0u64;
     let mut readonly_search_run_command_calls = 0u64;
     let mut agy_fast_counts = [0u64; 5];
+    let mut session_fast_calls_sum = 0u64;
     let mut agy_eager_calls = 0u64;
     let mut agy_lazy_calls = 0u64;
     let mut agy_cli_calls = 0u64;
@@ -408,6 +409,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         for (dst, src) in agy_fast_counts.iter_mut().zip(acc.agy_fast_tool_calls) {
             *dst = dst.saturating_add(src);
         }
+        session_fast_calls_sum = session_fast_calls_sum.saturating_add(acc.session_fast_calls);
         agy_eager_calls = agy_eager_calls.saturating_add(acc.agy_eager_calls);
         agy_lazy_calls = agy_lazy_calls.saturating_add(acc.agy_lazy_calls);
         agy_cli_calls = agy_cli_calls.saturating_add(acc.agy_cli_calls);
@@ -567,10 +569,13 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         total_tool_calls,
         total_logical_ops,
         agy_fast_logical_ops,
-        avg_agy_fast_packing: if fast_total > 0 {
-            round2(u64_to_f64(agy_fast_logical_ops) / u64_to_f64(fast_total))
-        } else {
-            0.0
+        avg_agy_fast_packing: {
+            let fast_denom = fast_total.max(session_fast_calls_sum);
+            if fast_denom > 0 {
+                round2(u64_to_f64(agy_fast_logical_ops) / u64_to_f64(fast_denom))
+            } else {
+                0.0
+            }
         },
         turns_per_10_logical_ops: if total_logical_ops > 0 {
             round2((u64_to_f64(llm_turns) / u64_to_f64(total_logical_ops)) * 10.0)
@@ -678,25 +683,81 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
     }
 }
 
-/// Build overall and per-session-kind with/without `agy-fast` cohorts directly from analyzed sessions.
+/// Build a per-session accumulator restricted strictly to turns matching `model`.
 #[must_use]
-pub fn build_usage_split_from_analyzed(sessions: &[AnalyzedSession]) -> UsageSplitMetrics {
-    let refs: Vec<&AnalyzedSession> = sessions.iter().collect();
-    build_usage_split_from_refs(&refs)
+pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) -> SessionBenchAccum {
+    if session
+        .turns
+        .iter()
+        .all(|t| t.model.eq_ignore_ascii_case(model))
+    {
+        return session.bench.clone();
+    }
+    let mut acc = SessionBenchAccum {
+        kind: session.kind,
+        ..SessionBenchAccum::default()
+    };
+    for t in session
+        .turns
+        .iter()
+        .filter(|t| t.model.eq_ignore_ascii_case(model))
+    {
+        acc.has_planner = true;
+        acc.llm_turns = acc.llm_turns.saturating_add(1);
+        acc.session_fast_calls = acc
+            .session_fast_calls
+            .saturating_add(u64::from(t.agy_fast_calls));
+        acc.total_logical_ops = acc
+            .total_logical_ops
+            .saturating_add(u64::from(t.total_logical_ops));
+        acc.agy_fast_logical_ops = acc
+            .agy_fast_logical_ops
+            .saturating_add(u64::from(t.agy_fast_logical_ops));
+        acc.total_input_tokens = acc.total_input_tokens.saturating_add(t.input_tokens);
+        acc.total_cache_read_tokens = acc
+            .total_cache_read_tokens
+            .saturating_add(t.cache_read_tokens);
+        acc.total_output_tokens = acc.total_output_tokens.saturating_add(t.output_tokens);
+        acc.total_estimated_thinking_tokens = acc
+            .total_estimated_thinking_tokens
+            .saturating_add(t.estimated_thinking_tokens);
+        let ctx_tok = u64_to_f64(t.context_tokens);
+        if ctx_tok > 0.0 {
+            if acc.first_turn_context.is_none() {
+                acc.first_turn_context = Some(ctx_tok);
+            }
+            acc.context_sum += ctx_tok;
+            acc.context_count = acc.context_count.saturating_add(1);
+            if ctx_tok >= 150_000.0 {
+                acc.over150k_count = acc.over150k_count.saturating_add(1);
+            }
+            if ctx_tok >= 300_000.0 {
+                acc.over300k_count = acc.over300k_count.saturating_add(1);
+            }
+            if ctx_tok >= 10_000.0 {
+                acc.cache_hit_sum += u64_to_f64(t.cache_read_tokens) / ctx_tok;
+                acc.cache_hit_count = acc.cache_hit_count.saturating_add(1);
+            }
+        }
+        if t.cache_miss {
+            acc.cache_miss.total = acc.cache_miss.total.saturating_add(1);
+        }
+    }
+    acc
 }
 
-/// Zero-clone variant of [`build_usage_split_from_analyzed`] operating on borrowed session slices.
+/// Build overall and per-session-kind with/without `agy-fast` cohorts from pre-filtered benches.
 #[must_use]
-pub fn build_usage_split_from_refs(sessions: &[&AnalyzedSession]) -> UsageSplitMetrics {
+pub fn build_usage_split_from_benches(items: &[&SessionBenchAccum]) -> UsageSplitMetrics {
     let bucket_for = |kind: Option<SessionKind>| -> UsageSplitBucket {
         let select = |fast: Option<bool>| -> Vec<&SessionBenchAccum> {
-            sessions
+            items
                 .iter()
                 .copied()
-                .filter(|s| {
-                    kind.is_none_or(|k| s.kind == k) && fast.is_none_or(|f| s.uses_agy_fast == f)
+                .filter(|acc| {
+                    kind.is_none_or(|want| acc.kind == want)
+                        && fast.is_none_or(|want| (acc.session_fast_calls > 0) == want)
                 })
-                .map(|s| &s.bench)
                 .collect()
         };
         let overall = merge_session_bench(&select(None));
@@ -724,4 +785,18 @@ pub fn build_usage_split_from_refs(sessions: &[&AnalyzedSession]) -> UsageSplitM
             swarm,
         }),
     }
+}
+
+/// Build overall and per-session-kind with/without `agy-fast` cohorts directly from analyzed sessions.
+#[must_use]
+pub fn build_usage_split_from_analyzed(sessions: &[AnalyzedSession]) -> UsageSplitMetrics {
+    let refs: Vec<&AnalyzedSession> = sessions.iter().collect();
+    build_usage_split_from_refs(&refs)
+}
+
+/// Zero-clone variant of [`build_usage_split_from_analyzed`] operating on borrowed session slices.
+#[must_use]
+pub fn build_usage_split_from_refs(sessions: &[&AnalyzedSession]) -> UsageSplitMetrics {
+    let items: Vec<&SessionBenchAccum> = sessions.iter().map(|s| &s.bench).collect();
+    build_usage_split_from_benches(&items)
 }

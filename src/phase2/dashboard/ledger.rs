@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -12,7 +11,8 @@ use jiff::tz::TimeZone;
 use crate::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry;
 use crate::phase2::benchmark::{
     AnalyzedSession, BenchmarkMetrics, SessionBenchAccum, SessionKind, SkippedTranscriptFile,
-    TurnTokenRecord, UsageSplitMetrics, build_usage_split_from_refs, merge_session_bench,
+    TurnTokenRecord, UsageSplitMetrics, build_usage_split_from_benches,
+    filter_session_bench_for_model, merge_session_bench,
 };
 use crate::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
@@ -99,13 +99,8 @@ enum BucketKey {
     Undated,
 }
 
-fn bucket_key_and_label(ts_ms: Option<i64>, hourly: bool) -> (BucketKey, String) {
-    let Some(ms) = ts_ms else {
-        return (BucketKey::Undated, "undated".to_owned());
-    };
-    let span = if hourly { HOUR_MS } else { DAY_MS };
-    let floored = ms.div_euclid(span).saturating_mul(span);
-    let label = Timestamp::from_millisecond(floored).map_or_else(
+fn format_utc_bucket(floored_ms: i64, hourly: bool) -> String {
+    Timestamp::from_millisecond(floored_ms).map_or_else(
         |_| "undated".to_owned(),
         |ts| {
             let dt = ts.to_zoned_datetime(TimeZone::UTC);
@@ -121,12 +116,60 @@ fn bucket_key_and_label(ts_ms: Option<i64>, hourly: bool) -> (BucketKey, String)
                 format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
             }
         },
-    );
-    if label == "undated" {
-        (BucketKey::Undated, label)
-    } else {
-        (BucketKey::Dated(floored), label)
+    )
+}
+
+fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
+    match list.binary_search(&val) {
+        Ok(_) => false,
+        Err(pos) => {
+            list.insert(pos, val);
+            true
+        }
     }
+}
+
+fn upsert_acc<'l, 'k>(
+    list: &'l mut Vec<(&'k str, TokenAccum)>,
+    key: &'k str,
+) -> &'l mut TokenAccum {
+    let pos = list.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
+        list.push((key, TokenAccum::default()));
+        list.len() - 1
+    });
+    &mut list[pos].1
+}
+
+fn upsert_bucket<'a>(
+    buckets: &'a mut Vec<(BucketKey, TimeBucketStats)>,
+    ts_ms: Option<i64>,
+    hourly: bool,
+    gran_label: &str,
+) -> &'a mut TimeBucketStats {
+    let key = match ts_ms {
+        Some(ms) => {
+            let span = if hourly { HOUR_MS } else { DAY_MS };
+            let floored = ms.div_euclid(span).saturating_mul(span);
+            if Timestamp::from_millisecond(floored).is_ok() {
+                BucketKey::Dated(floored)
+            } else {
+                BucketKey::Undated
+            }
+        }
+        None => BucketKey::Undated,
+    };
+    let pos = match buckets.binary_search_by_key(&key, |(k, _)| *k) {
+        Ok(i) => i,
+        Err(i) => {
+            let (label, ts_val) = match key {
+                BucketKey::Dated(ms) => (format_utc_bucket(ms, hourly), Some(ms)),
+                BucketKey::Undated => ("undated".to_owned(), None),
+            };
+            buckets.insert(i, (key, empty_bucket(label, ts_val, gran_label)));
+            i
+        }
+    };
+    &mut buckets[pos].1
 }
 
 #[derive(Default)]
@@ -205,6 +248,7 @@ fn build_savings_ledger(
     telem: &TelemetrySummary,
     metrics: &BenchmarkMetrics,
     split: &UsageSplitMetrics,
+    total_agy_fast_calls: u64,
 ) -> TokenSavingsLedger {
     let mut raw_bytes = 0u64;
     let mut emitted_bytes = 0u64;
@@ -245,7 +289,12 @@ fn build_savings_ledger(
 
     let with = &split.with_agy_fast;
     let without = &split.without_agy_fast;
-    let fast_calls: u64 = metrics.agy_fast_tool_calls.values().copied().sum();
+    let fast_calls: u64 = metrics
+        .agy_fast_tool_calls
+        .values()
+        .copied()
+        .sum::<u64>()
+        .max(total_agy_fast_calls);
 
     let (basis, confidence, avoided_turns_estimate, formula) = if with.sessions > 0
         && without.sessions > 0
@@ -388,107 +437,44 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
         ts_rt = ts_rt.saturating_add(b.telemetry_round_trips_saved);
     }
 
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "totals.total_tokens",
-        totals.total_tokens,
-        totals
-            .input_tokens
-            .saturating_add(totals.cache_read_tokens)
-            .saturating_add(totals.output_tokens),
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "measured_direct.tokens_saved",
-        inp.savings.measured_direct.tokens_saved,
-        telem.tokens_saved,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_model.total_tokens",
-        m_tok,
-        totals.total_tokens,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_model.llm_turns",
-        m_turns,
-        totals.llm_turns,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_surface.sessions",
-        sf_sess,
-        totals.sessions,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_surface.total_tokens",
-        sf_tok,
-        totals.total_tokens,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_kind.sessions",
-        k_sess,
-        totals.sessions,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "by_kind.total_tokens",
-        k_tok,
-        totals.total_tokens,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "sessions.total_tokens",
-        row_tok,
-        totals.total_tokens,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "sessions.llm_turns",
-        row_turns,
-        totals.llm_turns,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "time_series.total_tokens",
-        ts_tok,
-        totals.total_tokens,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "time_series.telemetry_calls",
-        ts_calls,
-        telem.calls,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "time_series.telemetry_tokens_saved",
-        ts_saved,
-        telem.tokens_saved,
-    );
-    push_check(
-        &mut checks,
-        &mut drift_count,
-        "time_series.telemetry_round_trips_saved",
-        ts_rt,
-        telem.round_trips_saved,
-    );
+    let pairs = [
+        (
+            "totals.total_tokens",
+            totals.total_tokens,
+            totals
+                .input_tokens
+                .saturating_add(totals.cache_read_tokens)
+                .saturating_add(totals.output_tokens),
+        ),
+        (
+            "measured_direct.tokens_saved",
+            inp.savings.measured_direct.tokens_saved,
+            telem.tokens_saved,
+        ),
+        ("by_model.total_tokens", m_tok, totals.total_tokens),
+        ("by_model.llm_turns", m_turns, totals.llm_turns),
+        ("by_surface.sessions", sf_sess, totals.sessions),
+        ("by_surface.total_tokens", sf_tok, totals.total_tokens),
+        ("by_kind.sessions", k_sess, totals.sessions),
+        ("by_kind.total_tokens", k_tok, totals.total_tokens),
+        ("sessions.total_tokens", row_tok, totals.total_tokens),
+        ("sessions.llm_turns", row_turns, totals.llm_turns),
+        ("time_series.total_tokens", ts_tok, totals.total_tokens),
+        ("time_series.telemetry_calls", ts_calls, telem.calls),
+        (
+            "time_series.telemetry_tokens_saved",
+            ts_saved,
+            telem.tokens_saved,
+        ),
+        (
+            "time_series.telemetry_round_trips_saved",
+            ts_rt,
+            telem.round_trips_saved,
+        ),
+    ];
+    for (name, lhs, rhs) in pairs {
+        push_check(&mut checks, &mut drift_count, name, lhs, rhs);
+    }
 
     ConservationCheck {
         ok: drift_count == 0,
@@ -499,6 +485,7 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
 
 /// Assemble a complete, self-checked [`DashboardSnapshot`] from telemetry stores and analyzed sessions.
 #[must_use]
+#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "single snapshot builder keeps live, CLI --json, and --export paths identical"
@@ -535,21 +522,26 @@ pub fn build_dashboard_snapshot(
     }
     let sources: Vec<SourceSummaryView> = summarize_sources(telemetry_stores, &telem_filter)
         .into_iter()
-        .map(SourceSummaryView::from)
+        .zip(telemetry_stores.iter())
+        .map(|(s, raw)| {
+            let mut view = SourceSummaryView::from(s);
+            view.read_errors = raw.read.read_errors;
+            view
+        })
         .collect();
 
     // Build unfiltered option values from the active time window corpus.
-    let mut avail_models: BTreeSet<&str> = BTreeSet::new();
-    let mut avail_host_surfaces: BTreeSet<&str> = BTreeSet::new();
-    let mut avail_tools: BTreeSet<&str> = BTreeSet::new();
+    let mut avail_models: Vec<&str> = Vec::new();
+    let mut avail_host_surfaces: Vec<&str> = Vec::new();
+    let mut avail_tools: Vec<&str> = Vec::new();
     for s in sessions {
-        avail_host_surfaces.insert(s.surface.as_str());
+        insert_unique_str(&mut avail_host_surfaces, s.surface.as_str());
         for t in &s.turns {
-            avail_models.insert(t.model.as_str());
+            insert_unique_str(&mut avail_models, t.model.as_str());
         }
     }
     for ev in &merged_telem.events {
-        avail_tools.insert(ev.tool.as_str());
+        insert_unique_str(&mut avail_tools, ev.tool.as_str());
     }
     let available_filters = AvailableFilters {
         models: avail_models.into_iter().map(str::to_owned).collect(),
@@ -578,21 +570,32 @@ pub fn build_dashboard_snapshot(
         filtered_sessions.push(s);
     }
 
-    let bench_accs: Vec<&SessionBenchAccum> = filtered_sessions.iter().map(|s| &s.bench).collect();
-    let mut metrics = merge_session_bench(&bench_accs);
-    let usage_split = build_usage_split_from_refs(&filtered_sessions);
+    let model_benches: Vec<SessionBenchAccum> = model_filter.map_or_else(Vec::new, |m| {
+        filtered_sessions
+            .iter()
+            .map(|s| filter_session_bench_for_model(s, m))
+            .collect()
+    });
+    let bench_accs: Vec<&SessionBenchAccum> = if model_filter.is_some() {
+        model_benches.iter().collect()
+    } else {
+        filtered_sessions.iter().map(|s| &s.bench).collect()
+    };
+    let metrics = merge_session_bench(&bench_accs);
+    let usage_split = build_usage_split_from_benches(&bench_accs);
 
-    let mut by_model_acc: BTreeMap<&str, TokenAccum> = BTreeMap::new();
-    let mut by_surface_acc: BTreeMap<&str, TokenAccum> = BTreeMap::new();
-    let mut by_kind_acc: BTreeMap<&'static str, TokenAccum> = BTreeMap::new();
+    let mut by_model_acc: Vec<(&str, TokenAccum)> = Vec::new();
+    let mut by_surface_acc: Vec<(&str, TokenAccum)> = Vec::new();
+    let mut by_kind_acc: Vec<(&'static str, TokenAccum)> = Vec::new();
     let mut session_rows: Vec<SessionLedgerRow> = Vec::with_capacity(filtered_sessions.len());
     let mut total_acc = TokenAccum::default();
     let mut min_ts: Option<i64> = None;
     let mut max_ts: Option<i64> = None;
 
-    for s in &filtered_sessions {
+    for (s, bench_acc) in filtered_sessions.iter().zip(&bench_accs) {
+        let row_uses_fast = bench_acc.session_fast_calls > 0;
         let mut s_acc = TokenAccum::default();
-        let mut s_models: BTreeSet<&str> = BTreeSet::new();
+        let mut s_models: Vec<&str> = Vec::new();
         let mut s_first: Option<i64> = None;
         let mut s_last: Option<i64> = None;
         let mut s_misses = 0u64;
@@ -610,17 +613,14 @@ pub fn build_dashboard_snapshot(
             if t.cache_miss {
                 s_misses = s_misses.saturating_add(1);
             }
-            let first_for_model = s_models.insert(t.model.as_str());
-            let m_acc = by_model_acc.entry(t.model.as_str()).or_default();
+            let first_for_model = insert_unique_str(&mut s_models, t.model.as_str());
+            let m_acc = upsert_acc(&mut by_model_acc, t.model.as_str());
             m_acc.add_turn(t);
             if first_for_model {
                 m_acc.sessions = m_acc.sessions.saturating_add(1);
             }
-            by_surface_acc
-                .entry(s.surface.as_str())
-                .or_default()
-                .add_turn(t);
-            by_kind_acc.entry(kind_label).or_default().add_turn(t);
+            upsert_acc(&mut by_surface_acc, s.surface.as_str()).add_turn(t);
+            upsert_acc(&mut by_kind_acc, kind_label).add_turn(t);
             if let Some(ms) = t.ts_ms {
                 s_first = Some(s_first.map_or(ms, |c| c.min(ms)));
                 s_last = Some(s_last.map_or(ms, |c| c.max(ms)));
@@ -631,9 +631,9 @@ pub fn build_dashboard_snapshot(
 
         if s.bench.has_planner {
             total_acc.sessions = total_acc.sessions.saturating_add(1);
-            let surf_entry = by_surface_acc.entry(s.surface.as_str()).or_default();
+            let surf_entry = upsert_acc(&mut by_surface_acc, s.surface.as_str());
             surf_entry.sessions = surf_entry.sessions.saturating_add(1);
-            let kind_entry = by_kind_acc.entry(kind_label).or_default();
+            let kind_entry = upsert_acc(&mut by_kind_acc, kind_label);
             kind_entry.sessions = kind_entry.sessions.saturating_add(1);
         }
 
@@ -646,7 +646,7 @@ pub fn build_dashboard_snapshot(
             session_id: s.session_id.clone(),
             surface: s.surface.clone(),
             kind: kind_label.to_owned(),
-            uses_agy_fast: s.uses_agy_fast,
+            uses_agy_fast: row_uses_fast,
             first_ts_ms: s_first,
             last_ts_ms: s_last,
             models: s_models.into_iter().map(str::to_owned).collect(),
@@ -671,15 +671,6 @@ pub fn build_dashboard_snapshot(
             .then_with(|| b.total_tokens.cmp(&a.total_tokens))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-
-    if model_filter.is_some() {
-        metrics.sessions = total_acc.sessions;
-        metrics.llm_turns = total_acc.llm_turns;
-        metrics.total_input_tokens = total_acc.input_tokens;
-        metrics.total_cache_read_tokens = total_acc.cache_read_tokens;
-        metrics.total_output_tokens = total_acc.output_tokens;
-        metrics.total_estimated_thinking_tokens = total_acc.estimated_thinking_tokens;
-    }
 
     for ev in merged_telem
         .events
@@ -706,21 +697,14 @@ pub fn build_dashboard_snapshot(
         .is_some_and(|span| span <= HOURLY_SPAN_THRESHOLD_MS);
     let gran_label = if hourly { "hour" } else { "day" };
 
-    let mut buckets: BTreeMap<BucketKey, TimeBucketStats> = BTreeMap::new();
+    let mut buckets: Vec<(BucketKey, TimeBucketStats)> = Vec::new();
     for s in &filtered_sessions {
         for t in s
             .turns
             .iter()
             .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
         {
-            let (key, label) = bucket_key_and_label(t.ts_ms, hourly);
-            let ts_val = match key {
-                BucketKey::Dated(ms) => Some(ms),
-                BucketKey::Undated => None,
-            };
-            let b = buckets
-                .entry(key)
-                .or_insert_with(|| empty_bucket(label, ts_val, gran_label));
+            let b = upsert_bucket(&mut buckets, t.ts_ms, hourly, gran_label);
             b.llm_turns = b.llm_turns.saturating_add(1);
             b.input_tokens = b.input_tokens.saturating_add(t.input_tokens);
             b.cache_read_tokens = b.cache_read_tokens.saturating_add(t.cache_read_tokens);
@@ -741,14 +725,7 @@ pub fn build_dashboard_snapshot(
         .filter(|e| telem_filter.matches(e))
     {
         let ev_ts = i64::try_from(ev.ts_ms).ok();
-        let (key, label) = bucket_key_and_label(ev_ts, hourly);
-        let ts_val = match key {
-            BucketKey::Dated(ms) => Some(ms),
-            BucketKey::Undated => None,
-        };
-        let b = buckets
-            .entry(key)
-            .or_insert_with(|| empty_bucket(label, ts_val, gran_label));
+        let b = upsert_bucket(&mut buckets, ev_ts, hourly, gran_label);
         b.telemetry_calls = b.telemetry_calls.saturating_add(1);
         if !ev.ok {
             b.telemetry_errors = b.telemetry_errors.saturating_add(1);
@@ -758,7 +735,7 @@ pub fn build_dashboard_snapshot(
             .telemetry_round_trips_saved
             .saturating_add(u64::from(ev.round_trips_saved));
     }
-    let time_series: Vec<TimeBucketStats> = buckets.into_values().collect();
+    let time_series: Vec<TimeBucketStats> = buckets.into_iter().map(|(_, v)| v).collect();
 
     let mut by_model: Vec<ModelTokenStats> = by_model_acc
         .into_iter()
@@ -850,7 +827,12 @@ pub fn build_dashboard_snapshot(
         avg_agy_fast_packing: metrics.avg_agy_fast_packing,
     };
 
-    let savings = build_savings_ledger(&telem_summary, &metrics, &usage_split);
+    let savings = build_savings_ledger(
+        &telem_summary,
+        &metrics,
+        &usage_split,
+        total_acc.agy_fast_calls,
+    );
     let recommendations = generate_tuning_recommendations_with_telemetry(
         (transcript_status == TranscriptStatus::Ready).then_some(&metrics),
         None,
@@ -900,6 +882,7 @@ pub fn build_dashboard_snapshot(
         telemetry: TelemetrySection {
             enabled: telemetry_enabled,
             telemetry_dir: sanitize_diagnostic_summary(telemetry_dir_display),
+            telemetry_read_errors: merged_telem.read_errors,
             sources: sources
                 .into_iter()
                 .map(|mut s| {

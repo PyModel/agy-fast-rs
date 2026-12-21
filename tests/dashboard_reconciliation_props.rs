@@ -43,6 +43,7 @@ fn make_source_events(dir: &Path, label: &str, events: Vec<TelemetryEvent>) -> S
             corrupt_lines: 0,
             files_read: 1,
             total_bytes: 512,
+            read_errors: 0,
         },
     }
 }
@@ -613,6 +614,126 @@ fn cli_and_dashboard_json_reconcile_with_zero_drift() -> Result<(), Box<dyn std:
     assert_eq!(
         dash.transcripts.totals.estimated_thinking_tokens,
         bench_metrics.total_estimated_thinking_tokens
+    );
+    Ok(())
+}
+
+#[test]
+fn windowed_parser_preserves_spill_state_across_excluded_steps()
+-> Result<(), Box<dyn std::error::Error>> {
+    use agy_fast::phase2::benchmark::{AnalyzedFileOutcome, load_single_analyzed_file};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    let lines = [
+        json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-pro",
+            "created_at": "2026-12-19T10:00:00Z",
+            "input_tokens": 1000,
+            "cache_read_tokens": 0,
+            "output_tokens": 50,
+            "tool_calls": [{
+                "id": "fast-1",
+                "name": "mcp_agy-fast_fast_batch_search",
+                "args": { "queries": [{ "type": "text", "pattern": "foo" }] }
+            }]
+        })
+        .to_string(),
+        // Excluded by `until` bound; must not reset `last_planner_had_agy_fast`.
+        json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "content": "later input",
+            "created_at": "2026-12-20T10:00:00Z"
+        })
+        .to_string(),
+        json!({
+            "step_index": 2,
+            "type": "GENERIC",
+            "tool_call_id": "fast-1",
+            "created_at": "2026-12-19T10:00:02Z",
+            "content": "ok\n... [Full output saved: /tmp/spill.txt (12.0 KB)]"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(&path, lines)?;
+
+    let until_ms = jiff::Timestamp::from_millisecond(
+        "2026-12-19T23:59:59Z"
+            .parse::<jiff::Timestamp>()?
+            .as_millisecond(),
+    )?
+    .as_millisecond();
+    let outcome = load_single_analyzed_file(&path.to_string_lossy(), None, Some(until_ms));
+    let AnalyzedFileOutcome::Session(sess) = outcome else {
+        return Err("expected analyzed session".into());
+    };
+    assert_eq!(sess.bench.agy_spill_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn model_filter_aligns_metrics_usage_split_and_savings() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut mixed = build_synthetic_session(
+        1,
+        SessionKind::Main,
+        "Desktop 2.0",
+        &[
+            (Some(1_797_700_000_000), "model-a", 1000, 10_000, 100, true),
+            (Some(1_797_700_010_000), "model-b", 2000, 20_000, 200, false),
+        ],
+    );
+    mixed.session_id = "mixed-1".to_owned();
+
+    let src = make_source_events(dir.path(), "s1", Vec::new());
+    let filter_b = DashboardQueryFilter {
+        window: DashboardTimeWindow::default(),
+        model: Some("model-b".to_owned()),
+        ..DashboardQueryFilter::default()
+    };
+    let snap_b = build_dashboard_snapshot(
+        &[src],
+        true,
+        "",
+        &[mixed],
+        &[],
+        &filter_b,
+        StageTimings::default(),
+        TranscriptStatus::Ready,
+        ScanProgress::default(),
+    );
+    assert!(snap_b.conservation.ok, "{:?}", snap_b.conservation.checks);
+    assert_eq!(snap_b.conservation.drift_count, 0);
+    assert_eq!(snap_b.transcripts.totals.llm_turns, 1);
+    assert_eq!(snap_b.transcripts.totals.input_tokens, 2000);
+    assert_eq!(snap_b.transcripts.metrics.llm_turns, 1);
+    assert_eq!(snap_b.transcripts.metrics.total_input_tokens, 2000);
+    assert_eq!(snap_b.transcripts.usage_split.with_agy_fast.sessions, 0);
+    assert_eq!(snap_b.transcripts.usage_split.without_agy_fast.sessions, 1);
+    assert_eq!(
+        snap_b
+            .transcripts
+            .usage_split
+            .without_agy_fast
+            .total_input_tokens,
+        2000
+    );
+    assert!(
+        !snap_b.transcripts.sessions[0].uses_agy_fast,
+        "model-b view must not inherit uses_agy_fast from model-a turns"
+    );
+    assert_eq!(snap_b.savings.modeled_turn_elimination.with_sessions, 0);
+    assert_eq!(snap_b.savings.modeled_turn_elimination.without_sessions, 1);
+    assert_eq!(
+        snap_b
+            .savings
+            .modeled_turn_elimination
+            .avoided_turns_estimate,
+        0
     );
     Ok(())
 }

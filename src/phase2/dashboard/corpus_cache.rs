@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,7 +23,11 @@ const PARSE_BATCH_SIZE: usize = 256;
 enum CachedOutcome {
     Session(Box<AnalyzedSession>),
     Empty,
-    Skipped(SkippedTranscriptFile),
+}
+
+enum ParseSlot {
+    Cached(PathBuf, CachedTranscriptEntry),
+    Skipped(PathBuf, SkippedTranscriptFile),
 }
 
 #[derive(Debug, Clone)]
@@ -47,9 +51,12 @@ pub struct CorpusRefreshResult {
 }
 
 /// Stateful mtime + size cache avoiding re-parsing unchanged Antigravity transcripts.
+///
+/// Transient read failures (`Skipped`) are never cached so subsequent refreshes retry them.
 #[derive(Debug, Default)]
 pub struct TranscriptCorpusCache {
     entries: HashMap<PathBuf, CachedTranscriptEntry>,
+    last_skipped: Vec<SkippedTranscriptFile>,
 }
 
 impl TranscriptCorpusCache {
@@ -58,6 +65,7 @@ impl TranscriptCorpusCache {
         Self::default()
     }
 
+    #[inline(never)]
     pub fn refresh_corpus(
         &mut self,
         roots: &[PathBuf],
@@ -67,7 +75,6 @@ impl TranscriptCorpusCache {
         let walk_start = Instant::now();
         let root_strs: Vec<String> = roots
             .iter()
-            .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         let mut walk_skipped = Vec::new();
@@ -79,13 +86,11 @@ impl TranscriptCorpusCache {
         let walk_ms = duration_ms(walk_start);
 
         let total_files = files.len();
-        let mut present: BTreeSet<PathBuf> = BTreeSet::new();
         let mut to_parse: Vec<(PathBuf, String, u64, u128)> = Vec::new();
         let mut files_cached = 0usize;
 
         for file in &files {
             let path = PathBuf::from(file);
-            present.insert(path.clone());
             let Ok(meta) = fs::metadata(&path) else {
                 to_parse.push((path, file.clone(), 0, 0));
                 continue;
@@ -110,15 +115,19 @@ impl TranscriptCorpusCache {
         }
 
         let prev_len = self.entries.len();
-        self.entries.retain(|k, _| present.contains(k));
+        self.entries.retain(|k, _| {
+            k.to_str()
+                .is_some_and(|s| files.binary_search_by(|f| f.as_str().cmp(s)).is_ok())
+        });
         let evicted = self.entries.len() != prev_len;
         let files_parsed = to_parse.len();
-        let changed = evicted || files_parsed > 0;
         to_parse.sort_by_key(|a| std::cmp::Reverse(a.2));
 
         let parse_start = Instant::now();
         let mut bytes_parsed = 0u64;
         let mut scanned_files = files_cached;
+        let mut any_cached_update = false;
+        let mut fresh_skipped: Vec<SkippedTranscriptFile> = Vec::new();
 
         if let Some(cb) = progress_cb {
             cb(ScanProgress {
@@ -142,8 +151,7 @@ impl TranscriptCorpusCache {
         for chunk in to_parse.chunks(PARSE_BATCH_SIZE) {
             let chunk_bytes: u64 = chunk.iter().map(|(_, _, len, _)| *len).sum();
             let next_idx = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<(PathBuf, CachedTranscriptEntry)>>> =
-                (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+            let results = Mutex::new(Vec::with_capacity(chunk.len()));
             let worker_count = workers.min(chunk.len());
 
             std::thread::scope(|scope| {
@@ -154,37 +162,56 @@ impl TranscriptCorpusCache {
                             let Some((path, file_str, file_len, mtime_ns)) = chunk.get(i) else {
                                 break;
                             };
-                            let outcome = match load_single_analyzed_file(
+                            let slot_val = match load_single_analyzed_file(
                                 file_str,
                                 window.since_ms,
                                 window.until_ms,
                             ) {
-                                AnalyzedFileOutcome::Session(s) => CachedOutcome::Session(s),
-                                AnalyzedFileOutcome::Empty => CachedOutcome::Empty,
-                                AnalyzedFileOutcome::Skipped(sk) => CachedOutcome::Skipped(sk),
+                                AnalyzedFileOutcome::Skipped(sk) => {
+                                    ParseSlot::Skipped(path.clone(), sk)
+                                }
+                                other => {
+                                    let outcome = match other {
+                                        AnalyzedFileOutcome::Session(s) => {
+                                            CachedOutcome::Session(s)
+                                        }
+                                        AnalyzedFileOutcome::Empty
+                                        | AnalyzedFileOutcome::Skipped(_) => CachedOutcome::Empty,
+                                    };
+                                    ParseSlot::Cached(
+                                        path.clone(),
+                                        CachedTranscriptEntry {
+                                            file_len: *file_len,
+                                            mtime_ns: *mtime_ns,
+                                            since_ms: window.since_ms,
+                                            until_ms: window.until_ms,
+                                            outcome,
+                                        },
+                                    )
+                                }
                             };
-                            if let Some(slot) = slots.get(i)
-                                && let Ok(mut guard) = slot.lock()
-                            {
-                                *guard = Some((
-                                    path.clone(),
-                                    CachedTranscriptEntry {
-                                        file_len: *file_len,
-                                        mtime_ns: *mtime_ns,
-                                        since_ms: window.since_ms,
-                                        until_ms: window.until_ms,
-                                        outcome,
-                                    },
-                                ));
+                            if let Ok(mut guard) = results.lock() {
+                                guard.push(slot_val);
                             }
                         }
                     });
                 }
             });
 
-            for slot in slots {
-                if let Ok(Some((path, entry))) = slot.into_inner() {
-                    self.entries.insert(path, entry);
+            if let Ok(slots) = results.into_inner() {
+                for slot in slots {
+                    match slot {
+                        ParseSlot::Cached(path, entry) => {
+                            self.entries.insert(path, entry);
+                            any_cached_update = true;
+                        }
+                        ParseSlot::Skipped(path, sk) => {
+                            if self.entries.remove(&path).is_some() {
+                                any_cached_update = true;
+                            }
+                            fresh_skipped.push(sk);
+                        }
+                    }
                 }
             }
             parsed_so_far += chunk.len();
@@ -211,15 +238,22 @@ impl TranscriptCorpusCache {
         let parse_ms = duration_ms(parse_start);
         let mut sessions = Vec::new();
         let mut skipped_files = walk_skipped;
+        skipped_files.extend(fresh_skipped);
+        skipped_files.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.reason.cmp(&b.reason))
+        });
         for file in &files {
-            if let Some(entry) = self.entries.get(std::path::Path::new(file)) {
-                match &entry.outcome {
-                    CachedOutcome::Session(s) => sessions.push((**s).clone()),
-                    CachedOutcome::Skipped(sk) => skipped_files.push(sk.clone()),
-                    CachedOutcome::Empty => {}
-                }
+            if let Some(entry) = self.entries.get(std::path::Path::new(file))
+                && let CachedOutcome::Session(s) = &entry.outcome
+            {
+                sessions.push((**s).clone());
             }
         }
+        let changed = evicted || any_cached_update || skipped_files != self.last_skipped;
+        self.last_skipped.clone_from(&skipped_files);
 
         let progress = ScanProgress {
             phase: "ready".to_owned(),

@@ -2,8 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -17,28 +16,35 @@ use super::{DashboardQueryFilter, DashboardTimeWindow};
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const LIVE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub(super) const SSE_RESPONSE_HEADER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
 
 pub(super) struct ParsedRequest {
     pub(super) method: String,
     pub(super) path: String,
     pub(super) query: String,
-    headers: HashMap<String, String>,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
 }
 
+#[inline(never)]
 pub(super) fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<Option<ParsedRequest>, &'static str> {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|_| "500 Internal Server Error")?,
-    );
+    let max_read = u64::try_from(MAX_HEADER_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let limited = stream
+        .try_clone()
+        .map_err(|_| "500 Internal Server Error")?
+        .take(max_read);
+    let mut reader = BufReader::new(limited);
     let mut total_bytes = 0usize;
     let mut lines = Vec::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(|_| "400 Bad Request")?;
+        let mut buf = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| "400 Bad Request")?;
         if read == 0 {
             return if lines.is_empty() {
                 Ok(None)
@@ -50,6 +56,7 @@ pub(super) fn read_http_request(
         if total_bytes > MAX_HEADER_BYTES {
             return Err("431 Request Header Fields Too Large");
         }
+        let line = std::str::from_utf8(&buf).map_err(|_| "400 Bad Request")?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -68,49 +75,65 @@ pub(super) fn read_http_request(
         return Err("400 Bad Request");
     }
     let (path, query) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
-    let mut headers = HashMap::new();
+    let (mut host, mut origin, mut sec_fetch_site) = (None, None, None);
     for line in lines.iter().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(v.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(v.trim().to_owned());
+            }
         }
     }
     Ok(Some(ParsedRequest {
         method: method.to_owned(),
         path: path.to_owned(),
         query: query.to_owned(),
-        headers,
+        host,
+        origin,
+        sec_fetch_site,
     }))
 }
 
+fn is_loopback_host_port(host: &str, port: u16) -> bool {
+    let Some((name, port_str)) = host.trim().rsplit_once(':') else {
+        return false;
+    };
+    port_str.parse::<u16>().ok() == Some(port)
+        && (name.eq_ignore_ascii_case("127.0.0.1")
+            || name.eq_ignore_ascii_case("localhost")
+            || name.eq_ignore_ascii_case("[::1]"))
+}
+
 fn is_allowed_host(host: &str, port: u16) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    h == format!("127.0.0.1:{port}")
-        || h == format!("localhost:{port}")
-        || h == format!("[::1]:{port}")
+    is_loopback_host_port(host, port)
 }
 
 fn is_allowed_origin(origin: &str, port: u16) -> bool {
-    let o = origin.trim().to_ascii_lowercase();
-    o == format!("http://127.0.0.1:{port}")
-        || o == format!("http://localhost:{port}")
-        || o == format!("http://[::1]:{port}")
+    let t = origin.trim();
+    t.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        && t.get(7..).is_some_and(|h| is_loopback_host_port(h, port))
 }
 
 pub(super) fn validate_local_request(req: &ParsedRequest, port: u16) -> Result<(), &'static str> {
-    let Some(host) = req.headers.get("host") else {
+    let Some(host) = req.host.as_deref() else {
         return Err("403 Forbidden");
     };
     if !is_allowed_host(host, port) {
         return Err("403 Forbidden");
     }
-    if let Some(origin) = req.headers.get("origin")
+    if let Some(origin) = req.origin.as_deref()
         && !is_allowed_origin(origin, port)
     {
         return Err("403 Forbidden");
     }
     if req
-        .headers
-        .get("sec-fetch-site")
+        .sec_fetch_site
+        .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
     {
         return Err("403 Forbidden");
@@ -237,25 +260,38 @@ pub(super) fn parse_query_filter(
         if days.is_some() && since_ms.is_some() {
             return Err("Cannot combine days and since".to_owned());
         }
-        let resolved_since = if let Some(d) = days {
-            let now = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|dur| i64::try_from(dur.as_millis()).ok())
-                .unwrap_or(0);
-            Some(now.saturating_sub(i64::try_from(d).unwrap_or(7).saturating_mul(86_400_000)))
-        } else {
-            since_ms
-        };
-        if let (Some(s), Some(u)) = (resolved_since, until_ms)
-            && s > u
+        if days.is_some()
+            && until_ms.is_none()
+            && default_window.days == days
+            && default_window.until_ms.is_none()
         {
-            return Err("since must be <= until".to_owned());
-        }
-        DashboardTimeWindow {
-            since_ms: resolved_since,
-            until_ms,
-            days,
+            default_window
+        } else {
+            let resolved_since = if let Some(d) = days {
+                let now = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|dur| i64::try_from(dur.as_millis()).ok())
+                    .unwrap_or(0);
+                // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
+                let bucketed_now = now - now.rem_euclid(60_000);
+                Some(
+                    bucketed_now
+                        .saturating_sub(i64::try_from(d).unwrap_or(7).saturating_mul(86_400_000)),
+                )
+            } else {
+                since_ms
+            };
+            if let (Some(s), Some(u)) = (resolved_since, until_ms)
+                && s > u
+            {
+                return Err("since must be <= until".to_owned());
+            }
+            DashboardTimeWindow {
+                since_ms: resolved_since,
+                until_ms,
+                days,
+            }
         }
     } else {
         default_window
@@ -274,6 +310,7 @@ pub(super) fn parse_query_filter(
     ))
 }
 
+#[inline(never)]
 pub(super) fn write_simple_response(
     stream: &mut TcpStream,
     status: &str,

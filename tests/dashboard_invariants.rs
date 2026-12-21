@@ -246,6 +246,25 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
     let (st, _, _) = http_request(addr, "GET", "/../../etc/passwd", &[])?;
     assert!(st.contains("404"), "expected 404 for traversal, got {st}");
 
+    // Oversized header line without newline must fail with 431 within bounded read memory.
+    {
+        let mut s = TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let big = "a".repeat(20_000);
+        let payload = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Big: {big}",
+            addr.port()
+        );
+        let _ = s.write_all(payload.as_bytes());
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 431"),
+            "expected 431 for oversized header line, got {:?}",
+            resp.lines().next()
+        );
+    }
+
     for path in ["/", "/app.css", "/app.js", "/api/snapshot?sync=1"] {
         let (st, head, body) = http_request(addr, "GET", path, &[])?;
         assert!(st.contains("200"), "{path} returned {st}");
@@ -378,6 +397,7 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
         .env("AGY_FAST_TELEMETRY_DIR", &telem_dir)
         .env("AGY_FAST_TELEMETRY", "1")
         .env_remove("GEMINI_HOME")
+        .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .args(["dashboard", "--export", &out_html.to_string_lossy()])
         .output()?;
     assert!(
@@ -414,5 +434,175 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     assert!(snap.conservation.ok);
     assert_eq!(snap.telemetry.summary.tokens_saved, 123);
     let _ = Value::Null;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn transient_skipped_file_retried_and_telemetry_read_errors_reported()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let brain_dir = tempfile::tempdir()?;
+    let sess_dir = brain_dir.path().join("sess-perm");
+    fs::create_dir_all(&sess_dir)?;
+    let tx_path = sess_dir.join("transcript.jsonl");
+    let tx_line = json!({
+        "step_index": 0,
+        "type": "PLANNER_RESPONSE",
+        "model": "gemini-pro",
+        "created_at": "2026-12-19T12:00:00Z",
+        "input_tokens": 1200,
+        "cache_read_tokens": 3000,
+        "output_tokens": 150
+    });
+    fs::write(&tx_path, format!("{tx_line}\n"))?;
+    fs::set_permissions(&tx_path, fs::Permissions::from_mode(0o000))?;
+
+    let can_bypass = fs::File::open(&tx_path).is_ok();
+    let mut cache = TranscriptCorpusCache::new();
+    let roots = vec![brain_dir.path().to_path_buf()];
+    if can_bypass {
+        fs::set_permissions(&tx_path, fs::Permissions::from_mode(0o644))?;
+    } else {
+        let first = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+        assert_eq!(first.sessions.len(), 0);
+        assert_eq!(first.skipped_files.len(), 1);
+        assert!(first.changed);
+
+        // Second refresh while still unreadable stays skipped without spurious change churn.
+        let second = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+        assert_eq!(second.sessions.len(), 0);
+        assert_eq!(second.skipped_files.len(), 1);
+        assert!(!second.changed);
+
+        // Restore permissions without altering file size or mtime; cache must retry and recover.
+        fs::set_permissions(&tx_path, fs::Permissions::from_mode(0o644))?;
+        let recovered = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+        assert_eq!(recovered.sessions.len(), 1);
+        assert_eq!(recovered.skipped_files.len(), 0);
+        assert!(recovered.changed);
+    }
+
+    // Telemetry segment open failure must surface in telemetryReadErrors.
+    let telem_root = tempfile::tempdir()?;
+    let src = make_telem_source(telem_root.path());
+    fs::create_dir_all(&src.paths.telemetry_dir)?;
+    let seg_path = src.paths.telemetry_dir.join(ACTIVE_SEGMENT_NAME);
+    let ev = make_event(1_797_700_000_000, 100, None);
+    fs::write(&seg_path, format!("{}\n", serde_json::to_string(&ev)?))?;
+    fs::set_permissions(&seg_path, fs::Permissions::from_mode(0o000))?;
+    let telem_bypass = fs::File::open(&seg_path).is_ok();
+    if telem_bypass {
+        fs::set_permissions(&seg_path, fs::Permissions::from_mode(0o644))?;
+    } else {
+        let mut server = DashboardServer::start(DashboardServerConfig {
+            port: Some(0),
+            initial_window: DashboardTimeWindow::default(),
+            sources: DashboardDataSources {
+                telemetry_sources: Some(vec![src]),
+                transcript_roots: Some(vec![brain_dir.path().to_path_buf()]),
+                telemetry_enabled: Some(true),
+            },
+            poll_interval_ms: 50,
+        })?;
+        let (st, _, body) = http_request(server.addr(), "GET", "/api/snapshot?sync=1", &[])?;
+        server.shutdown();
+        fs::set_permissions(&seg_path, fs::Permissions::from_mode(0o644))?;
+        assert!(st.contains("200"), "unexpected status: {st}");
+        let snap: DashboardSnapshot = serde_json::from_str(&body)?;
+        assert!(
+            snap.telemetry.telemetry_read_errors >= 1,
+            "expected telemetryReadErrors >= 1, got {}",
+            snap.telemetry.telemetry_read_errors
+        );
+        assert_eq!(snap.telemetry.sources[0].read_errors, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn non_initial_cached_window_refreshes_and_window_cache_stays_bounded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let telem_root = tempfile::tempdir()?;
+    let brain_root = tempfile::tempdir()?;
+    let src = make_telem_source(telem_root.path());
+    fs::create_dir_all(&src.paths.telemetry_dir)?;
+
+    let sdir = brain_root.path().join("sess-watch");
+    fs::create_dir_all(&sdir)?;
+    let tx_path = sdir.join("transcript.jsonl");
+    let step0 = json!({
+        "step_index": 0,
+        "type": "PLANNER_RESPONSE",
+        "model": "gemini-pro",
+        "created_at": "2026-12-19T12:00:00Z",
+        "input_tokens": 1000,
+        "cache_read_tokens": 0,
+        "output_tokens": 50
+    });
+    fs::write(&tx_path, format!("{step0}\n"))?;
+
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow {
+            since_ms: Some(1_797_638_400_000),
+            until_ms: None,
+            days: Some(7),
+        },
+        sources: DashboardDataSources {
+            telemetry_sources: Some(vec![src]),
+            transcript_roots: Some(vec![brain_root.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 15,
+    })?;
+    let addr = server.addr();
+
+    // Load a non-initial window (`since=2026-12-18`) and check initial totals.
+    let q = "/api/snapshot?sync=1&since=2026-12-18T00:00:00Z";
+    let (st, _, body1) = http_request(addr, "GET", q, &[])?;
+    assert!(st.contains("200"), "unexpected status: {st}");
+    let snap1: DashboardSnapshot = serde_json::from_str(&body1)?;
+    assert_eq!(snap1.transcripts.totals.input_tokens, 1000);
+
+    // Append a new step and wait for watcher poll to refresh the non-initial cached window.
+    let step1 = json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "model": "gemini-pro",
+        "created_at": "2026-12-19T12:01:00Z",
+        "input_tokens": 500,
+        "cache_read_tokens": 0,
+        "output_tokens": 25
+    });
+    fs::write(&tx_path, format!("{step0}\n{step1}\n"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut refreshed_tokens = 0u64;
+    while Instant::now() < deadline {
+        let (_, _, body2) = http_request(addr, "GET", q, &[])?;
+        let snap2: DashboardSnapshot = serde_json::from_str(&body2)?;
+        refreshed_tokens = snap2.transcripts.totals.input_tokens;
+        if refreshed_tokens == 1500 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        refreshed_tokens, 1500,
+        "non-initial cached window must refresh after transcript change"
+    );
+
+    // Request more distinct windows than MAX_CACHED_WINDOWS (4) and ensure all still serve 200.
+    for day in 10..=16 {
+        let wq = format!("/api/snapshot?sync=1&since=2026-12-{day:02}T00:00:00Z");
+        let (wst, _, wbody) = http_request(addr, "GET", &wq, &[])?;
+        assert!(wst.contains("200"), "{wq} returned {wst}");
+        let wsnap: DashboardSnapshot = serde_json::from_str(&wbody)?;
+        assert!(wsnap.conservation.ok);
+    }
+
+    server.shutdown();
     Ok(())
 }

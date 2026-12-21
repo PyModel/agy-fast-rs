@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,8 +18,8 @@ use crate::phase2::telemetry::{
 use crate::utils::telemetry::{is_telemetry_enabled, read_events};
 
 use super::http::{
-    LIVE_CSP, parse_query_filter, read_http_request, validate_local_request, write_simple_response,
-    write_sse_event,
+    SSE_RESPONSE_HEADER, parse_query_filter, read_http_request, validate_local_request,
+    write_simple_response, write_sse_event,
 };
 use super::ledger::{
     DashboardSnapshot, ScanProgress, StageTimings, TranscriptCorpusCache, TranscriptStatus,
@@ -34,6 +33,7 @@ use super::{
 const DEFAULT_PORT: u16 = 4878;
 const MAX_HTTP_CONNS: usize = 32;
 const MAX_SSE_CONNS: usize = 16;
+const MAX_CACHED_WINDOWS: usize = 4;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const DEFAULT_POLL_MS: u64 = 50;
 const TRANSCRIPT_POLL_EVERY_TICKS: u64 = 40;
@@ -72,6 +72,12 @@ struct CachedWindowSnapshot {
     parse_ms: f64,
 }
 
+struct WindowCacheEntry {
+    window: DashboardTimeWindow,
+    cache: TranscriptCorpusCache,
+    last_used: u64,
+}
+
 type WindowKey = (Option<i64>, Option<i64>);
 type SnapshotCacheKey = (WindowKey, u64, u64, bool);
 
@@ -89,8 +95,9 @@ struct SharedDashboardState {
     telemetry_stores: RwLock<Vec<SourceEvents>>,
     telemetry_ms: Mutex<f64>,
     telemetry_version: AtomicU64,
-    corpus_cache: Mutex<TranscriptCorpusCache>,
-    windows: RwLock<HashMap<WindowKey, CachedWindowSnapshot>>,
+    corpus_caches: Mutex<Vec<(WindowKey, WindowCacheEntry)>>,
+    window_access_seq: AtomicU64,
+    windows: RwLock<Vec<(WindowKey, CachedWindowSnapshot)>>,
     cached_unfiltered_json: RwLock<Option<CachedSerializedJson>>,
     initial_window: DashboardTimeWindow,
     transcript_ready: AtomicBool,
@@ -151,36 +158,94 @@ impl SharedDashboardState {
         (stores, ms)
     }
 
+    fn next_access_seq(&self) -> u64 {
+        self.window_access_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    fn evict_oldest_window_locked(
+        &self,
+        caches: &mut Vec<(WindowKey, WindowCacheEntry)>,
+        keep: WindowKey,
+    ) -> bool {
+        let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
+        let mut evicted = false;
+        while caches.len() >= MAX_CACHED_WINDOWS {
+            let victim = caches
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| *k != keep && *k != init_key)
+                .min_by_key(|(_, (_, entry))| entry.last_used)
+                .or_else(|| {
+                    caches
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (k, _))| *k != keep)
+                        .min_by_key(|(_, (_, entry))| entry.last_used)
+                })
+                .map(|(idx, (k, _))| (idx, *k));
+            let Some((idx, victim_key)) = victim else {
+                break;
+            };
+            caches.swap_remove(idx);
+            if let Ok(mut list) = self.windows.write() {
+                list.retain(|(k, _)| *k != victim_key);
+            }
+            evicted = true;
+        }
+        evicted
+    }
+
+    #[inline(never)]
     fn ensure_window_loaded(&self, window: DashboardTimeWindow, force_sync: bool) {
         let key = (window.since_ms, window.until_ms);
-        let already = self.windows.read().is_ok_and(|map| map.contains_key(&key));
+        let already = self
+            .windows
+            .read()
+            .is_ok_and(|list| list.iter().any(|(k, _)| *k == key));
         if already && !force_sync {
+            if let Ok(mut caches) = self.corpus_caches.lock()
+                && let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key)
+            {
+                entry.last_used = self.next_access_seq();
+            }
             return;
         }
-        let Ok(mut cache) = self.corpus_cache.lock() else {
+        let Ok(mut caches) = self.corpus_caches.lock() else {
             return;
         };
         // Re-check under lock to avoid duplicate cold scans from concurrent tabs.
-        if !force_sync && self.windows.read().is_ok_and(|map| map.contains_key(&key)) {
+        if !force_sync
+            && self
+                .windows
+                .read()
+                .is_ok_and(|list| list.iter().any(|(k, _)| *k == key))
+        {
+            if let Some((_, entry)) = caches.iter_mut().find(|(k, _)| *k == key) {
+                entry.last_used = self.next_access_seq();
+            }
             return;
         }
-        let result = cache.refresh_corpus(&self.transcript_roots, window, None);
-        if let Ok(mut map) = self.windows.write() {
-            map.insert(
-                key,
-                CachedWindowSnapshot {
-                    sessions: result.sessions,
-                    skipped_files: result.skipped_files,
-                    progress: result.progress,
-                    walk_ms: result.walk_ms,
-                    parse_ms: result.parse_ms,
-                },
-            );
+        let existing_pos = caches.iter().position(|(k, _)| *k == key);
+        let evicted = if existing_pos.is_some() {
+            false
+        } else {
+            self.evict_oldest_window_locked(&mut caches, key)
+        };
+        let seq = self.next_access_seq();
+        let entry = cache_entry_for(&mut caches, key, window, seq);
+        let result = entry
+            .cache
+            .refresh_corpus(&self.transcript_roots, window, None);
+        let changed = result.changed;
+        if let Ok(mut list) = self.windows.write() {
+            upsert_window(&mut list, key, snap_from_refresh(result));
         }
         if key == (self.initial_window.since_ms, self.initial_window.until_ms) {
             self.transcript_ready.store(true, Ordering::Release);
         }
-        if result.changed {
+        if changed || evicted {
             self.transcript_version.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -194,7 +259,10 @@ impl SharedDashboardState {
         if wait_for_transcripts {
             self.ensure_window_loaded(filter.window, false);
         } else if key != (self.initial_window.since_ms, self.initial_window.until_ms) {
-            let has_key = self.windows.read().is_ok_and(|map| map.contains_key(&key));
+            let has_key = self
+                .windows
+                .read()
+                .is_ok_and(|list| list.iter().any(|(k, _)| *k == key));
             if !has_key {
                 self.ensure_window_loaded(filter.window, false);
             }
@@ -204,7 +272,9 @@ impl SharedDashboardState {
         let stores_guard = self.telemetry_stores.read().ok();
         let stores_slice: &[SourceEvents] = stores_guard.as_deref().map_or(&[], Vec::as_slice);
         let windows_guard = self.windows.read().ok();
-        let cached_win = windows_guard.as_ref().and_then(|map| map.get(&key));
+        let cached_win = windows_guard
+            .as_deref()
+            .and_then(|list| find_window(list, key));
         let (sessions, skipped, progress, walk_ms, parse_ms, status) = if let Some(cw) = cached_win
         {
             (
@@ -340,8 +410,9 @@ impl DashboardServer {
             telemetry_stores: RwLock::new(Vec::new()),
             telemetry_ms: Mutex::new(0.0),
             telemetry_version: AtomicU64::new(1),
-            corpus_cache: Mutex::new(TranscriptCorpusCache::new()),
-            windows: RwLock::new(HashMap::new()),
+            corpus_caches: Mutex::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
+            window_access_seq: AtomicU64::new(0),
+            windows: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
             cached_unfiltered_json: RwLock::new(None),
             initial_window: config.initial_window,
             transcript_ready: AtomicBool::new(false),
@@ -358,6 +429,8 @@ impl DashboardServer {
             active_sse: AtomicUsize::new(0),
         });
 
+        // Capture fingerprint before preload so events appended during preload trigger a reload.
+        let initial_fp = compute_telemetry_fingerprint(&telem_sources);
         // Preload NDJSON telemetry synchronously so initial `/` and `/api/snapshot` respond in < 50 ms.
         let (initial_stores, initial_ms) = state.read_telemetry_now();
         if let Ok(mut g) = state.telemetry_stores.write() {
@@ -379,23 +452,20 @@ impl DashboardServer {
                     }
                     cb_state.bump_notify();
                 };
-                if let Ok(mut cache) = scan_state.corpus_cache.lock() {
-                    let result = cache.refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
+                if let Ok(mut caches) = scan_state.corpus_caches.lock() {
                     let key = (win.since_ms, win.until_ms);
-                    if let Ok(mut map) = scan_state.windows.write() {
-                        map.insert(
-                            key,
-                            CachedWindowSnapshot {
-                                sessions: result.sessions,
-                                skipped_files: result.skipped_files,
-                                progress: result.progress.clone(),
-                                walk_ms: result.walk_ms,
-                                parse_ms: result.parse_ms,
-                            },
-                        );
+                    let seq = scan_state.next_access_seq();
+                    let entry = cache_entry_for(&mut caches, key, win, seq);
+                    let result =
+                        entry
+                            .cache
+                            .refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
+                    let progress = result.progress.clone();
+                    if let Ok(mut list) = scan_state.windows.write() {
+                        upsert_window(&mut list, key, snap_from_refresh(result));
                     }
                     if let Ok(mut g) = scan_state.scan_progress.write() {
-                        *g = result.progress;
+                        *g = progress;
                     }
                 }
                 scan_state.transcript_ready.store(true, Ordering::Release);
@@ -408,7 +478,9 @@ impl DashboardServer {
         let poll_ms = config.poll_interval_ms.clamp(15, 1_000);
         let watch_handle = thread::Builder::new()
             .name("agy-fast-dash-watch".to_owned())
-            .spawn(move || run_watcher_loop(&watch_state, Duration::from_millis(poll_ms)))
+            .spawn(move || {
+                run_watcher_loop(&watch_state, Duration::from_millis(poll_ms), initial_fp);
+            })
             .map_err(|err| format!("Failed to start live watcher thread: {err}"))?;
 
         let accept_state = Arc::clone(&state);
@@ -427,10 +499,9 @@ impl DashboardServer {
                     };
                     if accept_state.active_http.load(Ordering::Relaxed) >= MAX_HTTP_CONNS {
                         let mut s = stream;
-                        let _ = write_simple_response(
+                        respond_text(
                             &mut s,
                             "503 Service Unavailable",
-                            "text/plain; charset=utf-8",
                             b"Too many connections",
                             false,
                         );
@@ -556,9 +627,66 @@ fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> TelemetryFinger
     }
 }
 
-fn run_watcher_loop(state: &SharedDashboardState, interval: Duration) {
+fn cache_entry_for(
+    caches: &mut Vec<(WindowKey, WindowCacheEntry)>,
+    key: WindowKey,
+    window: DashboardTimeWindow,
+    seq: u64,
+) -> &mut WindowCacheEntry {
+    let pos = if let Some(p) = caches.iter().position(|(k, _)| *k == key) {
+        p
+    } else {
+        caches.push((
+            key,
+            WindowCacheEntry {
+                window,
+                cache: TranscriptCorpusCache::new(),
+                last_used: seq,
+            },
+        ));
+        caches.len() - 1
+    };
+    let entry = &mut caches[pos].1;
+    entry.window = window;
+    entry.last_used = seq;
+    entry
+}
+
+fn snap_from_refresh(result: super::ledger::CorpusRefreshResult) -> CachedWindowSnapshot {
+    CachedWindowSnapshot {
+        sessions: result.sessions,
+        skipped_files: result.skipped_files,
+        progress: result.progress,
+        walk_ms: result.walk_ms,
+        parse_ms: result.parse_ms,
+    }
+}
+
+fn upsert_window(
+    list: &mut Vec<(WindowKey, CachedWindowSnapshot)>,
+    key: WindowKey,
+    snap: CachedWindowSnapshot,
+) {
+    if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == key) {
+        *existing = snap;
+    } else {
+        list.push((key, snap));
+    }
+}
+
+fn find_window(
+    list: &[(WindowKey, CachedWindowSnapshot)],
+    key: WindowKey,
+) -> Option<&CachedWindowSnapshot> {
+    list.iter().find(|(k, _)| *k == key).map(|(_, snap)| snap)
+}
+
+fn run_watcher_loop(
+    state: &SharedDashboardState,
+    interval: Duration,
+    mut last_fp: TelemetryFingerprint,
+) {
     let mut sources = state.active_telemetry_sources();
-    let mut last_fp = compute_telemetry_fingerprint(&sources);
     let mut tick = 0u64;
 
     while !state.shutdown.load(Ordering::Acquire) {
@@ -588,41 +716,51 @@ fn run_watcher_loop(state: &SharedDashboardState, interval: Duration) {
 
         if tick.is_multiple_of(TRANSCRIPT_POLL_EVERY_TICKS)
             && state.transcript_ready.load(Ordering::Acquire)
+            && let Ok(mut caches) = state.corpus_caches.lock()
         {
-            let win = state.initial_window;
-            if let Ok(mut cache) = state.corpus_cache.lock() {
-                let result = cache.refresh_corpus(&state.transcript_roots, win, None);
+            let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
+            let mut updates: Vec<(WindowKey, CachedWindowSnapshot)> = Vec::new();
+            let mut init_progress: Option<ScanProgress> = None;
+            for (key, entry) in caches.iter_mut() {
+                let result =
+                    entry
+                        .cache
+                        .refresh_corpus(&state.transcript_roots, entry.window, None);
                 if result.changed {
-                    let key = (win.since_ms, win.until_ms);
-                    if let Ok(mut map) = state.windows.write() {
-                        map.insert(
-                            key,
-                            CachedWindowSnapshot {
-                                sessions: result.sessions,
-                                skipped_files: result.skipped_files,
-                                progress: result.progress.clone(),
-                                walk_ms: result.walk_ms,
-                                parse_ms: result.parse_ms,
-                            },
-                        );
+                    if *key == init_key {
+                        init_progress = Some(result.progress.clone());
                     }
-                    if let Ok(mut g) = state.scan_progress.write() {
-                        *g = result.progress;
-                    }
-                    state.transcript_version.fetch_add(1, Ordering::AcqRel);
-                    state.bump_notify();
+                    updates.push((*key, snap_from_refresh(result)));
                 }
+            }
+            if !updates.is_empty() {
+                if let Ok(mut list) = state.windows.write() {
+                    for (key, snap) in updates {
+                        upsert_window(&mut list, key, snap);
+                    }
+                }
+                if let Some(prog) = init_progress
+                    && let Ok(mut g) = state.scan_progress.write()
+                {
+                    *g = prog;
+                }
+                state.transcript_version.fetch_add(1, Ordering::AcqRel);
+                state.bump_notify();
             }
         }
     }
 }
 
+#[inline(never)]
+fn respond_text(stream: &mut TcpStream, status: &str, body: &[u8], head_only: bool) {
+    let _ = write_simple_response(stream, status, "text/plain; charset=utf-8", body, head_only);
+}
+
 fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &DashboardQueryFilter) {
     if state.active_sse.load(Ordering::Relaxed) >= MAX_SSE_CONNS {
-        let _ = write_simple_response(
+        respond_text(
             &mut stream,
             "503 Service Unavailable",
-            "text/plain; charset=utf-8",
             b"Too many SSE subscribers",
             false,
         );
@@ -631,18 +769,7 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &Dash
     state.active_sse.fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let header = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: text/event-stream; charset=utf-8\r\n\
-         Content-Security-Policy: {LIVE_CSP}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Referrer-Policy: no-referrer\r\n\
-         Cache-Control: no-cache\r\n\
-         X-Accel-Buffering: no\r\n\
-         Connection: keep-alive\r\n\r\n"
-    );
-    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+    if stream.write_all(SSE_RESPONSE_HEADER).is_err() || stream.flush().is_err() {
         state.active_sse.fetch_sub(1, Ordering::Relaxed);
         return;
     }
@@ -713,22 +840,15 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
         Ok(Some(req)) => req,
         Ok(None) => return,
         Err(status) => {
-            let _ = write_simple_response(
-                &mut stream,
-                status,
-                "text/plain; charset=utf-8",
-                status.as_bytes(),
-                false,
-            );
+            respond_text(&mut stream, status, status.as_bytes(), false);
             return;
         }
     };
 
     if let Err(status) = validate_local_request(&req, state.port) {
-        let _ = write_simple_response(
+        respond_text(
             &mut stream,
             status,
-            "text/plain; charset=utf-8",
             b"Forbidden: loopback Host/Origin required",
             req.method == "HEAD",
         );
@@ -739,10 +859,9 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
         "GET" => false,
         "HEAD" => true,
         _ => {
-            let _ = write_simple_response(
+            respond_text(
                 &mut stream,
                 "405 Method Not Allowed",
-                "text/plain; charset=utf-8",
                 b"Method Not Allowed",
                 false,
             );
@@ -751,13 +870,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
     };
 
     if req.path.contains("..") || req.path.contains('\\') {
-        let _ = write_simple_response(
-            &mut stream,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"Not Found",
-            head_only,
-        );
+        respond_text(&mut stream, "404 Not Found", b"Not Found", head_only);
         return;
     }
 
@@ -823,10 +936,9 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
                     );
                 }
                 Err(_) => {
-                    let _ = write_simple_response(
+                    respond_text(
                         &mut stream,
                         "500 Internal Server Error",
-                        "text/plain; charset=utf-8",
                         b"Serialization failed",
                         head_only,
                     );
@@ -844,13 +956,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
             handle_sse(stream, state, &filter);
         }
         _ => {
-            let _ = write_simple_response(
-                &mut stream,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                b"Not Found",
-                head_only,
-            );
+            respond_text(&mut stream, "404 Not Found", b"Not Found", head_only);
         }
     }
 }
