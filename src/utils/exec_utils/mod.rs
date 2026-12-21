@@ -1,6 +1,7 @@
 //! Port of `src/utils/exec-utils.ts` — child-process execution, output decoding,
 //! environment normalization, active-child tracking, and Windows shell routing.
 
+pub mod busy_retry;
 pub mod decode;
 pub mod spawn;
 pub mod windows;
