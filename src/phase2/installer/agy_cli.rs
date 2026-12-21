@@ -368,7 +368,7 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
     };
     let (mut error_count, mut warning_count) = (0usize, 0usize);
     let mut cause = None;
-    let mut verdict = ok.then_some(true);
+    let mut verdict = None;
     if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(findings) = parsed.get("findings").and_then(Value::as_array)
     {
