@@ -32,9 +32,9 @@ jobs:
           - mode: whole-binary
             filter: ""
             iterations: 200
-          - mode: single-test
-            filter: "non_initial_cached_window_refreshes_and_window_cache_stays_bounded --exact"
-            iterations: 200
+          - mode: early-rejection
+            filter: "early_rejection_reaches_a_client_that_is_still_sending --exact"
+            iterations: 30
     steps:
       - name: Checkout repository
         timeout-minutes: 3

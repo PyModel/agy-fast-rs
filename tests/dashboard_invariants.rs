@@ -378,16 +378,27 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
     assert_eq!(cold.progress.files_parsed, 120);
     assert_eq!(cold.progress.files_cached, 0);
 
-    let warm_start = Instant::now();
-    let warm = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
-    let warm_ms = warm_start.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(warm.sessions.len(), 120);
-    assert_eq!(warm.progress.files_parsed, 0);
-    assert_eq!(warm.progress.files_cached, 120);
-    assert!(!warm.changed);
+    // The budget applies to the fastest of several warm refreshes. One wall-clock
+    // sample also measures scheduler noise from sibling tests (it went to 28 ms on
+    // a loaded Windows runner); a refresh that re-parses files is slow every time.
+    let mut warm_samples_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let warm_start = Instant::now();
+        let warm = cache.refresh_corpus(&roots, DashboardTimeWindow::default(), None);
+        warm_samples_ms.push(warm_start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(warm.sessions.len(), 120);
+        assert_eq!(warm.progress.files_parsed, 0);
+        assert_eq!(warm.progress.files_cached, 120);
+        assert!(!warm.changed);
+    }
+    let warm_ms = warm_samples_ms
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     assert!(
         warm_ms < 20.0,
-        "expected warm cache refresh < 20ms for 120 files, got {warm_ms:.2}ms"
+        "expected warm cache refresh < 20ms for 120 files, best of 5 was {warm_ms:.2}ms \
+         (samples {warm_samples_ms:.2?})"
     );
 
     // Mutate 1 file and verify incremental refresh only re-parses that 1 file.
@@ -409,6 +420,55 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
     assert_eq!(inc.progress.files_parsed, 1);
     assert_eq!(inc.progress.files_cached, 119);
     assert!(inc.changed);
+    Ok(())
+}
+
+/// A client still sending when the server rejects its request must receive the
+/// rejection. Closing a socket with unread input sends RST, which throws away
+/// the response already written (os error 10054 on Windows, 54/104 on Unix).
+#[test]
+fn early_rejection_reaches_a_client_that_is_still_sending() -> Result<(), Box<dyn std::error::Error>>
+{
+    let telem_root = tempfile::tempdir()?;
+    let server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow::default(),
+        sources: DashboardDataSources {
+            telemetry_sources: Some(vec![make_telem_source(telem_root.path())]),
+            transcript_roots: Some(Vec::new()),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 50,
+    })?;
+    let addr = server.addr();
+    for attempt in 0..20 {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut writer = stream.try_clone()?;
+        let port = addr.port();
+        let sender = std::thread::spawn(move || {
+            let head = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Big: ");
+            let _ = writer.write_all(head.as_bytes());
+            let chunk = [b'a'; 4096];
+            for _ in 0..64 {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = stream;
+        let mut received = Vec::new();
+        let read = reader.read_to_end(&mut received);
+        let _ = sender.join();
+        let text = String::from_utf8_lossy(&received);
+        assert!(
+            text.starts_with("HTTP/1.1 431"),
+            "attempt {attempt}: expected the 431 response, got read result {read:?} \
+             and {} bytes: {:?}",
+            received.len(),
+            text.lines().next()
+        );
+    }
     Ok(())
 }
 
