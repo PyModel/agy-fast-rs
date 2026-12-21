@@ -98,22 +98,147 @@ async fn read_input_file_payload(
     parse_json_payload(file_text, tool)
 }
 
+/// Telemetry-enriched outcome of a `--cli` invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct CliRunOutcome {
+    pub(crate) exit_code: u8,
+    pub(crate) batch_size: u32,
+    pub(crate) effective_cwd: Option<PathBuf>,
+    pub(crate) error_text: String,
+    pub(crate) is_help: bool,
+}
+
+impl CliRunOutcome {
+    const fn help() -> Self {
+        Self {
+            exit_code: 0,
+            batch_size: 1,
+            effective_cwd: None,
+            error_text: String::new(),
+            is_help: true,
+        }
+    }
+
+    fn err(msg: String, effective_cwd: Option<PathBuf>) -> Self {
+        Self {
+            exit_code: 1,
+            batch_size: 1,
+            effective_cwd,
+            error_text: msg,
+            is_help: false,
+        }
+    }
+}
+
 fn write_stderr_line(msg: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{msg}");
     let _ = stderr.flush();
 }
 
+fn known_cli_tool_label(msg: &str) -> Option<&'static str> {
+    for tool in [
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+        "apply_edits",
+        "run_checks",
+    ] {
+        let needle = format!("'{tool}'");
+        if msg.contains(&needle) {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+/// Maps CLI parser / pre-execution errors to structured, caller-value-free summaries so
+/// rejected arguments or arbitrary caller tokens are never persisted into local telemetry.
+fn sanitize_cli_error_for_telemetry(msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("error: unknown option ") {
+        return known_cli_tool_label(msg).map_or_else(
+            || "Error: Unknown option".to_owned(),
+            |t| format!("Error: Unknown option for '{t}'"),
+        );
+    }
+    if lower.starts_with("error: unknown --cli command ") {
+        return "Error: unknown --cli command".to_owned();
+    }
+    if lower.starts_with("error: cannot pass ") {
+        return "Error: Cannot pass duplicate flag".to_owned();
+    }
+    if lower.starts_with("error: cannot combine ") {
+        return "Error: Cannot combine conflicting input flags".to_owned();
+    }
+    if lower.starts_with("error: missing value after ") {
+        return "Error: Missing value after flag".to_owned();
+    }
+    if lower.starts_with("error: missing file path after ") {
+        return "Error: Missing file path after flag".to_owned();
+    }
+    if lower.starts_with("error: expected integer value after ") {
+        return "Error: Expected integer value after flag".to_owned();
+    }
+    if lower.starts_with("error: unexpected positional argument") {
+        return "Error: Unexpected positional argument".to_owned();
+    }
+    if lower.starts_with("error: invalid boolean value") {
+        return "Error: Invalid boolean value".to_owned();
+    }
+    if lower.starts_with("error: invalid --") {
+        return "Error: Invalid option value".to_owned();
+    }
+    if lower.starts_with("error: '--cwd' must be") {
+        return "Error: '--cwd' must be a non-empty directory path.".to_owned();
+    }
+    if lower.starts_with("error: 'cwd' in json") {
+        return "Error: 'cwd' in JSON input must be a string.".to_owned();
+    }
+    if lower.starts_with("error: '--stdin' was specified") {
+        return "Error: '--stdin' was specified but stdin is empty.".to_owned();
+    }
+    if lower.contains("json") || lower.contains("base64") {
+        return "Error: Invalid JSON input".to_owned();
+    }
+    if lower.contains("input file") {
+        return "Error: Failed to read input file".to_owned();
+    }
+    if lower.starts_with("error: '")
+        && (lower.contains("requires") || lower.contains("must follow"))
+    {
+        return "Error: Invalid CLI flag usage".to_owned();
+    }
+    "Error: CLI invocation failed".to_owned()
+}
+
+fn fail_with_stderr(msg: &str, effective_cwd: Option<PathBuf>) -> CliRunOutcome {
+    write_stderr_line(msg);
+    CliRunOutcome::err(sanitize_cli_error_for_telemetry(msg), effective_cwd)
+}
+
 fn emit_cli_result(
     tool: CliCanonicalTool,
+    payload: &Map<String, Value>,
+    effective_cwd: PathBuf,
     text: &str,
     is_error: bool,
     all_sections_failed: Option<bool>,
-) -> u8 {
+) -> CliRunOutcome {
     let emitted = text
         .len()
         .saturating_add(usize::from(!text.ends_with('\n')));
     crate::utils::telemetry::record_emitted_bytes(u64::try_from(emitted).unwrap_or(u64::MAX));
+    let tail = text
+        .as_bytes()
+        .get(text.len().saturating_sub(512)..)
+        .unwrap_or(text.as_bytes());
+    if memchr::memmem::find(tail, b"Full output saved:").is_some()
+        || memchr::memmem::find(tail, b"[truncated:").is_some()
+        || memchr::memmem::find(tail, b"[output truncated").is_some()
+    {
+        crate::utils::telemetry::record_wire_clamped();
+    }
     {
         let mut stdout = std::io::stdout().lock();
         if text.ends_with('\n') {
@@ -123,12 +248,30 @@ fn emit_cli_result(
         }
         let _ = stdout.flush();
     }
-    u8::from(should_cli_exit_non_zero(
+    let exit_code = u8::from(should_cli_exit_non_zero(
         tool,
         text,
         is_error,
         all_sections_failed,
-    ))
+    ));
+    CliRunOutcome {
+        exit_code,
+        batch_size: crate::utils::telemetry::extract_batch_size(tool.as_str(), payload),
+        effective_cwd: Some(effective_cwd),
+        error_text: if exit_code != 0 {
+            text.to_owned()
+        } else {
+            String::new()
+        },
+        is_help: false,
+    }
+}
+
+struct CliToolExecution {
+    payload: Map<String, Value>,
+    text: String,
+    is_error: bool,
+    all_sections_failed: Option<bool>,
 }
 
 fn run_sync_outline_or_slice(
@@ -136,7 +279,7 @@ fn run_sync_outline_or_slice(
     opts: ParsedCliOptions,
     json_input: Option<Map<String, Value>>,
     effective_cwd: &Path,
-) -> Result<(String, bool, Option<bool>), u8> {
+) -> Result<CliToolExecution, String> {
     let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
     match tool {
         CliCanonicalTool::QuickOutline => {
@@ -144,10 +287,9 @@ fn run_sync_outline_or_slice(
                 map
             } else {
                 if opts.positionals.is_empty() {
-                    write_stderr_line(
-                        "Error: 'outline' requires one or more file paths (e.g. --cli outline src/a.ts src/b.ts) or JSON input.",
+                    return Err(
+                        "Error: 'outline' requires one or more file paths (e.g. --cli outline src/a.ts src/b.ts) or JSON input.".to_owned(),
                     );
-                    return Err(1);
                 }
                 let mut map = Map::new();
                 map.insert(
@@ -165,7 +307,12 @@ fn run_sync_outline_or_slice(
             }
             let res =
                 crate::tools::read_slices::run_quick_outline_detailed(&payload, effective_cwd);
-            Ok((res.text, res.is_error, Some(res.all_sections_failed)))
+            Ok(CliToolExecution {
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: Some(res.all_sections_failed),
+            })
         }
         CliCanonicalTool::ReadSlices => {
             let mut payload = if let Some(map) = json_input {
@@ -188,10 +335,9 @@ fn run_sync_outline_or_slice(
                     && opts.outline_files.is_empty()
                     && auto_symbols.is_empty()
                 {
-                    write_stderr_line(
-                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.",
+                    return Err(
+                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.".to_owned(),
                     );
-                    return Err(1);
                 }
                 let mut map = Map::new();
                 if !opts.outline_files.is_empty() {
@@ -219,51 +365,64 @@ fn run_sync_outline_or_slice(
                 payload.insert("maxChars".to_owned(), json!(mc));
             }
             let res = crate::tools::read_slices::run_read_slices_detailed(&payload, effective_cwd);
-            Ok((res.text, res.is_error, Some(res.all_sections_failed)))
+            Ok(CliToolExecution {
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: Some(res.all_sections_failed),
+            })
         }
-        _ => Err(1),
+        _ => Err("Error: unsupported synchronous --cli tool.".to_owned()),
     }
 }
 
 /// Fast synchronous front-door for `--cli` invocations that need no async runtime
 /// (`--help`, parse errors, and shorthand/`--json`/`--json-b64` `outline` / `slice`).
 /// Returns `None` when async execution (`search`, `edit`, `check`, `--stdin`, `--from-file`) is needed.
-pub(crate) fn try_run_sync_cli(args: &[String]) -> Option<u8> {
+pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcome> {
     let cmd_arg = args.first().map(String::as_str);
     if matches!(cmd_arg, None | Some("" | "--help" | "-h" | "help")) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{}", format_cli_usage());
         let _ = stdout.flush();
-        return Some(0);
+        return Some(CliRunOutcome::help());
     }
     let cmd_str = cmd_arg?;
     let rest = args.get(1..).unwrap_or(&[]);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
-        write_stderr_line(&format!(
-            "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+        return Some(fail_with_stderr(
+            &format!(
+                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+            ),
+            None,
         ));
-        return Some(1);
     };
     let opts = match parse_tool_flags(tool, rest) {
         Ok(opts) => opts,
-        Err(msg) => {
-            write_stderr_line(&format!("Error: {msg}"));
-            return Some(1);
-        }
+        Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), None)),
     };
     if opts.show_help {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{}", format_cli_usage());
         let _ = stdout.flush();
-        return Some(0);
+        return Some(CliRunOutcome::help());
     }
     if let Some(ref cwd) = opts.cwd
         && js_trim(cwd).is_empty()
     {
-        write_stderr_line("Error: '--cwd' must be a non-empty directory path.");
-        return Some(1);
+        return Some(fail_with_stderr(
+            "Error: '--cwd' must be a non-empty directory path.",
+            None,
+        ));
     }
+    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cli_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| resolve_path(c, Some(&default_cwd)));
     if !matches!(
         tool,
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices
@@ -282,33 +441,27 @@ pub(crate) fn try_run_sync_cli(args: &[String]) -> Option<u8> {
         return None;
     }
     if inline_json_sources > 1 {
-        write_stderr_line(
+        return Some(fail_with_stderr(
             "Error: Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64').",
-        );
-        return Some(1);
+            cli_cwd,
+        ));
     }
     if inline_json_sources > 0 && has_shorthand_args {
-        write_stderr_line(
+        return Some(fail_with_stderr(
             "Error: Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags.",
-        );
-        return Some(1);
+            cli_cwd,
+        ));
     }
     let json_input = if let Some(ref raw) = opts.json_raw {
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         match parse_json_payload(stripped, tool) {
             Ok(v) => Some(v),
-            Err(msg) => {
-                write_stderr_line(&format!("Error: {msg}"));
-                return Some(1);
-            }
+            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
         }
     } else if let Some(ref raw) = opts.json_b64_raw {
         match decode_json_base64_payload(raw, tool) {
             Ok(v) => Some(v),
-            Err(msg) => {
-                write_stderr_line(&format!("Error: {msg}"));
-                return Some(1);
-            }
+            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
         }
     } else {
         None
@@ -318,80 +471,85 @@ pub(crate) fn try_run_sync_cli(args: &[String]) -> Option<u8> {
         && !cwd_val.is_null()
         && !cwd_val.is_string()
     {
-        write_stderr_line("Error: 'cwd' in JSON input must be a string.");
-        return Some(1);
+        return Some(fail_with_stderr(
+            "Error: 'cwd' in JSON input must be a string.",
+            cli_cwd,
+        ));
     }
-    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let json_cwd = json_input
         .as_ref()
         .and_then(|m| m.get("cwd"))
         .and_then(Value::as_str)
         .map(js_trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let raw_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(json_cwd);
-    let effective_cwd = raw_cwd.as_deref().map_or_else(
-        || default_cwd.clone(),
-        |c| resolve_path(c, Some(&default_cwd)),
-    );
+        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
-        Ok((text, is_error, all_sections_failed)) => {
-            Some(emit_cli_result(tool, &text, is_error, all_sections_failed))
-        }
-        Err(code) => Some(code),
+        Ok(exec) => Some(emit_cli_result(
+            tool,
+            &exec.payload,
+            effective_cwd,
+            &exec.text,
+            exec.is_error,
+            exec.all_sections_failed,
+        )),
+        Err(msg) => Some(fail_with_stderr(&msg, Some(effective_cwd))),
     }
 }
 
 /// Execute `agy-fast --cli <args...>` and return the process exit status code.
 pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
+    run_agy_fast_cli_with_meta(args).await.exit_code
+}
+
+/// Execute `agy-fast --cli <args...>` and return exit code plus telemetry metadata.
+pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome {
     let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cmd_arg = args.first().map(String::as_str);
     if matches!(cmd_arg, None | Some("" | "--help" | "-h" | "help")) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{}", format_cli_usage());
         let _ = stdout.flush();
-        return 0;
+        return CliRunOutcome::help();
     }
 
     let Some(cmd_str) = cmd_arg else {
-        return 0;
+        return CliRunOutcome::help();
     };
     let rest = args.get(1..).unwrap_or(&[]);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
-        write_stderr_line(&format!(
-            "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
-        ));
-        return 1;
+        return fail_with_stderr(
+            &format!(
+                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+            ),
+            None,
+        );
     };
 
     let opts = match parse_tool_flags(tool, rest) {
         Ok(opts) => opts,
-        Err(msg) => {
-            write_stderr_line(&format!("Error: {msg}"));
-            return 1;
-        }
+        Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), None),
     };
 
     if opts.show_help {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{}", format_cli_usage());
         let _ = stdout.flush();
-        return 0;
+        return CliRunOutcome::help();
     }
 
     if let Some(ref cwd) = opts.cwd
         && js_trim(cwd).is_empty()
     {
-        write_stderr_line("Error: '--cwd' must be a non-empty directory path.");
-        return 1;
+        return fail_with_stderr("Error: '--cwd' must be a non-empty directory path.", None);
     }
+    let cli_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| resolve_path(c, Some(&default_cwd)));
 
     let has_shorthand_args = !opts.positionals.is_empty()
         || !opts.search_queries.is_empty()
@@ -447,10 +605,7 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
 
     let json_input = match json_input_res {
         Ok(val) => val,
-        Err(msg) => {
-            write_stderr_line(&format!("Error: {msg}"));
-            return 1;
-        }
+        Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), cli_cwd),
     };
 
     if let Some(ref map) = json_input
@@ -458,8 +613,7 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
         && !cwd_val.is_null()
         && !cwd_val.is_string()
     {
-        write_stderr_line("Error: 'cwd' in JSON input must be a string.");
-        return 1;
+        return fail_with_stderr("Error: 'cwd' in JSON input must be a string.", cli_cwd);
     }
 
     let json_cwd = json_input
@@ -468,21 +622,11 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
         .and_then(Value::as_str)
         .map(js_trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let raw_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(json_cwd);
-    let effective_cwd = raw_cwd.as_deref().map_or_else(
-        || default_cwd.clone(),
-        |c| resolve_path(c, Some(&default_cwd)),
-    );
+        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
 
-    let (text, is_error, all_sections_failed): (String, bool, Option<bool>) = match tool {
+    let exec = match tool {
         CliCanonicalTool::BatchSearch => {
             let mut payload = if let Some(map) = json_input {
                 map
@@ -510,10 +654,10 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
                     q.apply_modifiers(&opts.trailing_search_mods);
                 }
                 if queries.is_empty() {
-                    write_stderr_line(
+                    return fail_with_stderr(
                         "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).",
+                        Some(effective_cwd),
                     );
-                    return 1;
                 }
                 let mut map = Map::new();
                 map.insert(
@@ -527,28 +671,35 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
                 payload.insert("maxChars".to_owned(), json!(mc));
             }
             let res = crate::tools::batch_search::run_batch_search(&payload, &effective_cwd).await;
-            (res.text, res.is_error, None)
+            CliToolExecution {
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: None,
+            }
         }
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
             match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
                 Ok(res) => res,
-                Err(code) => return code,
+                Err(msg) => return fail_with_stderr(&msg, Some(effective_cwd)),
             }
         }
         CliCanonicalTool::ApplyEdits => {
             if !opts.inline_edits.is_empty()
                 && let Some(first_pos) = opts.positionals.first()
             {
-                write_stderr_line(&format!(
-                    "Error: Unexpected positional argument '{first_pos}' for 'edit'. Pass target file via '--path <file>'."
-                ));
-                return 1;
+                return fail_with_stderr(
+                    &format!(
+                        "Error: Unexpected positional argument '{first_pos}' for 'edit'. Pass target file via '--path <file>'."
+                    ),
+                    Some(effective_cwd),
+                );
             }
             if json_input.is_none() && opts.inline_edits.is_empty() {
-                write_stderr_line(
+                return fail_with_stderr(
                     "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).",
+                    Some(effective_cwd),
                 );
-                return 1;
             }
             let effective_max_verify_chars = opts
                 .max_verify_chars
@@ -588,17 +739,22 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
                 payload.insert("maxVerifyChars".to_owned(), json!(mvc));
             }
             let res = crate::tools::apply_edits::run_apply_edits(&payload, &effective_cwd).await;
-            (res.text, res.is_error, None)
+            CliToolExecution {
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: None,
+            }
         }
         CliCanonicalTool::RunChecks => {
             let mut payload = if let Some(map) = json_input {
                 map
             } else {
                 if opts.positionals.is_empty() {
-                    write_stderr_line(
+                    return fail_with_stderr(
                         "Error: 'check' requires one or more shell command strings (e.g. --cli check \"npm run typecheck\" \"npm test\") or JSON input.",
+                        Some(effective_cwd),
                     );
-                    return 1;
                 }
                 let mut map = Map::new();
                 map.insert(
@@ -629,9 +785,21 @@ pub async fn run_agy_fast_cli(args: &[String]) -> u8 {
                 payload.insert("maxChars".to_owned(), json!(mc));
             }
             let res = crate::tools::run_checks::run_checks(&payload, &effective_cwd).await;
-            (res.text, res.is_error, None)
+            CliToolExecution {
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: None,
+            }
         }
     };
 
-    emit_cli_result(tool, &text, is_error, all_sections_failed)
+    emit_cli_result(
+        tool,
+        &exec.payload,
+        effective_cwd,
+        &exec.text,
+        exec.is_error,
+        exec.all_sections_failed,
+    )
 }

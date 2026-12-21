@@ -21,7 +21,7 @@ mod flags;
 mod parse;
 
 pub use exec::run_agy_fast_cli;
-pub(crate) use exec::try_run_sync_cli;
+pub(crate) use exec::{run_agy_fast_cli_with_meta, try_run_sync_cli_with_meta};
 
 pub(super) const MAX_CLI_STDIN_BYTES: usize = 2 * 1024 * 1024;
 const IMPLICIT_STDIN_FIRST_BYTE_TIMEOUT_MS: u64 = 500;

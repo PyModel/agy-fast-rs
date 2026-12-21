@@ -3,10 +3,23 @@ use crate::utils::utf16::js_trim;
 use super::flags::{
     CliSearchQuery, InlineEditHunkSpec, ParsedCliOptions, PendingHunk, SearchQueryModifiers,
     consume_search_pattern, consume_value, flush_active_edit_file, flush_pending_hunk,
-    get_misused_flag_hint, is_value_long_flag, parse_search_query_type, push_scoped_query,
-    valid_flags_hint,
+    get_misused_flag_hint, is_bool_long_flag, is_value_long_flag, parse_search_query_type,
+    push_scoped_query, valid_flags_hint,
 };
 use super::{CliCanonicalTool, parse_int_flag};
+
+fn parse_inline_bool_flag(flag: &str, inline_value: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = inline_value else {
+        return Ok(true);
+    };
+    match js_trim(raw).to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(format!(
+            "Invalid boolean value for {flag}: '{other}' (expected true or false)"
+        )),
+    }
+}
 
 pub(super) fn parse_tool_flags(
     tool: CliCanonicalTool,
@@ -61,7 +74,7 @@ pub(super) fn parse_tool_flags(
         let (arg, inline_value) = if raw_arg.starts_with("--")
             && let Some((candidate, val)) = raw_arg.split_once('=')
             && candidate.len() > 2
-            && is_value_long_flag(candidate)
+            && (is_value_long_flag(candidate) || is_bool_long_flag(candidate))
         {
             (candidate, Some(val))
         } else {
@@ -79,7 +92,7 @@ pub(super) fn parse_tool_flags(
                 i += 1;
                 continue;
             }
-            "--max-chars" => {
+            "--max-chars" | "--maxChars" => {
                 let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                 opts.max_chars = Some(parse_int_flag(arg, Some(&val))?);
                 i += 1;
@@ -288,16 +301,16 @@ pub(super) fn parse_tool_flags(
                     pending_path_flag = Some(arg.to_owned());
                     true
                 }
-                "--file-type" => {
+                "--file-type" | "--fileType" => {
                     pending_mods.file_type =
                         Some(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
-                "--glob-filter" => {
+                "--glob-filter" | "--globFilter" => {
                     pending_mods.glob = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
-                "--output-mode" => {
+                "--output-mode" | "--outputMode" => {
                     let raw_mode = consume_value(raw_args, &mut i, arg, inline_value)?;
                     let mode = match js_trim(&raw_mode).to_ascii_lowercase().as_str() {
                         "content" => "content",
@@ -308,7 +321,7 @@ pub(super) fn parse_tool_flags(
                     pending_mods.output_mode = Some(mode);
                     true
                 }
-                "--sort-by" => {
+                "--sort-by" | "--sortBy" => {
                     let raw_sort = consume_value(raw_args, &mut i, arg, inline_value)?;
                     let sort_by = match js_trim(&raw_sort).to_ascii_lowercase().as_str() {
                         "path" => "path",
@@ -318,26 +331,27 @@ pub(super) fn parse_tool_flags(
                     pending_mods.sort_by = Some(sort_by);
                     true
                 }
-                "--context" | "-C" => {
+                "--context" | "-C" | "--context-lines" | "--contextLines" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                     pending_mods.context_lines = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--max-results" => {
+                "--max-results" | "--maxResults" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                     pending_mods.max_results = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--ignore-case" | "-i" => {
-                    pending_mods.case_sensitive = Some(false);
+                "--ignore-case" | "-i" | "--ignoreCase" => {
+                    let ignore = parse_inline_bool_flag(arg, inline_value)?;
+                    pending_mods.case_sensitive = Some(!ignore);
                     true
                 }
                 "--multiline" => {
-                    pending_mods.multiline = Some(true);
+                    pending_mods.multiline = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--enclosing" => {
-                    pending_mods.enclosing = Some(true);
+                    pending_mods.enclosing = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 _ => false,
@@ -385,7 +399,7 @@ pub(super) fn parse_tool_flags(
                     opts.output_mode = Some("full");
                     true
                 }
-                "--output-mode" => {
+                "--output-mode" | "--outputMode" => {
                     let raw_mode = consume_value(raw_args, &mut i, arg, inline_value)?;
                     let mode = match js_trim(&raw_mode).to_ascii_lowercase().as_str() {
                         "compact" => "compact",
@@ -400,17 +414,13 @@ pub(super) fn parse_tool_flags(
                     opts.concurrency = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--timeout" => {
+                "--timeout" | "--timeout-sec" | "--timeoutSec" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                     opts.timeout_sec = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--fail-fast" | "--fail-fast=true" => {
-                    opts.fail_fast = Some(true);
-                    true
-                }
-                "--fail-fast=false" => {
-                    opts.fail_fast = Some(false);
+                "--fail-fast" | "--failFast" => {
+                    opts.fail_fast = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 _ => false,
@@ -454,16 +464,16 @@ pub(super) fn parse_tool_flags(
                     hunk.replacement = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
-                "--replace-all" => {
+                "--replace-all" | "--replaceAll" => {
                     let Some(ref mut hunk) = pending_hunk else {
                         return Err(
                             "'--replace-all' requires an active '--old <target>' hunk.".to_owned()
                         );
                     };
-                    hunk.replace_all = true;
+                    hunk.replace_all = parse_inline_bool_flag(arg, inline_value)?;
                     true
                 }
-                "--start-line" => {
+                "--start-line" | "--startLine" => {
                     let Some(ref mut hunk) = pending_hunk else {
                         return Err(
                             "'--start-line' requires an active '--old <target>' hunk.".to_owned()
@@ -473,7 +483,7 @@ pub(super) fn parse_tool_flags(
                     hunk.start_line = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--end-line" => {
+                "--end-line" | "--endLine" => {
                     let Some(ref mut hunk) = pending_hunk else {
                         return Err(
                             "'--end-line' requires an active '--old <target>' hunk.".to_owned()
@@ -483,28 +493,31 @@ pub(super) fn parse_tool_flags(
                     hunk.end_line = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--best-effort" => {
-                    opts.best_effort = Some(true);
+                "--best-effort" | "--bestEffort" => {
+                    opts.best_effort = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
-                "--dry-run" => {
-                    opts.dry_run = Some(true);
+                "--dry-run" | "--dryRun" => {
+                    opts.dry_run = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--diff" => {
-                    opts.diff = Some(true);
+                    opts.diff = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--verify" => {
                     opts.verify = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
-                "--verify-timeout" => {
+                "--verify-timeout"
+                | "--verify-timeout-sec"
+                | "--verifyTimeout"
+                | "--verifyTimeoutSec" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                     opts.verify_timeout_sec = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--max-verify-chars" => {
+                "--max-verify-chars" | "--maxVerifyChars" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
                     opts.max_verify_chars = Some(parse_int_flag(arg, Some(&val))?);
                     true

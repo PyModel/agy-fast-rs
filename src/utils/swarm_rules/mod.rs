@@ -169,11 +169,6 @@ pub(super) fn is_real_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
 }
 
-pub(super) fn is_real_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
-}
-
 pub(super) fn is_invalid_optional_entry(path: &Path, expect_dir: bool) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -229,19 +224,62 @@ pub fn is_swarm_rules_enabled(env: Option<&HashMap<String, String>>) -> bool {
     saved_setting(env, "swarmRules", parse_swarm_rules_config_value) == Some(true)
 }
 
-fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String>>) -> bool {
+fn is_launchable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !meta.is_file() {
+            return false;
+        }
+        let mode = meta.permissions().mode();
+        let uid = rustix::process::getuid().as_raw();
+        if meta.uid() == uid {
+            return (mode & 0o100) != 0;
+        }
+        (mode & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn find_executable_bin_on_path(
+    bin_name: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Option<PathBuf> {
     let raw_path = env_get(env, "PATH").unwrap_or_default();
     if raw_path.is_empty() {
-        return false;
+        return None;
     }
     let sep = if cfg!(windows) { ';' } else { ':' };
     let candidates: Vec<String> = if cfg!(windows) {
-        vec![
-            format!("{bin_name}.cmd"),
-            format!("{bin_name}.exe"),
-            format!("{bin_name}.ps1"),
-            bin_name.to_owned(),
-        ]
+        let pathext = env_get(env, "PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
+        let mut exts: Vec<String> = pathext
+            .split(';')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                let low = e.to_ascii_lowercase();
+                if low.starts_with('.') {
+                    format!("{bin_name}{low}")
+                } else {
+                    format!("{bin_name}.{low}")
+                }
+            })
+            .collect();
+        if exts.is_empty() {
+            exts = vec![
+                format!("{bin_name}.com"),
+                format!("{bin_name}.exe"),
+                format!("{bin_name}.bat"),
+                format!("{bin_name}.cmd"),
+            ];
+        }
+        exts
     } else {
         vec![bin_name.to_owned()]
     };
@@ -256,19 +294,30 @@ fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String
         }
         for file in &candidates {
             let full = Path::new(dir).join(file);
-            if let Ok(meta) = std::fs::metadata(&full)
-                && meta.is_file()
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if (meta.permissions().mode() & 0o111) == 0 {
-                        continue;
-                    }
-                }
-                return true;
+            if is_launchable_file(&full) {
+                return Some(full);
             }
         }
+    }
+    None
+}
+
+fn path_bin_matches_plugin(path_bin: &Path, plugin_bin: &Path) -> bool {
+    let Ok(plugin_canon) = std::fs::canonicalize(plugin_bin) else {
+        return false;
+    };
+    if std::fs::canonicalize(path_bin).is_ok_and(|a| a == plugin_canon) {
+        return true;
+    }
+    if path_bin
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+        && let Ok(bytes) = read_regular_file_nofollow_bounded(path_bin, 16 * 1024, false)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(target) = crate::phase2::installer::shims::extract_windows_shim_target(text)
+    {
+        return std::fs::canonicalize(&target).is_ok_and(|a| a == plugin_canon);
     }
     false
 }
@@ -283,9 +332,6 @@ pub fn resolve_swarm_cli_command(
     plugin_dir: &Path,
     env: Option<&HashMap<String, String>>,
 ) -> String {
-    if is_executable_bin_on_path("agy-fast-mcp", env) {
-        return "agy-fast-mcp --cli".to_owned();
-    }
     let bin_name = if cfg!(windows) {
         "agy-fast-mcp.exe"
     } else {
@@ -294,7 +340,17 @@ pub fn resolve_swarm_cli_command(
     let plugin_bin = resolve_path(&plugin_dir.to_string_lossy(), None)
         .join("bin")
         .join(bin_name);
-    let entry = if is_real_file(&plugin_bin) {
+    let plugin_launchable = is_launchable_file(&plugin_bin);
+    // Use bare `agy-fast-mcp --cli` only when PATH resolves to the same binary as the
+    // installed plugin (or no launchable plugin binary exists), avoiding stale external installs
+    // without replacing a working PATH binary with an unexecutable plugin file.
+    if let Some(path_bin) = find_executable_bin_on_path("agy-fast-mcp", env) {
+        let matches_plugin = !plugin_launchable || path_bin_matches_plugin(&path_bin, &plugin_bin);
+        if matches_plugin {
+            return "agy-fast-mcp --cli".to_owned();
+        }
+    }
+    let entry = if plugin_launchable {
         plugin_bin
     } else {
         std::env::current_exe()
@@ -303,24 +359,30 @@ pub fn resolve_swarm_cli_command(
                 exe.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case(bin_name))
-                    && is_real_file(exe)
+                    && is_launchable_file(exe)
             })
             .unwrap_or(plugin_bin)
     };
     let posix = to_posix_path(&entry);
-    let escaped = if cfg!(windows) {
-        posix.replace('"', "\\\"")
+    if cfg!(windows) {
+        let mut escaped = String::with_capacity(posix.len());
+        for ch in posix.chars() {
+            if matches!(ch, '`' | '"' | '$') {
+                escaped.push('`');
+            }
+            escaped.push(ch);
+        }
+        format!("& \"{escaped}\" --cli")
     } else {
-        let mut s = String::with_capacity(posix.len());
+        let mut escaped = String::with_capacity(posix.len());
         for ch in posix.chars() {
             if matches!(ch, '"' | '\\' | '$' | '`') {
-                s.push('\\');
+                escaped.push('\\');
             }
-            s.push(ch);
+            escaped.push(ch);
         }
-        s
-    };
-    format!("\"{escaped}\" --cli")
+        format!("\"{escaped}\" --cli")
+    }
 }
 
 /// Renders the marked markdown block for `GEMINI.md`.

@@ -13,6 +13,7 @@ pub enum HostSurface {
     Cli,
     Desktop,
     Ide,
+    Acp,
     Unknown,
 }
 
@@ -23,6 +24,7 @@ impl HostSurface {
             Self::Cli => "cli",
             Self::Desktop => "desktop",
             Self::Ide => "ide",
+            Self::Acp => "acp",
             Self::Unknown => "unknown",
         }
     }
@@ -105,6 +107,16 @@ pub const HOST_COMPAT_RULES: &[HostCompatRule] = &[
         call_budget_sec: None,
         inline_max_bytes: None,
         reason: "Pre-eager Antigravity CLI 1.5.0-1.5.7 loads tools lazily via call_mcp_tool where long native edits arrays can drop to []; JSON array string avoids payload loss",
+    },
+    HostCompatRule {
+        id: "agy-acp-1.5-call-mcp-tool-empty-edits",
+        surface: HostSurface::Acp,
+        min_version: Some("1.5.0"),
+        max_version_exclusive: Some("1.5.8"),
+        edits_format: Some(ResolvedEditsFormat::String),
+        call_budget_sec: None,
+        inline_max_bytes: None,
+        reason: "Antigravity ACP 1.5.0-1.5.7 loads tools lazily via call_mcp_tool where long native edits arrays can drop to []; JSON array string avoids payload loss",
     },
     HostCompatRule {
         id: "agy-cli-1.6-mcp-tools-disabled",
@@ -393,6 +405,7 @@ pub fn parse_host_override(raw: Option<&str>) -> Option<(HostSurface, Option<Str
     let surface = match head {
         "cli" => HostSurface::Cli,
         "ide" => HostSurface::Ide,
+        "acp" => HostSurface::Acp,
         "unknown" => HostSurface::Unknown,
         "desktop" | "app" | "antigravity" => HostSurface::Desktop,
         _ => return None,
@@ -441,6 +454,11 @@ fn parse_surface_from_client_name(raw: Option<&str>) -> Option<HostSurface> {
     {
         return Some(HostSurface::Cli);
     }
+    if s.strip_prefix("agy")
+        .is_some_and(|r| strip_opt_sep(r) == "acp")
+    {
+        return Some(HostSurface::Acp);
+    }
     if s == "hub" {
         return Some(HostSurface::Desktop);
     }
@@ -452,6 +470,9 @@ fn parse_surface_from_client_name(raw: Option<&str>) -> Option<HostSurface> {
         let tail = strip_opt_sep(after_agy);
         if tail == "cli" {
             return Some(HostSurface::Cli);
+        }
+        if tail == "acp" {
+            return Some(HostSurface::Acp);
         }
         if tail == "ide" {
             return Some(HostSurface::Ide);
@@ -480,6 +501,12 @@ fn parse_ls_version(raw: Option<&str>) -> Option<(Option<HostSurface>, Option<St
         return Some((Some(HostSurface::Cli), version));
     }
     if after_opt_agy
+        .strip_prefix("acp")
+        .is_some_and(is_ls_boundary)
+    {
+        return Some((Some(HostSurface::Acp), version));
+    }
+    if after_opt_agy
         .strip_prefix("ide")
         .is_some_and(is_ls_boundary)
     {
@@ -498,6 +525,23 @@ fn parse_ls_version(raw: Option<&str>) -> Option<(Option<HostSurface>, Option<St
     version.map(|v| (None, Some(v)))
 }
 
+fn is_antigravity_data_child(seg: &str) -> bool {
+    matches!(
+        seg,
+        "brain"
+            | "logs"
+            | "log"
+            | "conversations"
+            | "cache"
+            | "config"
+            | "artifacts"
+            | "implicit"
+            | "annotations"
+            | "global_workflows"
+            | "mcp"
+    )
+}
+
 fn parse_surface_from_path(raw: Option<&str>, allow_trailing: bool) -> Option<HostSurface> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -509,14 +553,29 @@ fn parse_surface_from_path(raw: Option<&str>, allow_trailing: bool) -> Option<Ho
         .filter(|seg| !seg.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
-    for pair in segs.windows(2) {
+    // Match the deepest `.gemini/<surface>` data root first so an unrelated ancestor named
+    // `antigravity-acp` cannot shadow `.gemini/antigravity-cli`.
+    for pair in segs.windows(2).rev() {
         if pair.first().map(String::as_str) == Some(".gemini") {
             match pair.get(1).map(String::as_str) {
                 Some("antigravity-cli") => return Some(HostSurface::Cli),
                 Some("antigravity-ide") => return Some(HostSurface::Ide),
                 Some("antigravity") => return Some(HostSurface::Desktop),
+                Some("antigravity-acp") => return Some(HostSurface::Acp),
                 _ => {}
             }
+        }
+    }
+    // Isolated ACP profiles (e.g. `<provider>/<id>/antigravity-acp/brain/...`) live outside
+    // `.gemini`; match `antigravity-acp` only when followed by an Antigravity data-root child.
+    for pair in segs.windows(2).rev() {
+        if pair.first().map(String::as_str) == Some("antigravity-acp")
+            && pair
+                .get(1)
+                .map(String::as_str)
+                .is_some_and(is_antigravity_data_child)
+        {
+            return Some(HostSurface::Acp);
         }
     }
     if allow_trailing {
@@ -524,6 +583,7 @@ fn parse_surface_from_path(raw: Option<&str>, allow_trailing: bool) -> Option<Ho
             Some("antigravity-cli") => return Some(HostSurface::Cli),
             Some("antigravity-ide") => return Some(HostSurface::Ide),
             Some("antigravity") => return Some(HostSurface::Desktop),
+            Some("antigravity-acp") => return Some(HostSurface::Acp),
             _ => {}
         }
     }
@@ -594,10 +654,23 @@ pub fn detect_host_identity(signals: &HostSignals) -> HostIdentity {
     let app_data_raw = env_get(env, "ANTIGRAVITY_APP_DATA_DIR");
     let app_data_surface = parse_surface_from_path(app_data_raw.as_deref(), true);
 
-    let (surface, source) = if let Some(cs) = client_surface {
+    let (surface, source) = if client_surface == Some(HostSurface::Cli)
+        && (hook_surface == Some(HostSurface::Acp) || app_data_surface == Some(HostSurface::Acp))
+    {
+        // ACP hosts run the CLI language server binary (`clientInfo=google-antigravity-cli`
+        // and `ANTIGRAVITY_LS_VERSION=cli-*`) inside an `antigravity-acp` app-data root.
+        let src = if hook_surface == Some(HostSurface::Acp) {
+            "hook:path"
+        } else {
+            "env:app-data-dir"
+        };
+        (HostSurface::Acp, src)
+    } else if let Some(cs) = client_surface {
         (cs, "mcp:client-info")
     } else if let Some(hs) = hook_surface {
         (hs, "hook:path")
+    } else if app_data_surface == Some(HostSurface::Acp) {
+        (HostSurface::Acp, "env:app-data-dir")
     } else if let Some((Some(ls), _)) = &ls_info {
         (*ls, "env:ls-version")
     } else if let Some(ad) = app_data_surface {
@@ -606,11 +679,16 @@ pub fn detect_host_identity(signals: &HostSignals) -> HostIdentity {
         (HostSurface::Unknown, "unknown")
     };
 
-    let version = if client_surface == Some(surface) && client_version.is_some() {
+    let version = if (client_surface == Some(surface)
+        || (surface == HostSurface::Acp && client_surface == Some(HostSurface::Cli)))
+        && client_version.is_some()
+    {
         client_version
     } else if surface != HostSurface::Unknown
         && let Some((ls_surf, Some(ls_ver))) = ls_info
-        && (ls_surf.is_none() || ls_surf == Some(surface))
+        && (ls_surf.is_none()
+            || ls_surf == Some(surface)
+            || (surface == HostSurface::Acp && ls_surf == Some(HostSurface::Cli)))
     {
         Some(ls_ver)
     } else {

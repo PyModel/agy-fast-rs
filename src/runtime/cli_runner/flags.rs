@@ -140,6 +140,7 @@ pub(super) fn is_batch_search_value_long_flag(flag: &str) -> bool {
         flag,
         "--cwd"
             | "--max-chars"
+            | "--maxChars"
             | "--json"
             | "--json-b64"
             | "--file"
@@ -157,11 +158,18 @@ pub(super) fn is_batch_search_value_long_flag(flag: &str) -> bool {
             | "--path"
             | "--paths"
             | "--file-type"
+            | "--fileType"
             | "--glob-filter"
+            | "--globFilter"
             | "--output-mode"
+            | "--outputMode"
             | "--sort-by"
+            | "--sortBy"
             | "--context"
+            | "--context-lines"
+            | "--contextLines"
             | "--max-results"
+            | "--maxResults"
     )
 }
 
@@ -173,14 +181,41 @@ pub(super) fn is_value_long_flag(flag: &str) -> bool {
                 | "--mode"
                 | "--concurrency"
                 | "--timeout"
+                | "--timeout-sec"
+                | "--timeoutSec"
                 | "--verify"
                 | "--verify-timeout"
+                | "--verify-timeout-sec"
+                | "--verifyTimeout"
+                | "--verifyTimeoutSec"
                 | "--max-verify-chars"
+                | "--maxVerifyChars"
                 | "--old"
                 | "--new"
                 | "--start-line"
+                | "--startLine"
                 | "--end-line"
+                | "--endLine"
         )
+}
+
+pub(super) fn is_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--ignore-case"
+            | "--ignoreCase"
+            | "--multiline"
+            | "--enclosing"
+            | "--fail-fast"
+            | "--failFast"
+            | "--replace-all"
+            | "--replaceAll"
+            | "--best-effort"
+            | "--bestEffort"
+            | "--dry-run"
+            | "--dryRun"
+            | "--diff"
+    )
 }
 
 pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
@@ -198,6 +233,7 @@ pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
             | "-i"
             | "--help"
             | "--ignore-case"
+            | "--ignoreCase"
             | "--multiline"
             | "--enclosing"
             | "--stdin"
@@ -208,7 +244,11 @@ pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
     if token.starts_with("--")
         && let Some((candidate, _)) = token.split_once('=')
         && candidate.len() > 2
-        && is_batch_search_value_long_flag(candidate)
+        && (is_batch_search_value_long_flag(candidate)
+            || matches!(
+                candidate,
+                "--ignore-case" | "--ignoreCase" | "--multiline" | "--enclosing"
+            ))
     {
         return true;
     }

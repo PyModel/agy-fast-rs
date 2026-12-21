@@ -252,7 +252,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         total_emitted = total_emitted.saturating_add(ev.emitted_bytes);
         round_trips_saved = round_trips_saved.saturating_add(u64::from(ev.round_trips_saved));
         concurrency_saved_us = concurrency_saved_us.saturating_add(ev.concurrency_saved_us);
-        if ev.wire_clamped {
+        if ev.wire_clamped && ev.surface != TelemetrySurface::Hook {
             wire_clamped_total += 1;
         }
 

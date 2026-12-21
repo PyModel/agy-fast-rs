@@ -132,6 +132,19 @@ fn spawn_probe_and_capture(
     capture(cmd, stdin_bytes, timeout, label, cfg!(unix))
 }
 
+enum CaptureError {
+    SpawnNotFound(String),
+    Other(String),
+}
+
+impl CaptureError {
+    fn into_message(self) -> String {
+        match self {
+            Self::SpawnNotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 fn capture(
     cmd: &mut Command,
     stdin_bytes: Option<&[u8]>,
@@ -139,6 +152,16 @@ fn capture(
     label: &str,
     group: bool,
 ) -> Result<CapturedOutput, String> {
+    capture_inner(cmd, stdin_bytes, timeout, label, group).map_err(CaptureError::into_message)
+}
+
+fn capture_inner(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+    group: bool,
+) -> Result<CapturedOutput, CaptureError> {
     let started = Instant::now();
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
@@ -147,9 +170,14 @@ fn capture(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn_busy_retry()
-        .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
+    let mut child = cmd.spawn_busy_retry().map_err(|e| {
+        let msg = format!("Failed to spawn {label}: {e}");
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CaptureError::SpawnNotFound(msg)
+        } else {
+            CaptureError::Other(msg)
+        }
+    })?;
     let spawn_rd = |mut p: Box<dyn Read + Send>| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -164,16 +192,17 @@ fn capture(
     if let (Some(payload), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
         let _ = stdin.write_all(payload);
     }
-    let status = wait_child_with_timeout(&mut child, timeout, label, group)?;
+    let status =
+        wait_child_with_timeout(&mut child, timeout, label, group).map_err(CaptureError::Other)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
     let recv = |rx: Option<mpsc::Receiver<Vec<u8>>>, stream: &str| {
         rx.map_or(Ok(Vec::new()), |r| {
             r.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| {
-                    format!(
+                    CaptureError::Other(format!(
                         "{label} {stream} pipe remained open past deadline (incomplete capture)"
-                    )
+                    ))
                 })
         })
     };
@@ -185,11 +214,62 @@ fn capture(
     })
 }
 
-fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
-    let mut cmd = Command::new("agy");
+fn run_agy_program(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CapturedOutput, CaptureError> {
+    let mut cmd = Command::new(program);
     // Always target the primary profile; isolated GEMINI_HOME profiles are synced separately.
     cmd.env_remove("GEMINI_HOME").args(args);
-    let cap = spawn_and_capture(&mut cmd, None, timeout, &format!("agy {}", args.join(" ")))?;
+    capture_inner(
+        &mut cmd,
+        None,
+        timeout,
+        &format!("agy {}", args.join(" ")),
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn unix_local_bin_agy_fallback() -> Option<PathBuf> {
+    if std::env::var_os("PATH").is_some_and(|v| v.is_empty()) {
+        return None;
+    }
+    // Reject unset or relative HOME so a misconfigured launcher cannot make the fallback
+    // execute `./.local/bin/agy` from the current working directory.
+    let raw_home = std::env::var_os("HOME")?;
+    if !Path::new(&raw_home).is_absolute() {
+        return None;
+    }
+    let home = config::get_home_dir();
+    if !home.is_absolute() {
+        return None;
+    }
+    let local_bin = home.join(".local").join("bin").join("agy");
+    is_executable_file(&local_bin).then_some(local_bin)
+}
+
+fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
+    // Preserve native OS PATH lookup first so non-executable-by-user candidates (e.g. mode 0610)
+    // are skipped by execvp and empty PATH="" stays deterministic across doctor and installer.
+    let cap = match run_agy_program(std::ffi::OsStr::new("agy"), args, timeout) {
+        Ok(cap) => cap,
+        Err(CaptureError::SpawnNotFound(primary_err)) => {
+            #[cfg(unix)]
+            if let Some(local_bin) = unix_local_bin_agy_fallback() {
+                let cap = run_agy_program(local_bin.as_os_str(), args, timeout)
+                    .map_err(CaptureError::into_message)?;
+                return Ok((
+                    cap.status.success(),
+                    String::from_utf8_lossy(&cap.stdout).into_owned(),
+                    String::from_utf8_lossy(&cap.stderr).into_owned(),
+                ));
+            }
+            return Err(primary_err);
+        }
+        Err(CaptureError::Other(err)) => return Err(err),
+    };
     Ok((
         cap.status.success(),
         String::from_utf8_lossy(&cap.stdout).into_owned(),

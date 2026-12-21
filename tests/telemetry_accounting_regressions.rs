@@ -48,7 +48,12 @@ fn agy(home: &Path) -> Command {
         "AGY_FAST_TELEMETRY_DIR",
         "AGY_FAST_SPILL",
         "AGY_FAST_SPILL_DIR",
+        "AGY_FAST_STABLE_PREFIX_ONLY",
+        "AGY_FAST_EDITS_FORMAT",
+        "AGY_FAST_HOST",
+        "AGY_FAST_SWARM_RULES",
         "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_LS_VERSION",
     ] {
         cmd.env_remove(key);
     }

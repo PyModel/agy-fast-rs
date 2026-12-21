@@ -97,14 +97,22 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
 
 fn is_valid_host_override(raw: &str) -> bool {
     let lo = raw.to_ascii_lowercase();
-    ["cli", "desktop", "app", "antigravity", "ide", "unknown"]
-        .iter()
-        .any(|p| {
-            lo == *p
-                || lo
-                    .strip_prefix(p)
-                    .is_some_and(|r| r.starts_with(['@', '-', '/', ' ']))
-        })
+    [
+        "cli",
+        "desktop",
+        "app",
+        "antigravity",
+        "ide",
+        "acp",
+        "unknown",
+    ]
+    .iter()
+    .any(|p| {
+        lo == *p
+            || lo
+                .strip_prefix(p)
+                .is_some_and(|r| r.starts_with(['@', '-', '/', ' ']))
+    })
 }
 
 fn add_env_ov(mut val: Value, env_ov: &Map<String, Value>, pairs: &[(&str, &str)]) -> Value {

@@ -124,14 +124,14 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             let stats = telemetry_paths
                 .as_ref()
                 .map(|_| std::sync::Arc::new(crate::utils::telemetry::CallStats::default()));
-            let sync_code = {
+            let sync_outcome = {
                 let _guard = stats.as_ref().map(|s| {
                     crate::utils::telemetry::SyncCallStatsGuard::enter(std::sync::Arc::clone(s))
                 });
-                cli_runner::try_run_sync_cli(cli_args)
+                cli_runner::try_run_sync_cli_with_meta(cli_args)
             };
-            let code = if let Some(code) = sync_code {
-                code
+            let outcome = if let Some(outcome) = sync_outcome {
+                outcome
             } else {
                 let rt = match build_current_thread_runtime() {
                     Ok(rt) => rt,
@@ -140,32 +140,39 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let code = if let Some(ref s) = stats {
+                let outcome = if let Some(ref s) = stats {
                     rt.block_on(crate::utils::telemetry::scope_call_stats(
                         std::sync::Arc::clone(s),
-                        cli_runner::run_agy_fast_cli(cli_args),
+                        cli_runner::run_agy_fast_cli_with_meta(cli_args),
                     ))
                 } else {
-                    rt.block_on(cli_runner::run_agy_fast_cli(cli_args))
+                    rt.block_on(cli_runner::run_agy_fast_cli_with_meta(cli_args))
                 };
                 if cli_runner::take_stdin_read_timed_out() {
                     rt.shutdown_timeout(Duration::from_millis(5));
                 } else {
                     rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
                 }
-                code
+                outcome
             };
-            if let (Some(paths), Some(started), Some(stats)) = (telemetry_paths, started, stats) {
+            let code = outcome.exit_code;
+            if !outcome.is_help
+                && let (Some(paths), Some(started), Some(stats)) = (telemetry_paths, started, stats)
+            {
                 let tool: &str = cli_runner::resolve_cli_tool_alias(Some(first_cli))
                     .map_or(first_cli, |t| t.as_str());
                 let input_bytes: u64 = cli_args
                     .iter()
                     .map(|a| u64::try_from(a.len()).unwrap_or(0))
                     .sum();
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = outcome.effective_cwd.unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                });
                 let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let err_hint = if code == 0 {
                     String::new()
+                } else if !outcome.error_text.is_empty() {
+                    outcome.error_text
                 } else {
                     format!("exit code {code}")
                 };
@@ -174,7 +181,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                     tool,
                     &cwd,
                     total_us,
-                    1,
+                    outcome.batch_size,
                     input_bytes,
                     0,
                     &err_hint,
