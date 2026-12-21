@@ -200,27 +200,34 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
     let initial = read_next_sse_snapshot(&mut reader)?;
     assert_eq!(initial.telemetry.summary.calls, 0);
 
-    let ev = make_event(1_797_700_000_000, 777, None);
-    let line = serialize_event_bounded(&ev).ok_or("serialize failed")?;
-    let started = Instant::now();
-    assert!(append_line_strict(
-        &src.paths,
-        &line,
-        RotationPolicy::default()
-    ));
-
-    let updated = loop {
-        let snap = read_next_sse_snapshot(&mut reader)?;
-        if snap.telemetry.summary.calls == 1 {
-            break snap;
-        }
-    };
-    let elapsed = started.elapsed();
-    assert_eq!(updated.telemetry.summary.tokens_saved, 777);
+    // Every append must reach the client; the 200 ms budget applies to the
+    // fastest of 3. One sample also measured runner load: it reached 224 and
+    // 311 ms in 2 of 2000 loaded Windows runs. A broken push path (missed
+    // change, slow poll) is slow on every append.
+    let mut latencies = Vec::with_capacity(3);
+    for k in 1..=3u64 {
+        let ev = make_event(1_797_700_000_000 + k, 777, None);
+        let line = serialize_event_bounded(&ev).ok_or("serialize failed")?;
+        let started = Instant::now();
+        assert!(append_line_strict(
+            &src.paths,
+            &line,
+            RotationPolicy::default()
+        ));
+        let updated = loop {
+            let snap = read_next_sse_snapshot(&mut reader)?;
+            if snap.telemetry.summary.calls == k {
+                break snap;
+            }
+        };
+        latencies.push(started.elapsed());
+        assert_eq!(updated.telemetry.summary.tokens_saved, 777 * k);
+    }
+    let fastest = latencies.iter().min().copied().unwrap_or(Duration::MAX);
     assert!(
-        elapsed < Duration::from_millis(200),
-        "expected SSE update < 200ms, got {}ms",
-        elapsed.as_millis()
+        fastest < Duration::from_millis(200),
+        "expected SSE update < 200ms, fastest of 3 was {}ms (all: {latencies:?})",
+        fastest.as_millis()
     );
     server.shutdown();
     Ok(())
@@ -381,10 +388,11 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
     assert_eq!(cold.progress.files_cached, 0);
 
     // The parse counters below prove the warm refresh re-parses nothing. The
-    // timing budget is the fastest of 5 warm refreshes: under 20 ms, or, when the
-    // machine is slow right now, under a third of the cold refresh measured in
-    // the same run. Locally cold is ~12 ms and warm ~2.4 ms; on a loaded Windows
-    // runner every warm sample ran 20-26 ms in about 0.3% of 2000 runs.
+    // timing budget applies to the fastest of 5 warm refreshes. A warm refresh
+    // is 120 metadata calls, which cost far more on Windows (NTFS, Defender):
+    // over 6000 loaded Windows CI runs the fastest of 5 reached 25 ms and the
+    // cold refresh only 35-44 ms. Locally (macOS) warm is ~2.4 ms, cold ~12 ms.
+    let warm_budget_ms = if cfg!(windows) { 40.0 } else { 20.0 };
     let mut warm_samples_ms = Vec::with_capacity(5);
     for _ in 0..5 {
         let warm_start = Instant::now();
@@ -400,9 +408,9 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
         .copied()
         .fold(f64::INFINITY, f64::min);
     assert!(
-        warm_ms < 20.0 || warm_ms < cold_ms / 3.0,
-        "expected warm cache refresh < 20ms, or < 1/3 of cold ({cold_ms:.2}ms), for 120 \
-         files; best of 5 was {warm_ms:.2}ms (samples {warm_samples_ms:.2?})"
+        warm_ms < warm_budget_ms,
+        "expected warm cache refresh < {warm_budget_ms}ms for 120 files; best of 5 was \
+         {warm_ms:.2}ms (samples {warm_samples_ms:.2?}, cold {cold_ms:.2}ms)"
     );
 
     // Mutate 1 file and verify incremental refresh only re-parses that 1 file.
