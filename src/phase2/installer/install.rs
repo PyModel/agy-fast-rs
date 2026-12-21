@@ -168,7 +168,7 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::rename(target, &trash)?;
-        if let Err(err) = fs::remove_dir_all(&trash)
+        if let Err(err) = recovery::delete_plugin_tree(&trash)
             && !quiet
         {
             eprintln!(
@@ -480,6 +480,8 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let is_global = !opts.is_project && !opts.is_custom_target;
     let agy_probe = agy_cli::probe_agy_cli();
     let lock = recovery::lock_plugin(&dst, opts.quiet);
+    #[cfg(windows)]
+    recovery::delete_parked_programs();
     if same_dir {
         if !opts.quiet {
             println!(
@@ -727,6 +729,8 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         return Ok(());
     }
     let lock = recovery::lock_plugin(&dst, opts.quiet);
+    #[cfg(windows)]
+    recovery::delete_parked_programs();
     if check_shims {
         let _ = shims::remove_bin_shims(&dst, &opts.bin_shim_dir, opts.quiet)?;
     }

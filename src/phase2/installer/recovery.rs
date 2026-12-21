@@ -5,16 +5,18 @@
 //! apart, which also makes every leftover that is found under the lock an abandoned one.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::super::updater::{self, UpdateLockGuard};
 use super::{
-    PLUGIN_NAME, RUNTIME_FILES, config, install, is_owned_by_current_user, lstat_safe,
-    native_binary_path,
+    PLUGIN_NAME, RUNTIME_FILES, config, is_owned_by_current_user, lstat_safe, native_binary_path,
 };
 
-const LOCK_WAIT: Duration = Duration::from_secs(60);
+/// Longer than a live install can take, because each of its steps has a limit of its own. The
+/// system releases the lock of a dead process, so only a stopped process uses up this time.
+const LOCK_WAIT: Duration = Duration::from_secs(300);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Waits for other installs and updates of the plugin at `dst`.
@@ -27,6 +29,7 @@ pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Option<UpdateLockGuard> {
     }
     let path = updater::get_updater_paths(&updater::current_env(), Some(dst)).lock_file;
     let deadline = Instant::now() + LOCK_WAIT;
+    let mut told = quiet;
     loop {
         match updater::acquire_lock(&path) {
             Ok(Some(guard)) => return Some(guard),
@@ -42,7 +45,13 @@ pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Option<UpdateLockGuard> {
                 }
                 return None;
             }
-            Ok(None) => std::thread::sleep(LOCK_POLL),
+            Ok(None) => {
+                if !told {
+                    eprintln!("Waiting for another agy-fast install or update to finish...");
+                    told = true;
+                }
+                std::thread::sleep(LOCK_POLL);
+            }
         }
     }
 }
@@ -107,14 +116,55 @@ pub(super) fn clean_up_interrupted_install(_lock: &UpdateLockGuard, dst: &Path, 
         }
     }
     for path in found {
-        let _ = install::remove_target_path(&path, true);
+        let _ = delete_plugin_tree(&path);
+    }
+}
+
+/// Deletes a plugin directory that is out of use.
+///
+/// Windows does not delete a program that runs, and `uninstall` runs from the directory that it
+/// removes. It does rename one, so the program moves to the temporary directory. The next install
+/// or uninstall deletes it there.
+pub(super) fn delete_plugin_tree(dir: &Path) -> io::Result<()> {
+    let result = fs::remove_dir_all(dir);
+    #[cfg(windows)]
+    if result.is_err() {
+        let parked = std::env::temp_dir().join(format!(
+            "{PARKED_PREFIX}{}-{}.exe",
+            std::process::id(),
+            super::now_epoch_ms()
+        ));
+        if fs::rename(native_binary_path(dir), parked).is_ok() {
+            return fs::remove_dir_all(dir);
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+const PARKED_PREFIX: &str = "agy-fast-removed-";
+
+/// Deletes the programs that earlier removals moved to the temporary directory.
+#[cfg(windows)]
+pub(super) fn delete_parked_programs() {
+    for entry in fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(PARKED_PREFIX) && name.ends_with(".exe") {
+            // This fails while the program still runs, so a later call deletes it.
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
 /// Removes what interrupted installs left beside `dst`.
 pub(super) fn remove_leftovers(_lock: &UpdateLockGuard, dst: &Path) {
     for path in leftovers(dst) {
-        let _ = install::remove_target_path(&path, true);
+        let _ = delete_plugin_tree(&path);
     }
 }
 

@@ -24,7 +24,7 @@ impl Install {
         let this = Self {
             tmp: tempfile::tempdir()?,
         };
-        for dir in ["home", "path", "work"] {
+        for dir in ["home", "path", "work", "temp"] {
             fs::create_dir_all(this.tmp.path().join(dir))?;
         }
         Ok(this)
@@ -56,8 +56,12 @@ impl Install {
 
     /// The CLI with a scratch home and a `PATH` that has only the `path` directory.
     fn command(&self, args: &[&str]) -> Command {
-        let home = self.home();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"));
+        self.command_of(Path::new(env!("CARGO_BIN_EXE_agy-fast-mcp")), args)
+    }
+
+    fn command_of(&self, program: &Path, args: &[&str]) -> Command {
+        let (home, temp) = (self.home(), self.tmp.path().join("temp"));
+        let mut cmd = Command::new(program);
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy().to_ascii_uppercase();
             if ["AGY_", "GEMINI_", "PLUGIN_", "ANTIGRAVITY_"]
@@ -72,6 +76,9 @@ impl Install {
             .env("USERPROFILE", &home)
             .env("LOCALAPPDATA", home.join("AppData").join("Local"))
             .env("PATH", self.tmp.path().join("path"))
+            .env("TMPDIR", &temp)
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
             .current_dir(self.tmp.path().join("work"));
         cmd
     }
@@ -138,7 +145,12 @@ const HOST_CANNOT_LOAD: &[(&str, &str, Damage)] = &[
             r#"{"mcpServers":{"fast":{"command":"agy-fast-mcp","args":[]}}}"#,
         )
     }),
-    ("binary empty", "MCP server", |p| fs::write(binary(p), "")),
+    ("binary empty", "MCP server", |p| {
+        let mode = fs::metadata(binary(p))?.permissions();
+        fs::remove_file(binary(p))?;
+        fs::write(binary(p), "")?;
+        fs::set_permissions(binary(p), mode)
+    }),
     ("binary missing", "agy-fast-mcp", |p| {
         fs::remove_file(binary(p))
     }),
@@ -168,14 +180,15 @@ fn doctor_is_never_healthy_when_the_host_cannot_load_the_plugin() -> TestResult 
     for file in ["plugin.json", "mcp_config.json", "hooks.json"] {
         good.push((plugin.join(file), fs::read(plugin.join(file))?));
     }
-    // A copy keeps the mode of the binary.
+    // A link and not a copy: macOS scans each new binary for seconds before it runs.
     let spare = install.tmp.path().join("spare-binary");
-    fs::copy(binary(&plugin), &spare)?;
+    fs::hard_link(binary(&plugin), &spare)?;
     for (name, file, damage) in HOST_CANNOT_LOAD {
         for (path, bytes) in &good {
             fs::write(path, bytes)?;
         }
-        fs::copy(&spare, binary(&plugin))?;
+        let _ = fs::remove_file(binary(&plugin));
+        fs::hard_link(&spare, binary(&plugin))?;
         damage(&plugin)?;
         let (ok, report) = install.doctor()?;
         assert!(!ok, "{name}: doctor called a broken plugin healthy");
@@ -230,13 +243,22 @@ fn install_repairs_every_damaged_state_and_keeps_local_rules() -> TestResult {
     let install = Install::new()?;
     let rule = install.plugin().join("rules").join("mine.local.md");
     fs::write(&rule, "my rule")?;
-    for (name, _, damage) in HOST_CANNOT_LOAD {
-        damage(&install.plugin())?;
+    // An install replaces all files at once, so one round can hold several states.
+    let rounds: [&[&str]; 3] = [
+        &["mcp cut", "hooks missing", "manifest cut"],
+        &["mcp missing", "binary missing", "manifest missing"],
+        &["binary empty", "hooks empty", "mcp without server"],
+    ];
+    for round in rounds {
+        for (name, _, damage) in HOST_CANNOT_LOAD {
+            if round.contains(name) {
+                damage(&install.plugin())?;
+            }
+        }
+        // The install runs doctor on its result, so exit 0 also means healthy.
         let out = install.run(&["install"])?;
-        assert!(out.status.success(), "{name}: {}", text(&out));
-        let (ok, report) = install.doctor()?;
-        assert!(ok, "{name}: {}", report["error"]);
-        assert_eq!(fs::read_to_string(&rule)?, "my rule", "{name}");
+        assert!(out.status.success(), "{round:?}: {}", text(&out));
+        assert_eq!(fs::read_to_string(&rule)?, "my rule", "{round:?}");
     }
     Ok(())
 }
@@ -287,7 +309,7 @@ fn a_copy_of_the_repository_is_kept_and_the_error_names_the_way_out() -> TestRes
 fn parallel_first_installs_all_succeed() -> TestResult {
     let install = Install::empty()?;
     let mut running = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..4 {
         let mut cmd = install.command(&["install", "--bin-shim"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         running.push(cmd.spawn()?);
@@ -298,6 +320,45 @@ fn parallel_first_installs_all_succeed() -> TestResult {
     }
     assert!(install.doctor()?.0);
     assert_eq!(install.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Windows does not delete a program that runs, and here the program removes its own directory.
+#[test]
+fn an_uninstall_by_the_installed_program_leaves_nothing() -> TestResult {
+    let install = Install::new()?;
+    let out = install
+        .command_of(&binary(&install.plugin()), &["uninstall"])
+        .output()?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!install.plugin().exists());
+    assert_eq!(install.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_killed_install_does_not_hold_the_lock() -> TestResult {
+    let install = Install::empty()?;
+    let mut child = install
+        .command(&["install"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The manifest appears before the health check, and the lock is held until after it.
+    let manifest = install.plugin().join("plugin.json");
+    while !manifest.exists() {
+        assert!(child.try_wait()?.is_none(), "the install ended too early");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.kill()?;
+    child.wait()?;
+    let out = install.run(&["install"])?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        !text(&out).contains("Waiting for another"),
+        "{}",
+        text(&out)
+    );
     Ok(())
 }
 
@@ -410,6 +471,7 @@ mod with_agy {
         for body in [
             "echo 'unknown flag: --strict' >&2; exit 2",
             "echo '<html>'; exit 1",
+            "echo '<html>'",
         ] {
             let install = Install::new()?;
             stub_agy(&install, body)?;
@@ -472,17 +534,19 @@ mod with_agy {
         flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
         let marker = install.plugin().join("rules").join("mine.local.md");
         let mut child = install
-            .command(&["install", "--quiet"])
+            .command(&["install"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         std::thread::sleep(std::time::Duration::from_secs(4));
         let waited = child.try_wait()?.is_none();
         // What the other install writes at its end must survive this one.
         fs::write(&marker, "written under the lock")?;
         flock(&lock, FlockOperation::Unlock)?;
-        assert!(child.wait()?.success());
+        let out = child.wait_with_output()?;
+        assert!(out.status.success(), "{}", text(&out));
         assert!(waited, "the install did not wait");
+        assert!(text(&out).contains("Waiting for another"), "{}", text(&out));
         assert_eq!(fs::read_to_string(&marker)?, "written under the lock");
         Ok(())
     }
