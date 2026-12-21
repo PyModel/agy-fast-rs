@@ -64,7 +64,7 @@ fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
     }
 }
 
-async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<Value> {
+pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<Value> {
     STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
     let mut stdin = tokio::io::stdin();
     let mut collected = Vec::new();

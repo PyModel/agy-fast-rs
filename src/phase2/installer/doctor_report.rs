@@ -195,12 +195,13 @@ pub(crate) fn print_doctor_text_report(
     }
     println!("  - SessionStart: {hook_line}");
     println!(
-        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | telemetry={} ({} calls/{} err) | update={} ({}h, {})",
+        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | routing={} | telemetry={} ({} calls/{} err) | update={} ({}h, {})",
         on(sb("spillCache", "enabled")),
         su("spillCache", "fileCount"),
         format_byte_size(su("spillCache", "totalBytes")),
         on(sb("swarmRules", "enabled")),
         su("swarmRules", "activeCount"),
+        on(sb("routingReminders", "enabled")),
         on(sb("telemetry", "enabled")),
         su("telemetry", "calls"),
         su("telemetry", "recentErrors"),
@@ -208,6 +209,12 @@ pub(crate) fn print_doctor_text_report(
         sub("updater", "intervalHours").map_or_else(|| "4".into(), Value::to_string),
         ss("updater", "channel")
     );
+
+    if sb("routingReminders", "enabled") && !sb("routingReminders", "hookInstalled") {
+        println!(
+            "      Warning: routing hook missing from hooks.json; run 'agy-fast install --force'."
+        );
+    }
 
     if b("agyCli") {
         let val = if b("agyValidated") {

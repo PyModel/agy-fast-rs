@@ -71,6 +71,7 @@ pub const CONFIG_PREFERENCE_KEYS: &[&str] = &[
     "rulesProfile",
     "spill",
     "swarmRules",
+    "routingReminders",
     "telemetry",
 ];
 pub const KNOWN_COMMANDS: &[&str] = &[

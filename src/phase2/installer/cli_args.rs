@@ -35,6 +35,7 @@ pub struct InstallerOptions {
     pub rules_profile: String,
     pub spill: Option<bool>,
     pub swarm_rules: Option<bool>,
+    pub routing_reminders: Option<bool>,
     pub telemetry: Option<bool>,
     pub bin_shim: bool,
     pub bin_shim_dir: String,
@@ -244,6 +245,15 @@ pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
                     config::parse_swarm_rules_flag_value,
                 )?);
             }
+            "--routing-reminders" => {
+                opts.routing_reminders = Some(take_bool(
+                    args,
+                    &mut i,
+                    flag,
+                    eq,
+                    config::parse_swarm_rules_flag_value,
+                )?);
+            }
             "--telemetry" => {
                 opts.telemetry = Some(take_bool(
                     args,
@@ -348,6 +358,7 @@ pub fn validate_command_options(opts: &InstallerOptions) -> Result<(), String> {
         (!opts.edits_format.is_empty(), "--edits-format"),
         (opts.spill.is_some(), "--spill"),
         (opts.swarm_rules.is_some(), "--swarm-rules"),
+        (opts.routing_reminders.is_some(), "--routing-reminders"),
         (opts.telemetry.is_some(), "--telemetry"),
     ]);
     let is_cfg = matches!(cmd, "install" | "update" | "config");
@@ -462,6 +473,7 @@ pub fn print_help() {
            --profile full|readonly|minimal\n\
            --rules-profile default|compact\n\
            --spill on|off | --swarm-rules on|off | --telemetry on|off\n\
+           --routing-reminders on|off    Remind long sessions to batch shell searches (default on)\n\
            --reset                       (config) Reset persisted config.json preferences\n\
            --json | --tune               (doctor, status, config) JSON output / tuning advice\n\
            -v, --version | -h, --help    Show version or help"

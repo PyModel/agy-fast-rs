@@ -21,6 +21,7 @@ pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_mar
 pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub use discover::collect_transcript_files;
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
+pub(crate) use shell::is_readonly_search_shell;
 pub use transcript::{
     analyze_paths, analyze_paths_by_usage, load_sessions_from_files, parse_transcript_jsonl,
     parse_transcript_jsonl_file,

@@ -14,6 +14,16 @@ pub fn parse_env_bool(name: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
+/// Parses a saved preference: a JSON bool, or a string accepted by [`parse_env_bool`].
+#[must_use]
+pub fn parse_bool_value(val: &serde_json::Value) -> Option<bool> {
+    match val {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => parse_env_bool("", s).ok(),
+        _ => None,
+    }
+}
+
 /// Reads an optional boolean environment variable (`None` when unset or whitespace-empty).
 pub fn read_optional_env_bool(name: &str) -> Result<Option<bool>, String> {
     match std::env::var(name) {

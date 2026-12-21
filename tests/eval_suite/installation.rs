@@ -143,45 +143,68 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     let hook_cmd = installed_hooks["agy-fast-snapshot"]["SessionStart"][0]["command"]
         .as_str()
         .ok_or("missing installed SessionStart hook command")?;
-    #[cfg(windows)]
-    let mut shell = {
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        c.args(["/d", "/s", "/c"])
-            .raw_arg(format!("\"{hook_cmd}\""));
-        c
-    };
-    #[cfg(not(windows))]
-    let mut shell = {
-        let mut c = Command::new("sh");
-        c.args(["-c", hook_cmd]);
-        c
-    };
-    let mut hook_child = shell
-        .current_dir(&plugin_dir)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("PLUGIN_ROOT", &plugin_dir)
-        .env("AGY_FAST_AUTO_UPDATE", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = hook_child.stdin.take() {
-        let payload = json!({ "cwd": plugin_dir.to_string_lossy() }).to_string();
-        stdin.write_all(payload.as_bytes())?;
-    }
-    let hook_out = hook_child.wait_with_output()?;
-    assert!(
-        hook_out.status.success(),
-        "installed hooks.json command failed: {}",
-        String::from_utf8_lossy(&hook_out.stderr)
-    );
-    let hook_json: Value = serde_json::from_slice(&hook_out.stdout)?;
+    let hook_json = run_installed_hook(
+        hook_cmd,
+        &plugin_dir,
+        &home,
+        &json!({ "cwd": plugin_dir.to_string_lossy() }),
+    )?;
     assert!(
         hook_json.is_object(),
         "installed hook must emit JSON object, got: {hook_json}"
     );
+
+    // The routing hook counts shell searches on PostToolUse and reminds on PreInvocation.
+    let routing = &installed_hooks["agy-fast-routing"];
+    assert_eq!(
+        routing["PostToolUse"][0]["matcher"].as_str(),
+        Some("run_command|mcp_tool")
+    );
+    let post_cmd = routing["PostToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .ok_or("missing installed PostToolUse routing command")?;
+    let pre_cmd = routing["PreInvocation"][0]["command"]
+        .as_str()
+        .ok_or("missing installed PreInvocation routing command")?;
+    let convo = json!({ "conversationId": "eval-install", "cwd": plugin_dir.to_string_lossy() });
+    let event = |name: &str, extra: Value| {
+        let mut v = convo.clone();
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.insert("hookEventName".into(), json!(name));
+            o.extend(e.clone());
+        }
+        v
+    };
+    assert_eq!(
+        run_installed_hook(
+            pre_cmd,
+            &plugin_dir,
+            &home,
+            &event("PreInvocation", json!({}))
+        )?,
+        json!({}),
+        "no reminder before any search"
+    );
+    let search = event(
+        "PostToolUse",
+        json!({ "toolCall": { "name": "run_command", "args": { "CommandLine": "rg -n foo src" } } }),
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            run_installed_hook(post_cmd, &plugin_dir, &home, &search)?,
+            json!({})
+        );
+    }
+    let reminder = run_installed_hook(
+        pre_cmd,
+        &plugin_dir,
+        &home,
+        &event("PreInvocation", json!({})),
+    )?;
+    let text = reminder["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .ok_or_else(|| format!("expected an injected reminder, got: {reminder}"))?;
+    assert!(text.contains("batch_search"), "reminder text: {text}");
 
     // Verify local rule preservation across idempotent re-install + profile options.
     let local_rule_path = plugin_dir.join("rules/AGENTS.local.md");
@@ -226,6 +249,10 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout)?;
     assert_eq!(doc_json["ok"], Value::Bool(true));
     assert_eq!(doc_json["mcpCommandUnexpandedVar"], Value::Bool(false));
+    assert_eq!(
+        doc_json["routingReminders"],
+        json!({ "enabled": true, "hookInstalled": true })
+    );
     let shims_arr = doc_json["binShims"]
         .as_array()
         .ok_or("doctor binShims must be an array")?;
@@ -491,4 +518,52 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     assert!(!framed_stdout.contains("apply_edits"));
 
     Ok(())
+}
+
+/// Runs an installed `hooks.json` command through the OS shell, as Antigravity does, and parses
+/// its stdout.
+fn run_installed_hook(
+    hook_cmd: &str,
+    plugin_dir: &Path,
+    home: &Path,
+    payload: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{hook_cmd}\""));
+        c
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
+        let mut c = Command::new("sh");
+        c.args(["-c", hook_cmd]);
+        c
+    };
+    let mut hook_child = shell
+        .current_dir(plugin_dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PLUGIN_ROOT", plugin_dir)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("AGY_FAST_ROUTING_REMINDERS")
+        .env_remove("GEMINI_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = hook_child.stdin.take() {
+        stdin.write_all(payload.to_string().as_bytes())?;
+    }
+    let hook_out = hook_child.wait_with_output()?;
+    if !hook_out.status.success() {
+        return Err(format!(
+            "installed hooks.json command failed: {}",
+            String::from_utf8_lossy(&hook_out.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&hook_out.stdout)?)
 }

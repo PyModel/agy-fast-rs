@@ -640,7 +640,7 @@ fn classify_shell_segment(tokens: &[ShellToken]) -> ShellSegmentKind {
     ShellSegmentKind::Other
 }
 
-pub(super) fn is_readonly_search_shell(cmd: &str) -> bool {
+pub(crate) fn is_readonly_search_shell(cmd: &str) -> bool {
     if cmd.trim().is_empty() {
         return false;
     }

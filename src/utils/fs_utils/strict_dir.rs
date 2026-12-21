@@ -272,3 +272,64 @@ mod tests {
         Ok(())
     }
 }
+
+/// Opens `path` for appending, creating it `0o600` on Unix, without following a symlink, and
+/// refuses anything but a regular file owned by the current user.
+pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owned_by_current_user(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a user-owned regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// `O_NOFOLLOW` for `OpenOptionsExt::custom_flags`.
+#[cfg(unix)]
+pub(crate) const fn libc_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        {
+            0x10000
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        {
+            0x20000
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+        target_os = "linux",
+    )))]
+    {
+        0
+    }
+}

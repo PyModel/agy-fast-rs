@@ -20,7 +20,7 @@
 | `install` | Install or re-install the plugin from local checkout or embedded bundle (delegating global installs to `agy plugin install`) | `--project [dir]`, `--target <dir>`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--force`, `--quiet` |
 | `update` | Check for newer releases and apply verified native binary updates in place | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
 | `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims + external `PATH` detection, `workspaceShadow`, surfaces, `agy plugin validate --strict`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
-| `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--reset`, `--json` |
+| `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--routing-reminders`, `--reset`, `--json` |
 | `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--profile <preset>`, `--target <dir>` |
 | `uninstall` | Uninstall via `agy plugin uninstall agy-fast` (with fallback), remove managed shims, and clean tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
 
@@ -92,6 +92,12 @@ EOF
 
 Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup snapshot. They do read the workspace `GEMINI.md`. With `agy-fast config --swarm-rules on`, each session start keeps a short marked block there that gives workers the `agy-fast-mcp --cli` commands. In a Git repository, a new `GEMINI.md` is added to `.git/info/exclude`. `agy-fast config --swarm-rules off` and `agy-fast uninstall` remove the blocks.
 
+## Routing reminders
+
+In a long session, a model can forget the agy-fast rules and search with shell commands again. The `agy-fast-routing` hook counts these searches. `PostToolUse` sees each `run_command` and agy-fast MCP call. A read-only search such as `rg`, `grep` or `git log` adds one; a call to agy-fast resets the count. Before the next model call, `PreInvocation` injects one short system message after 3 searches. The next reminders come after 6 and 12 searches, and a conversation gets at most 3. The message names `batch_search` and the `agy-fast-mcp --cli` fallback.
+
+Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are removed. Each reminder writes one telemetry event (`hook` / `routing_reminder`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn reminders off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
+
 ## Telemetry
 
 `agy-fast-mcp telemetry` and `agy-fast doctor` read the events of every Gemini home that they find: `~/.gemini`, `$GEMINI_HOME`, and the homes that T3 Code creates for its Antigravity providers. Each source is listed with its number of calls. Set `AGY_FAST_TELEMETRY_DIR` to read one directory only.
@@ -111,6 +117,7 @@ A cache hit is a search, outline or slice that reused an index or a parsed file 
 | `AGY_FAST_STABLE_PREFIX_ONLY` | Set to `1` to omit Git from `session-start`. Subagents skip Git automatically. |
 | `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
 | `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
+| `AGY_FAST_ROUTING_REMINDERS` | Set to `on` / `off` to control reminders to batch shell searches in long sessions (default `on`) |
 | `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`) |
 | `AGY_FAST_HOST` | Override detected Antigravity host surface/version (e.g., `desktop@2.36.0`) |
 | `AGY_FAST_SCHEMA_COMPAT` | Override schema compatibility mode (`standard` or `minimal`) |
