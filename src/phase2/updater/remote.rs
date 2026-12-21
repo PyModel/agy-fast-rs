@@ -135,6 +135,16 @@ pub fn validate_repo_url(raw: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Invalid update repository URL: {raw}"))
 }
 
+fn api_error(label: &str, slug: &str, status: u16, body: &str) -> String {
+    let mut message = format!("GitHub {label} API returned HTTP {status} for {slug}");
+    if matches!(status, 403 | 429) && body.to_ascii_lowercase().contains("rate limit") {
+        message.push_str(
+            ": GitHub allows 60 anonymous requests per hour from one network address, and yours has used them. Try again in an hour, or run the one-line installer from the README, which does not use this API",
+        );
+    }
+    message
+}
+
 fn gh_get_json(
     http: &dyn HttpClient,
     url: &str,
@@ -151,10 +161,7 @@ fn gh_get_json(
     if label == "releases" && res.status == 404 {
         return Ok(None);
     }
-    Err(format!(
-        "GitHub {label} API returned HTTP {} for {slug}",
-        res.status
-    ))
+    Err(api_error(label, slug, res.status, &res.body))
 }
 
 fn gh_get_json_with_link(
@@ -172,10 +179,7 @@ fn gh_get_json_with_link(
     if label == "releases" && res.status == 404 {
         return Ok((None, None));
     }
-    Err(format!(
-        "GitHub {label} API returned HTTP {} for {slug}",
-        res.status
-    ))
+    Err(api_error(label, slug, res.status, &res.body))
 }
 
 fn split_link_entries(header: &str) -> Vec<&str> {
@@ -462,6 +466,34 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("unexpected URL: {url}"))
         }
+    }
+
+    #[test]
+    fn a_used_up_rate_limit_names_the_cause_and_the_way_out() {
+        let url = "https://api.github.com/repos/example/repo/releases/latest";
+        let error = |status, body: &str| {
+            let page = HttpPageResponse {
+                status,
+                body: body.into(),
+                link: None,
+            };
+            let http = PagedMockHttp {
+                pages: BTreeMap::from([(url.into(), page)]),
+            };
+            gh_get_json(&http, url, 1_000, "releases", "example/repo")
+        };
+        let limited = r#"{"message":"API rate limit exceeded for 192.0.2.1."}"#;
+        for status in [403, 429] {
+            let message = error(status, limited).unwrap_err();
+            assert!(message.contains("60 anonymous requests"), "{message}");
+            assert!(message.contains("one-line installer"), "{message}");
+            assert!(!message.contains("192.0.2.1"), "{message}");
+        }
+        let other = error(403, r#"{"message":"Forbidden"}"#).unwrap_err();
+        assert_eq!(
+            other,
+            "GitHub releases API returned HTTP 403 for example/repo"
+        );
     }
 
     #[test]
