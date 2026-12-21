@@ -336,6 +336,86 @@ fn an_uninstall_by_the_installed_program_leaves_nothing() -> TestResult {
     Ok(())
 }
 
+/// The command between "run '" and "' to" in the first problem that `doctor` reports.
+fn printed_repair(install: &Install, target: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let out = install.run(&["doctor", "--json", "--target", target])?;
+    assert!(!out.status.success(), "{}", text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let error = report["error"].as_str().ok_or("no error")?;
+    let command = error
+        .split_once("run '")
+        .and_then(|(_, rest)| rest.split_once("' to "))
+        .ok_or_else(|| format!("no command in {error}"))?;
+    Ok(command.0.to_owned())
+}
+
+/// Runs `command` as a person does who pastes it, with `agy-fast` as the built binary.
+#[cfg(unix)]
+fn paste(install: &Install, command: &str) -> std::io::Result<Output> {
+    let dir = install.tmp.path().join("alias");
+    fs::create_dir_all(&dir)?;
+    if !dir.join("agy-fast").exists() {
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_agy-fast-mcp"), dir.join("agy-fast"))?;
+    }
+    install
+        .command_of(Path::new("/bin/sh"), &["-c", command])
+        .env("PATH", dir)
+        .output()
+}
+
+/// Runs `command` as a person does who pastes it, with `agy-fast` as the built binary.
+#[cfg(windows)]
+fn paste(install: &Install, command: &str) -> std::io::Result<Output> {
+    let shell = Path::new(&std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = format!(
+        "Set-Alias agy-fast '{}'; {command}; exit $LASTEXITCODE",
+        env!("CARGO_BIN_EXE_agy-fast-mcp")
+    );
+    install
+        .command_of(&shell, &["-NoProfile", "-Command", &script])
+        .output()
+}
+
+/// The shell must hand the printed path to `install` unchanged.
+#[test]
+fn the_printed_repair_works_for_paths_with_shell_characters() -> TestResult {
+    let install = Install::empty()?;
+    let name = if cfg!(windows) {
+        "a b $HOME `whoami` it's it\u{2019}s \u{201c}x\u{201d} 50% & (more)"
+    } else {
+        "a b $HOME `whoami` it's \"x\" back\\slash $(exit 7) 50% & (more)"
+    };
+    let target = install.tmp.path().join("work").join(name).join("agy-fast");
+    let target_arg = target.to_string_lossy();
+    let out = install.run(&["install", "--target", &target_arg])?;
+    assert!(out.status.success(), "{}", text(&out));
+    fs::remove_file(target.join("hooks.json"))?;
+
+    let command = printed_repair(&install, &target_arg)?;
+    let out = paste(&install, &command)?;
+    assert!(out.status.success(), "{command}: {}", text(&out));
+    assert!(target.join("hooks.json").is_file(), "{command}");
+    assert!(!install.plugin().exists(), "{command} installed globally");
+    Ok(())
+}
+
+/// An install of the global directory by `--target` does not register the plugin with Antigravity,
+/// so its repair must not do that either.
+#[test]
+fn the_printed_repair_keeps_an_explicit_target() -> TestResult {
+    let install = Install::new()?;
+    fs::remove_file(install.plugin().join("hooks.json"))?;
+    let command = printed_repair(&install, &install.plugin().to_string_lossy())?;
+    assert!(command.contains(" --target "), "{command}");
+
+    let (ok, report) = install.doctor()?;
+    assert!(!ok);
+    let error = report["error"].as_str().ok_or("no error")?;
+    assert!(error.contains("run 'agy-fast install --force'"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn a_killed_install_does_not_hold_the_lock() -> TestResult {
     let install = Install::empty()?;
