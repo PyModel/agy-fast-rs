@@ -229,10 +229,13 @@ pub fn is_swarm_rules_enabled(env: Option<&HashMap<String, String>>) -> bool {
     saved_setting(env, "swarmRules", parse_swarm_rules_config_value) == Some(true)
 }
 
-fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String>>) -> bool {
+fn find_executable_bin_on_path(
+    bin_name: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Option<PathBuf> {
     let raw_path = env_get(env, "PATH").unwrap_or_default();
     if raw_path.is_empty() {
-        return false;
+        return None;
     }
     let sep = if cfg!(windows) { ';' } else { ':' };
     let candidates: Vec<String> = if cfg!(windows) {
@@ -266,11 +269,11 @@ fn is_executable_bin_on_path(bin_name: &str, env: Option<&HashMap<String, String
                         continue;
                     }
                 }
-                return true;
+                return Some(full);
             }
         }
     }
-    false
+    None
 }
 
 /// Returns the CLI invocation string embedded in the injected `GEMINI.md` block.
@@ -283,9 +286,6 @@ pub fn resolve_swarm_cli_command(
     plugin_dir: &Path,
     env: Option<&HashMap<String, String>>,
 ) -> String {
-    if is_executable_bin_on_path("agy-fast-mcp", env) {
-        return "agy-fast-mcp --cli".to_owned();
-    }
     let bin_name = if cfg!(windows) {
         "agy-fast-mcp.exe"
     } else {
@@ -294,7 +294,20 @@ pub fn resolve_swarm_cli_command(
     let plugin_bin = resolve_path(&plugin_dir.to_string_lossy(), None)
         .join("bin")
         .join(bin_name);
-    let entry = if is_real_file(&plugin_bin) {
+    let plugin_exists = is_real_file(&plugin_bin);
+    // Use bare `agy-fast-mcp --cli` only when PATH resolves to the same binary as the
+    // installed plugin (or no plugin binary exists yet), avoiding stale external installs.
+    if let Some(path_bin) = find_executable_bin_on_path("agy-fast-mcp", env) {
+        let matches_plugin = !plugin_exists
+            || std::fs::canonicalize(&path_bin)
+                .ok()
+                .zip(std::fs::canonicalize(&plugin_bin).ok())
+                .is_some_and(|(a, b)| a == b);
+        if matches_plugin {
+            return "agy-fast-mcp --cli".to_owned();
+        }
+    }
+    let entry = if plugin_exists {
         plugin_bin
     } else {
         std::env::current_exe()

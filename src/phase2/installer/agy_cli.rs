@@ -185,8 +185,30 @@ fn capture(
     })
 }
 
+fn resolve_agy_command() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join("agy");
+                if is_executable_file(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        let local_bin = config::get_home_dir()
+            .join(".local")
+            .join("bin")
+            .join("agy");
+        if is_executable_file(&local_bin) {
+            return local_bin;
+        }
+    }
+    PathBuf::from("agy")
+}
+
 fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
-    let mut cmd = Command::new("agy");
+    let mut cmd = Command::new(resolve_agy_command());
     // Always target the primary profile; isolated GEMINI_HOME profiles are synced separately.
     cmd.env_remove("GEMINI_HOME").args(args);
     let cap = spawn_and_capture(&mut cmd, None, timeout, &format!("agy {}", args.join(" ")))?;

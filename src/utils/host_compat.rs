@@ -13,6 +13,7 @@ pub enum HostSurface {
     Cli,
     Desktop,
     Ide,
+    Acp,
     Unknown,
 }
 
@@ -23,6 +24,7 @@ impl HostSurface {
             Self::Cli => "cli",
             Self::Desktop => "desktop",
             Self::Ide => "ide",
+            Self::Acp => "acp",
             Self::Unknown => "unknown",
         }
     }
@@ -393,6 +395,7 @@ pub fn parse_host_override(raw: Option<&str>) -> Option<(HostSurface, Option<Str
     let surface = match head {
         "cli" => HostSurface::Cli,
         "ide" => HostSurface::Ide,
+        "acp" => HostSurface::Acp,
         "unknown" => HostSurface::Unknown,
         "desktop" | "app" | "antigravity" => HostSurface::Desktop,
         _ => return None,
@@ -509,6 +512,9 @@ fn parse_surface_from_path(raw: Option<&str>, allow_trailing: bool) -> Option<Ho
         .filter(|seg| !seg.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
+    if segs.iter().any(|seg| seg == "antigravity-acp") {
+        return Some(HostSurface::Acp);
+    }
     for pair in segs.windows(2) {
         if pair.first().map(String::as_str) == Some(".gemini") {
             match pair.get(1).map(String::as_str) {
@@ -598,6 +604,10 @@ pub fn detect_host_identity(signals: &HostSignals) -> HostIdentity {
         (cs, "mcp:client-info")
     } else if let Some(hs) = hook_surface {
         (hs, "hook:path")
+    } else if app_data_surface == Some(HostSurface::Acp) {
+        // ACP hosts run the CLI language server (`ANTIGRAVITY_LS_VERSION=cli-*`)
+        // under an `antigravity-acp` app-data dir; keep surface as ACP.
+        (HostSurface::Acp, "env:app-data-dir")
     } else if let Some((Some(ls), _)) = &ls_info {
         (*ls, "env:ls-version")
     } else if let Some(ad) = app_data_surface {
@@ -610,7 +620,9 @@ pub fn detect_host_identity(signals: &HostSignals) -> HostIdentity {
         client_version
     } else if surface != HostSurface::Unknown
         && let Some((ls_surf, Some(ls_ver))) = ls_info
-        && (ls_surf.is_none() || ls_surf == Some(surface))
+        && (ls_surf.is_none()
+            || ls_surf == Some(surface)
+            || (surface == HostSurface::Acp && ls_surf == Some(HostSurface::Cli)))
     {
         Some(ls_ver)
     } else {

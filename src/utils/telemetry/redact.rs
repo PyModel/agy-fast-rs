@@ -251,6 +251,9 @@ pub fn classify_error(
         || lower.contains("must be")
         || lower.contains("missing required")
         || lower.contains("unknown tool")
+        || lower.contains("unknown option")
+        || lower.contains("unknown --cli command")
+        || lower.contains("cannot pass ")
     {
         "protocol_error"
     } else {

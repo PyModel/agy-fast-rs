@@ -226,6 +226,11 @@ pub fn evaluate_telemetry_decisions_with_context(
             } else {
                 "p95 latency"
             };
+            let rationale = if tool_stats.tool == "apply_edits" {
+                "Inspect slow inline verify commands (pre-v0.8.0 records without verify_us include verify time) or split large multi-file edit batches."
+            } else {
+                "Inspect slow workspace patterns, narrow target paths, or trim large generated directories from search walks."
+            };
             recs.push(TuningRecommendation {
                 id: format!("telemetry-slow-{}", tool_stats.tool),
                 severity: "info".to_owned(),
@@ -234,7 +239,7 @@ pub fn evaluate_telemetry_decisions_with_context(
                     tool_stats.tool, tool_stats.calls
                 ),
                 command: format!("agy-fast telemetry slow --tool {}", tool_stats.tool),
-                rationale: "Inspect slow workspace patterns, narrow target paths, or trim large generated directories from search walks.".to_owned(),
+                rationale: rationale.to_owned(),
             });
         }
     }
