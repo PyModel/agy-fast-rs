@@ -78,28 +78,29 @@ fn leftovers(dst: &Path) -> Vec<PathBuf> {
 }
 
 /// Puts the newest backup back when an interrupted install left no plugin, so that its local
-/// rules survive, and then removes the other leftovers. Call this under the lock only.
-pub(super) fn clean_up_interrupted_install(dst: &Path, quiet: bool) {
+/// rules survive, and then removes the other leftovers.
+///
+/// Without the lock a leftover can belong to an install that still runs, hence the guard.
+pub(super) fn clean_up_interrupted_install(_lock: &UpdateLockGuard, dst: &Path, quiet: bool) {
     let mut found = leftovers(dst);
     if lstat_safe(dst).is_none() {
-        let is_plugin = |p: &PathBuf| {
+        let is_plugin = |p: &Path| {
             p.to_string_lossy().contains(".agy-backup-")
                 && config::read_json_safe(&p.join("plugin.json"))
                     .is_some_and(|m| m.get("name").and_then(|n| n.as_str()) == Some(PLUGIN_NAME))
         };
-        let age = |p: &PathBuf| {
+        let modified = |p: &Path| {
             fs::metadata(p)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH)
         };
-        if let Some(backup) = found
-            .iter()
-            .filter(|p| is_plugin(p))
-            .max_by_key(|p| age(p))
-            .cloned()
-            && fs::rename(&backup, dst).is_ok()
+        let newest_backup = (0..found.len())
+            .filter(|&i| is_plugin(&found[i]))
+            .max_by_key(|&i| modified(&found[i]));
+        if let Some(i) = newest_backup
+            && fs::rename(&found[i], dst).is_ok()
         {
-            found.retain(|p| *p != backup);
+            found.swap_remove(i);
             if !quiet {
                 println!("Recovered the previous plugin after an interrupted install.");
             }
@@ -110,11 +111,19 @@ pub(super) fn clean_up_interrupted_install(dst: &Path, quiet: bool) {
     }
 }
 
-/// Removes what interrupted installs left beside `dst`. Call this under the lock only.
-pub(super) fn remove_leftovers(dst: &Path) {
+/// Removes what interrupted installs left beside `dst`.
+pub(super) fn remove_leftovers(_lock: &UpdateLockGuard, dst: &Path) {
     for path in leftovers(dst) {
         let _ = install::remove_target_path(&path, true);
     }
+}
+
+/// Whether an installed bundle can have a top-level entry with this name.
+pub(super) fn is_bundle_entry(name: &str) -> bool {
+    ["bin", "skills", "scripts", ".DS_Store"].contains(&name)
+        || RUNTIME_FILES
+            .iter()
+            .any(|f| f.split('/').next() == Some(name))
 }
 
 /// Whether `dir` is a plugin bundle whose `plugin.json` was lost or cut, which every repair must
@@ -123,22 +132,15 @@ pub(super) fn remove_leftovers(dst: &Path) {
 /// The directory must hold a plugin binary or hook file and nothing that a bundle does not have,
 /// so a directory with foreign content never qualifies.
 pub(super) fn is_damaged_bundle(dir: &Path) -> bool {
-    const OTHER_ENTRIES: &[&str] = &["bin", "skills", "scripts", ".DS_Store"];
     if config::read_json_safe(&dir.join("plugin.json")).is_some() {
         return false;
     }
-    let known = |name: &str| {
-        OTHER_ENTRIES.contains(&name)
-            || RUNTIME_FILES
-                .iter()
-                .any(|f| f.split('/').next() == Some(name))
-    };
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     let only_bundle_entries = entries
         .into_iter()
-        .all(|e| e.is_ok_and(|e| known(&e.file_name().to_string_lossy())));
+        .all(|e| e.is_ok_and(|e| is_bundle_entry(&e.file_name().to_string_lossy())));
     let has_binary = lstat_safe(&native_binary_path(dir)).is_some_and(|m| m.is_file());
     let has_hooks = config::read_json_safe(&dir.join("hooks.json"))
         .is_some_and(|h| h.contains_key("agy-fast-snapshot"));
@@ -215,7 +217,9 @@ mod tests {
         for name in gone.iter().chain(&kept) {
             fs::create_dir_all(tmp.path().join(name).join("bin"))?;
         }
-        clean_up_interrupted_install(&dst, true);
+        let lock = updater::acquire_lock(&tmp.path().join("cache").join("update.lock"))?
+            .ok_or("a new lock file is free")?;
+        clean_up_interrupted_install(&lock, &dst, true);
         assert_eq!(
             fs::read_to_string(dst.join("rules").join("mine.local.md"))?,
             "my rule"

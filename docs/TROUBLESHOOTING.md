@@ -108,3 +108,9 @@ agy-fast uninstall
 - **Cause:** Antigravity cannot load the plugin in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`.
 - **Fix:** Run the command in the message: `agy-fast install --force` restores the files, and `agy plugin enable agy-fast` enables the plugin. Then start a new session.
 - **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
+
+## 15. macOS Says That `agy-fast-mcp` Was "Not Opened"
+
+- **Symptom:** A dialog says that Apple could not verify `agy-fast-mcp`, or the command ends with `Killed: 9`.
+- **Cause:** A browser downloaded the release archive and Finder unpacked it, so macOS put the binary in quarantine. The release binaries are not notarized by Apple.
+- **Fix:** Click **Done**, delete the unpacked copy, and use the one-line installer or Homebrew. They verify the SHA-256 checksum and do not cause quarantine. For an offline install, give the downloaded archive to the installer: `./scripts/install.sh --archive <tar.gz> --checksum <sha256 file>`.

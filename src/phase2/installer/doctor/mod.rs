@@ -70,28 +70,14 @@ impl DoctorOutcome {
     /// The cause of a failed check in one line, for callers that print no report.
     #[must_use]
     pub fn failure_cause(&self) -> String {
-        let text = |ptr: &str| {
-            let (key, rest) = ptr.split_once('/').unwrap_or((ptr, ""));
-            let value = self.report.get(key)?;
-            if rest.is_empty() {
-                value.as_str()
-            } else {
-                value.get(rest)?.as_str()
-            }
-        };
-        if let Some(error) = text("error") {
+        if let Some(error) = self.report.get("error").and_then(Value::as_str) {
             return error.to_owned();
         }
-        if text("versions/status") == Some(VersionStatus::StaleBinary.as_str()) {
+        let version = |key: &str| self.report.get("versions")?.get(key)?.as_str();
+        if version("status") == Some(VersionStatus::StaleBinary.as_str()) {
             return format!(
                 "the installed binary is older than this one; {}",
-                text("versions/remedy").unwrap_or_default()
-            );
-        }
-        if self.report.get("agyValidated").and_then(Value::as_bool) == Some(false) {
-            return format!(
-                "'agy plugin validate' rejected the plugin: {}",
-                text("agyValidateOutput").unwrap_or_default()
+                version("remedy").unwrap_or_default()
             );
         }
         "run 'agy-fast doctor' to see the failed check".to_owned()
@@ -452,6 +438,18 @@ pub(crate) fn run_doctor_with_agy_probe(
     }
 
     let agy_val = agy_val_res.as_ref().and_then(|r| r.verdict);
+    if let Some(res) = agy_val_res.as_ref().filter(|r| r.verdict == Some(false))
+        && problems.is_empty()
+        && mcp_err.is_none()
+        && hook_err.is_none()
+    {
+        problems.push(format!(
+            "'agy plugin validate' rejected the plugin ({}); run '{repair}' to restore it.",
+            res.cause
+                .as_deref()
+                .map_or("no reason given", |cause| cause.trim_matches([':', ' ']))
+        ));
+    }
     let agy_val_out = agy_val_res.map_or_else(String::new, |r| r.output);
     if agy_probe.available && agy_val.is_none() {
         warnings.push(

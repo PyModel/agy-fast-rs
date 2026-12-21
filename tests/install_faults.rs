@@ -257,6 +257,33 @@ fn install_never_deletes_a_directory_with_foreign_files() -> TestResult {
 }
 
 #[test]
+fn a_copy_of_the_repository_is_kept_and_the_error_names_the_way_out() -> TestResult {
+    let install = Install::new()?;
+    let source = install.plugin().join("src").join("main.rs");
+    fs::create_dir_all(install.plugin().join("src"))?;
+    fs::write(&source, "fn main() {}")?;
+    fs::write(install.plugin().join("Cargo.toml"), "[package]")?;
+    for command in [&["install", "--force"][..], &["uninstall"]] {
+        let out = install.run(command)?;
+        let shown = text(&out);
+        assert!(!out.status.success(), "{command:?} must refuse: {shown}");
+        assert!(shown.contains("agy plugin uninstall agy-fast"), "{shown}");
+        assert_eq!(fs::read_to_string(&source)?, "fn main() {}", "{command:?}");
+    }
+
+    // The `agy` command would remove the global plugin, so it must not appear for another target.
+    let other = install.tmp.path().join("other").join("agy-fast");
+    fs::create_dir_all(other.join("src"))?;
+    fs::write(other.join("Cargo.toml"), "[package]")?;
+    let out = install.run(&["install", "--target", &other.to_string_lossy()])?;
+    let shown = text(&out);
+    assert!(!out.status.success(), "{shown}");
+    assert!(shown.contains("Move it away"), "{shown}");
+    assert!(!shown.contains("agy plugin uninstall"), "{shown}");
+    Ok(())
+}
+
+#[test]
 fn parallel_first_installs_all_succeed() -> TestResult {
     let install = Install::empty()?;
     let mut running = Vec::new();
@@ -407,6 +434,56 @@ mod with_agy {
         let (ok, report) = install.doctor()?;
         assert!(!ok);
         assert_eq!(report["agyValidated"], false);
+        let error = report["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bad"), "names the finding: {error}");
+        Ok(())
+    }
+
+    /// `agy plugin install <repository>` copies the root AGENTS.md, which strict mode reports.
+    #[test]
+    fn only_a_strict_warning_about_a_bundle_file_is_a_failure() -> TestResult {
+        let install = Install::new()?;
+        for (file, healthy) in [
+            ("AGENTS.md", true),
+            ("rules/AGENTS.md", false),
+            ("skills/token-dashboard/SKILL.md", false),
+            ("", false),
+        ] {
+            let body = format!(
+                r#"echo '{{"findings":[{{"severity":"warning","file":"{file}","message":"never loaded"}}]}}'; exit 1"#
+            );
+            stub_agy(&install, &body)?;
+            let (ok, report) = install.doctor()?;
+            assert_eq!(ok, healthy, "{file}: {}", report["error"]);
+            assert_eq!(report["agyValidated"], healthy, "{file}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_install_waits_for_the_install_that_holds_the_lock() -> TestResult {
+        use rustix::fs::{FlockOperation, flock};
+        let install = Install::new()?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(install.home().join(".gemini/cache/agy-fast/update.lock"))?;
+        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        let marker = install.plugin().join("rules").join("mine.local.md");
+        let mut child = install
+            .command(&["install", "--quiet"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let waited = child.try_wait()?.is_none();
+        // What the other install writes at its end must survive this one.
+        fs::write(&marker, "written under the lock")?;
+        flock(&lock, FlockOperation::Unlock)?;
+        assert!(child.wait()?.success());
+        assert!(waited, "the install did not wait");
+        assert_eq!(fs::read_to_string(&marker)?, "written under the lock");
         Ok(())
     }
 }

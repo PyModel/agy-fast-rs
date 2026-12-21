@@ -91,6 +91,23 @@ fn backup_path_for(dst: &Path) -> PathBuf {
     ))
 }
 
+/// A copy of the repository can hold work that exists nowhere else, so only the user removes it.
+fn source_copy_error(verb: &str, target: &Path) -> String {
+    // `agy` knows the global plugin only, so its command must not appear for another directory.
+    let is_global = to_compare_path(target) == to_compare_path(&config::get_global_plugin_dir());
+    let way_out = if is_global {
+        format!(
+            "If you changed files there, move it away. If not, run 'agy plugin uninstall {PLUGIN_NAME}'."
+        )
+    } else {
+        "Move it away.".to_owned()
+    };
+    format!(
+        "Refusing to {verb} {}: it is a copy of the source repository, not an installed bundle. {way_out} Then run the command again.",
+        target.display()
+    )
+}
+
 pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     let Some(st) = lstat_safe(target) else {
         return Ok(());
@@ -110,6 +127,9 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
         .is_none()
     {
         return Ok(());
+    }
+    if path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src")) {
+        return Err(source_copy_error("replace or delete", target));
     }
     let name = config::read_json_safe(&target.join("plugin.json"))
         .and_then(|m| m.get("name")?.as_str().map(str::to_string));
@@ -428,10 +448,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         && guard_not_ancestor(&dst, &repo_real, "install into")?
         && !matches!(source, bundle::PluginSource::Directory(_))
     {
-        return Err(format!(
-            "Refusing to overwrite active source repository {} from embedded bundle.",
-            dst.display()
-        ));
+        return Err(source_copy_error("overwrite", &dst));
     }
     if let bundle::PluginSource::Directory(ref src) = source {
         same_dir = guard_not_ancestor(&dst, src, "install into")?;
@@ -471,8 +488,8 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     } else {
-        if lock.is_some() {
-            recovery::clean_up_interrupted_install(&dst, opts.quiet);
+        if let Some(lock) = &lock {
+            recovery::clean_up_interrupted_install(lock, &dst, opts.quiet);
         }
         assert_removable_target(&dst)?;
         let (preserved, skipped) = rules::snapshot_local_rule_files(&dst);
@@ -545,16 +562,12 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let want_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty();
     // The plugin works without its PATH commands, so a conflict there must not leave the install
     // half done. It is reported at the end.
-    let shim_error = want_shims
-        .then(|| {
-            shims::sync_bin_shims(
-                &dst,
-                &shims::resolve_bin_shim_dir(&opts.bin_shim_dir),
-                opts.quiet,
-            )
-            .err()
-        })
-        .flatten();
+    let shim_error = if want_shims {
+        let dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+        shims::sync_bin_shims(&dst, &dir, opts.quiet).err()
+    } else {
+        None
+    };
     let sync_iso = is_global && !opts.skip_acp;
     let iso_targets = if sync_iso {
         agy_cli::discover_isolated_plugin_dirs(&dst)
@@ -562,12 +575,11 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         Vec::new()
     };
     for iso in &iso_targets {
-        if lock.is_some() {
-            recovery::clean_up_interrupted_install(&iso.plugin_dir, opts.quiet);
+        if let Some(lock) = &lock {
+            recovery::clean_up_interrupted_install(lock, &iso.plugin_dir, opts.quiet);
         }
         sync_isolated(&source, &dst, &prefs, opts.quiet, iso)?;
     }
-    drop(lock);
     if is_global && !opts.skip_enable && agy_probe.available {
         let enabled = agy_cli::enable_plugin_via_agy(PLUGIN_NAME);
         if !opts.quiet {
@@ -584,6 +596,8 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let doc = post_action_doctor_options(&dst, opts, sync_iso, want_shims);
     let outcome = doctor::run_doctor_with_agy_probe(&dst, opts.quiet, &doc, Some(agy_probe))?;
+    // The check reads the installed files, so a parallel install must not replace them before.
+    drop(lock);
     if !outcome.ok {
         return Err(format!(
             "Post-install health check failed: {}",
@@ -669,10 +683,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     let has_src = path_exists(&src_real.join("src"));
     let guard = |target: &Path| -> Result<(), String> {
         if guard_not_ancestor(target, &src_real, "delete")? && has_src {
-            return Err(format!(
-                "Refusing to delete the active source repository at {}. Remove it manually if desired.",
-                target.display()
-            ));
+            return Err(source_copy_error("delete", target));
         }
         assert_removable_target(target)
     };
@@ -773,8 +784,8 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
-    if lock.is_some() {
-        recovery::remove_leftovers(&dst);
+    if let Some(lock) = &lock {
+        recovery::remove_leftovers(lock, &dst);
     }
     drop(lock);
     clean_swarm_rules(opts);

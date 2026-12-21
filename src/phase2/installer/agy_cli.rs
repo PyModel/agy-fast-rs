@@ -15,7 +15,7 @@ use super::super::updater::compare_semver;
 use super::{
     PLUGIN_NAME, canonicalize_entry_compare_path, canonicalize_existing_path, config,
     extract_semver_from_label, is_dir_safe, is_executable_file, lstat_safe, native_binary_path,
-    to_compare_path,
+    recovery, to_compare_path,
 };
 use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::resolve_path;
@@ -46,6 +46,8 @@ pub struct AgyProbe {
 pub struct AgyValidateResult {
     /// `None` when `agy` gave no verdict: it timed out, or it is too old for this check.
     pub verdict: Option<bool>,
+    /// The first finding that concerns the bundle.
+    pub cause: Option<String>,
     pub output: String,
     pub error_count: usize,
     pub warning_count: usize,
@@ -357,6 +359,7 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
         Err(err) => {
             return AgyValidateResult {
                 verdict: None,
+                cause: None,
                 output: err,
                 error_count: 0,
                 warning_count: 0,
@@ -364,18 +367,34 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
         }
     };
     let (mut error_count, mut warning_count) = (0usize, 0usize);
+    let mut cause = None;
     let mut verdict = ok.then_some(true);
     if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(findings) = parsed.get("findings").and_then(Value::as_array)
     {
-        verdict = Some(ok);
+        // Strict mode also rejects warnings. `agy plugin install <repository>` copies files that
+        // are not part of the bundle, such as the root AGENTS.md, and `agy` warns that it never
+        // loads them. The plugin works, so such a warning is not a rejection.
+        let mut only_foreign_warnings = !findings.is_empty();
         for f in findings {
-            match f.get("severity").and_then(Value::as_str) {
-                Some("error") => error_count += 1,
-                Some("warning") => warning_count += 1,
+            let text = |key: &str| f.get(key).and_then(Value::as_str).unwrap_or_default();
+            let (severity, file) = (text("severity"), text("file"));
+            match severity {
+                "error" => error_count += 1,
+                "warning" => warning_count += 1,
                 _ => {}
             }
+            let is_foreign = severity == "warning"
+                && file
+                    .split(['/', '\\'])
+                    .next()
+                    .is_some_and(|top| !top.is_empty() && !recovery::is_bundle_entry(top));
+            if !is_foreign {
+                cause.get_or_insert_with(|| format!("{file}: {}", text("message")));
+            }
+            only_foreign_warnings &= is_foreign;
         }
+        verdict = Some(ok || only_foreign_warnings);
     }
     let output = [stdout.trim(), stderr.trim()]
         .into_iter()
@@ -384,6 +403,7 @@ pub fn validate_plugin_with_agy(target_dir: &Path) -> AgyValidateResult {
         .join("\n");
     AgyValidateResult {
         verdict,
+        cause,
         output,
         error_count,
         warning_count,
