@@ -252,6 +252,15 @@ def pack(binary: pathlib.Path, out: pathlib.Path, triple: str) -> tuple[pathlib.
     return archive, checksum
 
 
+def api_limit_is_used_up() -> bool:
+    """Asks GitHub itself. This request does not count against the limit."""
+    done = subprocess.run(["curl", "-sS", "--max-time", "30", "https://api.github.com/rate_limit"], capture_output=True, text=True)
+    try:
+        return json.loads(done.stdout)["resources"]["core"]["remaining"] == 0
+    except (ValueError, KeyError):
+        return False
+
+
 class Matrix:
     def __init__(self, args: argparse.Namespace, work: pathlib.Path):
         self.args = args
@@ -267,7 +276,8 @@ class Matrix:
     def script(self, home: Home, shell: str, *flags: str, piped: bool = False, check: bool = True, **env: str) -> subprocess.CompletedProcess:
         if WINDOWS:
             names = {"--archive": "-Archive", "--checksum": "-Checksum", "--bin": "-Bin", "--version": "-Version", "--uninstall": "-Uninstall",
-                     "--profile": "-ToolProfile", "--rules-profile": "-RulesProfile", "--tool-loading": "-ToolLoading"}
+                     "--profile": "-ToolProfile", "--rules-profile": "-RulesProfile", "--tool-loading": "-ToolLoading",
+                     "--target": "-Target", "--dry-run": "-DryRun"}
             argv = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ROOT / "scripts" / "install.ps1", *(names.get(f, f) for f in flags)]
             return home.run(argv, env=home.env(**env), check=check, timeout=600)
         path = ROOT / "scripts" / "install.sh"
@@ -344,7 +354,9 @@ class Matrix:
     def update(home: Home, *flags: str, stdin: str | None = None) -> tuple[int, str]:
         done = home.run([home.plugin / "bin" / EXE, "update", *flags], stdin=stdin, check=False, timeout=600)
         said = done.stdout + done.stderr
-        if "HTTP 403" in said or "HTTP 429" in said:
+        # Releases up to v0.8.2 give a security error when the limit runs out between two requests.
+        blamed_the_tag = "could not verify commit SHA" in said
+        if "HTTP 403" in said or "HTTP 429" in said or (blamed_the_tag and api_limit_is_used_up()):
             raise NotRun("the GitHub API rate limit of this address is used up")
         return done.returncode, said
 
@@ -384,6 +396,37 @@ class Matrix:
         self.script(home, shell, "--archive", str(self.archive), "--checksum", str(self.checksum))
         host_view(home)
 
+    def custom_target(self, home: Home, shell: str) -> None:
+        """Only the script can uninstall this one: there is no global plugin and nothing on PATH."""
+        target = home.dir / "my plugins" / "agy-fast"
+        self.script(home, shell, "--archive", str(self.archive), "--checksum", str(self.checksum), "--target", str(target))
+        installed = tree(target)
+        need(f"bin/{EXE}" in installed and not home.plugin.exists(), "the plugin is not in the target directory")
+        parked = home.tmp / "agy-fast-removed-1-2.exe"
+        parked.write_text("left by an earlier uninstall on Windows", encoding="ascii")
+        self.script(home, shell, "--uninstall", "--dry-run", "--target", str(target))
+        need(tree(target) == installed and parked.exists(), "a dry run deleted files")
+        self.script(home, shell, "--uninstall", "--target", str(target))
+        need(not target.exists(), "the uninstall left the target directory")
+        need(not WINDOWS or not any(home.tmp.glob("agy-fast-removed-*")), "the uninstall left a parked program")
+
+    def unsafe_archive(self, home: Home, shell: str) -> None:
+        """The listing is larger than a pipe, which once hid the bad entry from install.sh."""
+        archive = self.work / f"unsafe-{shell}{'.zip' if WINDOWS else '.tar.gz'}"
+        names = ["../escaped.txt", *(f"files/{'long-name-' * 10}{i}" for i in range(1500))]
+        if WINDOWS:
+            with zipfile.ZipFile(archive, "w") as z:
+                for name in names:
+                    z.writestr(name, "x")
+        else:
+            with tarfile.open(archive, "w:gz") as t:
+                for name in names:
+                    t.addfile(tarfile.TarInfo(name))
+        checksum = self.work / f"{archive.name}.sha256"
+        checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()} *{archive.name}\n", encoding="ascii")
+        self.refused(home, shell, "archive", "--archive", str(archive), "--checksum", str(checksum))
+        need(not list(home.dir.parent.rglob("escaped.txt")), "an archive wrote outside its directory")
+
     def faults(self, shell: str):
         """Boundary failures of the bootstrap script. tests/install_faults.rs has those of the binary."""
         wrong = self.work / "wrong.sha256"
@@ -399,6 +442,7 @@ class Matrix:
         if shell != "powershell":  # Windows PowerShell 5.1 ignores the proxy variables
             proxy = "http://127.0.0.1:9"
             yield "offline", lambda h: self.refused(h, shell, "Cannot reach", "--version", "v0.8.2", HTTPS_PROXY=proxy, https_proxy=proxy)
+        yield "unsafe-archive", lambda h: self.unsafe_archive(h, shell)
         yield "nothing-to-uninstall", lambda h: need("Nothing to remove" in self.script(h, shell, "--uninstall").stdout, "no clear message")
         if not WINDOWS:
             yield "no-temp-directory", lambda h: self.lifecycle(h, lambda: self.script(
@@ -422,6 +466,8 @@ class Matrix:
             h, lambda: self.script(h, self.shells[0], *arch, "--profile", "readonly", "--rules-profile", "compact", "--tool-loading", "lazy"),
             tools=READONLY_TOOLS, prefs={"toolProfile": "readonly", "rulesProfile": "compact", "toolLoading": "lazy"})
         yield "update/when-current", "home", self.update_when_current
+        for shell in self.shells:
+            yield f"custom-target/{shell}", "home", lambda h, s=shell: self.custom_target(h, s)
         if not WINDOWS:
             yield "home/dotfiles-symlink", "home", self.dotfiles
         for shell in self.shells:
