@@ -9,24 +9,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* **brand:** apply AGY FAST brand kit and /token-dashboard skill ([f24a649](https://github.com/PyModel/agy-fast-rs/commit/f24a649d009ed2721eded23747f3d96fb4b2eadd))
-* **dashboard:** add usage replica, rounded shell, and custom dropdowns ([8da864b](https://github.com/PyModel/agy-fast-rs/commit/8da864b19e6550ed461bd4cc14c45cd85707b05f))
-* **dashboard:** embed zero-dependency live telemetry and token ledger ([acbdced](https://github.com/PyModel/agy-fast-rs/commit/acbdcedca8adf004f16a9aafc2c2b4d3ea2233f9))
-* **dashboard:** embed zero-dependency live telemetry and token ledger ([0fbed3a](https://github.com/PyModel/agy-fast-rs/commit/0fbed3a1667c454e4eec4228b2e9c9eb5b1208c9))
-* **dashboard:** refine UI to match gateway design and fix app.js ([182a97b](https://github.com/PyModel/agy-fast-rs/commit/182a97b3e6da08195fe6d68475f7e07ae9a572c3))
-* **hooks:** remind long sessions to batch shell searches ([e6bbf71](https://github.com/PyModel/agy-fast-rs/commit/e6bbf71754754e0424bf8234305182deeec4b44a))
-* **hooks:** remind long sessions to batch shell searches ([ef1a6aa](https://github.com/PyModel/agy-fast-rs/commit/ef1a6aafd45c230fb2a2621708faafe02b1c0d78))
+* **brand:** apply AGY FAST brand kit and /token-dashboard skill ([f24a649](https://github.com/PyModel/agy-fast-rs/commit/f24a649d009ed2721eded23747f3d96fb4b2eadd)) by @elkaix
+* **dashboard:** add usage replica, rounded shell, and custom dropdowns ([8da864b](https://github.com/PyModel/agy-fast-rs/commit/8da864b19e6550ed461bd4cc14c45cd85707b05f)) by @elkaix
+* **dashboard:** embed zero-dependency live telemetry and token ledger ([acbdced](https://github.com/PyModel/agy-fast-rs/commit/acbdcedca8adf004f16a9aafc2c2b4d3ea2233f9)) by @elkaix
+* **dashboard:** embed zero-dependency live telemetry and token ledger ([0fbed3a](https://github.com/PyModel/agy-fast-rs/commit/0fbed3a1667c454e4eec4228b2e9c9eb5b1208c9)) by @elkaix
+* **dashboard:** refine UI to match gateway design and fix app.js ([182a97b](https://github.com/PyModel/agy-fast-rs/commit/182a97b3e6da08195fe6d68475f7e07ae9a572c3)) by @elkaix
+* **hooks:** remind long sessions to batch shell searches ([e6bbf71](https://github.com/PyModel/agy-fast-rs/commit/e6bbf71754754e0424bf8234305182deeec4b44a)) by @elkaix
+* **hooks:** remind long sessions to batch shell searches ([ef1a6aa](https://github.com/PyModel/agy-fast-rs/commit/ef1a6aafd45c230fb2a2621708faafe02b1c0d78)) by @elkaix
 
 
 ### Bug Fixes
 
-* **dashboard,tests:** disable offline filters and isolate spill env ([9c0fb4b](https://github.com/PyModel/agy-fast-rs/commit/9c0fb4b7d3a37bb477d4d328788752a9c0b00617))
-* **dashboard:** address review findings and trim sort bloat ([e3c9928](https://github.com/PyModel/agy-fast-rs/commit/e3c9928a3c3b00c698a91ada06e301f262a3115c))
-* **dashboard:** poll watcher on elapsed time instead of ticks ([53abd7d](https://github.com/PyModel/agy-fast-rs/commit/53abd7d3291ac3929d075bef528bdb7762c6df8f))
-* **dashboard:** prevent stale window cache poisoning on refresh ([d9fd970](https://github.com/PyModel/agy-fast-rs/commit/d9fd970bf5cd0d7d217d7333bada26494e5d38e4))
-* **dashboard:** prevent stale window cache poisoning on refresh ([e1b65b0](https://github.com/PyModel/agy-fast-rs/commit/e1b65b083c58275b449af3bc28834fc554832702))
-* **dashboard:** resolve PR [#29](https://github.com/PyModel/agy-fast-rs/issues/29) review and architecture findings ([1eb073e](https://github.com/PyModel/agy-fast-rs/commit/1eb073ef3448412ac55ec4fb04767bc9804ad104))
-* **hooks:** address PR [#30](https://github.com/PyModel/agy-fast-rs/issues/30) review findings ([3d7ddd9](https://github.com/PyModel/agy-fast-rs/commit/3d7ddd91b4c3163772c94f6b3fddd68b160ff5a7))
+* **dashboard,tests:** disable offline filters and isolate spill env ([9c0fb4b](https://github.com/PyModel/agy-fast-rs/commit/9c0fb4b7d3a37bb477d4d328788752a9c0b00617)) by @elkaix
+* **dashboard:** address review findings and trim sort bloat ([e3c9928](https://github.com/PyModel/agy-fast-rs/commit/e3c9928a3c3b00c698a91ada06e301f262a3115c)) by @elkaix
+* **dashboard:** poll watcher on elapsed time instead of ticks ([53abd7d](https://github.com/PyModel/agy-fast-rs/commit/53abd7d3291ac3929d075bef528bdb7762c6df8f)) by @elkaix
+* **dashboard:** prevent stale window cache poisoning on refresh ([d9fd970](https://github.com/PyModel/agy-fast-rs/commit/d9fd970bf5cd0d7d217d7333bada26494e5d38e4)) by @elkaix
+* **dashboard:** prevent stale window cache poisoning on refresh ([e1b65b0](https://github.com/PyModel/agy-fast-rs/commit/e1b65b083c58275b449af3bc28834fc554832702)) by @elkaix
+* **dashboard:** resolve PR [#29](https://github.com/PyModel/agy-fast-rs/issues/29) review and architecture findings ([1eb073e](https://github.com/PyModel/agy-fast-rs/commit/1eb073ef3448412ac55ec4fb04767bc9804ad104)) by @elkaix
+* **hooks:** address PR [#30](https://github.com/PyModel/agy-fast-rs/issues/30) review findings ([3d7ddd9](https://github.com/PyModel/agy-fast-rs/commit/3d7ddd91b4c3163772c94f6b3fddd68b160ff5a7)) by @elkaix
 
 ## [0.7.2](https://github.com/PyModel/agy-fast-rs/compare/v0.7.1...v0.7.2) (2026-12-20)
 
