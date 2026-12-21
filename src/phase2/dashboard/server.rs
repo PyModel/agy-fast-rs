@@ -18,8 +18,9 @@ use crate::phase2::telemetry::{
 use crate::utils::telemetry::{is_telemetry_enabled, read_events};
 
 use super::http::{
-    SSE_RESPONSE_HEADER, parse_query_filter, read_http_request, respond_text,
-    validate_local_request, write_json_error, write_simple_response, write_sse_event,
+    SSE_RESPONSE_HEADER, finish_connection, finish_rejected_connection_nonblocking,
+    parse_query_filter, read_http_request, respond_text, validate_local_request, write_json_error,
+    write_simple_response, write_sse_event,
 };
 use super::ledger::{
     DashboardSnapshot, ScanProgress, StageTimings, TranscriptCorpusCache, TranscriptStatus,
@@ -551,19 +552,20 @@ impl DashboardServer {
                     };
                     if accept_state.active_http.load(Ordering::Relaxed) >= MAX_HTTP_CONNS {
                         let mut s = stream;
-                        respond_text(
-                            &mut s,
-                            "503 Service Unavailable",
-                            b"Too many connections",
-                            false,
-                        );
+                        respond_text(&mut s, "503 Service Unavailable", b"Busy", false);
+                        finish_rejected_connection_nonblocking(s);
                         continue;
                     }
                     let slot = HttpSlot::acquire(&accept_state);
                     let _ = thread::Builder::new()
                         .name("agy-fast-dash-conn".to_owned())
                         .spawn(move || {
+                            // A second handle outlives the handler's, for a graceful close.
+                            let closer = stream.try_clone();
                             handle_connection(stream, &slot.0);
+                            if let Ok(closer) = closer {
+                                finish_connection(closer);
+                            }
                         });
                 }
             })
