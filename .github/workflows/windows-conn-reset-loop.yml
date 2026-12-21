@@ -28,13 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mode: whole-binary
-            filter: ""
-            iterations: 200
-          - mode: early-rejection
-            filter: "early_rejection_reaches_a_client_that_is_still_sending --exact"
-            iterations: 30
+        # 10 shards x 200 whole-binary runs = 2000 runs.
+        mode: [shard-01, shard-02, shard-03, shard-04, shard-05, shard-06, shard-07, shard-08, shard-09, shard-10]
+        filter: [""]
+        iterations: [200]
     steps:
       - name: Checkout repository
         timeout-minutes: 3
