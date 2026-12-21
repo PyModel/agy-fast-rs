@@ -65,6 +65,20 @@ class AnnotationTests(unittest.TestCase):
         self.assertIn("failed 3 attempt(s)", cmds[0])
         self.assertTrue(cmds[1].startswith("::warning title=Windows%3A flaky test passed on retry%3A"))
 
+    def test_overflow_past_the_annotation_limit_gets_one_notice(self) -> None:
+        cases = "".join(
+            f'<testcase name="t{i}" classname="s" time="0"><failure message="boom {i}">x</failure></testcase>'
+            for i in range(13)
+        )
+        report = rep.parse_report(f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
+        cmds = rep.annotations(report, "Linux")
+        self.assertEqual(sum(c.startswith("::error ") for c in cmds), rep.MAX_ANNOTATIONS_PER_KIND)
+        notices = [c for c in cmds if c.startswith("::notice ")]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("3 more failed and 0 more flaky", notices[0])
+        md = rep.markdown(report, "Linux")
+        self.assertEqual(sum(line.startswith("| s t") for line in md.splitlines()), 13)
+
     def test_message_data_is_escaped(self) -> None:
         cmds = rep.annotations(rep.parse_report(JUNIT), "x")
         warning = cmds[1]

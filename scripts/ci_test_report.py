@@ -20,7 +20,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 MAX_DETAIL_LINES = 12
-MAX_LISTED = 50
+# GitHub shows at most 10 error and 10 warning annotations per step and drops
+# the rest. Past the limit, one notice points to the step summary, which
+# lists every test.
+MAX_ANNOTATIONS_PER_KIND = 10
 
 
 @dataclass
@@ -89,18 +92,28 @@ def _escape_property(value: str) -> str:
 
 
 def annotations(report: Report, label: str) -> list[str]:
-    """Return GitHub workflow commands: one error per failure, one warning per flaky test."""
+    """Return GitHub workflow commands: an error per failure and a warning per flaky
+    test, up to the per-step limit, plus a notice for any that do not fit."""
     out = []
-    for t in report.failed[:MAX_LISTED]:
+    for t in report.failed[:MAX_ANNOTATIONS_PER_KIND]:
         title = _escape_property(f"{label}: test failed: {t.suite} {t.name}")
         body = _escape_data(f"failed {t.attempts_failed} attempt(s): {t.first_message}\n{t.detail}")
         out.append(f"::error title={title}::{body}")
-    for t in report.flaky[:MAX_LISTED]:
+    for t in report.flaky[:MAX_ANNOTATIONS_PER_KIND]:
         title = _escape_property(f"{label}: flaky test passed on retry: {t.suite} {t.name}")
         body = _escape_data(
             f"failed {t.attempts_failed} attempt(s) before passing: {t.first_message}\n{t.detail}"
         )
         out.append(f"::warning title={title}::{body}")
+    hidden_failed = max(0, len(report.failed) - MAX_ANNOTATIONS_PER_KIND)
+    hidden_flaky = max(0, len(report.flaky) - MAX_ANNOTATIONS_PER_KIND)
+    if hidden_failed or hidden_flaky:
+        title = _escape_property(f"{label}: more test outcomes in the step summary")
+        body = _escape_data(
+            f"{hidden_failed} more failed and {hidden_flaky} more flaky test(s) did not fit "
+            "the annotation limit; the step summary and the JUnit artifact list every one."
+        )
+        out.append(f"::notice title={title}::{body}")
     return out
 
 
@@ -123,10 +136,8 @@ def markdown(report: Report, label: str) -> str:
         if not items:
             continue
         lines += ["", f"#### {heading}", "", f"| Test | {attempts_label} | First error |", "|---|---|---|"]
-        for t in items[:MAX_LISTED]:
+        for t in items:
             lines.append(f"| {_cell(t.suite)} {_cell(t.name)} | {t.attempts_failed} | {_cell(t.first_message)} |")
-        if len(items) > MAX_LISTED:
-            lines.append(f"| ... {len(items) - MAX_LISTED} more | | |")
     return "\n".join(lines) + "\n"
 
 

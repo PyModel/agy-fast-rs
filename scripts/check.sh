@@ -142,9 +142,27 @@ if cargo nextest --version >/dev/null 2>&1; then
   rm -f "$NEXTEST_STORE/junit.xml" "$NEXTEST_STORE/tests-passed"
   mkdir -p "$NEXTEST_STORE" && : > "$NEXTEST_STORE/tests-started"
   # 900 s stays above the ci profile's 11 min global timeout plus the build.
-  run_step 900 "Tests (lib, bin, integration; nextest profile ${NEXTEST_PROFILE:-default})" cargo nextest run --locked --no-fail-fast --no-tests=fail
-  : > "$NEXTEST_STORE/tests-passed"
+  # Doctests run even when nextest fails, so one run reports both; the gate then
+  # fails with the nextest status.
+  tests_label="Tests (lib, bin, integration; nextest profile ${NEXTEST_PROFILE:-default})"
+  # Not run_step: in a `||` or `if` context bash turns off `set -e` inside the
+  # function, so run_step would report success. Test the command itself.
+  CURRENT_STEP="$tests_label"
+  echo "==> ${tests_label}"
+  tests_start="$SECONDS"
+  tests_rc=0
+  if exec_with_timeout 900 cargo nextest run --locked --no-fail-fast --no-tests=fail; then
+    echo "✓ ${tests_label} ($((SECONDS - tests_start))s)"
+    : > "$NEXTEST_STORE/tests-passed"
+  else
+    tests_rc=$?
+    echo "error: ${tests_label} failed (exit ${tests_rc}); running doctests before failing the gate" >&2
+  fi
   run_step 300 "Doctests" cargo test --doc --locked
+  if [[ "$tests_rc" -ne 0 ]]; then
+    CURRENT_STEP="$tests_label"
+    exit "$tests_rc"
+  fi
 elif [[ "${CHECK_REQUIRE_NEXTEST:-0}" == "1" ]]; then
   CURRENT_STEP="Tests"
   echo "error: CHECK_REQUIRE_NEXTEST=1 is set, but cargo-nextest is not installed" >&2
