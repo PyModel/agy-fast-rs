@@ -191,21 +191,20 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     true
 }
 
-/// Writes `payload`, which ends with the record's newline. Returns `true` when the record is
-/// stored, also when only that newline is missing: readers accept a complete record at the end of
-/// the file, and the next append supplies its delimiter. Counting it as lost would count it twice.
+/// Writes `payload`, which ends with the record's newline, in one write. Returns `true` when the
+/// record is stored, also when only that newline is missing: readers accept a complete record at
+/// the end of the file, and the next append supplies its delimiter. Counting it as lost would count
+/// it twice. A short write is final: a second write could land after another process's append and
+/// split the record.
 fn write_record(out: &mut impl Write, payload: &[u8]) -> bool {
     let record_end = payload.len().saturating_sub(1);
-    let mut written = 0usize;
-    while let Some(rest) = payload.get(written..).filter(|rest| !rest.is_empty()) {
-        match out.write(rest) {
-            Ok(0) => return written >= record_end,
-            Ok(n) => written = written.saturating_add(n),
+    loop {
+        match out.write(payload) {
+            Ok(n) => return n > 0 && n >= record_end,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return written >= record_end,
+            Err(_) => return false,
         }
     }
-    true
 }
 
 /// True when the first `len` bytes of `file` do not end with a newline.
@@ -542,5 +541,33 @@ mod tests {
         assert!(stored_with_room(7), "complete JSON without its newline");
         assert!(!stored_with_room(6), "truncated JSON");
         assert!(!stored_with_room(0), "nothing written");
+    }
+
+    /// Accepts at most `chunk` bytes per write and never fails.
+    struct ShortWrites {
+        stored: Vec<u8>,
+        chunk: usize,
+    }
+
+    impl Write for ShortWrites {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.chunk);
+            self.stored.extend(buf.iter().take(n));
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_short_write_is_not_continued_by_a_second_write() {
+        let mut out = ShortWrites {
+            stored: Vec::new(),
+            chunk: 3,
+        };
+        assert!(!write_record(&mut out, b"{\"x\":1}\n"), "partial record");
+        assert_eq!(out.stored, b"{\"x");
     }
 }

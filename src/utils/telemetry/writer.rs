@@ -150,7 +150,8 @@ pub fn flush_background(timeout: Duration) {
     }
 }
 
-/// Drain the queue before the process exits, waiting at most `timeout` in all. Losses that no later
+/// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
+/// thread scheduling can add a little). Losses that no later
 /// event carried are written as one gap marker. A full queue is retried until the deadline, so the
 /// writer can drain it and still receive the close.
 pub fn close_background(timeout: Duration) {

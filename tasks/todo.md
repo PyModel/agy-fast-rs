@@ -51,4 +51,6 @@ Branch: `fix/telemetry-drop-accounting` (base: `main`, `32b3565`, v0.8.0). Owner
 - `R5` documented, not fixed: the carried count keeps no tool, workspace or time of the lost calls, so filtered `droppedEvents` follow the carrier. Recording per-tool loss scope needs a schema change; DECLINED_OPTIONAL for this PR, only the unfiltered total is exact.
 - `R6` documented: the shutdown marker is lost if it cannot be written within 200 ms or the process dies first; counts that exist only in memory cannot survive process exit.
 - `R7` residual: another writer can leave a fragment between the tail check and the append. Fragments come only from short writes (full disk), when every writer is failing; no lock was added.
+- `R9` fixed (CodeRabbit follow-up on `4caf4e1`, pre-existing in `write_all`): a retry after a short write could land after another process's append and split the record while reporting it stored. `write_record` now writes once and treats a short write as final; unit test covers it.
+- `R10` fixed (docs): `--tool telemetry_gap` does select gap records, the unfiltered total omits losses that never reached a record, and the 200 ms shutdown wait is approximate.
 - `R8` residual: an older reader counts a `telemetry_gap` record as one call; keep readers updated (already stated in the PR).
