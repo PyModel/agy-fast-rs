@@ -375,6 +375,13 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
             false,
         ),
         (
+            "routingReminders",
+            crate::runtime::routing_hook::ROUTING_REMINDERS_ENV,
+            parse_swarm_rules_flag_value,
+            parse_swarm_rules_value,
+            true,
+        ),
+        (
             "telemetry",
             "AGY_FAST_TELEMETRY",
             crate::utils::telemetry::parse_telemetry_flag_str,
@@ -484,6 +491,7 @@ fn build_patch(
     for (k, v) in [
         ("spill", opts.spill),
         ("swarmRules", opts.swarm_rules),
+        ("routingReminders", opts.routing_reminders),
         ("telemetry", opts.telemetry),
     ] {
         if let Some(b) = v {

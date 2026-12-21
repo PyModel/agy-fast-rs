@@ -24,7 +24,7 @@ Individual commands:
 
 - `src/main.rs`, `src/lib.rs`: Binary entry and library root (`agy_fast`).
 - `src/protocol/mcp.rs`: MCP stdio JSON-RPC framing (NDJSON and `Content-Length`), bounded batching, concurrency limits, and panic isolation.
-- `src/runtime/`: Unified front-door dispatch (`mod.rs`), MCP tool registration (`mcp_server_core.rs`), `--cli` runner (`cli_runner.rs`), and `session-start` hook (`session_start.rs`).
+- `src/runtime/`: Unified front-door dispatch (`mod.rs`), MCP tool registration (`mcp_server_core.rs`), `--cli` runner (`cli_runner.rs`), `session-start` hook (`session_start.rs`), and `routing-hook` (`routing_hook.rs`).
 - `src/tools/`: `batch_search`, `apply_edits`, `read_slices`, `run_checks`.
 - `src/outliners/`: Language-aware symbol and skeleton extractors.
 - `src/utils/`: Shared filesystem primitives (`fs_utils.rs`), hardened `git` config args, subprocess lifecycle (`exec_utils/`), `snapshot.rs`, `swarm_rules.rs`, `spill.rs`, `error_hydrate.rs`, `host_compat.rs`, `output_filter/`.

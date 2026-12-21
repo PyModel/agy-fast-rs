@@ -7,7 +7,8 @@ use std::process::Command;
 
 use agy_fast::phase2::installer::agy_cli::{AgyPluginEntry, AgyProbe, detect_antigravity_surfaces};
 use agy_fast::phase2::installer::bundle::{
-    apply_native_install_paths, render_installed_native_hook_command_for_os,
+    apply_native_install_paths, render_installed_hook_command_for_os,
+    render_installed_native_hook_command_for_os,
 };
 use agy_fast::phase2::installer::mcp_config::{
     apply_tool_loading_to_copied_plugin_dir, resolve_mcp_entry_posix,
@@ -153,6 +154,20 @@ fn bundle_apply_native_paths_fails_closed_and_unix_hook_has_no_path_fallback() -
         "installed Unix hook must not fall back to arbitrary PATH binaries: {unix_hook}"
     );
     assert!(unix_hook.contains("[ -f \"$d/plugin.json\" ]"));
+    for is_windows in [false, true] {
+        let routing = render_installed_hook_command_for_os(
+            Path::new("/opt/agy-fast"),
+            is_windows,
+            "routing-hook",
+        )?;
+        let snapshot =
+            render_installed_native_hook_command_for_os(Path::new("/opt/agy-fast"), is_windows)?;
+        assert_eq!(
+            routing,
+            snapshot.replace("session-start", "routing-hook"),
+            "only the subcommand differs between the installed hooks"
+        );
+    }
     Ok(())
 }
 
@@ -783,6 +798,17 @@ fn s22_native_install_surface_and_lifecycle_matrix() -> TestResult {
     let hook_cmd = installed_hooks["agy-fast-snapshot"]["SessionStart"][0]["command"]
         .as_str()
         .ok_or("missing hook command")?;
+    for routing_cmd in [
+        &installed_hooks["agy-fast-routing"]["PostToolUse"][0]["hooks"][0]["command"],
+        &installed_hooks["agy-fast-routing"]["PreInvocation"][0]["command"],
+    ] {
+        let routing_cmd = routing_cmd.as_str().ok_or("missing routing hook command")?;
+        assert_eq!(
+            routing_cmd,
+            hook_cmd.replace("session-start", "routing-hook"),
+            "the routing hook must find the binary the same way as the snapshot hook"
+        );
+    }
     let mut hook_child = Command::new("/bin/sh")
         .args(["-c", hook_cmd])
         .current_dir(&workspace)

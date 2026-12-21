@@ -45,6 +45,7 @@ fn isolated_cmd(bin: &Path, args: &[&str], cwd: &Path, home: &Path) -> Command {
         .env_remove("AGY_FAST_EDITS_FORMAT")
         .env_remove("AGY_FAST_SPILL")
         .env_remove("AGY_FAST_SWARM_RULES")
+        .env_remove("AGY_FAST_ROUTING_REMINDERS")
         .env_remove("ANTIGRAVITY_LS_VERSION")
         .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .env_remove("AGY_FAST_HOST");

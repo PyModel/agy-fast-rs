@@ -27,6 +27,12 @@ pub use ledger::{
     filter_session_bench_for_model, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
+pub(crate) use shell::is_readonly_search_shell;
+
+#[must_use]
+pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
+    cli_parse::extract_agy_fast_cli_invocation(cmd).is_some()
+}
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,
     load_single_analyzed_file, parse_transcript_jsonl, parse_transcript_jsonl_file,

@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
     NATIVE_BIN_NAME, RUNTIME_FILES, config, escape_posix_single_quoted, has_control_chars,
@@ -73,6 +73,34 @@ impl PluginSource {
 #[must_use]
 pub const fn embedded_default_rules() -> &'static str {
     EMBEDDED_RULES_AGENTS_MD
+}
+
+/// The named hook that keeps long sessions on agy-fast (`routing-hook`).
+pub const ROUTING_HOOK_NAME: &str = "agy-fast-routing";
+
+/// `PostToolUse` counts shell searches; `PreInvocation` may inject one reminder. Both run on the
+/// critical path of a turn, so they get a short timeout and fail open.
+#[must_use]
+pub fn routing_hook_spec(command: &str) -> Value {
+    let handler = json!({ "type": "command", "command": command, "timeout": 2 });
+    json!({
+        "PostToolUse": [{ "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*", "hooks": [handler] }],
+        "PreInvocation": [handler],
+    })
+}
+
+/// True when a `hooks.json` runs `routing-hook` on both of its events.
+#[must_use]
+pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
+    let Some(spec) = hooks.get(ROUTING_HOOK_NAME) else {
+        return false;
+    };
+    let runs = |ptr: &str| {
+        spec.pointer(ptr)
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| cmd.contains("routing-hook"))
+    };
+    runs("/PostToolUse/0/hooks/0/command") && runs("/PreInvocation/0/command")
 }
 
 #[must_use]
@@ -476,6 +504,16 @@ pub fn render_installed_native_hook_command_for_os(
     final_plugin_dir: &Path,
     is_windows: bool,
 ) -> Result<String, String> {
+    render_installed_hook_command_for_os(final_plugin_dir, is_windows, "session-start")
+}
+
+/// The installed command that runs `agy-fast-mcp <subcommand>` as a hook, for POSIX `sh -c` or
+/// Windows `cmd /c`, printing `{}` when the binary is gone.
+pub fn render_installed_hook_command_for_os(
+    final_plugin_dir: &Path,
+    is_windows: bool,
+    subcommand: &str,
+) -> Result<String, String> {
     let bin = if is_windows {
         "agy-fast-mcp.exe"
     } else {
@@ -500,12 +538,12 @@ pub fn render_installed_native_hook_command_for_os(
         let win = raw.replace('/', "\\");
         let win = win.strip_prefix(r"\\?\").unwrap_or(&win);
         return Ok(format!(
-            "if exist \"{win}\" (\"{win}\" session-start) else if exist \"bin\\agy-fast-mcp.exe\" (\"bin\\agy-fast-mcp.exe\" session-start) else (echo {{}})"
+            "if exist \"{win}\" (\"{win}\" {subcommand}) else if exist \"bin\\agy-fast-mcp.exe\" (\"bin\\agy-fast-mcp.exe\" {subcommand}) else (echo {{}})"
         ));
     }
     let q = format!("'{}'", escape_posix_single_quoted(&raw.replace('\\', "/")));
     Ok(format!(
-        "B={q}; if [ -f \"$B\" ] && [ -x \"$B\" ]; then exec \"$B\" session-start; fi; for d in \".\" \"${{PLUGIN_ROOT:-}}\" \"${{AGY_PLUGIN_ROOT:-}}\"; do [ -n \"$d\" ] && [ -f \"$d/plugin.json\" ] && [ -f \"$d/bin/agy-fast-mcp\" ] && [ -x \"$d/bin/agy-fast-mcp\" ] && exec \"$d/bin/agy-fast-mcp\" session-start; done; printf '{{}}\\n'"
+        "B={q}; if [ -f \"$B\" ] && [ -x \"$B\" ]; then exec \"$B\" {subcommand}; fi; for d in \".\" \"${{PLUGIN_ROOT:-}}\" \"${{AGY_PLUGIN_ROOT:-}}\"; do [ -n \"$d\" ] && [ -f \"$d/plugin.json\" ] && [ -f \"$d/bin/agy-fast-mcp\" ] && [ -x \"$d/bin/agy-fast-mcp\" ] && exec \"$d/bin/agy-fast-mcp\" {subcommand}; done; printf '{{}}\\n'"
     ))
 }
 
@@ -566,6 +604,9 @@ pub fn apply_native_install_paths(
     hooks_cfg.insert("agy-fast-snapshot".into(), json!({
         "SessionStart": [{ "type": "command", "command": render_installed_native_hook_command(final_plugin_dir)?, "timeout": timeout }]
     }));
+    let routing =
+        render_installed_hook_command_for_os(final_plugin_dir, cfg!(windows), "routing-hook")?;
+    hooks_cfg.insert(ROUTING_HOOK_NAME.into(), routing_hook_spec(&routing));
     write_pretty_json(&hooks_path, hooks_cfg)
 }
 

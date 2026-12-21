@@ -6,9 +6,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use crate::utils::fs_utils::libc_o_nofollow;
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, is_owned_by_current_user, random_hex_bytes, resolve_agy_fast_cache_dir,
-    resolve_path, verify_real_dir_owned,
+    create_strict_dir_0700, is_owned_by_current_user, open_append_nofollow, random_hex_bytes,
+    resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
@@ -127,64 +129,6 @@ fn is_telemetry_segment_name(name: &str) -> bool {
             && Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
-}
-
-fn open_append_nofollow(path: &Path) -> std::io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc_o_nofollow());
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || !is_owned_by_current_user(&meta) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "telemetry segment is not a user-owned regular file",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "ios",
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(target_os = "linux")]
-    {
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        {
-            0x10000
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        {
-            0x20000
-        }
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "ios",
-        target_os = "linux",
-    )))]
-    {
-        0
-    }
 }
 
 /// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).

@@ -10,6 +10,7 @@ flowchart TD
     Entry -->|"default stdio"| MCP["MCP Stdio Server (NDJSON & Content-Length)"]
     Entry -->|"--cli <cmd>"| CLI["CLI Runner (Subagents & Swarm Workers)"]
     Entry -->|"session-start"| Hook["SessionStart Hook (Fail-Open JSON Snapshot)"]
+    Entry -->|"routing-hook"| Routing["Routing Hook (PostToolUse count, PreInvocation reminder)"]
     Entry -->|"install / update / doctor / uninstall"| Inst["Self-Contained Plugin Installer"]
     Entry -->|"benchmark"| Bench["Offline Transcript Analyzer"]
     Entry -->|"dashboard"| Dash["Live Loopback HTTP/SSE Token Dashboard"]
