@@ -132,7 +132,19 @@ fi
 echo "✓ cargo-deny ($((SECONDS - deny_start))s)"
 
 run_step 300 "Rustdoc" env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
-run_step 600 "Tests (lib, bin, integration, doc)" cargo test --locked --no-fail-fast
+# cargo-nextest runs each test in its own process with the per-test timeout in
+# .config/nextest.toml; NEXTEST_PROFILE=ci (set by CI) adds bounded retries.
+# nextest does not run doctests, so they run separately.
+if cargo nextest --version >/dev/null 2>&1; then
+  run_step 600 "Tests (lib, bin, integration; nextest profile ${NEXTEST_PROFILE:-default})" cargo nextest run --locked --no-fail-fast --no-tests=fail
+  run_step 300 "Doctests" cargo test --doc --locked
+elif [[ "${CHECK_REQUIRE_NEXTEST:-0}" == "1" ]]; then
+  CURRENT_STEP="Tests"
+  echo "error: CHECK_REQUIRE_NEXTEST=1 is set, but cargo-nextest is not installed" >&2
+  exit 1
+else
+  run_step 600 "Tests (lib, bin, integration, doc)" cargo test --locked --no-fail-fast
+fi
 run_step 600 "MSRV 1.88.0 check" cargo +1.88.0 check --locked --target-dir "$MSRV_DIR"
 if [[ -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ]]; then
   rm -rf "$MSRV_DIR"

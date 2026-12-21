@@ -16,7 +16,7 @@ Individual commands:
 - Windows cross-target Clippy & portability guardrails: `python3 scripts/check_windows_portability.py && ./scripts/check-windows-target.sh`
 - Advisories & licenses: `cargo deny --locked check`
 - Docs: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
-- Tests: `cargo test --locked`
+- Tests: `cargo nextest run --locked` plus `cargo test --doc --locked` (`check.sh` falls back to `cargo test --locked` when cargo-nextest is not installed). `.config/nextest.toml` sets a 3 min per-test kill; its `ci` profile adds up to 2 retries and reports a test that passes only on retry as flaky.
 - MSRV: `cargo +1.88.0 check --locked`
 - Release build: `cargo build --release --locked --bin agy-fast-mcp`
 
