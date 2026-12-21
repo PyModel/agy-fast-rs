@@ -199,6 +199,25 @@ pub(super) fn is_value_long_flag(flag: &str) -> bool {
         )
 }
 
+pub(super) fn is_bool_long_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--ignore-case"
+            | "--ignoreCase"
+            | "--multiline"
+            | "--enclosing"
+            | "--fail-fast"
+            | "--failFast"
+            | "--replace-all"
+            | "--replaceAll"
+            | "--best-effort"
+            | "--bestEffort"
+            | "--dry-run"
+            | "--dryRun"
+            | "--diff"
+    )
+}
+
 pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
     if matches!(
         token,
@@ -225,7 +244,11 @@ pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
     if token.starts_with("--")
         && let Some((candidate, _)) = token.split_once('=')
         && candidate.len() > 2
-        && is_batch_search_value_long_flag(candidate)
+        && (is_batch_search_value_long_flag(candidate)
+            || matches!(
+                candidate,
+                "--ignore-case" | "--ignoreCase" | "--multiline" | "--enclosing"
+            ))
     {
         return true;
     }

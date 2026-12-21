@@ -136,9 +136,85 @@ fn write_stderr_line(msg: &str) {
     let _ = stderr.flush();
 }
 
-fn fail_with_stderr(msg: String, effective_cwd: Option<PathBuf>) -> CliRunOutcome {
-    write_stderr_line(&msg);
-    CliRunOutcome::err(msg, effective_cwd)
+fn known_cli_tool_label(msg: &str) -> Option<&'static str> {
+    for tool in [
+        "batch_search",
+        "quick_outline",
+        "read_slices",
+        "apply_edits",
+        "run_checks",
+    ] {
+        let needle = format!("'{tool}'");
+        if msg.contains(&needle) {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+/// Maps CLI parser / pre-execution errors to structured, caller-value-free summaries so
+/// rejected arguments or arbitrary caller tokens are never persisted into local telemetry.
+fn sanitize_cli_error_for_telemetry(msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("error: unknown option ") {
+        return known_cli_tool_label(msg).map_or_else(
+            || "Error: Unknown option".to_owned(),
+            |t| format!("Error: Unknown option for '{t}'"),
+        );
+    }
+    if lower.starts_with("error: unknown --cli command ") {
+        return "Error: unknown --cli command".to_owned();
+    }
+    if lower.starts_with("error: cannot pass ") {
+        return "Error: Cannot pass duplicate flag".to_owned();
+    }
+    if lower.starts_with("error: cannot combine ") {
+        return "Error: Cannot combine conflicting input flags".to_owned();
+    }
+    if lower.starts_with("error: missing value after ") {
+        return "Error: Missing value after flag".to_owned();
+    }
+    if lower.starts_with("error: missing file path after ") {
+        return "Error: Missing file path after flag".to_owned();
+    }
+    if lower.starts_with("error: expected integer value after ") {
+        return "Error: Expected integer value after flag".to_owned();
+    }
+    if lower.starts_with("error: unexpected positional argument") {
+        return "Error: Unexpected positional argument".to_owned();
+    }
+    if lower.starts_with("error: invalid boolean value") {
+        return "Error: Invalid boolean value".to_owned();
+    }
+    if lower.starts_with("error: invalid --") {
+        return "Error: Invalid option value".to_owned();
+    }
+    if lower.starts_with("error: '--cwd' must be") {
+        return "Error: '--cwd' must be a non-empty directory path.".to_owned();
+    }
+    if lower.starts_with("error: 'cwd' in json") {
+        return "Error: 'cwd' in JSON input must be a string.".to_owned();
+    }
+    if lower.starts_with("error: '--stdin' was specified") {
+        return "Error: '--stdin' was specified but stdin is empty.".to_owned();
+    }
+    if lower.contains("json") || lower.contains("base64") {
+        return "Error: Invalid JSON input".to_owned();
+    }
+    if lower.contains("input file") {
+        return "Error: Failed to read input file".to_owned();
+    }
+    if lower.starts_with("error: '")
+        && (lower.contains("requires") || lower.contains("must follow"))
+    {
+        return "Error: Invalid CLI flag usage".to_owned();
+    }
+    "Error: CLI invocation failed".to_owned()
+}
+
+fn fail_with_stderr(msg: &str, effective_cwd: Option<PathBuf>) -> CliRunOutcome {
+    write_stderr_line(msg);
+    CliRunOutcome::err(sanitize_cli_error_for_telemetry(msg), effective_cwd)
 }
 
 fn emit_cli_result(
@@ -316,7 +392,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return Some(fail_with_stderr(
-            format!(
+            &format!(
                 "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
             ),
             None,
@@ -324,7 +400,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     };
     let opts = match parse_tool_flags(tool, rest) {
         Ok(opts) => opts,
-        Err(msg) => return Some(fail_with_stderr(format!("Error: {msg}"), None)),
+        Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), None)),
     };
     if opts.show_help {
         let mut stdout = std::io::stdout().lock();
@@ -336,10 +412,17 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
         && js_trim(cwd).is_empty()
     {
         return Some(fail_with_stderr(
-            "Error: '--cwd' must be a non-empty directory path.".to_owned(),
+            "Error: '--cwd' must be a non-empty directory path.",
             None,
         ));
     }
+    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cli_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| resolve_path(c, Some(&default_cwd)));
     if !matches!(
         tool,
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices
@@ -359,28 +442,26 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     }
     if inline_json_sources > 1 {
         return Some(fail_with_stderr(
-            "Error: Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64')."
-                .to_owned(),
-            None,
+            "Error: Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64').",
+            cli_cwd,
         ));
     }
     if inline_json_sources > 0 && has_shorthand_args {
         return Some(fail_with_stderr(
-            "Error: Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags."
-                .to_owned(),
-            None,
+            "Error: Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags.",
+            cli_cwd,
         ));
     }
     let json_input = if let Some(ref raw) = opts.json_raw {
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         match parse_json_payload(stripped, tool) {
             Ok(v) => Some(v),
-            Err(msg) => return Some(fail_with_stderr(format!("Error: {msg}"), None)),
+            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
         }
     } else if let Some(ref raw) = opts.json_b64_raw {
         match decode_json_base64_payload(raw, tool) {
             Ok(v) => Some(v),
-            Err(msg) => return Some(fail_with_stderr(format!("Error: {msg}"), None)),
+            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
         }
     } else {
         None
@@ -391,29 +472,18 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
         && !cwd_val.is_string()
     {
         return Some(fail_with_stderr(
-            "Error: 'cwd' in JSON input must be a string.".to_owned(),
-            None,
+            "Error: 'cwd' in JSON input must be a string.",
+            cli_cwd,
         ));
     }
-    let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let json_cwd = json_input
         .as_ref()
         .and_then(|m| m.get("cwd"))
         .and_then(Value::as_str)
         .map(js_trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let raw_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(json_cwd);
-    let effective_cwd = raw_cwd.as_deref().map_or_else(
-        || default_cwd.clone(),
-        |c| resolve_path(c, Some(&default_cwd)),
-    );
+        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
         Ok(exec) => Some(emit_cli_result(
             tool,
@@ -423,7 +493,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
             exec.is_error,
             exec.all_sections_failed,
         )),
-        Err(msg) => Some(fail_with_stderr(msg, Some(effective_cwd))),
+        Err(msg) => Some(fail_with_stderr(&msg, Some(effective_cwd))),
     }
 }
 
@@ -450,7 +520,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return fail_with_stderr(
-            format!(
+            &format!(
                 "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
             ),
             None,
@@ -459,7 +529,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
 
     let opts = match parse_tool_flags(tool, rest) {
         Ok(opts) => opts,
-        Err(msg) => return fail_with_stderr(format!("Error: {msg}"), None),
+        Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), None),
     };
 
     if opts.show_help {
@@ -472,11 +542,14 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
     if let Some(ref cwd) = opts.cwd
         && js_trim(cwd).is_empty()
     {
-        return fail_with_stderr(
-            "Error: '--cwd' must be a non-empty directory path.".to_owned(),
-            None,
-        );
+        return fail_with_stderr("Error: '--cwd' must be a non-empty directory path.", None);
     }
+    let cli_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| resolve_path(c, Some(&default_cwd)));
 
     let has_shorthand_args = !opts.positionals.is_empty()
         || !opts.search_queries.is_empty()
@@ -532,7 +605,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
 
     let json_input = match json_input_res {
         Ok(val) => val,
-        Err(msg) => return fail_with_stderr(format!("Error: {msg}"), None),
+        Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), cli_cwd),
     };
 
     if let Some(ref map) = json_input
@@ -540,10 +613,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         && !cwd_val.is_null()
         && !cwd_val.is_string()
     {
-        return fail_with_stderr(
-            "Error: 'cwd' in JSON input must be a string.".to_owned(),
-            None,
-        );
+        return fail_with_stderr("Error: 'cwd' in JSON input must be a string.", cli_cwd);
     }
 
     let json_cwd = json_input
@@ -552,18 +622,8 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         .and_then(Value::as_str)
         .map(js_trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let raw_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or(json_cwd);
-    let effective_cwd = raw_cwd.as_deref().map_or_else(
-        || default_cwd.clone(),
-        |c| resolve_path(c, Some(&default_cwd)),
-    );
+        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
 
     let exec = match tool {
@@ -595,8 +655,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
                 }
                 if queries.is_empty() {
                     return fail_with_stderr(
-                        "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin)."
-                            .to_owned(),
+                        "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).",
                         Some(effective_cwd),
                     );
                 }
@@ -622,7 +681,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
             match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
                 Ok(res) => res,
-                Err(msg) => return fail_with_stderr(msg, Some(effective_cwd)),
+                Err(msg) => return fail_with_stderr(&msg, Some(effective_cwd)),
             }
         }
         CliCanonicalTool::ApplyEdits => {
@@ -630,7 +689,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
                 && let Some(first_pos) = opts.positionals.first()
             {
                 return fail_with_stderr(
-                    format!(
+                    &format!(
                         "Error: Unexpected positional argument '{first_pos}' for 'edit'. Pass target file via '--path <file>'."
                     ),
                     Some(effective_cwd),
@@ -638,8 +697,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
             if json_input.is_none() && opts.inline_edits.is_empty() {
                 return fail_with_stderr(
-                    "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true})."
-                        .to_owned(),
+                    "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).",
                     Some(effective_cwd),
                 );
             }
@@ -694,8 +752,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             } else {
                 if opts.positionals.is_empty() {
                     return fail_with_stderr(
-                        "Error: 'check' requires one or more shell command strings (e.g. --cli check \"npm run typecheck\" \"npm test\") or JSON input."
-                            .to_owned(),
+                        "Error: 'check' requires one or more shell command strings (e.g. --cli check \"npm run typecheck\" \"npm test\") or JSON input.",
                         Some(effective_cwd),
                     );
                 }

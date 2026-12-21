@@ -3,10 +3,23 @@ use crate::utils::utf16::js_trim;
 use super::flags::{
     CliSearchQuery, InlineEditHunkSpec, ParsedCliOptions, PendingHunk, SearchQueryModifiers,
     consume_search_pattern, consume_value, flush_active_edit_file, flush_pending_hunk,
-    get_misused_flag_hint, is_value_long_flag, parse_search_query_type, push_scoped_query,
-    valid_flags_hint,
+    get_misused_flag_hint, is_bool_long_flag, is_value_long_flag, parse_search_query_type,
+    push_scoped_query, valid_flags_hint,
 };
 use super::{CliCanonicalTool, parse_int_flag};
+
+fn parse_inline_bool_flag(flag: &str, inline_value: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = inline_value else {
+        return Ok(true);
+    };
+    match js_trim(raw).to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => Err(format!(
+            "Invalid boolean value for {flag}: '{other}' (expected true or false)"
+        )),
+    }
+}
 
 pub(super) fn parse_tool_flags(
     tool: CliCanonicalTool,
@@ -61,7 +74,7 @@ pub(super) fn parse_tool_flags(
         let (arg, inline_value) = if raw_arg.starts_with("--")
             && let Some((candidate, val)) = raw_arg.split_once('=')
             && candidate.len() > 2
-            && is_value_long_flag(candidate)
+            && (is_value_long_flag(candidate) || is_bool_long_flag(candidate))
         {
             (candidate, Some(val))
         } else {
@@ -329,15 +342,16 @@ pub(super) fn parse_tool_flags(
                     true
                 }
                 "--ignore-case" | "-i" | "--ignoreCase" => {
-                    pending_mods.case_sensitive = Some(false);
+                    let ignore = parse_inline_bool_flag(arg, inline_value)?;
+                    pending_mods.case_sensitive = Some(!ignore);
                     true
                 }
                 "--multiline" => {
-                    pending_mods.multiline = Some(true);
+                    pending_mods.multiline = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--enclosing" => {
-                    pending_mods.enclosing = Some(true);
+                    pending_mods.enclosing = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 _ => false,
@@ -405,12 +419,8 @@ pub(super) fn parse_tool_flags(
                     opts.timeout_sec = Some(parse_int_flag(arg, Some(&val))?);
                     true
                 }
-                "--fail-fast" | "--fail-fast=true" | "--failFast" | "--failFast=true" => {
-                    opts.fail_fast = Some(true);
-                    true
-                }
-                "--fail-fast=false" | "--failFast=false" => {
-                    opts.fail_fast = Some(false);
+                "--fail-fast" | "--failFast" => {
+                    opts.fail_fast = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 _ => false,
@@ -460,7 +470,7 @@ pub(super) fn parse_tool_flags(
                             "'--replace-all' requires an active '--old <target>' hunk.".to_owned()
                         );
                     };
-                    hunk.replace_all = true;
+                    hunk.replace_all = parse_inline_bool_flag(arg, inline_value)?;
                     true
                 }
                 "--start-line" | "--startLine" => {
@@ -484,15 +494,15 @@ pub(super) fn parse_tool_flags(
                     true
                 }
                 "--best-effort" | "--bestEffort" => {
-                    opts.best_effort = Some(true);
+                    opts.best_effort = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--dry-run" | "--dryRun" => {
-                    opts.dry_run = Some(true);
+                    opts.dry_run = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--diff" => {
-                    opts.diff = Some(true);
+                    opts.diff = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
                 "--verify" => {

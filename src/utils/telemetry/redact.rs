@@ -218,8 +218,26 @@ pub fn classify_error(
     }
     let diag_text = extract_diagnostic_text(output_text);
     let lower = diag_text.to_ascii_lowercase();
-    let code = if corrupted_args
-        || lower.contains("corrupted")
+    // Classify anchored CLI parser/usage diagnostics before scanning free-text keywords like
+    // `timeout`, because unknown-flag errors append usage hints containing `--timeout` /
+    // `--verify-timeout`.
+    let is_cli_parse_error = lower.starts_with("error: unknown option")
+        || lower.starts_with("error: unknown --cli command")
+        || lower.starts_with("error: cannot pass ")
+        || lower.starts_with("error: cannot combine ")
+        || lower.starts_with("error: missing value after ")
+        || lower.starts_with("error: missing file path after ")
+        || lower.starts_with("error: expected integer value after ")
+        || lower.starts_with("error: unexpected positional argument")
+        || lower.starts_with("error: invalid ")
+        || lower.starts_with("error: '--cwd' must be")
+        || lower.starts_with("error: 'cwd' in json")
+        || lower.starts_with("error: '--stdin' was specified");
+    let code = if corrupted_args {
+        "corrupted_host_args"
+    } else if is_cli_parse_error {
+        "protocol_error"
+    } else if lower.contains("corrupted")
         || lower.contains("boolean/null")
         || lower.contains("json array string")
     {
