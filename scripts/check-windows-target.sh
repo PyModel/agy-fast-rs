@@ -42,7 +42,7 @@ if ! command -v rustup >/dev/null 2>&1; then
   require_or_skip "rustup is not installed"
 fi
 
-if ! rustup target list --installed | grep -Fxq "$TARGET"; then
+if ! grep -Fxq "$TARGET" <<<"$(rustup target list --installed)"; then
   require_or_skip "rustup target '${TARGET}' is not installed (run: rustup target add ${TARGET})"
 fi
 

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 
 use crate::phase2::native_update;
@@ -38,56 +38,110 @@ impl Drop for UpdateLockGuard {
     }
 }
 
-fn write_owner(file: &mut File, pid: u32) -> std::io::Result<()> {
+fn write_owner(file: &mut File, pid: u32) -> io::Result<()> {
     let body = serde_json::json!({"pid": pid, "createdAt": now_iso()}).to_string();
     file.set_len(0)?;
     file.rewind()?;
     file.write_all(body.as_bytes())
 }
 
-/// Opens and locks `path`, or returns `None` when it is held or is not a plain file.
+/// Opens and locks `path`. `Ok(None)` means that another process holds the lock, and an error means
+/// that this file cannot be a lock.
 #[cfg(unix)]
-fn open_locked(path: &Path) -> Option<File> {
+fn open_locked(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    use rustix::io::Errno;
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = File::from(open(path, flags, Mode::RUSR | Mode::WUSR).ok()?);
-    let is_file = file.metadata().is_ok_and(|m| m.is_file());
-    (is_file && flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()).then_some(file)
+    let file = File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Opens and locks `path`, or returns `None` when it is held or is not a plain file.
+/// Opens and locks `path`. `Ok(None)` means that another process holds the lock, and an error means
+/// that this file cannot be a lock.
 #[cfg(windows)]
-fn open_locked(path: &Path) -> Option<File> {
+fn open_locked(path: &Path) -> io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     // A virus scanner opens a new file for a moment, which looks like a held lock.
     const ATTEMPTS: u32 = 10;
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
     let mut options = fs::OpenOptions::new();
     options
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    for attempt in 1..=ATTEMPTS {
-        if let Ok(file) = options.open(path) {
-            let is_file = file.metadata().is_ok_and(|m| m.file_type().is_file());
-            return is_file.then_some(file);
-        }
-        if attempt < ATTEMPTS {
-            std::thread::sleep(PAUSE);
+    let mut attempt = 1;
+    loop {
+        match options.open(path) {
+            Ok(mut file) => {
+                if !file.metadata()?.file_type().is_file() {
+                    return Err(io::Error::other("it is not a regular file"));
+                }
+                return Ok((!has_live_legacy_owner(&mut file)).then_some(file));
+            }
+            Err(_) if attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(PAUSE);
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return Ok(None),
+            Err(e) => return Err(e),
         }
     }
-    None
+}
+
+/// Whether a release up to v0.8.2 holds this lock. Those write a token into the file and close it,
+/// so only the process id in the file shows that the owner still runs.
+#[cfg(windows)]
+fn has_live_legacy_owner(file: &mut File) -> bool {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut text = String::new();
+    let owner: serde_json::Value = match file.take(4096).read_to_string(&mut text) {
+        Ok(_) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => return false,
+    };
+    let (Some(pid), Some(_)) = (owner["pid"].as_u64(), owner["token"].as_str()) else {
+        return false;
+    };
+    let Some(tasklist) = native_update::win_sys32_bin("tasklist.exe") else {
+        return false;
+    };
+    // Windows gives the id of a dead process to a new one, so the name must match too.
+    std::process::Command::new(tasklist)
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("\"agy-fast")
+        })
 }
 
 /// `Ok(None)` means that another process holds the lock.
+///
+/// # Errors
+///
+/// Fails when the cache directory or the lock file is not usable.
 pub(crate) fn acquire_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
     if let Some(parent) = lock_path.parent() {
         ensure_private_cache_dir(parent)?;
     }
-    Ok(open_locked(lock_path).map(|mut file| {
+    let locked = open_locked(lock_path)
+        .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))?;
+    Ok(locked.map(|mut file| {
         // The open file is the lock. Its text only names the owner, so a full disk does not matter.
         let _ = write_owner(&mut file, std::process::id());
         UpdateLockGuard { file }

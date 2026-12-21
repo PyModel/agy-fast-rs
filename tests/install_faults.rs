@@ -447,22 +447,28 @@ fn the_printed_repair_keeps_an_explicit_target() -> TestResult {
     Ok(())
 }
 
+/// The program of another test process stands for a live updater of v0.8.2, which writes a token
+/// into the lock file and does not keep it open.
+#[cfg(windows)]
 #[test]
-fn a_killed_install_does_not_hold_the_lock() -> TestResult {
-    let install = Install::empty()?;
-    let mut child = install
-        .command(&["install"])
+fn an_install_waits_for_a_live_updater_of_an_old_release() -> TestResult {
+    let install = Install::new()?;
+    let mut old = install
+        .command(&[])
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    // The manifest appears before the health check, and the lock is held until after it.
-    let manifest = install.plugin().join("plugin.json");
-    while !manifest.exists() {
-        assert!(child.try_wait()?.is_none(), "the install ended too early");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    child.kill()?;
-    child.wait()?;
+    let lock = install.home().join(".gemini/cache/agy-fast/update.lock");
+    let marker = format!(r#"{{"pid":{},"token":"old"}}"#, old.id());
+    fs::write(&lock, &marker)?;
+    let child = WaitingInstall::start(&install, &["install"])?;
+    old.kill()?;
+    old.wait()?;
+    child.finish()?;
+
+    // The owner is dead now, so its file holds nothing.
+    fs::write(&lock, &marker)?;
     let out = install.run(&["install"])?;
     assert!(out.status.success(), "{}", text(&out));
     assert!(
@@ -471,6 +477,56 @@ fn a_killed_install_does_not_hold_the_lock() -> TestResult {
         text(&out)
     );
     Ok(())
+}
+
+/// An install that has said that it waits for the lock.
+struct WaitingInstall {
+    child: std::process::Child,
+    output: std::thread::JoinHandle<String>,
+}
+
+impl WaitingInstall {
+    fn start(install: &Install, args: &[&str]) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::io::BufRead;
+        let mut child = install
+            .command(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        let (waits, said) = std::sync::mpsc::channel();
+        let output = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if line.contains("Waiting for another") {
+                    let _ = waits.send(());
+                }
+                all.push_str(&line);
+                all.push('\n');
+            }
+            all
+        });
+        if said
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .is_err()
+        {
+            let _ = child.kill();
+            let status = child.wait()?;
+            let shown = output.join().unwrap_or_default();
+            return Err(format!("the install did not wait: {status}, {shown}").into());
+        }
+        Ok(Self { child, output })
+    }
+
+    fn finish(mut self) -> TestResult {
+        let status = self.child.wait()?;
+        let shown = self.output.join().unwrap_or_default();
+        assert!(status.success(), "{shown}");
+        Ok(())
+    }
 }
 
 #[test]
@@ -535,6 +591,30 @@ fn a_blocked_path_command_does_not_stop_the_plugin() -> TestResult {
     assert!(ok, "{}", report["error"]);
     assert_eq!(report["toolLoading"]["saved"], "lazy", "settings are kept");
     assert_eq!(fs::read_to_string(&blocked)?, "a file, not a directory");
+    Ok(())
+}
+
+#[test]
+fn the_printed_path_repair_keeps_the_target_and_the_directory() -> TestResult {
+    let install = Install::empty()?;
+    let work = install.tmp.path().join("work");
+    let (target, blocked) = (work.join("my plugin"), work.join("my commands"));
+    fs::write(&blocked, "a file, not a directory")?;
+    let (target_arg, dir) = (target.to_string_lossy(), blocked.to_string_lossy());
+    let out = install.run(&["install", "--target", &target_arg, "--bin-shim-dir", &dir])?;
+    let shown = text(&out);
+    assert!(!out.status.success(), "{shown}");
+    let command = shown
+        .split_once("away and run '")
+        .and_then(|(_, rest)| rest.split_once("', or choose"))
+        .ok_or_else(|| format!("no command in {shown}"))?
+        .0;
+
+    fs::remove_file(&blocked)?;
+    let out = paste(&install, command)?;
+    assert!(out.status.success(), "{command}: {}", text(&out));
+    assert!(fs::read_dir(&blocked)?.count() > 0, "{command}");
+    assert!(!install.plugin().exists(), "{command} installed globally");
     Ok(())
 }
 
@@ -633,32 +713,217 @@ mod with_agy {
         Ok(())
     }
 
+    /// The first `agy` call that changes something runs under the lock, and never returns here.
     #[test]
-    fn an_install_waits_for_the_install_that_holds_the_lock() -> TestResult {
-        use rustix::fs::{FlockOperation, flock};
-        let install = Install::new()?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(install.home().join(".gemini/cache/agy-fast/update.lock"))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-        let marker = install.plugin().join("rules").join("mine.local.md");
+    fn a_killed_install_does_not_hold_the_lock() -> TestResult {
+        let install = Install::empty()?;
+        let reached = install.tmp.path().join("reached");
+        stub_agy(
+            &install,
+            &format!(
+                "[ \"$2\" = install ] && {{ echo \"$$ here\" > '{}'; exec /bin/sleep 60; }}",
+                reached.display()
+            ),
+        )?;
         let mut child = install
             .command(&["install"])
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()?;
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let waited = child.try_wait()?.is_none();
-        // What the other install writes at its end must survive this one.
-        fs::write(&marker, "written under the lock")?;
-        flock(&lock, FlockOperation::Unlock)?;
-        let out = child.wait_with_output()?;
+        let agy = loop {
+            assert!(child.try_wait()?.is_none(), "the install ended too early");
+            let said = fs::read_to_string(&reached).unwrap_or_default();
+            if let Some((pid, _)) = said.split_once(" here") {
+                break pid.to_owned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        child.kill()?;
+        assert!(!child.wait()?.success(), "the install was not interrupted");
+
+        stub_agy(&install, &plugin_list(true))?;
+        let out = install.run(&["install"])?;
+        // The orphan still runs here, and must not have got the lock from its parent.
+        Command::new("/bin/kill").args(["-9", &agy]).status()?;
         assert!(out.status.success(), "{}", text(&out));
-        assert!(waited, "the install did not wait");
-        assert!(text(&out).contains("Waiting for another"), "{}", text(&out));
-        assert_eq!(fs::read_to_string(&marker)?, "written under the lock");
+        assert!(
+            !text(&out).contains("Waiting for another"),
+            "{}",
+            text(&out)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod with_lock {
+    use super::*;
+    use rustix::fs::{FlockOperation, flock};
+
+    fn hold(lock: &Path) -> Result<fs::File, Box<dyn std::error::Error>> {
+        let file = fs::OpenOptions::new().write(true).open(lock)?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        Ok(file)
+    }
+
+    #[test]
+    fn an_install_waits_for_the_install_that_holds_the_lock() -> TestResult {
+        let install = Install::new()?;
+        let lock = hold(&install.home().join(".gemini/cache/agy-fast/update.lock"))?;
+        let child = WaitingInstall::start(&install, &["install"])?;
+        // What the other install writes at its end must survive this one.
+        let rule = install.plugin().join("rules").join("mine.local.md");
+        fs::write(&rule, "written under the lock")?;
+        drop(lock);
+        child.finish()?;
+        assert_eq!(fs::read_to_string(&rule)?, "written under the lock");
+        Ok(())
+    }
+
+    /// An install with an isolated profile as its target has another lock than a global one.
+    #[test]
+    fn a_global_install_waits_for_an_install_into_an_isolated_profile() -> TestResult {
+        let install = Install::empty()?;
+        let plugins = install
+            .home()
+            .join(".t3/userdata/providers/antigravity/abcd1234-0000/config/plugins");
+        fs::create_dir_all(&plugins)?;
+        let profile = plugins.join("agy-fast");
+        let out = install.run(&["install", "--target", &profile.to_string_lossy()])?;
+        assert!(out.status.success(), "{}", text(&out));
+        let locks = install.home().join(".gemini/cache/agy-fast/installs");
+        let own = fs::read_dir(locks)?.next().ok_or("no lock directory")??;
+        let lock = hold(&own.path().join("update.lock"))?;
+        let stage = plugins.join(".agy-fast.agy-stage-live01");
+        fs::create_dir_all(stage.join("bin"))?;
+
+        let child = WaitingInstall::start(&install, &["install"])?;
+        assert!(stage.exists(), "the stage of a live install is gone");
+        fs::remove_dir_all(&stage)?;
+        drop(lock);
+        child.finish()?;
+        assert!(install.doctor()?.0);
+        Ok(())
+    }
+
+    /// With this variable every directory has the same lock, which a process holds only once.
+    #[test]
+    fn one_cache_directory_for_all_profiles_does_not_block_an_install() -> TestResult {
+        let install = Install::empty()?;
+        let profile = ".t3/userdata/providers/antigravity/abcd1234-0000/config";
+        fs::create_dir_all(install.home().join(profile))?;
+        for command in ["install", "install", "uninstall"] {
+            let out = install
+                .command(&[command])
+                .env("AGY_FAST_CACHE_DIR", install.tmp.path().join("cache"))
+                .output()?;
+            assert!(out.status.success(), "{command}: {}", text(&out));
+            let shown = text(&out);
+            assert!(!shown.contains("Waiting for another"), "{command}: {shown}");
+        }
+        assert!(
+            !install
+                .home()
+                .join(profile)
+                .join("plugins/agy-fast")
+                .exists()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod with_script {
+    use super::*;
+
+    fn uninstall(install: &Install, args: &[&str]) -> std::io::Result<Output> {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
+        let mut all = vec![script, "--uninstall"];
+        all.extend(args);
+        install
+            .command_of(Path::new("/bin/bash"), &all)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+    }
+
+    /// A listing that is larger than a pipe once hid the entries that the check looks for.
+    #[test]
+    fn an_unsafe_entry_in_a_large_archive_stops_the_install() -> TestResult {
+        let install = Install::empty()?;
+        let dir = install.tmp.path().join("work");
+        fs::write(dir.join("outside"), "x")?;
+        let files = dir.join("in").join("files");
+        fs::create_dir_all(&files)?;
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("in").join("link"))?;
+        for i in 0..1500 {
+            fs::write(files.join(format!("{}{i}", "long-name-".repeat(10))), "")?;
+        }
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
+        for (entry, cause) in [("../outside", "unsafe path entries"), ("link", "links or")] {
+            let sh = "tar -czPf ../bad.tar.gz \"$1\" files && cd .. && \
+                      if command -v sha256sum >/dev/null; then sha256sum bad.tar.gz; \
+                      else shasum -a 256 bad.tar.gz; fi > bad.sha256 && \
+                      exec /bin/bash \"$2\" --archive bad.tar.gz --checksum bad.sha256";
+            let out = install
+                .command_of(Path::new("/bin/sh"), &["-c", sh, "sh", entry, script])
+                .current_dir(dir.join("in"))
+                .env("PATH", "/usr/bin:/bin")
+                .output()?;
+            assert!(!out.status.success(), "{entry}: {}", text(&out));
+            assert!(text(&out).contains(cause), "{entry}: {}", text(&out));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_uninstall_finds_the_selected_installation() -> TestResult {
+        let install = Install::empty()?;
+        let out = uninstall(&install, &[])?;
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("Nothing to remove"), "{}", text(&out));
+
+        let custom = install.home().join("my plugins").join("agy-fast");
+        for flag in ["--target", "--dir"] {
+            let dir = custom.to_string_lossy();
+            let out = install.run(&["install", flag, &dir])?;
+            assert!(out.status.success(), "{}", text(&out));
+            let out = uninstall(&install, &[&format!("{flag}=~/my plugins/agy-fast")])?;
+            assert!(out.status.success(), "{}", text(&out));
+            assert!(!custom.exists(), "{flag}: {}", text(&out));
+            let out = uninstall(&install, &[flag, &dir])?;
+            assert!(out.status.success(), "{}", text(&out));
+            assert!(text(&out).contains("Nothing to remove"), "{}", text(&out));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_uninstall_does_not_start_the_program_of_a_project() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let install = Install::empty()?;
+        let project = install.tmp.path().join("work");
+        let (plugin, started) = (
+            project.join(".agents/plugins/agy-fast"),
+            project.join("started"),
+        );
+        fs::create_dir_all(plugin.join("bin"))?;
+        fs::write(
+            binary(&plugin),
+            format!("#!/bin/sh\n: > '{}'\n", started.display()),
+        )?;
+        fs::set_permissions(binary(&plugin), fs::Permissions::from_mode(0o755))?;
+        let dir = project.to_string_lossy();
+        for args in [vec!["--project"], vec!["--project", &dir]] {
+            let out = uninstall(&install, &args)?;
+            assert!(!out.status.success(), "{args:?}: {}", text(&out));
+            assert!(text(&out).contains("--bin"), "{}", text(&out));
+            assert!(!started.exists(), "{args:?} started the program");
+        }
+        let trusted = env!("CARGO_BIN_EXE_agy-fast-mcp");
+        fs::write(plugin.join("plugin.json"), r#"{"name":"agy-fast"}"#)?;
+        let out = uninstall(&install, &["--project", &dir, "--bin", trusted])?;
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!plugin.exists());
         Ok(())
     }
 }

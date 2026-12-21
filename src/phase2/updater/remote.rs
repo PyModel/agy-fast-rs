@@ -158,7 +158,7 @@ fn gh_get_json(
             .map(Some)
             .map_err(|e| e.to_string());
     }
-    if label == "releases" && res.status == 404 {
+    if matches!(label, "releases" | "git ref" | "git tag") && res.status == 404 {
         return Ok(None);
     }
     Err(api_error(label, slug, res.status, &res.body))
@@ -268,33 +268,34 @@ fn validate_tags_next_url(raw: &str, slug: &str) -> Result<String, String> {
     }
 }
 
+/// Returns the commit of `tag` and, for an annotated tag, the id of the tag object.
+///
+/// A failed request is an error of its own. Without it, the check for moved tags would only see
+/// a missing commit and report a security problem.
 fn resolve_tag_commits(
     http: &dyn HttpClient,
     slug: &str,
     tag: &str,
     timeout_ms: u64,
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>), String> {
     let enc = super::percent_encode_component(tag);
     let url = format!("https://api.github.com/repos/{slug}/git/ref/tags/{enc}");
-    let Ok(Some(rf)) = gh_get_json(http, &url, timeout_ms, "git ref", slug) else {
-        return (None, None);
+    let Some(rf) = gh_get_json(http, &url, timeout_ms, "git ref", slug)? else {
+        return Ok((None, None));
     };
     let Some(obj_sha) = rf.pointer("/object/sha").and_then(Value::as_str) else {
-        return (None, None);
+        return Ok((None, None));
     };
     if rf.pointer("/object/type").and_then(Value::as_str) == Some("tag") {
         let tu = format!(
             "https://api.github.com/repos/{slug}/git/tags/{}",
             super::percent_encode_component(obj_sha)
         );
-        if let Ok(Some(to)) = gh_get_json(http, &tu, timeout_ms, "git tag", slug)
-            && let Some(csha) = to.pointer("/object/sha").and_then(Value::as_str)
-        {
-            return (Some(csha.to_string()), Some(obj_sha.to_string()));
-        }
-        return (None, Some(obj_sha.to_string()));
+        let commit = gh_get_json(http, &tu, timeout_ms, "git tag", slug)?
+            .and_then(|to| Some(to.pointer("/object/sha")?.as_str()?.to_string()));
+        return Ok((commit, Some(obj_sha.to_string())));
     }
-    (Some(obj_sha.to_string()), None)
+    Ok((Some(obj_sha.to_string()), None))
 }
 
 pub fn fetch_latest_remote_version(
@@ -346,7 +347,7 @@ pub fn fetch_latest_remote_version(
         && let Some((a, b, c)) = parse_semver(tag_raw)
     {
         let tag = tag_raw.trim().to_string();
-        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms);
+        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms)?;
         let fb = build_github_release_url(&repo, Some(&tag), commit_sha.as_deref());
         return Ok(RemoteVersionInfo {
             git_ref: tag,
@@ -496,6 +497,50 @@ mod tests {
             other,
             "GitHub releases API returned HTTP 403 for example/repo"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tag_lookup_that_fails_names_its_cause() -> Result<(), String> {
+        let api = "https://api.github.com/repos/example/repo";
+        let page = |status, body: &str| HttpPageResponse {
+            status,
+            body: body.into(),
+            link: None,
+        };
+        let release = page(200, r#"{"tag_name":"v1.2.3"}"#);
+        let annotated = page(200, r#"{"object":{"sha":"abc","type":"tag"}}"#);
+        let limited = page(403, r#"{"message":"API rate limit exceeded"}"#);
+        let latest = |extra: Vec<(String, HttpPageResponse)>| {
+            let mut pages = BTreeMap::from([(format!("{api}/releases/latest"), release.clone())]);
+            pages.extend(extra);
+            fetch_latest_remote_version(
+                "https://github.com/example/repo",
+                UpdateChannel::Release,
+                1_000,
+                &BTreeMap::new(),
+                Some(&PagedMockHttp { pages }),
+            )
+        };
+        let reference = format!("{api}/git/ref/tags/v1.2.3");
+        let object = format!("{api}/git/tags/abc");
+
+        for pages in [
+            vec![(reference.clone(), limited.clone())],
+            vec![(reference.clone(), annotated), (object, limited)],
+        ] {
+            let message = latest(pages)
+                .err()
+                .ok_or("a used-up limit must be an error")?;
+            assert!(message.contains("60 anonymous requests"), "{message}");
+        }
+        let offline = latest(Vec::new())
+            .err()
+            .ok_or("a failed request must be an error")?;
+        assert!(offline.contains("unexpected URL"), "{offline}");
+
+        let unknown = latest(vec![(reference, page(404, "{}"))])?;
+        assert_eq!(unknown.commit_sha, None);
         Ok(())
     }
 
