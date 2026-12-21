@@ -1,0 +1,132 @@
+name: Install Matrix
+
+# Installs the candidate with every documented method on every release target, uses it as an
+# Antigravity host does, and removes it again. No retries: a flaky lifecycle is a failure.
+on:
+  push:
+    branches: [main]
+    paths: &install-paths
+      - ".github/workflows/install-matrix.yml"
+      - "scripts/install*"
+      - "src/**"
+      - "Cargo.*"
+      - "plugin.json"
+      - "mcp_config.json"
+      - "hooks.json"
+      - "rules/**"
+      - "skills/**"
+  pull_request:
+    paths: *install-paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "5"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lifecycle:
+    name: Install (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The targets and runners of dist-workspace.toml.
+        include:
+          - { target: aarch64-apple-darwin, os: macos-26 }
+          - { target: x86_64-apple-darwin, os: macos-26-intel }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-26.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-26.04-arm }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+    steps:
+      - name: Checkout repository
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+
+      - name: Install the musl C toolchain
+        if: endsWith(matrix.target, '-musl')
+        timeout-minutes: 5
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Cache Cargo registry and build artifacts
+        timeout-minutes: 5
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-install-matrix
+          key: ${{ matrix.target }}
+
+      - name: Build the release binary
+        timeout-minutes: 20
+        run: cargo build --profile dist --locked --bin agy-fast-mcp --target ${{ matrix.target }}
+
+      - name: Run the lifecycles
+        timeout-minutes: 15
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python)"
+          read -r previous older <<<"$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq 'map(.tagName) | join(" ")')"
+          echo "previous release: $previous, update from: $older"
+          "$py" scripts/install_matrix.py --bin "target/$TARGET/dist/agy-fast-mcp" --target-label "$TARGET" \
+            --previous "$previous" --update-from "$older" --out "install-$TARGET.json"
+
+      - name: Upload results
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: install-${{ matrix.target }}
+          path: install-*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  report:
+    name: Install Matrix Report
+    needs: lifecycle
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: install-*
+          path: results
+
+      - name: Require every target and at least 100 lifecycles
+        run: >-
+          python3 scripts/install_matrix.py --report results --minimum 100 --targets
+          aarch64-apple-darwin x86_64-apple-darwin
+          x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          x86_64-pc-windows-msvc
