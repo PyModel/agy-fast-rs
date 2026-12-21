@@ -1,17 +1,21 @@
 # Telemetry, CLI Invocation, and Host-Routing Robustness
 
-Branch: `fix/telemetry-cli-robustness` (base: `origin/main`, `8dbae82`).
+Branch: `fix/telemetry-cli-robustness` (merged `origin/main` `abd6d6a`).
 
 ## Acceptance Criteria
 
-- [x] `A1` `--cli` telemetry records actual `batch_size` / `round_trips_saved`, effective `--cwd` / JSON `cwd` workspace hash, `wire_clamped` on truncated output, and real error classification/summary instead of `"exit code 1"`; `--cli <cmd> --help` does not emit a fake tool event.
-- [x] `A2` `--cli` flag parser accepts MCP camelCase parameter aliases (`--contextLines`, `--maxResults`, `--outputMode`, `--sortBy`, `--fileType`, `--globFilter`, `--ignoreCase`, `--maxChars`, `--failFast`, `--timeoutSec`, `--bestEffort`, `--dryRun`, `--replaceAll`, `--startLine`, `--endLine`, `--verifyTimeoutSec`, `--maxVerifyChars`) including inline `=` forms.
+- [x] `A1` `--cli` telemetry records actual `batch_size` / `round_trips_saved`, effective `--cwd` / JSON `cwd` workspace hash (including pre-execution parse errors when `--cwd` is valid), `wire_clamped` on truncated output, and real error classification/summary instead of `"exit code 1"`; `--cli <cmd> --help` does not emit a fake tool event; CLI option/parse diagnostics classify as `protocol_error` before scanning usage hints.
+- [x] `A2` `--cli` flag parser accepts MCP camelCase parameter aliases (`--contextLines`, `--maxResults`, `--outputMode`, `--sortBy`, `--fileType`, `--globFilter`, `--ignoreCase`, `--maxChars`, `--failFast`, `--timeoutSec`, `--bestEffort`, `--dryRun`, `--replaceAll`, `--startLine`, `--endLine`, `--verifyTimeoutSec`, `--maxVerifyChars`) including inline `=` forms (including boolean `=true`/`=false` without consuming positional args on bare flags).
 - [x] `A3` `aggregate_events` excludes `TelemetrySurface::Hook` from `wire_clamped_total` so 1.5 KB `session_start` snapshot cuts do not falsely trip `telemetry-wire-clamp-no-spill` while keeping per-event `ev.wire_clamped` intact.
 - [x] `A4` `evaluate_telemetry_decisions_with_context` gives `apply_edits` an edit-appropriate rationale for `telemetry-slow-apply_edits` instead of search-walk advice.
-- [x] `A5` `host_compat` recognizes `antigravity-acp` as `HostSurface::Acp` (both via `transcript_path`/`artifact_directory_path` and via `ANTIGRAVITY_APP_DATA_DIR` even when `ANTIGRAVITY_LS_VERSION=cli-1.6.1`), `resolve_swarm_cli_command` avoids bare `agy-fast-mcp --cli` when `PATH` shadows the installed plugin binary with a different binary, and `agy_cli` falls back to `$HOME/.local/bin/agy` on Unix when `agy` is absent from non-login `PATH`.
+- [x] `A5` `host_compat` recognizes `antigravity-acp` data roots as `HostSurface::Acp` without letting an unrelated ancestor override `.gemini/antigravity-cli`, preserves ACP 1.5.x string-edits compat and `doctor` `AGY_FAST_HOST=acp` overrides, `resolve_swarm_cli_command` avoids bare `agy-fast-mcp --cli` when `PATH` shadows the installed plugin binary (respecting Windows `PATHEXT`, managed `.cmd` shims, and PowerShell `&` invocation), and `agy_cli` preserves native OS `PATH` lookup before falling back to `$HOME/.local/bin/agy` on Unix when `PATH` is non-empty.
 - [x] `A6` Regression tests prove all new invariants (`tests/telemetry_cli_robustness.rs`), `tests/telemetry_accounting_regressions.rs` clears inherited host-compat env vars, and full gate `./scripts/check.sh` + release build pass.
 - [x] `A7` Safe live local plugin optimizations applied (`--edits-format string`, `--bin-shim`) and verified with `agy-fast doctor` + `agy-fast telemetry --days 1`.
 
-## Verification Evidence
+## Review Fixes (PR #43)
 
-- Rebased onto `origin/main` (`8dbae82`) and verified with `./scripts/check.sh` and `cargo build --release --locked --bin agy-fast-mcp`.
+- [ ] `R1` `agy_cli`: run native `Command::new("agy")` first so OS `PATH` skips non-executable-by-user candidates (`0610`) and empty segments; fall back to `$HOME/.local/bin/agy` on Unix only on `NotFound` when `PATH` is not explicitly empty.
+- [ ] `R2` `cli_runner/parse.rs`: support inline `=true`/`=false` for `--dryRun`, `--bestEffort`, `--replaceAll`, `--ignoreCase` (and kebab equivalents) without letting bare flags consume positional args.
+- [ ] `R3` `host_compat.rs` & `doctor/mod.rs`: match `antigravity-acp` as data root only (not unrelated ancestor over `.gemini/antigravity-cli`), preserve ACP 1.5.x string-edits compat & `clientInfo` consistency, and accept `acp` in `doctor`'s `is_valid_host_override`.
+- [ ] `R4` `swarm_rules/mod.rs`: emit PowerShell `& "..." --cli` on Windows for explicit plugin paths, recognize managed Windows `.cmd` shims targeting `plugin_bin`, follow Windows `PATHEXT` order without extensionless candidates, and handle symlinked `plugin_bin`.
+- [ ] `R5` `telemetry/redact.rs` & `cli_runner/exec.rs`: classify anchored CLI parser errors (`Error: Unknown option ...`, etc.) as `protocol_error` before scanning usage hints for `timeout`/`cancelled`, and preserve validated `--cwd` on pre-execution JSON/`--file` errors.

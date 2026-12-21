@@ -363,6 +363,9 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
 #[test]
 fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
+    let quiet_since = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .ok_or("clock before 1970")?;
     for i in 0..120usize {
         let sdir = dir.path().join(format!("sess-{i:03}"));
         fs::create_dir_all(&sdir)?;
@@ -375,7 +378,13 @@ fn warm_corpus_cache_refresh_completes_under_20ms() -> Result<(), Box<dyn std::e
             "cache_read_tokens": 5000,
             "output_tokens": 100
         });
-        fs::write(sdir.join("transcript.jsonl"), format!("{line}\n"))?;
+        let path = sdir.join("transcript.jsonl");
+        fs::write(&path, format!("{line}\n"))?;
+        // A quiet corpus: the cache parses files modified within 2 s of a scan again.
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(quiet_since)?;
     }
 
     let mut cache = TranscriptCorpusCache::new();
