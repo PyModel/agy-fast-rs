@@ -169,17 +169,18 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
         return false;
     };
     // A short write (full disk) can leave a fragment at the tail. End it first, so it stays one
-    // corrupt line instead of swallowing this record; a clean file gets no blank lines.
+    // corrupt line instead of swallowing this record; a clean file gets no blank lines. The check
+    // reads through the append handle, so it inspects the file that this record goes to.
     let tail_len = file.metadata().map_or(0, |m| m.len());
     let mut payload = Vec::with_capacity(line.len().saturating_add(2));
-    if ends_mid_record(&active_path, tail_len) {
+    if ends_mid_record(&file, tail_len) {
         payload.push(b'\n');
     }
     payload.extend_from_slice(line.as_bytes());
     payload.push(b'\n');
-    // Single bounded write_all (<= MAX_EVENT_LINE_BYTES + 2 = 2050 B) on an O_APPEND fd keeps
-    // concurrent multi-process NDJSON lines atomic and free of interleaving.
-    if file.write_all(&payload).is_err() {
+    // One bounded write (<= MAX_EVENT_LINE_BYTES + 2 = 2050 B) on an O_APPEND fd keeps concurrent
+    // multi-process NDJSON lines atomic and free of interleaving.
+    if !write_record(&mut file, &payload) {
         return false;
     }
     let current_len = file.metadata().map_or(0, |m| m.len());
@@ -190,26 +191,40 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     true
 }
 
-/// True when the first `len` bytes of `path` do not end with a newline.
-fn ends_mid_record(path: &Path, len: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+/// Writes `payload`, which ends with the record's newline. Returns `true` when the record is
+/// stored, also when only that newline is missing: readers accept a complete record at the end of
+/// the file, and the next append supplies its delimiter. Counting it as lost would count it twice.
+fn write_record(out: &mut impl Write, payload: &[u8]) -> bool {
+    let record_end = payload.len().saturating_sub(1);
+    let mut written = 0usize;
+    while let Some(rest) = payload.get(written..).filter(|rest| !rest.is_empty()) {
+        match out.write(rest) {
+            Ok(0) => return written >= record_end,
+            Ok(n) => written = written.saturating_add(n),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return written >= record_end,
+        }
+    }
+    true
+}
+
+/// True when the first `len` bytes of `file` do not end with a newline.
+fn ends_mid_record(file: &fs::File, len: u64) -> bool {
     let Some(last) = len.checked_sub(1) else {
         return false;
     };
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc_o_nofollow());
-    }
-    let Ok(mut file) = opts.open(path) else {
-        return false;
-    };
     let mut byte = [0u8; 1];
-    file.seek(SeekFrom::Start(last))
-        .and_then(|_| file.read_exact(&mut byte))
-        .is_ok_and(|()| byte != *b"\n")
+    #[cfg(unix)]
+    let read = std::os::unix::fs::FileExt::read_exact_at(file, &mut byte, last);
+    #[cfg(windows)]
+    let read = std::os::windows::fs::FileExt::seek_read(file, &mut byte, last).and_then(|n| {
+        if n == 1 {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    });
+    read.is_ok_and(|()| byte != *b"\n")
 }
 
 /// Ensure the telemetry directory exists with strict `0o700` permissions and append one line.
@@ -484,4 +499,48 @@ pub fn prune_telemetry(
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+
+    use super::write_record;
+
+    /// Accepts `room` bytes, then fails like a full disk.
+    struct FullDisk {
+        stored: Vec<u8>,
+        room: usize,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.room.saturating_sub(self.stored.len()));
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "full"));
+            }
+            self.stored.extend(buf.iter().take(n));
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stored_with_room(room: usize) -> bool {
+        let mut out = FullDisk {
+            stored: Vec::new(),
+            room,
+        };
+        write_record(&mut out, b"{\"x\":1}\n")
+    }
+
+    #[test]
+    fn a_record_counts_as_stored_only_when_its_json_is_complete() {
+        assert!(stored_with_room(8), "whole record");
+        assert!(stored_with_room(7), "complete JSON without its newline");
+        assert!(!stored_with_room(6), "truncated JSON");
+        assert!(!stored_with_room(0), "nothing written");
+    }
 }

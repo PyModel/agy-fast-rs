@@ -23,7 +23,8 @@ Branch: `fix/telemetry-drop-accounting` (base: `main`, `32b3565`, v0.8.0). Owner
 - [x] `H2` Faults on the candidate, 0 failed tool calls in every one: `kill -9` of 10/30 servers (1,474 = 1,474 events), read-only dir (1,800 = 1,800), symlink swap (1,123 events + 677 dropped = 1,800; nothing written through the link), corrupt `config.json` (exact), held `update.lock` (exact), full disk on a 16 MiB image (211 events + 1,189 dropped = 1,400; 1 corrupt fragment). `rm -rf` of the store: the directory comes back; the deleted events are gone by definition.
 - [x] `H3` APFS: concurrent single `O_APPEND` writes stay whole up to 1 MiB with 64 writers (0 torn of 12,800 / 640). Records are capped at 2,050 B. Tearing was seen only from short writes (D3). Network filesystems not measured.
 - [x] Full gate `./scripts/check.sh`: all checks passed, 287 tests.
-- [ ] PR to `main`. Merge, release and reinstall wait for the owner.
+- [x] PR #33 to `main`; required CI passed on `429032f`.
+- [x] CodeRabbit review on `429032f` handled (R1–R8 below). Merge authorized by the owner after the review; release and reinstall still wait for the owner.
 
 ## Evidence notes
 
@@ -40,3 +41,14 @@ Branch: `fix/telemetry-drop-accounting` (base: `main`, `32b3565`, v0.8.0). Owner
 - `D3` confirmed and fixed: a short write left a fragment that swallowed the next record.
 - `O1` `agy` CLI sessions rarely use agy-fast; reported to the owner, no change here.
 - Accepted limit: a one-shot `--cli` or hook run that cannot write is lost uncounted (seen once: 1 of 30 routing reminders during the symlink window).
+
+## CodeRabbit review (PR #33, `429032f`)
+
+- `R1` fixed: docs said every `session-start` that injected nothing is `ok: false`; an empty message is `ok: true`.
+- `R2` fixed: an append that stored complete JSON but not its newline counted the record as lost, and the next carrier counted it again. `write_record` now counts a record as stored once its JSON is complete; unit test covers 8/7/6/0 bytes of room.
+- `R3` fixed: `close_background` gave up at once on a full queue. It now retries until the deadline and waits for the ack with the remaining time.
+- `R4` fixed: the tail check reopened the path, so after a rotation it could inspect another segment, and it opened without `O_NONBLOCK` or the regular-file check. It now reads through the validated append handle (`open_append_nofollow` opens read-write).
+- `R5` documented, not fixed: the carried count keeps no tool, workspace or time of the lost calls, so filtered `droppedEvents` follow the carrier. Recording per-tool loss scope needs a schema change; DECLINED_OPTIONAL for this PR, only the unfiltered total is exact.
+- `R6` documented: the shutdown marker is lost if it cannot be written within 200 ms or the process dies first; counts that exist only in memory cannot survive process exit.
+- `R7` residual: another writer can leave a fragment between the tail check and the append. Fragments come only from short writes (full disk), when every writer is failing; no lock was added.
+- `R8` residual: an older reader counts a `telemetry_gap` record as one call; keep readers updated (already stated in the PR).

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::utils::fs_utils::create_strict_dir_0700;
 
@@ -16,6 +16,7 @@ use super::storage::{
 };
 
 const CHANNEL_CAPACITY: usize = 512;
+const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 enum WriterMsg {
     Event {
@@ -149,16 +150,27 @@ pub fn flush_background(timeout: Duration) {
     }
 }
 
-/// Drain the queue before the process exits, waiting at most `timeout`. Losses that no later event
-/// carried are written as one gap marker.
+/// Drain the queue before the process exits, waiting at most `timeout` in all. Losses that no later
+/// event carried are written as one gap marker. A full queue is retried until the deadline, so the
+/// writer can drain it and still receive the close.
 pub fn close_background(timeout: Duration) {
     let Some(Some(writer)) = BG_WRITER.get() else {
         return;
     };
+    let deadline = Instant::now() + timeout;
     let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    if writer.tx.try_send(WriterMsg::Close(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(timeout);
+    let mut msg = WriterMsg::Close(ack_tx);
+    loop {
+        match writer.tx.try_send(msg) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
+                msg = back;
+                thread::sleep(CLOSE_RETRY_INTERVAL);
+            }
+            Err(_) => return,
+        }
     }
+    let _ = ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 }
 
 /// Sum of [`TelemetryEvent::dropped`] over events and gap markers: what MCP servers failed to

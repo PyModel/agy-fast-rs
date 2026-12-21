@@ -105,9 +105,11 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
-`droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted.
+`droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within 200 ms.
 
-Every `session-start` run writes one `session_start` event. If the run injected nothing, the event has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), or `no_workspace` (no workspace path exists).
+The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. `--tool` never selects a `telemetry_gap` record. Only the unfiltered total is exact.
+
+Every `session-start` run writes one `session_start` event. A run that reads its input and finds the workspace has `ok: true`, also when it has nothing to inject (`emitted_bytes` is then absent). A run that skips has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), or `no_workspace` (no workspace path exists).
 
 A cache hit is a search, outline or slice that reused an index or a parsed file after a check of the file metadata. `concurrency_saved_us` is the time that a batch saved because its queries ran at the same time.
 
