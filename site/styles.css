@@ -1,19 +1,19 @@
 :root {
-  --bg: #f8fafc;
+  --bg: #f4f2ed;
   --surface: #ffffff;
-  --surface-alt: #f1f5f9;
-  --border: #dce4ee;
-  --border-strong: #c2cfdf;
-  --ink: #0f172a;
-  --muted: #475569;
-  --accent: #1a88ff;
-  --accent-soft: rgba(26, 136, 255, 0.12);
-  --baseline: #64748b;
+  --surface-alt: #ebe7df;
+  --border: #ddd7cc;
+  --border-strong: #c5bdb0;
+  --ink: #101318;
+  --muted: #5b646f;
+  --accent: #b4420a;
+  --accent-soft: rgba(180, 66, 10, 0.11);
+  --baseline: #6b7280;
   --pass: #16a34a;
   --pass-soft: rgba(22, 163, 74, 0.12);
   --warn: #d97706;
-  --code-bg: #0f151a;
-  --code-ink: #e2e8f0;
+  --code-bg: #101318;
+  --code-ink: #f5f6f7;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --radius-sm: 6px;
@@ -23,40 +23,69 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0f151a;
-    --surface: #141d25;
-    --surface-alt: #19242e;
-    --border: #223140;
-    --border-strong: #314559;
-    --ink: #f1f5f9;
-    --muted: #94a3b8;
-    --accent: #3898ff;
-    --accent-soft: rgba(56, 152, 255, 0.16);
-    --baseline: #64748b;
+    --bg: #101318;
+    --surface: #191e26;
+    --surface-alt: #212833;
+    --border: #2d3540;
+    --border-strong: #3e4856;
+    --ink: #f5f6f7;
+    --muted: #a8b3bc;
+    --accent: #f97330;
+    --accent-soft: rgba(249, 115, 48, 0.16);
+    --baseline: #64707d;
     --pass: #22c55e;
     --pass-soft: rgba(34, 197, 94, 0.14);
     --warn: #f59e0b;
-    --code-bg: #090d11;
-    --code-ink: #e2e8f0;
+    --code-bg: #0b0e12;
+    --code-ink: #f5f6f7;
+  }
+  :root:not([data-theme="light"]) .skip-link {
+    color: #101318;
+  }
+  :root:not([data-theme="light"]) .banner-dark {
+    display: block;
+  }
+  :root:not([data-theme="light"]) .banner-light {
+    display: none;
   }
 }
 
 :root[data-theme="dark"] {
-  --bg: #0f151a;
-  --surface: #141d25;
-  --surface-alt: #19242e;
-  --border: #223140;
-  --border-strong: #314559;
-  --ink: #f1f5f9;
-  --muted: #94a3b8;
-  --accent: #3898ff;
-  --accent-soft: rgba(56, 152, 255, 0.16);
-  --baseline: #64748b;
+  --bg: #101318;
+  --surface: #191e26;
+  --surface-alt: #212833;
+  --border: #2d3540;
+  --border-strong: #3e4856;
+  --ink: #f5f6f7;
+  --muted: #a8b3bc;
+  --accent: #f97330;
+  --accent-soft: rgba(249, 115, 48, 0.16);
+  --baseline: #64707d;
   --pass: #22c55e;
   --pass-soft: rgba(34, 197, 94, 0.14);
   --warn: #f59e0b;
-  --code-bg: #090d11;
-  --code-ink: #e2e8f0;
+  --code-bg: #0b0e12;
+  --code-ink: #f5f6f7;
+}
+
+:root[data-theme="dark"] .skip-link {
+  color: #101318;
+}
+
+:root[data-theme="dark"] .banner-dark {
+  display: block;
+}
+
+:root[data-theme="dark"] .banner-light {
+  display: none;
+}
+
+:root[data-theme="light"] .banner-dark {
+  display: none;
+}
+
+:root[data-theme="light"] .banner-light {
+  display: block;
 }
 
 *,
@@ -160,10 +189,15 @@ a:hover {
 }
 
 .brand-mark {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   flex-shrink: 0;
+  display: block;
+}
+
+.brand-accent {
+  color: var(--accent);
 }
 
 .brand-version {
@@ -318,6 +352,28 @@ a:hover {
   margin-bottom: 32px;
 }
 
+.hero-banner {
+  margin: 0 0 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.hero-banner img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.banner-dark {
+  display: none;
+}
+
+.banner-light {
+  display: block;
+}
+
 .hero h1 {
   margin: 0 0 10px;
   font-size: clamp(26px, 3.2vw, 36px);
@@ -462,10 +518,10 @@ a:hover {
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  border: 1px solid #2b3b4b;
-  background: rgba(20, 29, 37, 0.92);
+  border: 1px solid #2d3540;
+  background: rgba(25, 30, 38, 0.92);
   backdrop-filter: blur(4px);
-  color: #cbd5e1;
+  color: #d5dde5;
   cursor: pointer;
   transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
@@ -473,7 +529,7 @@ a:hover {
 .copy-btn:hover {
   border-color: var(--accent);
   color: #ffffff;
-  background: #1a2632;
+  background: #212833;
 }
 
 .copy-btn .icon-check {

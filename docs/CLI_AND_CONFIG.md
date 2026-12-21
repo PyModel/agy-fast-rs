@@ -105,6 +105,8 @@ A cache hit is a search, outline or slice that reused an index or a parsed file 
 
 `agy-fast dashboard` embeds a zero-dependency, read-only observability dashboard directly into `agy-fast-mcp`. It binds strictly to loopback (`127.0.0.1:4878`, falling back to an ephemeral port), rejects non-loopback `Host`/`Origin` headers and cross-site fetches, enforces a strict Content Security Policy with zero external assets, and pushes live telemetry updates over SSE.
 
+Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` (or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html`) to reuse a running server or launch it locally.
+
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
 agy-fast dashboard --export report.html [--days 7]

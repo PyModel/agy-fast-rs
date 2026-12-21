@@ -15,7 +15,12 @@ use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
-const EXTRA_LOGO_ASSETS: &[&str] = &["assets/logo-light.svg", "assets/logo-dark.svg"];
+pub(crate) const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
+const EXTRA_BUNDLE_ASSETS: &[&str] = &[
+    "assets/logo-light.svg",
+    "assets/logo-dark.svg",
+    "skills/token-dashboard/SKILL.md",
+];
 
 const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.json", include_bytes!("../../../plugin.json")),
@@ -25,10 +30,7 @@ const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
     ),
     ("hooks.json", EMBEDDED_HOOKS_JSON),
     ("rules/AGENTS.md", EMBEDDED_RULES_AGENTS_MD.as_bytes()),
-    (
-        "assets/logo.svg",
-        include_bytes!("../../../assets/logo.svg"),
-    ),
+    ("assets/logo.svg", EMBEDDED_LOGO_SVG),
     (
         "assets/logo-light.svg",
         include_bytes!("../../../assets/logo-light.svg"),
@@ -39,6 +41,10 @@ const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
     ),
     ("LICENSE", include_bytes!("../../../LICENSE")),
     ("README.md", include_bytes!("../../../README.md")),
+    (
+        "skills/token-dashboard/SKILL.md",
+        include_bytes!("../../../skills/token-dashboard/SKILL.md"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +171,7 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
             assert_source_files_present(src)
                 .map_err(|m| io::Error::new(io::ErrorKind::NotFound, m))?;
             for rel in RUNTIME_FILES.iter().copied().chain(
-                EXTRA_LOGO_ASSETS
+                EXTRA_BUNDLE_ASSETS
                     .iter()
                     .copied()
                     .filter(|o| path_exists(&src.join(o))),

@@ -26,6 +26,7 @@ const RULES_DEFAULT_BACKUP_REL: &str = "scripts/.rules-default.md";
 const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "rules/AGENTS.md",
     "assets/logo.svg",
+    "skills/token-dashboard/SKILL.md",
     "mcp_config.json",
     "hooks.json",
     "plugin.json",

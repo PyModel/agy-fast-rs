@@ -902,6 +902,15 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
                 head_only,
             );
         }
+        "/favicon.svg" => {
+            let _ = write_simple_response(
+                &mut stream,
+                "200 OK",
+                "image/svg+xml; charset=utf-8",
+                crate::phase2::installer::bundle::EMBEDDED_LOGO_SVG,
+                head_only,
+            );
+        }
         "/api/health" => {
             let body = format!(
                 "{{\"ok\":true,\"transcriptReady\":{},\"telemetryVersion\":{},\"transcriptVersion\":{}}}",

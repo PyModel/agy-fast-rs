@@ -36,10 +36,15 @@ pub fn render_offline_export_html(snapshot: &DashboardSnapshot) -> Result<String
         "<script id=\"agy-fast-snapshot\" type=\"application/json\">{safe_json}</script>\n  <script>\n{EMBED_APP_JS}\n  </script>"
     );
 
-    let doc_with_csp = EMBED_INDEX_HTML.replace(
-        "<meta charset=\"utf-8\">",
-        &format!("<meta charset=\"utf-8\">\n  {OFFLINE_CSP_META}"),
-    );
+    let doc_with_csp = EMBED_INDEX_HTML
+        .replace(
+            "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">",
+            "",
+        )
+        .replace(
+            "<meta charset=\"utf-8\">",
+            &format!("<meta charset=\"utf-8\">\n  {OFFLINE_CSP_META}"),
+        );
     let doc_with_style =
         doc_with_csp.replace(r#"<link rel="stylesheet" href="/app.css">"#, &style_tag);
     let html = doc_with_style.replace(r#"<script src="/app.js"></script>"#, &script_tags);

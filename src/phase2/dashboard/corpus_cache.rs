@@ -121,7 +121,11 @@ impl TranscriptCorpusCache {
         });
         let evicted = self.entries.len() != prev_len;
         let files_parsed = to_parse.len();
-        to_parse.sort_by_key(|a| std::cmp::Reverse(a.2));
+        let (mut large, small): (Vec<_>, Vec<_>) = to_parse
+            .into_iter()
+            .partition(|(_, _, len, _)| *len >= 262_144);
+        large.extend(small);
+        let to_parse = large;
 
         let parse_start = Instant::now();
         let mut bytes_parsed = 0u64;

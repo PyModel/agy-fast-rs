@@ -12,6 +12,7 @@ flowchart TD
     Entry -->|"session-start"| Hook["SessionStart Hook (Fail-Open JSON Snapshot)"]
     Entry -->|"install / update / doctor / uninstall"| Inst["Self-Contained Plugin Installer"]
     Entry -->|"benchmark"| Bench["Offline Transcript Analyzer"]
+    Entry -->|"dashboard"| Dash["Live Loopback HTTP/SSE Token Dashboard"]
 
     MCP --> Tools["5 Batched Tools (batch_search, apply_edits, quick_outline, read_slices, run_checks)"]
     CLI --> Tools
@@ -26,7 +27,7 @@ flowchart TD
 
 ### 1. Single-Binary Embedded Plugin Bundle (`src/phase2/installer/bundle.rs`)
 - Standalone binaries distributed via `cargo-dist`, Homebrew, or GitHub Releases do not live inside a git checkout.
-- Embedding `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, SVG icons, `LICENSE`, and `README.md` at compile time allows `agy-fast-mcp install` to run from any directory with zero network calls or runtime files.
+- Embedding `plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/token-dashboard/SKILL.md`, SVG icons, `LICENSE`, and `README.md` at compile time allows `agy-fast-mcp install` to run from any directory with zero network calls or runtime files.
 - When invoked from a source checkout, `resolve_plugin_source()` prefers the local checkout directory.
 
 ### 2. Concrete Installed Paths & Cross-Surface Discovery
