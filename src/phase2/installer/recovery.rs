@@ -9,9 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::Value;
-
 use super::super::updater::{self, UpdateLockGuard};
+use super::install::assert_removable_target;
 use super::{
     PLUGIN_NAME, RUNTIME_FILES, config, is_owned_by_current_user, lstat_safe, native_binary_path,
 };
@@ -21,31 +20,54 @@ use super::{
 const LOCK_WAIT: Duration = Duration::from_secs(300);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
+/// The lock of a plugin directory.
+///
+/// Each plugin directory has its own lock, except with `AGY_FAST_CACHE_DIR` or for a link to
+/// another plugin directory, so two directories can also have the same one.
+pub(super) struct PluginLock {
+    path: PathBuf,
+    _guard: UpdateLockGuard,
+}
+
+fn lock_path(dst: &Path) -> Option<PathBuf> {
+    config::get_home_dir()
+        .is_absolute()
+        .then(|| updater::get_updater_paths(&updater::current_env(), Some(dst)).lock_file)
+}
+
 /// Waits for other installs and updates of the plugin at `dst`.
 ///
-/// `None` means that no lock is available, for example because the cache directory is not
+/// `Ok(None)` means that no lock is available, for example because the cache directory is not
 /// writable. The plugin does not need that directory, so the caller continues without the lock.
-pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Option<UpdateLockGuard> {
-    if !config::get_home_dir().is_absolute() {
-        return None;
+///
+/// # Errors
+///
+/// Fails when another process still holds the lock after [`LOCK_WAIT`].
+pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Result<Option<PluginLock>, String> {
+    match lock_path(dst) {
+        Some(path) => wait_for_lock(path, LOCK_WAIT, quiet),
+        None => Ok(None),
     }
-    let path = updater::get_updater_paths(&updater::current_env(), Some(dst)).lock_file;
-    let deadline = Instant::now() + LOCK_WAIT;
+}
+
+fn wait_for_lock(path: PathBuf, wait: Duration, quiet: bool) -> Result<Option<PluginLock>, String> {
+    let deadline = Instant::now() + wait;
     let mut told = quiet;
     loop {
         match updater::acquire_lock(&path) {
-            Ok(Some(guard)) => return Some(guard),
-            Err(_) => return None,
-            // An unusable lock file reads as a held lock, and only a file can be held.
-            Ok(None) if !path.is_file() => return None,
+            Ok(Some(guard)) => {
+                return Ok(Some(PluginLock {
+                    path,
+                    _guard: guard,
+                }));
+            }
+            Err(_) => return Ok(None),
             Ok(None) if Instant::now() >= deadline => {
-                if !quiet {
-                    eprintln!(
-                        "Warning: another agy-fast install or update still holds {}; continuing without the lock.",
-                        path.display()
-                    );
-                }
-                return None;
+                return Err(format!(
+                    "Another agy-fast install or update still holds {} after {} seconds. End that process, then run the command again.",
+                    path.display(),
+                    wait.as_secs()
+                ));
             }
             Ok(None) => {
                 if !told {
@@ -58,32 +80,81 @@ pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Option<UpdateLockGuard> {
     }
 }
 
+/// Runs `change` on the plugin at `dst` under the lock of that directory.
+///
+/// `held` is the lock that the caller has already. A process that waits for its own lock would
+/// never continue, so `change` gets that one when both directories share it.
+pub(super) fn with_plugin_lock<T>(
+    held: Option<&PluginLock>,
+    dst: &Path,
+    quiet: bool,
+    change: impl FnOnce(Option<&PluginLock>) -> Result<T, String>,
+) -> Result<T, String> {
+    if held.is_some_and(|lock| lock_path(dst).as_ref() == Some(&lock.path)) {
+        return change(held);
+    }
+    change(lock_plugin(dst, quiet)?.as_ref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftoverKind {
+    /// The previous plugin, complete, while its replacement moves into place.
+    Backup,
+    /// A replacement that is not in place yet, or a directory that is being deleted.
+    Partial,
+}
+
+/// What an install left when `name` is one of the names that it gives to its own directories
+/// beside the plugin directory `base`.
+fn leftover_kind(name: &str, base: &str) -> Option<LeftoverKind> {
+    let is_id =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let partial = |ok: bool| ok.then_some(LeftoverKind::Partial);
+    if let Some(rest) = name.strip_prefix(&format!("..{base}.agy-backup-")) {
+        let (backup, trash) = rest.split_once(".agy-trash-")?;
+        return partial(is_id(backup) && is_id(trash));
+    }
+    // The stage name of releases up to v0.8.2.
+    if base == PLUGIN_NAME
+        && let Some(id) = name.strip_prefix(".agy-fast-stage-")
+    {
+        return partial(is_id(id));
+    }
+    let rest = name.strip_prefix(&format!(".{base}.agy-"))?;
+    match rest.split_once('-')? {
+        ("backup", id) if is_id(id) => Some(LeftoverKind::Backup),
+        ("stage" | "trash", id) => partial(is_id(id)),
+        _ => None,
+    }
+}
+
+struct Leftover {
+    path: PathBuf,
+    kind: LeftoverKind,
+}
+
 /// Directories beside `dst` that an interrupted install left there.
-fn leftovers(dst: &Path) -> Vec<PathBuf> {
+///
+/// A name alone does not prove that, so a directory with any content of its own is not one.
+fn leftovers(dst: &Path) -> Vec<Leftover> {
     let (Some(parent), Some(base)) = (dst.parent(), dst.file_name()) else {
         return Vec::new();
     };
     let base = base.to_string_lossy();
-    let mut prefixes = vec![format!(".{base}.agy-"), format!("..{base}.agy-")];
-    if base == PLUGIN_NAME {
-        // The stage name of releases up to v0.8.2.
-        prefixes.push(".agy-fast-stage-".to_owned());
-    }
     let Ok(entries) = fs::read_dir(parent) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            prefixes.iter().any(|p| name.starts_with(p.as_str()))
-        })
-        .map(|e| e.path())
-        .filter(|p| {
-            lstat_safe(p).is_some_and(|m| {
-                m.is_dir() && !m.file_type().is_symlink() && is_owned_by_current_user(&m)
-            })
+        .filter_map(|e| {
+            let kind = leftover_kind(&e.file_name().to_string_lossy(), &base)?;
+            let path = e.path();
+            let meta = lstat_safe(&path)?;
+            let is_own_dir =
+                meta.is_dir() && !meta.file_type().is_symlink() && is_owned_by_current_user(&meta);
+            let is_plugin =
+                has_only_bundle_entries(&path) || assert_removable_target(&path).is_ok();
+            (is_own_dir && is_plugin).then_some(Leftover { path, kind })
         })
         .collect()
 }
@@ -92,34 +163,46 @@ fn leftovers(dst: &Path) -> Vec<PathBuf> {
 /// rules survive, and then removes the other leftovers.
 ///
 /// Without the lock a leftover can belong to an install that still runs, hence the guard.
-pub(super) fn clean_up_interrupted_install(_lock: &UpdateLockGuard, dst: &Path, quiet: bool) {
+///
+/// # Errors
+///
+/// Fails, and deletes nothing, when the backup does not move back.
+pub(super) fn clean_up_interrupted_install(
+    _lock: &PluginLock,
+    dst: &Path,
+    quiet: bool,
+) -> Result<(), String> {
     let mut found = leftovers(dst);
     if lstat_safe(dst).is_none() {
-        let is_plugin = |p: &Path| {
-            p.to_string_lossy().contains(".agy-backup-")
-                && config::read_json_safe(&p.join("plugin.json"))
-                    .is_some_and(|m| m.get("name").and_then(|n| n.as_str()) == Some(PLUGIN_NAME))
-        };
         let modified = |p: &Path| {
             fs::metadata(p)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH)
         };
-        let newest_backup = (0..found.len())
-            .filter(|&i| is_plugin(&found[i]))
-            .max_by_key(|&i| modified(&found[i]));
-        if let Some(i) = newest_backup
-            && fs::rename(&found[i], dst).is_ok()
-        {
-            found.swap_remove(i);
+        let newest = (0..found.len())
+            .filter(|&i| found[i].kind == LeftoverKind::Backup && is_plugin_bundle(&found[i].path))
+            .max_by_key(|&i| modified(&found[i].path));
+        if let Some(i) = newest {
+            let backup = found.swap_remove(i).path;
+            fs::rename(&backup, dst).map_err(|e| {
+                format!(
+                    "An interrupted install left your plugin in {}, and moving it back to {} failed: {e}. Nothing was deleted. Move it there yourself, or away if you do not need it, then run the command again.",
+                    backup.display(),
+                    dst.display()
+                )
+            })?;
             if !quiet {
                 println!("Recovered the previous plugin after an interrupted install.");
             }
+        } else {
+            // Without a plugin, a backup can have the only copy of the local rules.
+            found.retain(|l| l.kind != LeftoverKind::Backup);
         }
     }
-    for path in found {
-        let _ = delete_plugin_tree(&path);
+    for leftover in found {
+        let _ = delete_plugin_tree(&leftover.path);
     }
+    Ok(())
 }
 
 /// Deletes a plugin directory that is out of use.
@@ -164,9 +247,9 @@ pub(super) fn delete_parked_programs() {
 }
 
 /// Removes what interrupted installs left beside `dst`.
-pub(super) fn remove_leftovers(_lock: &UpdateLockGuard, dst: &Path) {
-    for path in leftovers(dst) {
-        let _ = delete_plugin_tree(&path);
+pub(super) fn remove_leftovers(_lock: &PluginLock, dst: &Path) {
+    for leftover in leftovers(dst) {
+        let _ = delete_plugin_tree(&leftover.path);
     }
 }
 
@@ -178,26 +261,37 @@ pub(super) fn is_bundle_entry(name: &str) -> bool {
             .any(|f| f.split('/').next() == Some(name))
 }
 
+fn has_only_bundle_entries(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|e| e.is_ok_and(|e| is_bundle_entry(&e.file_name().to_string_lossy())))
+    })
+}
+
+fn manifest_name(dir: &Path) -> Option<String> {
+    let manifest = config::read_json_safe(&dir.join("plugin.json"))?;
+    manifest.get("name")?.as_str().map(str::to_owned)
+}
+
+/// Whether `dir` is a plugin that an install made, complete or damaged.
+fn is_plugin_bundle(dir: &Path) -> bool {
+    manifest_name(dir).as_deref() == Some(PLUGIN_NAME) || is_damaged_bundle(dir)
+}
+
 /// Whether `dir` is a plugin bundle whose `plugin.json` was lost, cut or has no name, which every
 /// repair must be able to replace. A manifest with a name belongs to the plugin that it names.
 ///
 /// The directory must hold a plugin binary or hook file and nothing that a bundle does not have,
 /// so a directory with foreign content never qualifies.
 pub(super) fn is_damaged_bundle(dir: &Path) -> bool {
-    let manifest = config::read_json_safe(&dir.join("plugin.json"));
-    if manifest.is_some_and(|m| m.get("name").is_some_and(Value::is_string)) {
+    if manifest_name(dir).is_some() || !has_only_bundle_entries(dir) {
         return false;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    let only_bundle_entries = entries
-        .into_iter()
-        .all(|e| e.is_ok_and(|e| is_bundle_entry(&e.file_name().to_string_lossy())));
     let has_binary = lstat_safe(&native_binary_path(dir)).is_some_and(|m| m.is_file());
     let has_hooks = config::read_json_safe(&dir.join("hooks.json"))
         .is_some_and(|h| h.contains_key("agy-fast-snapshot"));
-    only_bundle_entries && (has_binary || has_hooks)
+    has_binary || has_hooks
 }
 
 /// Refuses a global install, update or uninstall without a usable home directory, which would
@@ -225,6 +319,88 @@ mod tests {
         fs::create_dir_all(dir.join("rules"))?;
         fs::write(native_binary_path(dir), "binary")?;
         fs::write(dir.join("plugin.json"), r#"{"name":"agy-fast"}"#)
+    }
+
+    fn free_lock(dir: &Path) -> Result<PluginLock, Box<dyn std::error::Error>> {
+        let path = dir.join("cache").join("update.lock");
+        Ok(wait_for_lock(path, Duration::ZERO, true)?.ok_or("a new lock file is free")?)
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_is_an_error_and_an_unusable_one_is_not() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let held = free_lock(tmp.path())?;
+        let error = wait_for_lock(held.path.clone(), Duration::from_millis(120), true)
+            .err()
+            .ok_or("a held lock must stop the operation")?;
+        assert!(error.contains("End that process"), "{error}");
+        let path = held.path.clone();
+        drop(held);
+        assert!(wait_for_lock(path.clone(), Duration::ZERO, true)?.is_some());
+
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(
+            wait_for_lock(path, Duration::from_secs(600), true)?.is_none(),
+            "a directory is no lock, so nothing can hold it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_backup_keeps_its_local_rules() -> TestResult {
+        for manifest in [None, Some(r#"{"name":"agy-f"#), Some("{}")] {
+            let tmp = tempfile::tempdir()?;
+            let dst = tmp.path().join("agy-fast");
+            let backup = tmp.path().join(".agy-fast.agy-backup-1-aa");
+            bundle(&backup)?;
+            fs::write(backup.join("rules").join("mine.local.md"), "my rule")?;
+            fs::remove_file(backup.join("plugin.json"))?;
+            if let Some(text) = manifest {
+                fs::write(backup.join("plugin.json"), text)?;
+            }
+            clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+            let rule = dst.join("rules").join("mine.local.md");
+            assert_eq!(fs::read_to_string(rule)?, "my rule", "{manifest:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_without_a_program_is_kept_while_there_is_no_plugin() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let dst = tmp.path().join("agy-fast");
+        let rules = tmp.path().join(".agy-fast.agy-backup-1-aa").join("rules");
+        fs::create_dir_all(&rules)?;
+        fs::write(rules.join("mine.local.md"), "my rule")?;
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        assert!(rules.join("mine.local.md").exists());
+        assert!(!dst.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_that_does_not_move_back_stops_the_install() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let plugins = tmp.path().join("plugins");
+        let backup = plugins.join(".agy-fast.agy-backup-1-aa");
+        bundle(&backup)?;
+        fs::create_dir_all(plugins.join(".agy-fast.agy-stage-x2"))?;
+        let lock = free_lock(tmp.path())?;
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o555))?;
+        let result = clean_up_interrupted_install(&lock, &plugins.join("agy-fast"), true);
+        fs::set_permissions(&plugins, fs::Permissions::from_mode(0o755))?;
+        let Err(error) = result else {
+            // Permissions do not stop the superuser.
+            assert!(plugins.join("agy-fast").exists());
+            return Ok(());
+        };
+        assert!(error.contains("Nothing was deleted"), "{error}");
+        assert!(backup.join("plugin.json").exists());
+        assert!(plugins.join(".agy-fast.agy-stage-x2").exists());
+        Ok(())
     }
 
     #[test]
@@ -266,13 +442,25 @@ mod tests {
             ".agy-fast.agy-trash-1-2-3",
             "..agy-fast.agy-backup-1-aa.agy-trash-1-2-3",
         ];
-        let kept = [".other.agy-backup-1-aa", ".agy-fast-notes", "other-plugin"];
+        let kept = [
+            ".other.agy-backup-1-aa",
+            ".agy-fast-notes",
+            ".agy-fast.agy-notes",
+            ".agy-fast.agy-stage-my notes",
+            "other-plugin",
+        ];
         for name in gone.iter().chain(&kept) {
             fs::create_dir_all(tmp.path().join(name).join("bin"))?;
         }
-        let lock = updater::acquire_lock(&tmp.path().join("cache").join("update.lock"))?
-            .ok_or("a new lock file is free")?;
-        clean_up_interrupted_install(&lock, &dst, true);
+        // The name of a leftover with the content of a person.
+        for name in [".agy-fast.agy-stage-x3", ".agy-fast.agy-trash-4-5-6"] {
+            fs::create_dir_all(tmp.path().join(name).join("src"))?;
+            fs::write(tmp.path().join(name).join("Cargo.toml"), "mine")?;
+        }
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        for name in [".agy-fast.agy-stage-x3", ".agy-fast.agy-trash-4-5-6"] {
+            assert!(tmp.path().join(name).join("Cargo.toml").exists(), "{name}");
+        }
         assert_eq!(
             fs::read_to_string(dst.join("rules").join("mine.local.md"))?,
             "my rule"

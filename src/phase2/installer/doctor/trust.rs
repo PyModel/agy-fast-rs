@@ -132,6 +132,17 @@ pub(super) fn is_trusted_native_mcp_executable_with_allow(
     is_owned_by_current_user(&meta) && !is_project_local(target_dir, project_dir) && in_bin(&real)
 }
 
+/// Whether `doctor` runs `program` of the installation at `target_dir` without an allowance.
+///
+/// Anyone who can change a project can also change the program in it, so that one does not count.
+pub(crate) fn is_trusted_program(
+    program: &Path,
+    target_dir: &Path,
+    project_dir: Option<&Path>,
+) -> bool {
+    is_trusted_native_mcp_executable_with_allow(program, target_dir, project_dir, None, None)
+}
+
 pub(super) fn is_safe_mcp_server_args(args: &[String]) -> bool {
     matches!(
         parse_mcp_server_cli_args(args, Some(&HashMap::new())),

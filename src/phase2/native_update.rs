@@ -34,6 +34,8 @@ const RUNTIME_BUNDLE_FILES: &[&str] = &[
 mod archive;
 use archive::extract_archive;
 pub use archive::validate_tar_verbose_listing_budget;
+#[cfg(windows)]
+pub(super) use archive::win_sys32_bin;
 
 #[must_use]
 pub fn candidate_release_archive_names_for(os: &str, arch: &str) -> Vec<&'static str> {
