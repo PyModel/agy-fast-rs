@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
     AnalyzedFileOutcome, AnalyzedSession, SkippedTranscriptFile, collect_transcript_files,
@@ -19,7 +19,14 @@ use super::ledger_types::ScanProgress;
 
 const PARSE_BATCH_SIZE: usize = 256;
 
-#[derive(Debug, Clone)]
+/// A file modified this close to a scan may have been read while a writer was
+/// still filling it, yet carry the length and mtime of the finished write
+/// (observed on Windows). Such a read is cached but parsed again on the next
+/// refresh, until the file has been quiet this long. 2 s also covers the
+/// coarsest common mtime granularity (FAT).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq)]
 enum CachedOutcome {
     Session(Box<AnalyzedSession>),
     Empty,
@@ -36,6 +43,8 @@ struct CachedTranscriptEntry {
     mtime_ns: u128,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    /// False when the file changed within `RACY_WINDOW` of the scan that read it.
+    settled: bool,
     outcome: CachedOutcome,
 }
 
@@ -52,6 +61,7 @@ pub struct CorpusRefreshResult {
 
 /// Stateful mtime + size cache avoiding re-parsing unchanged Antigravity transcripts.
 ///
+/// Files modified within `RACY_WINDOW` of a scan are parsed again on the next refresh.
 /// Transient read failures (`Skipped`) are never cached so subsequent refreshes retry them.
 #[derive(Debug, Default)]
 pub struct TranscriptCorpusCache {
@@ -86,6 +96,9 @@ impl TranscriptCorpusCache {
         let walk_ms = duration_ms(walk_start);
 
         let total_files = files.len();
+        let scan_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
         let mut to_parse: Vec<(PathBuf, String, u64, u128)> = Vec::new();
         let mut files_cached = 0usize;
 
@@ -103,6 +116,7 @@ impl TranscriptCorpusCache {
                 .map_or(0, |d| d.as_nanos());
 
             if let Some(hit) = self.entries.get(&path)
+                && hit.settled
                 && hit.file_len == file_len
                 && hit.mtime_ns == mtime_ns
                 && hit.since_ms == window.since_ms
@@ -187,6 +201,8 @@ impl TranscriptCorpusCache {
                                         CachedTranscriptEntry {
                                             file_len: *file_len,
                                             mtime_ns: *mtime_ns,
+                                            settled: scan_ns.abs_diff(*mtime_ns)
+                                                >= RACY_WINDOW.as_nanos(),
                                             since_ms: window.since_ms,
                                             until_ms: window.until_ms,
                                             outcome,
@@ -206,8 +222,12 @@ impl TranscriptCorpusCache {
                 for slot in slots {
                     match slot {
                         ParseSlot::Cached(path, entry) => {
+                            let same = self
+                                .entries
+                                .get(&path)
+                                .is_some_and(|old| old.outcome == entry.outcome);
+                            any_cached_update |= !same;
                             self.entries.insert(path, entry);
-                            any_cached_update = true;
                         }
                         ParseSlot::Skipped(path, sk) => {
                             if self.entries.remove(&path).is_some() {
@@ -282,4 +302,94 @@ impl TranscriptCorpusCache {
 fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
     (raw * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    use super::{DashboardTimeWindow, TranscriptCorpusCache};
+
+    fn planner_line(input_tokens: u64) -> String {
+        format!(
+            "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\
+             \"created_at\":\"2026-12-19T12:00:00Z\",\"input_tokens\":{input_tokens},\
+             \"cache_read_tokens\":0,\"output_tokens\":1}}\n"
+        )
+    }
+
+    fn write_with_mtime(
+        path: &std::path::Path,
+        body: &str,
+        mtime: SystemTime,
+    ) -> std::io::Result<()> {
+        fs::write(path, body)?;
+        File::options().write(true).open(path)?.set_modified(mtime)
+    }
+
+    /// A refresh can read a file while a writer is still filling it, yet see
+    /// the metadata the finished write leaves behind (seen on Windows CI). The
+    /// cache must not trust that read: a later refresh has to parse the file
+    /// again even though its length and mtime have not changed since.
+    #[test]
+    fn recently_modified_file_is_parsed_again_with_unchanged_metadata() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sdir = dir.path().join("sess-a");
+        fs::create_dir_all(&sdir)?;
+        let path = sdir.join("transcript.jsonl");
+        let roots = vec![dir.path().to_path_buf()];
+        let window = DashboardTimeWindow::default();
+        let mtime = SystemTime::now();
+
+        write_with_mtime(&path, &planner_line(100), mtime)?;
+        let mut cache = TranscriptCorpusCache::new();
+        let first = cache.refresh_corpus(&roots, window, None);
+        assert_eq!(first.sessions.len(), 1);
+
+        // Same length, same mtime, different content: what a torn read leaves.
+        write_with_mtime(&path, &planner_line(200), mtime)?;
+        let second = cache.refresh_corpus(&roots, window, None);
+        let expected = TranscriptCorpusCache::new().refresh_corpus(&roots, window, None);
+        assert_eq!(second.progress.files_parsed, 1);
+        assert_eq!(second.sessions, expected.sessions);
+        assert_ne!(second.sessions, first.sessions);
+        assert!(second.changed);
+        Ok(())
+    }
+
+    /// A file whose mtime is well in the past is trusted on length and mtime
+    /// alone, and parsing a file again without a different result is not a change.
+    #[test]
+    fn settled_file_is_cached_and_reparse_without_new_content_is_not_a_change()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sdir = dir.path().join("sess-a");
+        fs::create_dir_all(&sdir)?;
+        let path = sdir.join("transcript.jsonl");
+        let roots = vec![dir.path().to_path_buf()];
+        let window = DashboardTimeWindow::default();
+        let mut cache = TranscriptCorpusCache::new();
+
+        write_with_mtime(&path, &planner_line(100), SystemTime::now())?;
+        let first = cache.refresh_corpus(&roots, window, None);
+        assert!(first.changed);
+        let again = cache.refresh_corpus(&roots, window, None);
+        assert_eq!(again.progress.files_parsed, 1);
+        assert!(!again.changed);
+
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        File::options().write(true).open(&path)?.set_modified(old)?;
+        let settled = cache.refresh_corpus(&roots, window, None);
+        assert_eq!(settled.progress.files_parsed, 1);
+        assert!(!settled.changed);
+        let cached = cache.refresh_corpus(&roots, window, None);
+        assert_eq!(cached.progress.files_parsed, 0);
+        assert_eq!(cached.progress.files_cached, 1);
+        assert!(!cached.changed);
+        assert_eq!(cached.sessions, first.sessions);
+        Ok(())
+    }
 }
