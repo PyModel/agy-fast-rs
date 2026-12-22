@@ -79,11 +79,8 @@ const fn file_identity(_meta: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
-fn is_within_canonical_roots(path: &Path, root_canons: &[PathBuf]) -> bool {
-    if root_canons.is_empty() {
-        return true;
-    }
-    fs::canonicalize(path).is_ok_and(|canon| root_canons.iter().any(|root| canon.starts_with(root)))
+fn matches_expected_canonical(path: &Path, expected_real: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|canon| canon == expected_real)
 }
 
 /// Result returned from an incremental corpus scan/refresh pass.
@@ -112,8 +109,8 @@ struct CachedBrainRoot {
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveredCorpus {
     pub files: Vec<String>,
+    pub expected_real: Vec<PathBuf>,
     pub skipped: Vec<SkippedTranscriptFile>,
-    pub root_canons: Vec<PathBuf>,
     pub walk_ms: f64,
     pub used_cache: bool,
 }
@@ -135,21 +132,16 @@ impl CorpusDiscoveryCache {
         if roots.is_empty() {
             return DiscoveredCorpus {
                 files: Vec::new(),
+                expected_real: Vec::new(),
                 skipped: Vec::new(),
-                root_canons: Vec::new(),
                 walk_ms: duration_ms(walk_start),
                 used_cache: false,
             };
         }
 
-        let root_canons: Vec<PathBuf> = roots
-            .iter()
-            .filter_map(|root| fs::canonicalize(root).ok())
-            .collect();
-
         let mut seen_real_files: HashSet<PathBuf> = HashSet::new();
         let mut seen_skipped: HashSet<(String, Option<String>, String)> = HashSet::new();
-        let mut files: Vec<String> = Vec::new();
+        let mut file_pairs: Vec<(String, PathBuf)> = Vec::new();
         let mut skipped: Vec<SkippedTranscriptFile> = Vec::new();
         let mut used_cache = false;
 
@@ -165,8 +157,8 @@ impl CorpusDiscoveryCache {
             };
             used_cache |= hit;
             for (file, real_path) in root_files {
-                if seen_real_files.insert(real_path) {
-                    files.push(file);
+                if seen_real_files.insert(real_path.clone()) {
+                    file_pairs.push((file, real_path));
                 }
             }
             for sk in root_skipped {
@@ -176,11 +168,12 @@ impl CorpusDiscoveryCache {
             }
         }
 
-        files.sort();
+        file_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let (files, expected_real): (Vec<String>, Vec<PathBuf>) = file_pairs.into_iter().unzip();
         DiscoveredCorpus {
             files,
+            expected_real,
             skipped,
-            root_canons,
             walk_ms: duration_ms(walk_start),
             used_cache,
         }
@@ -325,14 +318,30 @@ fn collect_pending_session_dirs(
                 .map(|c| c.as_os_str().to_os_string())
         })
         .collect();
-    let dir_entries: Vec<(std::ffi::OsString, PathBuf)> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|entry| (entry.file_name(), entry.path()))
-        .collect();
-    let has_system_generated_child = dir_entries
-        .iter()
-        .any(|(name, _)| name == OsStr::new(".system_generated"));
+    let root_canon = fs::canonicalize(root).ok();
+    let mut dir_entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut has_system_generated_child = false;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let os_name = entry.file_name();
+        let path = entry.path();
+        if ft.is_dir() {
+            if os_name == OsStr::new(".system_generated") {
+                has_system_generated_child = true;
+            }
+            dir_entries.push((os_name, path));
+        } else if ft.is_symlink()
+            && os_name == OsStr::new(".system_generated")
+            && let Some(ref rc) = root_canon
+            && fs::canonicalize(&path).is_ok_and(|real| {
+                real.starts_with(rc) && fs::metadata(&real).is_ok_and(|m| m.is_dir())
+            })
+        {
+            has_system_generated_child = true;
+        }
+    }
     let mut pending = Vec::new();
     for (os_name, path) in dir_entries {
         let name = os_name.to_string_lossy();
@@ -424,8 +433,9 @@ impl TranscriptCorpusCache {
         let mut discovery_stale = false;
         let mut rejected_escaped = false;
 
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
             let path = PathBuf::from(file);
+            let expected_real = discovered.expected_real.get(idx);
             let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(err) => {
@@ -443,6 +453,12 @@ impl TranscriptCorpusCache {
                     continue;
                 }
             };
+            // Never pass a non-regular file (such as a FIFO) to blocking `File::open`.
+            if !meta.is_file() {
+                discovery_stale = true;
+                rejected_escaped |= self.entries.remove(&path).is_some();
+                continue;
+            }
             let file_len = meta.len();
             let mtime_ns = meta
                 .modified()
@@ -451,11 +467,11 @@ impl TranscriptCorpusCache {
                 .map_or(0, |d| d.as_nanos());
             let file_id = file_identity(&meta);
 
-            // On non-Unix platforms without `(dev, ino)` identity, verify root containment even
-            // when length and mtime match so a redirected link cannot escape the configured root.
+            // On non-Unix platforms without `(dev, ino)` identity, verify the cached canonical
+            // target even when length and mtime match so a redirected link cannot escape or alias.
             if cfg!(not(unix))
                 && discovered.used_cache
-                && !is_within_canonical_roots(&path, &discovered.root_canons)
+                && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
             {
                 discovery_stale = true;
                 rejected_escaped |= self.entries.remove(&path).is_some();
@@ -473,7 +489,7 @@ impl TranscriptCorpusCache {
                 files_cached += 1;
             } else {
                 if discovered.used_cache
-                    && !is_within_canonical_roots(&path, &discovered.root_canons)
+                    && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
                 {
                     discovery_stale = true;
                     rejected_escaped |= self.entries.remove(&path).is_some();

@@ -723,6 +723,48 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
         "world-writable PATH dir must not be executed: {text_ww}"
     );
 
+    // Group-writable PATH binary (0o775) must also be rejected.
+    let group_write_bin = home.join("group-write-bin");
+    fs::create_dir_all(&group_write_bin)?;
+    fs::write(group_write_bin.join("agy"), "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(
+        group_write_bin.join("agy"),
+        fs::Permissions::from_mode(0o775),
+    )?;
+    let conv_group_write = "c0ffee00-0000-4000-8000-00000000001f";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_group_write,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_group_write = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_group_write)
+        .join(".system_generated")
+        .join("logs");
+    let payload_group_write = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_group_write,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_group_write.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_group_write = agy(&home);
+    cmd_group_write.env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", group_write_bin.display()),
+    );
+    let out_group_write = hook_with(cmd_group_write, payload_group_write.to_string().as_bytes())?;
+    let text_group_write =
+        reminder(&out_group_write)?.ok_or("no reminder for group-writable PATH")?;
+    assert!(
+        text_group_write.contains("--cli search") && !text_group_write.contains("batch_search"),
+        "group-writable agy binary must not be executed: {text_group_write}"
+    );
+
     // Running session ANTIGRAVITY_LS_VERSION=cli-1.6.1 overrides a newer 1.6.2 binary on PATH.
     fs::write(&mock_agy, "#!/bin/sh\necho '1.6.2'\n")?;
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;

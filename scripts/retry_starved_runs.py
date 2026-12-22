@@ -13,6 +13,9 @@ from typing import Any
 from release_github import DEFAULT_API_BASE, GitHubApiError, encode_ref_path, github_request
 
 STARVED_PATTERN = re.compile(r"not acquired by Runner", re.IGNORECASE)
+RUNNER_LOST_PATTERN = re.compile(
+    r"hosted runner lost communication with the server", re.IGNORECASE
+)
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
 
@@ -50,7 +53,13 @@ def decide_starved_rerun(
             return {"rerun": False, "reason": f'job "{name}" is still {status}'}
         job_conclusion = str(job.get("conclusion") or "")
         messages = annotations.get(int(job.get("id") or 0), [])
-        if job_conclusion == "cancelled" and any(STARVED_PATTERN.search(m) for m in messages):
+        is_starved = job_conclusion == "cancelled" and any(
+            STARVED_PATTERN.search(m) for m in messages
+        )
+        is_runner_lost = job_conclusion == "failure" and any(
+            RUNNER_LOST_PATTERN.search(m) for m in messages
+        )
+        if is_starved or is_runner_lost:
             starved.append(name)
             continue
         if job_conclusion in PASSING_CONCLUSIONS or name in aggregates:
@@ -61,7 +70,7 @@ def decide_starved_rerun(
         return {"rerun": False, "reason": "no job failed from runner starvation"}
     return {
         "rerun": True,
-        "reason": f"runner never acquired: {', '.join(starved)}",
+        "reason": f"hosted runner infra failure: {', '.join(starved)}",
         "starved": starved,
     }
 
@@ -178,7 +187,7 @@ def main() -> int:
     jobs = _list_jobs(repo, run, api_base, token)
     annotations: dict[int, list[str]] = {}
     for job in jobs:
-        if job.get("conclusion") != "cancelled":
+        if job.get("conclusion") not in ("cancelled", "failure"):
             continue
         notes = github_request(api_base, token, "GET", f"/repos/{repo}/check-runs/{job['id']}/annotations")
         annotations[int(job["id"])] = [str(n.get("message") or "") for n in (notes or [])]

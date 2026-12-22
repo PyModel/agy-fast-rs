@@ -138,17 +138,47 @@ async fn snapshot_detects_bun_test_runner_over_node_test() -> TestResult {
         "install-only bunfig.toml must preserve subproject cues:\n{snap_mono}"
     );
 
-    // `bunfig.toml` with an explicit `[test]` section detects `test: bun`.
-    let tmp_bunfig = tempfile::tempdir()?;
+    // `bunfig.toml` with an explicit `[test]` (or quoted `["test"]` / `['test']`) detects `test: bun`
+    // only as a fallback when no other runner was configured.
+    for header in ["[test]", "[\"test\"]", "['test']"] {
+        let tmp_bunfig = tempfile::tempdir()?;
+        fs::write(
+            tmp_bunfig.path().join("bunfig.toml"),
+            format!("{header}\npreload = [\"./setup.ts\"]\n"),
+        )?;
+        let snap_bunfig =
+            agy_fast::utils::snapshot::build_workspace_snapshot(tmp_bunfig.path(), 1500).await?;
+        assert!(
+            snap_bunfig.contains("test: bun"),
+            "bunfig.toml with {header} must detect bun:\n{snap_bunfig}"
+        );
+    }
+
+    // Explicit `vitest` with `[test]` in `bunfig.toml` must not duplicate `bun`.
+    let tmp_vitest_bunfig = tempfile::tempdir()?;
     fs::write(
-        tmp_bunfig.path().join("bunfig.toml"),
-        "[test]\npreload = [\"./setup.ts\"]\n",
+        tmp_vitest_bunfig.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"vitest run"}}"#,
     )?;
-    let snap_bunfig =
-        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_bunfig.path(), 1500).await?;
+    fs::write(tmp_vitest_bunfig.path().join("bunfig.toml"), "[test]\n")?;
+    let snap_vb =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_vitest_bunfig.path(), 1500).await?;
     assert!(
-        snap_bunfig.contains("test: bun"),
-        "bunfig.toml with [test] section must detect bun:\n{snap_bunfig}"
+        snap_vb.contains("test: vitest") && !snap_vb.contains("vitest, bun"),
+        "bunfig.toml [test] must be fallback-only:\n{snap_vb}"
+    );
+
+    // Explicit `pytest` after `bun install` must still detect `pytest`.
+    let tmp_pytest = tempfile::tempdir()?;
+    fs::write(
+        tmp_pytest.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"bun install && pytest"}}"#,
+    )?;
+    let snap_py =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_pytest.path(), 1500).await?;
+    assert!(
+        snap_py.contains("test: pytest") && !snap_py.contains("test: bun"),
+        "bun install && pytest must detect pytest:\n{snap_py}"
     );
     Ok(())
 }

@@ -267,18 +267,32 @@ pub(super) fn clean_up_interrupted_install(
 /// Windows does not delete a program that runs, and `uninstall` runs from the directory that it
 /// removes. It does rename one, so the program moves to the temporary directory. The next install
 /// or uninstall deletes it there.
+#[cfg(windows)]
+pub(super) fn park_windows_binary(dir: &Path) -> Option<PathBuf> {
+    let parked = std::env::temp_dir().join(format!(
+        "{PARKED_PREFIX}{}-{}.exe",
+        std::process::id(),
+        super::now_epoch_ms()
+    ));
+    fs::rename(native_binary_path(dir), &parked)
+        .ok()
+        .map(|()| parked)
+}
+
 pub(super) fn delete_plugin_tree(dir: &Path) -> io::Result<()> {
     let result = fs::remove_dir_all(dir);
     #[cfg(windows)]
     if result.is_err() {
-        let parked = std::env::temp_dir().join(format!(
-            "{PARKED_PREFIX}{}-{}.exe",
-            std::process::id(),
-            super::now_epoch_ms()
-        ));
-        if fs::rename(native_binary_path(dir), parked).is_ok() {
-            return fs::remove_dir_all(dir);
+        let _ = park_windows_binary(dir);
+        let mut last = fs::remove_dir_all(dir);
+        for delay_ms in [25u64, 50, 100, 200] {
+            if last.is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            last = fs::remove_dir_all(dir);
         }
+        return last;
     }
     result
 }

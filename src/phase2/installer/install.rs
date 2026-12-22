@@ -44,6 +44,36 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_LOCK_RETRY_MS: &[u64] = &[25, 50, 100, 200, 400, 800];
+
+/// Retries `fs::rename` briefly on Windows transient access/sharing errors (e.g. antivirus scans
+/// or just-exited hook/MCP process handle teardown), while failing promptly when a live process
+/// holds the directory open.
+fn rename_with_lock_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_locked_err(&err) => err,
+            Err(err) => return Err(err),
+        };
+        for &delay_ms in WINDOWS_LOCK_RETRY_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_locked_err(&err) => last_err = err,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
 fn is_locked_err(err: &io::Error) -> bool {
     #[cfg(windows)]
     {
@@ -167,7 +197,33 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             now_epoch_ms(),
             TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::rename(target, &trash)?;
+        let rename_res = rename_with_lock_retry(target, &trash);
+        #[cfg(windows)]
+        let rename_res = match rename_res {
+            Ok(()) => Ok(()),
+            Err(err) if is_locked_err(&err) => {
+                // When self-uninstalling from `<target>/bin/agy-fast-mcp.exe` on Windows, parking
+                // the running executable out of `<target>` releases the directory rename lock.
+                let self_inside = std::env::current_exe().is_ok_and(|exe| {
+                    let exe_c = fs::canonicalize(&exe).unwrap_or(exe);
+                    let tgt_c = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+                    exe_c.starts_with(&tgt_c)
+                });
+                if self_inside && let Some(parked) = recovery::park_windows_binary(target) {
+                    match rename_with_lock_retry(target, &trash) {
+                        Ok(()) => Ok(()),
+                        Err(retry_err) => {
+                            let _ = fs::rename(&parked, native_binary_path(target));
+                            Err(retry_err)
+                        }
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        };
+        rename_res?;
         if let Err(err) = recovery::delete_plugin_tree(&trash)
             && !quiet
         {
@@ -307,7 +363,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
 
     let backup = backup_path_for(req.dst);
     let has_existing = lstat_safe(req.dst).is_some();
-    if has_existing && let Err(err) = fs::rename(req.dst, &backup) {
+    if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {
         if req.in_place_fallback
             && dst_stat
                 .as_ref()
@@ -334,8 +390,8 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
         }
         return Err(map_fs_err("back up existing", req.dst, &err));
     }
-    if let Err(err) = fs::rename(stage.path(), req.dst) {
-        if has_existing && let Err(rb) = fs::rename(&backup, req.dst) {
+    if let Err(err) = rename_with_lock_retry(stage.path(), req.dst) {
+        if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
             return Err(format!(
                 "Failed to install staged directory into {}: {err}; failed to restore backup from {}: {rb}",
                 req.dst.display(),

@@ -15,7 +15,8 @@ pub(super) struct SubprojectEnvCue {
     pub(super) pkg_type: Option<&'static str>,
 }
 
-/// True when `raw` defines a TOML table header for `section` (e.g. `[test]` or `[test.coverage]`).
+/// True when `raw` defines a TOML table header for `section` (e.g. `[test]`, `["test"]`,
+/// `['test']`, or `[test.coverage]`).
 pub(super) fn has_toml_section(raw: &str, section: &str) -> bool {
     raw.trim_start_matches('\u{feff}').lines().any(|line| {
         let trimmed = line.trim_start();
@@ -23,7 +24,18 @@ pub(super) fn has_toml_section(raw: &str, section: &str) -> bool {
             return false;
         };
         let rest = rest.strip_prefix('[').unwrap_or(rest).trim_start();
-        let Some(after) = rest.strip_prefix(section) else {
+        let after = if let Some(quoted) = rest.strip_prefix('"') {
+            quoted
+                .strip_prefix(section)
+                .and_then(|s| s.strip_prefix('"'))
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            quoted
+                .strip_prefix(section)
+                .and_then(|s| s.strip_prefix('\''))
+        } else {
+            rest.strip_prefix(section)
+        };
+        let Some(after) = after else {
             return false;
         };
         let after = after.trim_start();
@@ -211,6 +223,12 @@ pub(super) fn detect_pkg_test_runner(pkg: &Map<String, Value>) -> Option<&'stati
         {
             return Some("node:test");
         }
+        if WORD_PYTEST_RE
+            .as_ref()
+            .is_some_and(|r| r.is_match(test_cmd))
+        {
+            return Some("pytest");
+        }
         if invokes_bun_command(test_cmd) {
             return Some("bun");
         }
@@ -219,12 +237,6 @@ pub(super) fn detect_pkg_test_runner(pkg: &Map<String, Value>) -> Option<&'stati
             .is_some_and(|r| r.is_match(test_cmd))
         {
             return Some("node:test");
-        }
-        if WORD_PYTEST_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(test_cmd))
-        {
-            return Some("pytest");
         }
     }
     let has_dep = |name: &str| -> bool {
@@ -310,8 +322,8 @@ pub(super) fn detect_test_runners_from_files(
     if meta.pyproject_has_pytest {
         add("pytest");
     }
-    if meta.bunfig_has_test {
-        add("bun");
+    if runners.is_empty() && meta.bunfig_has_test {
+        runners.push("bun");
     }
     runners
 }

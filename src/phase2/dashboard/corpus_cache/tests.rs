@@ -370,5 +370,64 @@ fn cached_discovery_rejects_out_of_root_symlink_redirect_even_with_same_len_and_
         "out-of-root symlink target must never be parsed or served: {:?}",
         r2.sessions
     );
+
+    // Cross-root redirect (into a second configured root's excluded scratch dir) and
+    // in-root symlink alias to another session must also invalidate cached discovery.
+    let brain2 = tmp.path().join("host2").join("brain");
+    let scratch2 = brain2.join("scratch");
+    let s2 = brain.join("sess-2");
+    fs::create_dir_all(&scratch2)?;
+    fs::create_dir_all(&s2)?;
+    let tx2 = s2.join("transcript.jsonl");
+    write_at_fixed_mtime(&scratch2.join("hidden.jsonl"), &planner_line(555))?;
+    write_at_fixed_mtime(&tx2, &planner_line(222))?;
+    fs::remove_file(&tx1)?;
+    write_at_fixed_mtime(&tx1, &planner_line(100))?;
+
+    let mut disc2 = super::CorpusDiscoveryCache::default();
+    let mut cache2 = TranscriptCorpusCache::new();
+    let multi_roots = vec![brain.clone(), brain2];
+    let clock_m = fs::metadata(&brain)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(clock, |d| d.as_nanos())
+        + RACY_WINDOW.as_nanos()
+        + 1_000_000_000;
+    let dm1 = disc2.discover(&multi_roots, clock_m);
+    let _ =
+        cache2.refresh_from_discovered(&dm1, DashboardTimeWindow::default(), None, true, &|| {
+            clock_m
+        });
+    fs::remove_file(&tx1)?;
+    std::os::unix::fs::symlink(scratch2.join("hidden.jsonl"), &tx1)?;
+    let dm2 = disc2.discover(&multi_roots, clock_m);
+    assert!(dm2.used_cache);
+    let (rm2, stale_cross) =
+        cache2.refresh_from_discovered(&dm2, DashboardTimeWindow::default(), None, true, &|| {
+            clock_m
+        });
+    assert!(
+        stale_cross,
+        "cross-root redirect must invalidate cached discovery"
+    );
+    assert!(
+        rm2.sessions
+            .iter()
+            .all(|s| s.turns.iter().all(|t| t.input_tokens != 555)),
+        "excluded cross-root target must never be parsed"
+    );
+
+    // Replacing a cached regular file with a directory (non-regular) must be skipped and
+    // flag discovery_stale without attempting to open it.
+    fs::remove_file(&tx1)?;
+    fs::create_dir(&tx1)?;
+    let (_, stale_dir) =
+        cache2.refresh_from_discovered(&dm2, DashboardTimeWindow::default(), None, true, &|| {
+            clock_m
+        });
+    assert!(
+        stale_dir,
+        "non-regular replacement must invalidate cached discovery"
+    );
     Ok(())
 }

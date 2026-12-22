@@ -224,6 +224,7 @@ fn run_agy_program(
     program: &std::ffi::OsStr,
     args: &[&str],
     timeout: Duration,
+    group: bool,
 ) -> Result<CapturedOutput, CaptureError> {
     let mut cmd = Command::new(program);
     // Always target the primary profile; isolated GEMINI_HOME profiles are synced separately.
@@ -233,7 +234,7 @@ fn run_agy_program(
         None,
         timeout,
         &format!("agy {}", args.join(" ")),
-        false,
+        group,
     )
 }
 
@@ -259,12 +260,12 @@ fn unix_local_bin_agy_fallback() -> Option<PathBuf> {
 fn run_agy(args: &[&str], timeout: Duration) -> Result<(bool, String, String), String> {
     // Preserve native OS PATH lookup first so non-executable-by-user candidates (e.g. mode 0610)
     // are skipped by execvp and empty PATH="" stays deterministic across doctor and installer.
-    let cap = match run_agy_program(std::ffi::OsStr::new("agy"), args, timeout) {
+    let cap = match run_agy_program(std::ffi::OsStr::new("agy"), args, timeout, false) {
         Ok(cap) => cap,
         Err(CaptureError::SpawnNotFound(primary_err)) => {
             #[cfg(unix)]
             if let Some(local_bin) = unix_local_bin_agy_fallback() {
-                let cap = run_agy_program(local_bin.as_os_str(), args, timeout)
+                let cap = run_agy_program(local_bin.as_os_str(), args, timeout, false)
                     .map_err(CaptureError::into_message)?;
                 return Ok((
                     cap.status.success(),
@@ -301,7 +302,7 @@ pub(crate) fn probe_agy_cli_version_at(bin: &Path, timeout: Duration) -> Option<
     if timeout.is_zero() {
         return None;
     }
-    let cap = run_agy_program(bin.as_os_str(), &["--version"], timeout).ok()?;
+    let cap = run_agy_program(bin.as_os_str(), &["--version"], timeout, true).ok()?;
     if !cap.status.success() {
         return None;
     }

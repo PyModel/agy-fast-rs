@@ -235,8 +235,10 @@ pub fn evaluate_telemetry_decisions_with_context(
         } else {
             tool_stats.calls
         };
-        // When warm MCP calls exist and stay fast (< 500 ms p95), do not emit a false slow-tool
-        // alert caused solely by cold one-shot `--cli` process invocations.
+        // When warm MCP calls exist and stay fast (< 500 ms p95), intentionally suppress slow-tool
+        // alerts driven by `--cli` latency: v1 telemetry records total CLI `total_us` without a
+        // separate cold-start/index-build field, so CLI-only slowness cannot be separated from
+        // process startup skew without a schema change.
         let cli_only_latency_skew =
             tool_stats.mcp_calls >= 5 && tool_stats.mcp_net_p95_us < 500_000;
         if tool_stats.tool != "run_checks"

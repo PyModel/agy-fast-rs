@@ -73,8 +73,10 @@ fn is_trusted_unix_owner_and_mode(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let euid = rustix::process::geteuid().as_raw();
     let uid = meta.uid();
-    let world_writable = meta.permissions().mode() & 0o002 != 0;
-    !world_writable && (uid == euid || uid == 0)
+    // Reject both group-writable (0o020) and world-writable (0o002) executables/directories so
+    // another local principal cannot tamper with the binary executed by the routing hook.
+    let group_or_world_writable = meta.permissions().mode() & 0o022 != 0;
+    !group_or_world_writable && (uid == euid || uid == 0)
 }
 
 #[cfg(unix)]
@@ -103,6 +105,32 @@ fn trusted_agy_candidate(dir: &Path, cand: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
+fn trusted_windows_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "SystemRoot",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            let p = PathBuf::from(val);
+            if p.is_absolute() {
+                roots.push(std::fs::canonicalize(&p).unwrap_or(p));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let local_bin = PathBuf::from(home).join(".local").join("bin");
+        if local_bin.is_absolute() {
+            roots.push(std::fs::canonicalize(&local_bin).unwrap_or(local_bin));
+        }
+    }
+    roots
+}
+
+#[cfg(not(unix))]
 fn trusted_agy_candidate(dir: &Path, cand: &Path) -> Option<PathBuf> {
     if !dir.is_absolute() {
         return None;
@@ -110,7 +138,12 @@ fn trusted_agy_candidate(dir: &Path, cand: &Path) -> Option<PathBuf> {
     if !std::fs::metadata(cand).is_ok_and(|m| m.is_file()) {
         return None;
     }
-    Some(std::fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf()))
+    let canon = std::fs::canonicalize(cand).ok()?;
+    let trusted_roots = trusted_windows_roots();
+    if !trusted_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    Some(canon)
 }
 
 fn locate_agy_binary() -> Option<PathBuf> {

@@ -116,6 +116,31 @@ class RetryStarvedRunsTests(unittest.TestCase):
         self.assertTrue(decision["rerun"])
         self.assertEqual(decision["starved"], ["Test (macOS)"])
 
+        # Hosted runner disconnect ("lost communication") is also an eligible infra failure
+        jobs_mixed_infra = [
+            {"id": 1, "name": "Install (aarch64-apple-darwin)", "status": "completed", "conclusion": "cancelled"},
+            {"id": 2, "name": "Install (x86_64-apple-darwin)", "status": "completed", "conclusion": "failure"},
+            {"id": 3, "name": "Install Matrix Report", "status": "completed", "conclusion": "failure"},
+        ]
+        annotations_mixed = {
+            1: ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+            2: ["The hosted runner lost communication with the server."],
+            3: ["Process completed with exit code 1."],
+        }
+        decision_mixed = retry.decide_starved_rerun(
+            run=run,
+            jobs=jobs_mixed_infra,
+            annotations=annotations_mixed,
+            aggregate_jobs=["Install Matrix Report"],
+            max_attempts=3,
+            current_head_sha="abc123",
+        )
+        self.assertTrue(decision_mixed["rerun"])
+        self.assertEqual(
+            decision_mixed["starved"],
+            ["Install (aarch64-apple-darwin)", "Install (x86_64-apple-darwin)"],
+        )
+
         # Real failure blocks rerun
         jobs_real_fail = [
             {"id": 1, "name": "Test (Linux)", "status": "completed", "conclusion": "failure"},
