@@ -391,11 +391,6 @@
   }
 
   function hydrateBenchmarks(data) {
-    const navVer = document.getElementById("nav-version");
-    if (navVer && data.project?.version) {
-      navVer.textContent = `v${data.project.version}`;
-    }
-
     // Hero facts strip
     const lat = data.latency;
     const comp = data.contextCompression;
@@ -407,8 +402,15 @@
 
     setText("fact-cold", `${lat.coldStartInitializeAndList.p50Ms} ms`);
     setText("fact-search", `${lat.warmBatchSearch5Queries.p50Ms} ms`);
-    setText("fact-compression", `${comp.quickOutline6RustFiles.reductionRatio}x`);
-    setText("fact-binary", `${env.binaryMb} MB`);
+    setText("fact-compression", `${data.budgets.contextCompression.quickOutline6RustFiles.reductionRatio}x`);
+    const sizes = data.budgets;
+    const measured = `v${data.project.version}, ${data.generatedAtUtc.slice(0, 10)}`;
+    setText("fact-binary", `${sizes.binaryMb} MB`);
+    setText("facts-source", `Speed: ${measured}  |  Token reduction and binary size: v${sizes.measuredOn.version}`);
+    setText("compression-meta", `v${sizes.measuredOn.version} · real repo Rust files`);
+    setText("budgets-meta", `v${sizes.measuredOn.version} vs 24,000 B Antigravity cap`);
+    setText("rules-default-tok", String(sizes.rules.default.estTokens));
+    setText("rules-compact-tok", String(sizes.rules.compact.estTokens));
     setText("latency-samples-meta", `${env.samplesPerLatencyMetric} samples · p50 & p95`);
 
     const envStrip = document.getElementById("env-strip");
@@ -417,7 +419,7 @@
         `Host: ${env.cpu} (${env.os})`,
         `Compiler: ${env.rustc}`,
         `Binary: ${env.binaryMb} MB (${env.profile})`,
-        `Commit: ${data.project.gitSha}`,
+        `Version: v${data.project.version} (${data.project.gitSha})`,
         `Measured: ${data.generatedAtUtc}`,
       ].join("  |  ");
     }
@@ -518,7 +520,7 @@
 
     sliderOps.value = String(activePreset.serialCalls);
     sliderOverhead.value = String(
-      (data.antigravityRoundTripModel.defaultReviewMs || 1300) +
+      (data.antigravityRoundTripModel.defaultReviewMs || 400) +
         (data.antigravityRoundTripModel.defaultModelStepMs || 800)
     );
     sliderOps.addEventListener("input", renderSpeedup);
@@ -543,6 +545,18 @@
       setText(
         "vs-ts-samples-meta",
         `${vs.samples} interleaved samples · ${vs.reference.runtime}`
+      );
+
+      const then = po.rules;
+      const rulesChanged =
+        sizes.rules.default.estTokens !== then.rustDefault.estTokens ||
+        sizes.rules.compact.estTokens !== then.rustCompact.estTokens;
+      setText(
+        "vs-ts-source",
+        `Measured on ${measured}.` +
+          (rulesChanged
+            ? ` In v${sizes.measuredOn.version} the default rules have ${sizes.rules.default.estTokens} tokens instead of ${then.rustDefault.estTokens}, and the compact rules ${sizes.rules.compact.estTokens} instead of ${then.rustCompact.estTokens}.`
+            : "")
       );
 
       const vsEnvStrip = document.getElementById("vs-ts-env-strip");
@@ -881,8 +895,8 @@
     });
 
     // 3. Context & token compression chart
-    const q6 = comp.quickOutline6RustFiles;
-    const s2 = comp.readSlices2Symbols;
+    const q6 = sizes.contextCompression.quickOutline6RustFiles;
+    const s2 = sizes.contextCompression.readSlices2Symbols;
     renderPairedBarChart(
       document.getElementById("chart-compression"),
       [
@@ -985,6 +999,153 @@
     for (const sec of sections) io.observe(sec);
   }
 
+  // Changelog. docs.yml puts CHANGELOG.md next to this page for each deployment.
+  const REPO_URL = "https://github.com/PyModel/agy-fast-rs";
+  const MAINTAINER_CREDIT = / by @elkaix$/;
+
+  function appendInlineMarkdown(host, text) {
+    const token = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g;
+    let end = 0;
+    for (const m of text.matchAll(token)) {
+      host.append(text.slice(end, m.index));
+      end = m.index + m[0].length;
+      const el = document.createElement(m[1] !== undefined ? "strong" : m[2] !== undefined ? "code" : "a");
+      el.textContent = m[1] ?? m[2] ?? m[3];
+      if (m[4]) el.href = m[4];
+      host.append(el);
+    }
+    host.append(text.slice(end));
+  }
+
+  function parseChangelog(markdown) {
+    const releases = [];
+    let group = null;
+    for (const line of markdown.split(/\r?\n/)) {
+      const release = line.match(/^## \[?(\d[^\]\s]*)\]?(?:\((https:\/\/[^)]+)\))? (?:- |\()(\d{4}-\d{2}-\d{2})\)?$/);
+      if (release) {
+        releases.push({ version: release[1], compareUrl: release[2], date: release[3], groups: [] });
+        group = null;
+        continue;
+      }
+      const heading = line.match(/^### (.+)$/);
+      if (heading && releases.length > 0) {
+        group = { title: heading[1], items: new Map() };
+        releases.at(-1).groups.push(group);
+        continue;
+      }
+      const item = line.match(/^[*-] (.+)$/);
+      if (!item || !group) continue;
+      // A pull request and its commit often have the same text. Show it once.
+      const text = item[1].replace(MAINTAINER_CREDIT, "");
+      const key = text.replace(/ \(\[[0-9a-f]{7,}\]\(.*$/, "").replace(/^\*\*[^*]+\*\* /, "");
+      if (!group.items.has(key)) group.items.set(key, text);
+    }
+    return releases;
+  }
+
+  function renderChangelog(host, releases) {
+    host.replaceChildren(
+      ...releases.map((release, index) => {
+        const box = document.createElement("details");
+        box.className = "release";
+        box.open = index === 0;
+        const summary = document.createElement("summary");
+        const version = document.createElement("strong");
+        version.textContent = `v${release.version}`;
+        const date = document.createElement("time");
+        date.dateTime = release.date;
+        date.textContent = release.date;
+        summary.append(version, date);
+        box.append(summary);
+        for (const group of release.groups) {
+          const title = document.createElement("h3");
+          title.textContent = group.title;
+          const list = document.createElement("ul");
+          for (const text of group.items.values()) {
+            const li = document.createElement("li");
+            appendInlineMarkdown(li, text);
+            list.append(li);
+          }
+          box.append(title, list);
+        }
+        // v0.1.0 has no tag, so it has no files and the next release has no comparison.
+        if (release.compareUrl) {
+          const links = document.createElement("p");
+          const commits = releases[index + 1]?.compareUrl ? ` · [All commits](${release.compareUrl})` : "";
+          appendInlineMarkdown(links, `[Files of v${release.version}](${REPO_URL}/releases/tag/v${release.version})${commits}`);
+          box.append(links);
+        }
+        return box;
+      })
+    );
+  }
+
+  // The charts and the changelog load after the browser went to the section in the address, and move it.
+  let readerMoved = false;
+  for (const type of ["wheel", "touchstart", "keydown", "pointerdown"]) {
+    window.addEventListener(type, () => (readerMoved = true), { once: true, passive: true });
+  }
+  // After a reload, the browser restores the reading position itself.
+  const opened = performance.getEntriesByType("navigation")[0]?.type === "navigate";
+  function returnToSection() {
+    if (!opened || readerMoved || window.location.hash.length < 2) return;
+    document.getElementById(window.location.hash.slice(1))?.scrollIntoView({ behavior: "instant" });
+  }
+
+  const changelogHost = document.getElementById("changelog-list");
+  if (changelogHost) {
+    fetch("./CHANGELOG.md")
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+      })
+      .then((markdown) => {
+        const releases = parseChangelog(markdown);
+        if (releases.length === 0) throw new Error("no releases found");
+        renderChangelog(changelogHost, releases);
+      })
+      .catch(() => {
+        changelogHost.replaceChildren();
+        appendInlineMarkdown(changelogHost, `The changelog could not be loaded here. [Read it on GitHub](${REPO_URL}/blob/main/CHANGELOG.md).`);
+      })
+      .finally(returnToSection);
+  }
+
+  // GitHub allows 60 anonymous requests per hour and address, so the count is kept for an hour.
+  // Without a count the button is a plain link.
+  const STARS_KEY = "agy-fast-docs-stars";
+  const STARS_TTL_MS = 3_600_000;
+
+  function showStars(count) {
+    const box = document.getElementById("github-stars");
+    const label = document.getElementById("github-stars-count");
+    if (!box || !label || !Number.isInteger(count)) return;
+    label.textContent = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(count);
+    box.hidden = false;
+    const link = box.closest("a");
+    const text = `PyModel/agy-fast-rs on GitHub, ${count} ${count === 1 ? "star" : "stars"}`;
+    link.setAttribute("aria-label", text);
+    link.setAttribute("title", text);
+  }
+
+  let savedStars = null;
+  try {
+    savedStars = JSON.parse(window.localStorage.getItem(STARS_KEY));
+  } catch {
+    savedStars = null;
+  }
+  showStars(savedStars?.count);
+  if (!(Date.now() - savedStars?.at < STARS_TTL_MS)) {
+    fetch("https://api.github.com/repos/PyModel/agy-fast-rs")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((repo) => {
+        if (!Number.isInteger(repo?.stargazers_count)) return;
+        showStars(repo.stargazers_count);
+        window.localStorage.setItem(STARS_KEY, JSON.stringify({ count: repo.stargazers_count, at: Date.now() }));
+      })
+      .catch(() => {});
+  }
+
   fetch("./data/benchmarks.json")
     .then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -996,5 +1157,6 @@
       if (envStrip) {
         envStrip.textContent = `Could not load data/benchmarks.json (${err.message}). Run ./evals/measure_docs_benchmarks.sh and serve site/ over HTTP.`;
       }
-    });
+    })
+    .finally(returnToSection);
 })();

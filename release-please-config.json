@@ -36,6 +36,10 @@
           "type": "json",
           "path": "plugin.json",
           "jsonpath": "$.version"
+        },
+        {
+          "type": "generic",
+          "path": "site/index.html"
         }
       ]
     }

@@ -11,6 +11,8 @@ __pycache__/
 *.log
 *.node.bak
 evals/reports/
+# docs.yml copies it for each deployment.
+/site/CHANGELOG.md
 rules/*.local.md
 # The guide for coding agents stays local. rules/AGENTS.md is part of the plugin.
 /AGENTS.md

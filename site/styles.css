@@ -233,6 +233,36 @@ a:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.github-link:hover {
+  border-color: var(--border-strong);
+}
+
+.github-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  margin-left: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.github-stars[hidden] {
+  display: none;
+}
+
+.github-stars svg {
+  color: var(--accent);
 }
 
 .github-icon {
@@ -778,6 +808,74 @@ tr:last-child td {
   font-variant-numeric: tabular-nums;
 }
 
+.section-desc + .source-note {
+  margin: 0 0 18px;
+}
+
+/* Changelog */
+.release {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  margin-bottom: 10px;
+  padding: 0 16px;
+}
+
+.release summary {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 0;
+  cursor: pointer;
+}
+
+.release summary::before {
+  content: "+";
+  width: 10px;
+  color: var(--accent);
+  font-family: var(--font-mono);
+}
+
+.release[open] summary::before {
+  content: "−";
+}
+
+.release summary::-webkit-details-marker {
+  display: none;
+}
+
+.release time {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.release h3 {
+  margin: 8px 0 6px;
+  font-size: 14px;
+}
+
+.release ul {
+  margin: 0 0 14px;
+  padding-left: 20px;
+}
+
+.release li {
+  margin-bottom: 5px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.release li a {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.release p {
+  margin: 0 0 14px;
+  font-size: 13px;
+}
+
 .status-pill {
   display: inline-block;
   font-family: var(--font-mono);
@@ -830,6 +928,24 @@ tr:last-child td {
   }
 }
 
+@media (max-width: 940px) {
+  .topbar-nav a:not(.keep-mobile, .keep-tablet) {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar-nav a.keep-tablet {
+    display: none;
+  }
+}
+
+@media (max-width: 400px) {
+  .brand > span {
+    display: none;
+  }
+}
+
 @media (max-width: 560px) {
   .brand-version {
     display: none;
@@ -839,9 +955,6 @@ tr:last-child td {
   }
   .topbar-nav {
     gap: 12px;
-  }
-  .topbar-nav a:not(.keep-mobile) {
-    display: none;
   }
   .controls-grid,
   .calc-summary {
