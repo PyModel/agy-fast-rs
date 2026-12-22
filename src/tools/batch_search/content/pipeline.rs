@@ -125,8 +125,8 @@ impl ScanFiles {
             files,
             order,
             display,
-            // Without a change time no entry can be trusted, so indexing would be wasted work.
-            indexed: cfg!(unix),
+            // Without a change time (or in one-shot CLI mode without disk cache), indexing is wasted work.
+            indexed: content_index::should_index(),
         }
     }
 

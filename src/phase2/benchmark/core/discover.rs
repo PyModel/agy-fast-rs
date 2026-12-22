@@ -17,6 +17,10 @@ const MAX_WALK_DEPTH: usize = 10;
 const PARALLEL_WALK_MIN_DIRS: usize = 64;
 const PARALLEL_WALK_WORKERS: usize = 8;
 
+pub(crate) fn is_brain_child_dir_skipped(name: &str) -> bool {
+    ALWAYS_SKIP_DIRS.contains(&name) || BRAIN_SKIP_DIRS.contains(&name)
+}
+
 fn is_jsonl_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "jsonl")
 }
@@ -186,9 +190,11 @@ impl WalkState {
         for entry in entries {
             let name = entry.name.as_str();
             if entry.is_dir {
-                let skip = ALWAYS_SKIP_DIRS.contains(&name)
-                    || (brain_context && BRAIN_SKIP_DIRS.contains(&name))
-                    || (has_system_generated_child && name != ".system_generated")
+                let skip = if brain_context {
+                    is_brain_child_dir_skipped(name)
+                } else {
+                    ALWAYS_SKIP_DIRS.contains(&name)
+                } || (has_system_generated_child && name != ".system_generated")
                     || (is_system_generated_dir && SYSTEM_GENERATED_SKIP_DIRS.contains(&name));
                 if !skip {
                     subdirs.push(SubDir {
@@ -263,16 +269,26 @@ impl WalkState {
     }
 }
 
-pub fn collect_transcript_files(
+pub(crate) fn collect_transcript_files_with_real_paths(
     inputs: &[String],
     skipped: &mut Vec<SkippedTranscriptFile>,
-) -> Vec<String> {
+) -> Vec<(String, PathBuf)> {
     let mut state = WalkState::default();
     for input in inputs {
         state.walk_input(&resolve_path(input, None));
     }
     skipped.extend(state.skipped.into_iter().map(|(_, entry)| entry));
-    let mut found: Vec<String> = state.found.into_iter().map(|(file, _)| file).collect();
-    found.sort();
+    let mut found = state.found;
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     found
+}
+
+pub fn collect_transcript_files(
+    inputs: &[String],
+    skipped: &mut Vec<SkippedTranscriptFile>,
+) -> Vec<String> {
+    collect_transcript_files_with_real_paths(inputs, skipped)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect()
 }

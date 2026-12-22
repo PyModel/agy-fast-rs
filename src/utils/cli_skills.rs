@@ -21,7 +21,7 @@ use crate::utils::fs_utils::{
     create_strict_dir_0700, read_regular_file_nofollow_bounded, read_regular_file_nofollow_prefix,
     resolve_agy_fast_cache_dir, verify_real_dir_owned,
 };
-use crate::utils::host_compat::{compare_host_semver, parse_host_semver};
+use crate::utils::host_compat::{compare_host_semver, parse_cli_ls_version, parse_host_semver};
 
 /// App data directory of the `agy` CLI below the Gemini root.
 pub(crate) const CLI_APP_DIR: &str = "antigravity-cli";
@@ -69,14 +69,48 @@ fn now_epoch_ms() -> u64 {
 }
 
 #[cfg(unix)]
-fn is_executable_agy_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
-        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+fn is_trusted_unix_owner_and_mode(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let euid = rustix::process::geteuid().as_raw();
+    let uid = meta.uid();
+    let world_writable = meta.permissions().mode() & 0o002 != 0;
+    !world_writable && (uid == euid || uid == 0)
+}
+
+#[cfg(unix)]
+fn trusted_agy_candidate(dir: &Path, cand: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dir_meta = std::fs::metadata(dir).ok()?;
+    if !dir_meta.is_dir() || !is_trusted_unix_owner_and_mode(&dir_meta) {
+        return None;
+    }
+    if rustix::fs::access(cand, rustix::fs::Access::EXEC_OK).is_err() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(cand).ok()?;
+    let canon_meta = std::fs::metadata(&canon).ok()?;
+    if !canon_meta.is_file() || !is_trusted_unix_owner_and_mode(&canon_meta) {
+        return None;
+    }
+    let parent = canon.parent()?;
+    let parent_meta = std::fs::metadata(parent).ok()?;
+    if !parent_meta.is_dir() || !is_trusted_unix_owner_and_mode(&parent_meta) {
+        return None;
+    }
+    Some(canon)
 }
 
 #[cfg(not(unix))]
-fn is_executable_agy_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+fn trusted_agy_candidate(dir: &Path, cand: &Path) -> Option<PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    if !std::fs::metadata(cand).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    Some(std::fs::canonicalize(cand).unwrap_or_else(|_| cand.to_path_buf()))
 }
 
 fn locate_agy_binary() -> Option<PathBuf> {
@@ -88,10 +122,13 @@ fn locate_agy_binary() -> Option<PathBuf> {
             &["agy"]
         };
         for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             for name in names {
                 let cand = dir.join(name);
-                if is_executable_agy_file(&cand) {
-                    return Some(cand);
+                if let Some(canon) = trusted_agy_candidate(&dir, &cand) {
+                    return Some(canon);
                 }
             }
         }
@@ -105,12 +142,36 @@ fn locate_agy_binary() -> Option<PathBuf> {
         if !Path::new(&raw_home).is_absolute() {
             return None;
         }
-        let local_bin = Path::new(&raw_home).join(".local").join("bin").join("agy");
-        if is_executable_agy_file(&local_bin) {
-            return Some(local_bin);
+        let local_dir = Path::new(&raw_home).join(".local").join("bin");
+        let local_bin = local_dir.join("agy");
+        if let Some(canon) = trusted_agy_candidate(&local_dir, &local_bin) {
+            return Some(canon);
         }
     }
     None
+}
+
+fn session_env_agy_version() -> Option<String> {
+    let raw = std::env::var("ANTIGRAVITY_LS_VERSION").ok()?;
+    parse_cli_ls_version(&raw)
+}
+
+#[cfg(windows)]
+fn execution_path_for_probe(canon: &Path) -> PathBuf {
+    // Windows `cmd.exe` (used by `Command::new` for `.cmd`/`.bat` shims) rejects `\\?\` verbatim
+    // drive prefixes produced by `fs::canonicalize`.
+    if let Some(s) = canon.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
+    }
+    canon.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn execution_path_for_probe(canon: &Path) -> PathBuf {
+    canon.to_path_buf()
 }
 
 fn version_cache_path(create: bool) -> Option<PathBuf> {
@@ -156,12 +217,15 @@ fn cached_agy_cli_version(timeout: Duration) -> Option<String> {
         && entry.len == len
         && entry.mtime_ns == mtime_ns
         && entry.cached_at_ms > 0
-        && now_ms.saturating_sub(entry.cached_at_ms) < VERSION_CACHE_TTL_MS
+        && now_ms
+            .checked_sub(entry.cached_at_ms)
+            .is_some_and(|age| age < VERSION_CACHE_TTL_MS)
     {
         return Some(entry.version);
     }
 
-    let version = probe_agy_cli_version_at(&canon, timeout)?;
+    let exec_path = execution_path_for_probe(&canon);
+    let version = probe_agy_cli_version_at(&exec_path, timeout)?;
     if mtime_ns > 0
         && now_ms > 0
         && let Some(cache_file) = version_cache_path(true)
@@ -324,7 +388,11 @@ pub(crate) fn cli_session_may_lack_mcp(transcript: &Path, deadline: Instant) -> 
         return false;
     };
     let skills_budget = deadline.saturating_duration_since(Instant::now());
-    if agy_version_fixes_cli_skills(cached_agy_cli_version(VERSION_PROBE_BUDGET).as_deref()) {
+    // Prefer the running session's reported version when present so a newer `agy` on PATH
+    // cannot suppress guidance for a still-running older session, and avoid spawning `agy`.
+    let version =
+        session_env_agy_version().or_else(|| cached_agy_cli_version(VERSION_PROBE_BUDGET));
+    if agy_version_fixes_cli_skills(version.as_deref()) {
         return false;
     }
     // Give the skills scan its full requested budget even if a cold `agy --version` probe was slow.
@@ -382,5 +450,18 @@ mod tests {
         assert!(agy_version_fixes_cli_skills(Some("v1.6.2")));
         assert!(agy_version_fixes_cli_skills(Some("1.7.0")));
         assert!(agy_version_fixes_cli_skills(Some("2.0.0")));
+
+        // Surface filtering and prerelease preservation for ANTIGRAVITY_LS_VERSION.
+        assert_eq!(
+            parse_cli_ls_version("cli-1.6.2-alpha.1").as_deref(),
+            Some("1.6.2-alpha.1")
+        );
+        assert!(!agy_version_fixes_cli_skills(
+            parse_cli_ls_version("cli-1.6.2-alpha.1").as_deref()
+        ));
+        assert_eq!(parse_cli_ls_version("desktop-1.23.0"), None);
+        assert_eq!(parse_cli_ls_version("ide-1.23.0"), None);
+        assert_eq!(parse_cli_ls_version("acp-1.23.0"), None);
+        assert_eq!(parse_cli_ls_version("cli-1.6.2").as_deref(), Some("1.6.2"));
     }
 }

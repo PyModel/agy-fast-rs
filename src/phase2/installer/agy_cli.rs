@@ -307,7 +307,7 @@ pub(crate) fn probe_agy_cli_version_at(bin: &Path, timeout: Duration) -> Option<
     }
     let out = String::from_utf8_lossy(&cap.stdout);
     let err = String::from_utf8_lossy(&cap.stderr);
-    extract_semver_from_label(&format!("{out}\n{err}"))
+    crate::utils::host_compat::extract_host_semver(&format!("{out}\n{err}"))
 }
 
 pub fn install_plugin_via_agy(stage_dir: &Path) -> Result<(), String> {

@@ -40,6 +40,7 @@ fn agy(home: &Path) -> Command {
         "AGY_FAST_TELEMETRY_DIR",
         "AGY_FAST_ROUTING_REMINDERS",
         "AGY_FAST_INVOKED_AS",
+        "ANTIGRAVITY_LS_VERSION",
     ] {
         cmd.env_remove(key);
     }
@@ -650,6 +651,111 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
     assert!(
         text_161.contains("--cli search") && !text_161.contains("batch_search"),
         "agy 1.6.1 must fall back to CLI-only reminder: {text_161}"
+    );
+
+    // Relative PATH entries (e.g. `.`) and world-writable PATH dirs must never be executed.
+    let rel_agy = home.join("agy");
+    fs::write(&rel_agy, "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(&rel_agy, fs::Permissions::from_mode(0o755))?;
+    let conv_rel = "c0ffee00-0000-4000-8000-00000000001c";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_rel,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_rel = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_rel)
+        .join(".system_generated")
+        .join("logs");
+    let payload_rel = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_rel,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_rel.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_rel = agy(&home);
+    cmd_rel.env("PATH", ".:/usr/bin:/bin");
+    let out_rel = hook_with(cmd_rel, payload_rel.to_string().as_bytes())?;
+    let text_rel = reminder(&out_rel)?.ok_or("no reminder for relative PATH")?;
+    assert!(
+        text_rel.contains("--cli search") && !text_rel.contains("batch_search"),
+        "relative PATH ./agy must not be executed: {text_rel}"
+    );
+
+    // World-writable PATH directory must be rejected.
+    let ww_bin = home.join("ww-bin");
+    fs::create_dir_all(&ww_bin)?;
+    fs::write(ww_bin.join("agy"), "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(ww_bin.join("agy"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o777))?;
+    let conv_ww = "c0ffee00-0000-4000-8000-00000000001d";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_ww,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_ww = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_ww)
+        .join(".system_generated")
+        .join("logs");
+    let payload_ww = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_ww,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_ww.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_ww = agy(&home);
+    cmd_ww.env("PATH", format!("{}:/usr/bin:/bin", ww_bin.display()));
+    let out_ww = hook_with(cmd_ww, payload_ww.to_string().as_bytes())?;
+    let text_ww = reminder(&out_ww)?.ok_or("no reminder for world-writable PATH")?;
+    assert!(
+        text_ww.contains("--cli search") && !text_ww.contains("batch_search"),
+        "world-writable PATH dir must not be executed: {text_ww}"
+    );
+
+    // Running session ANTIGRAVITY_LS_VERSION=cli-1.6.1 overrides a newer 1.6.2 binary on PATH.
+    fs::write(&mock_agy, "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let conv_env = "c0ffee00-0000-4000-8000-00000000001e";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_env,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_env = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_env)
+        .join(".system_generated")
+        .join("logs");
+    let payload_env = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_env,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_env.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_env = agy(&home);
+    cmd_env
+        .env("PATH", &path_env)
+        .env("ANTIGRAVITY_LS_VERSION", "cli-1.6.1");
+    let out_env = hook_with(cmd_env, payload_env.to_string().as_bytes())?;
+    let text_env = reminder(&out_env)?.ok_or("no reminder for env version override")?;
+    assert!(
+        text_env.contains("--cli search") && !text_env.contains("batch_search"),
+        "ANTIGRAVITY_LS_VERSION=cli-1.6.1 must override newer agy on PATH: {text_env}"
     );
     Ok(())
 }

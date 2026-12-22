@@ -1,14 +1,16 @@
+use super::env_detect::{
+    SubprojectEnvCue, detect_package_managers, detect_pkg_test_runner,
+    detect_test_runners_from_files, format_env_anchor, has_toml_section,
+};
 use super::{
     DirEntryInfo, GO_MOD_RE, GitignoreRule, HashMap, HashSet, IndexSet, MAKEFILE_TARGET_RE,
-    MANIFEST_SKIP_SUBDIRS_LOWER, MAX_ENV_ANCHOR_CHARS, MAX_WORKSPACE_ANCHOR_BYTES, Map,
-    PKG_SCOPE_RE, POM_ARTIFACT_RE, POM_PARENT_RE, PYPROJECT_PYTEST_DEP_RE, PYPROJECT_PYTEST_EQ_RE,
-    Path, RaceOutcome, SCRIPT_PRIORITY, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES,
-    SNAPSHOT_MANIFEST_MAX_BYTES, SubdirCache, Value, WORD_BUN_RE, WORD_JEST_RE, WORD_MOCHA_RE,
-    WORD_NODE_TEST_EXPLICIT_RE, WORD_PYTEST_RE, WORD_SCRIPTS_TEST_RE, WORD_VITEST_RE,
-    is_gitignored, is_regular_workspace_file, is_strictly_inside_dir, join_with_count,
-    parse_gitignore_rules, parse_pnpm_workspace_packages, parse_snapshot_jsonc, race_with_deadline,
-    read_bounded_text_file, resolve_path, sanitize_workspace_pattern, should_skip_snapshot_entry,
-    slice_safe_chars, utf16_len,
+    MANIFEST_SKIP_SUBDIRS_LOWER, MAX_WORKSPACE_ANCHOR_BYTES, PKG_SCOPE_RE, POM_ARTIFACT_RE,
+    POM_PARENT_RE, PYPROJECT_PYTEST_DEP_RE, PYPROJECT_PYTEST_EQ_RE, Path, RaceOutcome,
+    SCRIPT_PRIORITY, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES, SNAPSHOT_MANIFEST_MAX_BYTES,
+    SubdirCache, Value, is_gitignored, is_regular_workspace_file, is_strictly_inside_dir,
+    join_with_count, parse_gitignore_rules, parse_pnpm_workspace_packages, parse_snapshot_jsonc,
+    race_with_deadline, read_bounded_text_file, resolve_path, sanitize_workspace_pattern,
+    should_skip_snapshot_entry,
 };
 
 // --- Manifest, Env, Workspaces & Paths ---
@@ -18,12 +20,13 @@ const MAX_MAKEFILE_TARGETS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct RootManifestMeta {
-    pkg_type: Option<&'static str>,
-    pkg_test_runner: Option<&'static str>,
+    pub(super) pkg_type: Option<&'static str>,
+    pub(super) pkg_test_runner: Option<&'static str>,
     pkg_workspaces: Vec<String>,
     ts_path_keys: Vec<String>,
     ts_path_total: usize,
-    pyproject_has_pytest: bool,
+    pub(super) pyproject_has_pytest: bool,
+    pub(super) bunfig_has_test: bool,
 }
 
 /// One manifest line of the `Project:` section. `names` are its scripts or targets, best first.
@@ -91,224 +94,6 @@ fn prioritize_scripts(mut names: Vec<String>) -> Vec<String> {
             .unwrap_or(SCRIPT_PRIORITY.len())
     });
     names
-}
-
-struct SubprojectEnvCue {
-    name: String,
-    managers: Vec<&'static str>,
-    test_runners: Vec<&'static str>,
-    pkg_type: Option<&'static str>,
-}
-
-fn detect_pkg_test_runner(pkg: &Map<String, Value>) -> Option<&'static str> {
-    if let Some(test_cmd) = pkg
-        .get("scripts")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("test"))
-        .and_then(Value::as_str)
-    {
-        if WORD_VITEST_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(test_cmd))
-        {
-            return Some("vitest");
-        }
-        if WORD_JEST_RE.as_ref().is_some_and(|r| r.is_match(test_cmd)) {
-            return Some("jest");
-        }
-        if WORD_MOCHA_RE.as_ref().is_some_and(|r| r.is_match(test_cmd)) {
-            return Some("mocha");
-        }
-        if WORD_NODE_TEST_EXPLICIT_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(test_cmd))
-        {
-            return Some("node:test");
-        }
-        if WORD_BUN_RE.as_ref().is_some_and(|r| r.is_match(test_cmd)) {
-            return Some("bun");
-        }
-        if WORD_SCRIPTS_TEST_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(test_cmd))
-        {
-            return Some("node:test");
-        }
-        if WORD_PYTEST_RE
-            .as_ref()
-            .is_some_and(|r| r.is_match(test_cmd))
-        {
-            return Some("pytest");
-        }
-    }
-    let has_dep = |name: &str| -> bool {
-        ["devDependencies", "dependencies"].iter().any(|bag| {
-            pkg.get(*bag)
-                .and_then(Value::as_object)
-                .is_some_and(|obj| obj.contains_key(name))
-        })
-    };
-    if has_dep("vitest") {
-        Some("vitest")
-    } else if has_dep("jest") {
-        Some("jest")
-    } else if has_dep("mocha") {
-        Some("mocha")
-    } else {
-        None
-    }
-}
-
-fn detect_package_managers(known_files: Option<&HashSet<String>>) -> Vec<&'static str> {
-    let Some(files) = known_files else {
-        return Vec::new();
-    };
-    let mut managers = Vec::new();
-    if files.contains("pnpm-lock.yaml") {
-        managers.push("pnpm");
-    } else if files.contains("bun.lockb") || files.contains("bun.lock") {
-        managers.push("bun");
-    } else if files.contains("yarn.lock") {
-        managers.push("yarn");
-    } else if files.contains("package-lock.json") {
-        managers.push("npm");
-    }
-    if files.contains("uv.lock") {
-        managers.push("uv");
-    } else if files.contains("poetry.lock") {
-        managers.push("poetry");
-    }
-    managers
-}
-
-fn detect_test_runners_from_files(
-    known_files: Option<&HashSet<String>>,
-    meta: &RootManifestMeta,
-) -> Vec<&'static str> {
-    let mut runners: Vec<&'static str> = Vec::new();
-    let mut add = |r: &'static str| {
-        if !runners.contains(&r) {
-            runners.push(r);
-        }
-    };
-    if let Some(r) = meta.pkg_test_runner {
-        add(r);
-    }
-    if let Some(files) = known_files {
-        if [
-            "vitest.config.ts",
-            "vitest.config.mts",
-            "vitest.config.js",
-            "vitest.config.mjs",
-        ]
-        .iter()
-        .any(|f| files.contains(*f))
-        {
-            add("vitest");
-        }
-        if [
-            "jest.config.ts",
-            "jest.config.js",
-            "jest.config.mjs",
-            "jest.config.cjs",
-        ]
-        .iter()
-        .any(|f| files.contains(*f))
-        {
-            add("jest");
-        }
-        if files.contains("pytest.ini") {
-            add("pytest");
-        }
-    }
-    if meta.pyproject_has_pytest {
-        add("pytest");
-    }
-    if runners.is_empty() && known_files.is_some_and(|files| files.contains("bunfig.toml")) {
-        runners.push("bun");
-    }
-    runners
-}
-
-fn format_env_anchor(
-    root_known_files: Option<&HashSet<String>>,
-    root_meta: &RootManifestMeta,
-    sub_cues: &[SubprojectEnvCue],
-) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    let managers = detect_package_managers(root_known_files);
-    if !managers.is_empty() {
-        parts.push(managers.join(", "));
-    }
-    if let Some(pt) = root_meta.pkg_type {
-        parts.push(pt.to_owned());
-    }
-    let test_runners = detect_test_runners_from_files(root_known_files, root_meta);
-    if !test_runners.is_empty() {
-        parts.push(format!("test: {}", test_runners.join(", ")));
-    }
-
-    let mut sub_parts: Vec<String> = Vec::new();
-    if managers.is_empty() || test_runners.is_empty() {
-        for cue in sub_cues {
-            let mut tokens: Vec<&str> = Vec::new();
-            for &m in &cue.managers {
-                if !tokens.contains(&m) {
-                    tokens.push(m);
-                }
-            }
-            for &t in &cue.test_runners {
-                if !tokens.contains(&t) {
-                    tokens.push(t);
-                }
-            }
-            if tokens.is_empty()
-                && let Some(pt) = cue.pkg_type
-            {
-                tokens.push(pt);
-            }
-            if !tokens.is_empty() {
-                let shown: Vec<&str> = tokens.into_iter().take(2).collect();
-                sub_parts.push(format!("{}({})", cue.name, shown.join(", ")));
-            }
-            if sub_parts.len() >= 3 {
-                break;
-            }
-        }
-    }
-
-    if parts.is_empty() && sub_parts.is_empty() {
-        return None;
-    }
-
-    let mut line = "Env: ".to_owned();
-    let mut count = 0usize;
-    let mut try_append = |seg: &str| -> bool {
-        let candidate = if count == 0 {
-            format!("{line}{seg}")
-        } else {
-            format!("{line} | {seg}")
-        };
-        if utf16_len(&candidate) <= MAX_ENV_ANCHOR_CHARS {
-            line = candidate;
-            count += 1;
-            true
-        } else {
-            false
-        }
-    };
-
-    for p in &parts {
-        let _ = try_append(p);
-    }
-    for sp in &sub_parts {
-        let _ = try_append(sp);
-    }
-    if count > 0 {
-        Some(slice_safe_chars(&line, MAX_ENV_ANCHOR_CHARS).to_owned())
-    } else {
-        None
-    }
 }
 
 fn has_pyproject_tool(raw: &str, tool: &str) -> bool {
@@ -505,6 +290,18 @@ pub(super) async fn detect_manifests_in_dir(
             hints.push(format!("{prefix}{name} (gradle)").into());
             break;
         }
+    }
+
+    if has_file("bunfig.toml")
+        && let Some(raw) = read_bounded_text_file(
+            workspace_canon,
+            &dir_path.join("bunfig.toml"),
+            deadline,
+            SNAPSHOT_CONFIG_MAX_BYTES,
+        )
+        .await
+    {
+        meta.bunfig_has_test = has_toml_section(&raw, "test");
     }
 
     if has_file("pyproject.toml")

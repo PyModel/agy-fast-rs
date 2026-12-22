@@ -5,12 +5,38 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile, WorkspaceTrigramIndex};
 
 static INDEX: LazyLock<RwLock<WorkspaceTrigramIndex>> = LazyLock::new(RwLock::default);
 static TEXTS: LazyLock<RwLock<TextCache>> = LazyLock::new(RwLock::default);
+static ONESHOT_CLI: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard restoring the previous one-shot CLI flag on drop.
+pub(crate) struct OneshotCliGuard {
+    prev: bool,
+}
+
+impl Drop for OneshotCliGuard {
+    fn drop(&mut self) {
+        ONESHOT_CLI.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+/// Marks the process as a one-shot `--cli` invocation so cold searches skip building an in-memory
+/// trigram index that would be discarded on exit unless the disk index cache is enabled.
+#[must_use]
+pub(crate) fn enter_oneshot_cli() -> OneshotCliGuard {
+    let prev = ONESHOT_CLI.swap(true, Ordering::Relaxed);
+    OneshotCliGuard { prev }
+}
+
+/// Whether content searches should build and consult the trigram index.
+pub(crate) fn should_index() -> bool {
+    cfg!(unix) && (!ONESHOT_CLI.load(Ordering::Relaxed) || is_persistent())
+}
 
 /// The bytes of files that searches keep opening, up to a fixed total.
 #[derive(Default)]
@@ -160,6 +186,11 @@ pub(crate) fn save(root: &Path) {
 #[cfg(unix)]
 fn is_persistent() -> bool {
     crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE")
+}
+
+#[cfg(not(unix))]
+const fn is_persistent() -> bool {
+    false
 }
 
 #[cfg(not(unix))]

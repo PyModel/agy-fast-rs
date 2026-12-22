@@ -17,6 +17,14 @@ pub struct TelemetryDecisionContext<'a> {
 }
 
 impl TelemetryDecisionContext<'_> {
+    /// True when the only safe configuration mitigation for collapsed `call_mcp_tool` arguments
+    /// is already active (`editsFormat=string` when eager loading is unavailable or already off).
+    #[must_use]
+    pub(crate) fn corrupted_args_already_mitigated(&self) -> bool {
+        self.edits_format == Some("string")
+            && (self.tool_loading != Some("lazy") || self.acp_eager_risk == Some(true))
+    }
+
     /// The one config change that addresses collapsed `call_mcp_tool` arguments on this
     /// host, as `(command, rationale)`.
     #[must_use]
@@ -78,9 +86,14 @@ pub fn evaluate_telemetry_decisions_with_context(
         .unwrap_or(0);
     if corrupted_count >= 2 {
         let (command, rationale) = ctx.corrupted_args_fix();
+        let severity = if ctx.corrupted_args_already_mitigated() {
+            "info"
+        } else {
+            "warn"
+        };
         recs.push(TuningRecommendation {
             id: "telemetry-corrupted-host-args".to_owned(),
-            severity: "warn".to_owned(),
+            severity: severity.to_owned(),
             evidence: format!(
                 "Telemetry recorded {corrupted_count} nested-argument corruption errors from the MCP host."
             ),
@@ -208,14 +221,29 @@ pub fn evaluate_telemetry_decisions_with_context(
     }
 
     for tool_stats in &summary.by_tool {
-        // Exclude inline `verify` execution time so slow user build/test suites inside
-        // `apply_edits(verify=...)` do not trigger false slow-tool alerts.
-        let eval_p95_us = if tool_stats.verify_us_total > 0 || tool_stats.net_p95_us > 0 {
+        // Exclude inline `verify` execution time (including pre-v0.8.0 inline-verify records) so
+        // slow user build/test suites inside `apply_edits(verify=...)` do not trigger false alerts.
+        let eval_p95_us = if tool_stats.has_alert_latency_stats {
+            tool_stats.alert_net_p95_us
+        } else if tool_stats.verify_us_total > 0 || tool_stats.net_p95_us > 0 {
             tool_stats.net_p95_us
         } else {
             tool_stats.p95_us
         };
-        if tool_stats.tool != "run_checks" && tool_stats.calls >= 5 && eval_p95_us >= 500_000 {
+        let eval_calls = if tool_stats.has_alert_latency_stats {
+            tool_stats.alert_calls
+        } else {
+            tool_stats.calls
+        };
+        // When warm MCP calls exist and stay fast (< 500 ms p95), do not emit a false slow-tool
+        // alert caused solely by cold one-shot `--cli` process invocations.
+        let cli_only_latency_skew =
+            tool_stats.mcp_calls >= 5 && tool_stats.mcp_net_p95_us < 500_000;
+        if tool_stats.tool != "run_checks"
+            && eval_calls >= 5
+            && !cli_only_latency_skew
+            && eval_p95_us >= 500_000
+        {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "display-only p95 microsecond to millisecond conversion"
@@ -235,8 +263,8 @@ pub fn evaluate_telemetry_decisions_with_context(
                 id: format!("telemetry-slow-{}", tool_stats.tool),
                 severity: "info".to_owned(),
                 evidence: format!(
-                    "{} {latency_label} reached {p95_ms:.1} ms across {} calls.",
-                    tool_stats.tool, tool_stats.calls
+                    "{} {latency_label} reached {p95_ms:.1} ms across {eval_calls} calls.",
+                    tool_stats.tool
                 ),
                 command: format!("agy-fast telemetry slow --tool {}", tool_stats.tool),
                 rationale: rationale.to_owned(),

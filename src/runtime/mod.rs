@@ -117,6 +117,8 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             let first_cli = cli_args.first().map_or("", String::as_str);
             let is_meta = first_cli.is_empty()
                 || matches!(first_cli, "-h" | "--help" | "help" | "-V" | "--version");
+            let _oneshot_cli_guard =
+                crate::utils::workspace_cache::content_index::enter_oneshot_cli();
             let telemetry_paths = (!is_meta && crate::utils::telemetry::is_telemetry_enabled(None))
                 .then(|| crate::utils::telemetry::resolve_telemetry_paths(None))
                 .flatten();
