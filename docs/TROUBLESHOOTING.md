@@ -101,3 +101,16 @@ agy-fast uninstall
 - **Symptom:** `agy-fast doctor` finds all tools, and `/mcp` lists `agy-fast_fast`. In a session, the model has no `call_mcp_tool`, or a call fails with `tool batch_search is not enabled for server agy-fast_fast`. This applies to every MCP server. `agy-fast doctor` prints `CLI skills  : WARNING`.
 - **Cause:** `~/.gemini/antigravity-cli/skills` holds skills with too much description text. `agy` 1.6.1 then does not declare `call_mcp_tool`. In tests, 45.6 KB of descriptions kept the tools and 51.8 KB removed them; the number of skills did not matter. Skill managers often link the same skills into `~/.gemini/antigravity-cli/skills` and `~/.gemini/config/skills`.
 - **Fix:** Keep the skills in `~/.gemini/config/skills`, which does not have this effect, and reduce `~/.gemini/antigravity-cli/skills`. Running sessions can still read skill files through the old path, so change it when they are done. If a skill manager fills the directory, remove it from that tool's targets. Then start a new session.
+
+## 14. `doctor` Reports a Damaged, Unreachable or Disabled Plugin
+
+- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that Antigravity has the plugin disabled.
+- **Cause:** Antigravity cannot load the plugin in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`.
+- **Fix:** Run the command in the message: `agy-fast install --force` restores the files, also when `plugin.json` is lost or damaged, and `agy plugin enable agy-fast` enables the plugin. If `plugin.json` names another plugin, `install` does not replace the directory. Move the directory away first, as the message says. Then start a new session.
+- **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
+
+## 15. macOS Says That `agy-fast-mcp` Was "Not Opened"
+
+- **Symptom:** A dialog says that Apple could not verify `agy-fast-mcp`, or the command ends with `Killed: 9`.
+- **Cause:** A browser downloaded the release archive and Finder unpacked it, so macOS put the binary in quarantine. The release binaries are not notarized by Apple.
+- **Fix:** Click **Done**, delete the unpacked copy, and use the one-line installer or Homebrew. They verify the SHA-256 checksum and do not cause quarantine. For an offline install, give the downloaded archive to the installer: `./scripts/install.sh --archive <tar.gz> --checksum <sha256 file>`.

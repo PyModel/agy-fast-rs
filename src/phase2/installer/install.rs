@@ -14,7 +14,8 @@ pub use super::update_cmd::run_update;
 use super::{
     InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_executable_file,
     is_strict_ancestor_path, lstat_safe, mcp_config, native_binary_path, now_epoch_ms, path_exists,
-    resolve_source_repo_root, rules, shims, to_compare_path, tool_profile_tools_or_default,
+    recovery, resolve_source_repo_root, rules, shims, to_compare_path,
+    tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
 
@@ -90,6 +91,23 @@ fn backup_path_for(dst: &Path) -> PathBuf {
     ))
 }
 
+/// A copy of the repository can hold work that exists nowhere else, so only the user removes it.
+fn source_copy_error(verb: &str, target: &Path) -> String {
+    // `agy` knows the global plugin only, so its command must not appear for another directory.
+    let is_global = to_compare_path(target) == to_compare_path(&config::get_global_plugin_dir());
+    let way_out = if is_global {
+        format!(
+            "If you changed files there, move it away. If not, run 'agy plugin uninstall {PLUGIN_NAME}'."
+        )
+    } else {
+        "Move it away.".to_owned()
+    };
+    format!(
+        "Refusing to {verb} {}: it is a copy of the source repository, not an installed bundle. {way_out} Then run the command again.",
+        target.display()
+    )
+}
+
 pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     let Some(st) = lstat_safe(target) else {
         return Ok(());
@@ -99,7 +117,7 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     }
     if !st.is_dir() {
         return Err(format!(
-            "Refusing to delete {}: target exists and is not an {PLUGIN_NAME} directory or symlink.",
+            "Refusing to delete {}: target exists and is not an {PLUGIN_NAME} directory or symlink. Move it away, then run the command again.",
             target.display()
         ));
     }
@@ -110,11 +128,14 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
+    if path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src")) {
+        return Err(source_copy_error("replace or delete", target));
+    }
     let name = config::read_json_safe(&target.join("plugin.json"))
         .and_then(|m| m.get("name")?.as_str().map(str::to_string));
-    if name.as_deref() != Some(PLUGIN_NAME) {
+    if name.as_deref() != Some(PLUGIN_NAME) && !recovery::is_damaged_bundle(target) {
         return Err(format!(
-            "Refusing to delete non-empty directory {}: missing plugin.json with name \"{PLUGIN_NAME}\".",
+            "Refusing to delete non-empty directory {}: missing plugin.json with name \"{PLUGIN_NAME}\". Move the directory away, then run the command again.",
             target.display()
         ));
     }
@@ -147,7 +168,7 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::rename(target, &trash)?;
-        if let Err(err) = fs::remove_dir_all(&trash)
+        if let Err(err) = recovery::delete_plugin_tree(&trash)
             && !quiet
         {
             eprintln!(
@@ -209,12 +230,13 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
     let dst_stat = lstat_safe(req.dst);
+    let base = req.dst.file_name().unwrap_or_else(|| PLUGIN_NAME.as_ref());
     let stage = tempfile::Builder::new()
-        .prefix(".agy-fast-stage-")
+        .prefix(&format!(".{}.agy-stage-", base.to_string_lossy()))
         .tempdir_in(parent)
         .map_err(|e| {
             format!(
-                "Failed to create staging directory in {}: {e}",
+                "Failed to create staging directory in {}: {e}. Make that directory writable and free some disk space, then run the command again.",
                 parent.display()
             )
         })?;
@@ -318,7 +340,12 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
     Ok((restored, false, false, agy_fallback))
 }
 
-fn sync_isolated(
+/// Makes the plugin of an isolated profile equal to the one at `primary`.
+///
+/// `held` is the lock of `primary`. An install with the profile as its `--target` does not take
+/// that one, so this function also takes the lock of the profile.
+pub(super) fn sync_isolated(
+    held: Option<&recovery::PluginLock>,
     source: &bundle::PluginSource,
     primary: &Path,
     prefs: &config::ResolvedInstallPrefs,
@@ -329,6 +356,21 @@ fn sync_isolated(
     if to_compare_path(dir) == to_compare_path(primary) {
         return Ok(());
     }
+    recovery::with_plugin_lock(held, dir, quiet, |lock| {
+        if let Some(lock) = lock {
+            recovery::clean_up_interrupted_install(lock, dir, quiet)?;
+        }
+        replace_isolated(source, primary, prefs, quiet, dir)
+    })
+}
+
+fn replace_isolated(
+    source: &bundle::PluginSource,
+    primary: &Path,
+    prefs: &config::ResolvedInstallPrefs,
+    quiet: bool,
+    dir: &Path,
+) -> Result<(), String> {
     if let Some(p) = dir.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create dir {}: {e}", p.display()))?;
     }
@@ -362,16 +404,6 @@ fn sync_isolated(
     Ok(())
 }
 
-pub(crate) fn sync_isolated_profile_public(
-    source: &bundle::PluginSource,
-    primary: &Path,
-    prefs: &config::ResolvedInstallPrefs,
-    quiet: bool,
-    iso: &agy_cli::IsolatedProfile,
-) -> Result<(), String> {
-    sync_isolated(source, primary, prefs, quiet, iso)
-}
-
 pub(crate) fn post_action_doctor_options(
     dst: &Path,
     opts: &InstallerOptions,
@@ -389,6 +421,7 @@ pub(crate) fn post_action_doctor_options(
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| dst.to_path_buf())),
         project_dir: ws,
+        is_custom_target: opts.is_custom_target,
         trusted_target_sha256: doctor::compute_regular_file_sha256_hex(&bin),
         trusted_target_bin: Some(bin),
         bin_shim_dir: opts.bin_shim_dir.clone(),
@@ -396,6 +429,20 @@ pub(crate) fn post_action_doctor_options(
         skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
         ..doctor::DoctorOptions::default()
     }
+}
+
+/// The command that adds the missing PATH commands. It names the installed program, because
+/// `agy-fast` itself is one of them.
+fn shim_repair_command(dst: &Path, opts: &InstallerOptions, scope: &str) -> String {
+    let call = if cfg!(windows) { "& " } else { "" };
+    let program = doctor::quoted_path(&native_binary_path(dst));
+    let shims = if opts.bin_shim_dir.is_empty() {
+        " --bin-shim".to_owned()
+    } else {
+        let dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+        format!(" --bin-shim-dir {}", doctor::quoted_path(&dir))
+    };
+    format!("{call}{program} install{scope}{shims}")
 }
 
 fn guard_not_ancestor(target: &Path, repo: &Path, verb: &str) -> Result<bool, String> {
@@ -426,10 +473,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         && guard_not_ancestor(&dst, &repo_real, "install into")?
         && !matches!(source, bundle::PluginSource::Directory(_))
     {
-        return Err(format!(
-            "Refusing to overwrite active source repository {} from embedded bundle.",
-            dst.display()
-        ));
+        return Err(source_copy_error("overwrite", &dst));
     }
     if let bundle::PluginSource::Directory(ref src) = source {
         same_dir = guard_not_ancestor(&dst, src, "install into")?;
@@ -460,6 +504,9 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let is_global = !opts.is_project && !opts.is_custom_target;
     let agy_probe = agy_cli::probe_agy_cli();
+    let lock = recovery::lock_plugin(&dst, opts.quiet)?;
+    #[cfg(windows)]
+    recovery::delete_parked_programs();
     if same_dir {
         if !opts.quiet {
             println!(
@@ -468,6 +515,9 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             );
         }
     } else {
+        if let Some(lock) = &lock {
+            recovery::clean_up_interrupted_install(lock, &dst, opts.quiet)?;
+        }
         assert_removable_target(&dst)?;
         let (preserved, skipped) = rules::snapshot_local_rule_files(&dst);
         let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
@@ -537,13 +587,14 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let want_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty();
-    if want_shims {
-        let _ = shims::sync_bin_shims(
-            &dst,
-            &shims::resolve_bin_shim_dir(&opts.bin_shim_dir),
-            opts.quiet,
-        )?;
-    }
+    // The plugin works without its PATH commands, so a conflict there must not leave the install
+    // half done. It is reported at the end.
+    let shim_error = if want_shims {
+        let dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+        shims::sync_bin_shims(&dst, &dir, opts.quiet).err()
+    } else {
+        None
+    };
     let sync_iso = is_global && !opts.skip_acp;
     let iso_targets = if sync_iso {
         agy_cli::discover_isolated_plugin_dirs(&dst)
@@ -551,7 +602,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         Vec::new()
     };
     for iso in &iso_targets {
-        sync_isolated(&source, &dst, &prefs, opts.quiet, iso)?;
+        sync_isolated(lock.as_ref(), &source, &dst, &prefs, opts.quiet, iso)?;
     }
     if is_global && !opts.skip_enable && agy_probe.available {
         let enabled = agy_cli::enable_plugin_via_agy(PLUGIN_NAME);
@@ -569,8 +620,19 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 
     let doc = post_action_doctor_options(&dst, opts, sync_iso, want_shims);
     let outcome = doctor::run_doctor_with_agy_probe(&dst, opts.quiet, &doc, Some(agy_probe))?;
+    // The check reads the installed files, so a parallel install must not replace them before.
+    drop(lock);
     if !outcome.ok {
-        return Err("Post-install health check failed.".into());
+        return Err(format!(
+            "Post-install health check failed: {}",
+            outcome.failure_cause()
+        ));
+    }
+    if let Some(error) = shim_error {
+        return Err(format!(
+            "The plugin is installed and works, but its PATH commands are not: {error} Move that file away and run '{}', or choose another directory with --bin-shim-dir <dir>.",
+            shim_repair_command(&dst, opts, &outcome.scope)
+        ));
     }
     if !opts.quiet {
         println!(
@@ -645,10 +707,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     let has_src = path_exists(&src_real.join("src"));
     let guard = |target: &Path| -> Result<(), String> {
         if guard_not_ancestor(target, &src_real, "delete")? && has_src {
-            return Err(format!(
-                "Refusing to delete the active source repository at {}. Remove it manually if desired.",
-                target.display()
-            ));
+            return Err(source_copy_error("delete", target));
         }
         assert_removable_target(target)
     };
@@ -691,12 +750,21 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         }
         return Ok(());
     }
+    let lock = recovery::lock_plugin(&dst, opts.quiet)?;
+    #[cfg(windows)]
+    recovery::delete_parked_programs();
     if check_shims {
         let _ = shims::remove_bin_shims(&dst, &opts.bin_shim_dir, opts.quiet)?;
     }
     for iso in &existing_iso {
-        remove_target_path(&iso.plugin_dir, opts.quiet)
-            .map_err(|e| map_fs_err("remove", &iso.plugin_dir, &e))?;
+        recovery::with_plugin_lock(lock.as_ref(), &iso.plugin_dir, opts.quiet, |lock| {
+            remove_target_path(&iso.plugin_dir, opts.quiet)
+                .map_err(|e| map_fs_err("remove", &iso.plugin_dir, &e))?;
+            if let Some(lock) = lock {
+                recovery::remove_leftovers(lock, &iso.plugin_dir);
+            }
+            Ok(())
+        })?;
         if !opts.quiet {
             println!(
                 "Removed agy-fast from {} ({})",
@@ -748,6 +816,10 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
+    if let Some(lock) = &lock {
+        recovery::remove_leftovers(lock, &dst);
+    }
+    drop(lock);
     clean_swarm_rules(opts);
     Ok(())
 }

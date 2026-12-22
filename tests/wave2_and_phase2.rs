@@ -854,7 +854,7 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
             "  --version) echo '1.6.1'; exit 0 ;;\n",
             "  plugin) case \"$2\" in\n",
             "    install)\n",
-            "      rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"\n",
+            "      rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -Rp \"$3\" \"$DST\"\n",
             "      if [ \"${{MOCK_STALE_RULES:-0}}\" = \"1\" ]; then printf '# stale\\n' > \"$DST/rules/AGENTS.md\"; fi\n",
             "      exit 0 ;;\n",
             "    uninstall) [ \"${{MOCK_UNINST_FAIL:-0}}\" = \"1\" ] && exit 1; rm -rf \"$DST\"; exit 0 ;;\n",

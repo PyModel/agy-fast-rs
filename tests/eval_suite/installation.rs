@@ -337,7 +337,7 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
                 "  --version) echo '1.6.0'; exit 0 ;;\n",
                 "  plugin)\n",
                 "    case \"$2\" in\n",
-                "      install) rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -R \"$3\" \"$DST\"; exit $? ;;\n",
+                "      install) rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -Rp \"$3\" \"$DST\"; exit $? ;;\n",
                 "      uninstall) rm -rf \"$DST\"; exit 0 ;;\n",
                 "      enable|disable) exit 0 ;;\n",
                 "      list) if [ -f \"$DST/plugin.json\" ]; then echo '[{{\"name\":\"agy-fast\",\"enabled\":true,\"version\":\"0.7.0\",\"source\":\"antigravity\"}}]'; else echo '[]'; fi; exit 0 ;;\n",
