@@ -4,6 +4,21 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/PyModel/agy-fast-rs/compare/v0.9.0...v0.9.1) (2026-12-22)
+
+
+### Documentation
+
+* **install:** install the upgraded Homebrew bundle everywhere ([95634c1](https://github.com/PyModel/agy-fast-rs/commit/95634c1bfb523d608bdff86f0dd7d47e2628cbbc))
+* **install:** install the upgraded Homebrew bundle everywhere ([8fc2dd1](https://github.com/PyModel/agy-fast-rs/commit/8fc2dd1ca76a2f8cf9f62aa44002e369b82b119b))
+* **install:** update from the Homebrew copy ([#62](https://github.com/PyModel/agy-fast-rs/issues/62)) ([779a89b](https://github.com/PyModel/agy-fast-rs/commit/779a89b44b12fb5e9f108615288007583bf80985))
+* **site:** bring the page up to v0.9.0 with a changelog ([ca4f88e](https://github.com/PyModel/agy-fast-rs/commit/ca4f88e6acc809931f2d6579a6786334464ab06b))
+* **site:** bring the page up to v0.9.0 with a changelog ([b2b66c6](https://github.com/PyModel/agy-fast-rs/commit/b2b66c6f2486854285e241b8552f68a21aefa3d5))
+* **site:** deploy only public versions and correct the review findings ([50f8b1c](https://github.com/PyModel/agy-fast-rs/commit/50f8b1c1f22d91d809431570d7d5a56f27242e62))
+* **site:** deploy the commit that was checked ([dfa4322](https://github.com/PyModel/agy-fast-rs/commit/dfa4322f62f865f1ff08c6d1621a1fa9c70258a7))
+* **site:** show errors of the deployment check and measure published rules ([859b2b7](https://github.com/PyModel/agy-fast-rs/commit/859b2b74fdfbc383e6bdbc76cb9c69bbab8a55ac))
+* **troubleshooting:** name the command that installs the new version ([eb2ef5f](https://github.com/PyModel/agy-fast-rs/commit/eb2ef5f7783c2438425f444bda1f7d68a6e8887b))
+
 ## [0.9.0](https://github.com/PyModel/agy-fast-rs/compare/v0.8.2...v0.9.0) (2026-12-22)
 
 
