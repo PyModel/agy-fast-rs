@@ -33,4 +33,4 @@ This runs:
 - Edition 2024, MSRV `1.88.0`, `#![forbid(unsafe_code)]` enforced via `Cargo.toml`.
 - Production code forbids `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`, and `#[allow]`. Use `#[expect(lint, reason = "...")]` only on the smallest item when a suppression is strictly required.
 - Add regression tests for every bug fix and security hardening change. All tests must run offline against temporary directories.
-- Use Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
+- Use Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). They set the next version: `feat` gives a minor version and `fix` a patch. Add `!` (`fix(doctor)!:`) when an exit code, flag, JSON key or saved setting changes, which also gives a minor version before 1.0. From 15 fixes on, a release is always a minor version (`scripts/release_config.py`).

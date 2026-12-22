@@ -27,6 +27,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The size of the release depends on all commits since the last tag.
+          fetch-depth: 0
+
+      - name: Choose the size of the release
+        id: size
+        run: python3 scripts/release_config.py
 
       - name: Check release bot credentials
         id: bot_creds
@@ -79,7 +85,7 @@ jobs:
         uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ steps.bot_token.outputs.token || github.token }}
-          config-file: release-please-config.json
+          config-file: ${{ steps.size.outputs.config }}
           manifest-file: .release-please-manifest.json
 
       - name: Credit and thank contributors in release PR, CHANGELOG, and notes

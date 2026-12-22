@@ -260,15 +260,6 @@ def pack(binary: pathlib.Path, out: pathlib.Path, triple: str) -> tuple[pathlib.
     return archive, checksum
 
 
-def api_limit_is_used_up() -> bool:
-    """Asks GitHub itself. This request does not count against the limit."""
-    done = subprocess.run(["curl", "-sS", "--max-time", "30", "https://api.github.com/rate_limit"], capture_output=True, text=True)
-    try:
-        return json.loads(done.stdout)["resources"]["core"]["remaining"] == 0
-    except (ValueError, KeyError):
-        return False
-
-
 class Matrix:
     def __init__(self, args: argparse.Namespace, work: pathlib.Path):
         self.args = args
@@ -372,13 +363,20 @@ class Matrix:
         self.no_leftovers(home, before)
 
     @staticmethod
-    def update(home: Home, *flags: str, stdin: str | None = None) -> tuple[int, str]:
+    def update(home: Home, *flags: str, stdin: str | None = None, names_the_limit: bool = True) -> tuple[int, str]:
+        """Runs `update`. The runner shares its address, and so the GitHub API limit, with others.
+
+        The program reads the cause from the answer of GitHub. A second request to ask for the limit
+        proves nothing, because it can leave through another address. Releases up to v0.8.2 print only
+        the status. Their "could not verify commit SHA" is a failure here: a missing tag gives it too.
+        """
         done = home.run([home.plugin / "bin" / EXE, "update", *flags], stdin=stdin, check=False, timeout=600)
         said = done.stdout + done.stderr
-        # Releases up to v0.8.2 give a security error when the limit runs out between two requests.
-        can_be_the_limit = any(text in said for text in ("HTTP 403", "HTTP 429", "could not verify commit SHA"))
-        if can_be_the_limit and api_limit_is_used_up():
-            raise NotRun("the GitHub API rate limit of this address is used up")
+        signs = ("60 anonymous requests", "GitHub slows down your network address")
+        if not names_the_limit:
+            signs = ("HTTP 403", "HTTP 429")
+        if done.returncode != 0 and any(sign in said for sign in signs):
+            raise NotRun("the GitHub API limit of this address is used up")
         return done.returncode, said
 
     def update_when_current(self, home: Home) -> None:
@@ -407,7 +405,8 @@ class Matrix:
 
     def published_update(self, home: Home, shell: str, old: str, new: str) -> None:
         self.script(home, shell, "--version", old)
-        code, said = self.update(home, "--prompt", stdin="y\n")
+        names_the_limit = tuple(int(part) for part in old.removeprefix("v").split(".")) > (0, 8, 2)
+        code, said = self.update(home, "--prompt", stdin="y\n", names_the_limit=names_the_limit)
         need(code == 0, f"update exit {code}: {said[-1500:]}")
         version = read_json(home.plugin / "plugin.json")["version"]
         need(f"v{version}" == new, f"update from {old} installed {version}, expected {new}")
