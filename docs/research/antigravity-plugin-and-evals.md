@@ -1,5 +1,7 @@
 # Research Report: Antigravity Plugin Integration, Auto-Installers, Documentation, and MCP Evals
 
+English | [简体中文](../zh-CN/research/antigravity-plugin-and-evals.md)
+
 *Prepared via `/research-stack` (Investigate mode). Date: 2026-12-18.*
 
 ## 1. Executive Overview

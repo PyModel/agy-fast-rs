@@ -1,5 +1,7 @@
 # Termux Compatibility Guide
 
+English | [简体中文](zh-CN/TERMUX.md)
+
 Notes for running pure-Rust `agy-fast-rs` in Termux on Android with Google Antigravity CLI (`agy`).
 
 ## 1. Prerequisites

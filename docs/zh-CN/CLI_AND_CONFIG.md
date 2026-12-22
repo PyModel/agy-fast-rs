@@ -1,0 +1,239 @@
+# CLI、MCP 工具与配置参考
+
+[English](../CLI_AND_CONFIG.md) | 简体中文
+
+## 运行模式
+
+`agy-fast-mcp` 是一个支持多种模式的单文件程序。通过名为 `agy-fast` 的符号链接调用时（在 Windows 上则由 `.cmd` shim 设置 `AGY_FAST_INVOKED_AS=agy-fast`），安装器子命令（`install`、`update`、`uninstall`、`config`、`swarm-brief`、`status`、`doctor`、`--version`、`--help`）会直接分派，核心模式（`--cli`、`session-start`、`updater`、`benchmark`、`--schema-compat=*`、`--tools=*`）则继续经过标准入口。
+
+| 模式 | 命令 | 用途 |
+| :--- | :--- | :--- |
+| MCP stdio 服务器 | `agy-fast-mcp` | 基于 stdio 的 JSON-RPC 2.0（NDJSON 与 `Content-Length`） |
+| CLI 运行器 | `agy-fast-mcp --cli <cmd> [opts]` | 供子智能体、脚本和 Swarm 工作智能体直接使用的 CLI |
+| SessionStart 钩子 | `agy-fast-mcp session-start` | 快速生成工作区快照 JSON（失败时输出 `{}` 放行） |
+| 更新器 | `agy-fast-mcp updater [opts]` | 检查新版本并管理更新通知 |
+| 基准测试 | `agy-fast-mcp benchmark <cmd>` | 离线分析 Antigravity 会话记录 |
+| 仪表板 | `agy-fast-mcp dashboard [opts]` | 本机回环 HTTP/SSE 实时遥测与 token 账本（或使用 `--export` / `--json`） |
+| 安装器 | `agy-fast-mcp <install\|update\|uninstall\|config\|swarm-brief\|status\|doctor>` | 管理插件安装、shim、配置和诊断 |
+
+## 安装器子命令与主要参数
+
+| 子命令 | 说明 | 主要参数 |
+| :--- | :--- | :--- |
+| `install` | 从本地源码目录或内嵌插件包安装或重新安装插件（全局安装委托给 `agy plugin install`） | `--project [dir]`、`--target <dir>`、`--bin-shim`、`--bin-shim-dir <dir>`、`--tool-loading eager\|lazy`、`--profile full\|readonly\|minimal`、`--rules-profile default\|compact`、`--no-enable`、`--no-acp`、`--dry-run`、`--force`、`--quiet` |
+| `update` | 检查新版本，并就地应用经校验的原生二进制更新 | `--check`、`--prompt`、`--skip-version <ver\|none>`、`--force`、`--channel release\|main`、`--repo <url\|default>`、`--bin-shim-dir <dir>`、`--dry-run` |
+| `status` / `doctor` | 实时健康检查（MCP `initialize`/`tools/list`/`tools/call`、`SessionStart`、shim 与外部 `PATH` 检测、`workspaceShadow`、各使用环境、`agy plugin validate --strict`）。JSON 中包含 `problems`（退出码 `1`，每项附修复命令）和 `warnings`（退出码 `0`） | `--json`、`--bin-shim-dir <dir>`、`--project [dir]`、`--target <dir>`、`--no-acp` |
+| `config` | 查看、保存或重置 `~/.gemini/cache/agy-fast/config.json` 中的偏好设置 | `--tool-loading`、`--profile`、`--rules-profile`、`--auto-update`、`--interval`、`--channel`、`--edits-format`、`--spill`、`--swarm-rules`、`--telemetry on\|off`、`--routing-reminders`、`--reset`、`--json` |
+| `swarm-brief` | 输出精简的 `agy-fast-mcp --cli` 使用说明，供子智能体/Swarm 任务简报使用 | `--profile <preset>`、`--target <dir>` |
+| `uninstall` | 通过 `agy plugin uninstall agy-fast` 卸载（带回退），删除受管理的 shim，并清理记录在案的 Swarm 规则 | `--project [dir]`、`--target <dir>`、`--bin-shim-dir <dir>`、`--no-enable`、`--no-acp`、`--dry-run` |
+
+## MCP 工具
+
+1. **`batch_search`** — 一次调用执行 1–20 个 `text`、`regex`、`symbol`、`related`、`glob`、`fuzzy` 或只读 `git` 查询（`maxChars` 为 500–9,600）。
+2. **`apply_edits`** — 原子地应用 1–50 个多块编辑或新建文件（也可设置 `bestEffort: true`），可选 `dryRun`、`diff` 和内联 `verify`（`verifyTimeoutSec` 最大 150 秒；写入限于 `cwd` 之内）。
+3. **`quick_outline`** — 从最多 40 个文件中提取符号表或精简骨架（`mode: "outline" | "skeleton"`）。
+4. **`read_slices`** — 在 9,600 B 的 UTF-8 上限内读取指定的行范围（`path:start-end`）、符号体（`path::sym`）和大纲。
+5. **`run_checks`** — 并发执行 1–12 条命令（`concurrency` 为 1–8），支持精简输出过滤，默认设置 `CI=1`，支持 `failFast` 取消，大日志自动写入磁盘。
+
+### 结果较多时的输出
+
+Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被替换为文件路径。因此每个工具的输出都不超过 9,600 字节（`maxChars`）。
+
+当结果放不下时，`batch_search` 会保留每个匹配的位置：
+
+- `text` 或 `regex` 查询默认显示 40 个匹配及其文本。其余匹配（最多 500 个）按文件和行号列出，例如 `src/app.ts: lines 12, 48, 90`。如果行号也放不下，则只显示该文件的匹配数。设置 `maxResults` 可更改第一个上限。为了找到这些匹配，查询会读取所有文件，而不会在达到第一个上限时停止。
+- 较长的路径列表按目录分组。`(+N more)` 标出放不下的路径。
+- 只有当结果中缺少某个匹配或路径时，才会出现 `... [truncated: …]`。完整输出保存在该消息指出的溢出文件中。
+
+在精简模式下，如果成功命令的输出不超过 2 KB，`run_checks` 会直接显示。已知测试运行器的日志会缩减为摘要，除非其中还有其他内容。更长的输出显示摘要，并说明省略了多少行。敏感信息会被隐去，与溢出文件中的处理相同。只有必须逐行阅读日志时，才使用 `outputMode: "full"`。
+
+### 编辑与搜索选项
+
+依赖编辑保护功能之前，请先检查写入端。确认已连接服务器的 `tools/list` 中列出了 `expectedRev` 和 `rollbackOnVerifyFail`。通过 CLI 重放时，请使用由同时支持这两个选项的版本构建的二进制文件。回退或降级之后要重新检查，因为旧版写入端可能会静默忽略这些字段。以 UTF-16 读取的内容是只读的，不带修订标记。
+
+- 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。
+- 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化。
+- 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
+- 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
+- 在 Unix 上，内置搜索引擎会先检查文件元数据，再根据索引排除路径，并直接扫描候选文件和不受支持的模式。其他平台使用直接扫描，因为仅凭文件时间戳无法发现所有重写。外部对目录和忽略规则的更改最多可能需要五秒才会生效。`apply_edits` 写入时会使受影响的缓存失效。
+
+### 恢复与传输限制
+
+受保护的提交开始之后，即使取消 MCP 回复，验证和恢复仍会继续。请让服务器保持运行，直到恢复完成。进程退出会丢失内存中的原始内容。回滚会检查文件内容和身份，把当前文件移到一旁，再次检查，然后在不覆盖新保存内容的前提下恢复。发生冲突时，目标旁边可能会留下 `.agy-recovery-*` 目录。重试之前，请检查其中的 `saved` 文件。
+
+使用回滚时，请确保工作区没有被其他程序同时使用。Unix 通过打开的句柄检查设备号和 inode。其他平台使用创建时间，而创建时间可能重复或被保留。在这些平台上，回滚拒绝覆盖悬空链接。对于通过已打开句柄进行的写入、父目录被并发替换，或删除空目录时的竞态，文件系统无法保证恢复成功。
+
+如果空的成功响应序列化后超过 16,384 字节，MCP 会在执行前拒绝该工具调用。错误会原样返回请求 ID，即使该 ID 使最小的错误也无法放下。
+
+## CLI 示例
+
+```sh
+# 查看支持的 CLI 参数
+agy-fast-mcp --cli --help
+
+# 提取文件大纲
+agy-fast-mcp --cli outline Cargo.toml src/main.rs
+agy-fast-mcp --cli outline --skeleton src/main.rs
+
+# 批量搜索（batch_search JSON 中查询级的 "cwd" 会覆盖该查询的调用级 cwd）
+agy-fast-mcp --cli search --path src --text "normalize_lexical" --git "status --short"
+agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+"
+
+# 并发检查，输出精简结果
+agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test"
+
+# 从 JSON 文件、stdin 或 base64 JSON 应用编辑
+agy-fast-mcp --cli edit --from-file edits.json
+agy-fast-mcp --cli edit --path src/main.rs --old "fn a()" --new "fn b()"
+agy-fast-mcp --cli edit --json-b64 eyJlZGl0cyI6W3sicGF0aCI6ImV4YW1wbGUudHh0IiwiY3JlYXRlIjoiaGVsbG9cbiJ9XX0=
+agy-fast-mcp --cli edit --stdin <<'EOF'
+{"edits":[{"path":"example.txt","create":"hello\n"}]}
+EOF
+```
+
+## Swarm 工作智能体
+
+Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启动快照，但它们会读取工作区的 `GEMINI.md`。启用 `agy-fast config --swarm-rules on` 后，每次会话启动都会在其中维护一个简短的带标记区块，向工作智能体提供 `agy-fast-mcp --cli` 命令。在 Git 仓库中，新建的 `GEMINI.md` 会加入 `.git/info/exclude`。`agy-fast config --swarm-rules off` 和 `agy-fast uninstall` 会删除这些区块。
+
+## 路由提醒
+
+在长会话中，模型可能会忘记 agy-fast 规则，又开始用 shell 命令搜索。`agy-fast-routing` 钩子会统计这类搜索。`PostToolUse` 会看到每次 `run_command` 和 agy-fast MCP 调用。只含一次只读搜索（例如 `rg`、`grep` 或 `git log`）的命令计一次，即使它把结果通过管道传给 `head` 或 `sort` 也是如此。包含两次或更多搜索的脚本已经是批量操作，不计数。调用 agy-fast 会把计数清零。累计 3 次搜索后，`PreInvocation` 会在下一次模型调用之前注入一条简短的系统消息。之后的提醒出现在第 6 次和第 12 次搜索之后，每个对话最多提醒 3 次。消息会指出 `batch_search` 和备用的 `agy-fast-mcp --cli`。如果 `agy` CLI 会话的技能可能隐藏 MCP 工具，则只指出 `--cli` 命令（见[故障排查](TROUBLESHOOTING.md)第 13 节）。
+
+每个对话在 `~/.gemini/cache/agy-fast/routing` 中保留一个小的计数文件。新对话开始时，会顺便清理超过 7 天的文件。每次提醒写入一个遥测事件（`hook` / `routing_reminder`）。该钩子在失败时放行：输入无效、缓存缺失或超时都会输出 `{}`。用 `agy-fast config --routing-reminders off` 或 `AGY_FAST_ROUTING_REMINDERS=off` 可关闭提醒。
+
+## 遥测
+
+`agy-fast-mcp telemetry` 和 `agy-fast doctor` 会读取所找到的每个 Gemini 主目录中的事件：`~/.gemini`、`$GEMINI_HOME`，以及 T3 Code 为其 Antigravity 提供方创建的主目录。每个来源都会列出其调用次数。在 `doctor --json` 中，如果某个来源至少有 10 次会话启动和 10 次 `--cli` 调用，并且每次 MCP 调用对应至少 10 次 `--cli` 调用，则 `mcpRarelyUsed` 为 `true`：宿主可能没有向其会话提供 MCP 工具。设置 `AGY_FAST_TELEMETRY_DIR` 可只读取一个目录。
+
+Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之下的目录。此时智能体的 `--cli` 调用不会留下遥测事件，也不会留下溢出文件。`benchmark analyze` 会根据会话记录统计这些调用。
+
+`droppedEvents` 统计服务器无法记录的 MCP 调用，例如磁盘已满或遥测目录不可用。服务器会保留该计数，并随下一个事件写入（`dropped`）。如果之后没有事件，它会在关闭时写入一条 `telemetry_gap` 记录。这些记录不算调用。单次运行的 `--cli` 或钩子如果无法写入，则不计入。如果丢失的数量只由关闭时的记录承载，而该记录未能在约 200 毫秒内写入，或进程先被终止，这部分数量也会丢失。
+
+该计数不保留丢失调用的工具、工作区或时间。过滤条件（`--tool`、`--since`、`--until`、工作区）筛选的是承载计数的记录，因此过滤后的 `droppedEvents` 可能包含其他工具或时间的丢失，也可能漏掉它们。只有 `--tool telemetry_gap` 会选中 `telemetry_gap` 记录；其他工具名会排除它们。未过滤的总数包含所有已写入记录的丢失，但不包含上文所述的丢失。
+
+每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）或 `no_workspace`（没有存在的工作区路径）。
+
+缓存命中是指搜索、大纲或切片在检查文件元数据之后，复用了索引或已解析的文件。`concurrency_saved_us` 是一个批次因查询同时运行而节省的时间。
+
+## 本地实时仪表板
+
+`agy-fast dashboard` 把一个零依赖的只读可观测性仪表板直接内嵌在 `agy-fast-mcp` 中。它只绑定本机回环地址（`127.0.0.1:4878`，被占用时改用临时端口），拒绝非回环的 `Host`/`Origin` 请求头和跨站请求，执行严格的内容安全策略且不加载任何外部资源，并通过 SSE 推送实时遥测更新。
+
+已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用正在运行的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
+
+```sh
+agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
+agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --json [--days 7]
+```
+
+节省的 token 分为两个严格独立的渠道报告，绝不合并成一个没有标注的总数：
+- **实测直接节省**：遥测事件中的字节压缩（`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`）。
+- **模型估算的轮次节省**：避免的 LLM 轮次，以每 10 个逻辑操作在使用与不使用 `agy-fast` 时的轮次为基准，报告从未缓存输入（下限）到总上下文（上限）的范围。
+
+## 环境变量
+
+| 变量 | 作用 |
+| :--- | :--- |
+| `GEMINI_HOME` | 覆盖默认的配置/缓存目录 `~/.gemini` |
+| `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | 插件目录提示，用于来源发现和 `session-start` 钩子 |
+| `AGY_FAST_CACHE_DIR` | 覆盖私有的缓存与溢出目录（`~/.gemini/cache/agy-fast`） |
+| `AGY_FAST_INDEX_DISK_CACHE` | 在 Unix 上设为 `1`，可在进程之间持久保存搜索数据。默认关闭。要求搜索根目录之外已有一个私有缓存目录。 |
+| `AGY_FAST_STABLE_PREFIX_ONLY` | 设为 `1` 可在 `session-start` 中省略 Git。子智能体会自动跳过 Git。 |
+| `AGY_FAST_SPILL` | 设为 `0` / `off` 可禁用截断输出的溢出文件 |
+| `AGY_FAST_SWARM_RULES` | 设为 `on` / `off`，控制是否在工作区 `GEMINI.md` 中注入 Swarm CLI 规则 |
+| `AGY_FAST_ROUTING_REMINDERS` | 设为 `on` / `off`，控制长会话中批量执行 shell 搜索的提醒（默认 `on`） |
+| `AGY_FAST_AUTO_UPDATE` | 控制更新检查（`auto`、`notify`、`off`） |
+| `AGY_FAST_TELEMETRY`、`AGY_FAST_TOOL_LOADING`、`AGY_FAST_PROFILE`、`AGY_FAST_RULES_PROFILE`、`AGY_FAST_EDITS_FORMAT`、`AGY_FAST_UPDATE_CHANNEL`、`AGY_FAST_UPDATE_INTERVAL_HOURS`、`AGY_FAST_REPO` | 覆盖 `config --telemetry`、`--tool-loading`、`--profile`、`--rules-profile`、`--edits-format`、`--channel`、`--interval` 和 `--repo` 保存的设置 |
+| `AGY_FAST_TELEMETRY_DIR` | 只在一个目录中读写遥测事件 |
+| `AGY_FAST_SPILL_DIR` | 覆盖溢出文件的目录 |
+| `AGY_FAST_HOST` | 覆盖检测到的 Antigravity 宿主环境/版本（例如 `desktop@2.36.0`） |
+| `AGY_FAST_SCHEMA_COMPAT` | 覆盖 schema 兼容模式（`standard` 或 `minimal`） |
+| `AGY_FAST_TOOLS` | 要提供的 MCP 工具子集，以逗号分隔 |
+| `AGY_FAST_ALLOW_OUTSIDE_CWD` | 设为 `1` 可关闭 `apply_edits` 的工作区边界限制 |
+| `AGY_FAST_RG_PATH` | `rg` 可执行文件的明确路径（可选；默认使用内置的纯 Rust 多核搜索引擎） |
+| `AGY_FAST_PLUGIN_SOURCE` | 设为 `embedded` 可强制从二进制文件编译时内嵌的插件包安装 |
+| `AGY_FAST_INVOKED_AS` | Windows `.cmd` shim 使用的内部提示（`agy-fast`） |
+
+可选的 `index-cache/` 保存相对路径、文件元数据和可搜索的三字节组。请把这些数据视为敏感数据。共有四个槽位，每个最多 8 MiB。SHA-256 校验失败或工作区不匹配时，按缓存未命中处理。关闭该选项会停止读写，但现有缓存文件仍会保留。
+
+## 压力基准测试与调优建议
+
+运行包含 7 个场景的离线纯 Rust 压力与并发测试套件：
+
+```sh
+agy-fast-mcp benchmark stress --scale=standard
+agy-fast-mcp benchmark stress --scale=quick --json
+```
+
+根据您自己的会话记录，对比使用与不使用 agy-fast 的会话：
+
+```sh
+agy-fast-mcp benchmark analyze --local --days 7 --split-usage
+```
+
+两组包含的轮次数不同，因此提示词缓存未命中按每 100 轮显示。在任何会话中，切换模型或计划模式都会丢弃已缓存的提示词。表格会单独用一行显示排除这些切换之后的比率。
+
+根据 Antigravity 会话记录或 `doctor`，在本地生成有依据的配置建议：
+
+```sh
+agy-fast-mcp benchmark suggest --local --days 7
+agy-fast doctor --tune
+```
+
+## MCP 协议能力
+
+- **工具注解（`tools/list`）：** 为全部 5 个工具声明 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint`（`batch_search`、`read_slices` 和 `quick_outline` 标记为只读且幂等）。
+- **进度通知：** 如果客户端在 `tools/call` 中提供 `params._meta.progressToken`，服务器会按当前的分帧模式（`NDJSON` 或 `Content-Length`）发送 `notifications/progress` 的开始帧和完成帧。
+- **工作区根目录：** 支持通过 `roots/list` 按需发现工作区。
+
+## 插件清单约定
+
+### `plugin.json`
+
+遵循 Antigravity 官方 v1 schema（`https://antigravity.google/schemas/v1/plugin.json`）。只包含有效的 schema 字段（`$schema`、`name`、`displayName`、`version`、`description`、`logo`、`author`、`homepage`、`repository`、`license`、`keywords`、`suggestedPrompts`）。
+
+### `mcp_config.json`
+
+Antigravity **不会**展开 `"command"` 中的 `${PLUGIN_ROOT}` 或 `${PLUGIN_DATA}`（只在 `"args"`、`"env"` 和 `"cwd"` 中展开）。
+
+- **源码仓库（`mcp_config.json`）**：使用 `"command": "agy-fast-mcp"`，因此程序在 `PATH` 中时可以直接运行 `agy plugin install`，且 `agy plugin validate` 没有任何 MCP 警告。
+- **已安装的插件（`~/.gemini/config/plugins/agy-fast/mcp_config.json`）**：`agy-fast-mcp install` 写入具体的绝对路径 `<plugin_dir>/bin/agy-fast-mcp`（Windows 上带 `.exe`），因此 macOS 图形应用由 `launchd` 启动时不受 shell `PATH` 影响，`agy plugin validate --strict` 也以 0 个问题通过。
+
+### `hooks.json`
+
+Antigravity 在 macOS/Linux 上通过 `sh`、在 Windows 上通过 `cmd.exe` 执行命令钩子，工作目录为 `<plugin_dir>`。`agy-fast-mcp install` 会生成操作系统原生的 `SessionStart` 命令，失败时输出 `{}` 放行。
+
+### 使用 `agy plugin validate` 验证
+
+已安装的插件必须以零问题通过严格验证：
+
+```sh
+agy plugin validate --strict ~/.gemini/config/plugins/agy-fast
+```
+
+如果您验证的源码目录根部有本地的 `AGENTS.md`（供编程智能体使用的规则，已被 gitignore），Antigravity 会针对它给出一条预期内的多工具警告。只过滤这个已知文件：
+
+```sh
+agy plugin validate --json . | jq -e '
+  [.findings[] | select(
+    .severity == "error" or (
+      .severity == "warning" and (
+        .file != "AGENTS.md" or
+        .message != "never loaded: plugins load rules only from rules/. Move it to rules/AGENTS.md"
+      )
+    )
+  )] | length == 0
+'
+```
+
+## 发布流程
+
+发布由 `release-please`（创建标签的草稿版本）和 `cargo-dist`（`dist-workspace.toml`、`create-release = false`、`github-attestations = true`）配置。请编辑 `dist-workspace.toml`，然后重新生成 `.github/workflows/release.yml`：
+
+```sh
+dist generate
+dist plan
+```
+
+不要手动编辑 `.github/workflows/release.yml`。

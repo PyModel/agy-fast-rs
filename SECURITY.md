@@ -1,5 +1,7 @@
 # Security Policy
 
+English | [简体中文](docs/zh-CN/SECURITY.md)
+
 ## Reporting a Vulnerability
 
 Please do not open a public GitHub issue for security vulnerabilities.

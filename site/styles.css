@@ -277,6 +277,40 @@ a:hover {
   vertical-align: middle;
 }
 
+/* lang.js sets this class until the translation is in place. The delay ends the wait if a script fails. */
+.i18n-pending body {
+  visibility: hidden;
+  animation: i18n-reveal 0s 3s forwards;
+}
+
+@keyframes i18n-reveal {
+  to {
+    visibility: visible;
+  }
+}
+
+.lang-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  block-size: 32px;
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .lang-btn:hover {
+    border-color: var(--border-strong);
+  }
+}
+
+.lang-btn:active {
+  background: var(--surface-alt);
+}
+
 .theme-btn {
   display: inline-flex;
   align-items: center;
@@ -941,7 +975,8 @@ tr:last-child td {
 }
 
 @media (max-width: 400px) {
-  .brand > span {
+  .brand > span,
+  .github-stars {
     display: none;
   }
 }
