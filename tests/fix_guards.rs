@@ -128,9 +128,9 @@ fn a_word_of_one_letter_counts_as_a_word_start() {
     assert!(cost("foo_c.rs") < cost("fooxc.rs"));
 }
 
-/// A letter of any script directly before the number does not hide it.
+/// A non-ASCII letter directly before the number does not hide it.
 #[test]
-fn a_code_page_is_found_next_to_letters_of_any_script() {
+fn a_code_page_is_found_after_a_non_ascii_letter() {
     assert_eq!(
         parse_windows_code_page("Active code page: 1252"),
         Some("windows-1252")
