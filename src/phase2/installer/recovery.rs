@@ -21,19 +21,31 @@ use super::{
 const LOCK_WAIT: Duration = Duration::from_secs(300);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
-/// The lock of a plugin directory.
+/// The locks of a plugin directory.
 ///
-/// Each plugin directory has its own lock, except with `AGY_FAST_CACHE_DIR`, which gives all of
-/// them the same one.
+/// An install replaces the directory entry and an update writes to the files behind it. For a link
+/// these are two places, and each has its own lock file. With `AGY_FAST_CACHE_DIR` all places have
+/// the same one.
 pub(super) struct PluginLock {
-    path: PathBuf,
-    _guard: UpdateLockGuard,
+    held: Vec<(PathBuf, UpdateLockGuard)>,
 }
 
-fn lock_path(dst: &Path) -> Option<PathBuf> {
-    config::get_home_dir()
-        .is_absolute()
-        .then(|| updater::entry_lock_file(&updater::current_env(), dst))
+/// The lock files for `dst`, in the order in which every process takes them.
+///
+/// The files behind a link come first. A global operation holds the lock of its own files when it
+/// takes the one of a profile that links to them, so another order could block both.
+fn lock_paths(dst: &Path) -> Vec<PathBuf> {
+    if !config::get_home_dir().is_absolute() {
+        return Vec::new();
+    }
+    let env = updater::current_env();
+    let files = updater::get_updater_paths(&env, Some(dst)).lock_file;
+    let entry = updater::entry_lock_file(&env, dst);
+    if files == entry {
+        vec![files]
+    } else {
+        vec![files, entry]
+    }
 }
 
 /// Waits for other installs and updates of the plugin at `dst`.
@@ -43,25 +55,35 @@ fn lock_path(dst: &Path) -> Option<PathBuf> {
 ///
 /// # Errors
 ///
-/// Fails when another process still holds the lock after [`LOCK_WAIT`].
+/// Fails when another process still holds a lock after [`LOCK_WAIT`].
 pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Result<Option<PluginLock>, String> {
-    match lock_path(dst) {
-        Some(path) => wait_for_lock(path, LOCK_WAIT, quiet),
-        None => Ok(None),
-    }
+    wait_for_locks(lock_paths(dst), LOCK_WAIT, quiet)
 }
 
-fn wait_for_lock(path: PathBuf, wait: Duration, quiet: bool) -> Result<Option<PluginLock>, String> {
+fn wait_for_locks(
+    paths: Vec<PathBuf>,
+    wait: Duration,
+    quiet: bool,
+) -> Result<Option<PluginLock>, String> {
+    let mut held = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(guard) = wait_for_lock(&path, wait, quiet)? {
+            held.push((path, guard));
+        }
+    }
+    Ok((!held.is_empty()).then_some(PluginLock { held }))
+}
+
+fn wait_for_lock(
+    path: &Path,
+    wait: Duration,
+    quiet: bool,
+) -> Result<Option<UpdateLockGuard>, String> {
     let deadline = Instant::now() + wait;
     let mut told = quiet;
     loop {
-        match updater::acquire_lock(&path) {
-            Ok(Some(guard)) => {
-                return Ok(Some(PluginLock {
-                    path,
-                    _guard: guard,
-                }));
-            }
+        match updater::acquire_lock(path) {
+            Ok(Some(guard)) => return Ok(Some(guard)),
             Err(_) => return Ok(None),
             Ok(None) if Instant::now() >= deadline => {
                 return Err(format!(
@@ -81,20 +103,25 @@ fn wait_for_lock(path: PathBuf, wait: Duration, quiet: bool) -> Result<Option<Pl
     }
 }
 
-/// Runs `change` on the plugin at `dst` under the lock of that directory.
+/// Runs `change` on the plugin at `dst` under the locks of that directory.
 ///
-/// `held` is the lock that the caller has already. A process that waits for its own lock would
-/// never continue, so `change` gets that one when both directories share it.
+/// `held` has the locks of the caller. A process that waits for its own lock would never
+/// continue, so this function takes only the missing ones.
 pub(super) fn with_plugin_lock<T>(
     held: Option<&PluginLock>,
     dst: &Path,
     quiet: bool,
     change: impl FnOnce(Option<&PluginLock>) -> Result<T, String>,
 ) -> Result<T, String> {
-    if held.is_some_and(|lock| lock_path(dst).as_ref() == Some(&lock.path)) {
+    let is_held =
+        |path: &PathBuf| held.is_some_and(|lock| lock.held.iter().any(|(p, _)| p == path));
+    let mut missing = lock_paths(dst);
+    let all = missing.len();
+    missing.retain(|path| !is_held(path));
+    if missing.is_empty() && all > 0 {
         return change(held);
     }
-    change(lock_plugin(dst, quiet)?.as_ref())
+    change(wait_for_locks(missing, LOCK_WAIT, quiet)?.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,25 +380,25 @@ mod tests {
 
     fn free_lock(dir: &Path) -> Result<PluginLock, Box<dyn std::error::Error>> {
         let path = dir.join("cache").join("update.lock");
-        Ok(wait_for_lock(path, Duration::ZERO, true)?.ok_or("a new lock file is free")?)
+        Ok(wait_for_locks(vec![path], Duration::ZERO, true)?.ok_or("a new lock file is free")?)
     }
 
     #[test]
     fn a_lock_that_stays_held_is_an_error_and_an_unusable_one_is_not() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let held = free_lock(tmp.path())?;
-        let error = wait_for_lock(held.path.clone(), Duration::from_millis(120), true)
+        let path = tmp.path().join("cache").join("update.lock");
+        let error = wait_for_lock(&path, Duration::from_millis(120), true)
             .err()
             .ok_or("a held lock must stop the operation")?;
         assert!(error.contains("End that process"), "{error}");
-        let path = held.path.clone();
         drop(held);
-        assert!(wait_for_lock(path.clone(), Duration::ZERO, true)?.is_some());
+        assert!(wait_for_lock(&path, Duration::ZERO, true)?.is_some());
 
         fs::remove_file(&path)?;
         fs::create_dir(&path)?;
         assert!(
-            wait_for_lock(path, Duration::from_secs(600), true)?.is_none(),
+            wait_for_lock(&path, Duration::from_secs(600), true)?.is_none(),
             "a directory is no lock, so nothing can hold it"
         );
         Ok(())

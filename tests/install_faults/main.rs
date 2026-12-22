@@ -566,6 +566,24 @@ fn an_interrupted_install_loses_no_local_rule_and_leaves_no_copies() -> TestResu
     Ok(())
 }
 
+/// The install copies local rules up to a size limit, so it must not replace a directory with a
+/// larger one.
+#[test]
+fn an_install_never_deletes_a_local_rule_that_it_cannot_copy() -> TestResult {
+    let install = Install::new()?;
+    let rule = install.plugin().join("rules").join("mine.local.md");
+    let large = "my rule\n".repeat(40_000);
+    fs::write(&rule, &large)?;
+    let out = install.run(&["install", "--force"])?;
+    let shown = text(&out);
+    assert!(!out.status.success(), "{shown}");
+    assert!(shown.contains("rules/mine.local.md"), "{shown}");
+    assert!(shown.contains("Move them out"), "{shown}");
+    assert_eq!(fs::read_to_string(&rule)?, large);
+    assert!(install.doctor()?.0, "the old installation still works");
+    Ok(())
+}
+
 #[test]
 fn a_missing_home_directory_never_installs_into_the_current_directory() -> TestResult {
     let install = Install::empty()?;

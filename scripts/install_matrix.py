@@ -358,6 +358,10 @@ class Matrix:
         need(report["ok"], "doctor is not ok after the version change")
         need(report["spillCache"]["enabled"] is False, "the version change lost a saved preference")
         home.run([home.plugin / "bin" / EXE, "uninstall"])
+        # Checked before another program can clean up for the installed one.
+        need(not home.plugin.exists(), "the installed program did not remove the plugin")
+        if not WINDOWS:
+            self.no_leftovers(home, before)
         if WINDOWS and second != "candidate":
             # Releases up to v0.8.2 leave their own copy behind on Windows. The candidate must remove it.
             put("candidate")
@@ -450,7 +454,7 @@ class Matrix:
                     t.addfile(tarfile.TarInfo(name))
         checksum = self.work / f"{archive.name}.sha256"
         checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()} *{archive.name}\n", encoding="ascii")
-        self.refused(home, shell, "archive", "--archive", str(archive), "--checksum", str(checksum))
+        self.refused(home, shell, "archive" if WINDOWS else "unsafe path", "--archive", str(archive), "--checksum", str(checksum))
         need(not list(home.dir.parent.rglob("escaped.txt")), "an archive wrote outside its directory")
 
     def faults(self, shell: str):
