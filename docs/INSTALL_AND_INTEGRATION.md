@@ -128,7 +128,7 @@ If `agy-fast-mcp` is already installed on your `PATH` (for example via Homebrew 
 agy plugin install https://github.com/PyModel/agy-fast-rs
 ```
 
-The repository's `mcp_config.json` uses `"command": "agy-fast-mcp"` and passes `agy plugin validate` with zero MCP/manifest warnings. `agy plugin validate --strict` also names the root `AGENTS.md`, which is for contributors and which Antigravity never loads.
+The repository's `mcp_config.json` uses `"command": "agy-fast-mcp"` and passes `agy plugin validate` with zero MCP/manifest warnings.
 
 This route copies the source repository, so `agy-fast install`, `update` and `uninstall` do not replace or delete it. To change to the standard install, or to remove the plugin, run `agy plugin uninstall agy-fast` first. For GUI apps on macOS where `PATH` is stripped by `launchd`, prefer `agy-fast-mcp install` so `mcp_config.json` pins the concrete binary path.
 

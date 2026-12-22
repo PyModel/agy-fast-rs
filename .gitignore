@@ -12,3 +12,5 @@ __pycache__/
 *.node.bak
 evals/reports/
 rules/*.local.md
+# The guide for coding agents stays local. rules/AGENTS.md is part of the plugin.
+/AGENTS.md

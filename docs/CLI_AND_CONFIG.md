@@ -207,7 +207,7 @@ Installed plugins must pass strict validation with zero findings:
 agy plugin validate --strict ~/.gemini/config/plugins/agy-fast
 ```
 
-When validating the source repository directly, Antigravity emits one expected multi-tool warning on root `AGENTS.md` (contributor rules that are intentionally not loaded as end-user plugin rules). Filter only that known file in CI:
+When you validate a source checkout that has a local root `AGENTS.md` (rules for coding agents, gitignored), Antigravity emits one expected multi-tool warning on it. Filter only that known file:
 
 ```sh
 agy plugin validate --json . | jq -e '
