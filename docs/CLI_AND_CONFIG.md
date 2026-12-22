@@ -21,7 +21,7 @@
 | `install` | Install or re-install the plugin from local checkout or embedded bundle (delegating global installs to `agy plugin install`) | `--project [dir]`, `--target <dir>`, `--bin-shim`, `--bin-shim-dir <dir>`, `--tool-loading eager\|lazy`, `--profile full\|readonly\|minimal`, `--rules-profile default\|compact`, `--no-enable`, `--no-acp`, `--dry-run`, `--force`, `--quiet` |
 | `update` | Check for newer releases and apply verified native binary updates in place | `--check`, `--prompt`, `--skip-version <ver\|none>`, `--force`, `--channel release\|main`, `--repo <url\|default>`, `--bin-shim-dir <dir>`, `--dry-run` |
 | `status` / `doctor` | Live health check (MCP `initialize`/`tools/list`/`tools/call`, `SessionStart`, shims + external `PATH` detection, `workspaceShadow`, surfaces, `agy plugin validate --strict`). JSON has `problems` (exit `1`, each with its repair command) and `warnings` (exit `0`) | `--json`, `--bin-shim-dir <dir>`, `--project [dir]`, `--target <dir>`, `--no-acp` |
-| `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--routing-reminders`, `--reset`, `--json` |
+| `config` | View, persist, or reset preferences in `~/.gemini/cache/agy-fast/config.json` | `--tool-loading`, `--profile`, `--rules-profile`, `--auto-update`, `--interval`, `--channel`, `--edits-format`, `--spill`, `--swarm-rules`, `--telemetry on\|off`, `--routing-reminders`, `--reset`, `--json` |
 | `swarm-brief` | Print compact `agy-fast-mcp --cli` instructions for subagent/swarm briefs | `--profile <preset>`, `--target <dir>` |
 | `uninstall` | Uninstall via `agy plugin uninstall agy-fast` (with fallback), remove managed shims, and clean tracked swarm rules | `--project [dir]`, `--target <dir>`, `--bin-shim-dir <dir>`, `--no-enable`, `--no-acp`, `--dry-run` |
 
@@ -142,6 +142,9 @@ Token savings are reported in two strictly separated channels and are never merg
 | `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
 | `AGY_FAST_ROUTING_REMINDERS` | Set to `on` / `off` to control reminders to batch shell searches in long sessions (default `on`) |
 | `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`) |
+| `AGY_FAST_TELEMETRY`, `AGY_FAST_TOOL_LOADING`, `AGY_FAST_PROFILE`, `AGY_FAST_RULES_PROFILE`, `AGY_FAST_EDITS_FORMAT`, `AGY_FAST_UPDATE_CHANNEL`, `AGY_FAST_UPDATE_INTERVAL_HOURS`, `AGY_FAST_REPO` | Override the saved setting of `config --telemetry`, `--tool-loading`, `--profile`, `--rules-profile`, `--edits-format`, `--channel`, `--interval` and `--repo` |
+| `AGY_FAST_TELEMETRY_DIR` | Read and write telemetry events in one directory |
+| `AGY_FAST_SPILL_DIR` | Override the directory of the spill files |
 | `AGY_FAST_HOST` | Override detected Antigravity host surface/version (e.g., `desktop@2.36.0`) |
 | `AGY_FAST_SCHEMA_COMPAT` | Override schema compatibility mode (`standard` or `minimal`) |
 | `AGY_FAST_TOOLS` | Comma-separated subset of MCP tools to expose |

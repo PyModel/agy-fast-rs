@@ -10,9 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Highlights
 
 * **Changed exit codes:** `doctor`, `install` and `update` exit with `1` when Antigravity cannot load the plugin. They called some of these installations healthy before.
-* `doctor` checks the files that Antigravity loads, finds a disabled server or plugin, prints the command that repairs it, and warns when CLI sessions lose the MCP tools.
+* `doctor` checks the files that Antigravity loads and finds a disabled server or plugin. It prints the repair command, and warns when CLI sessions lose the MCP tools.
 * `install` repairs interrupted, damaged and parallel installs. It keeps your `rules/*.local.md` and never replaces another plugin or a copy of the repository.
-* `update` names the cause when GitHub refuses a request, and the way out.
+* `update` explains a used-up GitHub request limit and names two ways out.
 * `apply_edits` names the file of a failed write.
 
 ### Bug Fixes

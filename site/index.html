@@ -28,7 +28,7 @@
 
     <header class="topbar">
       <div class="topbar-inner">
-        <a class="brand" href="#overview">
+        <a class="brand" href="#overview" aria-label="AGY FAST">
           <svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none" aria-hidden="true">
             <rect width="100" height="100" rx="20" fill="#101318" />
             <g transform="translate(15 10) scale(0.7)">
@@ -45,7 +45,7 @@
           <a href="#benchmarks">Benchmarks</a>
           <a href="#how-to-run" class="keep-mobile">How to run</a>
           <a href="#mcp-tools">Tools</a>
-          <a href="#changelog">Changelog</a>
+          <a href="#changelog" class="keep-tablet">Changelog</a>
           <a
             href="https://github.com/PyModel/agy-fast-rs"
             target="_blank"
@@ -322,7 +322,7 @@
             <div class="workbench-panel" style="margin-bottom: 0">
               <div class="panel-head">
                 <h3 class="panel-title">Context &amp; token compression</h3>
-                <span class="panel-meta">Real repo Rust files</span>
+                <span class="panel-meta" id="compression-meta">Real repo Rust files</span>
               </div>
               <div class="chart-host" id="chart-compression" aria-label="Full file reads versus quick_outline and read_slices bytes"></div>
               <div class="legend">
@@ -357,7 +357,7 @@
 
           <h3>1. Verify installation health</h3>
           <p class="section-desc">
-            <code>doctor</code> checks the files that Antigravity loads, not only its own binary. When Antigravity cannot load the plugin, it exits with <code>1</code> and prints the command that repairs it.
+            <code>doctor</code> checks the files that Antigravity loads, not only its own binary. When Antigravity cannot load the plugin, it exits with <code>1</code>, names the cause, and prints the repair command for damaged or disabled files.
           </p>
           <div class="code-panel">
             <div class="code-wrap">
@@ -433,7 +433,7 @@ brew update &amp;&amp; brew upgrade agy-fast-rs &amp;&amp; agy-fast install --fo
               </button>
             </div>
             <div class="code-note">
-              <code>update</code> verifies the SHA-256 checksum, tests the new binary, replaces the plugin in one step, and keeps your settings and <code>rules/*.local.md</code>. A new session shows a notice when a release is out. <code>agy-fast config --auto-update auto</code> installs it for you.
+              <code>update</code> verifies the SHA-256 checksum, tests the new binary, and replaces the plugin files. If a step fails, it restores the old ones. It keeps your settings and <code>rules/*.local.md</code>. A new session shows a notice when a release is out. <code>agy-fast config --auto-update auto</code> installs it for you.
             </div>
           </div>
         </section>
@@ -498,7 +498,7 @@ agy-fast dashboard --json --days 7</code></pre>
         <section class="doc-section" id="cli-swarms">
           <h2>CLI runner and swarm workers</h2>
           <p class="section-desc">
-            Subagents and swarm workers without MCP tools can use the same Rust backend through <code>--cli</code>. <code>agy-fast config --swarm-rules on</code> puts these commands into the workspace <code>GEMINI.md</code>, which swarm workers read.
+            Subagents and swarm workers without MCP tools can use the same Rust backend through <code>--cli</code>. <code>agy-fast config --swarm-rules on</code> adds the search, outline, slice and check commands to the workspace <code>GEMINI.md</code>, which swarm workers read. It does not change a <code>GEMINI.md</code> that Git tracks.
           </p>
           <div class="code-panel">
             <div class="code-wrap">
@@ -571,7 +571,7 @@ agy-fast swarm-brief</code></pre>
                 <tr>
                   <td><code>--swarm-rules</code>, <code>AGY_FAST_SWARM_RULES</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Give swarm workers the <code>--cli</code> commands through the workspace <code>GEMINI.md</code></td>
+                  <td>Give swarm workers the <code>--cli</code> commands through a workspace <code>GEMINI.md</code> that Git does not track</td>
                 </tr>
                 <tr>
                   <td><code>--telemetry</code></td>
@@ -582,7 +582,7 @@ agy-fast swarm-brief</code></pre>
             </table>
           </div>
           <p class="section-desc" style="margin-top: 14px">
-            Set an option with <code>agy-fast config</code>. The <a href="https://github.com/PyModel/agy-fast-rs/blob/main/docs/CLI_AND_CONFIG.md">full reference</a> lists all options and variables.
+            Set an option with <code>agy-fast config</code>. The <a href="https://github.com/PyModel/agy-fast-rs/blob/main/docs/CLI_AND_CONFIG.md">reference</a> has more options and variables.
           </p>
         </section>
 

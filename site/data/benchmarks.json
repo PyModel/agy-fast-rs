@@ -94,11 +94,34 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.9.0",
-      "gitSha": "21025936f008"
+      "version": "0.9.0"
     },
     "binaryBytes": 9043920,
     "binaryMb": 8.62,
+    "contextCompression": {
+      "quickOutline6RustFiles": {
+        "fileCount": 6,
+        "rawBytes": 135538,
+        "rawEstTokens": 33885,
+        "batchedBytes": 9483,
+        "batchedEstTokens": 2371,
+        "reductionRatio": 14.29,
+        "tokensSavedPct": 93.0
+      },
+      "readSlices2Symbols": {
+        "fileCount": 2,
+        "rawBytes": 40979,
+        "rawEstTokens": 10245,
+        "batchedBytes": 6039,
+        "batchedEstTokens": 1510,
+        "reductionRatio": 6.79,
+        "tokensSavedPct": 85.3
+      },
+      "batchSearchRoundTrips": {
+        "queriesInOneCall": 5,
+        "roundTripCompressionRatio": 5.0
+      }
+    },
     "antigravityRuleCapBytes": 24000,
     "inlineResponseCapBytes": 9600,
     "schemas": {

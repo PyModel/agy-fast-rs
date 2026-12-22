@@ -61,7 +61,9 @@ command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found on PATH" >&2;
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found on PATH" >&2; exit 1; }
 
 cd "$REPO_ROOT"
+PUBLISHED_BIN=1
 if [[ -z "$BIN_PATH" ]]; then
+  PUBLISHED_BIN=0
   echo "==> Building release binary (cargo build --release --locked --bin agy-fast-mcp)..."
   cargo build --release --locked --bin agy-fast-mcp
   BIN_PATH="$REPO_ROOT/target/release/agy-fast-mcp"
@@ -71,7 +73,7 @@ fi
 mkdir -p "$(dirname "$OUT_PATH")"
 
 echo "==> Running release benchmarks ($SAMPLES samples per metric)..."
-python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" "$INK_PATH" "$BUDGETS_ONLY" <<'PY'
+python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" "$INK_PATH" "$BUDGETS_ONLY" "$PUBLISHED_BIN" <<'PY'
 import datetime
 import json
 import math
@@ -91,6 +93,7 @@ out_path = Path(sys.argv[3])
 samples = max(5, int(sys.argv[4]))
 ink_path_raw = sys.argv[5].strip() if len(sys.argv) > 5 else ""
 budgets_only = len(sys.argv) > 6 and sys.argv[6] == "1"
+published_bin = len(sys.argv) > 7 and sys.argv[7] == "1"
 
 sys.path.insert(0, str(repo_root / "scripts"))
 from bench_mcp import compare as compare_mcp_vs_ink
@@ -193,7 +196,63 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     home.mkdir()
     env = clean_env(home)
 
-    # 1. Exact sizes and token budgets. They do not depend on the load of the machine.
+    # 1. Exact sizes and token counts. They do not depend on the load of the machine.
+    outline_targets = [
+        "src/phase2/installer/bundle.rs",
+        "src/phase2/installer/shims.rs",
+        "src/phase2/installer/agy_cli.rs",
+        "src/phase2/installer/doctor/mod.rs",
+        "src/phase2/installer/install.rs",
+        "src/phase2/installer/mcp_config.rs",
+    ]
+    outline_raw_bytes = sum((repo_root / p).stat().st_size for p in outline_targets)
+    slice_files = [
+        "src/phase2/installer/bundle.rs",
+        "src/phase2/installer/shims.rs",
+    ]
+    slice_raw_bytes = sum((repo_root / p).stat().st_size for p in slice_files)
+
+    outline_args = {"cwd": str(repo_root), "paths": outline_targets, "mode": "skeleton"}
+    slice_args = {
+        "cwd": str(repo_root),
+        "symbols": [
+            "src/phase2/installer/bundle.rs::apply_native_install_paths",
+            "src/phase2/installer/shims.rs::sync_bin_shims",
+        ],
+    }
+    sizes_session = WarmMcpSession(bin_path, repo_root, env)
+    try:
+        outline_out_bytes = len(sizes_session.call_tool("quick_outline", outline_args)[1].encode("utf-8"))
+        slice_out_bytes = len(sizes_session.call_tool("read_slices", slice_args)[1].encode("utf-8"))
+    finally:
+        sizes_session.close()
+    outline_ratio = round(outline_raw_bytes / max(1, outline_out_bytes), 2)
+    slice_ratio = round(slice_raw_bytes / max(1, slice_out_bytes), 2)
+    compression = {
+        "quickOutline6RustFiles": {
+            "fileCount": len(outline_targets),
+            "rawBytes": outline_raw_bytes,
+            "rawEstTokens": est_tokens(outline_raw_bytes),
+            "batchedBytes": outline_out_bytes,
+            "batchedEstTokens": est_tokens(outline_out_bytes),
+            "reductionRatio": outline_ratio,
+            "tokensSavedPct": round((1.0 - (outline_out_bytes / outline_raw_bytes)) * 100.0, 1),
+        },
+        "readSlices2Symbols": {
+            "fileCount": len(slice_files),
+            "rawBytes": slice_raw_bytes,
+            "rawEstTokens": est_tokens(slice_raw_bytes),
+            "batchedBytes": slice_out_bytes,
+            "batchedEstTokens": est_tokens(slice_out_bytes),
+            "reductionRatio": slice_ratio,
+            "tokensSavedPct": round((1.0 - (slice_out_bytes / slice_raw_bytes)) * 100.0, 1),
+        },
+        "batchSearchRoundTrips": {
+            "queriesInOneCall": 5,
+            "roundTripCompressionRatio": 5.0,
+        },
+    }
+
     def measure_schema(extra_args: list[str]) -> dict[str, int]:
         _, resps = mcp_cold_roundtrip(env, extra_args)
         tools_json = json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))
@@ -205,25 +264,19 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     schema_minimal_profile = measure_schema(["--tools=batch_search,apply_edits,run_checks"])
     schema_readonly_profile = measure_schema(["--tools=batch_search,quick_outline,read_slices"])
 
-    default_rules_bytes = (repo_root / "rules" / "AGENTS.md").stat().st_size
-    compact_install_dir = tmp / "compact-install"
-    subprocess.run(
-        [
-            str(bin_path),
-            "install",
-            "--target",
-            str(compact_install_dir),
-            "--rules-profile",
-            "compact",
-            "--no-enable",
-            "--no-acp",
-            "--quiet",
-        ],
-        cwd=repo_root,
-        env=env,
-        check=True,
-    )
-    compact_rules_bytes = (compact_install_dir / "rules" / "AGENTS.md").stat().st_size
+    def measure_rules(profile: str) -> int:
+        target = tmp / f"{profile}-install"
+        subprocess.run(
+            [str(bin_path), "install", "--target", str(target), "--rules-profile", profile,
+             "--no-enable", "--no-acp", "--quiet"],
+            cwd=repo_root,
+            env=env,
+            check=True,
+        )
+        return (target / "rules" / "AGENTS.md").stat().st_size
+
+    default_rules_bytes = measure_rules("default")
+    compact_rules_bytes = measure_rules("compact")
 
     git_sha = subprocess.run(
         ["git", "rev-parse", "--short=12", "HEAD"],
@@ -234,10 +287,20 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     ).stdout.strip()
     plugin_ver = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
     bin_bytes = bin_path.stat().st_size
+    if published_bin:
+        version_line = subprocess.run([str(bin_path), "--version"], env=env, capture_output=True, text=True, check=True)
+        sizes_ver = version_line.stdout.split()[-1]
+    else:
+        # A checkout after a release has the version of that release, but not its files.
+        described = subprocess.run(
+            ["git", "describe", "--tags", "--match", "v*"], cwd=repo_root, capture_output=True, text=True, check=False
+        )
+        sizes_ver = described.stdout.strip().removeprefix("v") or plugin_ver
     budgets = {
-        "measuredOn": {"version": plugin_ver, "gitSha": git_sha},
+        "measuredOn": {"version": sizes_ver},
         "binaryBytes": bin_bytes,
         "binaryMb": round(bin_bytes / (1024 * 1024), 2),
+        "contextCompression": compression,
         "antigravityRuleCapBytes": 24000,
         "inlineResponseCapBytes": 9600,
         "schemas": {
@@ -283,21 +346,6 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
         hook_bytes = len(proc.stdout.encode("utf-8"))
 
     # 3. Warmed MCP read/search/outline/slice benchmarks against this real repository
-    outline_targets = [
-        "src/phase2/installer/bundle.rs",
-        "src/phase2/installer/shims.rs",
-        "src/phase2/installer/agy_cli.rs",
-        "src/phase2/installer/doctor/mod.rs",
-        "src/phase2/installer/install.rs",
-        "src/phase2/installer/mcp_config.rs",
-    ]
-    outline_raw_bytes = sum((repo_root / p).stat().st_size for p in outline_targets)
-    slice_files = [
-        "src/phase2/installer/bundle.rs",
-        "src/phase2/installer/shims.rs",
-    ]
-    slice_raw_bytes = sum((repo_root / p).stat().st_size for p in slice_files)
-
     warm = WarmMcpSession(bin_path, repo_root, env)
     try:
         # Warm-up 2 calls (excluded from stats)
@@ -328,30 +376,14 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
             batch_search_samples.append(ms)
 
         outline_samples: list[float] = []
-        outline_out_bytes = 0
         for _ in range(samples):
-            ms, text = warm.call_tool(
-                "quick_outline",
-                {"cwd": str(repo_root), "paths": outline_targets, "mode": "skeleton"},
-            )
+            ms, _ = warm.call_tool("quick_outline", outline_args)
             outline_samples.append(ms)
-            outline_out_bytes = len(text.encode("utf-8"))
 
         slice_samples: list[float] = []
-        slice_out_bytes = 0
         for _ in range(samples):
-            ms, text = warm.call_tool(
-                "read_slices",
-                {
-                    "cwd": str(repo_root),
-                    "symbols": [
-                        "src/phase2/installer/bundle.rs::apply_native_install_paths",
-                        "src/phase2/installer/shims.rs::sync_bin_shims",
-                    ],
-                },
-            )
+            ms, _ = warm.call_tool("read_slices", slice_args)
             slice_samples.append(ms)
-            slice_out_bytes = len(text.encode("utf-8"))
     finally:
         warm.close()
 
@@ -442,8 +474,6 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     conc_stats = summarize_ms(conc_samples)
     seq_stats = summarize_ms(seq_samples)
 
-    outline_ratio = round(outline_raw_bytes / max(1, outline_out_bytes), 2)
-    slice_ratio = round(slice_raw_bytes / max(1, slice_out_bytes), 2)
     conc_speedup = round(seq_stats["p50Ms"] / max(0.1, conc_stats["p50Ms"]), 2)
 
     data = {
@@ -475,30 +505,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
             "runChecks3Sequential": seq_stats,
             "runChecksConcurrencySpeedup": conc_speedup,
         },
-        "contextCompression": {
-            "quickOutline6RustFiles": {
-                "fileCount": len(outline_targets),
-                "rawBytes": outline_raw_bytes,
-                "rawEstTokens": est_tokens(outline_raw_bytes),
-                "batchedBytes": outline_out_bytes,
-                "batchedEstTokens": est_tokens(outline_out_bytes),
-                "reductionRatio": outline_ratio,
-                "tokensSavedPct": round((1.0 - (outline_out_bytes / outline_raw_bytes)) * 100.0, 1),
-            },
-            "readSlices2Symbols": {
-                "fileCount": len(slice_files),
-                "rawBytes": slice_raw_bytes,
-                "rawEstTokens": est_tokens(slice_raw_bytes),
-                "batchedBytes": slice_out_bytes,
-                "batchedEstTokens": est_tokens(slice_out_bytes),
-                "reductionRatio": slice_ratio,
-                "tokensSavedPct": round((1.0 - (slice_out_bytes / slice_raw_bytes)) * 100.0, 1),
-            },
-            "batchSearchRoundTrips": {
-                "queriesInOneCall": 5,
-                "roundTripCompressionRatio": 5.0,
-            },
-        },
+        "contextCompression": compression,
         "budgets": budgets,
         "antigravityRoundTripModel": {
             "methodology": "Combines measured local release-binary p50 execution latency with the wait of each Antigravity call: a review (measured with agy 1.6.1: about 0.4 s per shell call with automatic approval, 4.7 s with --mode auto) and a model turn. Both are configurable in the interactive chart.",

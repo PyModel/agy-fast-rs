@@ -7,6 +7,11 @@ on:
       - "site/**"
       - "CHANGELOG.md"
       - ".github/workflows/docs.yml"
+  # The merge of a release PR changes the version on the page, but the files of that version are public
+  # only when cargo-dist finishes. The page is deployed then, and not before.
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions: {}
@@ -16,8 +21,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    name: Check that the version is public
+    if: >-
+      github.event_name != 'workflow_run'
+      || (github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      deploy: ${{ steps.release.outputs.deploy }}
+    steps:
+      - name: Checkout repository
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look up the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          tag="v$(jq -r .version plugin.json)"
+          draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft || true)"
+          if [[ "$draft" == "false" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${tag} is not public yet. The page is deployed when its release is finished."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
   deploy:
     name: Deploy GitHub Pages
+    needs: version
+    if: needs.version.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:

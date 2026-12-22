@@ -187,6 +187,13 @@ class ReleaseConfigTests(unittest.TestCase):
         version = json.loads(read("plugin.json"))["version"]
         self.assertIn(f'<span class="brand-version">v{version}</span>', marked[0])
 
+    def test_the_site_is_deployed_with_the_changelog_and_after_the_release(self):
+        workflow = (release_config.ROOT / ".github/workflows/docs.yml").read_text(encoding="utf-8")
+        copy, upload = workflow.index("run: cp CHANGELOG.md site/CHANGELOG.md"), workflow.index("upload-pages-artifact")
+        self.assertLess(copy, upload)
+        self.assertIn('workflows: ["Release"]', workflow)
+        self.assertIn("if: needs.version.outputs.deploy == 'true'", workflow)
+
     def test_the_site_states_the_current_size_of_the_rules(self):
         root = release_config.ROOT
         budgets = json.loads((root / "site/data/benchmarks.json").read_text(encoding="utf-8"))["budgets"]

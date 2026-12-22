@@ -9,7 +9,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/release.sh [--dry-run] [--next | --version X.Y.Z]
 
-Bumps Cargo.toml, plugin.json, .release-please-manifest.json, and Cargo.lock
+Bumps Cargo.toml, plugin.json, .release-please-manifest.json, site/index.html, and Cargo.lock
 in strict SemVer steps, runs scripts/check.sh, and creates a local release
 commit + annotated vX.Y.Z tag without pushing.
 
@@ -91,7 +91,7 @@ fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "dry-run: current=${CURRENT} target=${TARGET} tag=${TAG}"
-  echo "dry-run: would update Cargo.toml, Cargo.lock, plugin.json, .release-please-manifest.json"
+  echo "dry-run: would update Cargo.toml, Cargo.lock, plugin.json, .release-please-manifest.json, site/index.html"
   exit 0
 fi
 
@@ -107,7 +107,8 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 BACKUP_DIR="$(mktemp -d)"
-MUTATED=(Cargo.toml Cargo.lock plugin.json .release-please-manifest.json)
+MUTATED=(Cargo.toml Cargo.lock plugin.json .release-please-manifest.json site/index.html)
+mkdir "$BACKUP_DIR/site"
 for f in "${MUTATED[@]}"; do
   cp "$f" "$BACKUP_DIR/$f"
 done
@@ -150,12 +151,19 @@ Path("Cargo.toml").write_text(updated_cargo, encoding="utf-8")
 plugin_path = Path("plugin.json")
 plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
 plugin_data["version"] = nxt
-plugin_path.write_text(json.dumps(plugin_data, indent=2) + "\n", encoding="utf-8")
+plugin_path.write_text(json.dumps(plugin_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 manifest_path = Path(".release-please-manifest.json")
 manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
 manifest_data["."] = nxt
 manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+
+page_path = Path("site/index.html")
+page = page_path.read_text(encoding="utf-8")
+badge = '<span class="brand-version">v{}</span>'
+if page.count(badge.format(cur)) != 1:
+    raise SystemExit("failed to bump the version in site/index.html")
+page_path.write_text(page.replace(badge.format(cur), badge.format(nxt)), encoding="utf-8")
 PY
 
 cargo update --workspace --offline

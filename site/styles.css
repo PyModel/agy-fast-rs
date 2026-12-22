@@ -929,7 +929,19 @@ tr:last-child td {
 }
 
 @media (max-width: 940px) {
-  .topbar-nav a:not(.keep-mobile) {
+  .topbar-nav a:not(.keep-mobile, .keep-tablet) {
+    display: none;
+  }
+}
+
+@media (max-width: 680px) {
+  .topbar-nav a.keep-tablet {
+    display: none;
+  }
+}
+
+@media (max-width: 400px) {
+  .brand > span {
     display: none;
   }
 }
