@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use agy_fast::outliners::brace_scanner::is_regex_start_context;
+use agy_fast::outliners::extract_symbols;
 use agy_fast::phase2::benchmark::suggest::{
     TuningRecommendation, format_recommendations_markdown,
     generate_tuning_recommendations_with_telemetry,
@@ -93,6 +94,15 @@ fn a_slash_after_a_property_named_like_a_keyword_divides() {
         let slash = line.find('/').unwrap_or_default();
         assert_eq!(is_regex_start_context(line, slash, 0), is_regex, "{line}");
     }
+
+    // A division that is read as a regex hides the brace before the next slash.
+    let source =
+        "function first() {\n  if (x) { y = 1..await / 2; } z = 3 / 4;\n}\nfunction second() {}\n";
+    let ends: Vec<_> = extract_symbols("a.js", source)
+        .iter()
+        .map(|s| (s.name.clone(), s.end_line))
+        .collect();
+    assert_eq!(ends, [("first".to_string(), 3), ("second".to_string(), 4)]);
 }
 
 /// A pattern applies to each line, but the search reads whole files for speed. There, `\A` and
