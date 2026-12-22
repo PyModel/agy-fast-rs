@@ -31,6 +31,7 @@ const CONFIG_KEY: &str = "routingReminders";
 
 const SEARCH: u8 = b's';
 const AGY_FAST: u8 = b'a';
+const AGY_FAST_MCP: u8 = b'm';
 const REMINDED: u8 = b'r';
 
 /// Searches before the first reminder; each later reminder needs twice as many.
@@ -51,7 +52,8 @@ const EMPTY: &str = "{}\n";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Observed {
     Search,
-    AgyFast,
+    AgyFastCli,
+    AgyFastMcp,
     Other,
 }
 
@@ -70,7 +72,7 @@ fn tally(markers: &[u8]) -> Tally {
     for &marker in markers {
         match marker {
             SEARCH => t.since += 1,
-            AGY_FAST => t.since = 0,
+            AGY_FAST | AGY_FAST_MCP => t.since = 0,
             REMINDED => {
                 t.since = 0;
                 t.reminders += 1;
@@ -104,7 +106,7 @@ fn observe(tool_call: &Value) -> Observed {
                 return Observed::Other;
             };
             if is_agy_fast_cli_command(cmd) {
-                Observed::AgyFast
+                Observed::AgyFastCli
             } else if count_readonly_searches(cmd) == 1 {
                 Observed::Search
             } else {
@@ -121,12 +123,12 @@ fn observe(tool_call: &Value) -> Observed {
                     .any(|s| mentions_agy_fast(s) || s == "fast")
             });
             if calls_agy_fast {
-                Observed::AgyFast
+                Observed::AgyFastMcp
             } else {
                 Observed::Other
             }
         }
-        Some(name) if name.starts_with("mcp_agy-fast_") => Observed::AgyFast,
+        Some(name) if name.starts_with("mcp_agy-fast_") => Observed::AgyFastMcp,
         _ => Observed::Other,
     }
 }
@@ -308,10 +310,14 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     }
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
-    let lacks_mcp = payload
-        .get("transcriptPath")
-        .and_then(Value::as_str)
-        .is_some_and(|p| cli_session_may_lack_mcp(Path::new(p), Instant::now() + MCP_CHECK_BUDGET));
+    let session_used_mcp = markers.contains(&AGY_FAST_MCP);
+    let lacks_mcp = !session_used_mcp
+        && payload
+            .get("transcriptPath")
+            .and_then(Value::as_str)
+            .is_some_and(|p| {
+                cli_session_may_lack_mcp(Path::new(p), Instant::now() + MCP_CHECK_BUDGET)
+            });
     let text = if lacks_mcp {
         cli_reminder_text(t.since, &cli)
     } else {
@@ -338,7 +344,8 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
         Some("PostToolUse") => {
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
                 Observed::Search => Some(SEARCH),
-                Observed::AgyFast => Some(AGY_FAST),
+                Observed::AgyFastCli => Some(AGY_FAST),
+                Observed::AgyFastMcp => Some(AGY_FAST_MCP),
                 Observed::Other => None,
             };
             if let Some(marker) = marker {
@@ -428,24 +435,27 @@ mod tests {
         assert_eq!(run("rg 'agy-fast-mcp --cli search' src"), Observed::Search);
         assert_eq!(
             run("\"/opt/x/agy-fast-mcp\" --cli search --text a"),
-            Observed::AgyFast
+            Observed::AgyFastCli
         );
-        assert_eq!(run("agy-fast --cli outline src/lib.rs"), Observed::AgyFast);
+        assert_eq!(
+            run("agy-fast --cli outline src/lib.rs"),
+            Observed::AgyFastCli
+        );
         let mcp = |args: Value| observe(&json!({"name": "mcp_tool", "args": args}));
         assert_eq!(
             mcp(json!({"ServerName": "agy-fast_fast", "ToolName": "batch_search"})),
-            Observed::AgyFast
+            Observed::AgyFastMcp
         );
         // Transcripts name the same step `call_mcp_tool`, with its arguments under `Arguments`.
         assert_eq!(
             observe(&json!({"name": "call_mcp_tool", "args": {
                 "ServerName": "agy-fast_fast", "ToolName": "batch_search", "Arguments": {"queries": []}
             }})),
-            Observed::AgyFast
+            Observed::AgyFastMcp
         );
         assert_eq!(
             observe(&json!({"name": "mcp_agy-fast_fast_batch_search", "args": {}})),
-            Observed::AgyFast
+            Observed::AgyFastMcp
         );
         assert_eq!(
             mcp(json!({"ServerName": "github", "ToolName": "search"})),

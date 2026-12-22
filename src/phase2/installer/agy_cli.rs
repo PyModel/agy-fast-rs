@@ -297,6 +297,16 @@ pub fn probe_agy_cli() -> AgyProbe {
     }
 }
 
+pub(crate) fn probe_agy_cli_version_with_timeout(timeout: Duration) -> Option<String> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let (true, out, err) = run_agy(&["--version"], timeout).ok()? else {
+        return None;
+    };
+    extract_semver_from_label(&format!("{out}\n{err}"))
+}
+
 pub fn install_plugin_via_agy(stage_dir: &Path) -> Result<(), String> {
     let s = stage_dir.to_string_lossy().into_owned();
     let (ok, out, err) = run_agy(&["plugin", "install", &s], AGY_INSTALL_TIMEOUT)?;

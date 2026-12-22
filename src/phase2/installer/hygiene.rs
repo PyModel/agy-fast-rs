@@ -14,7 +14,9 @@ use super::{
     ANTIGRAVITY_RULE_CAP_BYTES, ANTIGRAVITY_RULE_NEAR_CAP_BYTES, MAX_CONFIG_FILE_BYTES,
     canonicalize_entry_compare_path,
 };
-use crate::utils::cli_skills::{CLI_APP_DIR, CLI_SKILLS_WARN_BYTES, measure_cli_skills};
+use crate::utils::cli_skills::{
+    CLI_APP_DIR, CLI_SKILLS_WARN_BYTES, agy_version_fixes_cli_skills, measure_cli_skills,
+};
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
 
 pub const STORAGE_SCAN_BUDGET_MS: u64 = 1_500;
@@ -200,6 +202,16 @@ pub fn inspect_host_context_hygiene(
     home: &Path,
     gemini_override: Option<&str>,
 ) -> Value {
+    inspect_host_context_hygiene_with_agy_version(workspace_dir, home, gemini_override, None)
+}
+
+#[must_use]
+pub fn inspect_host_context_hygiene_with_agy_version(
+    workspace_dir: Option<&Path>,
+    home: &Path,
+    gemini_override: Option<&str>,
+    agy_version: Option<&str>,
+) -> Value {
     let deadline = Instant::now() + Duration::from_millis(HOST_HYGIENE_SCAN_BUDGET_MS);
     let mut partial = false;
     let default_g = home.join(".gemini");
@@ -342,6 +354,7 @@ pub fn inspect_host_context_hygiene(
     }
     let cli_skills = measure_cli_skills(&g_root.join(CLI_APP_DIR), deadline, None);
     partial |= cli_skills.as_ref().is_some_and(|s| s.partial);
+    let agy_fixes_cli_skills = agy_version_fixes_cli_skills(agy_version);
     json!({
         "ruleCapBytes": ANTIGRAVITY_RULE_CAP_BYTES,
         "oversizedRules": oversized.into_iter().map(|(l, b, t)| json!({"label": l, "bytes": b, "truncatedBytes": t})).collect::<Vec<_>>(),
@@ -349,7 +362,9 @@ pub fn inspect_host_context_hygiene(
         "mcpSurfaces": surfaces, "staleDisabledMcp": stale_mcp,
         "cliSkills": cli_skills.map(|s| json!({
             "dir": s.dir.to_string_lossy(), "skills": s.skills, "descriptionBytes": s.description_bytes,
-            "warnBytes": CLI_SKILLS_WARN_BYTES, "mayHideMcpTools": s.may_hide_mcp_tools(), "partial": s.partial,
+            "warnBytes": CLI_SKILLS_WARN_BYTES,
+            "mayHideMcpTools": s.may_hide_mcp_tools() && !agy_fixes_cli_skills,
+            "partial": s.partial,
         })),
         "partial": partial,
     })

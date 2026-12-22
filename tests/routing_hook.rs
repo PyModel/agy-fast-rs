@@ -555,3 +555,101 @@ fn state_file_stops_growing_at_its_size_cap() -> TestResult {
     assert_eq!(reminder(&pre(&home, CONV)?)?, None);
     Ok(())
 }
+
+#[test]
+fn mcp_call_in_conversation_keeps_mcp_reminder_despite_large_cli_skills() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let crowded = home.join("crowded-gemini");
+    write_skills(&crowded.join("antigravity-cli").join("skills"), 60, 1_000)?;
+    let conv = "c0ffee00-0000-4000-8000-00000000000d";
+
+    post(
+        &home,
+        conv,
+        "call_mcp_tool",
+        &json!({ "ServerName": "agy-fast_fast", "ToolName": "batch_search" }),
+    )?;
+    for _ in 0..3 {
+        post(
+            &home,
+            conv,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let text =
+        reminder(&pre_from(&home, &crowded, "antigravity-cli", conv)?)?.ok_or("no reminder")?;
+    assert!(
+        text.contains("`batch_search` call"),
+        "conversation with prior MCP call must keep MCP reminder: {text}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let crowded = home.join("crowded-gemini");
+    write_skills(&crowded.join("antigravity-cli").join("skills"), 60, 1_000)?;
+
+    let mock_bin = home.join("mock-bin");
+    fs::create_dir_all(&mock_bin)?;
+    let mock_agy = mock_bin.join("agy");
+    let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
+
+    let run_pre_with_mock = |conv: &str, ver: &str| -> Result<String, Box<dyn std::error::Error>> {
+        fs::write(&mock_agy, format!("#!/bin/sh\necho '{ver}'\n"))?;
+        fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+        for _ in 0..3 {
+            post(
+                &home,
+                conv,
+                "run_command",
+                &json!({"CommandLine": "rg -n a"}),
+            )?;
+        }
+        let logs = crowded
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conv)
+            .join(".system_generated")
+            .join("logs");
+        let payload = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv,
+            "cwd": home.to_string_lossy(),
+            "transcriptPath": logs.join("transcript_full.jsonl").to_string_lossy(),
+        });
+        let mut cmd = agy(&home);
+        cmd.env("PATH", &path_env);
+        let out = hook_with(cmd, payload.to_string().as_bytes())?;
+        Ok(reminder(&out)?.ok_or("no reminder")?)
+    };
+
+    let text_162 = run_pre_with_mock("c0ffee00-0000-4000-8000-00000000001a", "1.6.2")?;
+    assert!(
+        text_162.contains("`batch_search` call"),
+        "agy 1.6.2 keeps MCP tools: {text_162}"
+    );
+    assert!(
+        home.join(".gemini")
+            .join("cache")
+            .join("agy-fast")
+            .join("agy-cli-version.json")
+            .is_file(),
+        "agy CLI version should be cached"
+    );
+
+    // Replace mock binary with 1.6.1 (different length/mtime) and verify fallback activates.
+    let text_161 = run_pre_with_mock("c0ffee00-0000-4000-8000-00000000001b", "1.6.1 # older")?;
+    assert!(
+        text_161.contains("--cli search") && !text_161.contains("batch_search"),
+        "agy 1.6.1 must fall back to CLI-only reminder: {text_161}"
+    );
+    Ok(())
+}

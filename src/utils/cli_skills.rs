@@ -5,22 +5,176 @@
 //! call. The text size decides, not the number of skills: 200 skills with 20 KB and 100 skills with
 //! 45.6 KB kept the tools; 60 skills with 51.8 KB lost them, with or without other plugins and
 //! servers. Skills in `<gemini>/config/skills` do not have this effect.
+//!
+//! `agy` 1.6.2+ enforces its own context budget on excess skills and keeps `call_mcp_tool`
+//! declared even when `<gemini>/antigravity-cli/skills` exceeds 46 KB.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
-use crate::utils::fs_utils::read_regular_file_nofollow_prefix;
+use serde::{Deserialize, Serialize};
+
+use crate::phase2::installer::agy_cli::probe_agy_cli_version_with_timeout;
+use crate::utils::fs_utils::{
+    create_strict_dir_0700, read_regular_file_nofollow_bounded, read_regular_file_nofollow_prefix,
+    resolve_agy_fast_cache_dir, verify_real_dir_owned,
+};
+use crate::utils::host_compat::parse_host_semver;
 
 /// App data directory of the `agy` CLI below the Gemini root.
 pub(crate) const CLI_APP_DIR: &str = "antigravity-cli";
-/// Descriptions of this size are a risk. The real limit is between 45,560 and 51,780 bytes.
+/// Descriptions of this size are a risk on `agy <= 1.6.1`. The real limit is between 45,560 and
+/// 51,780 bytes.
 pub(crate) const CLI_SKILLS_WARN_BYTES: u64 = 46_000;
+/// First `agy` CLI version that clips excess skill descriptions while keeping `call_mcp_tool`.
+pub(crate) const CLI_SKILLS_FIXED_AGY_VERSION: (u64, u64, u64) = (1, 6, 2);
 
 const MAX_SKILLS: usize = 5_000;
 /// Front matter comes first in the file, so its head is enough.
 const MAX_FRONT_MATTER_BYTES: u64 = 16 * 1024;
+const VERSION_CACHE_FILE: &str = "agy-cli-version.json";
+const VERSION_CACHE_MAX_BYTES: u64 = 4096;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAgyVersion {
+    path: String,
+    len: u64,
+    mtime_ns: u128,
+    version: String,
+}
+
+/// True when the reported `agy` CLI version keeps `call_mcp_tool` despite large CLI skill sets.
+pub(crate) fn agy_version_fixes_cli_skills(version: Option<&str>) -> bool {
+    version
+        .and_then(parse_host_semver)
+        .is_some_and(|v| v >= CLI_SKILLS_FIXED_AGY_VERSION)
+}
+
+#[cfg(unix)]
+fn is_executable_agy_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_agy_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn locate_agy_binary() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    if let Some(ref paths) = path_var {
+        let names: &[&str] = if cfg!(windows) {
+            &["agy.exe", "agy.cmd", "agy.bat", "agy"]
+        } else {
+            &["agy"]
+        };
+        for dir in std::env::split_paths(paths) {
+            for name in names {
+                let cand = dir.join(name);
+                if is_executable_agy_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if path_var.as_ref().is_some_and(|v| v.is_empty()) {
+            return None;
+        }
+        let raw_home = std::env::var_os("HOME")?;
+        if !Path::new(&raw_home).is_absolute() {
+            return None;
+        }
+        let local_bin = Path::new(&raw_home).join(".local").join("bin").join("agy");
+        if is_executable_agy_file(&local_bin) {
+            return Some(local_bin);
+        }
+    }
+    None
+}
+
+fn version_cache_path(create: bool) -> Option<PathBuf> {
+    let resolved = resolve_agy_fast_cache_dir::<std::hash::RandomState>(None, None, true)?;
+    let dir = if create {
+        create_strict_dir_0700(&resolved.target_dir, &resolved.strict_dirs)?
+    } else {
+        if !resolved
+            .strict_dirs
+            .iter()
+            .all(|d| verify_real_dir_owned(d))
+        {
+            return None;
+        }
+        std::fs::canonicalize(&resolved.target_dir)
+            .ok()
+            .filter(|d| verify_real_dir_owned(d))?
+    };
+    Some(dir.join(VERSION_CACHE_FILE))
+}
+
+/// Resolves the installed `agy` CLI version, caching by binary path, size, and mtime so hot hooks
+/// avoid spawning the 300 MB CLI binary on every invocation.
+fn cached_agy_cli_version(deadline: Instant) -> Option<String> {
+    let bin = locate_agy_binary()?;
+    let canon = std::fs::canonicalize(&bin).unwrap_or(bin);
+    let meta = std::fs::metadata(&canon).ok()?;
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let path_str = canon.to_string_lossy().into_owned();
+
+    if let Some(cache_file) = version_cache_path(false)
+        && let Ok(bytes) =
+            read_regular_file_nofollow_bounded(&cache_file, VERSION_CACHE_MAX_BYTES, true)
+        && let Ok(entry) = serde_json::from_slice::<CachedAgyVersion>(&bytes)
+        && entry.path == path_str
+        && entry.len == len
+        && entry.mtime_ns == mtime_ns
+    {
+        return Some(entry.version);
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let version = probe_agy_cli_version_with_timeout(remaining)?;
+    if let Some(cache_file) = version_cache_path(true)
+        && let Ok(payload) = serde_json::to_vec(&CachedAgyVersion {
+            path: path_str,
+            len,
+            mtime_ns,
+            version: version.clone(),
+        })
+    {
+        let _ = write_version_cache_file(&cache_file, &payload);
+    }
+    Some(version)
+}
+
+fn write_version_cache_file(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "missing parent"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".agy-cli-version.")
+        .tempfile_in(parent)?;
+    std::io::Write::write_all(&mut tmp, payload)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = tmp.persist(path);
+    Ok(())
+}
 
 /// Skills found in the CLI skills directory and the size of their descriptions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,13 +291,21 @@ pub(crate) fn measure_cli_skills(
 ///
 /// The transcript path names the Gemini root in use, which `HOME` does not when the host runs with
 /// another one. Other hosts keep their transcripts elsewhere, so they give `false`.
+/// When `agy` is known to be `>= 1.6.2`, CLI sessions retain MCP tools under large skill sets and
+/// return `false` without scanning the skills directory.
 pub(crate) fn cli_session_may_lack_mcp(transcript: &Path, deadline: Instant) -> bool {
-    transcript
+    let Some(app) = transcript
         .ancestors()
         .find(|dir| dir.file_name() == Some(OsStr::new("brain")))
         .and_then(Path::parent)
         .filter(|app| app.is_absolute() && app.file_name() == Some(OsStr::new(CLI_APP_DIR)))
-        .and_then(|app| measure_cli_skills(app, deadline, Some(CLI_SKILLS_WARN_BYTES)))
+    else {
+        return false;
+    };
+    if agy_version_fixes_cli_skills(cached_agy_cli_version(deadline).as_deref()) {
+        return false;
+    }
+    measure_cli_skills(app, deadline, Some(CLI_SKILLS_WARN_BYTES))
         .is_some_and(|skills| skills.may_hide_mcp_tools())
 }
 
@@ -181,5 +343,16 @@ mod tests {
         ] {
             assert!(!cli_session_may_lack_mcp(Path::new(path), soon), "{path}");
         }
+    }
+
+    #[test]
+    fn agy_version_threshold_recognizes_1_6_2_fix() {
+        assert!(!agy_version_fixes_cli_skills(None));
+        assert!(!agy_version_fixes_cli_skills(Some("1.6.1")));
+        assert!(!agy_version_fixes_cli_skills(Some("1.5.99")));
+        assert!(agy_version_fixes_cli_skills(Some("1.6.2")));
+        assert!(agy_version_fixes_cli_skills(Some("v1.6.2")));
+        assert!(agy_version_fixes_cli_skills(Some("1.7.0")));
+        assert!(agy_version_fixes_cli_skills(Some("2.0.0")));
     }
 }

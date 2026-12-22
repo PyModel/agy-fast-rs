@@ -88,6 +88,7 @@ static WORD_VITEST_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)\bvitest\b").ok());
 static WORD_JEST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\bjest\b").ok());
 static WORD_MOCHA_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\bmocha\b").ok());
+static WORD_BUN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\bbun\b").ok());
 static WORD_NODE_TEST_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)\bnode\b[^&|;\n]*--test\b|\bscripts[\\/]test\b").ok());
 static WORD_PYTEST_RE: LazyLock<Option<Regex>> =

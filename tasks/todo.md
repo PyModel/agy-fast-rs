@@ -1,29 +1,27 @@
-# MCP Visibility in agy CLI Sessions and Lone-Search Reminders
+# Live Session Monitoring & 0.9.0 Robustness / Performance Fixes
 
-Branch: `fix/cli-mcp-visibility` (from `origin/main` `4fdf38c`).
+Branch: `fix/session-perf-and-robustness` (from `main` `95634c1`).
 
 ## Acceptance Criteria
 
-- [x] `S1` `doctor` warns when the skill descriptions in `<gemini>/antigravity-cli/skills` can hide every MCP tool from `agy` CLI sessions (`hostHygiene.cliSkills`, tuning id `cli-skills-hide-mcp`), and when a telemetry source has many session starts and `--cli` calls but hardly any MCP calls (`mcpRarelyUsed`, tuning id `mcp-tools-unused`). `ok` does not change.
-- [x] `S2` The routing hook counts a command only when it has exactly one search. A pipeline is one search. `benchmark analyze` keeps its definition.
-- [x] `S3` The reminder names only the `--cli` command when the CLI session of the `transcriptPath` has the `S1` condition. Other sessions keep `batch_search` first.
-- [x] `S5` `rules/AGENTS.md` no longer says that `agy -p` has no MCP tools.
+- [x] `F1` Dashboard browser launch (`try_open_browser`) reaps its spawned child process without blocking server startup so no `<defunct>` zombie persists.
+- [x] `F2` Dashboard live watcher shares one file discovery pass per tick across all cached windows, uses a `brain/` directory-mtime fast path with pending-session tracking and periodic resync, skips session cloning when unchanged, bounds cold-scan parse worker concurrency (`<= 6`), and uses calm default polling (`250ms` telemetry / `3s` transcript / `10s` source rediscovery).
+- [x] `F3` `cli_skills` / `routing-hook` / `doctor` recognize `agy >= 1.6.2` (where CLI clips excess skills under context budget and keeps `call_mcp_tool`) via a binary-metadata-keyed version cache, and `routing-hook` records MCP calls (`m`) separately from `--cli` (`a`) so MCP-capable sessions skip the 619-file skill scan and receive MCP `batch_search` reminders instead of `--cli`-only reminders. `agy <= 1.6.1` and unversioned hosts keep conservative fallback.
+- [x] `F4` Workspace snapshot test-runner detection recognizes `bun` (`bun` command in `scripts.test` and `bunfig.toml`) before falling back to `node:test`, so a `bun <dir>/scripts/test-suite.mjs` script is reported as `bun` instead of `node:test`.
+- [x] `V1` Full `./scripts/check.sh` passes (fmt, clippy, Windows portability & cross-target clippy, deny, doc, nextest + doctests, MSRV 1.88.0, release build) plus live before/after benchmarks.
 
-## Evidence
+## Live Evidence (2026-12-22, agy 1.6.2 + agy-fast-mcp 0.9.0)
 
-- Isolated `agy` 1.6.1 homes (`--gemini_dir`), one real `call_mcp_tool` request each. Tools offered: 20 skills / 10.0 KB, 57 / 17.6 KB, 200 / 20.5 KB, 100 / 45.6 KB. Tools missing: 60 / 51.8 KB (also with agy-fast as the only plugin and server), 170 / 54.2 KB, 150 / 69.6 KB, 200 / 91.4 KB, 300 / 124.4 KB, 617 / 225.6 KB. `doctor` gives the matching verdict for each of them.
-- The size decides, not the number of skills, so the check measures description bytes.
-- Replay of 172 recorded sessions through both hook binaries: 185 reminders before, 76 after.
+- Active monorepo session (+ 7 subagents, `agy-fast-mcp`): 89 events since 0.9.0 install, 0 errors, `1.16s` CPU in `20m48s`, `63 MB` RSS; `batch_search` warm `3–36 ms`, `quick_outline` `3.6 ms` (35 KB -> 7.8 KB).
+- Live `agy-fast dashboard`: burned `7m44s` CPU in `14m54s` wall (~52% CPU continuously), `314–390 MB` RSS (`332 MB Malloc Small`), leaked a `<defunct>` browser launcher child.
+- Live `routing-hook` on `agy 1.6.2` with 619 skills (221 KB) in `<gemini>/antigravity-cli/skills`: took `20–62 ms` (up to `331 ms`) per reminder and injected `--cli`-only hints, steering subagents onto cold `--cli` searches instead of warm MCP `batch_search`.
+- Live `session-start` on a Bun + pnpm monorepo: reported `Env: pnpm | test: node:test` despite `"test": "bun tooling/scripts/test-suite.mjs"` and `bunfig.toml`.
 
-- Interactive mode (`--prompt-interactive`) gives the same results: tools offered with 99 linked skills (32 KB) plus 619 in `config/skills`, missing with 617 linked skills.
+## Verified Before/After Results
 
-## Review Fixes (PR #44)
-
-- [x] `R1` The `--cli`-only reminder keeps a long resolved path in a shorter text before it uses the bare name.
-- [x] `R2` `cliSkills.partial` is `true` when an entry or the directory cannot be read, and when the front matter is longer than the 16 KiB prefix.
-- Declined: record the reminder only after the skill scan. A stalled disk would then delay every model call; now it can delay at most three calls per conversation.
-
-## Open
-
-- [x] `S4` The "1-1.5 s review" figure was wrong. `agy` 1.6.1 needs 0.40 s for a trivial shell call with automatic approval (n = 10) and 4.73 s with `--mode auto` (n = 11, one session each). The rules now give no number. `evals/measure_docs_benchmarks.sh` and the site still use about 1.3 s.
-- [x] `S6` One of 246 `session_start` events had `no_payload`. An empty input gives a valid `{}` and exit 0, so a user sees no fault. The caller is not proven: a session started 0.3 s before, and direct test runs were active at that time.
+- `./scripts/check.sh`: PASS (123s; fmt, clippy, Windows portability & cross-target clippy, deny, rustdoc, full nextest suite, doctests, MSRV 1.88.0, cargo-dist sync).
+- `cargo build --release --locked --bin agy-fast-mcp`: PASS.
+- `dashboard` on real 3,184-file corpus: `walkMs` `125.1 ms -> 0.2 ms` (625x faster), 12s steady CPU `3.06 s (25.5% core) -> 0.63 s (5.2% core)` (4.9x less CPU; live multi-window 0.9.0 burned `7m44s` CPU in `14m54s` = 52% core), RSS `115.1 MB -> 101.5 MB` (live 0.9.0 held `314–390 MB`), zombie browser child reaped.
+- `routing-hook` on `agy 1.6.2` (619 CLI skills / 221 KB): warm `11.2 ms -> 5.2 ms` (live 0.9.0 `20–62 ms`), switched from `--cli`-only to MCP `batch_search` + CLI fallback.
+- `doctor` on `agy 1.6.2`: `cliSkills.mayHideMcpTools` `true -> false`.
+- `session-start` on a Bun + pnpm monorepo: `Env: pnpm | test: node:test` -> `Env: pnpm | test: bun`.

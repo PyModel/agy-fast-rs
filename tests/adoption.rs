@@ -34,6 +34,30 @@ async fn snapshot_accepts_unlimited_byte_budget() -> TestResult {
 }
 
 #[tokio::test]
+async fn snapshot_detects_bun_test_runner_over_node_test() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"bun tooling/scripts/test-suite.mjs"}}"#,
+    )?;
+    fs::write(
+        tmp.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )?;
+    fs::write(tmp.path().join("bunfig.toml"), "[test]\n")?;
+    let snapshot = agy_fast::utils::snapshot::build_workspace_snapshot(tmp.path(), 1500).await?;
+    assert!(
+        snapshot.contains("test: bun"),
+        "expected bun test runner in snapshot, got:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("test: node:test"),
+        "bun scripts/test-suite.mjs must not misdetect as node:test:\n{snapshot}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_endings_keep_literal_carriage_returns() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("text.txt");

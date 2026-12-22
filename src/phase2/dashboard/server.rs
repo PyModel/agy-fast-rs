@@ -38,9 +38,9 @@ const MAX_HTTP_CONNS: usize = 32;
 const MAX_SSE_CONNS: usize = 16;
 const MAX_CACHED_WINDOWS: usize = 4;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
-const DEFAULT_POLL_MS: u64 = 50;
-const TRANSCRIPT_POLL_EVERY_TICKS: u32 = 40;
-const REDISCOVER_EVERY_TICKS: u32 = 20;
+const DEFAULT_POLL_MS: u64 = 250;
+const TRANSCRIPT_POLL_EVERY_TICKS: u32 = 12;
+const REDISCOVER_EVERY_TICKS: u32 = 40;
 
 /// Configuration for [`DashboardServer`].
 #[derive(Debug, Clone)]
