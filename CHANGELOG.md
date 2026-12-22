@@ -4,6 +4,39 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/PyModel/agy-fast-rs/compare/v0.8.2...v0.9.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* close the review findings on the combined branch ([66f1963](https://github.com/PyModel/agy-fast-rs/commit/66f196346b4851626e5f933a438d64bb312b881d))
+* **doctor,routing:** detect CLI sessions that lose the MCP tools ([1969d0d](https://github.com/PyModel/agy-fast-rs/commit/1969d0d2160cfa7bec3e6fc34612b1543dfc1d1b))
+* **doctor:** detect and repair installs that Antigravity cannot load ([430472e](https://github.com/PyModel/agy-fast-rs/commit/430472e3ea59f7223a5d6d564f3a7fa159b2ceff))
+* **doctor:** detect CLI sessions that lose the MCP tools ([4cef6e9](https://github.com/PyModel/agy-fast-rs/commit/4cef6e938c8cfe21395984e289d251de0c6d258d))
+* **doctor:** fail when Antigravity cannot load the plugin ([6542a2e](https://github.com/PyModel/agy-fast-rs/commit/6542a2e90e7dd3aa72b36891c86e3a02541ee665))
+* **doctor:** keep the scope in repairs and recheck an update ([6d8431f](https://github.com/PyModel/agy-fast-rs/commit/6d8431fd4440f01ceeff3dff4feb70b3e308fd57))
+* **doctor:** print a foreign plugin path in one form ([44f48cf](https://github.com/PyModel/agy-fast-rs/commit/44f48cfd5a4b8020fdd53c0ebaefa65a59d87d11))
+* **doctor:** report a disabled server and hidden tools ([c0c33f7](https://github.com/PyModel/agy-fast-rs/commit/c0c33f752826afe819f778abb3c488f5215bfb92))
+* **doctor:** report skipped skill text and keep long CLI paths ([8465402](https://github.com/PyModel/agy-fast-rs/commit/846540294998822e04c1de7c0fb565a00c465177))
+* **edits:** name the file of a failed write ([fc98958](https://github.com/PyModel/agy-fast-rs/commit/fc98958d63841f35e15259a34f884ccc857b8e4a))
+* **install:** check large archives and uninstall what was selected ([3160b4f](https://github.com/PyModel/agy-fast-rs/commit/3160b4fc0622724bd16e86784117bbe849d20dc8))
+* **install:** close the findings of an independent review ([b0e0874](https://github.com/PyModel/agy-fast-rs/commit/b0e08744e0440146b9b21de2b586e67c11c84d47))
+* **install:** keep repository copies and lock out parallel installs ([001ca92](https://github.com/PyModel/agy-fast-rs/commit/001ca928bd0405495632b4611d184eb338e802cd))
+* **install:** leave no copy on Windows and wait for a live install ([bbee900](https://github.com/PyModel/agy-fast-rs/commit/bbee9001e9f4f8700fe53f2e2ea61eb19309d407))
+* **install:** lock files behind a link and keep large local rules ([4826234](https://github.com/PyModel/agy-fast-rs/commit/4826234eefa0a584a999a071a9a684e91621056c))
+* **install:** lock files behind a link and never drop a large local rule ([1a62b37](https://github.com/PyModel/agy-fast-rs/commit/1a62b375f1b957ecdd047de203a3be123729c69e))
+* **install:** protect other installs, backups and projects ([8235962](https://github.com/PyModel/agy-fast-rs/commit/823596272395af86ab499ab666f42996a99c27ae))
+* **install:** recover from damaged, interrupted and parallel installs ([1c6abb3](https://github.com/PyModel/agy-fast-rs/commit/1c6abb3976d810424064d5ae7160b48f1fc1914c))
+* **install:** repair a manifest without a name and explain a foreign one ([7ea8c87](https://github.com/PyModel/agy-fast-rs/commit/7ea8c8784724486eff93cd9af3067d4ba17fac8c))
+* **rules:** stop saying that agy -p has no MCP tools ([dde636f](https://github.com/PyModel/agy-fast-rs/commit/dde636fd7b0b3fe57375ff5b65ef464d77a55f98))
+* **update:** name the cause when a tag lookup fails ([449e7f3](https://github.com/PyModel/agy-fast-rs/commit/449e7f33a2fe3b62cee6749f39113ce2abd84764))
+* **update:** name the GitHub rate limit and the way out ([1cfb1fc](https://github.com/PyModel/agy-fast-rs/commit/1cfb1fca88c5c898e888cd7e5fa2f46797eaa59b))
+
+
+### Documentation
+
+* **rules:** state the real cost of a tool call ([e835c3c](https://github.com/PyModel/agy-fast-rs/commit/e835c3c2963689a192985feea43406c46eeeecad))
+
 ## [0.8.2](https://github.com/PyModel/agy-fast-rs/compare/v0.8.1...v0.8.2) (2026-12-21)
 
 
