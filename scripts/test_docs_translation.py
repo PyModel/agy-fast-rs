@@ -164,7 +164,8 @@ def rows_and_items(text: str) -> list[str]:
     marks = []
     for line in without_fences(text).splitlines():
         if line.lstrip().startswith("|"):
-            marks.append(f"{len(re.findall(r'(?<!\\)\|', line)) - 1} cells")
+            cells = len(re.findall(r"(?<!\\)\|", line)) - 1
+            marks.append(f"{cells} cells")
         elif item := re.match(r" *([-*]|\d+\.) ", line):
             marks.append(item[0])
     return marks

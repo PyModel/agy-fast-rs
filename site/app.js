@@ -244,10 +244,7 @@ const langToggle = document.getElementById("lang-toggle");
 langToggle?.addEventListener("click", () => {
   // The highlight in the list can be old, so look at the page. #budgets is inside #benchmarks: the last match is the closest.
   const line = window.innerHeight * 0.3;
-  const current = sections.findLast((section) => {
-    const { top, bottom } = section.getBoundingClientRect();
-    return top <= line && bottom > line;
-  });
+  const current = sections.findLast((section) => section.getBoundingClientRect().top <= line);
   langToggle.hash = current ? current.id : window.location.hash;
 });
 
