@@ -93,44 +93,50 @@
     }
   },
   "budgets": {
+    "measuredOn": {
+      "version": "0.9.0",
+      "gitSha": "21025936f008"
+    },
+    "binaryBytes": 9043920,
+    "binaryMb": 8.62,
     "antigravityRuleCapBytes": 24000,
     "inlineResponseCapBytes": 9600,
     "schemas": {
       "fullStandard": {
-        "bytes": 5561,
-        "estTokens": 1391,
+        "bytes": 5597,
+        "estTokens": 1400,
         "toolCount": 5
       },
       "fullMinimalCompat": {
-        "bytes": 5035,
-        "estTokens": 1259,
+        "bytes": 5071,
+        "estTokens": 1268,
         "toolCount": 5
       },
       "minimalProfile": {
-        "bytes": 3854,
-        "estTokens": 964,
+        "bytes": 3914,
+        "estTokens": 979,
         "toolCount": 3
       },
       "readonlyProfile": {
-        "bytes": 2978,
-        "estTokens": 745,
+        "bytes": 3003,
+        "estTokens": 751,
         "toolCount": 3
       }
     },
     "rules": {
       "default": {
-        "bytes": 3953,
-        "estTokens": 989
+        "bytes": 1477,
+        "estTokens": 370
       },
       "compact": {
-        "bytes": 2731,
-        "estTokens": 683
+        "bytes": 932,
+        "estTokens": 233
       }
     }
   },
   "antigravityRoundTripModel": {
-    "methodology": "Combines measured local release-binary p50 execution latency with Antigravity's serial per-call cloud safety review (1.1s-1.5s, midpoint 1.3s) and model turn latency (configurable in the interactive chart).",
-    "defaultReviewMs": 1300,
+    "methodology": "Combines measured local release-binary p50 execution latency with the wait of each Antigravity call: a review (measured with agy 1.6.1: about 0.4 s per shell call with automatic approval, 4.7 s with --mode auto) and a model turn. Both are configurable in the interactive chart.",
+    "defaultReviewMs": 400,
     "defaultModelStepMs": 800,
     "workflows": [
       {

@@ -8,12 +8,17 @@ set -euo pipefail
 #
 # Usage:
 #   ./evals/measure_docs_benchmarks.sh [--out site/data/benchmarks.json] [--samples 25] [--ink /path/to/INK-Q/agy-fast]
+#   ./evals/measure_docs_benchmarks.sh --budgets-only [--bin /path/to/published/agy-fast-mcp]
+#     Refreshes only the sizes and token budgets, also on a busy machine. Run it after a change of rules/AGENTS.md.
+#     --bin measures that binary and builds none.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_PATH="$REPO_ROOT/site/data/benchmarks.json"
 SAMPLES=25
 INK_PATH=""
+BUDGETS_ONLY=0
+BIN_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,8 +37,17 @@ while [[ $# -gt 0 ]]; do
       INK_PATH="$2"
       shift 2
       ;;
+    --bin)
+      [[ $# -ge 2 ]] || { echo "ERROR: Missing path after --bin" >&2; exit 2; }
+      BIN_PATH="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+      shift 2
+      ;;
+    --budgets-only)
+      BUDGETS_ONLY=1
+      shift
+      ;;
     -h|--help)
-      sed -n '4,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '4,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -47,16 +61,17 @@ command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found on PATH" >&2;
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found on PATH" >&2; exit 1; }
 
 cd "$REPO_ROOT"
-echo "==> Building release binary (cargo build --release --locked --bin agy-fast-mcp)..."
-cargo build --release --locked --bin agy-fast-mcp
-
-BIN_PATH="$REPO_ROOT/target/release/agy-fast-mcp"
+if [[ -z "$BIN_PATH" ]]; then
+  echo "==> Building release binary (cargo build --release --locked --bin agy-fast-mcp)..."
+  cargo build --release --locked --bin agy-fast-mcp
+  BIN_PATH="$REPO_ROOT/target/release/agy-fast-mcp"
+fi
 [[ -x "$BIN_PATH" ]] || { echo "ERROR: Release binary not found at $BIN_PATH" >&2; exit 1; }
 
 mkdir -p "$(dirname "$OUT_PATH")"
 
 echo "==> Running release benchmarks ($SAMPLES samples per metric)..."
-python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" "$INK_PATH" <<'PY'
+python3 - "$REPO_ROOT" "$BIN_PATH" "$OUT_PATH" "$SAMPLES" "$INK_PATH" "$BUDGETS_ONLY" <<'PY'
 import datetime
 import json
 import math
@@ -75,6 +90,7 @@ bin_path = Path(sys.argv[2])
 out_path = Path(sys.argv[3])
 samples = max(5, int(sys.argv[4]))
 ink_path_raw = sys.argv[5].strip() if len(sys.argv) > 5 else ""
+budgets_only = len(sys.argv) > 6 and sys.argv[6] == "1"
 
 sys.path.insert(0, str(repo_root / "scripts"))
 from bench_mcp import compare as compare_mcp_vs_ink
@@ -177,7 +193,72 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     home.mkdir()
     env = clean_env(home)
 
-    # 1. Cold start (spawn -> initialize + tools/list -> exit)
+    # 1. Exact sizes and token budgets. They do not depend on the load of the machine.
+    def measure_schema(extra_args: list[str]) -> dict[str, int]:
+        _, resps = mcp_cold_roundtrip(env, extra_args)
+        tools_json = json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))
+        b = len(tools_json.encode("utf-8"))
+        return {"bytes": b, "estTokens": est_tokens(b), "toolCount": len(resps[1]["result"]["tools"])}
+
+    schema_full = measure_schema([])
+    schema_full_minimal_compat = measure_schema(["--schema-compat=minimal"])
+    schema_minimal_profile = measure_schema(["--tools=batch_search,apply_edits,run_checks"])
+    schema_readonly_profile = measure_schema(["--tools=batch_search,quick_outline,read_slices"])
+
+    default_rules_bytes = (repo_root / "rules" / "AGENTS.md").stat().st_size
+    compact_install_dir = tmp / "compact-install"
+    subprocess.run(
+        [
+            str(bin_path),
+            "install",
+            "--target",
+            str(compact_install_dir),
+            "--rules-profile",
+            "compact",
+            "--no-enable",
+            "--no-acp",
+            "--quiet",
+        ],
+        cwd=repo_root,
+        env=env,
+        check=True,
+    )
+    compact_rules_bytes = (compact_install_dir / "rules" / "AGENTS.md").stat().st_size
+
+    git_sha = subprocess.run(
+        ["git", "rev-parse", "--short=12", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    plugin_ver = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
+    bin_bytes = bin_path.stat().st_size
+    budgets = {
+        "measuredOn": {"version": plugin_ver, "gitSha": git_sha},
+        "binaryBytes": bin_bytes,
+        "binaryMb": round(bin_bytes / (1024 * 1024), 2),
+        "antigravityRuleCapBytes": 24000,
+        "inlineResponseCapBytes": 9600,
+        "schemas": {
+            "fullStandard": schema_full,
+            "fullMinimalCompat": schema_full_minimal_compat,
+            "minimalProfile": schema_minimal_profile,
+            "readonlyProfile": schema_readonly_profile,
+        },
+        "rules": {
+            "default": {"bytes": default_rules_bytes, "estTokens": est_tokens(default_rules_bytes)},
+            "compact": {"bytes": compact_rules_bytes, "estTokens": est_tokens(compact_rules_bytes)},
+        },
+    }
+    if budgets_only:
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+        data["budgets"] = budgets
+        out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote the sizes and token budgets of v{plugin_ver} to {out_path}")
+        sys.exit(0)
+
+    # 1b. Cold start (spawn -> initialize + tools/list -> exit)
     cold_samples: list[float] = []
     for _ in range(samples):
         ms, _ = mcp_cold_roundtrip(env)
@@ -344,50 +425,9 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     finally:
         warm_edit.close()
 
-    # 6. Schema & Rules exact byte/token footprints
-    def measure_schema(extra_args: list[str]) -> dict[str, int]:
-        _, resps = mcp_cold_roundtrip(env, extra_args)
-        tools_json = json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))
-        b = len(tools_json.encode("utf-8"))
-        return {"bytes": b, "estTokens": est_tokens(b), "toolCount": len(resps[1]["result"]["tools"])}
-
-    schema_full = measure_schema([])
-    schema_full_minimal_compat = measure_schema(["--schema-compat=minimal"])
-    schema_minimal_profile = measure_schema(["--tools=batch_search,apply_edits,run_checks"])
-    schema_readonly_profile = measure_schema(["--tools=batch_search,quick_outline,read_slices"])
-
-    default_rules_bytes = (repo_root / "rules" / "AGENTS.md").stat().st_size
-    compact_install_dir = tmp / "compact-install"
-    subprocess.run(
-        [
-            str(bin_path),
-            "install",
-            "--target",
-            str(compact_install_dir),
-            "--rules-profile",
-            "compact",
-            "--no-enable",
-            "--no-acp",
-            "--quiet",
-        ],
-        cwd=repo_root,
-        env=env,
-        check=True,
-    )
-    compact_rules_bytes = (compact_install_dir / "rules" / "AGENTS.md").stat().st_size
-
     rustc_ver = subprocess.run(
         ["rustc", "--version"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    git_sha = subprocess.run(
-        ["git", "rev-parse", "--short=12", "HEAD"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    plugin_ver = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"]
-    bin_bytes = bin_path.stat().st_size
 
     for timings in (cold_samples, hook_samples, batch_search_samples, outline_samples,
                     slice_samples, apply_edit_samples, conc_samples, seq_samples):
@@ -459,23 +499,10 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
                 "roundTripCompressionRatio": 5.0,
             },
         },
-        "budgets": {
-            "antigravityRuleCapBytes": 24000,
-            "inlineResponseCapBytes": 9600,
-            "schemas": {
-                "fullStandard": schema_full,
-                "fullMinimalCompat": schema_full_minimal_compat,
-                "minimalProfile": schema_minimal_profile,
-                "readonlyProfile": schema_readonly_profile,
-            },
-            "rules": {
-                "default": {"bytes": default_rules_bytes, "estTokens": est_tokens(default_rules_bytes)},
-                "compact": {"bytes": compact_rules_bytes, "estTokens": est_tokens(compact_rules_bytes)},
-            },
-        },
+        "budgets": budgets,
         "antigravityRoundTripModel": {
-            "methodology": "Combines measured local release-binary p50 execution latency with Antigravity's serial per-call cloud safety review (1.1s-1.5s, midpoint 1.3s) and model turn latency (configurable in the interactive chart).",
-            "defaultReviewMs": 1300,
+            "methodology": "Combines measured local release-binary p50 execution latency with the wait of each Antigravity call: a review (measured with agy 1.6.1: about 0.4 s per shell call with automatic approval, 4.7 s with --mode auto) and a model turn. Both are configurable in the interactive chart.",
+            "defaultReviewMs": 400,
             "defaultModelStepMs": 800,
             "workflows": [
                 {

@@ -116,4 +116,6 @@ Regenerate `site/data/benchmarks.json` (including head-to-head TypeScript compar
 python3 scripts/generate_benchmark_charts.py
 ```
 
-Omit `--ink` to regenerate only the standalone `agy-fast-rs` release benchmarks.
+Omit `--ink` to regenerate only the standalone `agy-fast-rs` release benchmarks. After a change of `rules/AGENTS.md`, run `./evals/measure_docs_benchmarks.sh --budgets-only`: it refreshes the sizes and token budgets, which do not depend on the load of the machine.
+
+release-please writes the version into `site/index.html`, so each release also deploys the page. The page renders `CHANGELOG.md`, which `docs.yml` copies next to it. For a local preview: `cp CHANGELOG.md site/ && python3 -m http.server --directory site`.

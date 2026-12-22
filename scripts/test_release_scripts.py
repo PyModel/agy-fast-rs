@@ -177,6 +177,26 @@ class ReleaseConfigTests(unittest.TestCase):
         self.assertEqual(minor.pop("versioning"), "always-bump-minor")
         self.assertEqual(minor, read(release_config.DEFAULT_CONFIG))
 
+    def test_the_site_shows_the_released_version(self):
+        """A release changes the page, which also starts its deployment (docs.yml)."""
+        read = lambda name: (release_config.ROOT / name).read_text(encoding="utf-8")
+        files = json.loads(read(release_config.DEFAULT_CONFIG))["packages"]["."]["extra-files"]
+        self.assertIn({"type": "generic", "path": "site/index.html"}, files)
+        marked = [line for line in read("site/index.html").splitlines() if "x-release-please-version" in line]
+        self.assertEqual(len(marked), 1)
+        version = json.loads(read("plugin.json"))["version"]
+        self.assertIn(f'<span class="brand-version">v{version}</span>', marked[0])
+
+    def test_the_site_states_the_current_size_of_the_rules(self):
+        root = release_config.ROOT
+        budgets = json.loads((root / "site/data/benchmarks.json").read_text(encoding="utf-8"))["budgets"]
+        size = len((root / "rules/AGENTS.md").read_text(encoding="utf-8").encode("utf-8"))
+        self.assertEqual(budgets["rules"]["default"]["bytes"], size, "run ./evals/measure_docs_benchmarks.sh --budgets-only")
+        page = (root / "site/index.html").read_text(encoding="utf-8")
+        for profile in ("default", "compact"):
+            tokens = budgets["rules"][profile]["estTokens"]
+            self.assertIn(f'<span id="rules-{profile}-tok">{tokens}</span>', page)
+
 
 class HomebrewFormulaTests(unittest.TestCase):
     def test_parse_and_render_formula(self) -> None:
