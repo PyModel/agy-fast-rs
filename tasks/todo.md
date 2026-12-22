@@ -25,5 +25,5 @@ Branch: `fix/cli-mcp-visibility` (from `origin/main` `4fdf38c`).
 
 ## Open
 
-- `S4` (candidate) The "1-1.5 s review" figure in the rules needs a timing per permission mode.
-- `S6` (candidate) One `session_start` event with `no_payload` needs a log of the hook input.
+- [x] `S4` The "1-1.5 s review" figure was wrong. `agy` 1.6.1 needs 0.40 s for a trivial shell call with automatic approval (n = 10) and 4.73 s with `--mode auto` (n = 11, one session each). The rules now give no number. `evals/measure_docs_benchmarks.sh` and the site still use about 1.3 s.
+- [x] `S6` One of 246 `session_start` events had `no_payload`. An empty input gives a valid `{}` and exit 0, so a user sees no fault. The caller is not proven: a session started 0.3 s before, and direct test runs were active at that time.

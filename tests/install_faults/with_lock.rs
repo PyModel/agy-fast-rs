@@ -89,6 +89,26 @@ fn an_uninstall_removes_what_the_install_before_it_added() -> TestResult {
     Ok(())
 }
 
+/// An update writes to the files behind a link and has the lock of those files, not the one of the
+/// directory entry.
+#[test]
+fn an_install_into_the_directory_behind_a_link_waits_for_an_update() -> TestResult {
+    let install = Install::empty()?;
+    let real = install.home().join("dotfiles").join("agy-fast");
+    let target = real.to_string_lossy().into_owned();
+    let out = install.run(&["install", "--target", &target])?;
+    assert!(out.status.success(), "{}", text(&out));
+    fs::create_dir_all(install.plugin().parent().ok_or("no parent")?)?;
+    std::os::unix::fs::symlink(&real, install.plugin())?;
+
+    let update_lock = install.home().join(".gemini/cache/agy-fast/update.lock");
+    fs::write(&update_lock, "")?;
+    let lock = hold(&update_lock)?;
+    let child = WaitingInstall::start(&install, &["install", "--target", &target])?;
+    drop(lock);
+    child.finish()
+}
+
 /// With this variable every directory has the same lock, which a process holds only once.
 #[test]
 fn one_cache_directory_for_all_profiles_does_not_block_an_install() -> TestResult {

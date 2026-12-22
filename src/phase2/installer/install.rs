@@ -182,6 +182,27 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
     fs::remove_file(target)
 }
 
+/// The local rules that the new files of the plugin at `dir` must have again.
+///
+/// # Errors
+///
+/// Fails when a local rule cannot be copied, because the replacement would delete it.
+fn rules_to_keep(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>, String> {
+    let (preserved, skipped) = rules::snapshot_local_rule_files(dir);
+    if skipped.is_empty() {
+        return Ok(preserved);
+    }
+    let names: Vec<String> = skipped
+        .iter()
+        .map(|s| format!("rules/{} ({})", s.name, s.reason))
+        .collect();
+    Err(format!(
+        "Refusing to replace {}, because this would delete local rules that cannot be copied: {}. Move them out of that directory, then run the command again.",
+        dir.display(),
+        names.join(", ")
+    ))
+}
+
 struct StageReq<'a> {
     source: &'a bundle::PluginSource,
     dst: &'a Path,
@@ -374,8 +395,8 @@ fn replace_isolated(
     if let Some(p) = dir.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create dir {}: {e}", p.display()))?;
     }
-    let (preserved, _) = rules::snapshot_local_rule_files(dir);
     assert_removable_target(dir)?;
+    let preserved = rules_to_keep(dir)?;
 
     if !cfg!(windows) && preserved.is_empty() && path_exists(primary) {
         let (backup, had) = (backup_path_for(dir), lstat_safe(dir).is_some());
@@ -522,7 +543,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             recovery::clean_up_interrupted_install(lock, &dst, opts.quiet)?;
         }
         assert_removable_target(&dst)?;
-        let (preserved, skipped) = rules::snapshot_local_rule_files(&dst);
+        let preserved = rules_to_keep(&dst)?;
         let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
             source: &source,
             dst: &dst,
@@ -575,16 +596,6 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             if !restored.is_empty() {
                 let list: Vec<String> = restored.iter().map(|n| format!("rules/{n}")).collect();
                 println!("Preserved local rule file(s): {}", list.join(", "));
-            }
-            if !skipped.is_empty() {
-                let list: Vec<String> = skipped
-                    .iter()
-                    .map(|s| format!("rules/{} ({})", s.name, s.reason))
-                    .collect();
-                println!(
-                    "Skipped unsafe/oversized local rule file(s): {}",
-                    list.join(", ")
-                );
             }
         }
     }
