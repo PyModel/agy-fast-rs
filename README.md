@@ -160,7 +160,7 @@ Run the three deterministic evaluation pillars and strict validation of a fresh 
   - [Architecture & Security](docs/ARCHITECTURE.md) — single-binary dispatch, embedded bundle, atomic stage-and-swap, and security boundaries
   - [Research Report: Antigravity Plugins & MCP Evals](docs/research/antigravity-plugin-and-evals.md) — primary-source synthesis and design trade-offs
 - **Project Governance**
-  - [Agent & Development Guide](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+  - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
