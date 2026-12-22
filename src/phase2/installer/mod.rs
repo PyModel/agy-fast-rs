@@ -158,7 +158,7 @@ fn dispatch_inner(args: &[String], json_mode: &mut Option<bool>) -> Result<u8, S
                 skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
                 json: opts.json,
                 tune: opts.tune,
-                require_enabled: !opts.is_project && !opts.is_custom_target,
+                require_enabled: true,
                 ..doctor::DoctorOptions::default()
             };
             Ok(u8::from(

@@ -115,6 +115,25 @@ pub(super) fn mcp_command(config: &JsonMap) -> Option<&str> {
         .filter(|command| !command.is_empty())
 }
 
+/// Whether the host skips the server. Antigravity then starts no session with its tools.
+pub(super) fn is_server_disabled(config: &JsonMap) -> bool {
+    config
+        .get("mcpServers")
+        .and_then(|servers| servers.pointer("/fast/disabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or_default()
+}
+
+/// The tools that the host hides from every agent.
+pub(super) fn disabled_tools(config: &JsonMap) -> Vec<&str> {
+    config
+        .get("mcpServers")
+        .and_then(|servers| servers.pointer("/fast/disabledTools"))
+        .and_then(Value::as_array)
+        .map(|tools| tools.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 pub(super) fn session_start_command(hooks: &JsonMap) -> Option<&str> {
     hooks
         .get("agy-fast-snapshot")?
