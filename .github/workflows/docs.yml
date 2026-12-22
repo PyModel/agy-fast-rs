@@ -8,13 +8,12 @@ on:
       - "CHANGELOG.md"
       - ".github/workflows/docs.yml"
   # The merge of a release PR changes the version on the page, but the files of that version are public
-  # only when cargo-dist finishes. The page is deployed then, and not before. A release that a person
-  # publishes starts it too; GITHUB_TOKEN, which cargo-dist uses, does not send that event.
+  # only when cargo-dist finishes. The page is deployed then, and not before. After a
+  # release that a person publishes, start this workflow by hand: its event runs on the tag, and the
+  # environment github-pages accepts only main.
   workflow_run:
     workflows: ["Release"]
     types: [completed]
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions: {}
@@ -29,6 +28,7 @@ jobs:
       contents: read
     outputs:
       deploy: ${{ steps.release.outputs.deploy }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - name: Checkout repository
         timeout-minutes: 3
@@ -43,6 +43,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           tag="v$(jq -r .version plugin.json)"
           if ! draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> error.txt)"; then
             # A draft looks missing to this token. Any other error must be seen.
@@ -78,7 +79,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: main
+          # The commit that was checked, also when main moved since then.
+          ref: ${{ needs.version.outputs.commit }}
 
       - name: Add the changelog to the page
         timeout-minutes: 1
