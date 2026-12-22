@@ -275,3 +275,32 @@ fn d2_session_start_that_injects_a_snapshot_records_exactly_one_event() -> TestR
     assert_eq!(events[0]["ok"], true);
     Ok(())
 }
+
+/// Messages of `apply_edits` name files, and a file name must not decide the error code.
+#[test]
+fn a_file_name_does_not_change_the_error_code() {
+    use agy_fast::utils::telemetry::classify_error;
+
+    for (text, expect) in [
+        (
+            "Write failed (changes rolled back): src/timeout.rs: Permission denied (os error 13)",
+            "rollback_triggered",
+        ),
+        (
+            "Atomic edit aborted (0 files modified):\n- src/deadline.rs hunk #1: target text not found.",
+            "hunk_miss",
+        ),
+        (
+            "Atomic edit aborted (0 files modified):\n- src/cancelled.rs hunk #2: target text not found.",
+            "hunk_miss",
+        ),
+        (
+            "Atomic edit aborted (0 files modified):\n- a.rs: expectedRev mismatch\n- b.rs hunk #1: target text not found.",
+            "rev_mismatch",
+        ),
+        ("verify command timed out after 60s", "timeout"),
+    ] {
+        let (code, _) = classify_error("apply_edits", text, true, false, false);
+        assert_eq!(code.as_deref(), Some(expect), "{text}");
+    }
+}

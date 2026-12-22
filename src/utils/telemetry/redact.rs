@@ -242,6 +242,15 @@ pub fn classify_error(
         || lower.contains("json array string")
     {
         "corrupted_host_args"
+    } else if tool == "apply_edits" && lower.starts_with("write failed (changes rolled back)") {
+        // The rest of the line names the file, which can contain any of the words below.
+        "rollback_triggered"
+    } else if tool == "apply_edits"
+        && lower.starts_with("atomic edit aborted")
+        && lower.contains(" hunk #")
+        && !lower.contains("expectedrev mismatch")
+    {
+        "hunk_miss"
     } else if lower.contains("cancelled") || lower.contains("canceled") {
         "cancelled"
     } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline")
