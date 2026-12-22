@@ -340,6 +340,7 @@ fn collect_pending_session_dirs(
             })
         {
             has_system_generated_child = true;
+            dir_entries.push((os_name, path));
         }
     }
     let mut pending = Vec::new();

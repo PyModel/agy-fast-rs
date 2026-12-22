@@ -133,8 +133,6 @@ fn spawn_probe_and_capture(
     timeout: Duration,
     label: &str,
 ) -> Result<CapturedOutput, String> {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
     capture(cmd, stdin_bytes, timeout, label, cfg!(unix))
 }
 
@@ -169,6 +167,10 @@ fn capture_inner(
     group: bool,
 ) -> Result<CapturedOutput, CaptureError> {
     let started = Instant::now();
+    #[cfg(unix)]
+    if group {
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+    }
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {

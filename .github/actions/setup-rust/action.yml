@@ -63,6 +63,8 @@ runs:
 
         if [[ "$INPUT_DEFAULT" == "true" ]]; then
           rustup default "$INPUT_TOOLCHAIN"
-          rustc --version
-          cargo --version
+          # Pass RUSTUP_TOOLCHAIN explicitly so the version check does not trigger an
+          # unretried rust-toolchain.toml component download when components is empty.
+          RUSTUP_TOOLCHAIN="$INPUT_TOOLCHAIN" rustc --version
+          RUSTUP_TOOLCHAIN="$INPUT_TOOLCHAIN" cargo --version
         fi

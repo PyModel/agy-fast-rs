@@ -197,13 +197,15 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             now_epoch_ms(),
             TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        #[cfg(not(windows))]
         let rename_res = rename_with_lock_retry(target, &trash);
         #[cfg(windows)]
-        let rename_res = match rename_res {
+        let rename_res = match fs::rename(target, &trash) {
             Ok(()) => Ok(()),
             Err(err) if is_locked_err(&err) => {
-                // When self-uninstalling from `<target>/bin/agy-fast-mcp.exe` on Windows, parking
-                // the running executable out of `<target>` releases the directory rename lock.
+                // When self-uninstalling from `<target>/bin/agy-fast-mcp.exe` on Windows, park the
+                // running executable before waiting through lock retries so uninstall does not
+                // waste 1.5s retrying a self-held lock.
                 let self_inside = std::env::current_exe().is_ok_and(|exe| {
                     let exe_c = fs::canonicalize(&exe).unwrap_or(exe);
                     let tgt_c = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -213,12 +215,23 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
                     match rename_with_lock_retry(target, &trash) {
                         Ok(()) => Ok(()),
                         Err(retry_err) => {
-                            let _ = fs::rename(&parked, native_binary_path(target));
-                            Err(retry_err)
+                            if let Err(rb_err) =
+                                rename_with_lock_retry(&parked, &native_binary_path(target))
+                            {
+                                Err(io::Error::new(
+                                    retry_err.kind(),
+                                    format!(
+                                        "{retry_err} (rollback of parked binary {} also failed: {rb_err})",
+                                        parked.display()
+                                    ),
+                                ))
+                            } else {
+                                Err(retry_err)
+                            }
                         }
                     }
                 } else {
-                    Err(err)
+                    rename_with_lock_retry(target, &trash)
                 }
             }
             Err(err) => Err(err),

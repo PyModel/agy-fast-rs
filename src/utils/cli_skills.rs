@@ -112,13 +112,20 @@ fn trusted_windows_roots() -> Vec<PathBuf> {
         "APPDATA",
         "ProgramFiles",
         "ProgramFiles(x86)",
-        "SystemRoot",
     ] {
         if let Some(val) = std::env::var_os(key) {
             let p = PathBuf::from(val);
             if p.is_absolute() {
                 roots.push(std::fs::canonicalize(&p).unwrap_or(p));
             }
+        }
+    }
+    // Restrict SystemRoot to System32 so user-writable subdirectories such as C:\Windows\Temp
+    // are never treated as trusted executable roots.
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let sys32 = PathBuf::from(sys_root).join("System32");
+        if sys32.is_absolute() {
+            roots.push(std::fs::canonicalize(&sys32).unwrap_or(sys32));
         }
     }
     if let Some(home) = std::env::var_os("USERPROFILE") {

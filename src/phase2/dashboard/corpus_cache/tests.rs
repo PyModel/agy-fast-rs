@@ -417,6 +417,29 @@ fn cached_discovery_rejects_out_of_root_symlink_redirect_even_with_same_len_and_
         "excluded cross-root target must never be parsed"
     );
 
+    // In-root symlink alias to another session must also invalidate cached discovery without
+    // double-counting the aliased session's tokens.
+    fs::remove_file(&tx1)?;
+    std::os::unix::fs::symlink(&tx2, &tx1)?;
+    let (rm_alias, stale_alias) =
+        cache2.refresh_from_discovered(&dm2, DashboardTimeWindow::default(), None, true, &|| {
+            clock_m
+        });
+    assert!(
+        stale_alias,
+        "in-root symlink alias to another session must invalidate cached discovery"
+    );
+    let turns_222: usize = rm_alias
+        .sessions
+        .iter()
+        .flat_map(|s| s.turns.iter())
+        .filter(|t| t.input_tokens == 222)
+        .count();
+    assert_eq!(
+        turns_222, 1,
+        "aliased transcript must not double-count session tokens"
+    );
+
     // Replacing a cached regular file with a directory (non-regular) must be skipped and
     // flag discovery_stale without attempting to open it.
     fs::remove_file(&tx1)?;

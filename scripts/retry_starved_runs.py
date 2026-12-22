@@ -165,6 +165,25 @@ def _current_head(
     return None, True
 
 
+def _list_annotations(repo: str, job_id: int, api_base: str, token: str) -> list[str]:
+    messages: list[str] = []
+    # Bound pagination while still reading past GitHub's default 30-item page when a failed
+    # job emitted compiler or test annotations before the hosted runner disconnected.
+    for page in range(1, 6):
+        notes = github_request(
+            api_base,
+            token,
+            "GET",
+            f"/repos/{repo}/check-runs/{job_id}/annotations?per_page=50&page={page}",
+        )
+        if not isinstance(notes, list) or not notes:
+            break
+        messages.extend(str(n.get("message") or "") for n in notes)
+        if len(notes) < 50:
+            break
+    return messages
+
+
 def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -189,8 +208,7 @@ def main() -> int:
     for job in jobs:
         if job.get("conclusion") not in ("cancelled", "failure"):
             continue
-        notes = github_request(api_base, token, "GET", f"/repos/{repo}/check-runs/{job['id']}/annotations")
-        annotations[int(job["id"])] = [str(n.get("message") or "") for n in (notes or [])]
+        annotations[int(job["id"])] = _list_annotations(repo, int(job["id"]), api_base, token)
 
     head_sha, ref_exists = _current_head(repo, run, api_base, token)
     decision = decide_starved_rerun(

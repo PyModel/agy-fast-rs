@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: &install-paths
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/install-matrix.yml"
       - "scripts/install*"
       - "src/**"
@@ -29,6 +30,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: "5"
   CARGO_INCREMENTAL: "0"
+  # Keep cargo on the minimal retried toolchain installed by setup-rust instead of
+  # triggering an unretried rust-toolchain.toml download of clippy/rustfmt.
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   lifecycle:

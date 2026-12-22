@@ -600,6 +600,7 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
 
     let mock_bin = home.join("mock-bin");
     fs::create_dir_all(&mock_bin)?;
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755))?;
     let mock_agy = mock_bin.join("agy");
     let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
 
@@ -726,6 +727,7 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
     // Group-writable PATH binary (0o775) must also be rejected.
     let group_write_bin = home.join("group-write-bin");
     fs::create_dir_all(&group_write_bin)?;
+    fs::set_permissions(&group_write_bin, fs::Permissions::from_mode(0o755))?;
     fs::write(group_write_bin.join("agy"), "#!/bin/sh\necho '1.6.2'\n")?;
     fs::set_permissions(
         group_write_bin.join("agy"),
