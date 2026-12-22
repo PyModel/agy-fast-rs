@@ -242,19 +242,21 @@ if ("IntersectionObserver" in window && sections.length > 0) {
 // The language link keeps the reader at the section that they are reading.
 const langToggle = document.getElementById("lang-toggle");
 langToggle?.addEventListener("click", () => {
-  const current = document.querySelector('.toc-list a[aria-current="true"]');
-  langToggle.hash = current ? current.hash : window.location.hash;
+  // The highlight in the list can be old, so look at the page. #budgets is inside #benchmarks: the last match is the closest.
+  const line = window.innerHeight * 0.3;
+  const current = sections.findLast((section) => {
+    const { top, bottom } = section.getBoundingClientRect();
+    return top <= line && bottom > line;
+  });
+  langToggle.hash = current ? current.id : window.location.hash;
 });
 
 // The charts and the changelog load after the browser went to the section in the address, and move it.
-let readerMoved = false;
-for (const type of ["wheel", "touchstart", "keydown", "pointerdown"]) {
-  window.addEventListener(type, () => (readerMoved = true), { once: true, passive: true });
-}
+// lang.js records whether the reader moved it first.
 // After a reload, the browser restores the reading position itself.
 const opened = performance.getEntriesByType("navigation")[0]?.type === "navigate";
 function returnToSection() {
-  if (!opened || readerMoved || window.location.hash.length < 2) return;
+  if (!opened || document.documentElement.dataset.readerMoved || window.location.hash.length < 2) return;
   document.getElementById(window.location.hash.slice(1))?.scrollIntoView({ behavior: "instant" });
 }
 

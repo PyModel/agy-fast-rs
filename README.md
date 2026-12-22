@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  English | <a href="README.zh-CN.md">简体中文</a>
+  English | <a href="https://github.com/PyModel/agy-fast-rs/blob/main/README.zh-CN.md">简体中文</a>
 </p>
 
 # AGY FAST

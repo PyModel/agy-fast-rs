@@ -13,6 +13,12 @@
   } catch {
     // Without storage, the address alone selects the language.
   }
+
+  // app.js starts after the translation is loaded. Remember what the reader did before that.
+  for (const type of ["wheel", "touchstart", "keydown", "pointerdown"]) {
+    window.addEventListener(type, () => (document.documentElement.dataset.readerMoved = "true"), { once: true, passive: true });
+  }
+
   if (lang === "zh-CN") {
     document.documentElement.lang = lang;
     document.documentElement.classList.add("i18n-pending");

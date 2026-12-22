@@ -62,6 +62,7 @@ export function renderChangelog(host, releases) {
         const title = document.createElement("h3");
         title.textContent = t(group.title);
         const list = document.createElement("ul");
+        list.lang = "en";
         for (const text of group.items.values()) {
           const li = document.createElement("li");
           appendInlineMarkdown(li, text);

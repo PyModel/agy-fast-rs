@@ -124,4 +124,4 @@ release-please 会把版本号写入 `site/index.html`，因此每次发布也�
 
 ### 中文翻译
 
-页面上的语言按钮在英文与简体中文之间切换，`?lang=zh-CN` 直接打开中文页面。中文文本保存在 `site/i18n/zh-CN.json` 中，以英文原文为键。中文文档是 `README.zh-CN.md` 和 `docs/zh-CN/`。更改页面上的英文文本，或文档中的标题、表格或命令时，请同时更改中文版本：`python3 -m unittest discover -s scripts -p 'test_docs_translation.py'` 会指出缺少的内容，`./scripts/check.sh` 也会运行它。
+页面上的语言按钮在英文与简体中文之间切换，`?lang=zh-CN` 直接打开中文页面。中文文本保存在 `site/i18n/zh-CN.json` 中，以英文原文为键。中文文档是 `README.zh-CN.md` 和 `docs/zh-CN/`。更改页面上的英文文本，或文档中的标题、表格或命令时，请同时更改中文版本：`python3 -m unittest discover -s scripts -p 'test_docs_translation.py'` 会指出缺少的内容，`./scripts/check.sh` 也会运行它。该测试比较的是文档结构，而不是含义。它无法发现段落、标题或表格单元格中措辞的变化，因此请自行对照这些内容。

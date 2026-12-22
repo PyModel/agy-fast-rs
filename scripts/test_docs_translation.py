@@ -154,14 +154,30 @@ def commands(text: str) -> list[str]:
     return blocks
 
 
+def with_local_links(text: str) -> str:
+    """README.md is also in the installed plugin, so it links some files by their address on GitHub."""
+    return text.replace("https://github.com/PyModel/agy-fast-rs/blob/main/", "/")
+
+
+def rows_and_items(text: str) -> list[str]:
+    """The number of cells of each table row, and the marker of each list item."""
+    marks = []
+    for line in without_fences(text).splitlines():
+        if line.lstrip().startswith("|"):
+            marks.append(f"{len(re.findall(r'(?<!\\)\|', line)) - 1} cells")
+        elif item := re.match(r" *([-*]|\d+\.) ", line):
+            marks.append(item[0])
+    return marks
+
+
 def external_links(text: str) -> list[str]:
     """Links to other sites. A link to a Chinese page counts as the link to its English page."""
-    urls = re.findall(r'(?:\]\(|(?:href|src|srcset)=")(https?://[^)"\s]+)', without_fences(text))
-    return sorted(url.replace("?lang=zh-CN", "").replace("/docs/zh-CN/", "/docs/") for url in urls)
+    urls = re.findall(r'(?:\]\(|(?:href|src|srcset)=")(https?://[^)"\s]+)', with_local_links(without_fences(text)))
+    return sorted(url.replace("?lang=zh-CN", "") for url in urls)
 
 
 def local_link_count(text: str) -> int:
-    return len(re.findall(r"\]\((?!https?:)[^)\s]+\)", without_fences(text)))
+    return len(re.findall(r"\]\((?!https?:)[^)\s]+\)", with_local_links(without_fences(text))))
 
 
 def anchor(heading: str) -> str:
@@ -178,7 +194,7 @@ class DocumentTranslationTests(unittest.TestCase):
             english, chinese = read(source), read(translated)
             shape = {
                 "headings": lambda text: [len(level) for level in re.findall(r"^(#+) ", without_fences(text), re.MULTILINE)],
-                "tables and lists": lambda text: re.findall(r"^ *(\||[-*]|\d+\.)(?= )", without_fences(text), re.MULTILINE),
+                "tables and lists": rows_and_items,
                 "code blocks": commands,
                 "external links": external_links,
                 "number of local links": local_link_count,
@@ -192,13 +208,13 @@ class DocumentTranslationTests(unittest.TestCase):
         for source, translated in PAIRS.items():
             for name, other in ((source, translated), (translated, source)):
                 here = (ROOT / name).parent
-                targets = re.findall(r'\]\(([^)\s]+)\)|(?:href|src|srcset)="([^"]+)"', without_fences(read(name)))
+                targets = re.findall(r'\]\(([^)\s]+)\)|(?:href|src|srcset)="([^"]+)"', with_local_links(without_fences(read(name))))
                 paths = set()
                 for target in (a or b for a, b in targets):
                     if re.match(r"[a-z]+:", target):
                         continue
                     path, _, fragment = target.partition("#")
-                    file = (here / path).resolve() if path else ROOT / name
+                    file = (ROOT / path[1:] if path.startswith("/") else here / path).resolve() if path else ROOT / name
                     with self.subTest(document=name, target=target):
                         self.assertTrue(file.exists())
                         if fragment:

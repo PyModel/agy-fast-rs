@@ -23,6 +23,9 @@ function translatePage() {
       el.setAttribute(name, t(el.getAttribute(name)));
     }
   }
+}
+
+function offerEnglish() {
   const toggle = document.getElementById("lang-toggle");
   toggle.textContent = "English";
   toggle.title = "Switch to English";
@@ -31,6 +34,8 @@ function translatePage() {
 }
 
 if (root.lang === "zh-CN") {
+  // Also when the translation cannot be loaded: the reader must be able to undo the saved choice.
+  offerEnglish();
   try {
     const res = await fetch("./i18n/zh-CN.json", { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -38,6 +43,7 @@ if (root.lang === "zh-CN") {
     translatePage();
   } catch (err) {
     console.error("The Chinese translation could not be loaded.", err);
+    messages = {};
     root.lang = "en";
   } finally {
     root.classList.remove("i18n-pending");
