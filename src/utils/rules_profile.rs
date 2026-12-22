@@ -41,7 +41,7 @@ pub fn render_compact_plugin_rules() -> String {
         "# agy-fast tool routing",
         COMPACT_RULES_MARKER,
         "",
-        "`read_file` is local and free. Each MCP, edit or shell call waits 1-1.5 s for review, so put the work of one turn into one `mcp_agy-fast_fast_<tool>` call with an absolute `cwd`. If the tool is not listed, use `call_mcp_tool` with `ServerName: \"agy-fast_fast\"`, and never open its schema files.",
+        "`read_file` is local and free. Each MCP, edit or shell call costs a model turn and can wait seconds for review, so put the work of one turn into one `mcp_agy-fast_fast_<tool>` call with an absolute `cwd`. If the tool is not listed, use `call_mcp_tool` with `ServerName: \"agy-fast_fast\"`, and never open its schema files.",
         "",
         "- 2+ searches: `batch_search {queries: [{type: text|regex|glob|fuzzy|symbol|related|git, pattern, path?}]}`",
         "- 3+ or large files: `quick_outline {paths, mode: \"skeleton\"}`, then `read_file` with a line range",
