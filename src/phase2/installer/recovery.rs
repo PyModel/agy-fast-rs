@@ -7,6 +7,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::super::updater::{self, UpdateLockGuard};
@@ -259,26 +261,80 @@ pub(super) fn clean_up_interrupted_install(
             );
         }
     }
+    #[cfg(windows)]
+    delete_parked_siblings(dst);
     Ok(())
 }
 
 /// Deletes a plugin directory that is out of use.
 ///
 /// Windows does not delete a program that runs, and `uninstall` runs from the directory that it
-/// removes. It does rename one, so the program moves to the temporary directory. The next install
-/// or uninstall deletes it there.
+/// removes. It does rename one, so the program moves to the temporary directory (or beside `dir`
+/// when `%TEMP%` is on another volume). The next install or uninstall deletes it there.
+#[cfg(windows)]
+static PARKED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(super) fn park_windows_binary(dir: &Path) -> Option<PathBuf> {
+    let bin = native_binary_path(dir);
+    let name = format!(
+        "{PARKED_PREFIX}{}-{}-{}.exe",
+        std::process::id(),
+        super::now_epoch_ms(),
+        PARKED_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp_target = std::env::temp_dir().join(&name);
+    match fs::rename(&bin, &temp_target) {
+        Ok(()) => Some(temp_target),
+        Err(err)
+            if err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(17) =>
+        {
+            // When the plugin lives on a different drive than %TEMP%, park beside `dir` on the
+            // same volume so `dir` can still be renamed out of the way.
+            let sibling = dir.parent()?.join(format!(".{name}"));
+            fs::rename(&bin, &sibling).ok().map(|()| sibling)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn delete_parked_siblings(dst: &Path) {
+    let Some(parent) = dst.parent() else {
+        return;
+    };
+    let prefix = format!(".{PARKED_PREFIX}");
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&prefix) || !name.ends_with(".exe") {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(meta) = lstat_safe(&path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && is_owned_by_current_user(&meta)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub(super) fn delete_plugin_tree(dir: &Path) -> io::Result<()> {
     let result = fs::remove_dir_all(dir);
     #[cfg(windows)]
     if result.is_err() {
-        let parked = std::env::temp_dir().join(format!(
-            "{PARKED_PREFIX}{}-{}.exe",
-            std::process::id(),
-            super::now_epoch_ms()
-        ));
-        if fs::rename(native_binary_path(dir), parked).is_ok() {
-            return fs::remove_dir_all(dir);
+        let _ = park_windows_binary(dir);
+        let mut last = fs::remove_dir_all(dir);
+        for delay_ms in [25u64, 50, 100, 200] {
+            if last.is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            last = fs::remove_dir_all(dir);
         }
+        return last;
     }
     result
 }
@@ -308,6 +364,8 @@ pub(super) fn remove_leftovers(_lock: &PluginLock, dst: &Path) {
     for leftover in leftovers(dst) {
         let _ = delete_plugin_tree(&leftover.path);
     }
+    #[cfg(windows)]
+    delete_parked_siblings(dst);
 }
 
 /// Whether an installed bundle can have a top-level entry with this name.

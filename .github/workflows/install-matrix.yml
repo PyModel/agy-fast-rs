@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: &install-paths
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/install-matrix.yml"
       - "scripts/install*"
       - "src/**"
@@ -29,12 +30,15 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: "5"
   CARGO_INCREMENTAL: "0"
+  # Keep cargo on the minimal retried toolchain installed by setup-rust instead of
+  # triggering an unretried rust-toolchain.toml download of clippy/rustfmt.
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   lifecycle:
     name: Install (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -57,16 +61,32 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        timeout-minutes: 5
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        timeout-minutes: 10
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+          default: "true"
 
       - name: Install the musl C toolchain
         if: endsWith(matrix.target, '-musl')
         timeout-minutes: 5
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          delay=5
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install --yes musl-tools; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Failed to install musl-tools after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::apt-get musl-tools attempt ${attempt}/3 failed; retrying in ${delay}s..."
+            sleep "$delay"
+            delay=$((delay * 3))
+          done
 
       - name: Cache Cargo registry and build artifacts
         timeout-minutes: 5
@@ -88,9 +108,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          read -r previous older <<<"$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq 'map(.tagName) | join(" ")')"
-          [[ "$previous" == v* && "$older" == v* ]] || { echo "::error::expected two releases, got '$previous' and '$older'"; exit 1; }
-          printf 'previous=%s\nolder=%s\n' "$previous" "$older" >> "$GITHUB_OUTPUT"
+          delay=5
+          previous=""
+          older=""
+          for attempt in 1 2 3; do
+            if out="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq 'map(.tagName) | join(" ")')"; then
+              read -r previous older <<<"$out"
+              if [[ "$previous" == v* && "$older" == v* ]]; then
+                printf 'previous=%s\nolder=%s\n' "$previous" "$older" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::expected two releases, got '${previous}' and '${older}'"
+              exit 1
+            fi
+            echo "::warning::gh release list attempt ${attempt}/3 failed; retrying in ${delay}s..."
+            sleep "$delay"
+            delay=$((delay * 3))
+          done
 
       - name: Run the lifecycles
         timeout-minutes: 15

@@ -34,6 +34,156 @@ async fn snapshot_accepts_unlimited_byte_budget() -> TestResult {
 }
 
 #[tokio::test]
+async fn snapshot_detects_bun_test_runner_over_node_test() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"bun tooling/scripts/test-suite.mjs"}}"#,
+    )?;
+    fs::write(
+        tmp.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )?;
+    fs::write(tmp.path().join("bunfig.toml"), "[test]\n")?;
+    let snapshot = agy_fast::utils::snapshot::build_workspace_snapshot(tmp.path(), 1500).await?;
+    assert!(
+        snapshot.contains("test: bun"),
+        "expected bun test runner in snapshot, got:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("test: node:test"),
+        "bun scripts/test-suite.mjs must not misdetect as node:test:\n{snapshot}"
+    );
+
+    // Explicit `node --test` wins over a path containing `bun`.
+    let tmp_node = tempfile::tempdir()?;
+    fs::write(
+        tmp_node.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"node --test tests/bun/foo.test.js"}}"#,
+    )?;
+    let snap_node =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_node.path(), 1500).await?;
+    assert!(
+        snap_node.contains("test: node:test"),
+        "explicit node --test must not misdetect as bun:\n{snap_node}"
+    );
+
+    // `bunfig.toml` alone does not add `bun` when vitest is already configured.
+    let tmp_vitest = tempfile::tempdir()?;
+    fs::write(
+        tmp_vitest.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"vitest run"}}"#,
+    )?;
+    fs::write(tmp_vitest.path().join("bunfig.toml"), "[install]\n")?;
+    fs::write(
+        tmp_vitest.path().join("vitest.config.ts"),
+        "export default {};\n",
+    )?;
+    let snap_vitest =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_vitest.path(), 1500).await?;
+    assert!(
+        snap_vitest.contains("test: vitest") && !snap_vitest.contains("vitest, bun"),
+        "bunfig.toml must not duplicate vitest runner:\n{snap_vitest}"
+    );
+
+    // Filenames/arguments containing `bun` must not trigger Bun runner detection.
+    let tmp_arg = tempfile::tempdir()?;
+    fs::write(
+        tmp_arg.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"sh scripts/test/bun.sh"}}"#,
+    )?;
+    let snap_arg =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_arg.path(), 1500).await?;
+    assert!(
+        snap_arg.contains("test: node:test") && !snap_arg.contains("test: bun"),
+        "argument containing bun must not match bun runner:\n{snap_arg}"
+    );
+
+    // Env-prefixed or path-qualified `bun` command in command position is detected.
+    let tmp_env_bun = tempfile::tempdir()?;
+    fs::write(
+        tmp_env_bun.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"CI=1 /opt/homebrew/bin/bun test"}}"#,
+    )?;
+    let snap_env_bun =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_env_bun.path(), 1500).await?;
+    assert!(
+        snap_env_bun.contains("test: bun"),
+        "env-prefixed path-qualified bun command must detect bun:\n{snap_env_bun}"
+    );
+
+    // Install-only `bunfig.toml` with a root lockfile must not add root `test: bun` or hide subproject runners.
+    let tmp_mono = tempfile::tempdir()?;
+    fs::write(
+        tmp_mono.path().join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )?;
+    fs::write(
+        tmp_mono.path().join("bunfig.toml"),
+        "[install]\nexact = true\n",
+    )?;
+    fs::create_dir_all(tmp_mono.path().join("web"))?;
+    fs::write(
+        tmp_mono.path().join("web/package.json"),
+        r#"{"name":"web","scripts":{"test":"vitest run"}}"#,
+    )?;
+    let snap_mono =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_mono.path(), 1500).await?;
+    assert!(
+        !snap_mono.contains("test: bun"),
+        "install-only bunfig.toml must not infer root bun test runner:\n{snap_mono}"
+    );
+    assert!(
+        snap_mono.contains("web(vitest)"),
+        "install-only bunfig.toml must preserve subproject cues:\n{snap_mono}"
+    );
+
+    // `bunfig.toml` with an explicit `[test]` (or quoted `["test"]` / `['test']`) detects `test: bun`
+    // only as a fallback when no other runner was configured.
+    for header in ["[test]", "[\"test\"]", "['test']"] {
+        let tmp_bunfig = tempfile::tempdir()?;
+        fs::write(
+            tmp_bunfig.path().join("bunfig.toml"),
+            format!("{header}\npreload = [\"./setup.ts\"]\n"),
+        )?;
+        let snap_bunfig =
+            agy_fast::utils::snapshot::build_workspace_snapshot(tmp_bunfig.path(), 1500).await?;
+        assert!(
+            snap_bunfig.contains("test: bun"),
+            "bunfig.toml with {header} must detect bun:\n{snap_bunfig}"
+        );
+    }
+
+    // Explicit `vitest` with `[test]` in `bunfig.toml` must not duplicate `bun`.
+    let tmp_vitest_bunfig = tempfile::tempdir()?;
+    fs::write(
+        tmp_vitest_bunfig.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"vitest run"}}"#,
+    )?;
+    fs::write(tmp_vitest_bunfig.path().join("bunfig.toml"), "[test]\n")?;
+    let snap_vb =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_vitest_bunfig.path(), 1500).await?;
+    assert!(
+        snap_vb.contains("test: vitest") && !snap_vb.contains("vitest, bun"),
+        "bunfig.toml [test] must be fallback-only:\n{snap_vb}"
+    );
+
+    // Explicit `pytest` after `bun install` must still detect `pytest`.
+    let tmp_pytest = tempfile::tempdir()?;
+    fs::write(
+        tmp_pytest.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"bun install && pytest"}}"#,
+    )?;
+    let snap_py =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_pytest.path(), 1500).await?;
+    assert!(
+        snap_py.contains("test: pytest") && !snap_py.contains("test: bun"),
+        "bun install && pytest must detect pytest:\n{snap_py}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn mixed_endings_keep_literal_carriage_returns() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("text.txt");

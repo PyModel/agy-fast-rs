@@ -324,6 +324,23 @@ pub fn parse_host_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((p.major, p.minor, p.patch))
 }
 
+/// Extracts the normalized `SemVer` (preserving any `-prerelease` suffix) from a version string.
+#[must_use]
+pub(crate) fn extract_host_semver(raw: &str) -> Option<String> {
+    parse_semver_parts(raw).map(|p| format_semver_parts(&p))
+}
+
+/// Extracts a CLI `SemVer` from `ANTIGRAVITY_LS_VERSION`, ignoring Desktop/IDE/ACP surface labels.
+#[must_use]
+pub(crate) fn parse_cli_ls_version(raw: &str) -> Option<String> {
+    let (surface, version) = parse_ls_version(Some(raw))?;
+    if surface.is_none() || surface == Some(HostSurface::Cli) {
+        version
+    } else {
+        None
+    }
+}
+
 fn compare_prerelease(a: &str, b: &str) -> Ordering {
     let mut ai = a.split('.');
     let mut bi = b.split('.');

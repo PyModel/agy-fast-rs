@@ -532,6 +532,16 @@ fn f8_and_o2_benchmark_tracks_agy_spills_and_context_aware_corrupted_arg_suggest
         !corr_active.command.contains("--edits-format string"),
         "must not redundantly suggest --edits-format string when already active: {corr_active:?}"
     );
+    assert_eq!(
+        corr_active.severity, "info",
+        "mitigated corrupted-host-args should lower severity to info: {corr_active:?}"
+    );
+    assert!(
+        !corr_active
+            .evidence
+            .contains("switch apply_edits to string mode"),
+        "mitigated corrupted-host-args must not contradict rationale in evidence: {corr_active:?}"
+    );
 
     // Also verify TelemetryDecisionContext directly.
     let mut err_ev = sample_apply_edits_event(10_000, 0);
@@ -615,6 +625,161 @@ async fn o3_snapshot_extracts_cargo_crate_name_skips_evals_and_target_variants()
     assert!(
         !snap.contains("target-check/"),
         "target-* build directory must be ignored in layout:\n{snap}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dashboard_recommendations_avoid_false_slow_and_contradictory_mitigated_alerts() -> TestResult {
+    // F11: pre-v0.8.0 inline-verify apply_edits records (verify_us=0, !wire_clamped,
+    // raw_bytes > emitted_bytes) must not trigger false slow-edit alerts, while genuinely slow
+    // non-verify edits still alert.
+    let mut legacy_verify: Vec<TelemetryEvent> = (0..6)
+        .map(|_| {
+            let mut ev = sample_apply_edits_event(3_500_000, 0);
+            ev.raw_bytes = 12_000;
+            ev.emitted_bytes = 420;
+            ev.wire_clamped = false;
+            ev
+        })
+        .collect();
+    for _ in 0..10 {
+        let mut fast = sample_apply_edits_event(12_000, 0);
+        fast.raw_bytes = 320;
+        fast.emitted_bytes = 320;
+        legacy_verify.push(fast);
+    }
+    let summary_legacy = aggregate_events(&read_result(legacy_verify), &TelemetryFilter::default());
+    let recs_legacy = evaluate_telemetry_decisions(&summary_legacy, Some(true), "");
+    assert!(
+        !recs_legacy
+            .iter()
+            .any(|r| r.id == "telemetry-slow-apply_edits"),
+        "legacy pre-v0.8.0 inline-verify events must not trigger slow alert: {recs_legacy:?}"
+    );
+
+    // 4 legacy inline-verify events + 1 slow non-verify event -> only 1 alert sample (< 5) -> no alert.
+    let mut sparse_after_exclusion: Vec<TelemetryEvent> = (0..4)
+        .map(|_| {
+            let mut ev = sample_apply_edits_event(3_500_000, 0);
+            ev.raw_bytes = 12_000;
+            ev.emitted_bytes = 420;
+            ev.wire_clamped = false;
+            ev
+        })
+        .collect();
+    let mut single_slow = sample_apply_edits_event(900_000, 0);
+    single_slow.raw_bytes = 320;
+    single_slow.emitted_bytes = 320;
+    sparse_after_exclusion.push(single_slow);
+    let summary_sparse = aggregate_events(
+        &read_result(sparse_after_exclusion),
+        &TelemetryFilter::default(),
+    );
+    let recs_sparse = evaluate_telemetry_decisions(&summary_sparse, Some(true), "");
+    assert!(
+        !recs_sparse
+            .iter()
+            .any(|r| r.id == "telemetry-slow-apply_edits"),
+        "fewer than 5 non-excluded alert samples must not fire slow alert: {recs_sparse:?}"
+    );
+
+    let slow_non_verify: Vec<TelemetryEvent> = (0..6)
+        .map(|_| {
+            let mut ev = sample_apply_edits_event(900_000, 0);
+            ev.raw_bytes = 320;
+            ev.emitted_bytes = 320;
+            ev
+        })
+        .collect();
+    let summary_non_verify =
+        aggregate_events(&read_result(slow_non_verify), &TelemetryFilter::default());
+    let recs_non_verify = evaluate_telemetry_decisions(&summary_non_verify, Some(true), "");
+    assert!(
+        recs_non_verify
+            .iter()
+            .any(|r| r.id == "telemetry-slow-apply_edits"),
+        "genuinely slow non-verify apply_edits must still alert: {recs_non_verify:?}"
+    );
+
+    // F9b: fast warm MCP batch_search + slow cold --cli calls must not fire a false slow alert.
+    let mut mixed_search: Vec<TelemetryEvent> = Vec::new();
+    for _ in 0..10 {
+        let mut ev = sample_apply_edits_event(45_000, 0);
+        ev.tool = "batch_search".to_owned();
+        ev.surface = TelemetrySurface::Mcp;
+        mixed_search.push(ev);
+    }
+    for _ in 0..10 {
+        let mut ev = sample_apply_edits_event(1_200_000, 0);
+        ev.tool = "batch_search".to_owned();
+        ev.surface = TelemetrySurface::Cli;
+        mixed_search.push(ev);
+    }
+    let summary_mixed = aggregate_events(&read_result(mixed_search), &TelemetryFilter::default());
+    let recs_mixed = evaluate_telemetry_decisions(&summary_mixed, Some(true), "");
+    assert!(
+        !recs_mixed
+            .iter()
+            .any(|r| r.id == "telemetry-slow-batch_search"),
+        "fast MCP batch_search skewed only by cold CLI calls must not fire false alert: {recs_mixed:?}"
+    );
+
+    // F10: mitigated corrupted-host-args drops contradictory config directive and lowers severity.
+    let mut corr_ev = sample_apply_edits_event(10_000, 0);
+    corr_ev.ok = false;
+    corr_ev.error_code = Some("corrupted_host_args".to_owned());
+    let summary_corr = aggregate_events(
+        &read_result(vec![corr_ev.clone(), corr_ev]),
+        &TelemetryFilter::default(),
+    );
+    let recs_corr = evaluate_telemetry_decisions_with_context(
+        &summary_corr,
+        &TelemetryDecisionContext {
+            spill_enabled: Some(true),
+            tool_loading: Some("lazy"),
+            acp_eager_risk: Some(true),
+            edits_format: Some("string"),
+            target_flag: "",
+        },
+    );
+    let corr_rec = recs_corr
+        .iter()
+        .find(|r| r.id == "telemetry-corrupted-host-args")
+        .ok_or("expected telemetry-corrupted-host-args")?;
+    assert_eq!(
+        corr_rec.severity, "info",
+        "mitigated corrupted-host-args should be info: {corr_rec:?}"
+    );
+
+    // F9a: one-shot `--cli search` skips throwaway in-memory trigram indexing when disk cache is off.
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("sample.rs"), "pub fn needle_token() {}\n")?;
+    let telem_dir = tmp.path().join("telem");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+        .args(["--cli", "search", "--text", "needle_token"])
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("AGY_FAST_TELEMETRY_DIR", &telem_dir)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("AGY_FAST_INDEX_DISK_CACHE")
+        .output()?;
+    assert!(out.status.success(), "cli search failed: {:?}", out.status);
+    let raw_events = fs::read_to_string(telem_dir.join("events.jsonl"))?;
+    let search_ev: serde_json::Value = raw_events
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("tool").and_then(serde_json::Value::as_str) == Some("batch_search"))
+        .ok_or("missing batch_search telemetry event")?;
+    assert_eq!(
+        search_ev
+            .get("trigram_misses")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "one-shot --cli search must skip throwaway trigram indexing: {search_ev}"
     );
     Ok(())
 }

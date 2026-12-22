@@ -1,0 +1,70 @@
+name: Setup pinned Rust toolchain with retry
+description: Installs a pinned rustup toolchain, components, and targets with bounded exponential backoff on transient download timeouts.
+
+inputs:
+  toolchain:
+    description: Exact rustup toolchain version (e.g. 1.100.1 or 1.88.0).
+    required: true
+  components:
+    description: Comma-separated optional rustup components (e.g. clippy,rustfmt).
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated optional rustup targets (e.g. x86_64-pc-windows-msvc).
+    required: false
+    default: ""
+  default:
+    description: Whether to set this toolchain as the default rustup toolchain.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain with bounded retry
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        INPUT_DEFAULT: ${{ inputs.default }}
+        RUSTUP_PERMIT_COPY_RENAME: "1"
+      run: |
+        set -euo pipefail
+        args=(toolchain install "$INPUT_TOOLCHAIN" --profile minimal --no-self-update)
+        if [[ -n "$INPUT_COMPONENTS" ]]; then
+          IFS=',' read -ra comps <<< "$INPUT_COMPONENTS"
+          for comp in "${comps[@]}"; do
+            comp="${comp//[[:space:]]/}"
+            [[ -n "$comp" ]] && args+=(--component "$comp")
+          done
+        fi
+        if [[ -n "$INPUT_TARGETS" ]]; then
+          IFS=',' read -ra tgts <<< "$INPUT_TARGETS"
+          for tgt in "${tgts[@]}"; do
+            tgt="${tgt//[[:space:]]/}"
+            [[ -n "$tgt" ]] && args+=(--target "$tgt")
+          done
+        fi
+
+        delay=5
+        for attempt in 1 2 3; do
+          if rustup "${args[@]}"; then
+            break
+          fi
+          if [[ "$attempt" -eq 3 ]]; then
+            echo "::error::Failed to install Rust toolchain ${INPUT_TOOLCHAIN} after 3 attempts"
+            exit 1
+          fi
+          echo "::warning::rustup install ${INPUT_TOOLCHAIN} attempt ${attempt}/3 failed; retrying in ${delay}s..."
+          sleep "$delay"
+          delay=$((delay * 3))
+        done
+
+        if [[ "$INPUT_DEFAULT" == "true" ]]; then
+          rustup default "$INPUT_TOOLCHAIN"
+          # Pass RUSTUP_TOOLCHAIN explicitly so the version check does not trigger an
+          # unretried rust-toolchain.toml component download when components is empty.
+          RUSTUP_TOOLCHAIN="$INPUT_TOOLCHAIN" rustc --version
+          RUSTUP_TOOLCHAIN="$INPUT_TOOLCHAIN" cargo --version
+        fi

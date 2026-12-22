@@ -221,33 +221,39 @@ fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
     )
 }
 
+fn spawn_and_reap_browser(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("agy-fast-browser-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
 fn try_open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        spawn_and_reap_browser(cmd);
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        spawn_and_reap_browser(cmd);
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        spawn_and_reap_browser(cmd);
     }
 }
 
@@ -319,7 +325,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
         port: parsed.port,
         initial_window: server_window,
         sources: DashboardDataSources::default(),
-        poll_interval_ms: 50,
+        ..DashboardServerConfig::default()
     })?;
 
     let url = server.url();

@@ -116,6 +116,31 @@ class RetryStarvedRunsTests(unittest.TestCase):
         self.assertTrue(decision["rerun"])
         self.assertEqual(decision["starved"], ["Test (macOS)"])
 
+        # Hosted runner disconnect ("lost communication") is also an eligible infra failure
+        jobs_mixed_infra = [
+            {"id": 1, "name": "Install (aarch64-apple-darwin)", "status": "completed", "conclusion": "cancelled"},
+            {"id": 2, "name": "Install (x86_64-apple-darwin)", "status": "completed", "conclusion": "failure"},
+            {"id": 3, "name": "Install Matrix Report", "status": "completed", "conclusion": "failure"},
+        ]
+        annotations_mixed = {
+            1: ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+            2: ["The hosted runner lost communication with the server."],
+            3: ["Process completed with exit code 1."],
+        }
+        decision_mixed = retry.decide_starved_rerun(
+            run=run,
+            jobs=jobs_mixed_infra,
+            annotations=annotations_mixed,
+            aggregate_jobs=["Install Matrix Report"],
+            max_attempts=3,
+            current_head_sha="abc123",
+        )
+        self.assertTrue(decision_mixed["rerun"])
+        self.assertEqual(
+            decision_mixed["starved"],
+            ["Install (aarch64-apple-darwin)", "Install (x86_64-apple-darwin)"],
+        )
+
         # Real failure blocks rerun
         jobs_real_fail = [
             {"id": 1, "name": "Test (Linux)", "status": "completed", "conclusion": "failure"},
@@ -289,7 +314,7 @@ class RetryStarvedRunsTests(unittest.TestCase):
                         {"id": 4, "name": "host", "status": "completed", "conclusion": "skipped"},
                     ],
                 }
-            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/check-runs/2/annotations":
+            if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/check-runs/2/annotations"):
                 return [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
             if method == "GET" and path == "/repos/PyModel/agy-fast-rs/commits/refs/heads/v1.2.3":
                 raise rgh.GitHubApiError(422, '{"message":"No commit found"}')
@@ -326,7 +351,7 @@ class RetryStarvedRunsTests(unittest.TestCase):
                         {"id": 2, "name": "build-local-artifacts (aarch64-apple-darwin)", "status": "completed", "conclusion": "cancelled"},
                     ],
                 }
-            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/check-runs/2/annotations":
+            if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/check-runs/2/annotations"):
                 return [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
             if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/commits/refs/"):
                 raise rgh.GitHubApiError(422, '{"message":"No commit found"}')
@@ -374,7 +399,7 @@ class RetryMainTests(unittest.TestCase):
                 return None
             if path.startswith("actions/runs/7/attempts/"):
                 return {"total_count": len(listed), "jobs": listed}
-            if path.endswith("/annotations"):
+            if "/annotations" in path:
                 return [{"message": message} for message in self.STARVED]
             if path == "commits/abc/pulls":
                 return pulls or []
@@ -426,6 +451,41 @@ class RetryMainTests(unittest.TestCase):
         self.assertTrue(self.reruns(head=head, jobs={target: "success", self.REPORT: "cancelled"}))
         self.assertFalse(self.reruns(head=head, jobs={target: "failure", self.REPORT: "failure"}))
         self.assertFalse(self.reruns(head=head, jobs={target: "success", self.REPORT: "failure"}))
+
+    def test_annotations_pagination_finds_runner_lost_past_first_page(self):
+        repo = "PyModel/agy-fast-rs"
+        run = {
+            "id": 7, "event": "push", "head_branch": "main", "head_sha": "abc", "conclusion": "failure",
+            "run_attempt": 1, "pull_requests": [], "head_repository": {"full_name": repo},
+        }  # fmt: skip
+        posts = []
+
+        def api(_base, _token, method, path, _payload=None):
+            if method == "POST":
+                posts.append(path)
+                return None
+            if "/attempts/1/jobs" in path:
+                return {"total_count": 1, "jobs": [{"id": 9, "name": "Test (macOS)", "status": "completed", "conclusion": "failure"}]}
+            if "/check-runs/9/annotations" in path:
+                if "page=1" in path:
+                    return [{"message": f"warning {i}"} for i in range(50)]
+                if "page=2" in path:
+                    return [{"message": "The hosted runner lost communication with the server."}]
+                return []
+            if path.endswith("/commits/refs/heads/main"):
+                return {"sha": "abc"}
+            raise rgh.GitHubApiError(404, f"unexpected {method} {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            event.write_text(json.dumps({"workflow_run": run}), encoding="utf-8")
+            env = {
+                "GITHUB_REPOSITORY": repo, "GITHUB_TOKEN": "t", "GITHUB_EVENT_PATH": str(event),
+                "MAX_ATTEMPTS": "3", "AGGREGATE_JOBS": self.REPORT,
+            }  # fmt: skip
+            with mock.patch.dict(os.environ, env), mock.patch.object(retry, "github_request", side_effect=api):
+                self.assertEqual(retry.main(), 0)
+        self.assertEqual(posts, [f"/repos/{repo}/actions/runs/7/rerun-failed-jobs"])
 
 
 class RetryWorkflowTests(unittest.TestCase):

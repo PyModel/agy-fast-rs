@@ -7,7 +7,9 @@ use std::fs;
 use std::path::Path;
 
 use agy_fast::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry;
-use agy_fast::phase2::installer::hygiene::inspect_host_context_hygiene;
+use agy_fast::phase2::installer::hygiene::{
+    inspect_host_context_hygiene, inspect_host_context_hygiene_with_agy_version,
+};
 use agy_fast::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySource, summarize_sources,
 };
@@ -229,5 +231,24 @@ fn a_store_with_cli_calls_but_hardly_any_mcp_calls_is_flagged() -> TestResult {
         !flagged(&[("hook", "session_start", 2), ("cli", "batch_search", 100)])?,
         "a few sessions, such as one swarm run, prove nothing"
     );
+    Ok(())
+}
+
+#[test]
+fn agy_1_6_2_clears_cli_skills_may_hide_mcp_tools_warning() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    install_skills(&home.join("store"), &cli_dir(&home), 60, &|_| {
+        format!("description: {}", "d".repeat(1_000))
+    })?;
+
+    let got_161 = inspect_host_context_hygiene_with_agy_version(None, &home, None, Some("1.6.1"));
+    assert_eq!(got_161["cliSkills"]["skills"], 60);
+    assert_eq!(got_161["cliSkills"]["mayHideMcpTools"], true);
+
+    let got_162 = inspect_host_context_hygiene_with_agy_version(None, &home, None, Some("1.6.2"));
+    assert_eq!(got_162["cliSkills"]["skills"], 60);
+    assert_eq!(got_162["cliSkills"]["descriptionBytes"], 60_000);
+    assert_eq!(got_162["cliSkills"]["mayHideMcpTools"], false);
     Ok(())
 }

@@ -40,6 +40,7 @@ fn agy(home: &Path) -> Command {
         "AGY_FAST_TELEMETRY_DIR",
         "AGY_FAST_ROUTING_REMINDERS",
         "AGY_FAST_INVOKED_AS",
+        "ANTIGRAVITY_LS_VERSION",
     ] {
         cmd.env_remove(key);
     }
@@ -553,5 +554,252 @@ fn state_file_stops_growing_at_its_size_cap() -> TestResult {
         "a full state file takes no more markers"
     );
     assert_eq!(reminder(&pre(&home, CONV)?)?, None);
+    Ok(())
+}
+
+#[test]
+fn mcp_call_in_conversation_keeps_mcp_reminder_despite_large_cli_skills() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let crowded = home.join("crowded-gemini");
+    write_skills(&crowded.join("antigravity-cli").join("skills"), 60, 1_000)?;
+    let conv = "c0ffee00-0000-4000-8000-00000000000d";
+
+    post(
+        &home,
+        conv,
+        "call_mcp_tool",
+        &json!({ "ServerName": "agy-fast_fast", "ToolName": "batch_search" }),
+    )?;
+    for _ in 0..3 {
+        post(
+            &home,
+            conv,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let text =
+        reminder(&pre_from(&home, &crowded, "antigravity-cli", conv)?)?.ok_or("no reminder")?;
+    assert!(
+        text.contains("`batch_search` call"),
+        "conversation with prior MCP call must keep MCP reminder: {text}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let crowded = home.join("crowded-gemini");
+    write_skills(&crowded.join("antigravity-cli").join("skills"), 60, 1_000)?;
+
+    let mock_bin = home.join("mock-bin");
+    fs::create_dir_all(&mock_bin)?;
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755))?;
+    let mock_agy = mock_bin.join("agy");
+    let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
+
+    let run_pre_with_mock = |conv: &str, ver: &str| -> Result<String, Box<dyn std::error::Error>> {
+        fs::write(&mock_agy, format!("#!/bin/sh\necho '{ver}'\n"))?;
+        fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+        for _ in 0..3 {
+            post(
+                &home,
+                conv,
+                "run_command",
+                &json!({"CommandLine": "rg -n a"}),
+            )?;
+        }
+        let logs = crowded
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conv)
+            .join(".system_generated")
+            .join("logs");
+        let payload = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv,
+            "cwd": home.to_string_lossy(),
+            "transcriptPath": logs.join("transcript_full.jsonl").to_string_lossy(),
+        });
+        let mut cmd = agy(&home);
+        cmd.env("PATH", &path_env);
+        let out = hook_with(cmd, payload.to_string().as_bytes())?;
+        Ok(reminder(&out)?.ok_or("no reminder")?)
+    };
+
+    let text_162 = run_pre_with_mock("c0ffee00-0000-4000-8000-00000000001a", "1.6.2")?;
+    assert!(
+        text_162.contains("`batch_search` call"),
+        "agy 1.6.2 keeps MCP tools: {text_162}"
+    );
+    assert!(
+        home.join(".gemini")
+            .join("cache")
+            .join("agy-fast")
+            .join("agy-cli-version.json")
+            .is_file(),
+        "agy CLI version should be cached"
+    );
+
+    // Replace mock binary with 1.6.1 (different length/mtime) and verify fallback activates.
+    let text_161 = run_pre_with_mock("c0ffee00-0000-4000-8000-00000000001b", "1.6.1 # older")?;
+    assert!(
+        text_161.contains("--cli search") && !text_161.contains("batch_search"),
+        "agy 1.6.1 must fall back to CLI-only reminder: {text_161}"
+    );
+
+    // Relative PATH entries (e.g. `.`) and world-writable PATH dirs must never be executed.
+    let rel_agy = home.join("agy");
+    fs::write(&rel_agy, "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(&rel_agy, fs::Permissions::from_mode(0o755))?;
+    let conv_rel = "c0ffee00-0000-4000-8000-00000000001c";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_rel,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_rel = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_rel)
+        .join(".system_generated")
+        .join("logs");
+    let payload_rel = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_rel,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_rel.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_rel = agy(&home);
+    cmd_rel.env("PATH", ".:/usr/bin:/bin");
+    let out_rel = hook_with(cmd_rel, payload_rel.to_string().as_bytes())?;
+    let text_rel = reminder(&out_rel)?.ok_or("no reminder for relative PATH")?;
+    assert!(
+        text_rel.contains("--cli search") && !text_rel.contains("batch_search"),
+        "relative PATH ./agy must not be executed: {text_rel}"
+    );
+
+    // World-writable PATH directory must be rejected.
+    let ww_bin = home.join("ww-bin");
+    fs::create_dir_all(&ww_bin)?;
+    fs::write(ww_bin.join("agy"), "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(ww_bin.join("agy"), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o777))?;
+    let conv_ww = "c0ffee00-0000-4000-8000-00000000001d";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_ww,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_ww = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_ww)
+        .join(".system_generated")
+        .join("logs");
+    let payload_ww = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_ww,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_ww.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_ww = agy(&home);
+    cmd_ww.env("PATH", format!("{}:/usr/bin:/bin", ww_bin.display()));
+    let out_ww = hook_with(cmd_ww, payload_ww.to_string().as_bytes())?;
+    let text_ww = reminder(&out_ww)?.ok_or("no reminder for world-writable PATH")?;
+    assert!(
+        text_ww.contains("--cli search") && !text_ww.contains("batch_search"),
+        "world-writable PATH dir must not be executed: {text_ww}"
+    );
+
+    // Group-writable PATH binary (0o775) must also be rejected.
+    let group_write_bin = home.join("group-write-bin");
+    fs::create_dir_all(&group_write_bin)?;
+    fs::set_permissions(&group_write_bin, fs::Permissions::from_mode(0o755))?;
+    fs::write(group_write_bin.join("agy"), "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(
+        group_write_bin.join("agy"),
+        fs::Permissions::from_mode(0o775),
+    )?;
+    let conv_group_write = "c0ffee00-0000-4000-8000-00000000001f";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_group_write,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_group_write = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_group_write)
+        .join(".system_generated")
+        .join("logs");
+    let payload_group_write = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_group_write,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_group_write.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_group_write = agy(&home);
+    cmd_group_write.env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", group_write_bin.display()),
+    );
+    let out_group_write = hook_with(cmd_group_write, payload_group_write.to_string().as_bytes())?;
+    let text_group_write =
+        reminder(&out_group_write)?.ok_or("no reminder for group-writable PATH")?;
+    assert!(
+        text_group_write.contains("--cli search") && !text_group_write.contains("batch_search"),
+        "group-writable agy binary must not be executed: {text_group_write}"
+    );
+
+    // Running session ANTIGRAVITY_LS_VERSION=cli-1.6.1 overrides a newer 1.6.2 binary on PATH.
+    fs::write(&mock_agy, "#!/bin/sh\necho '1.6.2'\n")?;
+    fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+    let conv_env = "c0ffee00-0000-4000-8000-00000000001e";
+    for _ in 0..3 {
+        post(
+            &home,
+            conv_env,
+            "run_command",
+            &json!({"CommandLine": "rg -n a"}),
+        )?;
+    }
+    let logs_env = crowded
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_env)
+        .join(".system_generated")
+        .join("logs");
+    let payload_env = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv_env,
+        "cwd": home.to_string_lossy(),
+        "transcriptPath": logs_env.join("transcript_full.jsonl").to_string_lossy(),
+    });
+    let mut cmd_env = agy(&home);
+    cmd_env
+        .env("PATH", &path_env)
+        .env("ANTIGRAVITY_LS_VERSION", "cli-1.6.1");
+    let out_env = hook_with(cmd_env, payload_env.to_string().as_bytes())?;
+    let text_env = reminder(&out_env)?.ok_or("no reminder for env version override")?;
+    assert!(
+        text_env.contains("--cli search") && !text_env.contains("batch_search"),
+        "ANTIGRAVITY_LS_VERSION=cli-1.6.1 must override newer agy on PATH: {text_env}"
+    );
     Ok(())
 }

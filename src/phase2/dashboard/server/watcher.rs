@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns};
 use crate::phase2::telemetry::TelemetrySource;
 
 use super::{
@@ -69,6 +70,7 @@ pub(super) fn run_watcher_loop(
     mut last_fp: TelemetryFingerprint,
 ) {
     let mut sources = state.active_telemetry_sources();
+    let mut discovery_cache = CorpusDiscoveryCache::default();
     let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
     let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
     let mut last_rediscover = Instant::now();
@@ -105,14 +107,23 @@ pub(super) fn run_watcher_loop(
             last_transcript = Instant::now();
             if let Ok(mut caches) = state.corpus_caches.lock() {
                 let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
+                let mut discovered =
+                    discovery_cache.discover(&state.transcript_roots, system_now_ns());
                 let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
                 let mut init_progress: Option<ScanProgress> = None;
+                let mut pass1_changed: Vec<WindowKey> = Vec::new();
+                let mut any_stale = false;
                 for (key, entry) in caches.iter_mut() {
-                    let result =
-                        entry
-                            .cache
-                            .refresh_corpus(&state.transcript_roots, entry.window, None);
+                    let (result, needs_rescan) = entry.cache.refresh_from_discovered(
+                        &discovered,
+                        entry.window,
+                        None,
+                        false,
+                        &system_now_ns,
+                    );
+                    any_stale |= needs_rescan;
                     if result.changed {
+                        pass1_changed.push(*key);
                         if *key == init_key {
                             init_progress = Some(result.progress.clone());
                         }
@@ -120,6 +131,31 @@ pub(super) fn run_watcher_loop(
                             *key,
                             snap_from_refresh(result, Arc::clone(&entry.last_used)),
                         ));
+                    }
+                }
+                if any_stale {
+                    discovery_cache.invalidate();
+                    discovered = discovery_cache.discover(&state.transcript_roots, system_now_ns());
+                    updates.clear();
+                    init_progress = None;
+                    for (key, entry) in caches.iter_mut() {
+                        let had_pass1 = pass1_changed.contains(key);
+                        let (result, _) = entry.cache.refresh_from_discovered(
+                            &discovered,
+                            entry.window,
+                            None,
+                            had_pass1,
+                            &system_now_ns,
+                        );
+                        if result.changed || had_pass1 {
+                            if *key == init_key {
+                                init_progress = Some(result.progress.clone());
+                            }
+                            updates.push((
+                                *key,
+                                snap_from_refresh(result, Arc::clone(&entry.last_used)),
+                            ));
+                        }
                     }
                 }
                 if !updates.is_empty() {

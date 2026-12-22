@@ -21,6 +21,7 @@ pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
 pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub use discover::collect_transcript_files;
+pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub use ledger::{
     AnalyzedSession, SessionBenchAccum, TurnTokenRecord, build_usage_split_from_analyzed,
     build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,

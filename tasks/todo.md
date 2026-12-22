@@ -1,29 +1,28 @@
-# MCP Visibility in agy CLI Sessions and Lone-Search Reminders
+# Live Session Monitoring & 0.9.x Robustness / Performance Fixes
 
-Branch: `fix/cli-mcp-visibility` (from `origin/main` `4fdf38c`).
+Branch: `fix/session-perf-and-robustness` (PR #65).
 
 ## Acceptance Criteria
 
-- [x] `S1` `doctor` warns when the skill descriptions in `<gemini>/antigravity-cli/skills` can hide every MCP tool from `agy` CLI sessions (`hostHygiene.cliSkills`, tuning id `cli-skills-hide-mcp`), and when a telemetry source has many session starts and `--cli` calls but hardly any MCP calls (`mcpRarelyUsed`, tuning id `mcp-tools-unused`). `ok` does not change.
-- [x] `S2` The routing hook counts a command only when it has exactly one search. A pipeline is one search. `benchmark analyze` keeps its definition.
-- [x] `S3` The reminder names only the `--cli` command when the CLI session of the `transcriptPath` has the `S1` condition. Other sessions keep `batch_search` first.
-- [x] `S5` `rules/AGENTS.md` no longer says that `agy -p` has no MCP tools.
+- [x] `F1` Dashboard browser launch (`try_open_browser`) reaps its spawned child process without blocking server startup so no `<defunct>` zombie persists.
+- [x] `F2` Dashboard live watcher shares one file discovery pass per tick across all cached windows, uses a `brain/` directory-mtime fast path with pending-session tracking and periodic resync, skips session cloning when unchanged, bounds cold-scan parse worker concurrency (`<= 6`), and uses calm default polling (`250ms` telemetry / `3s` transcript / `10s` source rediscovery).
+- [x] `F3` `cli_skills` / `routing-hook` / `doctor` recognize `agy >= 1.6.2` (where CLI clips excess skills under context budget and keeps `call_mcp_tool`) via a binary-metadata-keyed version cache, and `routing-hook` records MCP calls (`m`) separately from `--cli` (`a`) so MCP-capable sessions skip the 619-file skill scan and receive MCP `batch_search` reminders instead of `--cli`-only reminders. `agy <= 1.6.1` and unversioned hosts keep conservative fallback.
+- [x] `F4` Workspace snapshot test-runner detection recognizes `bun` (`bun` command in `scripts.test` and `bunfig.toml` `[test]`) before falling back to `node:test`, so a `bun <dir>/scripts/test-suite.mjs` script is reported as `bun` instead of `node:test`.
+- [x] `F5` `CorpusDiscoveryCache::discover` preserves canonical physical-file deduplication across roots and pending-session probes via `collect_transcript_files_with_real_paths`, preventing symlink-aliased roots from inflating session or token totals.
+- [x] `F6` Pending-directory probes track errors separately (`probe_skipped`) and clear both `probe_skipped` and matching `walk_skipped` entries when a directory recovers (including partial recovery and normalized roots).
+- [x] `F7` Pending-session directory discovery shares full-walk child exclusions (`is_brain_child_dir_skipped`, `.system_generated`) so excluded directories such as `brain/scratch` cannot be probed as input roots.
+- [x] `F8` Snapshot `bun` detection matches `bun` / `bun.exe` only in command position (`invokes_bun_command`) and only treats `bunfig.toml` as a test runner when it defines a `[test]` section (preserving subproject cues for install-only `bunfig.toml`); cohesive env-detection helpers split to `src/utils/snapshot/env_detect.rs`.
+- [x] `F9` One-shot `--cli` searches skip throwaway in-memory trigram indexing when `AGY_FAST_INDEX_DISK_CACHE` is off (7.3x faster wall / 11.5x faster tool execution on this repo, zero bogus `trigram_misses`), and telemetry slow-tool decisions intentionally ignore `--cli` latency when a tool has `>= 5` fast warm MCP calls (`< 500 ms` p95) because v1 telemetry records total CLI wall time without a separate cold-start duration field.
+- [x] `F10` Mitigated `corrupted-host-args` (`editsFormat=string` already active while eager loading is unavailable/off) drops the contradictory `"switch apply_edits to string mode"` directive from evidence and lowers severity from `warn` to `info`.
+- [x] `F11` Legacy pre-v0.8.0 inline-`verify` `apply_edits` events (`verify_us == 0`, `!wire_clamped`, `raw_bytes > emitted_bytes`) are excluded from slow-edit alert thresholds (keeping `netP95Us` JSON schema unchanged and requiring `>= 5` non-excluded samples).
+- [x] `F12` Security hardening from architecture & independent reviews: cached discovery preserves exact expected canonical path & regular-file (`meta.is_file()`) checks on reads (rejecting FIFOs, cross-root redirects, and sibling symlink aliases), handles symlinked `.system_generated` in pending-dir selection, `cli_skills` rejects relative, group-writable, and world-writable Unix `PATH` entries and restricts Windows `PATH` probing to trusted user/system roots, stops version-probe process groups on timeout, prefers `ANTIGRAVITY_LS_VERSION` for CLI surfaces while preserving prerelease tags, and strips Windows `\\?\` verbatim prefixes before spawning `.cmd`/`.bat`.
+- [x] `F13` Resilient CI & Windows uninstall hardening: bounded Windows transient-lock retry (`os error 5/32/33`) + self-uninstall binary parking on directory renames in `install.rs` / `recovery.rs`, reusable `.github/actions/setup-rust` composite action with 3-attempt backoff retry on `rustup` timeouts across `ci.yml` and `install-matrix.yml`, retry wrappers for `apt-get` and `gh release list`, and `retry_starved_runs.py` support for `"hosted runner lost communication with the server"` failures.
+- [x] `V1` Full `./scripts/check.sh` passes, release build passes, live telemetry/dashboard verification passes, and CI + CodeRabbit are green before merge.
 
-## Evidence
+## Live Evidence (2026-12-22, agy 1.6.2 + agy-fast-mcp 0.9.1)
 
-- Isolated `agy` 1.6.1 homes (`--gemini_dir`), one real `call_mcp_tool` request each. Tools offered: 20 skills / 10.0 KB, 57 / 17.6 KB, 200 / 20.5 KB, 100 / 45.6 KB. Tools missing: 60 / 51.8 KB (also with agy-fast as the only plugin and server), 170 / 54.2 KB, 150 / 69.6 KB, 200 / 91.4 KB, 300 / 124.4 KB, 617 / 225.6 KB. `doctor` gives the matching verdict for each of them.
-- The size decides, not the number of skills, so the check measures description bytes.
-- Replay of 172 recorded sessions through both hook binaries: 185 reminders before, 76 after.
-
-- Interactive mode (`--prompt-interactive`) gives the same results: tools offered with 99 linked skills (32 KB) plus 619 in `config/skills`, missing with 617 linked skills.
-
-## Review Fixes (PR #44)
-
-- [x] `R1` The `--cli`-only reminder keeps a long resolved path in a shorter text before it uses the bare name.
-- [x] `R2` `cliSkills.partial` is `true` when an entry or the directory cannot be read, and when the front matter is longer than the 16 KiB prefix.
-- Declined: record the reminder only after the skill scan. A stalled disk would then delay every model call; now it can delay at most three calls per conversation.
-
-## Open
-
-- [x] `S4` The "1-1.5 s review" figure was wrong. `agy` 1.6.1 needs 0.40 s for a trivial shell call with automatic approval (n = 10) and 4.73 s with `--mode auto` (n = 11, one session each). The rules now give no number. `evals/measure_docs_benchmarks.sh` and the site still use about 1.3 s.
-- [x] `S6` One of 246 `session_start` events had `no_payload`. An empty input gives a valid `{}` and exit 0, so a user sees no fault. The caller is not proven: a session started 0.3 s before, and direct test runs were active at that time.
+- Live `routing_reminder` in telemetry: before `20–62 ms` (`raw=254`, `--cli`-only) -> after `0.95 ms` (`raw=310`, MCP `batch_search` + CLI fallback).
+- Live `dashboard` on real 3,187-file corpus: steady-state `0.0% CPU`, `104 MB` RSS (down from `52% CPU` / `314–390 MB` RSS in `0.9.0`), conservation `ok=true` (`drift=0`), 24h recommendations `[]`, 7d recommendations drop false `telemetry-slow-batch_search` & `telemetry-slow-apply_edits` and show mitigated `corrupted-host-args` at `info` without contradictory directive.
+- Cold `--cli search` on `agy-fast-rs`: wall `133.3 ms -> 18.2 ms` (7.3x faster), internal `127.9 ms -> 11.1 ms` (11.5x faster), `trigram_misses` `1 -> 0`.
+- `doctor --json` on `agy 1.6.2`: `ok=true`, `cliSkills.mayHideMcpTools=false`.
+- `session-start` on a Bun + pnpm monorepo: `Env: pnpm | test: bun` (and install-only `bunfig.toml` preserves subproject test runners).

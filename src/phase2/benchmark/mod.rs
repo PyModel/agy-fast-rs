@@ -25,6 +25,7 @@ pub use self::core::{
     load_single_analyzed_file, merge_session_bench, parse_time_ms, parse_transcript_jsonl,
     parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
 };
+pub(crate) use self::core::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,
     ParseTimeFilterOptions, SurfaceBrainDirsResult, SurfacesZeroSessionHintOptions,

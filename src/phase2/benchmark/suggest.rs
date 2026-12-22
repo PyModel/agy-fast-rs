@@ -140,6 +140,9 @@ pub fn generate_tuning_recommendations_with_telemetry(
             if diag.code == "run-checks-full-overuse" && host.spill_enabled == Some(true) {
                 continue;
             }
+            let ctx = host.decision_context(&target_flag);
+            let mitigated_corrupted =
+                diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated();
             let (command, rationale) = match diag.code {
                 "redundant-edit-file" => (
                     format!("agy-fast config --rules-profile default{target_flag}"),
@@ -157,16 +160,28 @@ pub fn generate_tuning_recommendations_with_telemetry(
                     format!("agy-fast config --swarm-rules on{target_flag}"),
                     "Enable swarm worker routing guidance so subagents and swarm workers use agy-fast-mcp --cli.".to_owned(),
                 ),
-                "corrupted-host-args" => host.decision_context(&target_flag).corrupted_args_fix(),
+                "corrupted-host-args" => ctx.corrupted_args_fix(),
                 _ => (
                     format!("agy-fast doctor{target_flag}"),
                     "Review local routing rules and tool configuration.".to_owned(),
                 ),
             };
+            let evidence = if mitigated_corrupted {
+                diag.message
+                    .split_once("; prefer eager tool loading")
+                    .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
+            } else {
+                diag.message
+            };
+            let severity = if mitigated_corrupted {
+                "info"
+            } else {
+                diag.severity
+            };
             recs.push(TuningRecommendation {
                 id: diag.code.to_owned(),
-                severity: diag.severity.to_owned(),
-                evidence: diag.message,
+                severity: severity.to_owned(),
+                evidence,
                 command,
                 rationale,
             });

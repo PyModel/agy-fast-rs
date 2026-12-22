@@ -13,6 +13,9 @@ from typing import Any
 from release_github import DEFAULT_API_BASE, GitHubApiError, encode_ref_path, github_request
 
 STARVED_PATTERN = re.compile(r"not acquired by Runner", re.IGNORECASE)
+RUNNER_LOST_PATTERN = re.compile(
+    r"hosted runner lost communication with the server", re.IGNORECASE
+)
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
 
@@ -50,7 +53,13 @@ def decide_starved_rerun(
             return {"rerun": False, "reason": f'job "{name}" is still {status}'}
         job_conclusion = str(job.get("conclusion") or "")
         messages = annotations.get(int(job.get("id") or 0), [])
-        if job_conclusion == "cancelled" and any(STARVED_PATTERN.search(m) for m in messages):
+        is_starved = job_conclusion == "cancelled" and any(
+            STARVED_PATTERN.search(m) for m in messages
+        )
+        is_runner_lost = job_conclusion == "failure" and any(
+            RUNNER_LOST_PATTERN.search(m) for m in messages
+        )
+        if is_starved or is_runner_lost:
             starved.append(name)
             continue
         if job_conclusion in PASSING_CONCLUSIONS or name in aggregates:
@@ -61,7 +70,7 @@ def decide_starved_rerun(
         return {"rerun": False, "reason": "no job failed from runner starvation"}
     return {
         "rerun": True,
-        "reason": f"runner never acquired: {', '.join(starved)}",
+        "reason": f"hosted runner infra failure: {', '.join(starved)}",
         "starved": starved,
     }
 
@@ -156,6 +165,25 @@ def _current_head(
     return None, True
 
 
+def _list_annotations(repo: str, job_id: int, api_base: str, token: str) -> list[str]:
+    messages: list[str] = []
+    # Bound pagination while still reading past GitHub's default 30-item page when a failed
+    # job emitted compiler or test annotations before the hosted runner disconnected.
+    for page in range(1, 6):
+        notes = github_request(
+            api_base,
+            token,
+            "GET",
+            f"/repos/{repo}/check-runs/{job_id}/annotations?per_page=50&page={page}",
+        )
+        if not isinstance(notes, list) or not notes:
+            break
+        messages.extend(str(n.get("message") or "") for n in notes)
+        if len(notes) < 50:
+            break
+    return messages
+
+
 def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -178,10 +206,9 @@ def main() -> int:
     jobs = _list_jobs(repo, run, api_base, token)
     annotations: dict[int, list[str]] = {}
     for job in jobs:
-        if job.get("conclusion") != "cancelled":
+        if job.get("conclusion") not in ("cancelled", "failure"):
             continue
-        notes = github_request(api_base, token, "GET", f"/repos/{repo}/check-runs/{job['id']}/annotations")
-        annotations[int(job["id"])] = [str(n.get("message") or "") for n in (notes or [])]
+        annotations[int(job["id"])] = _list_annotations(repo, int(job["id"]), api_base, token)
 
     head_sha, ref_exists = _current_head(repo, run, api_base, token)
     decision = decide_starved_rerun(

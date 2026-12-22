@@ -96,6 +96,16 @@ pub struct ToolTelemetryStats {
     pub drift_recovered_total: u64,
     pub rollback_count: u64,
     pub concurrency_saved_us: u64,
+    #[serde(skip)]
+    pub(crate) has_alert_latency_stats: bool,
+    #[serde(skip)]
+    pub(crate) alert_calls: u64,
+    #[serde(skip)]
+    pub(crate) alert_net_p95_us: u64,
+    #[serde(skip)]
+    pub(crate) mcp_calls: u64,
+    #[serde(skip)]
+    pub(crate) mcp_net_p95_us: u64,
 }
 
 /// Compact error sample surfaced by `agy-fast telemetry errors`.
@@ -187,6 +197,9 @@ struct ToolAccum {
     errors: u64,
     latencies: Vec<u64>,
     net_latencies: Vec<u64>,
+    alert_net_latencies: Vec<u64>,
+    mcp_calls: u64,
+    mcp_net_latencies: Vec<u64>,
     verify_us_total: u64,
     batch_sum: u64,
     round_trips_saved: u64,
@@ -292,8 +305,23 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             acc.errors += 1;
         }
         acc.latencies.push(ev.total_us);
-        acc.net_latencies
-            .push(ev.total_us.saturating_sub(ev.verify_us));
+        let net_us = ev.total_us.saturating_sub(ev.verify_us);
+        acc.net_latencies.push(net_us);
+        // Pre-v0.8.0 `apply_edits` events with inline `verify` did not record `verify_us` yet,
+        // so their multi-kilobyte compacted verify output (`raw_bytes > emitted_bytes` without wire
+        // clamping) would otherwise trigger false slow-edit alerts.
+        let legacy_unmeasured_verify = ev.tool == "apply_edits"
+            && ev.verify_us == 0
+            && !ev.wire_clamped
+            && ev.raw_bytes > ev.emitted_bytes
+            && ev.total_us >= 500_000;
+        if !legacy_unmeasured_verify {
+            acc.alert_net_latencies.push(net_us);
+            if ev.surface == TelemetrySurface::Mcp {
+                acc.mcp_calls += 1;
+                acc.mcp_net_latencies.push(net_us);
+            }
+        }
         acc.verify_us_total = acc.verify_us_total.saturating_add(ev.verify_us);
         acc.batch_sum = acc
             .batch_sum
@@ -329,9 +357,13 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         .map(|(tool, mut acc)| {
             acc.latencies.sort_unstable();
             acc.net_latencies.sort_unstable();
+            acc.alert_net_latencies.sort_unstable();
+            acc.mcp_net_latencies.sort_unstable();
             let p50_us = percentile_sorted(&acc.latencies, 0.50);
             let p95_us = percentile_sorted(&acc.latencies, 0.95);
             let net_p95_us = percentile_sorted(&acc.net_latencies, 0.95);
+            let alert_net_p95_us = percentile_sorted(&acc.alert_net_latencies, 0.95);
+            let mcp_net_p95_us = percentile_sorted(&acc.mcp_net_latencies, 0.95);
             let max_us = acc.latencies.last().copied().unwrap_or(0);
             let cache_total = acc.cache_hits.saturating_add(acc.cache_misses);
             let cache_hit_rate =
@@ -376,6 +408,11 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 drift_recovered_total: acc.drift_recovered_total,
                 rollback_count: acc.rollback_count,
                 concurrency_saved_us: acc.concurrency_saved_us,
+                has_alert_latency_stats: true,
+                alert_calls: u64::try_from(acc.alert_net_latencies.len()).unwrap_or(u64::MAX),
+                alert_net_p95_us,
+                mcp_calls: acc.mcp_calls,
+                mcp_net_p95_us,
             }
         })
         .collect();

@@ -1,7 +1,8 @@
 name: CI Retry
 
-# Reruns a CI, Release, Install Matrix, or Deploy Docs run ONLY when every failed job was
-# cancelled due to hosted runner starvation ("not acquired by Runner").
+# Reruns a CI, Release, Install Matrix, or Deploy Docs run ONLY when every failed job died
+# from a GitHub hosted-runner infrastructure failure ("not acquired by Runner" or
+# "hosted runner lost communication with the server").
 # Runs from the default branch only so the write token never meets untrusted PR code.
 on:
   workflow_run:

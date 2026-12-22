@@ -23,9 +23,9 @@ jobs:
   gate:
     name: Workspace Gate & MSRV
     runs-on: ubuntu-26.04
-    # Above the sum of the step limits (66 min), so a step limit always fires
+    # Above the sum of the step limits (76 min), so a step limit always fires
     # first and the report step still runs.
-    timeout-minutes: 70
+    timeout-minutes: 80
     permissions:
       contents: read
     steps:
@@ -37,30 +37,19 @@ jobs:
           fetch-depth: 0
 
       - name: Install pinned Rust toolchain
-        timeout-minutes: 5
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        timeout-minutes: 10
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
-          components: clippy, rustfmt
+          toolchain: "1.100.1"
+          components: "clippy,rustfmt"
+          default: "true"
 
       - name: Install minimum supported Rust version
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -euo pipefail
-          delay=5
-          for attempt in 1 2 3; do
-            if rustup toolchain install 1.88.0 --profile minimal; then
-              exit 0
-            fi
-            if [[ "$attempt" -eq 3 ]]; then
-              echo "::error::Failed to install Rust 1.88.0 after 3 attempts"
-              exit 1
-            fi
-            echo "warning: rustup install attempt ${attempt}/3 failed; retrying in ${delay}s..." >&2
-            sleep "$delay"
-            delay=$((delay * 3))
-          done
+        timeout-minutes: 10
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain: "1.88.0"
+          default: "false"
 
       - name: Cache Cargo registry and build artifacts
         timeout-minutes: 5
@@ -152,9 +141,9 @@ jobs:
   test:
     name: Test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    # Above the sum of the step limits (71 min), so a step limit always fires
+    # Above the sum of the step limits (76 min), so a step limit always fires
     # first and the report and upload steps still run.
-    timeout-minutes: 75
+    timeout-minutes: 80
     permissions:
       contents: read
     strategy:
@@ -175,11 +164,12 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        timeout-minutes: 5
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        timeout-minutes: 10
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.100.1
-          components: clippy, rustfmt
+          toolchain: "1.100.1"
+          components: "clippy,rustfmt"
+          default: "true"
 
       - name: Cache Cargo registry and build artifacts
         timeout-minutes: 5
