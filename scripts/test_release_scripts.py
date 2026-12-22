@@ -378,6 +378,8 @@ class RetryMainTests(unittest.TestCase):
                 return [{"message": message} for message in self.STARVED]
             if path == "commits/abc/pulls":
                 return pulls or []
+            if path == "pulls/5":
+                return pulls[0]
             ref = path.removeprefix("commits/")
             if ref in (head or {}):
                 return {"sha": head[ref]}
@@ -409,6 +411,10 @@ class RetryMainTests(unittest.TestCase):
         self.assertFalse(self.reruns(event="pull_request", pulls=[{**pull, "state": "closed"}]))
         self.assertFalse(self.reruns(event="pull_request", pulls=[{**pull, "head": {"sha": "new"}}]))
         self.assertFalse(self.reruns(event="pull_request", pulls=[]))
+        listed = {"event": "pull_request", "pull_requests": [{"number": 5}]}
+        self.assertTrue(self.reruns(pulls=[pull], **listed))
+        self.assertFalse(self.reruns(pulls=[{**pull, "state": "closed"}], **listed))
+        self.assertFalse(self.reruns(pulls=[{**pull, "head": {"sha": "new"}}], **listed))
 
     def test_the_third_attempt_is_the_last(self):
         self.assertTrue(self.reruns(head={"refs/heads/main": "abc"}, run_attempt=2))
