@@ -46,12 +46,11 @@ agy-fast doctor
 To upgrade later:
 
 ```sh
-brew update
-brew upgrade pymodel/tap/agy-fast-rs
-"$(brew --prefix)/bin/agy-fast" install --force
+brew update && brew upgrade pymodel/tap/agy-fast-rs &&
+  AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force
 ```
 
-Call the Homebrew copy with its path. When the plugin also has a shim in `~/.local/bin`, a plain `agy-fast` can start the old version, which then installs itself again.
+Call the Homebrew copy with its path. When the plugin also has a shim in `~/.local/bin`, a plain `agy-fast` can start the old version, which then installs itself again. `AGY_FAST_PLUGIN_SOURCE=embedded` takes the plugin files from the new program, also when you run the command in a checkout of this repository.
 
 ### Windows (PowerShell 5.1+ / 7+)
 

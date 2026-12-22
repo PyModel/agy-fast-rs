@@ -121,6 +121,8 @@ def _current_head(
             if err.status in (404, 410):
                 return None, False
             raise
+        if isinstance(pr, dict) and pr.get("state") == "closed":
+            return None, False
         sha = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
         return (str(sha), True) if sha else (None, True)
 
