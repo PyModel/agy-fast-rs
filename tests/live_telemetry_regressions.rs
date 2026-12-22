@@ -284,7 +284,7 @@ mod doctor_versions {
         fs::write(
             profile.join("bin/agy-fast-mcp"),
             format!(
-                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nwhile :; do sleep 1; done\n",
+                "#!/bin/sh\n(while :; do sleep 1; done) &\necho $! > '{}'\nwhile :; do sleep 1; done\n",
                 pid_file.display()
             ),
         )?;
@@ -297,7 +297,7 @@ mod doctor_versions {
         );
         let pid = fs::read_to_string(&pid_file)?.trim().to_owned();
         // A killed process keeps its id until the system reaps it, which takes time on a busy
-        // machine. The helper sleeps for 300 s, so one that nobody killed outlives this limit.
+        // machine. The helper never ends on its own, so one that nobody killed outlives this limit.
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let is_alive = || -> std::io::Result<bool> {
             let status = Command::new("kill").args(["-0", &pid]).status_busy_retry();

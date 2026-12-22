@@ -283,6 +283,14 @@ fn a_file_name_does_not_change_the_error_code() {
 
     for (text, expect) in [
         (
+            "Write failed (changes rolled back): locked/corrupted.txt: Permission denied (os error 13)",
+            "rollback_triggered",
+        ),
+        (
+            "Write failed (rollback incomplete; inspect affected files before retrying):\n- Original write error: locked/timeout.txt: Permission denied (os error 13)",
+            "rollback_triggered",
+        ),
+        (
             "Write failed (changes rolled back): src/timeout.rs: Permission denied (os error 13)",
             "rollback_triggered",
         ),

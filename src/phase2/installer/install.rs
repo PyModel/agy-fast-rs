@@ -663,6 +663,10 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
 }
 
 pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
+    #[cfg(windows)]
+    if !opts.dry_run {
+        recovery::delete_parked_programs();
+    }
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     let dst_stat = lstat_safe(&dst);
     let is_global = !opts.is_project && !opts.is_custom_target;
@@ -761,8 +765,6 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     if dst_stat.is_some() {
         guard(&dst)?;
     }
-    #[cfg(windows)]
-    recovery::delete_parked_programs();
     if check_shims {
         let _ = shims::remove_bin_shims(&dst, &opts.bin_shim_dir, opts.quiet)?;
     }

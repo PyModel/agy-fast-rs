@@ -79,19 +79,31 @@ jobs:
         timeout-minutes: 20
         run: cargo build --profile dist --locked --bin agy-fast-mcp --target ${{ matrix.target }}
 
+      # Only this step gets the token. The next one runs scripts and programs that do not need it.
+      - name: Find the last two releases
+        id: releases
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r previous older <<<"$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq 'map(.tagName) | join(" ")')"
+          [[ "$previous" == v* && "$older" == v* ]] || { echo "::error::expected two releases, got '$previous' and '$older'"; exit 1; }
+          printf 'previous=%s\nolder=%s\n' "$previous" "$older" >> "$GITHUB_OUTPUT"
+
       - name: Run the lifecycles
         timeout-minutes: 15
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
+          PREVIOUS: ${{ steps.releases.outputs.previous }}
+          OLDER: ${{ steps.releases.outputs.older }}
         run: |
           set -euo pipefail
           py="$(command -v python3 || command -v python)"
-          read -r previous older <<<"$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq 'map(.tagName) | join(" ")')"
-          echo "previous release: $previous, update from: $older"
           "$py" scripts/install_matrix.py --bin "target/$TARGET/dist/agy-fast-mcp" --target-label "$TARGET" \
-            --previous "$previous" --update-from "$older" --out "install-$TARGET.json"
+            --previous "$PREVIOUS" --update-from "$OLDER" --out "install-$TARGET.json"
 
       - name: Upload results
         if: always()

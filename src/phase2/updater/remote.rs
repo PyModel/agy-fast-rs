@@ -137,9 +137,12 @@ pub fn validate_repo_url(raw: &str) -> Result<String, String> {
 
 fn api_error(label: &str, slug: &str, status: u16, body: &str) -> String {
     let mut message = format!("GitHub {label} API returned HTTP {status} for {slug}");
-    if matches!(status, 403 | 429) && body.to_ascii_lowercase().contains("rate limit") {
+    let body = body.to_ascii_lowercase();
+    if matches!(status, 403 | 429) && body.contains("secondary rate limit") {
+        message.push_str(": GitHub slows down your network address. Try again in some minutes");
+    } else if matches!(status, 403 | 429) && body.contains("rate limit") {
         message.push_str(
-            ": GitHub allows 60 anonymous requests per hour from one network address, and yours has used them. Try again in an hour, or run the one-line installer from the README, which does not use this API",
+            ": GitHub allows 60 anonymous requests per hour from one network address, and yours has used them. Try again in an hour. The one-line installer from the README does not use this API, but it checks only the published checksum, not whether the release tag moved",
         );
     }
     message
@@ -492,6 +495,12 @@ mod tests {
             assert!(message.contains("one-line installer"), "{message}");
             assert!(!message.contains("192.0.2.1"), "{message}");
         }
+        let slowed = error(
+            403,
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+        )?;
+        assert!(slowed.contains("some minutes"), "{slowed}");
+        assert!(!slowed.contains("60 anonymous"), "{slowed}");
         let other = error(403, r#"{"message":"Forbidden"}"#)?;
         assert_eq!(
             other,

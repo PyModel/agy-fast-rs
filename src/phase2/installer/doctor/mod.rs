@@ -571,7 +571,9 @@ pub(crate) fn run_doctor_with_agy_probe(
     };
     let iso_profiles: Vec<Value> = discovered
         .iter()
-        .map(|iso| versions::inspect_isolated_profile(iso, target_dir, live_version.as_deref()))
+        .map(|iso| {
+            versions::inspect_isolated_profile(iso, target_dir, live_version.as_deref(), opts)
+        })
         .collect();
     let bin_shims = if opts.check_bin_shims && !opts.skip_bin_shims {
         shims::inspect_bin_shims(target_dir, &opts.bin_shim_dir)

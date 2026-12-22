@@ -343,6 +343,14 @@ fn an_uninstall_by_the_installed_program_leaves_nothing() -> TestResult {
     assert!(out.status.success(), "{}", text(&out));
     assert!(!install.plugin().exists());
     assert_eq!(install.leftovers()?, Vec::<String>::new());
+
+    // Windows keeps a running program, so the first uninstall moved its own one away.
+    let out = install.run(&["uninstall"])?;
+    assert!(out.status.success(), "{}", text(&out));
+    for entry in fs::read_dir(install.tmp.path().join("temp"))? {
+        let name = entry?.file_name();
+        assert!(!name.to_string_lossy().contains("removed"), "{name:?}");
+    }
     Ok(())
 }
 

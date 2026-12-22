@@ -82,7 +82,7 @@ class Home:
 
     def env(self, **extra: str) -> dict[str, str]:
         if WINDOWS:
-            keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AGY_", "GEMINI_", "PLUGIN_"))}
+            keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AGY_", "GEMINI_", "PLUGIN_", "GH_", "GITHUB_", "ACTIONS_"))}
             local = self.dir / "AppData" / "Local"
             local.mkdir(parents=True, exist_ok=True)
             keep.update(HOME=str(self.dir), USERPROFILE=str(self.dir), LOCALAPPDATA=str(local),
@@ -189,7 +189,11 @@ def host_view(home: Home, plugin: pathlib.Path | None = None, tools: set[str] = 
             client.tool("apply_edits", {"cwd": cwd, "edits": [{"path": "demo.rs", "hunks": [{"target": "    1\n", "replacement": "    2\n"}]}]})
             need("    2\n" in demo.read_text(encoding="utf-8"), "apply_edits did not change the file on disk")
         if "run_checks" in tools:
-            need("matrix-ok" in client.tool("run_checks", {"cwd": cwd, "commands": [{"command": "echo matrix-ok"}]}), "run_checks lost the output")
+            said = client.tool("run_checks", {"cwd": cwd, "commands": [{"command": "echo matrix-ok> made.txt"}, {"command": "echo matrix-ok"}]})
+            made = pathlib.Path(cwd) / "made.txt"
+            need(made.is_file() and "matrix-ok" in made.read_text(encoding="utf-8"), f"run_checks did not run the command: {said[:300]}")
+            made.unlink()
+            need("2/2 passed" in said and "`): matrix-ok" in said, f"run_checks lost the result: {said[:300]}")
     finally:
         client.close()
     hooks = read_json(plugin / "hooks.json")
@@ -223,6 +227,10 @@ def doctor(home: Home, binary: pathlib.Path, *flags: str, cwd: pathlib.Path | No
     return report
 
 
+def digest(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def tree(root: pathlib.Path) -> dict[str, str]:
     """Relative path -> content digest for every file and link below root."""
     out = {}
@@ -230,7 +238,7 @@ def tree(root: pathlib.Path) -> dict[str, str]:
         for name in files + [d for d in dirs if (pathlib.Path(base) / d).is_symlink()]:
             path = pathlib.Path(base) / name
             rel = path.relative_to(root).as_posix()
-            out[rel] = "link:" + os.readlink(path) if path.is_symlink() else hashlib.sha256(path.read_bytes()).hexdigest()
+            out[rel] = "link:" + os.readlink(path) if path.is_symlink() else digest(path)
     return out
 
 
@@ -334,6 +342,12 @@ class Matrix:
                 self.script(home, shell, "--archive", str(self.archive), "--checksum", str(self.checksum))
             else:
                 self.script(home, shell, "--version", which)
+            # Both can have the same version, so only the program shows which one is installed.
+            is_candidate = digest(home.plugin / "bin" / EXE) == digest(self.binary)
+            need(is_candidate == (which == "candidate"), f"the installed program is not the one of {which}")
+            version = read_json(home.plugin / "plugin.json")["version"]
+            need(which in ("candidate", f"v{version}"), f"installed {version}, expected {which}")
+
         before = tree(home.dir)
         put(first)
         host_view(home)
@@ -348,6 +362,9 @@ class Matrix:
             # Releases up to v0.8.2 leave their own copy behind on Windows. The candidate must remove it.
             put("candidate")
             home.run([home.plugin / "bin" / EXE, "uninstall"])
+        # A program cannot delete itself on Windows. The next call of any other one does it.
+        home.run([self.binary, "uninstall"])
+        need(not any(home.tmp.glob("agy-fast-removed-*")), "a parked program stayed in the temporary directory")
         self.no_leftovers(home, before)
 
     @staticmethod
@@ -355,8 +372,8 @@ class Matrix:
         done = home.run([home.plugin / "bin" / EXE, "update", *flags], stdin=stdin, check=False, timeout=600)
         said = done.stdout + done.stderr
         # Releases up to v0.8.2 give a security error when the limit runs out between two requests.
-        blamed_the_tag = "could not verify commit SHA" in said
-        if "HTTP 403" in said or "HTTP 429" in said or (blamed_the_tag and api_limit_is_used_up()):
+        can_be_the_limit = any(text in said for text in ("HTTP 403", "HTTP 429", "could not verify commit SHA"))
+        if can_be_the_limit and api_limit_is_used_up():
             raise NotRun("the GitHub API rate limit of this address is used up")
         return done.returncode, said
 
@@ -364,9 +381,10 @@ class Matrix:
         """With nothing to download, `update` still says whether the installation works."""
         home.run([self.binary, "install"])
         code, said = self.update(home, "--check")
-        if "already up to date" not in said:
-            raise NotRun("a newer release than this source is published")
         need(code == 0, f"update --check exit {code}: {said[-900:]}")
+        if "already up to date" not in said:
+            need("Update available" in said, f"update --check has no result: {said[-900:]}")
+            raise NotRun("a newer release than this source is published")
         code, said = self.update(home)
         need(code == 0, f"update of a healthy installation exit {code}: {said[-900:]}")
         # One PATH command of ours and one of somebody else: nothing is wrong with the plugin.
@@ -383,12 +401,12 @@ class Matrix:
         home.run([self.binary, "install", "--force"])
         host_view(home)
 
-    def published_update(self, home: Home, shell: str, old: str) -> None:
+    def published_update(self, home: Home, shell: str, old: str, new: str) -> None:
         self.script(home, shell, "--version", old)
         code, said = self.update(home, "--prompt", stdin="y\n")
         need(code == 0, f"update exit {code}: {said[-1500:]}")
         version = read_json(home.plugin / "plugin.json")["version"]
-        need(f"v{version}" != old, f"update stayed on {version}")
+        need(f"v{version}" == new, f"update from {old} installed {version}, expected {new}")
         host_view(home)
         need(doctor(home, home.plugin / "bin" / EXE)["ok"], "doctor is not ok after update")
 
@@ -490,8 +508,9 @@ class Matrix:
                 yield f"upgrade/{old}-to-candidate/{shell}", "home", lambda h, o=old, s=shell: self.crossover(h, s, o, "candidate")
                 yield f"rollback/candidate-to-{old}/{shell}", "home", lambda h, o=old, s=shell: self.crossover(h, s, "candidate", o)
         if self.args.update_from:
+            latest = self.args.previous[0]
             for shell in self.shells:
-                yield f"published-update/from-{self.args.update_from}/{shell}", "home", lambda h, s=shell: self.published_update(h, s, self.args.update_from)
+                yield f"published-update/from-{self.args.update_from}/{shell}", "home", lambda h, s=shell: self.published_update(h, s, self.args.update_from, latest)
 
     def dotfiles(self, home: Home) -> None:
         real = home.dir / "dotfiles" / "gemini"
