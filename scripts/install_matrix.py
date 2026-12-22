@@ -369,6 +369,14 @@ class Matrix:
         need(code == 0, f"update --check exit {code}: {said[-900:]}")
         code, said = self.update(home)
         need(code == 0, f"update of a healthy installation exit {code}: {said[-900:]}")
+        # One PATH command of ours and one of somebody else: nothing is wrong with the plugin.
+        home.run([self.binary, "install", "--bin-shim"])
+        foreign = home.shim_dir / ("agy-fast-mcp.cmd" if WINDOWS else "agy-fast-mcp")
+        foreign.unlink()
+        foreign.write_text("somebody else's program", encoding="ascii")
+        code, said = self.update(home)
+        need(code == 0, f"update next to a foreign PATH command exit {code}: {said[-900:]}")
+        need(foreign.read_text(encoding="ascii") == "somebody else's program", "update replaced a foreign PATH command")
         (home.plugin / "hooks.json").unlink()
         code, said = self.update(home)
         need(code != 0 and "agy-fast install --force" in said, f"update of a damaged installation exit {code}: {said[-900:]}")
@@ -428,7 +436,7 @@ class Matrix:
         need(not list(home.dir.parent.rglob("escaped.txt")), "an archive wrote outside its directory")
 
     def faults(self, shell: str):
-        """Boundary failures of the bootstrap script. tests/install_faults.rs has those of the binary."""
+        """Boundary failures of the bootstrap script. tests/install_faults has those of the binary."""
         wrong = self.work / "wrong.sha256"
         wrong.write_text(f"{'0' * 64} *{self.archive.name}\n", encoding="ascii")
         cut = self.work / f"cut-{self.archive.name}"

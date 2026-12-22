@@ -436,13 +436,16 @@ pub(crate) fn post_action_doctor_options(
 fn shim_repair_command(dst: &Path, opts: &InstallerOptions, scope: &str) -> String {
     let call = if cfg!(windows) { "& " } else { "" };
     let program = doctor::quoted_path(&native_binary_path(dst));
-    let shims = if opts.bin_shim_dir.is_empty() {
-        " --bin-shim".to_owned()
-    } else {
-        let dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
-        format!(" --bin-shim-dir {}", doctor::quoted_path(&dir))
-    };
-    format!("{call}{program} install{scope}{shims}")
+    format!("{call}{program} install{scope}{}", shim_flag(opts))
+}
+
+/// The option that selects the same PATH commands again, with a leading space.
+pub(super) fn shim_flag(opts: &InstallerOptions) -> String {
+    if opts.bin_shim_dir.is_empty() {
+        return " --bin-shim".to_owned();
+    }
+    let dir = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
+    format!(" --bin-shim-dir {}", doctor::quoted_path(&dir))
 }
 
 fn guard_not_ancestor(target: &Path, repo: &Path, verb: &str) -> Result<bool, String> {
@@ -663,14 +666,16 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     let dst_stat = lstat_safe(&dst);
     let is_global = !opts.is_project && !opts.is_custom_target;
-    let existing_iso: Vec<agy_cli::IsolatedProfile> = if is_global && !opts.skip_acp {
+    let find_profiles = || -> Vec<agy_cli::IsolatedProfile> {
+        if !is_global || opts.skip_acp {
+            return Vec::new();
+        }
         agy_cli::discover_isolated_plugin_dirs(&dst)
             .into_iter()
             .filter(|i| lstat_safe(&i.plugin_dir).is_some())
             .collect()
-    } else {
-        Vec::new()
     };
+    let existing_iso = find_profiles();
     let check_shims = opts.bin_shim || !opts.bin_shim_dir.is_empty() || is_global;
     let has_owned = check_shims && shims::has_owned_bin_shims(&dst, &opts.bin_shim_dir);
     let agy_avail = is_global && !opts.skip_enable && agy_cli::probe_agy_cli().available;
@@ -751,6 +756,11 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         return Ok(());
     }
     let lock = recovery::lock_plugin(&dst, opts.quiet)?;
+    // An install that this process waited for can have added a profile or the plugin itself.
+    let (existing_iso, dst_stat) = (find_profiles(), lstat_safe(&dst));
+    if dst_stat.is_some() {
+        guard(&dst)?;
+    }
     #[cfg(windows)]
     recovery::delete_parked_programs();
     if check_shims {
@@ -758,6 +768,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     }
     for iso in &existing_iso {
         recovery::with_plugin_lock(lock.as_ref(), &iso.plugin_dir, opts.quiet, |lock| {
+            guard(&iso.plugin_dir)?;
             remove_target_path(&iso.plugin_dir, opts.quiet)
                 .map_err(|e| map_fs_err("remove", &iso.plugin_dir, &e))?;
             if let Some(lock) = lock {

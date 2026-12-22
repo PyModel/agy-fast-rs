@@ -13,6 +13,7 @@ use super::super::updater::{self, UpdateLockGuard};
 use super::install::assert_removable_target;
 use super::{
     PLUGIN_NAME, RUNTIME_FILES, config, is_owned_by_current_user, lstat_safe, native_binary_path,
+    rules,
 };
 
 /// Longer than a live install can take, because each of its steps has a limit of its own. The
@@ -22,8 +23,8 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// The lock of a plugin directory.
 ///
-/// Each plugin directory has its own lock, except with `AGY_FAST_CACHE_DIR` or for a link to
-/// another plugin directory, so two directories can also have the same one.
+/// Each plugin directory has its own lock, except with `AGY_FAST_CACHE_DIR`, which gives all of
+/// them the same one.
 pub(super) struct PluginLock {
     path: PathBuf,
     _guard: UpdateLockGuard,
@@ -32,7 +33,7 @@ pub(super) struct PluginLock {
 fn lock_path(dst: &Path) -> Option<PathBuf> {
     config::get_home_dir()
         .is_absolute()
-        .then(|| updater::get_updater_paths(&updater::current_env(), Some(dst)).lock_file)
+        .then(|| updater::entry_lock_file(&updater::current_env(), dst))
 }
 
 /// Waits for other installs and updates of the plugin at `dst`.
@@ -107,23 +108,34 @@ enum LeftoverKind {
 /// What an install left when `name` is one of the names that it gives to its own directories
 /// beside the plugin directory `base`.
 fn leftover_kind(name: &str, base: &str) -> Option<LeftoverKind> {
-    let is_id =
-        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // `tempfile` ends a name with six random characters.
+    let is_stage = |id: &str| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    // The process id and 8 random bytes.
+    let is_backup = |id: &str| {
+        id.split_once('-').is_some_and(|(pid, random)| {
+            is_number(pid) && random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    // The process id, the time and a counter.
+    let is_trash = |id: &str| id.split('-').count() == 3 && id.split('-').all(is_number);
     let partial = |ok: bool| ok.then_some(LeftoverKind::Partial);
+
     if let Some(rest) = name.strip_prefix(&format!("..{base}.agy-backup-")) {
         let (backup, trash) = rest.split_once(".agy-trash-")?;
-        return partial(is_id(backup) && is_id(trash));
+        return partial(is_backup(backup) && is_trash(trash));
     }
     // The stage name of releases up to v0.8.2.
     if base == PLUGIN_NAME
         && let Some(id) = name.strip_prefix(".agy-fast-stage-")
     {
-        return partial(is_id(id));
+        return partial(is_stage(id));
     }
     let rest = name.strip_prefix(&format!(".{base}.agy-"))?;
     match rest.split_once('-')? {
-        ("backup", id) if is_id(id) => Some(LeftoverKind::Backup),
-        ("stage" | "trash", id) => partial(is_id(id)),
+        ("backup", id) if is_backup(id) => Some(LeftoverKind::Backup),
+        ("stage", id) => partial(is_stage(id)),
+        ("trash", id) => partial(is_trash(id)),
         _ => None,
     }
 }
@@ -159,8 +171,20 @@ fn leftovers(dst: &Path) -> Vec<Leftover> {
         .collect()
 }
 
+/// The local rules in `dir` that the plugin at `dst` does not have with the same content.
+fn unsaved_rules(dir: &Path, dst: &Path) -> Vec<String> {
+    let (rules, unreadable) = rules::snapshot_local_rule_files(dir);
+    let is_saved = |rule: &rules::PreservedLocalRule| {
+        fs::read(dst.join("rules").join(&rule.name)).is_ok_and(|bytes| bytes == rule.content)
+    };
+    let lost = rules.into_iter().filter(|rule| !is_saved(rule));
+    lost.map(|rule| rule.name)
+        .chain(unreadable.into_iter().map(|rule| rule.name))
+        .collect()
+}
+
 /// Puts the newest backup back when an interrupted install left no plugin, so that its local
-/// rules survive, and then removes the other leftovers.
+/// rules survive, and then removes the other leftovers, except one with the only copy of a rule.
 ///
 /// Without the lock a leftover can belong to an install that still runs, hence the guard.
 ///
@@ -194,13 +218,19 @@ pub(super) fn clean_up_interrupted_install(
             if !quiet {
                 println!("Recovered the previous plugin after an interrupted install.");
             }
-        } else {
-            // Without a plugin, a backup can have the only copy of the local rules.
-            found.retain(|l| l.kind != LeftoverKind::Backup);
         }
     }
     for leftover in found {
-        let _ = delete_plugin_tree(&leftover.path);
+        let unsaved = unsaved_rules(&leftover.path, dst);
+        if unsaved.is_empty() {
+            let _ = delete_plugin_tree(&leftover.path);
+        } else if !quiet {
+            eprintln!(
+                "Warning: kept {} from an interrupted install, because the plugin does not have its local rules ({}). Copy what you need into the rules directory of the plugin, then delete it.",
+                leftover.path.display(),
+                unsaved.join(", ")
+            );
+        }
     }
     Ok(())
 }
@@ -352,7 +382,7 @@ mod tests {
         for manifest in [None, Some(r#"{"name":"agy-f"#), Some("{}")] {
             let tmp = tempfile::tempdir()?;
             let dst = tmp.path().join("agy-fast");
-            let backup = tmp.path().join(".agy-fast.agy-backup-1-aa");
+            let backup = tmp.path().join(".agy-fast.agy-backup-1-00aa11bb22cc33dd");
             bundle(&backup)?;
             fs::write(backup.join("rules").join("mine.local.md"), "my rule")?;
             fs::remove_file(backup.join("plugin.json"))?;
@@ -370,12 +400,44 @@ mod tests {
     fn a_backup_without_a_program_is_kept_while_there_is_no_plugin() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let dst = tmp.path().join("agy-fast");
-        let rules = tmp.path().join(".agy-fast.agy-backup-1-aa").join("rules");
+        let rules = tmp
+            .path()
+            .join(".agy-fast.agy-backup-1-00aa11bb22cc33dd")
+            .join("rules");
         fs::create_dir_all(&rules)?;
         fs::write(rules.join("mine.local.md"), "my rule")?;
         clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
         assert!(rules.join("mine.local.md").exists());
         assert!(!dst.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_leftover_with_the_only_copy_of_a_rule_is_kept() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let dst = tmp.path().join("agy-fast");
+        bundle(&dst)?;
+        let rule = |dir: &Path| dir.join("rules").join("mine.local.md");
+        let leftovers = [
+            ".agy-fast.agy-backup-1-00aa11bb22cc33dd",
+            ".agy-fast.agy-stage-xY2zz9",
+        ]
+        .map(|name| tmp.path().join(name));
+        for dir in &leftovers {
+            bundle(dir)?;
+            fs::write(rule(dir), "my rule")?;
+        }
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        fs::write(rule(&dst), "another rule")?;
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        for dir in &leftovers {
+            assert_eq!(fs::read_to_string(rule(dir))?, "my rule");
+        }
+        fs::write(rule(&dst), "my rule")?;
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        for dir in &leftovers {
+            assert!(!dir.exists(), "{} has nothing of its own", dir.display());
+        }
         Ok(())
     }
 
@@ -385,9 +447,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let plugins = tmp.path().join("plugins");
-        let backup = plugins.join(".agy-fast.agy-backup-1-aa");
+        let backup = plugins.join(".agy-fast.agy-backup-1-00aa11bb22cc33dd");
         bundle(&backup)?;
-        fs::create_dir_all(plugins.join(".agy-fast.agy-stage-x2"))?;
+        fs::create_dir_all(plugins.join(".agy-fast.agy-stage-xY2zz9"))?;
         let lock = free_lock(tmp.path())?;
         fs::set_permissions(&plugins, fs::Permissions::from_mode(0o555))?;
         let result = clean_up_interrupted_install(&lock, &plugins.join("agy-fast"), true);
@@ -399,7 +461,7 @@ mod tests {
         };
         assert!(error.contains("Nothing was deleted"), "{error}");
         assert!(backup.join("plugin.json").exists());
-        assert!(plugins.join(".agy-fast.agy-stage-x2").exists());
+        assert!(plugins.join(".agy-fast.agy-stage-xY2zz9").exists());
         Ok(())
     }
 
@@ -433,32 +495,35 @@ mod tests {
     fn cleanup_restores_the_plugin_and_removes_only_its_own_leftovers() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let dst = tmp.path().join("agy-fast");
-        let backup = tmp.path().join(".agy-fast.agy-backup-1-aa");
+        let backup = tmp.path().join(".agy-fast.agy-backup-1-00aa11bb22cc33dd");
         bundle(&backup)?;
         fs::write(backup.join("rules").join("mine.local.md"), "my rule")?;
         let gone = [
-            ".agy-fast-stage-x1",
-            ".agy-fast.agy-stage-x2",
+            ".agy-fast-stage-xY1zz9",
+            ".agy-fast.agy-stage-xY2zz9",
             ".agy-fast.agy-trash-1-2-3",
-            "..agy-fast.agy-backup-1-aa.agy-trash-1-2-3",
+            "..agy-fast.agy-backup-1-00aa11bb22cc33dd.agy-trash-1-2-3",
         ];
         let kept = [
             ".other.agy-backup-1-aa",
             ".agy-fast-notes",
             ".agy-fast.agy-notes",
             ".agy-fast.agy-stage-my notes",
+            ".agy-fast.agy-stage-mine",
+            ".agy-fast.agy-backup-old",
+            ".agy-fast.agy-trash-2026-12",
             "other-plugin",
         ];
         for name in gone.iter().chain(&kept) {
             fs::create_dir_all(tmp.path().join(name).join("bin"))?;
         }
         // The name of a leftover with the content of a person.
-        for name in [".agy-fast.agy-stage-x3", ".agy-fast.agy-trash-4-5-6"] {
+        for name in [".agy-fast.agy-stage-xY3zz9", ".agy-fast.agy-trash-4-5-6"] {
             fs::create_dir_all(tmp.path().join(name).join("src"))?;
             fs::write(tmp.path().join(name).join("Cargo.toml"), "mine")?;
         }
         clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
-        for name in [".agy-fast.agy-stage-x3", ".agy-fast.agy-trash-4-5-6"] {
+        for name in [".agy-fast.agy-stage-xY3zz9", ".agy-fast.agy-trash-4-5-6"] {
             assert!(tmp.path().join(name).join("Cargo.toml").exists(), "{name}");
         }
         assert_eq!(

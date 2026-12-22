@@ -78,11 +78,14 @@ foreach ($sw in @(@("--no-enable",$NoEnable),@("--no-acp",$NoAcp),@("--dry-run",
     if ($sw[1]) { $forwardArgs.Add($sw[0]) }
 }
 if ($Uninstall) {
-    $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
+    # The CLI installs in ~/.gemini and copies the plugin into the profile that GEMINI_HOME names.
+    $globalDirs = @((Join-Path $env:USERPROFILE ".gemini"), $geminiHome) | ForEach-Object { Join-Path $_ "config\plugins\agy-fast" }
+    $globalDir = @($globalDirs | Where-Object { Test-Path -LiteralPath $_ }) + $globalDirs | Select-Object -First 1
+    $liveBin = @($globalDirs | ForEach-Object { Join-Path $_ "bin\agy-fast-mcp.exe" } | Where-Object { Test-Path -LiteralPath $_ }) | Select-Object -First 1
     $cmd = Get-Command agy-fast-mcp.exe -ErrorAction SilentlyContinue
-    $pluginDir = if ($Project) { Join-Path $Project ".agents\plugins\agy-fast" } elseif ($Target) { $Target } else { Join-Path $geminiHome "config\plugins\agy-fast" }
+    $pluginDir = if ($Project) { Join-Path $Project ".agents\plugins\agy-fast" } elseif ($Target) { $Target } else { $globalDir }
     $targetBin = if ($Target) { Join-Path $Target "bin\agy-fast-mcp.exe" } else { "" }
-    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } elseif ($targetBin -and (Test-Path -LiteralPath $targetBin)) { $targetBin } else { "" }
+    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif ($liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } elseif ($targetBin -and (Test-Path -LiteralPath $targetBin)) { $targetBin } else { "" }
     if (-not $exe -and -not (Test-Path -LiteralPath $pluginDir)) { Write-Info "Nothing to remove (agy-fast is not installed in $pluginDir)."; exit 0 }
     if (-not $exe -and $Project) { throw "No agy-fast-mcp.exe outside the project, and the one in $pluginDir is not started, because a project can bring its own. Pass a program that you trust with -Bin, or delete $pluginDir." }
     if (-not $exe) { throw "agy-fast-mcp.exe not found; run the installer again and then -Uninstall, or remove $pluginDir manually." }
@@ -91,7 +94,9 @@ if ($Uninstall) {
     if (-not $DryRun) { Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter "agy-fast-removed-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
         $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()
-        if ($trackedDir -and $trackedDir.TrimEnd('\').Equals((Resolve-ShimDir $BinShimDir).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        # The commands of another installation can still be there, and need the entry.
+        $isInUse = $trackedDir -and (Test-Path -LiteralPath (Join-Path $trackedDir "agy-fast.cmd"))
+        if ($trackedDir -and -not $isInUse -and $trackedDir.TrimEnd('\').Equals((Resolve-ShimDir $BinShimDir).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
             $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
             if ($userPath) {
                 $remaining = ($userPath -split ';') | Where-Object { $_ -and $_.Trim() -ne "" -and -not $_.TrimEnd('\').Equals($trackedDir.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase) }

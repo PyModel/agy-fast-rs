@@ -412,7 +412,11 @@ pub fn escape_posix_double_quoted(s: &str) -> String {
 /// `text` as one argument of a command that a person copies into `PowerShell` or a POSIX shell.
 pub(crate) fn quote_shell_arg(text: &str, is_windows: bool) -> String {
     if !is_windows {
-        return format!("\"{}\"", escape_posix_double_quoted(text));
+        // Bash and zsh expand `!` at a prompt, also in double quotes, but not in single quotes.
+        return format!(
+            "\"{}\"",
+            escape_posix_double_quoted(text).replace('!', "\"'!'\"")
+        );
     }
     // PowerShell ends a single-quoted string at a typographic quote too, and doubling escapes each.
     let mut quoted = String::from("'");
@@ -508,5 +512,17 @@ pub fn resolve_source_repo_root() -> PathBuf {
     match bundle::resolve_plugin_source() {
         bundle::PluginSource::Directory(d) => d,
         bundle::PluginSource::Embedded => config::resolve_plugin_root(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_shell_arg;
+
+    #[test]
+    fn a_quoted_argument_survives_an_interactive_shell() {
+        assert_eq!(quote_shell_arg("a b!c", false), "\"a b\"'!'\"c\"");
+        assert_eq!(quote_shell_arg("a $b", false), "\"a \\$b\"");
+        assert_eq!(quote_shell_arg("it's $b!", true), "'it''s $b!'");
     }
 }
