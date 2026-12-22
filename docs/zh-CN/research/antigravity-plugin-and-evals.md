@@ -41,14 +41,14 @@
 
 - **`mcp_config.json` 中的绝对路径与裸 `PATH` 命令：** 裸命令 `"agy-fast-mcp"` 可以跨机器移植（适合通过 `agy plugin install` 安装的源码仓库），但在 `launchd` 的精简 `PATH` 下，macOS 图形应用无法使用它。兼顾两者的方法是：在仓库根目录保留 `"agy-fast-mcp"`，并在 `agy-fast-mcp install` 时写入具体的安装路径。
 - **预先加载与按需加载工具：** 预先加载省去了常用工具读取 schema 的往返；按需加载减少每轮提示词的 token，并避开 ACP `1.5.25+` 预先加载的回归问题 [S2]。通过 `--tool-loading eager|lazy` 和工具方案（`full|readonly|minimal`）同时支持两者，让用户自行选择合适的取舍。
-- **Python 评估框架与原生 Rust CI 工具：** `mcp-eval` 和 `evalmcp` 等工具提供丰富的 Python pytest 使用体验，但会给零依赖的 Rust 仓库增加 Python 运行时依赖 [S11]。把支柱 1–3 实现为纯 Rust 的离线 `tests/eval_suite.rs`，由声明式 JSON 数据集驱动，可以在 Linux/macOS/Windows 上保持零依赖的 CI；支柱 4 则提供需主动启用的实时 `agy` CLI shell 工具。
+- **Python 评估框架与原生 Rust CI 工具：** `mcp-eval` 和 `evalmcp` 等工具提供丰富的 Python pytest 使用体验，但会给零依赖的 Rust 仓库增加 Python 运行时依赖 [S11]。把支柱 1–3 实现为纯 Rust 的离线 `tests/eval_suite.rs`，由声明式 JSON 数据集驱动，可以在 Linux/macOS/Windows 上保持零依赖的 CI；支柱 4 则提供需主动启用的真实 `agy` CLI shell 工具。
 
 ---
 
 ## 4. 假设、边界情况与局限
 
 - **假设：** Antigravity App `v2.34+` / `agy` CLI `v1.5.x–1.6.x`；Rust MSRV `1.88.0`；GitHub Releases 托管 `cargo-dist` 的 `.tar.gz`/`.zip` + `.sha256` 文件。
-- **边界情况：** Antigravity 持有 `agy-fast-mcp.exe` 的打开句柄时的 Windows 文件锁（通过原子的就地回退处理，并给出清晰的重试消息）；`~/.local/bin` 中已有的不受管理的用户程序（由 `shims.rs` 拒绝并中止）；离线 CI 中没有实时的 `agy` CLI 登录（支柱 4 保持主动启用，并在支柱 1 中模拟 `agy`）。
+- **边界情况：** Antigravity 持有 `agy-fast-mcp.exe` 的打开句柄时的 Windows 文件锁（通过原子的就地回退处理，并给出清晰的重试消息）；`~/.local/bin` 中已有的不受管理的用户程序（由 `shims.rs` 拒绝并中止）；离线 CI 中没有已登录的真实 `agy` CLI（支柱 4 保持主动启用，并在支柱 1 中模拟 `agy`）。
 - **会改变结论的因素：** Antigravity Marketplace 原生支持多平台编译的 Rust 二进制文件，或支持在 `mcp_config.json` 的 `"command"` 中展开 `${PLUGIN_ROOT}`。
 - **停止原因：** 已达饱和（连续两次压力测试式搜索没有带来新的关键结论；远未超出研究预算）。
 
@@ -60,7 +60,7 @@
 2. 把插件包内嵌到 `agy-fast-mcp` 中，使独立二进制文件可以在任意目录离线自动安装（§ 2.2）。
 3. 生成操作系统原生的 `hooks.json`（Unix 用 `sh`，Windows 用 `cmd.exe`），失败时输出 `{}` 放行（§ 2.1）。
 4. 在 `scripts/install.sh` 和 `scripts/install.ps1` 中强制执行失败即中止的 SHA-256 校验，绝不手动编辑 `~/.gemini/config/config.json`（§ 2.1、§ 2.2）。
-5. 用确定性的支柱 1–3（`tests/eval_suite.rs`）作为每个 PR 的门禁，并提供需主动启用的支柱 4 实时 `agy` CLI `pass@k`/`pass^k` 工具（§ 2.4）。
+5. 用确定性的支柱 1–3（`tests/eval_suite.rs`）作为每个 PR 的门禁，并提供需主动启用的支柱 4 真实 `agy` CLI `pass@k`/`pass^k` 工具（§ 2.4）。
 
 ---
 

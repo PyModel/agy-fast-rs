@@ -40,7 +40,7 @@
   ```
   启动新的 `agy` 会话，用 `/plugin` 和 `/mcp` 验证。
 
-## 6. Antigravity ACP（`1.5.25+`）无法加载预先加载的工具
+## 6. Antigravity ACP（`1.5.25+`）无法加载 eager 模式的工具
 
 - **症状：** `agy-fast doctor` 输出 `Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools`。
 - **原因：** 某些 ACP 宿主在 `1.5.25+` 上会丢弃预先加载的工具声明。
@@ -66,7 +66,7 @@
 
 - **症状：** 安装在解压之前中止。
 - **原因：** 下载损坏、代理只返回了部分内容，或 `--archive` / `--checksum` 不配套。
-- **解决方法：** 绝不要绕过校验。请重新下载，或从官方 GitHub Release 重新下载 `.tar.gz`/`.zip` 及其对应的 `.sha256` 文件。
+- **解决方法：** 绝不要绕过校验。请重新运行下载，或从官方 GitHub Release 重新下载 `.tar.gz`/`.zip` 及其对应的 `.sha256` 文件。
 
 ## 9. 插件在 Antigravity 桌面 App 中不可见，或被工作区副本遮蔽
 
@@ -78,7 +78,7 @@
 
 ## 10. `doctor` 报告二进制文件版本不一致
 
-- **症状：** `agy-fast doctor` 报告 `ok: false`，并指出某个插件的 `mcpCommand` 运行的版本比 CLI 或其自身清单更旧。如果二进制文件更新，则只报告 `newer-binary`：说明 CLI 版本落后，插件可以正常工作。
+- **症状：** `agy-fast doctor` 报告 `ok: false`，并指出某个插件的 `mcpCommand` 运行的版本比 CLI 或其自身清单更旧。如果二进制文件的版本较新，则只报告 `newer-binary`：说明 CLI 版本落后，插件可以正常工作。
 - **原因：** Homebrew 或 `cargo` 更新了 `PATH` 中的二进制文件，但插件目录或某个 T3 Code ACP 配置中仍是旧副本。
 - **解决方法：** 运行 `agy-fast update`。如果 Homebrew 有新版本，请运行 `AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force`，因为直接运行 `agy-fast` 可能会启动旧副本。然后启动新会话。正在运行的会话在结束之前会一直使用旧服务器。
 

@@ -32,7 +32,7 @@ function translatePage() {
 
 if (root.lang === "zh-CN") {
   try {
-    const res = await fetch("./i18n/zh-CN.json");
+    const res = await fetch("./i18n/zh-CN.json", { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     messages = await res.json();
     translatePage();

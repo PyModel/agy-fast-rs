@@ -122,7 +122,7 @@ agy-fast-mcp install --project /path/to/repo
 全局安装会自动发现并同步 `~/.t3/userdata/providers/antigravity/*` 和 `$GEMINI_HOME` 下的隔离 ACP 配置。传入 `--no-acp` 可跳过同步。用 `agy-fast config` 保存的偏好设置也适用于这些配置。如果某个配置自己的 `cache/agy-fast/config.json` 中设置了某个键，则仅该键以其自身的值为准。
 
 > [!NOTE]
-> 在某些宿主中，Antigravity ACP `1.5.25+` 可能无法加载预先加载的 MCP 工具。如果遇到此问题，请运行 `agy-fast config --tool-loading lazy`。
+> 在某些宿主中，Antigravity ACP `1.5.25+` 可能无法加载 eager 模式（预先加载）的 MCP 工具。如果遇到此问题，请运行 `agy-fast config --tool-loading lazy`。
 
 ## 4. 从 GitHub 直接运行 `agy plugin install`
 

@@ -127,7 +127,7 @@ agy-fast dashboard --export report.html [--days 7]
 agy-fast dashboard --json [--days 7]
 ```
 
-节省的 token 分为两个严格独立的渠道报告，绝不合并成一个没有标注的总数：
+节省的 token 分为两个严格独立的类别报告，绝不合并成一个没有标注的总数：
 - **实测直接节省**：遥测事件中的字节压缩（`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`）。
 - **模型估算的轮次节省**：避免的 LLM 轮次，以每 10 个逻辑操作在使用与不使用 `agy-fast` 时的轮次为基准，报告从未缓存输入（下限）到总上下文（上限）的范围。
 
@@ -142,7 +142,7 @@ agy-fast dashboard --json [--days 7]
 | `AGY_FAST_STABLE_PREFIX_ONLY` | 设为 `1` 可在 `session-start` 中省略 Git。子智能体会自动跳过 Git。 |
 | `AGY_FAST_SPILL` | 设为 `0` / `off` 可禁用截断输出的溢出文件 |
 | `AGY_FAST_SWARM_RULES` | 设为 `on` / `off`，控制是否在工作区 `GEMINI.md` 中注入 Swarm CLI 规则 |
-| `AGY_FAST_ROUTING_REMINDERS` | 设为 `on` / `off`，控制长会话中批量执行 shell 搜索的提醒（默认 `on`） |
+| `AGY_FAST_ROUTING_REMINDERS` | 设为 `on` / `off`，控制是否在长会话中提醒模型把 shell 搜索合并为批量调用（默认 `on`） |
 | `AGY_FAST_AUTO_UPDATE` | 控制更新检查（`auto`、`notify`、`off`） |
 | `AGY_FAST_TELEMETRY`、`AGY_FAST_TOOL_LOADING`、`AGY_FAST_PROFILE`、`AGY_FAST_RULES_PROFILE`、`AGY_FAST_EDITS_FORMAT`、`AGY_FAST_UPDATE_CHANNEL`、`AGY_FAST_UPDATE_INTERVAL_HOURS`、`AGY_FAST_REPO` | 覆盖 `config --telemetry`、`--tool-loading`、`--profile`、`--rules-profile`、`--edits-format`、`--channel`、`--interval` 和 `--repo` 保存的设置 |
 | `AGY_FAST_TELEMETRY_DIR` | 只在一个目录中读写遥测事件 |
@@ -229,7 +229,7 @@ agy plugin validate --json . | jq -e '
 
 ## 发布流程
 
-发布由 `release-please`（创建标签的草稿版本）和 `cargo-dist`（`dist-workspace.toml`、`create-release = false`、`github-attestations = true`）配置。请编辑 `dist-workspace.toml`，然后重新生成 `.github/workflows/release.yml`：
+发布由 `release-please`（创建草稿版本，同时创建标签）和 `cargo-dist`（`dist-workspace.toml`、`create-release = false`、`github-attestations = true`）配置。请编辑 `dist-workspace.toml`，然后重新生成 `.github/workflows/release.yml`：
 
 ```sh
 dist generate

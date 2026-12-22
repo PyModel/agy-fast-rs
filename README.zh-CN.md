@@ -48,13 +48,13 @@
 
 | 工作负载 / 指标 | TypeScript `v0.4.0`（Node.js） | Rust `v0.6.0`（`agy-fast-rs`） | 提升 |
 | :--- | ---: | ---: | ---: |
-| 预热后 `batch_search`（4 个查询，2,000 个文件） | `61.99 ms` | `2.99 ms` | **快 20.7 倍** |
-| 预热后 `batch_search`（1 个查询，2,000 个文件） | `26.70 ms` | `2.54 ms` | **快 10.5 倍** |
-| 预热后 `quick_outline`（6 个 Rust 文件，骨架模式） | `6.73 ms` | `0.68 ms` | **快 9.9 倍** |
-| MCP 冷启动（`initialize`，全新进程） | `45.18 ms` | `4.75 ms` | **快 9.5 倍** |
-| `SessionStart` 钩子（`session-start`） | `63.62 ms` | `22.34 ms` | **快 2.85 倍** |
-| 冷启动 `firstSearch`（2,000 个文件，全新进程） | `35.69 ms` | `21.90 ms` | **快 1.63 倍** |
-| `read_slices`（行范围）/ `apply_edits`（`dryRun`） | `0.68 ms` / `0.65 ms` | `0.43 ms` / `0.44 ms` | **快 1.57 倍 / 1.47 倍** |
+| 预热后 `batch_search`（4 个查询，2,000 个文件） | `61.99 ms` | `2.99 ms` | **速度为 20.7 倍** |
+| 预热后 `batch_search`（1 个查询，2,000 个文件） | `26.70 ms` | `2.54 ms` | **速度为 10.5 倍** |
+| 预热后 `quick_outline`（6 个 Rust 文件，骨架模式） | `6.73 ms` | `0.68 ms` | **速度为 9.9 倍** |
+| MCP 冷启动（`initialize`，全新进程） | `45.18 ms` | `4.75 ms` | **速度为 9.5 倍** |
+| `SessionStart` 钩子（`session-start`） | `63.62 ms` | `22.34 ms` | **速度为 2.85 倍** |
+| 冷启动 `firstSearch`（2,000 个文件，全新进程） | `35.69 ms` | `21.90 ms` | **速度为 1.63 倍** |
+| `read_slices`（行范围）/ `apply_edits`（`dryRun`） | `0.68 ms` / `0.65 ms` | `0.43 ms` / `0.44 ms` | **速度为 1.57 倍 / 1.47 倍** |
 | 进程峰值内存（RSS） | `58.69 MB` | `15.31 MB` | **内存减少到 1/3.83（-73.9%）** |
 | 始终加载的 `rules/AGENTS.md`（default / compact） | `2,020 tok`（`8,078 B`） | `989 tok` / `683 tok` | **token 减少 51.1% / 66.2%** |
 | 每轮提示词合计（`rules + MCP schema`） | `3,373 tok/turn` | `2,380`（default）/ `1,647`（compact+min） | **-29.4% / -51.2%（每 40 轮 -69.0k）** |
@@ -123,7 +123,7 @@ cd agy-fast-rs
 | `read_slices` | 一次调用读取指定的符号体、行范围和大纲 | 最多 30 个目标，内联上限 `<= 9.6 KB` |
 | `run_checks` | 并发执行 1–12 项检查，支持精简过滤、`CI=1`、`failFast`，大日志写入磁盘 | 1–12 条命令，共享 150 秒预算 |
 
-`read_slices` 会为行范围和符号体返回 `[rev:…]` 标记。在编辑中把其中的 12 位十六进制数字作为 `expectedRev` 传入，即可拒绝基于过期内容的编辑。设置 `rollbackOnVerifyFail: true` 后，如果 `verify` 失败，未再被改动的写入会恢复原状。请参阅[编辑与搜索选项](docs/zh-CN/CLI_AND_CONFIG.md#编辑与搜索选项)。
+`read_slices` 会为行范围和符号体返回 `[rev:…]` 标记。在编辑中把其中的 12 位十六进制数字作为 `expectedRev` 传入，即可拒绝基于过期内容的编辑。设置 `rollbackOnVerifyFail: true` 后，如果 `verify` 失败，之后未再改动的文件会恢复到编辑前的内容。请参阅[编辑与搜索选项](docs/zh-CN/CLI_AND_CONFIG.md#编辑与搜索选项)。
 
 重复的 MCP 搜索会复用内存中的 trigram 索引。索引在文件或目录变化之前一直有效，并由服务器在后台刷新。一个服务器为所有工作区总共最多保留 64 MiB 索引和 32 MiB 文件文本。会话钩子把 Git 状态放在最后，并对子智能体跳过它。设置 `AGY_FAST_STABLE_PREFIX_ONLY=1` 可在所有会话中跳过 Git 状态。
 
@@ -159,7 +159,7 @@ agy-fast dashboard --json --days 7
   - [故障排查手册](docs/zh-CN/TROUBLESHOOTING.md) — macOS `launchd` 的 `PATH`、Windows `cmd.exe`/文件锁、`agy plugin validate`、ACP 预先加载模式和本地规则规范
 - **参考**
   - [CLI、MCP 工具与配置参考](docs/zh-CN/CLI_AND_CONFIG.md) — 二进制文件的运行模式、安装器参数、MCP 工具、环境变量和清单约定
-  - [评估与基准测试](docs/zh-CN/EVALS.md) — 四支柱评估套件、声明式数据集、离线 CI 门禁，以及实时 `agy` CLI `pass@k`/`pass^k` 评估工具
+  - [评估与基准测试](docs/zh-CN/EVALS.md) — 四支柱评估套件、声明式数据集、离线 CI 门禁，以及真实 `agy` CLI `pass@k`/`pass^k` 评估工具
 - **说明与研究**
   - [架构与安全](docs/zh-CN/ARCHITECTURE.md) — 单文件分发、内嵌插件包、原子的暂存与替换，以及安全边界
   - [研究报告：Antigravity 插件与 MCP 评估](docs/zh-CN/research/antigravity-plugin-and-evals.md) — 一手资料综述与设计取舍

@@ -19,8 +19,8 @@ SAME_IN_BOTH = {
     "AGY", "FAST", "AGY FAST", "GitHub", "Homebrew", "Windows PowerShell", "agy plugin install", "T3 Code / ACP",
     "batch_search", "apply_edits", "quick_outline", "read_slices", "run_checks", "中文", "切换到简体中文",
 }
-# app.js replaces the text of these elements when it starts.
-SET_BY_SCRIPT = {"install-note", "val-ops"}
+# app.js replaces the text of this element when it starts.
+SET_BY_SCRIPT = {"install-note"}
 VOID = {"meta", "link", "img", "input", "br"}
 
 PAIRS = {
@@ -89,7 +89,8 @@ class PageText(HTMLParser):
         if self.inner is not None:
             self.inner.append(data)
         elif re.search(r"[A-Za-z]{2}", data) and not any(skip for _, skip in self.stack):
-            if one_line(data) not in SAME_IN_BOTH:
+            is_version = re.fullmatch(r"v\d+\.\d+\.\d+\S*", data.strip())
+            if one_line(data) not in SAME_IN_BOTH and not is_version:
                 self.unmarked.append(one_line(data))
 
     def handle_entityref(self, name: str) -> None:
@@ -124,6 +125,7 @@ class SiteTranslationTests(unittest.TestCase):
     def test_every_text_has_a_translation_and_no_translation_is_unused(self) -> None:
         # Headings of the release notes come from release-please, which can use more of them than today.
         sections = {s["section"] for s in json.loads(read("release-please-config.json"))["changelog-sections"]}
+        sections.add("⚠ BREAKING CHANGES")
         keys = self.page.keys | script_keys()
         self.assertEqual(sorted((keys | sections) - set(self.messages)), [], "translate these in site/i18n/zh-CN.json")
         self.assertEqual(sorted(set(self.messages) - keys - sections), [], "remove these from site/i18n/zh-CN.json")
@@ -152,6 +154,16 @@ def commands(text: str) -> list[str]:
     return blocks
 
 
+def external_links(text: str) -> list[str]:
+    """Links to other sites. A link to a Chinese page counts as the link to its English page."""
+    urls = re.findall(r'(?:\]\(|(?:href|src|srcset)=")(https?://[^)"\s]+)', without_fences(text))
+    return sorted(url.replace("?lang=zh-CN", "").replace("/docs/zh-CN/", "/docs/") for url in urls)
+
+
+def local_link_count(text: str) -> int:
+    return len(re.findall(r"\]\((?!https?:)[^)\s]+\)", without_fences(text)))
+
+
 def anchor(heading: str) -> str:
     return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
 
@@ -168,6 +180,8 @@ class DocumentTranslationTests(unittest.TestCase):
                 "headings": lambda text: [len(level) for level in re.findall(r"^(#+) ", without_fences(text), re.MULTILINE)],
                 "tables and lists": lambda text: re.findall(r"^ *(\||[-*]|\d+\.)(?= )", without_fences(text), re.MULTILINE),
                 "code blocks": commands,
+                "external links": external_links,
+                "number of local links": local_link_count,
                 "inline code": lambda text: sorted(set(re.findall(r"`([^`\n]+)`", without_fences(text)))),
             }
             for what, of in shape.items():

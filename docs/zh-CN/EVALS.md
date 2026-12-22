@@ -14,7 +14,7 @@
 3. **直接测量工具定义和规则的 token 开销。**
    - 每个预先加载的 MCP schema 和始终加载的规则文件（`rules/AGENTS.md`）都会增加每轮的预填充成本，而且 Antigravity 会在 24,000 字节处截断规则文件。支柱 3 在每次运行时都断言精确的字节和 token 预算。
 4. **让数据集保持声明式且可审查。**
-   - 工具场景（`evals/datasets/tool_scenarios.json`）和实时路由任务（`evals/datasets/agent_routing_tasks.json`）以纯 JSON 数据集的形式保存，与运行器代码分离。
+   - 工具场景（`evals/datasets/tool_scenarios.json`）和真实模型路由任务（`evals/datasets/agent_routing_tasks.json`）以纯 JSON 数据集的形式保存，与运行器代码分离。
 
 ## 四个评估支柱
 
@@ -23,7 +23,7 @@
 | **1. 集成与协议一致性** | `tests/eval_suite.rs`（`eval_pillar1_*`） | 离线，CI 门禁 | Antigravity v1 `plugin.json` schema、内嵌插件包的独立自动安装、`mcp_config.json` 中的具体命令（无 `${PLUGIN_ROOT}`）、操作系统原生 `hooks.json` 的实际执行（`sh` / `cmd.exe`）、`AGENTS.local.md` 的保留、命令 shim 生命周期、模拟的 `agy` CLI（`enable`/`disable`/`list --json`/`validate --strict`）、`scripts/install.sh` 的 SHA-256 校验（正常情况 + 被篡改时中止）、NDJSON 与 `Content-Length` MCP 分帧 |
 | **2. 声明式工具正确性与安全性** | `tests/eval_suite.rs`（`eval_pillar2_*`）+ `evals/datasets/tool_scenarios.json` | 离线，CI 门禁 | 全部 5 个 MCP 工具（`batch_search`、`quick_outline`、`read_slices`、`apply_edits`、`run_checks`）在 TS/Go/Python/Rust/YAML 测试文件上的正向和负向场景、工作区限制、编辑块有歧义时的原子回滚、强制只读 `git`、9.6 KB 溢出截断、对畸形输入的容错 |
 | **3. 性能、token 预算与压缩** | `tests/eval_suite.rs`（`eval_pillar3_*`） | 离线，CI 门禁 | 冷启动延迟、预热后的稳态 `p50`/`p95` 延迟、`SessionStart` 的延迟与字节数、`tools/list` schema 的 token 占用（`full`/`readonly`/`minimal` × `standard`/`minimal`）、`rules/AGENTS.md` 的 `< 24,000 B` 上限（`default` 和 `compact`），以及批量调用压缩比（`>= 3x`） |
-| **4. 实时 `agy` CLI 路由与会话记录评估** | `evals/run_live_agy_eval.sh` + `evals/datasets/agent_routing_tasks.json` | 主动启用，要求 `agy` 已登录 | 端到端的工具选择精确率/召回率、负向路由约束（单个 `read_file`、计划模式安全性）、`pass@1`、`pass@k`、`pass^k`，以及通过 `agy-fast-mcp benchmark` 得出的会话记录效率 |
+| **4. 真实 `agy` CLI 路由与会话记录评估** | `evals/run_live_agy_eval.sh` + `evals/datasets/agent_routing_tasks.json` | 主动启用，要求 `agy` 已登录 | 端到端的工具选择精确率/召回率、负向路由约束（单个 `read_file`、计划模式安全性）、`pass@1`、`pass@k`、`pass^k`，以及通过 `agy-fast-mcp benchmark` 得出的会话记录效率 |
 
 ## 运行离线确定性套件（本地与 CI）
 
@@ -70,7 +70,7 @@ python3 scripts/bench_mcp.py --ink ../agy-fast \
 检查耗时。JSON 中包含中位数和最近秩 p95（毫秒）。`p50Speedup`
 大于 1 表示被测版本更快。这些测量只覆盖 MCP 延迟。
 
-## 运行需主动启用的实时 `agy` CLI 评估（支柱 4）
+## 运行需主动启用的真实 `agy` CLI 评估（支柱 4）
 
 要求 `PATH` 中有已登录的 `agy` CLI：
 
@@ -92,8 +92,8 @@ python3 scripts/bench_mcp.py --ink ../agy-fast \
 | 单个 MCP 工具响应的内联大小 | `<= 9,600 B` UTF-8（过大的输出写入磁盘） |
 | 冷启动 `initialize` + `tools/list`（CI 上限） | `< 5,000 ms`（本地 macOS/Linux 通常为 `< 100 ms`） |
 | 批量调用压缩比（`batch_search`、`apply_edits`、`run_checks`） | 往返次数减少到 1/3 以下（`>= 3.0x`） |
-| 实时支柱 4 的工具选择精确率 / 召回率（建议值） | 精确率 `>= 85%`，召回率 `>= 90%` |
-| 实时支柱 4 的一致性（核心路由任务的 `pass^3`） | `>= 80%` |
+| 支柱 4（真实模型）的工具选择精确率 / 召回率（建议值） | 精确率 `>= 85%`，召回率 `>= 90%` |
+| 支柱 4（真实模型）的一致性（核心路由任务的 `pass^3`） | `>= 80%` |
 
 ## 离线会话记录基准测试
 
@@ -124,4 +124,4 @@ release-please 会把版本号写入 `site/index.html`，因此每次发布也�
 
 ### 中文翻译
 
-页面上的语言按钮在英文与简体中文之间切换，`?lang=zh-CN` 直接打开中文页面。中文文本保存在 `site/i18n/zh-CN.json` 中，以英文原文为键。中文文档是 `README.zh-CN.md` 和 `docs/zh-CN/`。更改英文文本、标题、表格或命令时，请同时更改中文版本：`python3 -m unittest discover -s scripts -p 'test_docs_translation.py'` 会指出缺少的内容，`./scripts/check.sh` 也会运行它。
+页面上的语言按钮在英文与简体中文之间切换，`?lang=zh-CN` 直接打开中文页面。中文文本保存在 `site/i18n/zh-CN.json` 中，以英文原文为键。中文文档是 `README.zh-CN.md` 和 `docs/zh-CN/`。更改页面上的英文文本，或文档中的标题、表格或命令时，请同时更改中文版本：`python3 -m unittest discover -s scripts -p 'test_docs_translation.py'` 会指出缺少的内容，`./scripts/check.sh` 也会运行它。

@@ -590,7 +590,7 @@ export function hydrateBenchmarks(data) {
     ],
     {
       width: 460,
-      labelWidth: 175,
+      labelWidth: 192,
       rightPad: 82,
       rowHeight: 44,
       capLine: { value: b.antigravityRuleCapBytes, label: t("24,000 B cap") },
