@@ -447,12 +447,14 @@ fn write_planned_files(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt
     let mut written: Vec<usize> = Vec::new();
     let mut receipt = Receipt::default();
     let mut created_dir_set: HashSet<PathBuf> = HashSet::new();
+    let mut failed_path = "";
 
     let write_res: Result<(), std::io::Error> = (|| {
         for (idx, plan) in plans.iter().enumerate() {
             if plan.is_no_op {
                 continue;
             }
+            failed_path = &plan.rel_path;
             let target = &plan.write_target_path;
             let dir = target
                 .parent()
@@ -511,14 +513,16 @@ fn write_planned_files(plans: &[PlannedWrite], rollback: bool) -> Result<Receipt
         invalidate_plans(plans);
     }
     if !failures.is_empty() {
-        failures.insert(0, format!("Original write error: {err}"));
+        failures.insert(0, format!("Original write error: {failed_path}: {err}"));
         return Err(format_error_bullets_within_bytes(
             "Write failed (rollback incomplete; inspect affected files before retrying):",
             &failures,
             DEFAULT_INLINE_MAX_BYTES,
         ));
     }
-    Err(format!("Write failed (changes rolled back): {err}"))
+    Err(format!(
+        "Write failed (changes rolled back): {failed_path}: {err}"
+    ))
 }
 
 fn restore_writes<'a>(writes: impl Iterator<Item = &'a PlannedWrite>) -> Vec<String> {

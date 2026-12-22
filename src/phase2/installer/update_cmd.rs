@@ -173,7 +173,15 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let res = prefetched.unwrap_or_else(|| updater::run_plugin_update(&make(opts.check_only)));
-    if !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status) {
+    let changes_files =
+        !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status);
+    // One lock from the first change to the last check, so that no install runs between them.
+    let lock = if changes_files {
+        recovery::lock_plugin(&dst, opts.quiet)?
+    } else {
+        None
+    };
+    if changes_files {
         handle_post_update_config_persist(
             opts,
             res.status,
@@ -186,11 +194,7 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         || !opts.tool_profile.is_empty()
         || !opts.rules_profile.is_empty()
         || opts.force;
-    if !opts.check_only
-        && res.status != UpdateRunStatus::Error
-        && !is_skipped(res.status)
-        && (reapply || res.status == UpdateRunStatus::Updated)
-    {
+    if changes_files && (reapply || res.status == UpdateRunStatus::Updated) {
         refresh_native_paths(&dst);
         if reapply {
             let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
@@ -218,7 +222,7 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     if opts.check_only {
         return Ok(());
     }
-    settle(res.status, &dst, opts, &prefs)
+    settle(res.status, &dst, opts, &prefs, lock.as_ref())
 }
 
 struct ShimState {
@@ -251,6 +255,7 @@ fn settle(
     dst: &Path,
     opts: &InstallerOptions,
     prefs: &config::ResolvedInstallPrefs,
+    lock: Option<&recovery::PluginLock>,
 ) -> Result<(), String> {
     if !matches!(status, UpdateRunStatus::Updated | UpdateRunStatus::UpToDate) {
         return Ok(());
@@ -268,42 +273,52 @@ fn settle(
         doc
     };
     let check = |quiet| doctor::run_doctor(dst, quiet, &doctor_options());
-    // The checks read the installed files, so a parallel install must not replace them.
-    let lock = recovery::lock_plugin(dst, opts.quiet)?;
     if status == UpdateRunStatus::UpToDate {
         let (doc, program) = (doctor_options(), native_binary_path(dst));
         if is_executable_file(&program)
             && !doctor::is_trusted_program(&program, dst, doc.project_dir.as_deref())
         {
+            let repair = doctor::repair_command(&doctor::scope_flag(dst, &doc));
+            let cause = format!(
+                "this version did not install the program in {}, and a project can bring its own",
+                dst.display()
+            );
+            if shims_requested && !shims.complete {
+                return Err(format!(
+                    "The PATH commands were not created: {cause}. Run '{repair}{}' to replace it.",
+                    install::shim_flag(opts)
+                ));
+            }
             if !opts.quiet {
-                println!(
-                    "Not checked: this version did not install the program in {}, and a project can bring its own. Run '{}' to replace it.",
-                    dst.display(),
-                    doctor::repair_command(&doctor::scope_flag(dst, &doc))
-                );
+                println!("Not checked: {cause}. Run '{repair}' to replace it.");
             }
             return Ok(());
         }
-        if (shims.complete || !check_shims) && check(true)?.ok {
+        // Without a request, a PATH command of somebody else is no open step.
+        if (shims.complete || !shims_requested) && check(true)?.ok {
             return Ok(());
         }
         if !opts.quiet {
             println!("The installed release is not complete. Finishing the update...");
         }
     }
-    if check_shims {
+    // The plugin works without its PATH commands, so a conflict there stops no other step.
+    let shim_error = if check_shims {
         let sd = shims::resolve_bin_shim_dir(&opts.bin_shim_dir);
-        shims::sync_bin_shims(dst, &sd, opts.quiet).map_err(|e| {
+        let synced = shims::sync_bin_shims(dst, &sd, opts.quiet);
+        synced.err().map(|e| {
             format!(
                 "Plugin update completed, but failed to sync PATH bin shims in {}: {e}.",
                 sd.display()
             )
-        })?;
-    }
+        })
+    } else {
+        None
+    };
     if sync_isolated && let Ok(lt) = fs::canonicalize(dst) {
         let src = bundle::PluginSource::Directory(lt.clone());
         for iso in agy_cli::discover_isolated_plugin_dirs(dst) {
-            let synced = install::sync_isolated(lock.as_ref(), &src, &lt, prefs, opts.quiet, &iso);
+            let synced = install::sync_isolated(lock, &src, &lt, prefs, opts.quiet, &iso);
             if let Err(e) = synced
                 && !opts.quiet
             {
@@ -312,12 +327,16 @@ fn settle(
         }
     }
     let outcome = check(opts.quiet)?;
-    drop(lock);
     if !outcome.ok {
         return Err(format!(
             "Post-update health check failed: {}",
             outcome.failure_cause()
         ));
+    }
+    match shim_error {
+        Some(error) if shims_requested => return Err(error),
+        Some(error) if !opts.quiet => eprintln!("Warning: {error}"),
+        _ => {}
     }
     if !opts.quiet {
         println!(
@@ -366,13 +385,22 @@ mod tests {
         };
         let prefs = config::resolve_install_prefs("", "", "");
         for status in [UpdateRunStatus::Updated, UpdateRunStatus::UpToDate] {
-            let error = settle(status, plugin.path(), &opts, &prefs)
+            let error = settle(status, plugin.path(), &opts, &prefs, None)
                 .err()
                 .ok_or("a broken installation passed")?;
             assert!(error.contains("mcp_config.json is missing"), "{error}");
             assert!(error.contains("--target"), "{error}");
         }
-        assert!(settle(UpdateRunStatus::SkippedLocked, plugin.path(), &opts, &prefs).is_ok());
+        assert!(
+            settle(
+                UpdateRunStatus::SkippedLocked,
+                plugin.path(),
+                &opts,
+                &prefs,
+                None
+            )
+            .is_ok()
+        );
         Ok(())
     }
 
@@ -395,7 +423,7 @@ mod tests {
         };
         let prefs = config::resolve_install_prefs("", "", "");
         assert!(!ShimState::inspect(&plugin, &opts.bin_shim_dir).complete);
-        let _ = settle(UpdateRunStatus::UpToDate, &plugin, &opts, &prefs);
+        let _ = settle(UpdateRunStatus::UpToDate, &plugin, &opts, &prefs, None);
         assert!(ShimState::inspect(&plugin, &opts.bin_shim_dir).complete);
         Ok(())
     }
@@ -425,7 +453,19 @@ mod tests {
             ..InstallerOptions::default()
         };
         let prefs = config::resolve_install_prefs("", "", "");
-        settle(UpdateRunStatus::UpToDate, &plugin, &opts, &prefs)?;
+        settle(UpdateRunStatus::UpToDate, &plugin, &opts, &prefs, None)?;
+        let dir = tmp.path().join("shims");
+        let opts = InstallerOptions {
+            bin_shim_dir: dir.to_string_lossy().into_owned(),
+            ..opts
+        };
+        let error = settle(UpdateRunStatus::UpToDate, &plugin, &opts, &prefs, None)
+            .err()
+            .ok_or("the requested commands are missing without an error")?;
+        assert!(
+            error.contains("--project") && error.contains("--bin-shim-dir"),
+            "{error}"
+        );
         assert!(!started.exists(), "update started the program of a project");
         Ok(())
     }

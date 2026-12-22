@@ -135,6 +135,19 @@ pub fn validate_repo_url(raw: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Invalid update repository URL: {raw}"))
 }
 
+fn api_error(label: &str, slug: &str, status: u16, body: &str) -> String {
+    let mut message = format!("GitHub {label} API returned HTTP {status} for {slug}");
+    let body = body.to_ascii_lowercase();
+    if matches!(status, 403 | 429) && body.contains("secondary rate limit") {
+        message.push_str(": GitHub slows down your network address. Try again in some minutes");
+    } else if matches!(status, 403 | 429) && body.contains("rate limit") {
+        message.push_str(
+            ": GitHub allows 60 anonymous requests per hour from one network address, and yours has used them. Try again in an hour. The one-line installer from the README does not use this API, but it checks only the published checksum, not whether the release tag moved",
+        );
+    }
+    message
+}
+
 fn gh_get_json(
     http: &dyn HttpClient,
     url: &str,
@@ -148,13 +161,10 @@ fn gh_get_json(
             .map(Some)
             .map_err(|e| e.to_string());
     }
-    if label == "releases" && res.status == 404 {
+    if matches!(label, "releases" | "git ref" | "git tag") && res.status == 404 {
         return Ok(None);
     }
-    Err(format!(
-        "GitHub {label} API returned HTTP {} for {slug}",
-        res.status
-    ))
+    Err(api_error(label, slug, res.status, &res.body))
 }
 
 fn gh_get_json_with_link(
@@ -172,10 +182,7 @@ fn gh_get_json_with_link(
     if label == "releases" && res.status == 404 {
         return Ok((None, None));
     }
-    Err(format!(
-        "GitHub {label} API returned HTTP {} for {slug}",
-        res.status
-    ))
+    Err(api_error(label, slug, res.status, &res.body))
 }
 
 fn split_link_entries(header: &str) -> Vec<&str> {
@@ -264,33 +271,34 @@ fn validate_tags_next_url(raw: &str, slug: &str) -> Result<String, String> {
     }
 }
 
+/// Returns the commit of `tag` and, for an annotated tag, the id of the tag object.
+///
+/// A failed request is an error of its own. Without it, the check for moved tags would only see
+/// a missing commit and report a security problem.
 fn resolve_tag_commits(
     http: &dyn HttpClient,
     slug: &str,
     tag: &str,
     timeout_ms: u64,
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>), String> {
     let enc = super::percent_encode_component(tag);
     let url = format!("https://api.github.com/repos/{slug}/git/ref/tags/{enc}");
-    let Ok(Some(rf)) = gh_get_json(http, &url, timeout_ms, "git ref", slug) else {
-        return (None, None);
+    let Some(rf) = gh_get_json(http, &url, timeout_ms, "git ref", slug)? else {
+        return Ok((None, None));
     };
     let Some(obj_sha) = rf.pointer("/object/sha").and_then(Value::as_str) else {
-        return (None, None);
+        return Ok((None, None));
     };
     if rf.pointer("/object/type").and_then(Value::as_str) == Some("tag") {
         let tu = format!(
             "https://api.github.com/repos/{slug}/git/tags/{}",
             super::percent_encode_component(obj_sha)
         );
-        if let Ok(Some(to)) = gh_get_json(http, &tu, timeout_ms, "git tag", slug)
-            && let Some(csha) = to.pointer("/object/sha").and_then(Value::as_str)
-        {
-            return (Some(csha.to_string()), Some(obj_sha.to_string()));
-        }
-        return (None, Some(obj_sha.to_string()));
+        let commit = gh_get_json(http, &tu, timeout_ms, "git tag", slug)?
+            .and_then(|to| Some(to.pointer("/object/sha")?.as_str()?.to_string()));
+        return Ok((commit, Some(obj_sha.to_string())));
     }
-    (Some(obj_sha.to_string()), None)
+    Ok((Some(obj_sha.to_string()), None))
 }
 
 pub fn fetch_latest_remote_version(
@@ -342,7 +350,7 @@ pub fn fetch_latest_remote_version(
         && let Some((a, b, c)) = parse_semver(tag_raw)
     {
         let tag = tag_raw.trim().to_string();
-        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms);
+        let (commit_sha, tag_object_sha) = resolve_tag_commits(http, &slug, &tag, timeout_ms)?;
         let fb = build_github_release_url(&repo, Some(&tag), commit_sha.as_deref());
         return Ok(RemoteVersionInfo {
             git_ref: tag,
@@ -462,6 +470,87 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("unexpected URL: {url}"))
         }
+    }
+
+    #[test]
+    fn a_used_up_rate_limit_names_the_cause_and_the_way_out() -> Result<(), String> {
+        let url = "https://api.github.com/repos/example/repo/releases/latest";
+        let error = |status, body: &str| {
+            let page = HttpPageResponse {
+                status,
+                body: body.into(),
+                link: None,
+            };
+            let http = PagedMockHttp {
+                pages: BTreeMap::from([(url.into(), page)]),
+            };
+            gh_get_json(&http, url, 1_000, "releases", "example/repo")
+                .err()
+                .ok_or_else(|| format!("HTTP {status} must be an error"))
+        };
+        let limited = r#"{"message":"API rate limit exceeded for 192.0.2.1."}"#;
+        for status in [403, 429] {
+            let message = error(status, limited)?;
+            assert!(message.contains("60 anonymous requests"), "{message}");
+            assert!(message.contains("one-line installer"), "{message}");
+            assert!(!message.contains("192.0.2.1"), "{message}");
+        }
+        let slowed = error(
+            403,
+            r#"{"message":"You have exceeded a secondary rate limit."}"#,
+        )?;
+        assert!(slowed.contains("some minutes"), "{slowed}");
+        assert!(!slowed.contains("60 anonymous"), "{slowed}");
+        let other = error(403, r#"{"message":"Forbidden"}"#)?;
+        assert_eq!(
+            other,
+            "GitHub releases API returned HTTP 403 for example/repo"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tag_lookup_that_fails_names_its_cause() -> Result<(), String> {
+        let api = "https://api.github.com/repos/example/repo";
+        let page = |status, body: &str| HttpPageResponse {
+            status,
+            body: body.into(),
+            link: None,
+        };
+        let release = page(200, r#"{"tag_name":"v1.2.3"}"#);
+        let annotated = page(200, r#"{"object":{"sha":"abc","type":"tag"}}"#);
+        let limited = page(403, r#"{"message":"API rate limit exceeded"}"#);
+        let latest = |extra: Vec<(String, HttpPageResponse)>| {
+            let mut pages = BTreeMap::from([(format!("{api}/releases/latest"), release.clone())]);
+            pages.extend(extra);
+            fetch_latest_remote_version(
+                "https://github.com/example/repo",
+                UpdateChannel::Release,
+                1_000,
+                &BTreeMap::new(),
+                Some(&PagedMockHttp { pages }),
+            )
+        };
+        let reference = format!("{api}/git/ref/tags/v1.2.3");
+        let object = format!("{api}/git/tags/abc");
+
+        for pages in [
+            vec![(reference.clone(), limited.clone())],
+            vec![(reference.clone(), annotated), (object, limited)],
+        ] {
+            let message = latest(pages)
+                .err()
+                .ok_or("a used-up limit must be an error")?;
+            assert!(message.contains("60 anonymous requests"), "{message}");
+        }
+        let offline = latest(Vec::new())
+            .err()
+            .ok_or("a failed request must be an error")?;
+        assert!(offline.contains("unexpected URL"), "{offline}");
+
+        let unknown = latest(vec![(reference, page(404, "{}"))])?;
+        assert_eq!(unknown.commit_sha, None);
+        Ok(())
     }
 
     #[test]

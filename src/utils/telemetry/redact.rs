@@ -233,10 +233,23 @@ pub fn classify_error(
         || lower.starts_with("error: '--cwd' must be")
         || lower.starts_with("error: 'cwd' in json")
         || lower.starts_with("error: '--stdin' was specified");
+    // These lines name a file, which can contain any of the words below.
+    let is_edit = tool == "apply_edits";
+    let is_write_failure = is_edit
+        && (lower.starts_with("write failed (changes rolled back)")
+            || lower.starts_with("write failed (rollback incomplete"));
+    let is_hunk_miss = is_edit
+        && lower.starts_with("atomic edit aborted")
+        && lower.contains(" hunk #")
+        && !lower.contains("expectedrev mismatch");
     let code = if corrupted_args {
         "corrupted_host_args"
     } else if is_cli_parse_error {
         "protocol_error"
+    } else if is_write_failure {
+        "rollback_triggered"
+    } else if is_hunk_miss {
+        "hunk_miss"
     } else if lower.contains("corrupted")
         || lower.contains("boolean/null")
         || lower.contains("json array string")

@@ -515,3 +515,37 @@ fn template_folding_distinguishes_timestamps_and_diagnostics() {
         0
     );
 }
+
+/// The system error of a failed write has no file name, and a batch has many files.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_write_names_its_file_and_restores_the_others() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let locked = tmp.path().join("locked");
+    fs::create_dir(&locked)?;
+    fs::write(tmp.path().join("open.txt"), "before\n")?;
+    fs::write(locked.join("timeout.txt"), "before\n")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
+    if fs::write(locked.join("probe"), "").is_ok() {
+        return Ok(()); // The permissions do not apply to root.
+    }
+    let hunk = json!([{"target":"before","replacement":"after"}]);
+    let request = args(json!({"edits":[
+        {"path":"open.txt","hunks":hunk.clone()},
+        {"path":"locked/timeout.txt","hunks":hunk}
+    ]}));
+    let failed = run_apply_edits(&request, tmp.path()).await;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+    assert!(
+        failed.is_error
+            && failed
+                .text
+                .contains("rolled back): locked/timeout.txt: Permission denied"),
+        "{}",
+        failed.text
+    );
+    assert_eq!(fs::read_to_string(tmp.path().join("open.txt"))?, "before\n");
+    Ok(())
+}

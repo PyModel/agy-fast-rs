@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 
-use crate::phase2::installer::{canonicalize_existing_path, has_control_chars, to_compare_path};
+use crate::phase2::installer::{
+    canonicalize_entry_compare_path, canonicalize_existing_path, has_control_chars, to_compare_path,
+};
 use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::{home_dir, resolve_path};
 
@@ -110,7 +112,25 @@ pub(crate) fn get_home_dir(env: &EnvMap) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The updater files of the plugin whose files are in `plugin_dir`, also when that is a link.
 pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdaterPaths {
+    let real = |dir: &Path| to_compare_path(&canonicalize_existing_path(dir));
+    let plugin = plugin_dir.filter(|dir| !dir.to_string_lossy().trim().is_empty());
+    updater_paths(env, plugin, real)
+}
+
+/// The lock of the directory entry `plugin_dir`, for operations that replace the entry.
+///
+/// An entry can be a directory now and a link later, and must keep its lock.
+pub(crate) fn entry_lock_file(env: &EnvMap, plugin_dir: &Path) -> PathBuf {
+    updater_paths(env, Some(plugin_dir), canonicalize_entry_compare_path).lock_file
+}
+
+fn updater_paths(
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+    name: impl Fn(&Path) -> String,
+) -> UpdaterPaths {
     let custom = get_env(env, "AGY_FAST_CACHE_DIR")
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -121,11 +141,10 @@ pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> Upda
     let mut state_dir = cache_dir.clone();
     if custom.is_none()
         && let Some(pdir) = plugin_dir
-        && !pdir.to_string_lossy().trim().is_empty()
     {
         let def = get_home_dir(env).join(".gemini/config/plugins/agy-fast");
-        let canon = to_compare_path(&canonicalize_existing_path(pdir));
-        if canon != to_compare_path(&canonicalize_existing_path(&def)) {
+        let canon = name(pdir);
+        if canon != name(&def) {
             let dig = hex::encode(Sha256::digest(canon.as_bytes()));
             state_dir = cache_dir
                 .join("installs")

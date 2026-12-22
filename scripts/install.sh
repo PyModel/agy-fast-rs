@@ -61,10 +61,10 @@ verify_sha256() {
 extract_archive_safely() {
   local archive="$1" dest="$2" listing types
   listing="$(tar -tzf "$archive")" || die "Failed to list archive: $archive"
-  # Not a pipe: grep -q stops at the first match, and pipefail then reports the killed printf as no match.
-  if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$listing"; then die "Archive contains unsafe path entries: $archive"; fi
+  # Only a count of 0 passes. grep -q stops at the first match, and pipefail then reports the killed printf as no match.
+  [[ "$(printf '%s\n' "$listing" | grep -Ec '(^/|(^|/)\.\.(/|$))')" == 0 ]] || die "Archive contains unsafe path entries: $archive"
   types="$(LC_ALL=C tar -tvzf "$archive")" || die "Failed to inspect archive members: $archive"
-  if grep -Eq '^[^d-]' <<<"$types"; then die "Archive contains links or special files: $archive"; fi
+  [[ "$(printf '%s\n' "$types" | grep -Ec '^[^d-]')" == 0 ]] || die "Archive contains links or special files: $archive"
   tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$dest" 2>/dev/null || tar -xzf "$archive" -C "$dest"
 }
 download_release_file() {
@@ -73,7 +73,7 @@ download_release_file() {
   if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then rm -f "$dest"; fi
   printf '%s' "${code:-000}"
 }
-linux_host_supports_glibc() { (command -v ldd >/dev/null 2>&1 && grep -qiE 'glibc|gnu libc' <<<"$(ldd --version 2>&1)") || [[ -e /lib64/ld-linux-x86-64.so.2 || -e /lib/ld-linux-aarch64.so.1 || -e /lib/x86_64-linux-gnu/libc.so.6 || -e /lib/aarch64-linux-gnu/libc.so.6 ]]; }
+linux_host_supports_glibc() { [[ "$(ldd --version 2>&1 || true)" =~ (GLIBC|glibc|GNU libc) ]] || [[ -e /lib64/ld-linux-x86-64.so.2 || -e /lib/ld-linux-aarch64.so.1 || -e /lib/x86_64-linux-gnu/libc.so.6 || -e /lib/aarch64-linux-gnu/libc.so.6 ]]; }
 find_latest_tag_with_assets() {
   local payload=""
   payload="$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 15 -H 'Accept: application/vnd.github+json' -H 'User-Agent: agy-fast-installer' "https://api.github.com/repos/$1/releases?per_page=10" 2>/dev/null || true)"
@@ -103,14 +103,16 @@ select_dir() {
   if [[ "$SELECTED_KIND" == project ]]; then SELECTED_DIR="$SELECTED_DIR/.agents/plugins/agy-fast"; fi
 }
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  GLOBAL_DIR="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast" UNINSTALLER=""
+  # The CLI installs in ~/.gemini and copies the plugin into the profile that GEMINI_HOME names.
+  GLOBAL_DIR="$HOME/.gemini/config/plugins/agy-fast" PROFILE_DIR="${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast" UNINSTALLER=""
   select_dir
   if [[ -n "$LOCAL_BIN" && -x "$LOCAL_BIN" ]]; then UNINSTALLER="$LOCAL_BIN"
   elif [[ -x "$GLOBAL_DIR/bin/agy-fast-mcp" ]]; then UNINSTALLER="$GLOBAL_DIR/bin/agy-fast-mcp"
+  elif [[ -x "$PROFILE_DIR/bin/agy-fast-mcp" ]]; then UNINSTALLER="$PROFILE_DIR/bin/agy-fast-mcp"
   elif command -v agy-fast-mcp >/dev/null 2>&1; then UNINSTALLER="agy-fast-mcp"
   elif [[ "$SELECTED_KIND" == target && -x "$SELECTED_DIR/bin/agy-fast-mcp" ]]; then UNINSTALLER="$SELECTED_DIR/bin/agy-fast-mcp"; fi
   if [[ -n "$UNINSTALLER" ]]; then exec "$UNINSTALLER" uninstall --bin-shim ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}; fi
-  PLUGIN_DIR="${SELECTED_DIR:-$GLOBAL_DIR}"
+  PLUGIN_DIR="${SELECTED_DIR:-$GLOBAL_DIR}"; if [[ -z "$SELECTED_DIR" && ! -e "$PLUGIN_DIR" ]]; then PLUGIN_DIR="$PROFILE_DIR"; fi
   if [[ ! -e "$PLUGIN_DIR" && ! -L "$PLUGIN_DIR" ]]; then log "Nothing to remove (agy-fast is not installed in $PLUGIN_DIR)."; exit 0; fi
   if [[ "$SELECTED_KIND" == project ]]; then die "No agy-fast-mcp outside the project, and the one in $PLUGIN_DIR is not started, because a project can bring its own. Pass a program that you trust with --bin, or delete $PLUGIN_DIR."; fi
   die "agy-fast-mcp binary not found; run the installer again and then --uninstall, or remove $PLUGIN_DIR manually."

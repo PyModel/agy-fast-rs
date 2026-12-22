@@ -59,7 +59,8 @@ pub struct DoctorOptions {
     pub skip_bin_shims: bool,
     pub json: bool,
     pub tune: bool,
-    /// Counts a plugin that is registered but disabled in Antigravity as a problem.
+    /// Counts a plugin or a server that is disabled on purpose as a problem. Without it, an
+    /// install or update succeeds for a person who does not want to enable the plugin now.
     pub require_enabled: bool,
 }
 
@@ -474,7 +475,21 @@ pub(crate) fn run_doctor_with_agy_probe(
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .and_then(Option::as_ref);
-    if opts.require_enabled && agy_entry.is_some_and(|e| !e.enabled) {
+    if opts.require_enabled && mcp_cfg.is_some_and(host_files::is_server_disabled) {
+        problems.push(format!(
+            "mcp_config.json has the '{PLUGIN_NAME}' server disabled, so no session gets its tools; run '{repair}' to enable it."
+        ));
+    }
+    let hidden = mcp_cfg.map_or_else(Vec::new, host_files::disabled_tools);
+    if !hidden.is_empty() {
+        warnings.push(format!(
+            "mcp_config.json disables {}, so agents cannot use them; run '{repair}' to enable all tools.",
+            hidden.join(", ")
+        ));
+    }
+    // Antigravity registers the global plugin only.
+    let is_global = opts.project_dir.is_none() && !opts.is_custom_target;
+    if opts.require_enabled && is_global && agy_entry.is_some_and(|e| !e.enabled) {
         problems.push(format!(
             "Antigravity has the plugin disabled, so no session gets its tools; run 'agy plugin enable {PLUGIN_NAME}'."
         ));
@@ -556,7 +571,9 @@ pub(crate) fn run_doctor_with_agy_probe(
     };
     let iso_profiles: Vec<Value> = discovered
         .iter()
-        .map(|iso| versions::inspect_isolated_profile(iso, target_dir, live_version.as_deref()))
+        .map(|iso| {
+            versions::inspect_isolated_profile(iso, target_dir, live_version.as_deref(), opts)
+        })
         .collect();
     let bin_shims = if opts.check_bin_shims && !opts.skip_bin_shims {
         shims::inspect_bin_shims(target_dir, &opts.bin_shim_dir)

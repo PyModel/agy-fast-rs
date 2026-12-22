@@ -300,8 +300,9 @@ pub fn apply_rules_profile_to_copied_plugin_dir(
         {
             write_dir(&backup_path, d)?;
         }
-        if detect_installed_rules_profile(current.as_deref()) != RulesProfile::Compact {
-            write_dir(&rules_path, &render_compact_plugin_rules())?;
+        let compact = render_compact_plugin_rules();
+        if current.as_deref() != Some(compact.as_str()) {
+            write_dir(&rules_path, &compact)?;
         }
         return Ok((true, None));
     }
