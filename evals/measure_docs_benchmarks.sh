@@ -270,7 +270,8 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
             [str(bin_path), "install", "--target", str(target), "--rules-profile", profile,
              "--no-enable", "--no-acp", "--quiet"],
             cwd=repo_root,
-            env=env,
+            # A published binary has its own rules. In a checkout, install would take the ones from there.
+            env={**env, "AGY_FAST_PLUGIN_SOURCE": "embedded"} if published_bin else env,
             check=True,
         )
         return (target / "rules" / "AGENTS.md").stat().st_size
@@ -293,7 +294,7 @@ with tempfile.TemporaryDirectory(prefix="agy-fast-docs-bench-") as tmp_raw:
     else:
         # A checkout after a release has the version of that release, but not its files.
         described = subprocess.run(
-            ["git", "describe", "--tags", "--match", "v*"], cwd=repo_root, capture_output=True, text=True, check=False
+            ["git", "describe", "--tags", "--match", "v*", "--dirty"], cwd=repo_root, capture_output=True, text=True, check=False
         )
         sizes_ver = described.stdout.strip().removeprefix("v") or plugin_ver
     budgets = {

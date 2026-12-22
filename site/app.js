@@ -1085,8 +1085,10 @@
   for (const type of ["wheel", "touchstart", "keydown", "pointerdown"]) {
     window.addEventListener(type, () => (readerMoved = true), { once: true, passive: true });
   }
+  // After a reload, the browser restores the reading position itself.
+  const opened = performance.getEntriesByType("navigation")[0]?.type === "navigate";
   function returnToSection() {
-    if (readerMoved || window.location.hash.length < 2) return;
+    if (!opened || readerMoved || window.location.hash.length < 2) return;
     document.getElementById(window.location.hash.slice(1))?.scrollIntoView({ behavior: "instant" });
   }
 
