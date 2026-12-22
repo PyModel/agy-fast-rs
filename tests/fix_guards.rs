@@ -1,6 +1,4 @@
-//! Guards for earlier fixes that no other test covered.
-//!
-//! Each fix was removed alone from the current source. Every test here fails without its fix.
+//! Guards for earlier fixes. Each test fails when its fix is removed from the source.
 
 #![forbid(unsafe_code)]
 
@@ -58,6 +56,12 @@ fn the_context_of_an_error_never_shows_a_secret_file() -> TestResult {
         let shown = context(name)?;
         assert!(!shown.contains("MARKER_LINE"), "{name}: {shown}");
     }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(tmp.path().join(".env"), tmp.path().join("linked.rs"))?;
+        let shown = context("linked.rs")?;
+        assert!(!shown.contains("MARKER_LINE"), "a link to .env: {shown}");
+    }
     Ok(())
 }
 
@@ -114,7 +118,7 @@ fn a_word_of_one_letter_counts_as_a_word_start() {
     assert!(cost("foo_c.rs") < cost("fooxc.rs"));
 }
 
-/// Chinese and Japanese Windows print the number without a space before it.
+/// A letter of any script directly before the number does not hide it.
 #[test]
 fn a_code_page_is_found_next_to_letters_of_any_script() {
     assert_eq!(
@@ -156,7 +160,7 @@ fn the_advisor_says_which_shell_a_quoted_target_needs() {
 }
 
 #[test]
-fn a_failed_command_shows_repeated_log_lines_once() {
+fn a_failed_command_folds_repeated_log_lines() {
     use std::fmt::Write as _;
     let mut stdout = String::new();
     for i in 0..60 {
