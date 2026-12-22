@@ -297,13 +297,16 @@ pub fn probe_agy_cli() -> AgyProbe {
     }
 }
 
-pub(crate) fn probe_agy_cli_version_with_timeout(timeout: Duration) -> Option<String> {
+pub(crate) fn probe_agy_cli_version_at(bin: &Path, timeout: Duration) -> Option<String> {
     if timeout.is_zero() {
         return None;
     }
-    let (true, out, err) = run_agy(&["--version"], timeout).ok()? else {
+    let cap = run_agy_program(bin.as_os_str(), &["--version"], timeout).ok()?;
+    if !cap.status.success() {
         return None;
-    };
+    }
+    let out = String::from_utf8_lossy(&cap.stdout);
+    let err = String::from_utf8_lossy(&cap.stderr);
     extract_semver_from_label(&format!("{out}\n{err}"))
 }
 

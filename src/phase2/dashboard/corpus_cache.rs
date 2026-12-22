@@ -166,6 +166,7 @@ impl CorpusDiscoveryCache {
 
         if let Some(cached) = self.brain_roots.get_mut(root)
             && cached.settled
+            && dir_mtime_ns > 0
             && cached.dir_mtime_ns == dir_mtime_ns
             && cached.last_full_walk.elapsed() < BRAIN_FULL_WALK_INTERVAL
         {
@@ -176,6 +177,11 @@ impl CorpusDiscoveryCache {
                     let pdir_str = pdir.to_string_lossy().into_owned();
                     let mut probe_skipped = Vec::new();
                     let found = collect_transcript_files(&[pdir_str], &mut probe_skipped);
+                    for sk in probe_skipped {
+                        if !cached.walk_skipped.contains(&sk) {
+                            cached.walk_skipped.push(sk);
+                        }
+                    }
                     if !found.is_empty() {
                         cached.files.extend(found);
                         added_any = true;
@@ -196,9 +202,10 @@ impl CorpusDiscoveryCache {
         let root_str = root.to_string_lossy().into_owned();
         let root_files = collect_transcript_files(&[root_str], &mut root_skipped);
         let pending_session_dirs = collect_pending_session_dirs(root, &root_files, now_ns);
-        let settled = now_ns
-            .checked_sub(dir_mtime_ns)
-            .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
+        let settled = dir_mtime_ns > 0
+            && now_ns
+                .checked_sub(dir_mtime_ns)
+                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
         self.brain_roots.insert(
             root.to_path_buf(),
             CachedBrainRoot {
@@ -306,8 +313,9 @@ impl TranscriptCorpusCache {
         if discovery_stale {
             self.discovery.invalidate();
             let fresh = self.discovery.discover(roots, now_ns());
-            let (retry, _) =
+            let (mut retry, _) =
                 self.refresh_from_discovered(&fresh, window, progress_cb, true, now_ns);
+            retry.changed |= result.changed;
             return retry;
         }
         result
@@ -714,7 +722,6 @@ mod tests {
         fs::create_dir_all(&s1)?;
         let tx1 = s1.join("transcript.jsonl");
         write_at_fixed_mtime(&tx1, &planner_line(100))?;
-        File::options().write(true).open(&brain).ok();
 
         let roots = vec![brain.clone()];
         let mut discovery = super::CorpusDiscoveryCache::default();

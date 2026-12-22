@@ -4,10 +4,11 @@ use super::{
     PKG_SCOPE_RE, POM_ARTIFACT_RE, POM_PARENT_RE, PYPROJECT_PYTEST_DEP_RE, PYPROJECT_PYTEST_EQ_RE,
     Path, RaceOutcome, SCRIPT_PRIORITY, SIMPLE_WS_GLOB_RE, SNAPSHOT_CONFIG_MAX_BYTES,
     SNAPSHOT_MANIFEST_MAX_BYTES, SubdirCache, Value, WORD_BUN_RE, WORD_JEST_RE, WORD_MOCHA_RE,
-    WORD_NODE_TEST_RE, WORD_PYTEST_RE, WORD_VITEST_RE, is_gitignored, is_regular_workspace_file,
-    is_strictly_inside_dir, join_with_count, parse_gitignore_rules, parse_pnpm_workspace_packages,
-    parse_snapshot_jsonc, race_with_deadline, read_bounded_text_file, resolve_path,
-    sanitize_workspace_pattern, should_skip_snapshot_entry, slice_safe_chars, utf16_len,
+    WORD_NODE_TEST_EXPLICIT_RE, WORD_PYTEST_RE, WORD_SCRIPTS_TEST_RE, WORD_VITEST_RE,
+    is_gitignored, is_regular_workspace_file, is_strictly_inside_dir, join_with_count,
+    parse_gitignore_rules, parse_pnpm_workspace_packages, parse_snapshot_jsonc, race_with_deadline,
+    read_bounded_text_file, resolve_path, sanitize_workspace_pattern, should_skip_snapshot_entry,
+    slice_safe_chars, utf16_len,
 };
 
 // --- Manifest, Env, Workspaces & Paths ---
@@ -118,10 +119,16 @@ fn detect_pkg_test_runner(pkg: &Map<String, Value>) -> Option<&'static str> {
         if WORD_MOCHA_RE.as_ref().is_some_and(|r| r.is_match(test_cmd)) {
             return Some("mocha");
         }
+        if WORD_NODE_TEST_EXPLICIT_RE
+            .as_ref()
+            .is_some_and(|r| r.is_match(test_cmd))
+        {
+            return Some("node:test");
+        }
         if WORD_BUN_RE.as_ref().is_some_and(|r| r.is_match(test_cmd)) {
             return Some("bun");
         }
-        if WORD_NODE_TEST_RE
+        if WORD_SCRIPTS_TEST_RE
             .as_ref()
             .is_some_and(|r| r.is_match(test_cmd))
         {
@@ -210,15 +217,15 @@ fn detect_test_runners_from_files(
         {
             add("jest");
         }
-        if files.contains("bunfig.toml") {
-            add("bun");
-        }
         if files.contains("pytest.ini") {
             add("pytest");
         }
     }
     if meta.pyproject_has_pytest {
         add("pytest");
+    }
+    if runners.is_empty() && known_files.is_some_and(|files| files.contains("bunfig.toml")) {
+        runners.push("bun");
     }
     runners
 }

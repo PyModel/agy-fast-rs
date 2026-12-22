@@ -54,6 +54,37 @@ async fn snapshot_detects_bun_test_runner_over_node_test() -> TestResult {
         !snapshot.contains("test: node:test"),
         "bun scripts/test-suite.mjs must not misdetect as node:test:\n{snapshot}"
     );
+
+    // Explicit `node --test` wins over a path containing `bun`.
+    let tmp_node = tempfile::tempdir()?;
+    fs::write(
+        tmp_node.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"node --test tests/bun/foo.test.js"}}"#,
+    )?;
+    let snap_node =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_node.path(), 1500).await?;
+    assert!(
+        snap_node.contains("test: node:test"),
+        "explicit node --test must not misdetect as bun:\n{snap_node}"
+    );
+
+    // `bunfig.toml` alone does not add `bun` when vitest is already configured.
+    let tmp_vitest = tempfile::tempdir()?;
+    fs::write(
+        tmp_vitest.path().join("package.json"),
+        r#"{"name":"sample","scripts":{"test":"vitest run"}}"#,
+    )?;
+    fs::write(tmp_vitest.path().join("bunfig.toml"), "[install]\n")?;
+    fs::write(
+        tmp_vitest.path().join("vitest.config.ts"),
+        "export default {};\n",
+    )?;
+    let snap_vitest =
+        agy_fast::utils::snapshot::build_workspace_snapshot(tmp_vitest.path(), 1500).await?;
+    assert!(
+        snap_vitest.contains("test: vitest") && !snap_vitest.contains("vitest, bun"),
+        "bunfig.toml must not duplicate vitest runner:\n{snap_vitest}"
+    );
     Ok(())
 }
 
