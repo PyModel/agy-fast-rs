@@ -5,7 +5,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +34,8 @@ const RUNTIME_BUNDLE_FILES: &[&str] = &[
 mod archive;
 use archive::extract_archive;
 pub use archive::validate_tar_verbose_listing_budget;
+#[cfg(windows)]
+pub(super) use archive::win_sys32_bin;
 
 #[must_use]
 pub fn candidate_release_archive_names_for(os: &str, arch: &str) -> Vec<&'static str> {
@@ -200,7 +201,7 @@ fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
     agy_cli::spawn_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
-        Duration::from_secs(6),
+        agy_cli::PROBE_TIMEOUT,
         "updater smoke",
     )
     .is_ok_and(|cap| {

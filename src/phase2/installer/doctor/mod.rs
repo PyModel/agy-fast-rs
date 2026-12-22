@@ -1,6 +1,7 @@
 //! `status` and `doctor` subcommands: plugin layout, manifest, config, `agy` CLI,
 //! bin shims, workspace shadow detection, telemetry health, and live MCP / `SessionStart` probes.
 
+pub(crate) mod host_files;
 mod trust;
 mod versions;
 
@@ -29,9 +30,10 @@ use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
 use crate::utils::telemetry::{dropped_event_count, is_telemetry_enabled, resolve_telemetry_paths};
 
+pub(crate) use host_files::{quoted_path, repair_command, scope_flag};
 pub(crate) use trust::{
-    compute_regular_file_sha256_hex, matches_running_exe, project_workspace_from_target,
-    regular_file_len,
+    compute_regular_file_sha256_hex, is_trusted_program, matches_running_exe,
+    project_workspace_from_target, regular_file_len,
 };
 use trust::{
     is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow,
@@ -48,6 +50,8 @@ pub struct DoctorOptions {
     pub check_hygiene: bool,
     pub workspace_dir: PathBuf,
     pub project_dir: Option<PathBuf>,
+    /// The user selected the plugin directory with `--target`.
+    pub is_custom_target: bool,
     pub trusted_target_bin: Option<PathBuf>,
     pub trusted_target_sha256: Option<String>,
     pub bin_shim_dir: String,
@@ -55,12 +59,37 @@ pub struct DoctorOptions {
     pub skip_bin_shims: bool,
     pub json: bool,
     pub tune: bool,
+    /// Counts a plugin that is registered but disabled in Antigravity as a problem.
+    pub require_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DoctorOutcome {
     pub ok: bool,
     pub report: Map<String, Value>,
+    /// The option that selects the checked install again.
+    pub(crate) scope: String,
+}
+
+impl DoctorOutcome {
+    /// The cause of a failed check in one line, for callers that print no report.
+    #[must_use]
+    pub fn failure_cause(&self) -> String {
+        if let Some(error) = self.report.get("error").and_then(Value::as_str) {
+            return error.to_owned();
+        }
+        let version = |key: &str| self.report.get("versions")?.get(key)?.as_str();
+        if version("status") == Some(VersionStatus::StaleBinary.as_str()) {
+            return format!(
+                "the installed binary is older than this one; {}",
+                version("remedy").unwrap_or_default()
+            );
+        }
+        format!(
+            "run 'agy-fast doctor{}' to see the failed check",
+            self.scope
+        )
+    }
 }
 
 #[must_use]
@@ -126,6 +155,14 @@ fn add_env_ov(mut val: Value, env_ov: &Map<String, Value>, pairs: &[(&str, &str)
     val
 }
 
+/// A probe failure and the command that restores the files it ran.
+fn with_repair(error: &str, repair: &str) -> String {
+    format!(
+        "{}; run '{repair}' to restore the installed files",
+        error.trim_end_matches([':', ' '])
+    )
+}
+
 fn emit_json(rep: &Map<String, Value>) -> Result<(), String> {
     println!(
         "{}",
@@ -175,6 +212,8 @@ pub(crate) fn run_doctor_with_agy_probe(
         })
     };
 
+    let scope = host_files::scope_flag(target_dir, opts);
+    let repair = host_files::repair_command(&scope);
     let finish_early = |installed: bool,
                         broken_link: bool,
                         not_dir: bool,
@@ -182,7 +221,7 @@ pub(crate) fn run_doctor_with_agy_probe(
                         text: String| {
         let agy = probe_agy(pre_agy.clone());
         let rep = json!({
-            "ok": false, "runtime": Value::Null, "versions": versions::versions_json(VersionStatus::Unverified, None, None), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
+            "ok": false, "runtime": Value::Null, "versions": versions::versions_json(VersionStatus::Unverified, None, None, &repair), "ripgrep": explicit_rg.is_some() || (need_rg && has_command("rg", &["--version"])),
             "agyCli": agy.available, "agyCliVersion": agy.version, "targetDir": target_str,
             "installed": installed, "brokenSymlink": broken_link, "notDirectory": not_dir,
             "error": err, "telemetry": inspect_telemetry_status(now_ms),
@@ -195,6 +234,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         Ok(DoctorOutcome {
             ok: false,
             report: rep,
+            scope: scope.clone(),
         })
     };
 
@@ -241,25 +281,26 @@ pub(crate) fn run_doctor_with_agy_probe(
         );
     }
 
+    let files = host_files::HostFiles::read(target_dir, &repair);
     let (mcp_cfg, hooks_cfg, manifest) = (
-        config::read_json_safe(&target_dir.join("mcp_config.json")),
-        config::read_json_safe(&target_dir.join("hooks.json")),
-        config::read_json_safe(&target_dir.join("plugin.json")),
+        files.mcp.as_ref().ok(),
+        files.hooks.as_ref().ok(),
+        files.manifest.as_ref().ok(),
     );
+    let mut problems: Vec<String> = files.manifest.as_ref().err().cloned().into_iter().collect();
+    let mut warnings: Vec<String> = Vec::new();
     let upd_cfg = config::load_updater_config_map();
     let upd_state = config::read_json_safe(&config::get_updater_state_path(Some(target_dir)))
         .unwrap_or_default();
 
     let native_bin = native_binary_path(target_dir);
     let mcp_cmd = mcp_cfg
-        .as_ref()
-        .and_then(|c| c.get("mcpServers")?.get("fast")?.get("command")?.as_str())
-        .map(str::trim)
+        .and_then(host_files::mcp_command)
         .unwrap_or_default()
         .to_string();
     let unexpanded = (mcp_cmd.contains("${PLUGIN_ROOT}") || mcp_cmd.contains("${PLUGIN_DATA}"))
         && !is_executable_file(Path::new(&mcp_cmd));
-    let extracted = mcp_config::extract_configured_mcp_tools(mcp_cfg.as_ref());
+    let extracted = mcp_config::extract_configured_mcp_tools(mcp_cfg);
     let mut live_args: Vec<String> = extracted
         .mcp_raw_args
         .iter()
@@ -287,54 +328,53 @@ pub(crate) fn run_doctor_with_agy_probe(
         )
     };
 
-    let mut resolved_exe = None;
-    let mcp_plan: Result<PathBuf, String> = if unexpanded {
+    let mcp_plan: Result<PathBuf, String> = if let Err(problem) = &files.mcp {
+        Err(problem.clone())
+    } else if unexpanded {
         Err(format!(
-            "mcp_config.json command '{mcp_cmd}' uses unexpanded ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} (not expanded by Antigravity in 'command'); run 'agy-fast install' to heal."
+            "mcp_config.json command '{mcp_cmd}' uses unexpanded ${{PLUGIN_ROOT}}/${{PLUGIN_DATA}} (not expanded by Antigravity in 'command'); run '{repair}' to heal."
         ))
     } else {
-        let cand = if mcp_cmd.is_empty() {
-            native_bin.clone()
-        } else if mcp_cmd.contains(['/', '\\']) {
-            PathBuf::from(&mcp_cmd)
-        } else if is_executable_file(&native_bin) {
-            native_bin.clone()
-        } else {
+        // The host looks up a bare command on PATH only, never in the plugin directory.
+        let bare = !mcp_cmd.contains(['/', '\\']);
+        let cand = if bare {
             find_executable_on_path(&mcp_cmd).unwrap_or_else(|| PathBuf::from(&mcp_cmd))
+        } else {
+            PathBuf::from(&mcp_cmd)
         };
         if !is_executable_file(&cand) {
-            Err(format!(
-                "Configured MCP executable not found or not executable: {}",
-                cand.display()
-            ))
+            Err(if bare {
+                format!(
+                    "mcp_config.json starts '{mcp_cmd}', which is not on PATH; run '{repair}' to pin the installed binary."
+                )
+            } else {
+                format!(
+                    "Configured MCP executable not found or not executable: {}; run '{repair}' to restore it.",
+                    cand.display()
+                )
+            })
         } else if !is_trusted(&cand) {
             Err(format!(
-                "Refusing to execute untrusted MCP command '{}' in read-only doctor; run 'agy-fast install --force' to restore the managed native binary.",
+                "Refusing to execute untrusted MCP command '{}' in read-only doctor; run '{repair}' to restore the managed native binary.",
                 cand.display()
             ))
         } else if !is_safe_mcp_server_args(&live_args) {
-            Err("Refusing to execute MCP server with untrusted args in read-only doctor; run 'agy-fast install --force' to restore mcp_config.json.".into())
+            Err(format!(
+                "Refusing to execute MCP server with untrusted args in read-only doctor; run '{repair}' to restore mcp_config.json."
+            ))
         } else {
-            resolved_exe = Some(cand.clone());
             Ok(cand)
         }
     };
-    let hook_cmd = hooks_cfg.as_ref().and_then(|c| {
-        c.get("agy-fast-snapshot")?
-            .pointer("/SessionStart/0/command")?
-            .as_str()
-    });
-    let hook_plan: Result<PathBuf, String> = if let Some(cmd_s) = hook_cmd {
-        resolve_trusted_hook_executable(cmd_s, target_dir, &native_bin, &is_trusted)
-    } else if let Some(exe) =
-        resolved_exe.or_else(|| is_trusted(&native_bin).then_some(native_bin.clone()))
-    {
-        Ok(exe)
-    } else {
-        Err(format!(
-            "Missing SessionStart hook configuration or executable: {}",
-            native_bin.display()
-        ))
+    let hook_plan: Result<PathBuf, String> = match &files.hooks {
+        Ok(hooks) => resolve_trusted_hook_executable(
+            host_files::session_start_command(hooks).unwrap_or_default(),
+            target_dir,
+            &native_bin,
+            &is_trusted,
+            &repair,
+        ),
+        Err(problem) => Err(problem.clone()),
     };
 
     let (has_rg, agy_probe, agy_val_res, agy_query, mcp_res, hook_res) = std::thread::scope(|s| {
@@ -384,7 +424,8 @@ pub(crate) fn run_doctor_with_agy_probe(
             (mcp_tools, edits_schema) = (r.tools, r.apply_edits_schema_type);
             live_version = r.server_version;
         }
-        (Ok(_), Some(Err(e))) | (Err(e), _) => mcp_err = Some(e),
+        (Ok(_), Some(Err(e))) => mcp_err = Some(with_repair(&e, &repair)),
+        (Err(e), _) => mcp_err = Some(e),
         _ => {}
     }
     let (mut hook_err, mut hook_bytes, mut hook_ms, mut hook_mode) = (None, 0usize, None, None);
@@ -396,20 +437,49 @@ pub(crate) fn run_doctor_with_agy_probe(
         }
         (Ok(_), Some(Err(e))) => {
             hook_mode = Some("executable");
-            hook_err = Some(e);
+            hook_err = Some(with_repair(&e, &repair));
         }
         (Err(e), _) => hook_err = Some(e),
         _ => {}
     }
 
-    let agy_val = agy_val_res.as_ref().map(|r| r.ok);
+    let hook_limit = host_files::session_start_limit_ms(hooks_cfg);
+    if let Some(ms) = hook_ms.filter(|&ms| ms > hook_limit) {
+        warnings.push(format!(
+            "The SessionStart hook took {ms} ms and Antigravity stops it after {hook_limit} ms, so a session that starts under this load gets no snapshot."
+        ));
+    }
+
+    let agy_val = agy_val_res.as_ref().and_then(|r| r.verdict);
+    if let Some(res) = agy_val_res.as_ref().filter(|r| r.verdict == Some(false))
+        && problems.is_empty()
+        && mcp_err.is_none()
+        && hook_err.is_none()
+    {
+        problems.push(format!(
+            "'agy plugin validate' rejected the plugin ({}); run '{repair}' to restore it.",
+            res.cause
+                .as_deref()
+                .map_or("no reason given", |cause| cause.trim_matches([':', ' ']))
+        ));
+    }
     let agy_val_out = agy_val_res.map_or_else(String::new, |r| r.output);
+    if agy_probe.available && agy_val.is_none() {
+        warnings.push(
+            "'agy plugin validate' gave no result, so that check was skipped; update agy if this repeats."
+                .into(),
+        );
+    }
     let agy_entry = agy_query
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .and_then(Option::as_ref);
+    if opts.require_enabled && agy_entry.is_some_and(|e| !e.enabled) {
+        problems.push(format!(
+            "Antigravity has the plugin disabled, so no session gets its tools; run 'agy plugin enable {PLUGIN_NAME}'."
+        ));
+    }
     let ver = manifest
-        .as_ref()
         .and_then(|m| m.get("version")?.as_str())
         .unwrap_or("unknown");
     let manifest_ver = updater::parse_semver(ver).is_some().then_some(ver);
@@ -434,6 +504,14 @@ pub(crate) fn run_doctor_with_agy_probe(
         false,
     )
     .ok();
+    if rules_txt.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        warnings.push(format!(
+            "rules/AGENTS.md is missing or empty, so agents get no {PLUGIN_NAME} instructions; run '{repair}' to restore it."
+        ));
+    }
+    warnings.extend(host_files::settings_warning(
+        &config::get_updater_cache_dir().join("config.json"),
+    ));
     let inst_rules = detect_installed_rules_profile(rules_txt.as_deref()).as_str();
     let (rules_bytes, rules_tok) = (
         rules_txt.as_ref().map_or(0u64, |s| s.len() as u64),
@@ -441,9 +519,8 @@ pub(crate) fn run_doctor_with_agy_probe(
     );
 
     let eff_tools = tool_profile_tools_or_default(eff_prof);
-    let tools_map = mcp_cfg
-        .as_ref()
-        .and_then(|c| c.get("mcpServers")?.get("fast")?.get("tools")?.as_object());
+    let tools_map =
+        mcp_cfg.and_then(|c| c.get("mcpServers")?.get("fast")?.get("tools")?.as_object());
     let is_eager =
         |n: &str| tools_map.and_then(|m| m.get(n)?.get("eager")?.as_bool()) == Some(true);
     let eager_cnt = cfg_tools.iter().filter(|t| is_eager(t)).count();
@@ -552,11 +629,17 @@ pub(crate) fn run_doctor_with_agy_probe(
             Some("broken" | "unsupported-link" | "stale")
         )
     });
-    let probe_errs: Vec<&str> = [mcp_err.as_deref(), hook_err.as_deref()]
-        .into_iter()
-        .flatten()
+    let probe_errs: Vec<&str> = problems
+        .iter()
+        .map(String::as_str)
+        .chain(
+            [mcp_err.as_deref(), hook_err.as_deref()]
+                .into_iter()
+                .flatten(),
+        )
         .collect();
-    let ok = mcp_err.is_none()
+    let ok = problems.is_empty()
+        && mcp_err.is_none()
         && hook_err.is_none()
         && missing.is_empty()
         && unexpected.is_empty()
@@ -591,10 +674,10 @@ pub(crate) fn run_doctor_with_agy_probe(
     let telemetry = inspect_telemetry_status(now_ms);
     let mut report = json!({
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
-        "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver), "ripgrep": explicit_rg.is_some() || has_rg,
+        "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver, &repair), "ripgrep": explicit_rg.is_some() || has_rg,
         "agyCli": agy_probe.available, "agyCliVersion": agy_probe.version,
         "targetDir": target_str, "installed": true, "brokenSymlink": false, "notDirectory": false,
-        "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "version": ver,
+        "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "problems": problems, "warnings": warnings, "version": ver,
         "mcpCommand": (!mcp_cmd.is_empty()).then_some(mcp_cmd.as_str()), "mcpCommandUnexpandedVar": unexpanded,
         "mcpTools": mcp_tools, "hookLatencyMs": hook_ms, "hookBytes": hook_err.is_none().then_some(hook_bytes), "hookProbeMode": hook_mode,
         "toolLoading": add_env_ov(json!({ "effective": eff_load, "saved": saved.get("toolLoading"), "eagerCount": eager_cnt, "expectedCount": cfg_tools.len(), "mismatch": load_mismatch, "acpEagerRisk": acp_risk, "acpEagerUnsafe": acp_eager_unsafe, "profile": eff_prof, "installedProfile": inst_prof, "profileMismatch": prof_mismatch }), env_ov, &[("envOverride", "toolLoading"), ("profileEnvOverride", "toolProfile")]),
@@ -605,7 +688,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         "agyPluginSource": agy_entry.and_then(|e| e.source.as_deref()), "surfaces": surfaces, "workspaceShadow": ws_shadow,
         "isolatedProfiles": iso_profiles, "binShims": bin_shims, "spillCache": doctor_report::inspect_spill_cache(),
         "swarmRules": rules::inspect_swarm_rules_status(), "telemetry": telemetry,
-        "routingReminders": { "enabled": crate::runtime::routing_hook::reminders_enabled(), "hookInstalled": hooks_cfg.as_ref().is_some_and(super::bundle::has_routing_hook) },
+        "routingReminders": { "enabled": crate::runtime::routing_hook::reminders_enabled(), "hookInstalled": hooks_cfg.is_some_and(super::bundle::has_routing_hook) },
         "localStorage": opts.check_storage.then(|| hygiene::inspect_local_antigravity_storage(&home, gh_env.as_deref(), app_env.as_deref(), now_ms)),
         "hostHygiene": opts.check_hygiene.then(|| hygiene::inspect_host_context_hygiene(Some(&ws_dir), &home, gh_env.as_deref())),
     }).as_object().cloned().unwrap_or_default();
@@ -629,7 +712,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else if print_t {
         doctor_report::print_doctor_text_report(
             &report,
-            (target_dir, opts.project_dir.as_deref()),
+            (target_dir, &scope),
             lstat.file_type().is_symlink(),
             explicit_rg.as_deref(),
             (&missing, &unexpected),
@@ -637,5 +720,5 @@ pub(crate) fn run_doctor_with_agy_probe(
             tuning.as_deref(),
         );
     }
-    Ok(DoctorOutcome { ok, report })
+    Ok(DoctorOutcome { ok, report, scope })
 }

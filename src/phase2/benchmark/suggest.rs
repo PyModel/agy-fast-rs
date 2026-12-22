@@ -37,13 +37,10 @@ pub fn format_target_flag_for_platform(target: &str, is_windows: bool) -> String
     if trimmed.is_empty() {
         return String::new();
     }
-    if is_windows {
-        let escaped = trimmed.replace('\'', "''");
-        format!(" --target '{escaped}'")
-    } else {
-        let escaped = crate::phase2::installer::escape_posix_double_quoted(trimmed);
-        format!(" --target \"{escaped}\"")
-    }
+    format!(
+        " --target {}",
+        crate::phase2::installer::quote_shell_arg(trimmed, is_windows)
+    )
 }
 
 fn format_target_flag(report: &Value) -> String {

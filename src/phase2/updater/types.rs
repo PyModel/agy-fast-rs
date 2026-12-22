@@ -14,7 +14,6 @@ use super::state::parse_update_channel;
 pub const DEFAULT_REPO_URL: &str = "https://github.com/PyModel/agy-fast-rs.git";
 pub const DEFAULT_GITHUB_SLUG: &str = "PyModel/agy-fast-rs";
 pub const DEFAULT_CHECK_INTERVAL_HOURS: f64 = 4.0;
-pub const LOCK_STALE_MS: u64 = 10 * 60 * 1000;
 pub const EAGER_MCP_TOOLS: &[&str] = &[
     "batch_search",
     "apply_edits",

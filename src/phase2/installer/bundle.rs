@@ -532,7 +532,7 @@ pub fn render_installed_hook_command_for_os(
     if is_windows {
         if raw.contains('"') || raw.contains('%') {
             return Err(format!(
-                "Unsafe quote or '%' character in Windows installed binary path: {raw}"
+                "Unsafe quote or '%' character in Windows installed binary path: {raw}. Use a directory without these characters, which cmd.exe does not pass on unchanged."
             ));
         }
         let win = raw.replace('/', "\\");

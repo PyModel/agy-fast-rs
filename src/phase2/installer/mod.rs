@@ -9,6 +9,7 @@ pub mod doctor_report;
 pub mod hygiene;
 pub mod install;
 pub mod mcp_config;
+mod recovery;
 pub mod rules;
 pub mod shims;
 pub mod update_cmd;
@@ -126,6 +127,12 @@ fn dispatch_inner(args: &[String], json_mode: &mut Option<bool>) -> Result<u8, S
     let cmd = opts.command.as_str();
     *json_mode = Some(opts.json && matches!(cmd, "doctor" | "status" | "config"));
     validate_command_options(&opts)?;
+    if matches!(cmd, "install" | "update" | "config" | "uninstall")
+        && !opts.is_project
+        && !opts.is_custom_target
+    {
+        recovery::require_home()?;
+    }
     match cmd {
         "install" => install::run_install(&opts).map(|()| 0),
         "update" => update_cmd::run_update(&opts).map(|()| 0),
@@ -144,12 +151,14 @@ fn dispatch_inner(args: &[String], json_mode: &mut Option<bool>) -> Result<u8, S
                 check_storage: true,
                 check_hygiene: true,
                 project_dir: opts.is_project.then(|| ws.clone()),
+                is_custom_target: opts.is_custom_target,
                 workspace_dir: ws,
                 bin_shim_dir: opts.bin_shim_dir.clone(),
                 check_bin_shims: true,
                 skip_bin_shims: opts.is_project && opts.bin_shim_dir.is_empty(),
                 json: opts.json,
                 tune: opts.tune,
+                require_enabled: !opts.is_project && !opts.is_custom_target,
                 ..doctor::DoctorOptions::default()
             };
             Ok(u8::from(
@@ -398,6 +407,23 @@ pub fn escape_posix_double_quoted(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `text` as one argument of a command that a person copies into `PowerShell` or a POSIX shell.
+pub(crate) fn quote_shell_arg(text: &str, is_windows: bool) -> String {
+    if !is_windows {
+        return format!("\"{}\"", escape_posix_double_quoted(text));
+    }
+    // PowerShell ends a single-quoted string at a typographic quote too, and doubling escapes each.
+    let mut quoted = String::from("'");
+    for ch in text.chars() {
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(ch);
+        }
+        quoted.push(ch);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 pub(crate) fn native_binary_path(plugin_dir: &Path) -> PathBuf {

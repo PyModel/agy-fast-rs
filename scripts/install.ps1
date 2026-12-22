@@ -23,6 +23,10 @@ function Verify-Sha256([string]$FilePath, [string]$ChecksumPath) {
     if ($actual -ne $expected) { throw "SHA-256 mismatch for $FilePath (expected $expected, got $actual)" }
     Write-Info ("Verified SHA-256 checksum: " + $actual.Substring(0, 16) + "...")
 }
+function Expand-Release([string]$ZipPath, [string]$Destination) {
+    try { Expand-Archive -LiteralPath $ZipPath -DestinationPath $Destination -Force | Out-Null }
+    catch { throw "Cannot unpack the archive ${ZipPath}: $($_.Exception.Message) Download it again." }
+}
 function Download-ReleaseFile([string]$Uri, [string]$OutFile) {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue }
@@ -33,7 +37,7 @@ function Download-ReleaseFile([string]$Uri, [string]$OutFile) {
             if ($code -eq 404) { return 404 }
             if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
             if ($code -gt 0) { return $code }
-            throw "Failed to download ${Uri}: $($_.Exception.Message)"
+            throw "Cannot reach ${Uri}: $($_.Exception.Message) Check the network and proxy settings, or install offline with -Archive <zip> -Checksum <sha256 file>."
         }
     }
     return 0
@@ -76,9 +80,15 @@ foreach ($sw in @(@("--no-enable",$NoEnable),@("--no-acp",$NoAcp),@("--dry-run",
 if ($Uninstall) {
     $liveBin = Join-Path $geminiHome "config\plugins\agy-fast\bin\agy-fast-mcp.exe"
     $cmd = Get-Command agy-fast-mcp.exe -ErrorAction SilentlyContinue
-    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } else { "" }
-    if (-not $exe) { throw "agy-fast-mcp.exe not found; remove $geminiHome\config\plugins\agy-fast manually if present." }
+    $pluginDir = if ($Project) { Join-Path $Project ".agents\plugins\agy-fast" } elseif ($Target) { $Target } else { Join-Path $geminiHome "config\plugins\agy-fast" }
+    $targetBin = if ($Target) { Join-Path $Target "bin\agy-fast-mcp.exe" } else { "" }
+    $exe = if ($Bin -and (Test-Path -LiteralPath $Bin)) { $Bin } elseif (Test-Path -LiteralPath $liveBin) { $liveBin } elseif ($cmd) { $cmd.Source } elseif ($targetBin -and (Test-Path -LiteralPath $targetBin)) { $targetBin } else { "" }
+    if (-not $exe -and -not (Test-Path -LiteralPath $pluginDir)) { Write-Info "Nothing to remove (agy-fast is not installed in $pluginDir)."; exit 0 }
+    if (-not $exe -and $Project) { throw "No agy-fast-mcp.exe outside the project, and the one in $pluginDir is not started, because a project can bring its own. Pass a program that you trust with -Bin, or delete $pluginDir." }
+    if (-not $exe) { throw "agy-fast-mcp.exe not found; run the installer again and then -Uninstall, or remove $pluginDir manually." }
     & $exe uninstall --bin-shim @forwardArgs; $exitCode = $LASTEXITCODE
+    # Windows cannot delete a program that runs, so the uninstall moved it to the temporary directory.
+    if (-not $DryRun) { Get-ChildItem -LiteralPath ([System.IO.Path]::GetTempPath()) -Filter "agy-fast-removed-*.exe" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ($exitCode -eq 0 -and -not $DryRun -and (Test-Path -LiteralPath $pathMarkerFile -PathType Leaf)) {
         $trackedDir = (Get-Content -LiteralPath $pathMarkerFile -Raw).Trim()
         if ($trackedDir -and $trackedDir.TrimEnd('\').Equals((Resolve-ShimDir $BinShimDir).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -106,7 +116,7 @@ try {
         if (-not $Checksum) { throw "-Archive requires -Checksum for fail-closed SHA-256 verification." }
         Verify-Sha256 $Archive $Checksum
         $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-fast-install-" + [System.Guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Path $workDir -Force | Out-Null; Expand-Archive -LiteralPath $Archive -DestinationPath $workDir -Force
+        New-Item -ItemType Directory -Path $workDir -Force | Out-Null; Expand-Release $Archive $workDir
         $found = Get-ChildItem -Path $workDir -Filter "agy-fast-mcp.exe" -Recurse -File | Select-Object -First 1
         if (-not $found) { throw "Archive did not contain agy-fast-mcp.exe" }
         $resolvedBin = $found.FullName; $useEmbeddedBundle = $true
@@ -141,7 +151,7 @@ try {
         }
         $checksumCode = Download-ReleaseFile $checksumUrl $checksumPath
         if ($checksumCode -lt 200 -or $checksumCode -ge 300) { throw "Failed to download SHA-256 checksum $checksumUrl (HTTP $checksumCode)" }
-        Verify-Sha256 $archivePath $checksumPath; Expand-Archive -LiteralPath $archivePath -DestinationPath $workDir -Force
+        Verify-Sha256 $archivePath $checksumPath; Expand-Release $archivePath $workDir
         $found = Get-ChildItem -Path $workDir -Filter "agy-fast-mcp.exe" -Recurse -File | Select-Object -First 1
         if (-not $found) { throw "Downloaded archive did not contain agy-fast-mcp.exe" }
         $resolvedBin = $found.FullName; $useEmbeddedBundle = $true
