@@ -618,6 +618,48 @@ fn the_printed_path_repair_keeps_the_target_and_the_directory() -> TestResult {
     Ok(())
 }
 
+/// Antigravity 1.6.1 starts a session without the tools in both states.
+#[test]
+fn a_disabled_server_is_not_healthy_and_a_disabled_tool_is_named() -> TestResult {
+    let install = Install::new()?;
+    let target = install.tmp.path().join("work").join("agy-fast");
+    let target_arg = target.to_string_lossy();
+    let out = install.run(&["install", "--target", &target_arg])?;
+    assert!(out.status.success(), "{}", text(&out));
+    for (plugin, scope) in [
+        (install.plugin(), vec![]),
+        (target.clone(), vec!["--target", &*target_arg]),
+    ] {
+        let set = |key: &str, value: Value| -> TestResult {
+            let path = plugin.join("mcp_config.json");
+            let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            config["mcpServers"]["fast"][key] = value;
+            Ok(fs::write(&path, config.to_string())?)
+        };
+        let doctor = || -> Result<Value, Box<dyn std::error::Error>> {
+            let args = [&["doctor", "--json"], scope.as_slice()].concat();
+            Ok(serde_json::from_slice(&install.run(&args)?.stdout)?)
+        };
+        set("disabledTools", serde_json::json!(["apply_edits"]))?;
+        let report = doctor()?;
+        assert_eq!(report["ok"], true, "{report}");
+        let warnings = report["warnings"].to_string();
+        assert!(warnings.contains("disables apply_edits"), "{warnings}");
+
+        set("disabled", Value::Bool(true))?;
+        let report = doctor()?;
+        assert_eq!(report["ok"], false, "{report}");
+        let error = report["error"].as_str().unwrap_or_default();
+        assert!(error.contains("server disabled"), "{error}");
+        let out = install.run(&[&["install", "--force"], scope.as_slice()].concat())?;
+        assert!(out.status.success(), "{}", text(&out));
+        let report = doctor()?;
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["warnings"], serde_json::json!([]));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod with_agy {
     use super::*;

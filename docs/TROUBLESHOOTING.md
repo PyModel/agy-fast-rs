@@ -104,10 +104,10 @@ agy-fast uninstall
 
 ## 14. `doctor` Reports a Damaged, Unreachable or Disabled Plugin
 
-- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that Antigravity has the plugin disabled.
+- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that the plugin or its server is disabled.
 - **Cause:** Antigravity cannot load the plugin in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`.
-- **Fix:** Run the command in the message: `agy-fast install --force` restores the files, also when `plugin.json` is lost or damaged, and `agy plugin enable agy-fast` enables the plugin. If `plugin.json` names another plugin, `install` does not replace the directory. Move the directory away first, as the message says. Then start a new session.
-- **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
+- **Fix:** Run the command in the message: `agy-fast install --force` restores the files, also when `plugin.json` is lost or damaged, and enables a server that has `"disabled": true` in `mcp_config.json`. `agy plugin enable agy-fast` enables the plugin. If `plugin.json` names another plugin, `install` does not replace the directory. Move the directory away first, as the message says. Then start a new session.
+- **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, single tools in `disabledTools`, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
 
 ## 15. macOS Says That `agy-fast-mcp` Was "Not Opened"
 

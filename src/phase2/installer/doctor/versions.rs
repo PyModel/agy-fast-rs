@@ -12,7 +12,7 @@ use super::super::super::updater::compare_semver;
 use super::super::{
     INSTALLER_VERSION, agy_cli, agy_cli::IsolatedProfile, is_executable_file, mcp_config,
 };
-use super::host_files::{HostFiles, mcp_command, repair_command};
+use super::host_files::{HostFiles, is_server_disabled, mcp_command, repair_command};
 use super::trust::{is_safe_mcp_server_args, is_trusted_native_mcp_executable_with_allow};
 use crate::utils::exec_utils::find_binary_in_path_sync;
 
@@ -82,6 +82,9 @@ fn trusted_profile_command(plugin_dir: &Path) -> Result<(PathBuf, Vec<String>), 
     files.manifest?;
     files.hooks?;
     let cfg = files.mcp?;
+    if is_server_disabled(&cfg) {
+        return Err("the server is disabled in mcp_config.json".to_owned());
+    }
     let command = match mcp_command(&cfg) {
         None => return Err("mcp_config.json has no server command".to_owned()),
         Some(c)
