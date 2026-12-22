@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -147,6 +149,291 @@ class RetryStarvedRunsTests(unittest.TestCase):
             current_head_sha="def456",
         )
         self.assertFalse(decision_old["rerun"])
+
+        # Deleted branch or tag blocks rerun
+        decision_missing = retry.decide_starved_rerun(
+            run=run,
+            jobs=jobs,
+            annotations=annotations,
+            max_attempts=3,
+            current_head_sha=None,
+            ref_exists=False,
+        )
+        self.assertFalse(decision_missing["rerun"])
+        self.assertIn("no longer exists", decision_missing["reason"])
+
+    def test_current_head_resolves_tag_push_branch_push_and_deleted_ref(self) -> None:
+        tag_run = {
+            "event": "push",
+            "head_branch": "v1.2.3",
+            "head_sha": "abc1234",
+            "head_repository": {"full_name": "PyModel/agy-fast-rs"},
+            "pull_requests": [],
+        }
+
+        def fake_tag_api(_base: str, _token: str, method: str, path: str, _payload=None):
+            self.assertEqual(method, "GET")
+            if path == "/repos/PyModel/agy-fast-rs/commits/refs/heads/v1.2.3":
+                raise rgh.GitHubApiError(422, '{"message":"No commit found for SHA: refs/heads/v1.2.3"}')
+            if path == "/repos/PyModel/agy-fast-rs/commits/refs/tags/v1.2.3":
+                return {"sha": "abc1234"}
+            raise rgh.GitHubApiError(404, f"unexpected path: {path}")
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_tag_api):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", tag_run, "https://api.github.com", "tok"),
+                ("abc1234", True),
+            )
+
+        # Matching branch resolves in a single lookup without checking tags
+        branch_run = {**tag_run, "head_branch": "fix/slash-branch", "head_sha": "abc123"}
+        seen_paths: list[str] = []
+
+        def fake_branch_api(_base: str, _token: str, _method: str, path: str, _payload=None):
+            seen_paths.append(path)
+            if path == "/repos/PyModel/agy-fast-rs/commits/refs/heads/fix/slash-branch":
+                return {"sha": "abc123"}
+            raise AssertionError(f"unexpected path: {path}")
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_branch_api):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", branch_run, "https://api.github.com", "tok"),
+                ("abc123", True),
+            )
+        self.assertEqual(seen_paths, ["/repos/PyModel/agy-fast-rs/commits/refs/heads/fix/slash-branch"])
+
+        # Same-named branch (moved) and tag (matching run SHA) resolves to the tag SHA
+        def fake_collision_api(_base: str, _token: str, _method: str, path: str, _payload=None):
+            if path == "/repos/PyModel/agy-fast-rs/commits/refs/heads/v1.2.3":
+                return {"sha": "newer999"}
+            if path == "/repos/PyModel/agy-fast-rs/commits/refs/tags/v1.2.3":
+                return {"sha": "abc1234"}
+            raise AssertionError(f"unexpected path: {path}")
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_collision_api):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", tag_run, "https://api.github.com", "tok"),
+                ("abc1234", True),
+            )
+
+        # Deleted branch and tag returns (None, False) instead of crashing or rerunning
+        def fake_deleted_api(_base: str, _token: str, _method: str, _path: str, _payload=None):
+            raise rgh.GitHubApiError(422, '{"message":"No commit found"}')
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_deleted_api):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", tag_run, "https://api.github.com", "tok"),
+                (None, False),
+            )
+
+        # Invalid ref path traversal segments are rejected without issuing API requests
+        bad_run = {**tag_run, "head_branch": "../main"}
+        with mock.patch.object(retry, "github_request") as mock_req:
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", bad_run, "https://api.github.com", "tok"),
+                (None, False),
+            )
+            mock_req.assert_not_called()
+
+        # Non-404/422 API errors propagate instead of being treated as a missing ref
+        def fake_server_error(_base: str, _token: str, _method: str, _path: str, _payload=None):
+            raise rgh.GitHubApiError(500, "Internal Server Error")
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_server_error):
+            with self.assertRaises(rgh.GitHubApiError):
+                retry._current_head("PyModel/agy-fast-rs", tag_run, "https://api.github.com", "tok")
+
+        # Fully-qualified ref in head_branch resolves directly
+        qualified_run = {**tag_run, "head_branch": "refs/tags/v1.2.3"}
+        with mock.patch.object(retry, "github_request", side_effect=fake_tag_api):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", qualified_run, "https://api.github.com", "tok"),
+                ("abc1234", True),
+            )
+
+        # Missing PR returns (None, False) instead of crashing
+        pr_run = {**tag_run, "event": "pull_request", "pull_requests": [{"number": 999}]}
+
+        def fake_missing_pr(_base: str, _token: str, _method: str, _path: str, _payload=None):
+            raise rgh.GitHubApiError(404, '{"message":"Not Found"}')
+
+        with mock.patch.object(retry, "github_request", side_effect=fake_missing_pr):
+            self.assertEqual(
+                retry._current_head("PyModel/agy-fast-rs", pr_run, "https://api.github.com", "tok"),
+                (None, False),
+            )
+
+    def test_main_reruns_starved_tag_release_run(self) -> None:
+        event = {
+            "workflow_run": {
+                "id": 987654321,
+                "event": "push",
+                "head_branch": "v1.2.3",
+                "head_sha": "abc1234",
+                "head_repository": {"full_name": "PyModel/agy-fast-rs"},
+                "pull_requests": [],
+                "conclusion": "failure",
+                "run_attempt": 1,
+            }
+        }
+        posts: list[str] = []
+
+        def fake_api(_base: str, _token: str, method: str, path: str, payload=None):
+            if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/actions/runs/987654321/attempts/1/jobs"):
+                return {
+                    "total_count": 4,
+                    "jobs": [
+                        {"id": 1, "name": "plan", "status": "completed", "conclusion": "success"},
+                        {"id": 2, "name": "build-local-artifacts (aarch64-apple-darwin)", "status": "completed", "conclusion": "cancelled"},
+                        {"id": 3, "name": "build-global-artifacts", "status": "completed", "conclusion": "skipped"},
+                        {"id": 4, "name": "host", "status": "completed", "conclusion": "skipped"},
+                    ],
+                }
+            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/check-runs/2/annotations":
+                return [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/commits/refs/heads/v1.2.3":
+                raise rgh.GitHubApiError(422, '{"message":"No commit found"}')
+            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/commits/refs/tags/v1.2.3":
+                return {"sha": "abc1234"}
+            if method == "POST":
+                posts.append(path)
+                self.assertEqual(payload, {})
+                return None
+            raise rgh.GitHubApiError(404, f"unexpected {method} {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            event_path = Path(tmp) / "event.json"
+            event_path.write_text(json.dumps(event), encoding="utf-8")
+            env = {
+                "GITHUB_REPOSITORY": "PyModel/agy-fast-rs",
+                "GITHUB_TOKEN": "test-token",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "MAX_ATTEMPTS": "3",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.object(retry, "github_request", side_effect=fake_api):
+                    self.assertEqual(retry.main(), 0)
+        self.assertEqual(posts, ["/repos/PyModel/agy-fast-rs/actions/runs/987654321/rerun-failed-jobs"])
+
+        # Deleted tag exits cleanly without requesting a rerun
+        deleted_posts: list[str] = []
+
+        def fake_deleted_tag_api(_base: str, _token: str, method: str, path: str, payload=None):
+            if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/actions/runs/987654321/attempts/1/jobs"):
+                return {
+                    "total_count": 1,
+                    "jobs": [
+                        {"id": 2, "name": "build-local-artifacts (aarch64-apple-darwin)", "status": "completed", "conclusion": "cancelled"},
+                    ],
+                }
+            if method == "GET" and path == "/repos/PyModel/agy-fast-rs/check-runs/2/annotations":
+                return [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+            if method == "GET" and path.startswith("/repos/PyModel/agy-fast-rs/commits/refs/"):
+                raise rgh.GitHubApiError(422, '{"message":"No commit found"}')
+            if method == "POST":
+                deleted_posts.append(path)
+                return None
+            raise rgh.GitHubApiError(404, f"unexpected {method} {path}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            event_path = Path(tmp) / "event.json"
+            event_path.write_text(json.dumps(event), encoding="utf-8")
+            env = {
+                "GITHUB_REPOSITORY": "PyModel/agy-fast-rs",
+                "GITHUB_TOKEN": "test-token",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "MAX_ATTEMPTS": "3",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch.object(retry, "github_request", side_effect=fake_deleted_tag_api):
+                    self.assertEqual(retry.main(), 0)
+        self.assertEqual(deleted_posts, [])
+
+
+class RetryMainTests(unittest.TestCase):
+    STARVED = ["The job was not acquired by Runner of type hosted even after multiple attempts"]
+    REPORT = "Install Matrix Report"
+
+    def reruns(self, *, head: dict | None = None, pulls: list | None = None, jobs: dict | None = None, **run) -> bool:
+        """Runs main() for a failed run of commit `abc`. `head` holds the refs that GitHub knows."""
+        repo = "PyModel/agy-fast-rs"
+        run = {
+            "id": 7, "event": "push", "head_branch": "main", "head_sha": "abc", "conclusion": "failure",
+            "run_attempt": 1, "pull_requests": [], "head_repository": {"full_name": repo}, **run,
+        }  # fmt: skip
+        listed = [
+            {"id": i, "name": name, "status": "completed", "conclusion": conclusion}
+            for i, (name, conclusion) in enumerate((jobs or {"Test (macOS)": "cancelled"}).items())
+        ]
+        posts = []
+
+        def api(_base, _token, method, path, _payload=None):
+            path = path.removeprefix(f"/repos/{repo}/")
+            if method == "POST":
+                posts.append(path)
+                return None
+            if path.startswith("actions/runs/7/attempts/"):
+                return {"total_count": len(listed), "jobs": listed}
+            if path.endswith("/annotations"):
+                return [{"message": message} for message in self.STARVED]
+            if path == "commits/abc/pulls":
+                return pulls or []
+            ref = path.removeprefix("commits/")
+            if ref in (head or {}):
+                return {"sha": head[ref]}
+            raise rgh.GitHubApiError(422, "No commit found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            event = Path(tmp) / "event.json"
+            event.write_text(json.dumps({"workflow_run": run}), encoding="utf-8")
+            env = {
+                "GITHUB_REPOSITORY": repo, "GITHUB_TOKEN": "t", "GITHUB_EVENT_PATH": str(event),
+                "MAX_ATTEMPTS": "3", "AGGREGATE_JOBS": self.REPORT,
+            }  # fmt: skip
+            with mock.patch.dict(os.environ, env), mock.patch.object(retry, "github_request", side_effect=api):
+                self.assertEqual(retry.main(), 0)
+        self.assertIn(posts, ([], ["actions/runs/7/rerun-failed-jobs"]))
+        return bool(posts)
+
+    def test_a_run_of_the_current_commit_is_rerun(self):
+        self.assertTrue(self.reruns(head={"refs/heads/main": "abc"}))
+        self.assertTrue(self.reruns(head={"refs/tags/v1.2.3": "abc"}, head_branch="v1.2.3"))
+
+    def test_a_superseded_run_is_not_rerun(self):
+        self.assertFalse(self.reruns(head={"refs/heads/main": "new"}))
+        self.assertFalse(self.reruns(head={"refs/tags/v1.2.3": "new"}, head_branch="v1.2.3"))
+
+    def test_a_pull_request_is_rerun_only_while_it_is_open(self):
+        pull = {"state": "open", "head": {"sha": "abc"}}
+        self.assertTrue(self.reruns(event="pull_request", pulls=[pull]))
+        self.assertFalse(self.reruns(event="pull_request", pulls=[{**pull, "state": "closed"}]))
+        self.assertFalse(self.reruns(event="pull_request", pulls=[{**pull, "head": {"sha": "new"}}]))
+        self.assertFalse(self.reruns(event="pull_request", pulls=[]))
+
+    def test_the_third_attempt_is_the_last(self):
+        self.assertTrue(self.reruns(head={"refs/heads/main": "abc"}, run_attempt=2))
+        self.assertFalse(self.reruns(head={"refs/heads/main": "abc"}, run_attempt=3))
+
+    def test_the_report_of_the_install_matrix_does_not_block_a_rerun(self):
+        head, target = {"refs/heads/main": "abc"}, "Install (aarch64-apple-darwin)"
+        self.assertTrue(self.reruns(head=head, jobs={target: "cancelled", self.REPORT: "failure"}))
+        self.assertTrue(self.reruns(head=head, jobs={target: "success", self.REPORT: "cancelled"}))
+        self.assertFalse(self.reruns(head=head, jobs={target: "failure", self.REPORT: "failure"}))
+        self.assertFalse(self.reruns(head=head, jobs={target: "success", self.REPORT: "failure"}))
+
+
+class RetryWorkflowTests(unittest.TestCase):
+    def test_the_names_in_the_retry_workflow_exist(self):
+        """GitHub starts nothing, and reports nothing, for a workflow name that does not exist."""
+        workflows = release_config.ROOT / ".github/workflows"
+        texts = [path.read_text(encoding="utf-8") for path in workflows.glob("*.yml")]
+        retry = (workflows / "ci-retry.yml").read_text(encoding="utf-8")
+        watched = retry.split("workflows: [", 1)[1].split("]", 1)[0].split(", ")
+        self.assertIn("Install Matrix", watched)
+        for name in watched:
+            self.assertTrue(any(f"\nname: {name}\n" in f"\n{text}" for text in texts), name)
+        report = retry.split("AGGREGATE_JOBS: ", 1)[1].splitlines()[0]
+        self.assertTrue(any(f"    name: {report}\n" in text for text in texts), report)
 
 
 class ReleaseConfigTests(unittest.TestCase):
