@@ -792,9 +792,14 @@ fn s18_error_hydrate_blocks_dotfile_keys_and_caps_probes() -> TestResult {
     let tmp = tempfile::tempdir()?;
     fs::write(tmp.path().join(".pem"), "PRIVATE_KEY_LEAK_LINE\n")?;
     fs::write(tmp.path().join(".key"), "SECRET_KEY_LEAK_LINE\n")?;
-    let log = "Error at .pem:1:1\nError at .key:1:1\n";
+    fs::write(tmp.path().join("control.rs"), "CONTROL_LINE\n")?;
+    let log = ".pem:1:1: error: x\n.key:1:1: error: x\ncontrol.rs:1:1: error: x\n";
     let hydrated = hydrate_error_context(log, tmp.path(), 4000, None, None, None);
     let text = hydrated.unwrap_or_default();
+    assert!(
+        text.contains("CONTROL_LINE"),
+        "this log form is read: {text}"
+    );
     assert!(
         !text.contains("PRIVATE_KEY_LEAK_LINE"),
         "leaked .pem: {text}"
@@ -810,13 +815,16 @@ fn s18_error_hydrate_blocks_dotfile_keys_and_caps_probes() -> TestResult {
         use std::fmt::Write as _;
         let fname = format!("f{i:02}.rs");
         fs::write(tmp.path().join(&fname), "fn ok() {}\n")?;
-        let _ = writeln!(probe_log, "Error at {fname}:999999:1");
+        let _ = writeln!(probe_log, "{fname}:999999:1: error: x");
     }
     fs::write(
         tmp.path().join("target.rs"),
         "SHOULD_NOT_BE_HYDRATED_MARKER\n",
     )?;
-    probe_log.push_str("Error at target.rs:1:1\n");
+    let target = "target.rs:1:1: error: x\n";
+    let alone = hydrate_error_context(target, tmp.path(), 8000, None, None, None);
+    assert!(alone.is_some_and(|s| s.contains("SHOULD_NOT_BE_HYDRATED_MARKER")));
+    probe_log.push_str(target);
     let capped_hydrate = hydrate_error_context(&probe_log, tmp.path(), 8000, None, None, None);
     assert!(
         capped_hydrate
