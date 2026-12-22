@@ -1,5 +1,7 @@
 # Architecture & Security
 
+English | [简体中文](zh-CN/ARCHITECTURE.md)
+
 `agy-fast-rs` is designed as a single, zero-dependency pure-Rust binary (`agy-fast-mcp`) that serves simultaneously as an MCP stdio server, a subagent/script CLI runner, a `SessionStart` hook, an offline transcript analyzer, a release updater, and a self-contained Antigravity plugin installer.
 
 ## System Architecture

@@ -1,5 +1,7 @@
 # Evaluations & Benchmarks
 
+English | [简体中文](zh-CN/EVALS.md)
+
 `agy-fast-rs` uses a **4-pillar evaluation suite** designed around modern MCP server and coding-agent evaluation practices (grounded in Anthropic's *"Writing effective tools for agents"* and *"Demystifying evals for AI agents"*, plus MCP transport and schema-footprint benchmarking methodology).
 
 ## Design Principles
@@ -119,3 +121,7 @@ python3 scripts/generate_benchmark_charts.py
 Omit `--ink` to regenerate only the standalone `agy-fast-rs` release benchmarks. After a change of `rules/AGENTS.md`, run `./evals/measure_docs_benchmarks.sh --budgets-only`: it refreshes the sizes and token budgets, which do not depend on the load of the machine.
 
 release-please writes the version into `site/index.html`, so each release also deploys the page. The page renders `CHANGELOG.md`, which `docs.yml` copies next to it. For a local preview: `cp CHANGELOG.md site/ && python3 -m http.server --directory site`.
+
+### Chinese translation
+
+The language button on the page switches between English and Simplified Chinese, and `?lang=zh-CN` opens the Chinese page directly. The Chinese text is in `site/i18n/zh-CN.json`, with the English text as the key. The Chinese documents are `README.zh-CN.md` and `docs/zh-CN/`. When you change English text on the page, or a heading, table or command in a document, change the Chinese version too: `python3 -m unittest discover -s scripts -p 'test_docs_translation.py'` names what is missing, and `./scripts/check.sh` runs it. The test compares the structure of the documents, not their meaning. It cannot find changed wording in a paragraph, heading or table cell, so compare those yourself.

@@ -18,13 +18,17 @@
     <meta name="twitter:title" content="AGY FAST for Antigravity CLI" />
     <meta name="twitter:description" content="Built in Rust. Move faster. Use fewer tokens." />
     <meta name="twitter:image" content="https://pymodel.github.io/agy-fast-rs/assets/banners/agy-opengraph-dark.png" />
+    <link rel="alternate" hreflang="en" href="https://pymodel.github.io/agy-fast-rs/?lang=en" />
+    <link rel="alternate" hreflang="zh-CN" href="https://pymodel.github.io/agy-fast-rs/?lang=zh-CN" />
+    <link rel="alternate" hreflang="x-default" href="https://pymodel.github.io/agy-fast-rs/" />
     <link rel="icon" type="image/svg+xml" href="assets/icons/favicon.svg" />
     <link rel="alternate icon" href="assets/icons/favicon.ico" />
     <link rel="apple-touch-icon" sizes="180x180" href="assets/icons/apple-touch-icon.png" />
     <link rel="stylesheet" href="styles.css" />
+    <script src="lang.js"></script>
   </head>
   <body>
-    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <a data-i18n class="skip-link" href="#main-content">Skip to main content</a>
 
     <header class="topbar">
       <div class="topbar-inner">
@@ -40,12 +44,12 @@
           <span class="brand-version">v0.9.1</span> <!-- x-release-please-version -->
         </a>
         <nav class="topbar-nav" aria-label="Primary">
-          <a href="#speed-model">Speedup</a>
-          <a href="#vs-typescript">vs TypeScript</a>
-          <a href="#benchmarks">Benchmarks</a>
-          <a href="#how-to-run" class="keep-mobile">How to run</a>
-          <a href="#mcp-tools">Tools</a>
-          <a href="#changelog" class="keep-tablet">Changelog</a>
+          <a data-i18n href="#speed-model">Speedup</a>
+          <a data-i18n href="#vs-typescript">vs TypeScript</a>
+          <a data-i18n href="#benchmarks">Benchmarks</a>
+          <a data-i18n href="#how-to-run" class="keep-mobile">How to run</a>
+          <a data-i18n href="#mcp-tools">Tools</a>
+          <a data-i18n href="#changelog" class="keep-tablet">Changelog</a>
           <a
             href="https://github.com/PyModel/agy-fast-rs"
             target="_blank"
@@ -65,6 +69,15 @@
               <span id="github-stars-count"></span>
             </span>
           </a>
+          <a
+            class="lang-btn keep-mobile"
+            id="lang-toggle"
+            href="?lang=zh-CN"
+            hreflang="zh-CN"
+            lang="zh-CN"
+            title="切换到简体中文"
+            >中文</a
+          >
           <button
             type="button"
             class="theme-btn"
@@ -89,30 +102,30 @@
     <div class="layout">
       <aside class="sidebar" aria-label="On this page">
         <div class="toc-group">
-          <p class="toc-heading">Performance</p>
+          <p data-i18n class="toc-heading">Performance</p>
           <ul class="toc-list">
-            <li><a href="#overview">Overview &amp; install</a></li>
-            <li><a href="#speed-model">How fast will agy be?</a></li>
-            <li><a href="#vs-typescript">Rust vs TypeScript</a></li>
-            <li><a href="#benchmarks">Release benchmarks</a></li>
-            <li><a href="#budgets">Token &amp; rule budgets</a></li>
+            <li><a data-i18n href="#overview">Overview &amp; install</a></li>
+            <li><a data-i18n href="#speed-model">How fast will agy be?</a></li>
+            <li><a data-i18n href="#vs-typescript">Rust vs TypeScript</a></li>
+            <li><a data-i18n href="#benchmarks">Release benchmarks</a></li>
+            <li><a data-i18n href="#budgets">Token &amp; rule budgets</a></li>
           </ul>
         </div>
         <div class="toc-group">
-          <p class="toc-heading">How to run</p>
+          <p data-i18n class="toc-heading">How to run</p>
           <ul class="toc-list">
-            <li><a href="#how-to-run">Verify, doctor &amp; update</a></li>
-            <li><a href="#dashboard">Live token dashboard</a></li>
-            <li><a href="#mcp-tools">Five MCP tools</a></li>
-            <li><a href="#cli-swarms">CLI &amp; swarm workers</a></li>
-            <li><a href="#configuration">Profiles &amp; env vars</a></li>
-            <li><a href="#reproduce">Reproduce locally</a></li>
+            <li><a data-i18n href="#how-to-run">Verify, doctor &amp; update</a></li>
+            <li><a data-i18n href="#dashboard">Live token dashboard</a></li>
+            <li><a data-i18n href="#mcp-tools">Five MCP tools</a></li>
+            <li><a data-i18n href="#cli-swarms">CLI &amp; swarm workers</a></li>
+            <li><a data-i18n href="#configuration">Profiles &amp; env vars</a></li>
+            <li><a data-i18n href="#reproduce">Reproduce locally</a></li>
           </ul>
         </div>
         <div class="toc-group">
-          <p class="toc-heading">Releases</p>
+          <p data-i18n class="toc-heading">Releases</p>
           <ul class="toc-list">
-            <li><a href="#changelog">Changelog</a></li>
+            <li><a data-i18n href="#changelog">Changelog</a></li>
           </ul>
         </div>
       </aside>
@@ -123,18 +136,18 @@
             <img class="banner-dark" src="assets/banners/agy-github-banner-dark.png" alt="AGY FAST — Built in Rust. Move faster. Use fewer tokens." width="1600" height="480" />
             <img class="banner-light" src="assets/banners/agy-github-banner-light.png" alt="AGY FAST — Built in Rust. Move faster. Use fewer tokens." width="1600" height="480" />
           </div>
-          <h1>Pure-Rust MCP server and CLI accelerator for Google Antigravity</h1>
-          <p class="hero-lead">
+          <h1 data-i18n>Pure-Rust MCP server and CLI accelerator for Google Antigravity</h1>
+          <p data-i18n class="hero-lead">
             <strong>Built in Rust. Move faster. Use fewer tokens.</strong> Collapse multiple searches, outlines, file reads, multi-file edits, and build checks into one bounded MCP call across Antigravity App, IDE, and <code>agy</code> CLI (Gemini 4 Neon &amp; Carbon) with zero Node.js, zero OpenSSL, and zero unsafe Rust.
           </p>
 
           <div class="install-box" data-tab-group="install">
             <div class="tab-bar" role="tablist" aria-label="Install method">
-              <button type="button" class="tab-btn" role="tab" aria-selected="true" data-tab="unix">macOS &amp; Linux</button>
+              <button data-i18n type="button" class="tab-btn" role="tab" aria-selected="true" data-tab="unix">macOS &amp; Linux</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="homebrew">Homebrew</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="windows">Windows PowerShell</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="source">From source</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="project">Workspace (--project)</button>
+              <button data-i18n type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="source">From source</button>
+              <button data-i18n type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="project">Workspace (--project)</button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="agy">agy plugin install</button>
             </div>
             <div class="code-wrap">
@@ -157,34 +170,34 @@
           <div class="facts-strip" aria-label="Measured release metrics">
             <div class="fact-cell">
               <div class="fact-value" id="fact-cold">—</div>
-              <div class="fact-label">Cold start (init + list, p50)</div>
+              <div data-i18n class="fact-label">Cold start (init + list, p50)</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="fact-search">—</div>
-              <div class="fact-label">5-query batch_search (p50)</div>
+              <div data-i18n class="fact-label">5-query batch_search (p50)</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="fact-compression">—</div>
-              <div class="fact-label">Skeleton token reduction</div>
+              <div data-i18n class="fact-label">Skeleton token reduction</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="fact-binary">—</div>
-              <div class="fact-label">Release binary size</div>
+              <div data-i18n class="fact-label">Release binary size</div>
             </div>
           </div>
           <div class="env-strip source-note" id="facts-source" aria-label="Source of the release metrics"></div>
         </section>
 
         <section class="doc-section" id="speed-model">
-          <h2>How fast will agy be?</h2>
-          <p class="section-desc">
+          <h2 data-i18n>How fast will agy be?</h2>
+          <p data-i18n class="section-desc">
             In Antigravity, each MCP, edit or shell call costs a model turn and can wait for a review. With <code>agy</code> 1.6.1 we measured about 0.4 s for each shell call with automatic approval and 4.7 s with <code>--mode auto</code> (10 and 11 calls, one session each). One <code>agy-fast</code> call does the work of many calls, so the wait happens once.
           </p>
 
           <div class="workbench-panel">
             <div class="panel-head">
-              <h3 class="panel-title">Interactive Antigravity workflow speedup</h3>
-              <span class="panel-meta">Measured local p50 + modeled cloud review</span>
+              <h3 data-i18n class="panel-title">Interactive Antigravity workflow speedup</h3>
+              <span data-i18n class="panel-meta">Measured local p50 + modeled cloud review</span>
             </div>
 
             <div class="preset-row" id="workflow-presets" role="group" aria-label="Workflow presets"></div>
@@ -192,14 +205,14 @@
             <div class="controls-grid">
               <div class="control-item">
                 <label for="slider-ops">
-                  <span>Serial operations in workflow</span>
-                  <strong id="val-ops">10 calls</strong>
+                  <span data-i18n>Serial operations in workflow</span>
+                  <strong id="val-ops">—</strong>
                 </label>
                 <input id="slider-ops" type="range" min="2" max="20" step="1" value="10" />
               </div>
               <div class="control-item">
                 <label for="slider-overhead">
-                  <span>Per-call Antigravity review + turn latency</span>
+                  <span data-i18n>Per-call Antigravity review + turn latency</span>
                   <strong id="val-overhead">1.2 s</strong>
                 </label>
                 <input id="slider-overhead" type="range" min="800" max="6000" step="100" value="1200" />
@@ -208,15 +221,15 @@
 
             <div class="calc-summary">
               <div class="calc-kpi">
-                <div class="k">Serial baseline</div>
+                <div data-i18n class="k">Serial baseline</div>
                 <div class="v" id="kpi-serial">—</div>
               </div>
               <div class="calc-kpi highlight">
-                <div class="k">With agy-fast-rs</div>
+                <div data-i18n class="k">With agy-fast-rs</div>
                 <div class="v" id="kpi-batched">—</div>
               </div>
               <div class="calc-kpi">
-                <div class="k">Speedup &amp; saved</div>
+                <div data-i18n class="k">Speedup &amp; saved</div>
                 <div class="v" id="kpi-speedup">—</div>
               </div>
             </div>
@@ -224,16 +237,16 @@
             <div class="chart-host" id="chart-speedup" aria-label="Serial baseline versus agy-fast batched turn latency chart"></div>
 
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>Serial baseline (N calls)</span>
-              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>Batched with agy-fast-rs</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span><span data-i18n>Serial baseline (N calls)</span></span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>Batched with agy-fast-rs</span></span>
             </div>
             <p class="code-note" style="margin: 12px -18px -18px; border-radius: 0 0 10px 10px" id="model-methodology"></p>
           </div>
         </section>
 
         <section class="doc-section" id="vs-typescript">
-          <h2>Rust (<code>agy-fast-rs</code>) vs TypeScript (<code>INK-Q/agy-fast</code>)</h2>
-          <p class="section-desc" id="vs-ts-desc">
+          <h2 data-i18n>Rust (<code>agy-fast-rs</code>) vs TypeScript (<code>INK-Q/agy-fast</code>)</h2>
+          <p data-i18n class="section-desc" id="vs-ts-desc">
             Interleaved head-to-head comparison against the upstream TypeScript / Node.js server on the same host, measuring startup, polyglot search, skeleton outlines, peak RAM, and per-turn prompt token overhead.
           </p>
           <div class="env-strip source-note" id="vs-ts-source" aria-label="Version of the comparison"></div>
@@ -241,43 +254,43 @@
           <div class="facts-strip" style="margin-top: 0; margin-bottom: 18px" aria-label="Headline gains over TypeScript agy-fast">
             <div class="fact-cell">
               <div class="fact-value" id="vs-ts-search4">—</div>
-              <div class="fact-label">4-query batch_search speedup</div>
+              <div data-i18n class="fact-label">4-query batch_search speedup</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="vs-ts-outline6">—</div>
-              <div class="fact-label">6-file Rust skeleton speedup</div>
+              <div data-i18n class="fact-label">6-file Rust skeleton speedup</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="vs-ts-ram">—</div>
-              <div class="fact-label" id="vs-ts-ram-label">Lower peak memory (RSS)</div>
+              <div data-i18n class="fact-label" id="vs-ts-ram-label">Lower peak memory (RSS)</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value" id="vs-ts-tokens">—</div>
-              <div class="fact-label">Per-turn tokens saved (compact+min)</div>
+              <div data-i18n class="fact-label">Per-turn tokens saved (compact+min)</div>
             </div>
           </div>
 
           <div class="workbench-panel">
             <div class="panel-head">
-              <h3 class="panel-title">Head-to-head execution latency: TypeScript vs Rust (ms, lower is better)</h3>
-              <span class="panel-meta" id="vs-ts-samples-meta">interleaved p50</span>
+              <h3 data-i18n class="panel-title">Head-to-head execution latency: TypeScript vs Rust (ms, lower is better)</h3>
+              <span data-i18n class="panel-meta" id="vs-ts-samples-meta">interleaved p50</span>
             </div>
             <div class="chart-host" id="chart-vs-ts-latency" aria-label="Head-to-head latency and memory chart comparing TypeScript agy-fast to agy-fast-rs"></div>
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>TypeScript (Node.js)</span>
-              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>agy-fast-rs (Pure Rust)</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span><span data-i18n>TypeScript (Node.js)</span></span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>agy-fast-rs (Pure Rust)</span></span>
             </div>
           </div>
 
           <div class="workbench-panel">
             <div class="panel-head">
-              <h3 class="panel-title">Per-turn prompt token overhead: rules + MCP schema</h3>
-              <span class="panel-meta">Exact bytes &amp; est. tokens (ceil(bytes / 4))</span>
+              <h3 data-i18n class="panel-title">Per-turn prompt token overhead: rules + MCP schema</h3>
+              <span data-i18n class="panel-meta">Exact bytes &amp; est. tokens (ceil(bytes / 4))</span>
             </div>
             <div class="chart-host" id="chart-vs-ts-tokens" aria-label="Per-turn prompt token overhead comparing TypeScript agy-fast to agy-fast-rs profiles"></div>
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>TypeScript v0.4.0 baseline</span>
-              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>agy-fast-rs profile</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span><span data-i18n>TypeScript v0.4.0 baseline</span></span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>agy-fast-rs profile</span></span>
             </div>
           </div>
 
@@ -285,78 +298,78 @@
             <table>
               <thead>
                 <tr>
-                  <th>Workload / Metric</th>
-                  <th>TypeScript (Node.js)</th>
-                  <th>agy-fast-rs (Rust)</th>
-                  <th>Improvement</th>
+                  <th data-i18n>Workload / Metric</th>
+                  <th data-i18n>TypeScript (Node.js)</th>
+                  <th data-i18n>agy-fast-rs (Rust)</th>
+                  <th data-i18n>Improvement</th>
                 </tr>
               </thead>
               <tbody id="vs-ts-table-body"></tbody>
             </table>
           </div>
 
-          <div class="env-strip" id="vs-ts-env-strip" aria-label="TypeScript comparison reference metadata">
+          <div data-i18n class="env-strip" id="vs-ts-env-strip" aria-label="TypeScript comparison reference metadata">
             Loading TypeScript comparison metadata…
           </div>
         </section>
 
         <section class="doc-section" id="benchmarks">
-          <h2>Measured release-binary benchmarks</h2>
-          <p class="section-desc">
+          <h2 data-i18n>Measured release-binary benchmarks</h2>
+          <p data-i18n class="section-desc">
             Every number below is measured directly against the compiled release binary (<code>target/release/agy-fast-mcp</code>) on this repository using <code>./evals/measure_docs_benchmarks.sh</code>.
           </p>
 
           <div class="workbench-panel">
             <div class="panel-head">
-              <h3 class="panel-title">Local execution latency (release binary, ms)</h3>
+              <h3 data-i18n class="panel-title">Local execution latency (release binary, ms)</h3>
               <span class="panel-meta" id="latency-samples-meta">p50 &amp; p95</span>
             </div>
             <div class="chart-host" id="chart-latency" aria-label="Release binary p50 and p95 latency chart"></div>
             <div class="legend">
-              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>p50 median (ms)</span>
-              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>p95 tail (ms)</span>
+              <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>p50 median (ms)</span></span>
+              <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span><span data-i18n>p95 tail (ms)</span></span>
             </div>
           </div>
 
           <div class="chart-grid-2">
             <div class="workbench-panel" style="margin-bottom: 0">
               <div class="panel-head">
-                <h3 class="panel-title">Context &amp; token compression</h3>
-                <span class="panel-meta" id="compression-meta">Real repo Rust files</span>
+                <h3 data-i18n class="panel-title">Context &amp; token compression</h3>
+                <span data-i18n class="panel-meta" id="compression-meta">Real repo Rust files</span>
               </div>
               <div class="chart-host" id="chart-compression" aria-label="Full file reads versus quick_outline and read_slices bytes"></div>
               <div class="legend">
-                <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span>Full file reads (est. tokens)</span>
-                <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>agy-fast output (est. tokens)</span>
+                <span class="legend-item"><span class="swatch" style="background: var(--baseline)"></span><span data-i18n>Full file reads (est. tokens)</span></span>
+                <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>agy-fast output (est. tokens)</span></span>
               </div>
             </div>
 
             <div class="workbench-panel" id="budgets" style="margin-bottom: 0">
               <div class="panel-head">
-                <h3 class="panel-title">Schema &amp; rules token budgets</h3>
-                <span class="panel-meta" id="budgets-meta">vs 24,000 B Antigravity cap</span>
+                <h3 data-i18n class="panel-title">Schema &amp; rules token budgets</h3>
+                <span data-i18n class="panel-meta" id="budgets-meta">vs 24,000 B Antigravity cap</span>
               </div>
               <div class="chart-host" id="chart-budgets" aria-label="MCP schema and rules byte footprints against 24 KB cap"></div>
               <div class="legend">
-                <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span>Measured footprint (bytes)</span>
-                <span class="legend-item"><span class="swatch" style="background: var(--warn)"></span>24,000 B rule truncation cap</span>
+                <span class="legend-item"><span class="swatch" style="background: var(--accent)"></span><span data-i18n>Measured footprint (bytes)</span></span>
+                <span class="legend-item"><span class="swatch" style="background: var(--warn)"></span><span data-i18n>24,000 B rule truncation cap</span></span>
               </div>
             </div>
           </div>
 
-          <div class="env-strip" id="env-strip" aria-label="Benchmark environment metadata">
+          <div data-i18n class="env-strip" id="env-strip" aria-label="Benchmark environment metadata">
             Loading measured environment data…
           </div>
         </section>
 
         <section class="doc-section" id="how-to-run">
-          <h2>How to run and verify</h2>
-          <p class="section-desc">
+          <h2 data-i18n>How to run and verify</h2>
+          <p data-i18n class="section-desc">
             Global installation writes a self-contained bundle to <code>~/.gemini/config/plugins/agy-fast</code> shared across Antigravity App, IDE, and <code>agy</code> CLI.
           </p>
 
-          <h3>1. Verify installation health</h3>
-          <p class="section-desc">
+          <h3 data-i18n>1. Verify installation health</h3>
+          <p data-i18n class="section-desc">
             <code>doctor</code> checks the files that Antigravity loads, not only its own binary. When Antigravity cannot load the plugin, it exits with <code>1</code>, names the cause, and prints the repair command for damaged or disabled files.
           </p>
           <div class="code-panel">
@@ -374,50 +387,50 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
                 </svg>
               </button>
             </div>
-            <div class="code-note">
+            <div data-i18n class="code-note">
               On Windows, run <code>.\scripts\install.ps1 -AddToPath</code> and open a new terminal, or invoke <code>&amp; "$env:USERPROFILE\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe" doctor</code>.
             </div>
           </div>
 
-          <h3>2. Confirm inside Antigravity</h3>
+          <h3 data-i18n>2. Confirm inside Antigravity</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Surface</th>
-                  <th>Verification command or UI path</th>
-                  <th>Expected result</th>
+                  <th data-i18n>Surface</th>
+                  <th data-i18n>Verification command or UI path</th>
+                  <th data-i18n>Expected result</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <td>Antigravity CLI (<code>agy</code>)</td>
-                  <td>Start a new <code>agy</code> session and run <code>/plugin</code>, <code>/mcp</code>, <code>/hooks</code></td>
-                  <td><span class="status-pill">enabled</span> <code>agy-fast_fast</code> connected, <code>agy-fast-snapshot</code> active</td>
+                  <td data-i18n>Antigravity CLI (<code>agy</code>)</td>
+                  <td data-i18n>Start a new <code>agy</code> session and run <code>/plugin</code>, <code>/mcp</code>, <code>/hooks</code></td>
+                  <td data-i18n><span class="status-pill">enabled</span> <code>agy-fast_fast</code> connected, <code>agy-fast-snapshot</code> active</td>
                 </tr>
                 <tr>
-                  <td>Desktop App &amp; IDE</td>
-                  <td>Open <strong>Customizations &gt; Installed</strong></td>
-                  <td><strong>agy-fast</strong> toggled on; concrete binary path avoids macOS <code>launchd</code> PATH issues</td>
+                  <td data-i18n>Desktop App &amp; IDE</td>
+                  <td data-i18n>Open <strong>Customizations &gt; Installed</strong></td>
+                  <td data-i18n><strong>agy-fast</strong> toggled on; concrete binary path avoids macOS <code>launchd</code> PATH issues</td>
                 </tr>
                 <tr>
                   <td>T3 Code / ACP</td>
                   <td><code>agy-fast config --tool-loading lazy</code></td>
-                  <td>Avoids ACP 1.5.25+ eager-loading regressions while keeping all 5 tools available</td>
+                  <td data-i18n>Avoids ACP 1.5.25+ eager-loading regressions while keeping all 5 tools available</td>
                 </tr>
                 <tr>
-                  <td><code>/mcp</code> lists the server, but the model cannot call it</td>
+                  <td data-i18n><code>/mcp</code> lists the server, but the model cannot call it</td>
                   <td><code>agy-fast doctor</code></td>
-                  <td>The line <code>CLI skills</code> warns when too much skill text makes <code>agy</code> drop all MCP tools (<a href="https://github.com/PyModel/agy-fast-rs/blob/main/docs/TROUBLESHOOTING.md">Troubleshooting</a>, section 13)</td>
+                  <td data-i18n>The line <code>CLI skills</code> warns when too much skill text makes <code>agy</code> drop all MCP tools (<a href="https://github.com/PyModel/agy-fast-rs/blob/main/docs/TROUBLESHOOTING.md">Troubleshooting</a>, section 13)</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
-          <h3>3. Keep it current</h3>
+          <h3 data-i18n>3. Keep it current</h3>
           <div class="code-panel">
             <div class="code-wrap">
-              <pre><code id="update-code">agy-fast update --check
+              <pre><code data-i18n id="update-code">agy-fast update --check
 agy-fast update
 
 # Homebrew: call its copy, because an older agy-fast can be first on PATH
@@ -433,15 +446,15 @@ brew update &amp;&amp; brew upgrade agy-fast-rs &amp;&amp;
                 </svg>
               </button>
             </div>
-            <div class="code-note">
+            <div data-i18n class="code-note">
               <code>update</code> verifies the SHA-256 checksum, tests the new binary, and replaces the plugin files. If it cannot replace all of them, it restores the old ones. It keeps your settings and <code>rules/*.local.md</code>. A new session shows a notice when a release is out. <code>agy-fast config --auto-update auto</code> installs it for you.
             </div>
           </div>
         </section>
 
         <section class="doc-section" id="dashboard">
-          <h2>Live token dashboard (<code>/token-dashboard</code>)</h2>
-          <p class="section-desc">
+          <h2 data-i18n>Live token dashboard (<code>/token-dashboard</code>)</h2>
+          <p data-i18n class="section-desc">
             Every installed AGY FAST plugin bundles the <code>/token-dashboard</code> slash command (<code>skills/token-dashboard/SKILL.md</code>) across Antigravity App, IDE, and <code>agy</code> CLI. Type <code>/token-dashboard</code> in chat to open the loopback-only, read-only ledger at <code>http://127.0.0.1:4878/</code>, or invoke it directly from your shell.
           </p>
           <div class="code-panel">
@@ -460,15 +473,15 @@ agy-fast dashboard --json --days 7</code></pre>
                 </svg>
               </button>
             </div>
-            <div class="code-note">
+            <div data-i18n class="code-note">
               Pass arguments in chat too, e.g. <code>/token-dashboard --days 30</code> or <code>/token-dashboard --export report.html</code>. Measured direct savings and modeled turn-elimination savings stay strictly separated with exact zero-drift conservation.
             </div>
           </div>
         </section>
 
         <section class="doc-section" id="mcp-tools">
-          <h2>Five batched MCP tools</h2>
-          <p class="section-desc">
+          <h2 data-i18n>Five batched MCP tools</h2>
+          <p data-i18n class="section-desc">
             Every tool enforces a 9,600 B inline UTF-8 cap (spilling oversized logs to a private cache directory) and keeps writes strictly inside <code>cwd</code>.
           </p>
 
@@ -497,8 +510,8 @@ agy-fast dashboard --json --days 7</code></pre>
         </section>
 
         <section class="doc-section" id="cli-swarms">
-          <h2>CLI runner and swarm workers</h2>
-          <p class="section-desc">
+          <h2 data-i18n>CLI runner and swarm workers</h2>
+          <p data-i18n class="section-desc">
             Subagents and swarm workers without MCP tools can use the same Rust backend through <code>--cli</code>. <code>agy-fast config --swarm-rules on</code> adds the search, outline, slice and check commands to the workspace <code>GEMINI.md</code>, which swarm workers read. It does not change a <code>GEMINI.md</code> that Git tracks.
           </p>
           <div class="code-panel">
@@ -523,78 +536,78 @@ agy-fast swarm-brief</code></pre>
         </section>
 
         <section class="doc-section" id="configuration">
-          <h2>Configuration profiles and environment variables</h2>
+          <h2 data-i18n>Configuration profiles and environment variables</h2>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Option / Variable</th>
-                  <th>Values</th>
-                  <th>Effect</th>
+                  <th data-i18n>Option / Variable</th>
+                  <th data-i18n>Values</th>
+                  <th data-i18n>Effect</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td><code>--tool-loading</code></td>
                   <td><code>eager</code> | <code>lazy</code></td>
-                  <td>Expose schemas eagerly or load on demand via <code>call_mcp_tool</code></td>
+                  <td data-i18n>Expose schemas eagerly or load on demand via <code>call_mcp_tool</code></td>
                 </tr>
                 <tr>
                   <td><code>--profile</code></td>
                   <td><code>full</code> | <code>readonly</code> | <code>minimal</code></td>
-                  <td>Select all 5 tools, 3 read-only tools, or 3 core edit/search/check tools</td>
+                  <td data-i18n>Select all 5 tools, 3 read-only tools, or 3 core edit/search/check tools</td>
                 </tr>
                 <tr>
                   <td><code>--rules-profile</code></td>
                   <td><code>default</code> | <code>compact</code></td>
-                  <td>Switch always-on <code>rules/AGENTS.md</code> between default (~<span id="rules-default-tok">370</span> tok) and compact (~<span id="rules-compact-tok">233</span> tok)</td>
+                  <td data-i18n>Switch always-on <code>rules/AGENTS.md</code> between default (~<span id="rules-default-tok">370</span> tok) and compact (~<span id="rules-compact-tok">233</span> tok)</td>
                 </tr>
                 <tr>
                   <td><code>GEMINI_HOME</code></td>
-                  <td>directory path</td>
-                  <td>Override default <code>~/.gemini</code> plugin and cache root</td>
+                  <td data-i18n>directory path</td>
+                  <td data-i18n>Override default <code>~/.gemini</code> plugin and cache root</td>
                 </tr>
                 <tr>
                   <td><code>AGY_FAST_SPILL</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Toggle spill-to-disk for tool outputs exceeding 9,600 B</td>
+                  <td data-i18n>Toggle spill-to-disk for tool outputs exceeding 9,600 B</td>
                 </tr>
                 <tr>
                   <td><code>--auto-update</code>, <code>AGY_FAST_AUTO_UPDATE</code></td>
                   <td><code>notify</code> | <code>auto</code> | <code>off</code></td>
-                  <td>Show a notice, install the release, or do not check. The check runs at session start, at most every 4 hours (<code>--interval</code>)</td>
+                  <td data-i18n>Show a notice, install the release, or do not check. The check runs at session start, at most every 4 hours (<code>--interval</code>)</td>
                 </tr>
                 <tr>
                   <td><code>--routing-reminders</code>, <code>AGY_FAST_ROUTING_REMINDERS</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Remind a long session to batch its shell searches, at most 3 times</td>
+                  <td data-i18n>Remind a long session to batch its shell searches, at most 3 times</td>
                 </tr>
                 <tr>
                   <td><code>--swarm-rules</code>, <code>AGY_FAST_SWARM_RULES</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Give swarm workers the <code>--cli</code> commands through a workspace <code>GEMINI.md</code> that Git does not track</td>
+                  <td data-i18n>Give swarm workers the <code>--cli</code> commands through a workspace <code>GEMINI.md</code> that Git does not track</td>
                 </tr>
                 <tr>
                   <td><code>--telemetry</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td>Record local usage for <code>/token-dashboard</code>. The data stays on your machine</td>
+                  <td data-i18n>Record local usage for <code>/token-dashboard</code>. The data stays on your machine</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p class="section-desc" style="margin-top: 14px">
+          <p data-i18n class="section-desc" style="margin-top: 14px">
             Set an option with <code>agy-fast config</code>. The <a href="https://github.com/PyModel/agy-fast-rs/blob/main/docs/CLI_AND_CONFIG.md">reference</a> has more options and variables.
           </p>
         </section>
 
         <section class="doc-section" id="reproduce">
-          <h2>Reproduce benchmarks and evaluations locally</h2>
-          <p class="section-desc">
+          <h2 data-i18n>Reproduce benchmarks and evaluations locally</h2>
+          <p data-i18n class="section-desc">
             Regenerate the JSON dataset backing every chart on this page, run the 4-pillar evaluation suite, or execute the full Rust + MSRV 1.88.0 workspace gate offline.
           </p>
           <div class="code-panel">
             <div class="code-wrap">
-              <pre><code id="repro-code"># 1. Rebuild release binary and regenerate site/data/benchmarks.json (add --ink for TS comparison)
+              <pre><code data-i18n id="repro-code"># 1. Rebuild release binary and regenerate site/data/benchmarks.json (add --ink for TS comparison)
 ./evals/measure_docs_benchmarks.sh --ink /path/to/INK-Q/agy-fast --samples 41
 python3 scripts/generate_benchmark_charts.py
 # or only the sizes and token budgets, which do not depend on the load of the machine
@@ -622,8 +635,8 @@ agy-fast uninstall</code></pre>
         </section>
 
         <section class="doc-section" id="changelog">
-          <h2>Changelog</h2>
-          <p class="section-desc">
+          <h2 data-i18n>Changelog</h2>
+          <p data-i18n class="section-desc">
             Every release with its changes, from <a href="https://github.com/PyModel/agy-fast-rs/blob/main/CHANGELOG.md">CHANGELOG.md</a>. The files are on the <a href="https://github.com/PyModel/agy-fast-rs/releases">releases page</a>.
           </p>
           <div id="changelog-list"></div>
@@ -632,15 +645,15 @@ agy-fast uninstall</code></pre>
     </div>
 
     <footer class="site-footer">
-      <span>AGY FAST (agy-fast-rs) · MIT License · Elkaix — PyModel LLC</span>
+      <span data-i18n>AGY FAST (agy-fast-rs) · MIT License · Elkaix — PyModel LLC</span>
       <span>
-        <a href="https://github.com/PyModel/agy-fast-rs" target="_blank" rel="noopener noreferrer" class="footer-github-link"><svg class="github-icon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" /></svg>Repository</a> ·
-        <a href="https://github.com/PyModel/agy-fast-rs/releases">Releases</a> ·
-        <a href="data/benchmarks.json">Raw benchmarks.json</a>
+        <a href="https://github.com/PyModel/agy-fast-rs" target="_blank" rel="noopener noreferrer" class="footer-github-link"><svg class="github-icon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" /></svg><span data-i18n>Repository</span></a> ·
+        <a data-i18n href="https://github.com/PyModel/agy-fast-rs/releases">Releases</a> ·
+        <a data-i18n href="data/benchmarks.json">Raw benchmarks.json</a>
       </span>
     </footer>
 
     <div class="sr-only" aria-live="polite" id="live-status"></div>
-    <script src="app.js" defer></script>
+    <script type="module" src="app.js"></script>
   </body>
 </html>

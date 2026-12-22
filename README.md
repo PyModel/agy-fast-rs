@@ -12,6 +12,10 @@
   <a href="docs/INSTALL_AND_INTEGRATION.md"><img src="https://img.shields.io/badge/Google%20Antigravity-App%20%7C%20IDE%20%7C%20agy%20CLI-525760?style=flat-square&logo=google&logoColor=white" alt="Google Antigravity & agy CLI" /></a>
 </p>
 
+<p align="center">
+  English | <a href="https://github.com/PyModel/agy-fast-rs/blob/main/README.zh-CN.md">简体中文</a>
+</p>
+
 # AGY FAST
 
 **Built in Rust. Move faster. Use fewer tokens.**

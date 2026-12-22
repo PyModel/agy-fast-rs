@@ -1,5 +1,7 @@
 # CLI, MCP Tools, and Configuration Reference
 
+English | [简体中文](zh-CN/CLI_AND_CONFIG.md)
+
 ## Invocation Modes
 
 `agy-fast-mcp` is a single multi-mode binary. When invoked via a symlink named `agy-fast` (or with `AGY_FAST_INVOKED_AS=agy-fast` via Windows `.cmd` shims), installer subcommands (`install`, `update`, `uninstall`, `config`, `swarm-brief`, `status`, `doctor`, `--version`, `--help`) are dispatched directly while core modes (`--cli`, `session-start`, `updater`, `benchmark`, `--schema-compat=*`, `--tools=*`) continue through the standard front door.

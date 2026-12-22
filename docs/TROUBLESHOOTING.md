@@ -1,5 +1,7 @@
 # Troubleshooting Runbook
 
+English | [简体中文](zh-CN/TROUBLESHOOTING.md)
+
 Concrete symptom-to-fix recipes for `agy-fast-rs` across Antigravity App, Antigravity IDE, `agy` CLI, and T3 Code / ACP.
 
 ## 1. `agy plugin validate --strict` Warns About `${PLUGIN_ROOT}` in `mcp_config.json`

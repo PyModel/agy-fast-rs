@@ -1,5 +1,7 @@
 # Install & Integration Guide
 
+English | [简体中文](zh-CN/INSTALL_AND_INTEGRATION.md)
+
 This guide covers every supported way to install, verify, upgrade, and remove `agy-fast` across **Antigravity App (Desktop)**, **Antigravity IDE**, **Antigravity CLI (`agy`)**, and **T3 Code / ACP** profiles on macOS, Linux, and Windows.
 
 ## Installation Matrix
