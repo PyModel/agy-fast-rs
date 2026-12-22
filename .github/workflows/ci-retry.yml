@@ -1,11 +1,11 @@
 name: CI Retry
 
-# Reruns a CI, Release, or Deploy Docs run ONLY when every failed job was
+# Reruns a CI, Release, Install Matrix, or Deploy Docs run ONLY when every failed job was
 # cancelled due to hosted runner starvation ("not acquired by Runner").
 # Runs from the default branch only so the write token never meets untrusted PR code.
 on:
   workflow_run:
-    workflows: [CI, Release, Deploy Docs]
+    workflows: [CI, Release, Install Matrix, Deploy Docs]
     types: [completed]
 
 permissions: {}
@@ -35,4 +35,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAX_ATTEMPTS: "3"
+          # It fails when a target has no result, which is what a starved job causes.
+          AGGREGATE_JOBS: Install Matrix Report
         run: python3 scripts/retry_starved_runs.py

@@ -7,11 +7,10 @@ import json
 import os
 import re
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from release_github import DEFAULT_API_BASE, github_request
+from release_github import DEFAULT_API_BASE, GitHubApiError, encode_ref_path, github_request
 
 STARVED_PATTERN = re.compile(r"not acquired by Runner", re.IGNORECASE)
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
@@ -25,6 +24,7 @@ def decide_starved_rerun(
     aggregate_jobs: list[str] | None = None,
     max_attempts: int = 3,
     current_head_sha: str | None = None,
+    ref_exists: bool = True,
 ) -> dict[str, Any]:
     """Pure decision: rerun only if all non-passing jobs failed from runner starvation."""
     conclusion = run.get("conclusion")
@@ -34,6 +34,9 @@ def decide_starved_rerun(
     attempt = int(run.get("run_attempt") or 1)
     if attempt >= max_attempts:
         return {"rerun": False, "reason": f"attempt {attempt} reached cap {max_attempts}"}
+
+    if not ref_exists:
+        return {"rerun": False, "reason": "target branch or tag no longer exists"}
 
     if current_head_sha and current_head_sha != run.get("head_sha"):
         return {"rerun": False, "reason": "a newer commit superseded this run"}
@@ -46,11 +49,11 @@ def decide_starved_rerun(
         if status != "completed":
             return {"rerun": False, "reason": f'job "{name}" is still {status}'}
         job_conclusion = str(job.get("conclusion") or "")
-        if job_conclusion in PASSING_CONCLUSIONS or name in aggregates:
-            continue
         messages = annotations.get(int(job.get("id") or 0), [])
         if job_conclusion == "cancelled" and any(STARVED_PATTERN.search(m) for m in messages):
             starved.append(name)
+            continue
+        if job_conclusion in PASSING_CONCLUSIONS or name in aggregates:
             continue
         return {"rerun": False, "reason": f'job "{name}" {job_conclusion} for another reason'}
 
@@ -82,22 +85,73 @@ def _list_jobs(repo: str, run: dict[str, Any], api_base: str, token: str) -> lis
     raise RuntimeError(f"run {run_id} returned more jobs than supported")
 
 
-def _current_head(repo: str, run: dict[str, Any], api_base: str, token: str) -> str | None:
+def _is_valid_ref(ref: str) -> bool:
+    parts = ref.split("/")
+    return bool(ref) and not any(part in ("", ".", "..") for part in parts)
+
+
+def _resolve_ref_sha(repo: str, full_ref: str, api_base: str, token: str) -> str | None:
+    """Resolve a fully-qualified git ref to its commit SHA, peeling annotated tags."""
+    try:
+        data = github_request(
+            api_base,
+            token,
+            "GET",
+            f"/repos/{repo}/commits/{encode_ref_path(full_ref)}",
+        )
+    except GitHubApiError as err:
+        if err.status in (404, 422):
+            return None
+        raise
+    return str(data["sha"]) if isinstance(data, dict) and data.get("sha") else None
+
+
+def _current_head(
+    repo: str,
+    run: dict[str, Any],
+    api_base: str,
+    token: str,
+) -> tuple[str | None, bool]:
+    """Return (current_head_sha, ref_exists) for the run's PR, branch, or tag."""
     prs = run.get("pull_requests") or []
     if prs and prs[0].get("number"):
-        pr = github_request(api_base, token, "GET", f"/repos/{repo}/pulls/{prs[0]['number']}")
-        return (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
+        try:
+            pr = github_request(api_base, token, "GET", f"/repos/{repo}/pulls/{int(prs[0]['number'])}")
+        except GitHubApiError as err:
+            if err.status in (404, 410):
+                return None, False
+            raise
+        sha = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
+        return (str(sha), True) if sha else (None, True)
+
+    if run.get("event") == "pull_request":
+        # GitHub lists no pull request for a run from a fork, and none after it was closed or merged.
+        head_sha = str(run.get("head_sha") or "")
+        found = github_request(api_base, token, "GET", f"/repos/{repo}/commits/{head_sha}/pulls") or []
+        is_open = any(pr.get("state") == "open" and pr["head"]["sha"] == head_sha for pr in found)
+        return (head_sha, True) if is_open else (None, False)
+
     if run.get("event") == "push" and (run.get("head_repository") or {}).get("full_name") == repo:
-        branch = str(run.get("head_branch") or "")
-        if branch:
-            data = github_request(
-                api_base,
-                token,
-                "GET",
-                f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}",
-            )
-            return (data.get("commit") or {}).get("sha") if isinstance(data, dict) else None
-    return None
+        ref = str(run.get("head_branch") or "").strip()
+        if ref:
+            if not _is_valid_ref(ref):
+                return None, False
+            if ref.startswith(("refs/heads/", "refs/tags/")):
+                sha = _resolve_ref_sha(repo, ref, api_base, token)
+                return (sha, True) if sha is not None else (None, False)
+            head_sha = str(run.get("head_sha") or "")
+            branch_sha = _resolve_ref_sha(repo, f"refs/heads/{ref}", api_base, token)
+            if branch_sha is not None and branch_sha == head_sha:
+                return branch_sha, True
+            # Tag pushes report the tag name in workflow_run.head_branch; check
+            # refs/tags/<ref> when no branch matched head_sha.
+            tag_sha = _resolve_ref_sha(repo, f"refs/tags/{ref}", api_base, token)
+            if tag_sha is not None and (branch_sha is None or tag_sha == head_sha):
+                return tag_sha, True
+            if branch_sha is not None:
+                return branch_sha, True
+            return None, False
+    return None, True
 
 
 def main() -> int:
@@ -122,12 +176,12 @@ def main() -> int:
     jobs = _list_jobs(repo, run, api_base, token)
     annotations: dict[int, list[str]] = {}
     for job in jobs:
-        if job.get("conclusion") != "cancelled" or job.get("name") in aggregate_jobs:
+        if job.get("conclusion") != "cancelled":
             continue
         notes = github_request(api_base, token, "GET", f"/repos/{repo}/check-runs/{job['id']}/annotations")
         annotations[int(job["id"])] = [str(n.get("message") or "") for n in (notes or [])]
 
-    head_sha = _current_head(repo, run, api_base, token)
+    head_sha, ref_exists = _current_head(repo, run, api_base, token)
     decision = decide_starved_rerun(
         run=run,
         jobs=jobs,
@@ -135,6 +189,7 @@ def main() -> int:
         aggregate_jobs=aggregate_jobs,
         max_attempts=max_attempts,
         current_head_sha=head_sha,
+        ref_exists=ref_exists,
     )
     print(f"run {run['id']} attempt {run.get('run_attempt', 1)}: {decision['reason']}")
     if decision["rerun"]:
