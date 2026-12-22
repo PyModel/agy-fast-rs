@@ -152,7 +152,7 @@ class RetryStarvedRunsTests(unittest.TestCase):
 class ReleaseConfigTests(unittest.TestCase):
     def test_a_large_set_of_fixes_gets_a_minor_version(self):
         limit = release_config.LARGE_FIX_SET
-        fixes = ["fix: a", "fix(install): b", "fix(doctor)!: c"] * limit
+        fixes = ["fix: a", "fix(install): b", "fix(doctor)!: c", "Fix: d"] * limit
         others = ["docs: a", "test: b", "fixup! c", "chore(main): release 0.8.2"] * limit
         self.assertEqual(release_config.choose(fixes[:limit] + others), release_config.MINOR_CONFIG)
         self.assertEqual(release_config.choose(fixes[: limit - 1] + others), release_config.DEFAULT_CONFIG)
@@ -167,6 +167,9 @@ class ReleaseConfigTests(unittest.TestCase):
                 extra = ["--allow-empty", "--no-verify"] if step[0] == "commit" else []
                 subprocess.run([*git, step[0], *extra, *step[1:]], check=True)
             self.assertEqual(release_config.subjects_since_last_release(root), ["fix: new"])
+            # A merged release PR: the manifest has the new version, and the tag comes later.
+            (root / ".release-please-manifest.json").write_text('{".": "1.3.0"}', encoding="utf-8")
+            self.assertEqual(release_config.subjects_since_last_release(root), [])
 
     def test_both_configs_differ_only_in_the_versioning(self):
         read = lambda name: json.loads((release_config.ROOT / name).read_text(encoding="utf-8"))

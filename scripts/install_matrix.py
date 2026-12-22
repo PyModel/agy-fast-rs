@@ -368,13 +368,13 @@ class Matrix:
 
         The program reads the cause from the answer of GitHub. A second request to ask for the limit
         proves nothing, because it can leave through another address. Releases up to v0.8.2 print only
-        the status, or a security error when the limit runs out between two requests.
+        the status. Their "could not verify commit SHA" is a failure here: a missing tag gives it too.
         """
         done = home.run([home.plugin / "bin" / EXE, "update", *flags], stdin=stdin, check=False, timeout=600)
         said = done.stdout + done.stderr
         signs = ("60 anonymous requests", "GitHub slows down your network address")
         if not names_the_limit:
-            signs = ("HTTP 403", "HTTP 429", "could not verify commit SHA")
+            signs = ("HTTP 403", "HTTP 429")
         if done.returncode != 0 and any(sign in said for sign in signs):
             raise NotRun("the GitHub API limit of this address is used up")
         return done.returncode, said

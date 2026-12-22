@@ -19,7 +19,7 @@ DEFAULT_CONFIG = "release-please-config.json"
 MINOR_CONFIG = "release-please-config.minor.json"
 # Patch releases up to v0.8.2 had 3 to 10 fixes. The first set that needed a minor version had 19.
 LARGE_FIX_SET = 15
-FIX = re.compile(r"fix(\([^)]*\))?!?: ")
+FIX = re.compile(r"fix(\([^)]*\))?!?: ", re.IGNORECASE)
 
 
 def choose(subjects: list[str]) -> str:
@@ -28,8 +28,17 @@ def choose(subjects: list[str]) -> str:
 
 
 def subjects_since_last_release(root: Path) -> list[str]:
+    """Returns the subjects of all commits after the tag of the version in the manifest.
+
+    The merge of a release PR writes the new version before release-please creates its tag. No commit
+    is newer than that release yet, and release-please must still run to create the tag.
+    """
     version = json.loads((root / ".release-please-manifest.json").read_text(encoding="utf-8"))["."]
-    log = ["git", "-C", str(root), "log", "--no-merges", "--format=%s", f"v{version}..HEAD"]
+    git = ["git", "-C", str(root)]
+    tags = subprocess.run([*git, "tag", "--list", f"v{version}"], check=True, capture_output=True, text=True)
+    if not tags.stdout.strip():
+        return []
+    log = [*git, "log", "--no-merges", "--format=%s", f"v{version}..HEAD"]
     return subprocess.run(log, check=True, capture_output=True, text=True).stdout.splitlines()
 
 
