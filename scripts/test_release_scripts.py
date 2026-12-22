@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import credit_release_contributors as credit
 import notify_release_prs as notify
+import release_config
 import release_github as rgh
 import retry_starved_runs as retry
 import update_homebrew_formula as brew
@@ -145,6 +147,32 @@ class RetryStarvedRunsTests(unittest.TestCase):
             current_head_sha="def456",
         )
         self.assertFalse(decision_old["rerun"])
+
+
+class ReleaseConfigTests(unittest.TestCase):
+    def test_a_large_set_of_fixes_gets_a_minor_version(self):
+        limit = release_config.LARGE_FIX_SET
+        fixes = ["fix: a", "fix(install): b", "fix(doctor)!: c"] * limit
+        others = ["docs: a", "test: b", "fixup! c", "chore(main): release 0.8.2"] * limit
+        self.assertEqual(release_config.choose(fixes[:limit] + others), release_config.MINOR_CONFIG)
+        self.assertEqual(release_config.choose(fixes[: limit - 1] + others), release_config.DEFAULT_CONFIG)
+
+    def test_the_commits_are_counted_from_the_released_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".release-please-manifest.json").write_text('{".": "1.2.3"}', encoding="utf-8")
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for step in (["commit", "-qm", "fix: old"], ["tag", "v1.2.3"], ["commit", "-qm", "fix: new"]):
+                extra = ["--allow-empty", "--no-verify"] if step[0] == "commit" else []
+                subprocess.run([*git, step[0], *extra, *step[1:]], check=True)
+            self.assertEqual(release_config.subjects_since_last_release(root), ["fix: new"])
+
+    def test_both_configs_differ_only_in_the_versioning(self):
+        read = lambda name: json.loads((release_config.ROOT / name).read_text(encoding="utf-8"))
+        minor = read(release_config.MINOR_CONFIG)
+        self.assertEqual(minor.pop("versioning"), "always-bump-minor")
+        self.assertEqual(minor, read(release_config.DEFAULT_CONFIG))
 
 
 class HomebrewFormulaTests(unittest.TestCase):
