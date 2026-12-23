@@ -73,6 +73,14 @@ static ENV_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static CODE_VALUE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^&?[A-Za-z_][A-Za-z_.]*(?:::|[(<])").ok());
 
+/// `host:5432?user=x`: the `@` that follows belongs to the query or the fragment.
+fn is_host_and_port(userinfo: &str) -> bool {
+    userinfo.split_once(':').is_some_and(|(_, rest)| {
+        let after_port = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        after_port.len() < rest.len() && after_port.starts_with(['?', '#'])
+    })
+}
+
 /// Whether the text after a prefixed name is a reference, code or a message, and not the secret.
 fn is_not_a_secret(separator: &str, value: &str) -> bool {
     // `reset_password::tests::sends_mail`
@@ -93,6 +101,17 @@ fn is_not_a_secret(separator: &str, value: &str) -> bool {
     let is_message =
         separator.starts_with(':') && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b':');
     is_message || CODE_VALUE_RE.as_ref().is_some_and(|re| re.is_match(value))
+}
+
+/// Whether a short line can be the last one of a key, and not a word such as `ok` or `FAILED`.
+fn is_key_end(line: &str) -> bool {
+    let has = |test: fn(&u8) -> bool| line.as_bytes().iter().any(test);
+    line.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && (line.ends_with('=')
+            || (has(u8::is_ascii_digit)
+                && has(u8::is_ascii_uppercase)
+                && has(u8::is_ascii_lowercase)))
 }
 
 /// Finds the lines of key data that follow the BEGIN line of a private key.
@@ -137,6 +156,7 @@ impl KeyDataScan {
             KeyDataState::Headers if !is_first => (KeyDataState::Start, false),
             KeyDataState::Headers => (KeyDataState::Data, true),
             KeyDataState::Data if run >= Self::NEXT_RUN => (KeyDataState::Data, true),
+            KeyDataState::Data if is_key_end(trimmed) => (KeyDataState::Done, true),
             _ => (KeyDataState::Done, false),
         };
         self.state = state;
@@ -230,7 +250,15 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
         current = Cow::Owned(replaced);
     }
     if let Some(re) = URL_USERINFO_RE.as_ref()
-        && let Cow::Owned(replaced) = re.replace_all(&current, "${1}[REDACTED]@")
+        && let Cow::Owned(replaced) = re.replace_all(&current, |caps: &Captures<'_>| {
+            let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+            let (scheme, userinfo) = (part(1), part(2));
+            if is_host_and_port(userinfo) {
+                format!("{scheme}{userinfo}@")
+            } else {
+                format!("{scheme}[REDACTED]@")
+            }
+        })
     {
         current = Cow::Owned(replaced);
     }
@@ -502,6 +530,7 @@ mod tests {
             ("password=$2b$12$abcdefgh", "password="),
             ("postgres://app:pw@db/x", "postgres://"),
             ("redis://:pw@host", "redis://"),
+            ("postgres://app:p?w#1@db", "postgres://"),
             ("origin_https://user:pw@host", "origin_https://"),
             // Names without a prefix are always redacted.
             ("password=$ecretWord99", "password="),
@@ -528,6 +557,7 @@ mod tests {
             "INIT_PWD=/Users/me/project",
             "DB_PASSWORD=$OTHER_VARIABLE",
             "http://localhost:3000/a@b",
+            "postgres://db.example:5432?application_name=user@example",
         ] {
             assert_eq!(scrub_secrets(raw), raw);
         }
@@ -545,6 +575,13 @@ mod tests {
             format!("a {BEGIN}\n{data}\nQQ==\n{END} b {BEGIN}\r\n{data}\r\n{END}\nc"),
             format!("a {MARK} b {MARK}\nc"),
         );
+        // Cut before the END line, with a short last line.
+        for last in ["QQ==", "aB3dE"] {
+            is(
+                format!("{BEGIN}\n{data}\n{last}\nFAILED\nok"),
+                format!("{MARK}\nFAILED\nok"),
+            );
+        }
         // Only the header is named.
         is(
             format!("expected {BEGIN} header\nat /Users/me/project/src/a.rs\nFAILED tests: 3"),

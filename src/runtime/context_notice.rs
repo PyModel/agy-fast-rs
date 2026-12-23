@@ -101,7 +101,9 @@ fn tokens_in_tail(tail: &[u8]) -> Option<u64> {
     // A cut first line is not valid JSON, so it is skipped like any other unreadable line.
     for line in tail.rsplit(|b| *b == b'\n') {
         // Tool results can be long, and they never hold the counts.
-        if memchr::memmem::find(line, b"_tokens\"").is_none() {
+        if memchr::memmem::find(line, b"_tokens\"").is_none()
+            && memchr::memmem::find(line, b"\"CHECKPOINT\"").is_none()
+        {
             continue;
         }
         let Ok(step) = serde_json::from_slice::<Value>(line) else {
@@ -172,7 +174,7 @@ mod tests {
         let (old, new) = (turn(5, 100), turn(10_000, 300_000));
         assert_eq!(read(&[&old, &new, result, ""]), Some(310_000));
         assert_eq!(
-            read(&[&new, r#"{"type":"CHECKPOINT","input_tokens":1}"#, result]),
+            read(&[&new, r#"{"type":"CHECKPOINT"}"#, result]),
             None,
             "a compaction makes the older size wrong"
         );

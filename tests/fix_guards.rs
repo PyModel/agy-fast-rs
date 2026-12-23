@@ -229,6 +229,7 @@ fn a_search_uses_the_global_ignore_file_of_the_git_configuration() -> TestResult
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("GIT_CONFIG_GLOBAL")
             .output()?;
+        assert!(out.status.success(), "{:?}", out.status);
         Ok(String::from_utf8(out.stdout)?)
     };
     let before = search()?;
@@ -250,7 +251,10 @@ fn a_search_uses_the_global_ignore_file_of_the_git_configuration() -> TestResult
         fs::rename(home.join("global-ignore"), home.join("real-ignore"))?;
         std::os::unix::fs::symlink(home.join("real-ignore"), home.join("global-ignore"))?;
         let linked = search()?;
-        assert!(!linked.contains("a.bak"), "{linked}");
+        assert!(
+            !linked.contains("a.bak") && linked.contains("a.txt"),
+            "{linked}"
+        );
     }
     Ok(())
 }

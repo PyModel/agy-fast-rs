@@ -13,15 +13,17 @@ use crate::utils::fs_utils::{home_dir, read_regular_file_bounded};
 const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
 
 fn xdg_git_dir() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(xdg) if !xdg.is_empty() => Some(PathBuf::from(xdg)),
+    // A relative path would depend on the workspace.
+    match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        Some(xdg) if xdg.is_absolute() => Some(xdg),
         _ => home_dir().map(|h| h.join(".config")),
     }
     .map(|dir| dir.join("git"))
 }
 
 /// The value of a configuration line after `=`, without quotes, escapes and a trailing comment.
-fn config_value(raw: &str) -> String {
+/// `None` when a backslash at the end continues it on the next line.
+fn config_value(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut quoted = false;
     // Length up to the last character that is quoted or not a space.
@@ -35,7 +37,7 @@ fn config_value(raw: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 Some(escaped) => out.push(escaped),
-                None => break,
+                None => return None,
             },
             _ => out.push(ch),
         }
@@ -44,14 +46,15 @@ fn config_value(raw: &str) -> String {
         }
     }
     out.truncate(keep);
-    out
+    Some(out)
 }
 
 /// The last `core.excludesFile` of a Git configuration text.
 fn excludes_file_of(config: &str) -> Option<String> {
     let mut in_core = false;
     let mut found = None;
-    for line in config.trim_start_matches('\u{feff}').lines() {
+    let mut lines = config.trim_start_matches('\u{feff}').lines();
+    while let Some(line) = lines.next() {
         let mut rest = line.trim_start();
         if let Some(header) = rest.strip_prefix('[') {
             let Some((name, after)) = header.split_once(']') else {
@@ -61,11 +64,25 @@ fn excludes_file_of(config: &str) -> Option<String> {
             in_core = name.trim().eq_ignore_ascii_case("core");
             rest = after.trim_start();
         }
-        if in_core
-            && let Some((key, value)) = rest.split_once('=')
-            && key.trim().eq_ignore_ascii_case("excludesfile")
-        {
-            found = Some(config_value(value));
+        let Some((key, value)) = rest.split_once('=') else {
+            continue;
+        };
+        if key.starts_with(['#', ';']) {
+            continue;
+        }
+        let mut raw = value.to_owned();
+        let value = loop {
+            if let Some(value) = config_value(&raw) {
+                break value;
+            }
+            raw.pop();
+            let Some(next) = lines.next() else {
+                break config_value(&raw).unwrap_or_default();
+            };
+            raw.push_str(next);
+        };
+        if in_core && key.trim().eq_ignore_ascii_case("excludesfile") {
+            found = Some(value);
         }
     }
     found
@@ -88,7 +105,7 @@ fn resolve_global_gitignore_path() -> Option<PathBuf> {
     // `~/.gitconfig` wins, because Git reads it last.
     let configs = match std::env::var_os("GIT_CONFIG_GLOBAL") {
         // Git then reads this file only.
-        Some(only) => [Some(PathBuf::from(only)), None],
+        Some(only) => [Some(PathBuf::from(only)).filter(|p| p.is_absolute()), None],
         None => [
             home.as_ref().map(|h| h.join(".gitconfig")),
             xdg.as_ref().map(|d| d.join("config")),
@@ -165,6 +182,22 @@ mod tests {
         assert_eq!(of("[core \"x\"]\nexcludesfile = /a"), None);
         assert_eq!(of("[core]\n# excludesfile = /a\npager = less"), None);
         assert_eq!(of("[core]\nexcludesfile =").as_deref(), Some(""));
+        for eol in ["\n", "\r\n"] {
+            assert_eq!(
+                of(&format!(
+                    "[core]{eol}excludesFile = ~/git/\\{eol}ignore{eol}"
+                ))
+                .as_deref(),
+                Some("~/git/ignore"),
+                "a continued line"
+            );
+        }
+        assert_eq!(
+            of("[core]\n# x = \\\nexcludesfile = /a\n").as_deref(),
+            Some("/a"),
+            "a comment does not continue"
+        );
+        assert_eq!(of("[core]\nexcludesfile = /a\\").as_deref(), Some("/a"));
     }
 
     #[test]
