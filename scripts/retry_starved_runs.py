@@ -16,6 +16,8 @@ STARVED_PATTERN = re.compile(r"not acquired by Runner", re.IGNORECASE)
 RUNNER_LOST_PATTERN = re.compile(
     r"hosted runner lost communication with the server", re.IGNORECASE
 )
+# A lost machine costs up to 45 minutes, and the tested program could be the cause.
+MAX_LOST_ATTEMPTS = 3
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
 
@@ -46,6 +48,7 @@ def decide_starved_rerun(
 
     aggregates = set(aggregate_jobs or [])
     starved: list[str] = []
+    lost: list[str] = []
     for job in jobs:
         name = str(job.get("name") or "")
         status = job.get("status")
@@ -61,6 +64,8 @@ def decide_starved_rerun(
         )
         if is_starved or is_runner_lost:
             starved.append(name)
+            if is_runner_lost:
+                lost.append(name)
             continue
         if job_conclusion in PASSING_CONCLUSIONS or name in aggregates:
             continue
@@ -68,6 +73,11 @@ def decide_starved_rerun(
 
     if not starved:
         return {"rerun": False, "reason": "no job failed from runner starvation"}
+    if lost and attempt >= MAX_LOST_ATTEMPTS:
+        return {
+            "rerun": False,
+            "reason": f"attempt {attempt} reached cap {MAX_LOST_ATTEMPTS} for lost runners: {', '.join(lost)}",
+        }
     return {
         "rerun": True,
         "reason": f"hosted runner infra failure: {', '.join(starved)}",

@@ -35,7 +35,9 @@ jobs:
       - name: Rerun runner-starved jobs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MAX_ATTEMPTS: "3"
+          # During the macOS shortage, about half of the arm64 jobs got no machine (2026-12-23), and
+          # GitHub gives up after 15 minutes. Such a job ran nothing, so a new attempt hides nothing.
+          MAX_ATTEMPTS: "8"
           # It fails when a target has no result, which is what a starved job causes.
           AGGREGATE_JOBS: Install Matrix Report
         run: python3 scripts/retry_starved_runs.py
