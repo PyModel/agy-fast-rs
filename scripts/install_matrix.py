@@ -405,11 +405,16 @@ class Matrix:
 
     def published_update(self, home: Home, shell: str, old: str, new: str) -> None:
         self.script(home, shell, "--version", old)
-        names_the_limit = tuple(int(part) for part in old.removeprefix("v").split(".")) > (0, 8, 2)
+
+        def parts(tag: str) -> tuple[int, ...]:
+            return tuple(int(part) for part in tag.removeprefix("v").split("."))
+
+        names_the_limit = parts(old) > (0, 8, 2)
         code, said = self.update(home, "--prompt", stdin="y\n", names_the_limit=names_the_limit)
         need(code == 0, f"update exit {code}: {said[-1500:]}")
         version = read_json(home.plugin / "plugin.json")["version"]
-        need(f"v{version}" == new, f"update from {old} installed {version}, expected {new}")
+        # The job reads `new` when it starts, and a later release can become public before this update.
+        need(parts(version) >= parts(new), f"update from {old} installed {version}, expected {new} or later")
         host_view(home)
         need(doctor(home, home.plugin / "bin" / EXE)["ok"], "doctor is not ok after update")
 
