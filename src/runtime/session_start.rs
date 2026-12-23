@@ -11,8 +11,8 @@ use tokio::time::Instant;
 
 use crate::phase2::updater::{
     AutoUpdateMode, UpdateStatePatch, consume_snapshot_update_notice, current_env,
-    read_installed_version, read_update_state, resolve_updater_settings,
-    should_trigger_background_check, spawn_background_update_check, write_update_state,
+    is_background_check_due, read_installed_version, read_update_state, resolve_updater_settings,
+    spawn_background_update_check, write_update_state,
 };
 
 use crate::runtime::mcp_server_core::{default_plugin_root, edits_format_mode_str};
@@ -270,8 +270,14 @@ async fn run_session_start_with_payload(
             let state = read_update_state(&env, Some(&updater_plugin_dir));
             let now = Timestamp::now();
             let now_ms = now.as_millisecond();
-            let interval_ms = i64::try_from(settings.check_interval_ms).unwrap_or(i64::MAX);
-            if should_trigger_background_check(&state, now_ms, interval_ms) {
+            if is_background_check_due(
+                &state,
+                &settings,
+                &updater_plugin_dir,
+                &current_version,
+                &env,
+                now_ms,
+            ) {
                 let ts = Timestamp::from_millisecond(now_ms).unwrap_or(now);
                 let _ = write_update_state(
                     UpdateStatePatch {

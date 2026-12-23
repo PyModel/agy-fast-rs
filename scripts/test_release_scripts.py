@@ -590,6 +590,9 @@ class HomebrewFormulaTests(unittest.TestCase):
         self.assertIn('bin.install "agy-fast-mcp"', formula)
         self.assertIn('bin.install_symlink "agy-fast-mcp" => "agy-fast"', formula)
         self.assertIn('shell_output("#{bin}/agy-fast --version")', formula)
+        caveats = formula.split("def caveats", 1)[1].split("EOS\n  end", 1)[0]
+        self.assertIn("agy-fast install", caveats)
+        self.assertIn("agy-fast update", caveats)
 
         with tempfile.TemporaryDirectory() as tmp:
             sum_path = Path(tmp) / "sha256.sum"

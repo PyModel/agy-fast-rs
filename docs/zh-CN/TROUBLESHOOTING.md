@@ -80,7 +80,7 @@
 
 - **症状：** `agy-fast doctor` 报告 `ok: false`，并指出某个插件的 `mcpCommand` 运行的版本比 CLI 或其自身清单更旧。如果二进制文件的版本较新，则只报告 `newer-binary`：说明 CLI 版本落后，插件可以正常工作。
 - **原因：** Homebrew 或 `cargo` 更新了 `PATH` 中的二进制文件，但插件目录或某个 T3 Code ACP 配置中仍是旧副本。
-- **解决方法：** 运行 `agy-fast update`。如果 Homebrew 有新版本，请运行 `AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force`，因为直接运行 `agy-fast` 可能会启动旧副本。然后启动新会话。正在运行的会话在结束之前会一直使用旧服务器。
+- **解决方法：** 运行 `agy-fast update`，然后启动新会话。如果设置了 `agy-fast config --auto-update auto`，Homebrew 升级后，会话启动时会自动完成这一步。正在运行的会话在结束之前会一直使用旧服务器。
 
 ## 11. 工具收到 `[]`、`true` 或 `null`，而不是正确的参数
 

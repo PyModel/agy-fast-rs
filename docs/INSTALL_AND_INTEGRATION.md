@@ -48,11 +48,19 @@ agy-fast doctor
 To upgrade later:
 
 ```sh
-brew update && brew upgrade pymodel/tap/agy-fast-rs &&
-  AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force
+brew update && brew upgrade pymodel/tap/agy-fast-rs
+agy-fast update
 ```
 
-Call the Homebrew copy with its path. When the plugin also has a shim in `~/.local/bin`, a plain `agy-fast` can start the old version, which then installs itself again. `AGY_FAST_PLUGIN_SOURCE=embedded` takes the plugin files from the new program, also when you run the command in a checkout of this repository.
+`brew upgrade` replaces the Homebrew copy only. The plugin has its own copy of the program, and Homebrew does not let a formula change files in your home directory. `agy-fast update` updates the plugin.
+
+With `agy-fast config --auto-update auto` you do not need the second command. The next session start sees the newer Homebrew version and updates the plugin in the background, without a wait for the normal check interval. The session after that one uses the new version. In the default `notify` mode, a session shows a notice instead.
+
+To update the plugin without a network connection, install it from the Homebrew copy. Use the full path, because a plain `agy-fast` can start the old copy in `~/.local/bin`:
+
+```sh
+AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force
+```
 
 ### Windows (PowerShell 5.1+ / 7+)
 
@@ -150,7 +158,7 @@ For copied native pure-Rust installations, `agy-fast update` (or `agy-fast updat
 
 Background `SessionStart` update checks default to `notify` mode and do not apply updates automatically unless you opt in with `agy-fast config --auto-update auto`.
 
-For Homebrew installs, `main`-channel updates, or linked/source installs, upgrade by reinstalling a verified release (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
+For `main`-channel updates or linked/source installs, upgrade by reinstalling a verified release (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
 
 ```sh
 # macOS / Linux (re-downloads latest verified release and refreshes native paths & shims)

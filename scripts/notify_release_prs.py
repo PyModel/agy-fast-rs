@@ -53,7 +53,10 @@ def build_release_comment(
             if recipient and not is_bot_login(recipient)
             else "Thank you for contributing to this release."
         )
-    upgrade = "Upgrade with `agy-fast update` or `brew upgrade pymodel/tap/agy-fast-rs`."
+    upgrade = (
+        "Upgrade with `agy-fast update`. "
+        "With Homebrew, run `brew upgrade pymodel/tap/agy-fast-rs` first."
+    )
     return f"{release_marker(tag_name)}\n{lead}\n\n{thanks}\n\n{upgrade}"
 
 

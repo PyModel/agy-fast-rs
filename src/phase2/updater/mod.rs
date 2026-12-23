@@ -18,6 +18,7 @@ use crate::utils::fs_utils::{home_dir, resolve_path};
 
 mod apply;
 mod checksum;
+mod homebrew;
 mod http;
 mod remote;
 pub(crate) mod state;
@@ -39,10 +40,10 @@ pub use remote::{
     fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
 };
 pub use state::{
-    clear_skipped_version, consume_snapshot_update_notice, parse_auto_update_mode,
-    parse_tool_loading_mode, parse_tool_profile, parse_update_channel, read_installed_version,
-    read_update_state, read_updater_config, resolve_updater_settings,
-    should_trigger_background_check, skip_update_version, write_update_state, write_updater_config,
+    clear_skipped_version, consume_snapshot_update_notice, is_background_check_due,
+    parse_auto_update_mode, parse_tool_loading_mode, parse_tool_profile, parse_update_channel,
+    read_installed_version, read_update_state, read_updater_config, resolve_updater_settings,
+    skip_update_version, write_update_state, write_updater_config,
 };
 pub use types::{
     AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL,

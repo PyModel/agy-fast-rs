@@ -18,9 +18,10 @@ use super::types::{
     NATIVE_RELEASES_URL, ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode, ToolProfile,
     UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
 };
-use super::{get_env, get_updater_paths};
+use super::{get_env, get_updater_paths, homebrew};
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
+const MIN_ATTEMPT_PAUSE_MS: i64 = 5 * 60 * 1000;
 
 #[must_use]
 pub fn parse_auto_update_mode(raw: &str) -> Option<AutoUpdateMode> {
@@ -309,17 +310,59 @@ pub fn read_installed_version(plugin_dir: &Path) -> String {
         .unwrap_or_else(|| "0.0.0".into())
 }
 
+/// Whether a session start must look for a release now.
+///
+/// A new Homebrew copy ends the check interval early, but never the pause between two attempts.
 #[must_use]
-pub fn should_trigger_background_check(state: &UpdateState, now_ms: i64, interval_ms: i64) -> bool {
+pub fn is_background_check_due(
+    state: &UpdateState,
+    settings: &ResolvedUpdaterSettings,
+    plugin_dir: &Path,
+    current_version: &str,
+    env: &EnvMap,
+    now_ms: i64,
+) -> bool {
+    let interval_ms = i64::try_from(settings.check_interval_ms).unwrap_or(i64::MAX);
     let within = |ts: Option<&str>, lim: i64| {
         ts.and_then(|s| s.trim().parse::<Timestamp>().ok())
             .is_some_and(|t| now_ms.saturating_sub(t.as_millisecond()) < lim)
     };
-    !within(state.last_check_at.as_deref(), interval_ms)
+    settings.mode != AutoUpdateMode::Off
         && !within(
             state.last_check_attempt_at.as_deref(),
-            interval_ms.min(5 * 60 * 1000),
+            interval_ms.min(MIN_ATTEMPT_PAUSE_MS),
         )
+        && (!within(state.last_check_at.as_deref(), interval_ms)
+            || homebrew_has_unhandled_release(state, settings, plugin_dir, current_version, env))
+}
+
+/// Whether Homebrew has a release that this plugin does not have and a check can still handle.
+///
+/// Each case that a check cannot change must be false here. Otherwise every session start asks
+/// GitHub again, which allows only a few requests per hour without a login.
+fn homebrew_has_unhandled_release(
+    state: &UpdateState,
+    settings: &ResolvedUpdaterSettings,
+    plugin_dir: &Path,
+    current_version: &str,
+    env: &EnvMap,
+) -> bool {
+    if settings.channel != UpdateChannel::Release || settings.repo_url != DEFAULT_REPO_URL {
+        return false;
+    }
+    let Some(version) = homebrew::installed_version(env) else {
+        return false;
+    };
+    let newer_than = |other: &str| compare_semver(&version, other) == Ordering::Greater;
+    let skipped = state.skipped_version.as_deref();
+    if !newer_than(current_version) || skipped.is_some_and(|s| ver_eq(s, &version)) {
+        return false;
+    }
+    let installs = settings.mode == AutoUpdateMode::Auto
+        && detect_install_kind(plugin_dir, env) == InstallKind::Copied
+        && is_native_rust_plugin_install(plugin_dir);
+    // Without an install, a check can only find the release and show its notice.
+    installs || state.latest_version.as_deref().is_none_or(newer_than)
 }
 
 fn ver_eq(a: &str, b: &str) -> bool {
