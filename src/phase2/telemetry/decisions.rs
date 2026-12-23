@@ -25,13 +25,6 @@ impl TelemetryDecisionContext<'_> {
             && (self.tool_loading != Some("lazy") || self.acp_eager_risk == Some(true))
     }
 
-    /// True when the mitigation is active and telemetry shows that it works, so old corruption
-    /// leaves nothing to do.
-    #[must_use]
-    pub(crate) fn corrupted_args_resolved(&self, telemetry: Option<&TelemetrySummary>) -> bool {
-        self.corrupted_args_already_mitigated() && telemetry.is_some_and(|t| t.corrupted_args_quiet)
-    }
-
     /// The one config change that addresses collapsed `call_mcp_tool` arguments on this
     /// host, as `(command, rationale)`.
     #[must_use]
@@ -119,7 +112,10 @@ pub fn evaluate_telemetry_decisions_with_context(
         .get("corrupted_host_args")
         .copied()
         .unwrap_or(0);
-    if corrupted_count >= 2 && !ctx.corrupted_args_resolved(Some(summary)) {
+    // Old corruption leaves nothing to do once telemetry shows that the active mitigation works.
+    let solved =
+        ctx.corrupted_args_already_mitigated() && summary.corrupted_args_quiet_until.is_some();
+    if corrupted_count >= 2 && !solved {
         let (command, rationale) = ctx.corrupted_args_fix();
         let severity = if ctx.corrupted_args_already_mitigated() {
             "info"
@@ -409,7 +405,15 @@ mod tests {
             tool: Some("batch_search".to_owned()),
             ..TelemetryFilter::default()
         };
-        assert!(filtered(events.clone(), &only_search).corrupted_args_quiet);
+        let quiet = filtered(events.clone(), &only_search);
+        assert!(quiet.corrupted_args_quiet_until.is_some());
+        let hour = |h: i64| Some(h * 3_600_000);
+        assert!(quiet.corruption_ended(hour(2)));
+        assert!(
+            !quiet.corruption_ended(hour(3)),
+            "a transcript shows newer corruption"
+        );
+        assert!(!quiet.corruption_ended(Some(i64::MAX)), "no time is known");
         events.push(event(
             "apply_edits",
             "mcp",
@@ -417,7 +421,11 @@ mod tests {
             10,
             Some("corrupted_host_args"),
         ));
-        assert!(!filtered(events, &only_search).corrupted_args_quiet);
+        assert!(
+            filtered(events, &only_search)
+                .corrupted_args_quiet_until
+                .is_none()
+        );
     }
 
     #[test]

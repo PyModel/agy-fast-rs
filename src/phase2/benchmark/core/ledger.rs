@@ -96,6 +96,7 @@ pub struct SessionBenchAccum {
     pub agy_corrupted_arg_calls: u64,
     pub agy_corrupted_arg_wasted_sec: f64,
     pub agy_corrupted_arg_wasted_out_tokens: u64,
+    pub agy_corrupted_arg_last_ms: Option<i64>,
     pub multi_mcp_turns: u64,
     pub multi_same_mcp_turns: u64,
     pub multi_diff_mcp_turns: u64,
@@ -171,6 +172,7 @@ impl Default for SessionBenchAccum {
             agy_corrupted_arg_calls: 0,
             agy_corrupted_arg_wasted_sec: 0.0,
             agy_corrupted_arg_wasted_out_tokens: 0,
+            agy_corrupted_arg_last_ms: None,
             multi_mcp_turns: 0,
             multi_same_mcp_turns: 0,
             multi_diff_mcp_turns: 0,
@@ -350,6 +352,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
     let mut agy_corrupted_arg_calls = 0u64;
     let mut agy_corrupted_arg_wasted_sec = 0.0f64;
     let mut agy_corrupted_arg_wasted_out_tokens = 0u64;
+    let mut agy_corrupted_arg_last_ms: Option<i64> = None;
     let mut swarm_worker_sessions = 0u64;
     let mut swarm_worker_sessions_with_agy_fast = 0u64;
     let mut multi_mcp_turns = 0u64;
@@ -437,6 +440,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         agy_corrupted_arg_wasted_sec += acc.agy_corrupted_arg_wasted_sec;
         agy_corrupted_arg_wasted_out_tokens = agy_corrupted_arg_wasted_out_tokens
             .saturating_add(acc.agy_corrupted_arg_wasted_out_tokens);
+        agy_corrupted_arg_last_ms = agy_corrupted_arg_last_ms.max(acc.agy_corrupted_arg_last_ms);
         multi_mcp_turns = multi_mcp_turns.saturating_add(acc.multi_mcp_turns);
         multi_same_mcp_turns = multi_same_mcp_turns.saturating_add(acc.multi_same_mcp_turns);
         multi_diff_mcp_turns = multi_diff_mcp_turns.saturating_add(acc.multi_diff_mcp_turns);
@@ -624,6 +628,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         agy_corrupted_arg_calls,
         agy_corrupted_arg_wasted_sec: round2(agy_corrupted_arg_wasted_sec),
         agy_corrupted_arg_wasted_out_tokens,
+        agy_corrupted_arg_last_ms,
         swarm_worker_sessions,
         swarm_worker_sessions_with_agy_fast,
         multi_mcp_turns,

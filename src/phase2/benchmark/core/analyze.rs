@@ -620,6 +620,10 @@ fn analyze_session_inner(
             acc.timed_output_tokens += safe_out_tok;
         }
         if turn_corrupted_agy_calls > 0 {
+            // A call without a time could be new, so it must not look old.
+            acc.agy_corrupted_arg_last_ms = acc
+                .agy_corrupted_arg_last_ms
+                .max(Some(t_planner.unwrap_or(i64::MAX)));
             acc.agy_corrupted_arg_wasted_sec += turn_active_sec;
             if out_tok > 0 {
                 acc.agy_corrupted_arg_wasted_out_tokens = acc

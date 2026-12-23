@@ -830,6 +830,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
 
     // Before the rules file, so that an interrupted sync never leaves that file visible to Git.
     let mut added_exclude: Option<ExcludeEntryResult> = None;
+    let mut exclude_target: Option<(PathBuf, String)> = None;
     if let Some(info) = resolve_git_repo_info(&canon_ws).await {
         let rel_posix = to_posix_path(&relative_path(&info.repo_root, &gemini_path));
         let tracked = is_git_tracked_file(&info.repo_root, &rel_posix).await;
@@ -844,6 +845,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
             added_exclude = ensure_git_info_exclude_entry(&info.git_common_dir, &rel_posix)
                 .await
                 .filter(|res| res.added);
+            exclude_target = Some((info.git_common_dir, rel_posix));
         }
     }
 
@@ -856,8 +858,12 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     .unwrap_or(false);
     if !write_ok {
         if let Some(added) = added_exclude {
+            let rules_file = gemini_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                remove_git_info_exclude_entry_sync(&added);
+                // Another session can have written the file, and then it needs the entry.
+                if std::fs::symlink_metadata(&rules_file).is_err() {
+                    remove_git_info_exclude_entry_sync(&added);
+                }
             })
             .await;
         }
@@ -868,8 +874,17 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         };
     }
 
-    let exclude_updated = added_exclude.is_some();
-    let (exclude_path, exclude_entry) = added_exclude
+    // Again, because a session whose write failed can have taken the entry back in the meantime.
+    // The record names the entry also when another session added it, so that cleanup removes it.
+    let exclude = match exclude_target {
+        Some((common_dir, rel_posix)) => {
+            ensure_git_info_exclude_entry(&common_dir, &rel_posix).await
+        }
+        None => None,
+    };
+    let exclude_updated = added_exclude.is_some() || exclude.as_ref().is_some_and(|res| res.added);
+    let (exclude_path, exclude_entry) = exclude
+        .or(added_exclude)
         .map(|res| (res.exclude_path.to_string_lossy().into_owned(), res.entry))
         .unzip();
 

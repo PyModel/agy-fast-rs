@@ -294,3 +294,30 @@ fn a_read_only_workspace_gets_no_leftover_exclude_entry() -> TestResult {
     assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
     Ok(())
 }
+
+/// Two sessions can start together, and then the other one can add the exclude entry first.
+#[test]
+fn the_record_names_an_exclude_entry_that_another_session_added() -> TestResult {
+    let host = Host::new()?;
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&host.workspace)
+        .env("HOME", &host.home)
+        .env("USERPROFILE", &host.home)
+        .status()?;
+    assert!(init.success());
+    let info = host.workspace.join(".git").join("info");
+    fs::create_dir_all(&info)?;
+    fs::write(
+        info.join("exclude"),
+        "# agy-fast:swarm-cli:start\n/GEMINI.md\n# agy-fast:swarm-cli:end\n",
+    )?;
+    host.session_start("Fix the bug")?;
+    assert!(host.workspace.join("GEMINI.md").exists());
+    let state: Value = serde_json::from_str(&fs::read_to_string(
+        host.home
+            .join(".gemini/cache/agy-fast/swarm-rules-state.json"),
+    )?)?;
+    assert_eq!(state["entries"][0]["excludeEntry"], "/GEMINI.md", "{state}");
+    Ok(())
+}

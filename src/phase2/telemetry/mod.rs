@@ -164,9 +164,19 @@ pub struct TelemetrySummary {
     pub error_counts: BTreeMap<String, u64>,
     pub recent_errors: Vec<ErrorSample>,
     pub slowest: Vec<SlowSample>,
-    /// See [`corrupted_args_are_history`].
+    /// See [`corrupted_args_quiet_until`].
     #[serde(skip)]
-    pub(crate) corrupted_args_quiet: bool,
+    pub(crate) corrupted_args_quiet_until: Option<u64>,
+}
+
+impl TelemetrySummary {
+    /// Whether the good calls went on long enough after corruption at `last_ms`, which can come
+    /// from a transcript of a process that wrote no telemetry.
+    pub(crate) fn corruption_ended(&self, last_ms: Option<i64>) -> bool {
+        self.corrupted_args_quiet_until
+            .zip(last_ms.and_then(|ms| u64::try_from(ms).ok()))
+            .is_some_and(|(until, last)| until.saturating_sub(last) >= CORRUPTED_ARGS_QUIET_MS)
+    }
 }
 
 /// Time and successful MCP calls without corrupted arguments that show that the active setting
@@ -174,11 +184,11 @@ pub struct TelemetrySummary {
 const CORRUPTED_ARGS_QUIET_MS: u64 = 24 * 3600 * 1000;
 const CORRUPTED_ARGS_QUIET_CALLS: usize = 100;
 
-/// Whether MCP calls went on long enough after the last corrupted arguments.
+/// The latest good MCP call, when such calls went on long enough after the last corrupted arguments.
 ///
 /// The host corrupts nested arguments of every tool in the same way, so only the time limits of
 /// `filter` apply. Otherwise a view of one tool would hide corruption in another one.
-fn corrupted_args_are_history(events: &[TelemetryEvent], filter: &TelemetryFilter) -> bool {
+fn corrupted_args_quiet_until(events: &[TelemetryEvent], filter: &TelemetryFilter) -> Option<u64> {
     let window = TelemetryFilter {
         since_ms: filter.since_ms,
         until_ms: filter.until_ms,
@@ -194,11 +204,11 @@ fn corrupted_args_are_history(events: &[TelemetryEvent], filter: &TelemetryFilte
         .map(|ev| ev.ts_ms)
         .filter(|ts| last_corrupted_ms.is_none_or(|bad| *ts > bad))
         .collect();
-    let (Some(first), Some(last)) = (good_calls.iter().min(), good_calls.iter().max()) else {
-        return false;
-    };
-    good_calls.len() >= CORRUPTED_ARGS_QUIET_CALLS
-        && last.saturating_sub(last_corrupted_ms.unwrap_or(*first)) >= CORRUPTED_ARGS_QUIET_MS
+    let first = good_calls.iter().copied().min()?;
+    let last = good_calls.iter().copied().max()?;
+    (good_calls.len() >= CORRUPTED_ARGS_QUIET_CALLS
+        && last.saturating_sub(last_corrupted_ms.unwrap_or(first)) >= CORRUPTED_ARGS_QUIET_MS)
+        .then_some(last)
 }
 
 fn u64_to_f64(v: u64) -> f64 {
@@ -505,6 +515,6 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         error_counts,
         recent_errors,
         slowest: all_slow,
-        corrupted_args_quiet: corrupted_args_are_history(&read.events, filter),
+        corrupted_args_quiet_until: corrupted_args_quiet_until(&read.events, filter),
     }
 }
