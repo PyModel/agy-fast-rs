@@ -103,15 +103,45 @@ fn is_not_a_secret(separator: &str, value: &str) -> bool {
     is_message || CODE_VALUE_RE.as_ref().is_some_and(|re| re.is_match(value))
 }
 
-/// Whether a short line can be the last one of a key, and not a word such as `ok` or `FAILED`.
-fn is_key_end(line: &str) -> bool {
-    let has = |test: fn(&u8) -> bool| line.as_bytes().iter().any(test);
-    line.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-        && (line.ends_with('=')
-            || (has(u8::is_ascii_digit)
-                && has(u8::is_ascii_uppercase)
-                && has(u8::is_ascii_lowercase)))
+const fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
+/// Splits a line into what a tool wrote before the text (a line number, a time, a name) and the last
+/// run of key characters. Quotes and other signs behind the run are ignored.
+fn split_last_run(line: &str) -> (&str, &str) {
+    let line = line.trim_end_matches(|c| !is_key_char(c));
+    let start = line
+        .rfind(|c| !is_key_char(c))
+        .and_then(|at| line.get(at..)?.chars().next().map(|c| at + c.len_utf8()))
+        .unwrap_or(0);
+    line.split_at(start)
+}
+
+/// The prefix without its numbers, which change from line to line.
+fn prefix_shape(prefix: &str) -> String {
+    let mut shape = String::with_capacity(prefix.len());
+    for c in prefix.chars() {
+        if !c.is_ascii_digit() {
+            shape.push(c);
+        } else if !shape.ends_with('0') {
+            shape.push('0');
+        }
+    }
+    shape
+}
+
+/// Whether a text holds no word. The letters of `2026-12-23T12:00:01Z` are no word.
+fn has_no_word(text: &str) -> bool {
+    text.split_whitespace()
+        .all(|part| part.chars().filter(|c| c.is_alphabetic()).count() <= 2)
+}
+
+/// Whether a short run can be the end of a key, and not a word such as `ok` or `FAILED`.
+fn is_key_end(run: &str) -> bool {
+    let has = |test: fn(&u8) -> bool| run.as_bytes().iter().any(test);
+    (run.ends_with('=') && run.len() >= 4)
+        || (has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase))
 }
 
 /// Finds the lines of key data that follow the BEGIN line of a private key.
@@ -121,6 +151,8 @@ fn is_key_end(line: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct KeyDataScan {
     state: KeyDataState,
+    /// The shape of the prefix of the last key line.
+    shape: String,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -139,31 +171,36 @@ impl KeyDataScan {
 
     /// Whether this line belongs to the key.
     pub(crate) fn takes(&mut self, line: &str) -> bool {
-        let longest = line
-            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
-            .max_by_key(|run| run.len())
-            .unwrap_or_default();
-        let run = longest.len();
+        let run = line
+            .split(|c| !is_key_char(c))
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
         let is_header = line.contains("Proc-Type:") || line.contains("DEK-Info:");
-        let trimmed = line.trim();
-        // Some tools write shorter lines. Those count only without other words. A line number, a
-        // time or a quote is no word.
-        let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).count();
-        let is_first =
-            run >= Self::FIRST_RUN || (run >= Self::NEXT_RUN && letters(line) == letters(longest));
+        let (prefix, last) = split_last_run(line);
+        // Some tools write shorter lines. A file path or name is no key data.
+        let is_first = run >= Self::FIRST_RUN
+            || (last.len() >= Self::NEXT_RUN
+                && !last.starts_with('/')
+                && !prefix.ends_with(['.', '_']));
+        let is_last =
+            || is_key_end(last) && (has_no_word(prefix) || prefix_shape(prefix) == self.shape);
         let (state, taken) = match self.state {
             KeyDataState::Start | KeyDataState::Headers if is_header => {
                 (KeyDataState::Headers, true)
             }
             KeyDataState::Start if is_first => (KeyDataState::Data, true),
-            KeyDataState::Start if trimmed.is_empty() => (KeyDataState::Start, false),
+            KeyDataState::Start if has_no_word(line) => (KeyDataState::Start, false),
             // A blank line separates the headers from the data.
             KeyDataState::Headers if !is_first => (KeyDataState::Start, false),
             KeyDataState::Headers => (KeyDataState::Data, true),
             KeyDataState::Data if run >= Self::NEXT_RUN => (KeyDataState::Data, true),
-            KeyDataState::Data if is_key_end(trimmed) => (KeyDataState::Done, true),
+            KeyDataState::Data if is_last() => (KeyDataState::Done, true),
             _ => (KeyDataState::Done, false),
         };
+        if state == KeyDataState::Data {
+            self.shape = prefix_shape(prefix);
+        }
         self.state = state;
         taken
     }
@@ -627,6 +664,53 @@ mod tests {
         for gap in ["\n\n", "\n", "\n2: ", "\n12:00:01 | \""] {
             let raw = format!("{BEGIN}{gap}{}\nok", &data[..32]);
             assert!(!scrub_secrets(&raw).contains("QUJD"), "{raw}");
+        }
+    }
+
+    /// Cut keys in every mix of line prefix, line width, line end and last line.
+    #[test]
+    fn cut_keys_are_redacted_in_every_line_format() {
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        let data = "QUJDREVG".repeat(24);
+        let prefixes = [
+            "",
+            "  ",
+            "2:",
+            "17: ",
+            "-",
+            "+ ",
+            "> ",
+            "\"",
+            "12:00:01 | ",
+            "2026-12-23T12:00:01Z | ",
+            "2026-12-23T12:00:01.123456+00:00 ",
+            "[12:00:01] ",
+            "web_1  | ",
+            "Dec 23 12:00:01 host app[17]: ",
+            "INFO 2026-12-23 stdout: ",
+        ];
+        for prefix in prefixes {
+            for width in [24, 32, 64, 76] {
+                for eol in ["\n", "\r\n", "\"\n"] {
+                    for last in ["QQ==", "QUI=", "aB3dE", "QUJDREVGQUJDREVGQUI="] {
+                        let mut raw = format!("{prefix}{BEGIN}{eol}");
+                        for start in (0..data.len()).step_by(width) {
+                            let end = data.len().min(start + width);
+                            raw.push_str(&[prefix, &data[start..end], eol].concat());
+                        }
+                        raw.push_str(&[prefix, last, eol].concat());
+                        for after in ["FAILED tests: 3", "ok", "error at src/a.rs:3"] {
+                            let scrubbed =
+                                scrub_secrets(&format!("{raw}{prefix}{after}")).into_owned();
+                            assert!(
+                                !scrubbed.contains("QUJD") && !scrubbed.contains(last),
+                                "{raw}\n->\n{scrubbed}"
+                            );
+                            assert!(scrubbed.ends_with(after), "{raw}{after}\n->\n{scrubbed}");
+                        }
+                    }
+                }
+            }
         }
     }
 
