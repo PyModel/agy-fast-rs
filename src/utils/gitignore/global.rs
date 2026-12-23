@@ -63,6 +63,25 @@ fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -
     out
 }
 
+/// The name of a section and the text after its `]`. A quoted subsection can hold a `]`.
+fn split_header(line: &str) -> Option<(&str, &str)> {
+    let header = line.strip_prefix('[')?;
+    let (mut quoted, mut escaped) = (false, false);
+    let end = header.find(|ch: char| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' => escaped = quoted,
+            _ => {}
+        }
+        ch == ']' && !quoted
+    })?;
+    Some((header.get(..end)?, header.get(end + 1..)?))
+}
+
 /// The last `core.excludesFile` of a Git configuration text.
 fn excludes_file_of(config: &str) -> Option<String> {
     let mut in_core = false;
@@ -70,11 +89,9 @@ fn excludes_file_of(config: &str) -> Option<String> {
     let mut lines = config.trim_start_matches('\u{feff}').lines();
     while let Some(line) = lines.next() {
         let mut rest = line.trim_start();
-        if let Some(header) = rest.strip_prefix('[') {
-            let Some((name, after)) = header.split_once(']') else {
-                in_core = false;
-                continue;
-            };
+        // Of two headers on one line, the last one counts.
+        while rest.starts_with('[') {
+            let (name, after) = split_header(rest).unwrap_or_default();
             in_core = name.trim().eq_ignore_ascii_case("core");
             rest = after.trim_start();
         }
@@ -123,11 +140,22 @@ fn resolve_global_gitignore_path() -> Option<PathBuf> {
         let (bytes, _, _) = read_regular_file_bounded(&path, MAX_GIT_CONFIG_BYTES).ok()?;
         excludes_file_of(&String::from_utf8_lossy(&bytes))
     });
+    let default = xdg.map(|d| d.join("ignore"));
     match configured {
         // As in Git, a set value replaces the default file, also when it is empty or not usable.
-        Some(value) if value.is_empty() => None,
-        Some(value) => expand_user_path(&value, home.as_deref()),
-        None => xdg.map(|d| d.join("ignore")),
+        Some(value) => match value.strip_prefix(":(optional)") {
+            Some("") => default,
+            // Only this form goes back to the default file when its own file is missing.
+            Some(optional) => expand_user_path(optional, home.as_deref()).and_then(|path| {
+                if matches!(path.try_exists(), Ok(false)) {
+                    default
+                } else {
+                    Some(path)
+                }
+            }),
+            None => expand_user_path(&value, home.as_deref()),
+        },
+        None => default,
     }
 }
 
@@ -188,6 +216,15 @@ mod tests {
             "the last value of the section counts"
         );
         assert_eq!(of("[core \"x\"]\nexcludesfile = /a"), None);
+        assert_eq!(of("[core][user]\nexcludesfile = /a"), None);
+        for headers in ["[user][core]", "[user] [core] ", "[a \"]\\\"]\"][core]"] {
+            assert_eq!(
+                of(&format!("{headers}excludesfile = /a")).as_deref(),
+                Some("/a"),
+                "{headers}"
+            );
+        }
+        assert_eq!(of("[core\nexcludesfile = /a"), None);
         assert_eq!(of("[core]\n# excludesfile = /a\npager = less"), None);
         assert_eq!(of("[core]\nexcludesfile =").as_deref(), Some(""));
         assert_eq!(
