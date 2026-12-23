@@ -314,9 +314,6 @@ fn notify_large_context(
     started: Instant,
 ) -> Option<String> {
     let step = context_notice::step(markers, context_notice::tokens(payload));
-    if step == context_notice::Step::Nothing || !reminders_enabled() {
-        return None;
-    }
     match step {
         // Recorded before it is shown, so a failed write cannot repeat it every call.
         context_notice::Step::Notify(tokens) => {
@@ -338,6 +335,10 @@ fn notify_large_context(
 }
 
 fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> String {
+    // First, so that a user who turned the messages off does not pay for reading the transcript.
+    if !reminders_enabled() {
+        return EMPTY.into();
+    }
     let state = state_dir(false).map(|dir| dir.join(conversation));
     let markers = match state
         .as_ref()
@@ -359,7 +360,7 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     };
     let t = tally(&markers);
-    if !is_due(t) || !reminders_enabled() {
+    if !is_due(t) {
         return EMPTY.into();
     }
     // A refused call ends a headless run, so a session that can get one gets no advice to try. An

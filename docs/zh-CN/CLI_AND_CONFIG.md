@@ -54,7 +54,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 - 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。
 - 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化。
 - 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
-- 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。全局忽略文件取自您自己的 Git 配置中的 `core.excludesFile`，否则为 `~/.config/git/ignore`；`include` 部分和仓库自身的配置不会用于此目的。空值或相对路径表示不使用全局忽略文件。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
+- 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。全局忽略文件取自您自己的 Git 配置中的 `core.excludesFile`，否则为 `$XDG_CONFIG_HOME/git/ignore`（该变量未设置为绝对路径时为 `~/.config/git/ignore`）；`include` 部分和仓库自身的配置不会用于此目的。空值或相对路径表示不使用全局忽略文件。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
 - 在 Unix 上，内置搜索引擎会先检查文件元数据，再根据索引排除路径，并直接扫描候选文件和不受支持的模式。其他平台使用直接扫描，因为仅凭文件时间戳无法发现所有重写。外部对目录和忽略规则的更改最多可能需要五秒才会生效。`apply_edits` 写入时会使受影响的缓存失效。
 
 ### 恢复与传输限制

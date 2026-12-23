@@ -29,6 +29,8 @@ fn xdg_git_dir() -> Option<PathBuf> {
 /// The value after `=`, without quotes, escapes and a trailing comment. A backslash at the end of a
 /// line continues the value on the next one.
 fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -> String {
+    // Git trims only these characters, and not every Unicode space.
+    let is_space = |ch: char| matches!(ch, ' ' | '\t' | '\r' | '\n');
     let mut out = String::new();
     let mut quoted = false;
     // Length up to the last character that is quoted or not a space.
@@ -50,10 +52,10 @@ fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -
                     continue;
                 }
             },
-            _ if ch.is_whitespace() && !quoted && out.is_empty() => {}
+            _ if is_space(ch) && !quoted && out.is_empty() => {}
             _ => out.push(ch),
         }
-        if quoted || !ch.is_whitespace() {
+        if quoted || !is_space(ch) {
             keep = out.len();
         }
     }
@@ -96,7 +98,11 @@ fn expand_user_path(value: &str, home: Option<&Path>) -> Option<PathBuf> {
         .strip_prefix("~/")
         .or_else(|| value.strip_prefix("~\\"))
     {
-        return home.map(|h| h.join(rest));
+        // An absolute rest, as in `~//x` or `~/C:/x`, would replace the home directory.
+        let rest = rest.trim_start_matches(std::path::is_separator);
+        return home
+            .map(|h| h.join(rest))
+            .filter(|p| home.is_some_and(|h| p.starts_with(h)));
     }
     Some(PathBuf::from(value)).filter(|p| p.is_absolute())
 }
@@ -206,6 +212,8 @@ mod tests {
             ("\"\" \\\n  /a", "/a"),
             ("/a \\\n  \\\n  b \\\n\n", "/a     b "),
             ("\\t /a", "\t /a"),
+            ("\\\n\u{a0}/a", "\u{a0}/a"),
+            ("\u{b}/a\u{c}", "\u{b}/a\u{c}"),
         ] {
             let config = format!("[core]\nexcludesfile = {text}");
             assert_eq!(of(&config).as_deref(), Some(expected), "{config}");
@@ -230,6 +238,10 @@ mod tests {
         let home = Path::new("/home/u");
         assert_eq!(
             expand_user_path("~/.ignore", Some(home)),
+            Some(home.join(".ignore"))
+        );
+        assert_eq!(
+            expand_user_path("~///.ignore", Some(home)),
             Some(home.join(".ignore"))
         );
         assert_eq!(expand_user_path("~/.ignore", None), None);
