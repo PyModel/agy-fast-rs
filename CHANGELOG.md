@@ -4,6 +4,14 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3](https://github.com/PyModel/agy-fast-rs/compare/v0.9.2...v0.9.3) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ci:** repair the documentation check and slow macOS tests ([#70](https://github.com/PyModel/agy-fast-rs/issues/70)) ([3ce96d8](https://github.com/PyModel/agy-fast-rs/commit/3ce96d8ad2e2ca7c2af54e0112b5561de58754fe)) by @elkaix
+* **plan-mode:** keep headless plan-mode runs alive ([#68](https://github.com/PyModel/agy-fast-rs/issues/68)) ([77b82b7](https://github.com/PyModel/agy-fast-rs/commit/77b82b7f1f3770fa8e87260f853af7e1d59a9433)) by @elkaix
+
 ## [0.9.2](https://github.com/PyModel/agy-fast-rs/compare/v0.9.1...v0.9.2) (2026-12-22)
 
 
