@@ -151,6 +151,7 @@ state_struct! {
     notified_applied_version => "notifiedAppliedVersion",
     notified_available_version => "notifiedAvailableVersion",
     notified_available_commit => "notifiedAvailableCommit", last_error => "lastError",
+    homebrew_checked_version => "homebrewCheckedVersion",
 }
 
 impl UpdateStatePatch {

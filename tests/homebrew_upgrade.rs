@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use agy_fast::phase2::updater::{
-    EnvMap, UpdateState, is_background_check_due, resolve_updater_settings,
+    EnvMap, UpdateState, UpdateStatePatch, due_background_check, read_update_state,
+    resolve_updater_settings, skip_update_version, write_update_state,
 };
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use jiff::Timestamp;
@@ -70,8 +71,8 @@ impl Setup {
             env.insert((*key).into(), (*value).into());
         }
         let settings = resolve_updater_settings(&env);
-        let now = Timestamp::now().as_millisecond();
-        is_background_check_due(state, &settings, &self.plugin, installed, &env, now)
+        let now = Timestamp::now();
+        due_background_check(state, &settings, &self.plugin, installed, &env, now).is_some()
     }
 }
 
@@ -130,6 +131,14 @@ fn the_settings_of_the_user_still_decide() -> TestResult {
     let setup = Setup::new()?;
     setup.brew_link("0.9.3")?;
     let state = checked_an_hour_ago(Some("0.9.2"))?;
+    for official in [
+        "https://github.com/PyModel/agy-fast-rs",
+        "https://github.com/pymodel/agy-fast-rs.git",
+        "git@github.com:PyModel/agy-fast-rs.git",
+    ] {
+        let repo = [("AGY_FAST_REPO", official)];
+        assert!(setup.is_due("0.9.2", &repo, &state), "{official}");
+    }
     for (key, value) in [
         ("AGY_FAST_AUTO_UPDATE", "off"),
         ("AGY_FAST_UPDATE_CHANNEL", "main"),
@@ -145,44 +154,96 @@ fn the_settings_of_the_user_still_decide() -> TestResult {
     Ok(())
 }
 
-/// GitHub allows only a few requests per hour without a login.
+/// GitHub allows only a few requests per hour without a login, and a check can end without an
+/// update: the download failed, the user skipped a later release, or the mode is `notify`.
 #[test]
-fn a_release_that_stays_uninstalled_does_not_cause_a_check_at_every_start() -> TestResult {
+fn each_homebrew_release_gets_one_early_check() -> TestResult {
     let setup = Setup::new()?;
     setup.brew_link("0.9.3")?;
-    let (unknown, known) = (
-        checked_an_hour_ago(Some("0.9.2"))?,
-        checked_an_hour_ago(Some("0.9.3"))?,
-    );
-    let notify = [("AGY_FAST_AUTO_UPDATE", "notify")];
-    assert!(setup.is_due("0.9.2", &notify, &unknown), "notice is new");
-    assert!(!setup.is_due("0.9.2", &notify, &known), "notice was given");
-    assert!(setup.is_due("0.9.2", &[], &known), "auto can install it");
-
+    let fresh = checked_an_hour_ago(Some("0.9.3"))?;
+    let looked_at = UpdateState {
+        homebrew_checked_version: Some("0.9.3".into()),
+        ..fresh.clone()
+    };
+    for mode in ["auto", "notify"] {
+        let mode = [("AGY_FAST_AUTO_UPDATE", mode)];
+        assert!(setup.is_due("0.9.2", &mode, &fresh), "{mode:?} first");
+        assert!(!setup.is_due("0.9.2", &mode, &looked_at), "{mode:?} again");
+    }
+    let long_ago = UpdateState {
+        last_check_at: Some(minutes_ago(5 * 60)?),
+        ..looked_at.clone()
+    };
+    assert!(setup.is_due("0.9.2", &[], &long_ago), "normal interval");
     let just_tried = UpdateState {
         last_check_attempt_at: Some(minutes_ago(1)?),
-        ..known.clone()
+        ..fresh
     };
     assert!(!setup.is_due("0.9.2", &[], &just_tried), "tried just now");
+    setup.brew_link("0.10.0")?;
+    assert!(setup.is_due("0.9.2", &[], &looked_at), "next release");
+    Ok(())
+}
 
-    let program = setup.plugin.join("bin/agy-fast-mcp");
-    let parked = setup.home.join("parked");
+#[test]
+fn a_plugin_that_the_updater_cannot_replace_gets_no_early_check() -> TestResult {
+    let setup = Setup::new()?;
+    setup.brew_link("0.9.3")?;
+    let state = checked_an_hour_ago(None)?;
+    assert!(setup.is_due("0.9.2", &[], &state), "copied native plugin");
+
+    let (program, parked) = (
+        setup.plugin.join("bin/agy-fast-mcp"),
+        setup.home.join("parked"),
+    );
     fs::rename(&program, &parked)?;
-    assert!(!setup.is_due("0.9.2", &[], &known), "not a native plugin");
+    assert!(!setup.is_due("0.9.2", &[], &state), "not a native plugin");
     fs::rename(&parked, &program)?;
-    assert!(setup.is_due("0.9.2", &[], &known), "native again");
 
     let real = setup.home.join("checkout");
     fs::rename(&setup.plugin, &real)?;
     std::os::unix::fs::symlink(&real, &setup.plugin)?;
-    assert!(!setup.is_due("0.9.2", &[], &known), "linked plugin");
+    assert!(!setup.is_due("0.9.2", &[], &state), "linked plugin");
     Ok(())
 }
 
-/// Runs the real hook. The lock file is a directory, so the updater that the hook starts stops
-/// before it uses the network.
+/// The hook of a session writes the state while the user saves a choice.
 #[test]
-fn session_start_acts_on_the_homebrew_upgrade() -> TestResult {
+fn parallel_writers_do_not_lose_the_changes_of_each_other() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let mut env = EnvMap::new();
+    let text = home.path().to_string_lossy().into_owned();
+    env.insert("HOME".into(), text.clone());
+    env.insert("USERPROFILE".into(), text);
+    std::thread::scope(|scope| {
+        let attempts = scope.spawn(|| {
+            (0..200).try_for_each(|i| {
+                let patch = UpdateStatePatch {
+                    last_check_attempt_at: Some(Some(i.to_string())),
+                    ..UpdateStatePatch::default()
+                };
+                write_update_state(patch, &env, None).map(drop)
+            })
+        });
+        for minor in 0..200 {
+            let version = format!("0.{minor}.0");
+            skip_update_version(&version, &env, None)?;
+            let saved = read_update_state(&env, None).skipped_version;
+            assert_eq!(saved.as_deref(), Some(version.as_str()), "lost at once");
+        }
+        attempts.join().map_err(|_| "a writer panicked")??;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    let state = read_update_state(&env, None);
+    assert_eq!(state.skipped_version.as_deref(), Some("0.199.0"));
+    assert_eq!(state.last_check_attempt_at.as_deref(), Some("199"));
+    Ok(())
+}
+
+/// Runs the real hook and reads what it records before it starts the updater. The lock file is a
+/// directory, so that updater stops before it uses the network and leaves nothing to check here.
+#[test]
+fn session_start_records_the_attempt_for_a_homebrew_upgrade() -> TestResult {
     let setup = Setup::new()?;
     let cache = setup.home.join("cache");
     fs::create_dir_all(cache.join("update.lock"))?;
@@ -192,7 +253,7 @@ fn session_start_acts_on_the_homebrew_upgrade() -> TestResult {
     )?;
     let before = checked_an_hour_ago(Some("0.9.2"))?;
     let state_file = cache.join("update-state.json");
-    let attempt_after_start = || -> Result<Value, Box<dyn std::error::Error>> {
+    let recorded = || -> Result<(Value, Value), Box<dyn std::error::Error>> {
         fs::write(&state_file, serde_json::to_string(&before)?)?;
         let mut child = Command::new(setup.plugin.join("bin/agy-fast-mcp"))
             .arg("session-start")
@@ -218,12 +279,17 @@ fn session_start_acts_on_the_homebrew_upgrade() -> TestResult {
         let out = child.wait_with_output()?;
         assert!(out.status.success(), "session-start failed: {out:?}");
         let state: Value = serde_json::from_slice(&fs::read(&state_file)?)?;
-        Ok(state["lastCheckAttemptAt"].clone())
+        Ok((
+            state["lastCheckAttemptAt"].clone(),
+            state["homebrewCheckedVersion"].clone(),
+        ))
     };
     let old_attempt = json!(before.last_check_attempt_at);
     setup.brew_link("0.9.2")?;
-    assert_eq!(attempt_after_start()?, old_attempt, "nothing to do");
+    assert_eq!(recorded()?, (old_attempt.clone(), Value::Null));
     setup.brew_link("0.9.3")?;
-    assert_ne!(attempt_after_start()?, old_attempt, "no update was started");
+    let (attempt, version) = recorded()?;
+    assert_ne!(attempt, old_attempt, "no attempt was recorded");
+    assert_eq!(version, "0.9.3");
     Ok(())
 }

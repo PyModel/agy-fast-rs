@@ -54,7 +54,9 @@ agy-fast update
 
 `brew upgrade` replaces the Homebrew copy only. The plugin has its own copy of the program, and Homebrew does not let a formula change files in your home directory. `agy-fast update` updates the plugin.
 
-With `agy-fast config --auto-update auto` you do not need the second command. The next session start sees the newer Homebrew version and updates the plugin in the background, without a wait for the normal check interval. The session after that one uses the new version. In the default `notify` mode, a session shows a notice instead.
+With `agy-fast config --auto-update auto` and a plugin newer than v0.10.0, you do not need the second command. A session start sees the newer Homebrew version and updates the plugin in the background, without a wait for the normal check interval. The session after that one uses the new version. Each Homebrew version gets one such early check, and there can be a pause of 5 minutes after another check. If the update fails, the normal interval applies again. In the default `notify` mode, a session shows a notice instead.
+
+An older plugin does not have this function. Run `agy-fast update` once.
 
 To update the plugin without a network connection, install it from the Homebrew copy. Use the full path, because a plain `agy-fast` can start the old copy in `~/.local/bin`:
 

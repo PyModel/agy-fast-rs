@@ -10,8 +10,8 @@ use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
 use crate::phase2::updater::{
-    AutoUpdateMode, UpdateStatePatch, consume_snapshot_update_notice, current_env,
-    is_background_check_due, read_installed_version, read_update_state, resolve_updater_settings,
+    AutoUpdateMode, consume_snapshot_update_notice, current_env, due_background_check,
+    read_installed_version, read_update_state, resolve_updater_settings,
     spawn_background_update_check, write_update_state,
 };
 
@@ -268,25 +268,15 @@ async fn run_session_start_with_payload(
             }
             let current_version = read_installed_version(&updater_plugin_dir);
             let state = read_update_state(&env, Some(&updater_plugin_dir));
-            let now = Timestamp::now();
-            let now_ms = now.as_millisecond();
-            if is_background_check_due(
+            if let Some(attempt) = due_background_check(
                 &state,
                 &settings,
                 &updater_plugin_dir,
                 &current_version,
                 &env,
-                now_ms,
+                Timestamp::now(),
             ) {
-                let ts = Timestamp::from_millisecond(now_ms).unwrap_or(now);
-                let _ = write_update_state(
-                    UpdateStatePatch {
-                        last_check_attempt_at: Some(Some(format!("{ts:.3}"))),
-                        ..UpdateStatePatch::default()
-                    },
-                    &env,
-                    Some(&updater_plugin_dir),
-                );
+                let _ = write_update_state(attempt, &env, Some(&updater_plugin_dir));
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
             Some((updater_plugin_dir, env, current_version))

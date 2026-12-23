@@ -40,7 +40,7 @@ pub use remote::{
     fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
 };
 pub use state::{
-    clear_skipped_version, consume_snapshot_update_notice, is_background_check_due,
+    clear_skipped_version, consume_snapshot_update_notice, due_background_check,
     parse_auto_update_mode, parse_tool_loading_mode, parse_tool_profile, parse_update_channel,
     read_installed_version, read_update_state, read_updater_config, resolve_updater_settings,
     skip_update_version, write_update_state, write_updater_config,

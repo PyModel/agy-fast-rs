@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use serde::Serialize;
@@ -12,16 +13,20 @@ use crate::utils::fs_utils::{
 use crate::utils::rules_profile::{RulesProfile, parse_rules_profile};
 
 use super::checksum::{compare_semver, parse_semver};
-use super::remote::detect_install_kind;
+use super::remote::{detect_install_kind, extract_github_slug};
 use super::types::{
-    AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_REPO_URL, EnvMap, InstallKind,
-    NATIVE_RELEASES_URL, ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode, ToolProfile,
-    UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
+    AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL, EnvMap,
+    InstallKind, NATIVE_RELEASES_URL, ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode,
+    ToolProfile, UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
 };
-use super::{get_env, get_updater_paths, homebrew};
+use super::{UpdateLockGuard, acquire_lock, get_env, get_updater_paths, homebrew};
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
-const MIN_ATTEMPT_PAUSE_MS: i64 = 5 * 60 * 1000;
+/// A shorter check interval also shortens the pause.
+const MAX_ATTEMPT_PAUSE_MS: i64 = 5 * 60 * 1000;
+/// Another process holds the state lock only while it replaces one small file.
+const STATE_LOCK_WAIT: Duration = Duration::from_millis(500);
+const STATE_LOCK_POLL: Duration = Duration::from_millis(5);
 
 #[must_use]
 pub fn parse_auto_update_mode(raw: &str) -> Option<AutoUpdateMode> {
@@ -189,12 +194,28 @@ pub fn read_update_state(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdateState
         .unwrap_or_default()
 }
 
+/// Waits for the turn of this process. A lock that is not usable must not stop an update, so the
+/// caller then continues without it.
+fn lock_state(path: &Path) -> Option<UpdateLockGuard> {
+    let deadline = Instant::now() + STATE_LOCK_WAIT;
+    loop {
+        match acquire_lock(path) {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
+            Ok(guard) => return guard,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Changes the state file. Processes take turns, so that none writes back an old copy and loses
+/// what another one has just saved, for example a release that the user skipped.
 pub fn write_update_state(
     patch: UpdateStatePatch,
     env: &EnvMap,
     plugin_dir: Option<&Path>,
 ) -> Result<UpdateState, String> {
     let sf = get_updater_paths(env, plugin_dir).state_file;
+    let _turn = lock_state(&sf.with_extension("lock"));
     let mut merged = read_json_map(&sf, true)
         .map(|m| UpdateState::from_json_map(&m))
         .unwrap_or_default();
@@ -310,59 +331,78 @@ pub fn read_installed_version(plugin_dir: &Path) -> String {
         .unwrap_or_else(|| "0.0.0".into())
 }
 
-/// Whether a session start must look for a release now.
+/// Decides whether a session start must look for a release now, and returns what to record first.
 ///
-/// A new Homebrew copy ends the check interval early, but never the pause between two attempts.
+/// A new Homebrew release ends the check interval early, but not the pause between two attempts.
 #[must_use]
-pub fn is_background_check_due(
+pub fn due_background_check(
     state: &UpdateState,
     settings: &ResolvedUpdaterSettings,
     plugin_dir: &Path,
     current_version: &str,
     env: &EnvMap,
-    now_ms: i64,
-) -> bool {
+    now: Timestamp,
+) -> Option<UpdateStatePatch> {
+    let now_ms = now.as_millisecond();
     let interval_ms = i64::try_from(settings.check_interval_ms).unwrap_or(i64::MAX);
     let within = |ts: Option<&str>, lim: i64| {
         ts.and_then(|s| s.trim().parse::<Timestamp>().ok())
             .is_some_and(|t| now_ms.saturating_sub(t.as_millisecond()) < lim)
     };
-    settings.mode != AutoUpdateMode::Off
-        && !within(
+    if settings.mode == AutoUpdateMode::Off
+        || within(
             state.last_check_attempt_at.as_deref(),
-            interval_ms.min(MIN_ATTEMPT_PAUSE_MS),
+            interval_ms.min(MAX_ATTEMPT_PAUSE_MS),
         )
-        && (!within(state.last_check_at.as_deref(), interval_ms)
-            || homebrew_has_unhandled_release(state, settings, plugin_dir, current_version, env))
+    {
+        return None;
+    }
+    let homebrew = new_homebrew_release(state, settings, plugin_dir, current_version, env);
+    if homebrew.is_none() && within(state.last_check_at.as_deref(), interval_ms) {
+        return None;
+    }
+    let at = Timestamp::from_millisecond(now_ms).unwrap_or(now);
+    Some(UpdateStatePatch {
+        last_check_attempt_at: Some(Some(format!("{at:.3}"))),
+        homebrew_checked_version: homebrew.map(Some),
+        ..UpdateStatePatch::default()
+    })
 }
 
-/// Whether Homebrew has a release that this plugin does not have and a check can still handle.
+/// The release that Homebrew has and that no check has looked at yet.
 ///
-/// Each case that a check cannot change must be false here. Otherwise every session start asks
-/// GitHub again, which allows only a few requests per hour without a login.
-fn homebrew_has_unhandled_release(
+/// Each Homebrew release gets one early check. The result can be an update, a notice, a release
+/// that the user skipped or an error. After that, the normal interval applies again, so sessions
+/// do not use up the few requests that GitHub allows without a login.
+fn new_homebrew_release(
     state: &UpdateState,
     settings: &ResolvedUpdaterSettings,
     plugin_dir: &Path,
     current_version: &str,
     env: &EnvMap,
-) -> bool {
-    if settings.channel != UpdateChannel::Release || settings.repo_url != DEFAULT_REPO_URL {
-        return false;
+) -> Option<String> {
+    let is_our_release = settings.channel == UpdateChannel::Release
+        && extract_github_slug(&settings.repo_url)
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(DEFAULT_GITHUB_SLUG));
+    if !is_our_release {
+        return None;
     }
-    let Some(version) = homebrew::installed_version(env) else {
-        return false;
-    };
+    let version = homebrew::installed_version(env)?;
     let newer_than = |other: &str| compare_semver(&version, other) == Ordering::Greater;
-    let skipped = state.skipped_version.as_deref();
-    if !newer_than(current_version) || skipped.is_some_and(|s| ver_eq(s, &version)) {
-        return false;
-    }
-    let installs = settings.mode == AutoUpdateMode::Auto
+    let is_new = newer_than(current_version)
+        && state
+            .homebrew_checked_version
+            .as_deref()
+            .is_none_or(newer_than)
+        && !state
+            .skipped_version
+            .as_deref()
+            .is_some_and(|s| ver_eq(s, &version));
+    // The updater cannot replace a linked or incomplete plugin.
+    (is_new
         && detect_install_kind(plugin_dir, env) == InstallKind::Copied
-        && is_native_rust_plugin_install(plugin_dir);
-    // Without an install, a check can only find the release and show its notice.
-    installs || state.latest_version.as_deref().is_none_or(newer_than)
+        && is_native_rust_plugin_install(plugin_dir))
+    .then_some(version)
 }
 
 fn ver_eq(a: &str, b: &str) -> bool {
