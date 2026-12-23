@@ -1,0 +1,181 @@
+//! The user's global ignore file: `core.excludesFile`, else `$XDG_CONFIG_HOME/git/ignore`.
+//!
+//! Only the user's own Git configuration is read. The configuration of a repository can come from
+//! someone else, so it must not choose a file outside that repository.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::{GitignoreRule, IgnoreCache, MAX_IGNORE_FILE_BYTES, is_expired, parse_gitignore_rules};
+use crate::utils::fs_utils::{home_dir, read_regular_file_bounded};
+
+const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
+
+fn xdg_git_dir() -> Option<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(xdg) if !xdg.is_empty() => Some(PathBuf::from(xdg)),
+        _ => home_dir().map(|h| h.join(".config")),
+    }
+    .map(|dir| dir.join("git"))
+}
+
+/// The value of a configuration line after `=`, without quotes, escapes and a trailing comment.
+fn config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    // Length up to the last character that is quoted or not a space.
+    let mut keep = 0;
+    let mut chars = raw.trim_start().chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(escaped) => out.push(escaped),
+                None => break,
+            },
+            _ => out.push(ch),
+        }
+        if quoted || !ch.is_whitespace() {
+            keep = out.len();
+        }
+    }
+    out.truncate(keep);
+    out
+}
+
+/// The last `core.excludesFile` of a Git configuration text.
+fn excludes_file_of(config: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut found = None;
+    for line in config.trim_start_matches('\u{feff}').lines() {
+        let mut rest = line.trim_start();
+        if let Some(header) = rest.strip_prefix('[') {
+            let Some((name, after)) = header.split_once(']') else {
+                in_core = false;
+                continue;
+            };
+            in_core = name.trim().eq_ignore_ascii_case("core");
+            rest = after.trim_start();
+        }
+        if in_core
+            && let Some((key, value)) = rest.split_once('=')
+            && key.trim().eq_ignore_ascii_case("excludesfile")
+        {
+            found = Some(config_value(value));
+        }
+    }
+    found
+}
+
+/// `~/x` is in the home directory. A relative path has no fixed base here, so it is not used.
+fn expand_user_path(value: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        return home.map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(value)).filter(|p| p.is_absolute())
+}
+
+fn resolve_global_gitignore_path() -> Option<PathBuf> {
+    let home = home_dir();
+    let xdg = xdg_git_dir();
+    // `~/.gitconfig` wins, because Git reads it last.
+    let configs = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        // Git then reads this file only.
+        Some(only) => [Some(PathBuf::from(only)), None],
+        None => [
+            home.as_ref().map(|h| h.join(".gitconfig")),
+            xdg.as_ref().map(|d| d.join("config")),
+        ],
+    };
+    let configured = configs.into_iter().flatten().find_map(|path| {
+        let (bytes, _, _) = read_regular_file_bounded(&path, MAX_GIT_CONFIG_BYTES).ok()?;
+        excludes_file_of(&String::from_utf8_lossy(&bytes))
+    });
+    match configured {
+        // An empty value turns the global ignore file off.
+        Some(value) if value.is_empty() => None,
+        Some(value) => expand_user_path(&value, home.as_deref()),
+        None => xdg.map(|d| d.join("ignore")),
+    }
+}
+
+pub(super) fn load_global_gitignore_rules_sync(
+    cache: Option<&IgnoreCache>,
+    deadline: Option<Instant>,
+) -> Vec<GitignoreRule> {
+    if is_expired(deadline) {
+        return Vec::new();
+    }
+    let Some(path) = resolve_global_gitignore_path() else {
+        return Vec::new();
+    };
+    let key = format!("{}\0__global__\00", path.display());
+    if let Some(c) = cache
+        && let Some(hit) = c.get(&key)
+    {
+        return hit.to_vec();
+    }
+    // Git follows a link here, and dotfile managers link this file.
+    let mut rules = match read_regular_file_bounded(&path, MAX_IGNORE_FILE_BYTES) {
+        Ok((bytes, _, _)) => parse_gitignore_rules(&String::from_utf8_lossy(&bytes), "", 0),
+        Err(_) => Vec::new(),
+    };
+    for rule in &mut rules {
+        rule.base_dir_depth = 0;
+    }
+    if let Some(c) = cache {
+        c.insert(key, Arc::from(rules.clone()));
+    }
+    rules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excludes_file_is_read_like_git_reads_it() {
+        let of = |text: &str| excludes_file_of(text);
+        assert_eq!(
+            of("[core]\n\texcludesFile = ~/.gitignore_global\n").as_deref(),
+            Some("~/.gitignore_global")
+        );
+        assert_eq!(of("[CORE]\nEXCLUDESFILE=/a # note").as_deref(), Some("/a"));
+        assert_eq!(
+            of("[core] excludesfile = \"/a b/#x\" ; note").as_deref(),
+            Some("/a b/#x")
+        );
+        assert_eq!(
+            of("[core]\nexcludesfile = \"C:\\\\Users\\\\x\\\\ignore\"").as_deref(),
+            Some("C:\\Users\\x\\ignore")
+        );
+        assert_eq!(
+            of("[core]\nexcludesfile = /a\n[user]\nexcludesfile = /b\n[core]\nexcludesfile = /c")
+                .as_deref(),
+            Some("/c"),
+            "the last value of the section counts"
+        );
+        assert_eq!(of("[core \"x\"]\nexcludesfile = /a"), None);
+        assert_eq!(of("[core]\n# excludesfile = /a\npager = less"), None);
+        assert_eq!(of("[core]\nexcludesfile =").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn only_home_and_absolute_paths_are_used() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            expand_user_path("~/.ignore", Some(home)),
+            Some(home.join(".ignore"))
+        );
+        assert_eq!(expand_user_path("~/.ignore", None), None);
+        assert_eq!(expand_user_path("sub/ignore", Some(home)), None);
+        assert_eq!(expand_user_path("~other/ignore", Some(home)), None);
+    }
+}

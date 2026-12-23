@@ -11,10 +11,12 @@ use std::time::Instant;
 
 use regex::Regex;
 
-use crate::utils::fs_utils::{home_dir, read_regular_file_nofollow_bounded};
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
 mod chain;
+mod global;
 pub(crate) use chain::RuleChain;
+use global::load_global_gitignore_rules_sync;
 
 pub type IgnoreRulePriority = u8; // 0, 1, 2, or 3
 
@@ -715,44 +717,6 @@ fn is_expired(deadline: Option<Instant>) -> bool {
 fn read_ignore_file_sync(path: &Path) -> Option<String> {
     let bytes = read_regular_file_nofollow_bounded(path, MAX_IGNORE_FILE_BYTES, false).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn resolve_global_gitignore_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("git").join("ignore"));
-    }
-    home_dir().map(|h| h.join(".config").join("git").join("ignore"))
-}
-
-fn load_global_gitignore_rules_sync(
-    cache: Option<&IgnoreCache>,
-    deadline: Option<Instant>,
-) -> Vec<GitignoreRule> {
-    if is_expired(deadline) {
-        return Vec::new();
-    }
-    let Some(path) = resolve_global_gitignore_path() else {
-        return Vec::new();
-    };
-    let key = format!("{}\0__global__\00", path.display());
-    if let Some(c) = cache
-        && let Some(hit) = c.get(&key)
-    {
-        return hit.to_vec();
-    }
-    let mut rules = match read_ignore_file_sync(&path) {
-        Some(text) => parse_gitignore_rules(&text, "", 0),
-        None => Vec::new(),
-    };
-    for rule in &mut rules {
-        rule.base_dir_depth = 0;
-    }
-    if let Some(c) = cache {
-        c.insert(key, Arc::from(rules.clone()));
-    }
-    rules
 }
 
 #[must_use]
