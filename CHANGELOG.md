@@ -4,6 +4,19 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0](https://github.com/PyModel/agy-fast-rs/compare/v0.9.3...v0.10.0) (2026-12-23)
+
+
+### Features
+
+* **hook:** suggest /compact for large contexts and redact more secrets ([#71](https://github.com/PyModel/agy-fast-rs/issues/71)) ([5e28d62](https://github.com/PyModel/agy-fast-rs/commit/5e28d62043d64db46209562ea6a552a625c65dba)) by @elkaix
+
+
+### Bug Fixes
+
+* **ci:** keep retrying jobs that never got a runner ([#74](https://github.com/PyModel/agy-fast-rs/issues/74)) ([ed4f7aa](https://github.com/PyModel/agy-fast-rs/commit/ed4f7aadcf1e7efefd735112ddd3e62b55fb0b8b)) by @elkaix
+* **search:** read optional paths and joined headers in Git config ([#73](https://github.com/PyModel/agy-fast-rs/issues/73)) ([bdfa112](https://github.com/PyModel/agy-fast-rs/commit/bdfa112eb80b40a038f4ddb830875d69193d326a)) by @elkaix
+
 ## [0.9.3](https://github.com/PyModel/agy-fast-rs/compare/v0.9.2...v0.9.3) (2026-12-23)
 
 
