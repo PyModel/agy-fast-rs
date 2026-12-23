@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use agy_fast::phase2::updater::{
-    EnvMap, UpdateState, UpdateStatePatch, due_background_check, read_update_state,
-    resolve_updater_settings, skip_update_version, write_update_state,
+    EnvMap, HttpBytesResponse, HttpClient, HttpResponse, UpdateRunOptions, UpdateRunStatus,
+    UpdateState, UpdateStatePatch, claim_background_check, due_background_check, read_update_state,
+    resolve_updater_settings, run_plugin_update, skip_update_version, write_update_state,
 };
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use jiff::Timestamp;
+use rustix::fs::{FlockOperation, flock};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -60,7 +62,7 @@ impl Setup {
         Ok(())
     }
 
-    fn is_due(&self, installed: &str, extra: &[(&str, &str)], state: &UpdateState) -> bool {
+    fn env(&self, extra: &[(&str, &str)]) -> EnvMap {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let mut env = EnvMap::new();
         env.insert("HOME".into(), text(&self.home));
@@ -70,6 +72,11 @@ impl Setup {
         for (key, value) in extra {
             env.insert((*key).into(), (*value).into());
         }
+        env
+    }
+
+    fn is_due(&self, installed: &str, extra: &[(&str, &str)], state: &UpdateState) -> bool {
+        let env = self.env(extra);
         let settings = resolve_updater_settings(&env);
         let now = Timestamp::now();
         due_background_check(state, &settings, &self.plugin, installed, &env, now).is_some()
@@ -242,6 +249,94 @@ fn parallel_writers_do_not_lose_the_changes_of_each_other() -> TestResult {
     Ok(())
 }
 
+/// Hosts can start several sessions at once, and each of them reads the same old state.
+#[test]
+fn only_one_of_many_session_starts_may_check() -> TestResult {
+    let setup = Setup::new()?;
+    setup.brew_link("0.9.3")?;
+    let env = setup.env(&[]);
+    let old = checked_an_hour_ago(Some("0.9.2"))?;
+    for round in 0..20 {
+        let patch = UpdateStatePatch {
+            last_check_at: Some(old.last_check_at.clone()),
+            last_check_attempt_at: Some(old.last_check_attempt_at.clone()),
+            ..UpdateStatePatch::default()
+        };
+        write_update_state(patch, &env, Some(&setup.plugin))?;
+        let settings = resolve_updater_settings(&env);
+        let gate = std::sync::Barrier::new(8);
+        let claims = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        claim_background_check(&settings, &setup.plugin, "0.9.2", &env)
+                    })
+                })
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| usize::from(start.join().unwrap_or(false)))
+                .sum::<usize>()
+        });
+        assert_eq!(claims, 1, "round {round}");
+    }
+    Ok(())
+}
+
+struct NoNetwork;
+
+impl HttpClient for NoNetwork {
+    fn get(&self, _: &str, _: &[(&str, &str)], _: u64) -> Result<HttpResponse, String> {
+        Err("no network".into())
+    }
+
+    fn get_bytes(
+        &self,
+        _: &str,
+        _: &[(&str, &str)],
+        _: u64,
+        _: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        Err("no network".into())
+    }
+}
+
+/// An updater that finds another one at work has looked at nothing, so the early check stays.
+#[test]
+fn only_an_updater_that_works_uses_up_the_early_check() -> TestResult {
+    let setup = Setup::new()?;
+    setup.brew_link("0.9.3")?;
+    fs::write(
+        setup.plugin.join("plugin.json"),
+        json!({"name": "agy-fast", "version": "0.9.2"}).to_string(),
+    )?;
+    // Git must not find the release either.
+    let env = setup.env(&[("PATH", "/nonexistent")]);
+    let check = || {
+        let status = run_plugin_update(&UpdateRunOptions {
+            plugin_dir: setup.plugin.clone(),
+            background: true,
+            env: Some(&env),
+            http_client: Some(&NoNetwork),
+            ..UpdateRunOptions::default()
+        })
+        .status;
+        let state = read_update_state(&env, Some(&setup.plugin));
+        (status, state.homebrew_checked_version)
+    };
+    let lock = setup.home.join(".gemini/cache/agy-fast/update.lock");
+    // This creates the private directory of the lock file.
+    write_update_state(UpdateStatePatch::default(), &env, Some(&setup.plugin))?;
+    let other = fs::File::create(&lock)?;
+    flock(&other, FlockOperation::LockExclusive)?;
+    assert_eq!(check(), (UpdateRunStatus::SkippedLocked, None));
+    drop(other);
+    let done = Some("0.9.3".to_owned());
+    assert_eq!(check(), (UpdateRunStatus::Error, done));
+    Ok(())
+}
+
 /// Runs the real hook and reads what it records before it starts the updater. The lock file is a
 /// directory, so that updater stops before it uses the network and leaves nothing to check here.
 #[test]
@@ -292,6 +387,6 @@ fn session_start_records_the_attempt_for_a_homebrew_upgrade() -> TestResult {
     setup.brew_link("0.9.3")?;
     let (attempt, version) = recorded()?;
     assert_ne!(attempt, old_attempt, "no attempt was recorded");
-    assert_eq!(version, "0.9.3");
+    assert_eq!(version, Value::Null, "this updater could not work");
     Ok(())
 }

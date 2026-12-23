@@ -14,8 +14,8 @@ use super::remote::{
     fetch_latest_remote_version, validate_repo_url,
 };
 use super::state::{
-    ensure_private_cache_dir, read_installed_version, read_update_state, resolve_updater_settings,
-    write_update_state,
+    change_update_state, ensure_private_cache_dir, read_installed_version, read_update_state,
+    record_homebrew_check, resolve_updater_settings, write_update_state,
 };
 use super::types::{
     AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
@@ -203,6 +203,11 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         }
     };
 
+    if opts.background {
+        // The check itself does not depend on this record.
+        let _ = record_homebrew_check(&settings, &plugin_dir, &cur, env);
+    }
+
     let ts = now_iso();
     let mut stage_dir = None;
     let outcome: Result<UpdateRunResult, String> = (|| {
@@ -237,23 +242,17 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         };
 
         if !opts.force && !newer {
-            let clear_skip = prev
-                .skipped_version
-                .as_deref()
-                .is_some_and(|s| compare_semver(s, &cur) != Ordering::Greater);
             let latest = remote.version.clone().unwrap_or_else(|| cur.clone());
-            write_update_state(
-                UpdateStatePatch::for_check(
+            change_update_state(env, Some(&plugin_dir), |saved| {
+                Some(UpdateStatePatch::for_check(
                     &ts,
                     Some(latest.clone()),
                     &remote,
                     tags,
                     None,
-                    clear_skip,
-                ),
-                env,
-                Some(&plugin_dir),
-            )?;
+                    saved.skip_is_spent(&cur),
+                ))
+            })?;
             return Ok(UpdateRunResult::from_remote(
                 UpdateRunStatus::UpToDate,
                 cur.clone(),
@@ -293,25 +292,22 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 }
                 InstallKind::Copied | InstallKind::GitClone => None,
             };
-            let clear_skip = prev.skipped_version.as_deref().is_some_and(|sk| {
-                remote
-                    .version
-                    .as_deref()
-                    .is_some_and(|rv| compare_semver(rv, sk) == Ordering::Greater)
-                    || compare_semver(sk, &cur) != Ordering::Greater
-            });
-            write_update_state(
-                UpdateStatePatch::for_check(
+            change_update_state(env, Some(&plugin_dir), |saved| {
+                let is_outdated = saved.skipped_version.as_deref().is_some_and(|sk| {
+                    remote
+                        .version
+                        .as_deref()
+                        .is_some_and(|rv| compare_semver(rv, sk) == Ordering::Greater)
+                });
+                Some(UpdateStatePatch::for_check(
                     &ts,
                     remote.version.clone(),
                     &remote,
                     tags,
                     Some((kind, reason)),
-                    clear_skip,
-                ),
-                env,
-                Some(&plugin_dir),
-            )?;
+                    is_outdated || saved.skip_is_spent(&cur),
+                ))
+            })?;
             let suf = reason.map_or_else(String::new, |r| format!(" ({r})"));
             let msg = remote.version.as_deref().map_or_else(
                 || format!("Update available on branch '{}'{suf}.", remote.git_ref),

@@ -18,7 +18,7 @@ use agy_fast::phase2::native_update::{
 use agy_fast::phase2::updater::{
     EnvMap, HttpBytesResponse, HttpClient, HttpResponse, InstallKind, UpdateChannel,
     UpdateRunOptions, UpdateRunStatus, UpdateStatePatch, consume_snapshot_update_notice,
-    read_update_state, run_plugin_update, write_update_state,
+    read_update_state, run_plugin_update, skip_update_version, write_update_state,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -57,6 +57,36 @@ impl HttpClient for MockReleaseHttpClient {
                 status: 404,
                 body: Vec::new(),
             }))
+    }
+}
+
+/// The user skips a release while the updater still downloads an earlier one.
+struct SkipDuringDownload<'a> {
+    inner: MockReleaseHttpClient,
+    env: &'a EnvMap,
+    plugin_dir: &'a Path,
+    version: &'a str,
+}
+
+impl HttpClient for SkipDuringDownload<'_> {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, String> {
+        self.inner.get(url, headers, timeout_ms)
+    }
+
+    fn get_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        skip_update_version(self.version, self.env, Some(self.plugin_dir))?;
+        self.inner.get_bytes(url, headers, timeout_ms, max_bytes)
     }
 }
 
@@ -253,6 +283,12 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string());
     env.insert("ALL_PROXY".to_string(), "http://127.0.0.1:1".to_string());
 
+    let client = SkipDuringDownload {
+        inner: client,
+        env: &env,
+        plugin_dir: &plugin_dir,
+        version: "1.0.0",
+    };
     let res = run_plugin_update(&UpdateRunOptions {
         plugin_dir: plugin_dir.clone(),
         check_only: false,
@@ -288,6 +324,8 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     // Update state must record applied version.
     let state = read_update_state(&env, Some(&plugin_dir));
     assert_eq!(state.last_applied_version.as_deref(), Some("0.9.9"));
+    // The user skipped it during the update, and it is later than the applied release.
+    assert_eq!(state.skipped_version.as_deref(), Some("1.0.0"));
 }
 
 #[test]

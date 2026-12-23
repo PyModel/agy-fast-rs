@@ -232,7 +232,7 @@ pub fn write_update_state(
 
 /// The same for a session start, which cannot wait long. A change that fails here comes back at the
 /// next session start.
-pub(crate) fn write_update_state_from_hook(
+fn write_update_state_from_hook(
     patch: UpdateStatePatch,
     env: &EnvMap,
     plugin_dir: Option<&Path>,
@@ -246,14 +246,35 @@ fn write_state_within(
     env: &EnvMap,
     plugin_dir: Option<&Path>,
 ) -> Result<UpdateState, String> {
+    change_state_within(wait, env, plugin_dir, |_| Some(patch)).map(|(state, _)| state)
+}
+
+/// The same for a change that depends on what is saved. `decide` sees the state after this process
+/// has its turn, so a choice that the user has just saved counts.
+pub(crate) fn change_update_state(
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+    decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
+) -> Result<(), String> {
+    change_state_within(STATE_LOCK_WAIT, env, plugin_dir, decide).map(drop)
+}
+
+/// Returns the state and whether `decide` changed it.
+fn change_state_within(
+    wait: Duration,
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+    decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
+) -> Result<(UpdateState, bool), String> {
     let sf = get_updater_paths(env, plugin_dir).state_file;
     let _turn = lock_state(&sf.with_extension("lock"), wait)?;
-    let mut merged = read_json_map(&sf, true)
-        .map(|m| UpdateState::from_json_map(&m))
-        .unwrap_or_default();
+    let mut merged = read_update_state(env, plugin_dir);
+    let Some(patch) = decide(&merged) else {
+        return Ok((merged, false));
+    };
     patch.apply_to(&mut merged);
     write_private_json(&sf, &merged)?;
-    Ok(merged)
+    Ok((merged, true))
 }
 
 pub fn skip_update_version(
@@ -363,6 +384,48 @@ pub fn read_installed_version(plugin_dir: &Path) -> String {
         .unwrap_or_else(|| "0.0.0".into())
 }
 
+/// Records an attempt when a session start must look for a release now. Only a session start that
+/// gets `true` may start the updater.
+///
+/// Of several session starts at the same time, one gets `true`. Without the record, every session
+/// start would try again, so a failed write gives `false`.
+#[must_use]
+pub fn claim_background_check(
+    settings: &ResolvedUpdaterSettings,
+    plugin_dir: &Path,
+    current_version: &str,
+    env: &EnvMap,
+) -> bool {
+    let decide = |state: &UpdateState| {
+        let now = Timestamp::now();
+        due_background_check(state, settings, plugin_dir, current_version, env, now)
+    };
+    // Most session starts have nothing to do and need no lock.
+    decide(&read_update_state(env, Some(plugin_dir))).is_some()
+        && change_state_within(HOOK_STATE_LOCK_WAIT, env, Some(plugin_dir), decide)
+            .is_ok_and(|(_, claimed)| claimed)
+}
+
+/// Records that a check looks at the new Homebrew release, which ends its early check.
+///
+/// The updater does this when it starts to work. A session start cannot do it, because the updater
+/// can fail to start or can find another one at work.
+pub(super) fn record_homebrew_check(
+    settings: &ResolvedUpdaterSettings,
+    plugin_dir: &Path,
+    current_version: &str,
+    env: &EnvMap,
+) -> Result<(), String> {
+    change_update_state(env, Some(plugin_dir), |state| {
+        new_homebrew_release(state, settings, plugin_dir, current_version, env).map(|version| {
+            UpdateStatePatch {
+                homebrew_checked_version: Some(Some(version)),
+                ..UpdateStatePatch::default()
+            }
+        })
+    })
+}
+
 /// Decides whether a session start must look for a release now, and returns what to record first.
 ///
 /// A new Homebrew release ends the check interval early, but not the pause between two attempts.
@@ -389,14 +452,14 @@ pub fn due_background_check(
     {
         return None;
     }
-    let homebrew = new_homebrew_release(state, settings, plugin_dir, current_version, env);
-    if homebrew.is_none() && within(state.last_check_at.as_deref(), interval_ms) {
+    if within(state.last_check_at.as_deref(), interval_ms)
+        && new_homebrew_release(state, settings, plugin_dir, current_version, env).is_none()
+    {
         return None;
     }
     let at = Timestamp::from_millisecond(now_ms).unwrap_or(now);
     Some(UpdateStatePatch {
         last_check_attempt_at: Some(Some(format!("{at:.3}"))),
-        homebrew_checked_version: homebrew.map(Some),
         ..UpdateStatePatch::default()
     })
 }

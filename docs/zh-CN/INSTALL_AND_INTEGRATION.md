@@ -52,13 +52,13 @@ brew update && brew upgrade pymodel/tap/agy-fast-rs
 agy-fast update
 ```
 
-`brew upgrade` 只替换 Homebrew 自己的副本。插件有自己的程序副本，而 Homebrew 不允许 formula 修改您主目录中的文件。`agy-fast update` 会更新插件。
+`brew upgrade` 只替换 Homebrew 自己的副本。插件有自己的程序副本，而 Homebrew 不允许 formula 修改您主目录中的文件。`agy-fast update` 会更新插件。它按照您保存的仓库和渠道设置从 GitHub 获取发行版，因此安装的版本可能比 Homebrew 中的更新。
 
 如果设置了 `agy-fast config --auto-update auto`，并且插件版本高于 v0.10.0，就不需要第二条命令。会话启动时会发现 Homebrew 中的新版本，并在后台更新插件，无需等到正常的检查间隔结束。再下一个会话就会使用新版本。每个 Homebrew 版本只有一次这样的提前检查，并且在另一次检查之后可能有 5 分钟的间歇。如果更新失败，则重新按正常间隔检查。在默认的 `notify` 模式下，会话只显示通知。
 
 更旧的插件没有这个功能。请运行一次 `agy-fast update`。
 
-如需在没有网络连接时更新插件，请从 Homebrew 的副本安装。请使用完整路径，因为直接运行 `agy-fast` 可能会启动 `~/.local/bin` 中的旧副本：
+如需让插件与 Homebrew 中的版本完全一致，或在没有网络连接时更新插件，请从 Homebrew 的副本安装。请使用完整路径，因为直接运行 `agy-fast` 可能会启动 `~/.local/bin` 中的旧副本：
 
 ```sh
 AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force

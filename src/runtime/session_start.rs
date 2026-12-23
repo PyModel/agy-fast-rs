@@ -4,16 +4,13 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
-use crate::phase2::updater::state::write_update_state_from_hook;
 use crate::phase2::updater::{
-    AutoUpdateMode, consume_snapshot_update_notice, current_env, due_background_check,
-    read_installed_version, read_update_state, resolve_updater_settings,
-    spawn_background_update_check,
+    AutoUpdateMode, claim_background_check, consume_snapshot_update_notice, current_env,
+    read_installed_version, resolve_updater_settings, spawn_background_update_check,
 };
 
 use crate::runtime::mcp_server_core::{default_plugin_root, edits_format_mode_str};
@@ -268,18 +265,7 @@ async fn run_session_start_with_payload(
                 return None;
             }
             let current_version = read_installed_version(&updater_plugin_dir);
-            let state = read_update_state(&env, Some(&updater_plugin_dir));
-            if let Some(attempt) = due_background_check(
-                &state,
-                &settings,
-                &updater_plugin_dir,
-                &current_version,
-                &env,
-                Timestamp::now(),
-            )
-            // Without the record, every session start would try again.
-            && write_update_state_from_hook(attempt, &env, Some(&updater_plugin_dir)).is_ok()
-            {
+            if claim_background_check(&settings, &updater_plugin_dir, &current_version, &env) {
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
             Some((updater_plugin_dir, env, current_version))

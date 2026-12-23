@@ -13,8 +13,8 @@ use super::installer::{NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules};
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
     EnvMap, HttpClient, InstallKind, RemoteVersionInfo, UpdateRunResult, UpdateRunStatus,
-    UpdateStatePatch, constant_time_eq, merge_known_tag_commits, percent_encode_component,
-    write_update_state,
+    UpdateStatePatch, change_update_state, constant_time_eq, merge_known_tag_commits,
+    percent_encode_component,
 };
 
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -387,18 +387,18 @@ pub(crate) fn apply_native_release_update(
         &ctx.remote.git_ref,
         ctx.remote.commit_sha.as_deref(),
     );
-    let warn = match write_update_state(
-        UpdateStatePatch::for_applied(
+    let receipt = change_update_state(ctx.env, Some(ctx.plugin_dir), |saved| {
+        Some(UpdateStatePatch::for_applied(
             ctx.timestamp,
             ctx.current_version,
             &next_ver,
             ctx.remote,
             known,
-        ),
-        ctx.env,
-        Some(ctx.plugin_dir),
-    ) {
-        Ok(_) => post_warn,
+            saved.skip_is_spent(&next_ver),
+        ))
+    });
+    let warn = match receipt {
+        Ok(()) => post_warn,
         Err(err) => format!(
             "{post_warn} (warning: failed to persist update receipt: {err}; reload Desktop/IDE manually if MCP was running)"
         ),

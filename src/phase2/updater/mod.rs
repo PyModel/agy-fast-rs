@@ -39,11 +39,12 @@ pub use remote::{
     build_github_compare_url, build_github_release_url, detect_install_kind, extract_github_slug,
     fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
 };
+pub(crate) use state::change_update_state;
 pub use state::{
-    clear_skipped_version, consume_snapshot_update_notice, due_background_check,
-    parse_auto_update_mode, parse_tool_loading_mode, parse_tool_profile, parse_update_channel,
-    read_installed_version, read_update_state, read_updater_config, resolve_updater_settings,
-    skip_update_version, write_update_state, write_updater_config,
+    claim_background_check, clear_skipped_version, consume_snapshot_update_notice,
+    due_background_check, parse_auto_update_mode, parse_tool_loading_mode, parse_tool_profile,
+    parse_update_channel, read_installed_version, read_update_state, read_updater_config,
+    resolve_updater_settings, skip_update_version, write_update_state, write_updater_config,
 };
 pub use types::{
     AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL,
