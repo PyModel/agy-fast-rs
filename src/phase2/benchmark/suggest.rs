@@ -143,6 +143,11 @@ pub fn generate_tuning_recommendations_with_telemetry(
             let ctx = host.decision_context(&target_flag);
             let mitigated_corrupted =
                 diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated();
+            if mitigated_corrupted
+                && telemetry.is_some_and(|t| t.corruption_ended(m.agy_corrupted_arg_last_ms))
+            {
+                continue;
+            }
             let (command, rationale) = match diag.code {
                 "redundant-edit-file" => (
                     format!("agy-fast config --rules-profile default{target_flag}"),

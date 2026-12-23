@@ -22,7 +22,7 @@ use crate::utils::rules_profile::{
 };
 use crate::utils::swarm_rules::{
     SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
-    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, strip_marked_block,
+    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, strip_exclude_entry, strip_marked_block,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -440,37 +440,6 @@ pub fn inspect_swarm_rules_status() -> Value {
         m.insert("envOverride".into(), json!("AGY_FAST_SWARM_RULES"));
     }
     out
-}
-
-fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
-    let Some(si) = raw.find(SWARM_RULES_EXCLUDE_START) else {
-        return (false, raw.to_string());
-    };
-    let body_start = si + SWARM_RULES_EXCLUDE_START.len();
-    let Some(rel_ei) = raw[body_start..].find(SWARM_RULES_EXCLUDE_END) else {
-        return (false, raw.to_string());
-    };
-    let ei = body_start + rel_ei;
-    let kept: Vec<&str> = raw[body_start..ei]
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty() && t != item
-        })
-        .collect();
-    if kept.is_empty() {
-        let r = strip_marked_block(raw, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
-        return (r.removed, r.content);
-    }
-    let updated = format!(
-        "{}{}\n{}\n{}{}",
-        &raw[..si],
-        SWARM_RULES_EXCLUDE_START,
-        kept.join("\n"),
-        SWARM_RULES_EXCLUDE_END,
-        &raw[ei + SWARM_RULES_EXCLUDE_END.len()..]
-    );
-    (updated != raw, updated)
 }
 
 /// Remove the Swarm CLI blocks that session starts wrote into workspaces.

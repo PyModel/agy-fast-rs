@@ -14,7 +14,7 @@ use super::{
     ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
     find_marked_span, has_unsafe_control_chars, is_invalid_optional_entry, is_real_dir,
-    is_valid_git_head, upsert_marked_block,
+    is_valid_git_head, strip_marked_block, upsert_marked_block,
 };
 
 pub(super) struct GitRepoInfo {
@@ -287,6 +287,57 @@ fn ensure_git_info_exclude_entry_sync(
     })
 }
 
+/// Removes one entry of the managed block, and the block with its last entry.
+pub(crate) fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
+    let Some(si) = raw.find(SWARM_RULES_EXCLUDE_START) else {
+        return (false, raw.to_string());
+    };
+    let body_start = si + SWARM_RULES_EXCLUDE_START.len();
+    let Some(rel_ei) = raw[body_start..].find(SWARM_RULES_EXCLUDE_END) else {
+        return (false, raw.to_string());
+    };
+    let ei = body_start + rel_ei;
+    let kept: Vec<&str> = raw[body_start..ei]
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && t != item
+        })
+        .collect();
+    if kept.is_empty() {
+        let r = strip_marked_block(raw, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+        return (r.removed, r.content);
+    }
+    let updated = format!(
+        "{}{}\n{}\n{}{}",
+        &raw[..si],
+        SWARM_RULES_EXCLUDE_START,
+        kept.join("\n"),
+        SWARM_RULES_EXCLUDE_END,
+        &raw[ei + SWARM_RULES_EXCLUDE_END.len()..]
+    );
+    (updated != raw, updated)
+}
+
+/// Takes back an entry that [`ensure_git_info_exclude_entry`] added.
+pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) {
+    let Ok(bytes) = read_regular_file_nofollow_bounded(
+        &added.exclude_path,
+        SWARM_RULES_TARGET_MAX_BYTES,
+        false,
+    ) else {
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
+    let (changed, next) = strip_exclude_entry(&text, &added.entry);
+    if changed {
+        // The entry is harmless, so a failure here needs no report.
+        let _ = write_file_atomically_sync(&added.exclude_path, &next);
+    }
+}
+
 /// Ensures `rel_posix_path` is listed inside `<git_common_dir>/info/exclude`.
 pub async fn ensure_git_info_exclude_entry(
     git_common_dir: &Path,
@@ -298,4 +349,46 @@ pub async fn ensure_git_info_exclude_entry(
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_exclude_entry_leaves_the_other_lines() -> std::io::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let info = repo.path().join("info");
+        std::fs::create_dir(&info)?;
+        let exclude = info.join("exclude");
+        for before in ["", "*.log\n", "# mine\n/build\n"] {
+            std::fs::write(&exclude, before)?;
+            let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
+                .filter(|res| res.added)
+                .ok_or_else(|| std::io::Error::other("no entry added"))?;
+            assert!(std::fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+            remove_git_info_exclude_entry_sync(&added);
+            assert_eq!(std::fs::read_to_string(&exclude)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_exclude_entry_leaves_the_other_managed_entries() -> std::io::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let add = |path: &str| {
+            ensure_git_info_exclude_entry_sync(repo.path(), path)
+                .filter(|res| res.added)
+                .ok_or_else(|| std::io::Error::other("no entry added"))
+        };
+        add("a/GEMINI.md")?;
+        let second = add("b/GEMINI.md")?;
+        remove_git_info_exclude_entry_sync(&second);
+        let text = std::fs::read_to_string(&second.exclude_path)?;
+        assert!(
+            text.contains("/a/GEMINI.md") && !text.contains("/b/GEMINI.md"),
+            "{text}"
+        );
+        Ok(())
+    }
 }

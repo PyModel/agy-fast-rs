@@ -11,6 +11,7 @@ pub mod gitignore;
 pub mod host_compat;
 pub mod mcp_cwd;
 pub mod output_filter;
+pub(crate) mod plan_mode;
 pub(crate) mod revision;
 pub mod rules_profile;
 pub(crate) mod saved_settings;

@@ -334,6 +334,22 @@ pub(crate) fn print_doctor_text_report(
             skills.get("dir").and_then(Value::as_str).unwrap_or("")
         );
     }
+    if let Some(plan) = sub("hostHygiene", "cliPlanMode") {
+        let missing: Vec<String> = plan
+            .get("missingRules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(Value::to_string)
+            .collect();
+        if !missing.is_empty() {
+            println!(
+                "  - Plan mode   : a headless plan-mode run (agy -p --mode plan) ends without an answer at its first agy-fast call; to approve the read-only tools, add {} to permissions.allow in {}, and remove \"ask\" and \"deny\" rules that cover them",
+                missing.join(", "),
+                plan.get("settings").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+    }
     if check_storage {
         println!("  - Swarm brief : agy-fast swarm-brief{scope}");
     }

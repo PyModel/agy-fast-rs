@@ -116,3 +116,25 @@ agy-fast uninstall
 - **Symptom:** A dialog says that Apple could not verify `agy-fast-mcp`, or the command ends with `Killed: 9`.
 - **Cause:** A browser downloaded the release archive and Finder unpacked it, so macOS put the binary in quarantine. The release binaries are not notarized by Apple.
 - **Fix:** Click **Done**, delete the unpacked copy, and use the one-line installer or Homebrew. They verify the SHA-256 checksum and do not cause quarantine. For an offline install, give the downloaded archive to the installer: `./scripts/install.sh --archive <tar.gz> --checksum <sha256 file>`.
+
+## 16. A Headless Plan-Mode Run Ends Without an Answer
+
+- **Symptom:** `agy -p --mode plan`, or `agy -p "/plan ..."`, returns the status `SUCCESS` and an empty answer. The transcript ends with `user denied permission for mcp(agy-fast_fast/batch_search)`. `agy-fast doctor` prints `Plan mode`.
+- **Cause:** In plan mode, `agy` (tested with 1.6.2 and 1.6.3) asks for approval of each MCP call that no `allow` rule covers. A headless run has nobody to ask, so `agy` refuses the call and ends the run. Other headless modes approve MCP calls. `agy` runs no hook for a refused call, so agy-fast telemetry shows no error.
+- **Fix:** Add the three read-only tools to `~/.gemini/antigravity-cli/settings.json`, and keep the rules that are there. An `ask` or `deny` rule for the same tool wins over an `allow` rule. Rules in the shared `~/.gemini/config/config.json` (`userSettings.globalPermissionGrants`) count too. For one run only, give the same JSON to `agy --settings`.
+
+  ```json
+  {
+    "permissions": {
+      "allow": [
+        "mcp(agy-fast_fast/batch_search)",
+        "mcp(agy-fast_fast/read_slices)",
+        "mcp(agy-fast_fast/quick_outline)"
+      ]
+    }
+  }
+  ```
+
+  Do not use `mcp(agy-fast_fast/*)` for read-only sessions: it also approves `apply_edits` and `run_checks`, which change files and run commands.
+
+Until the rules are there, the startup message tells a plan-mode session to use the built-in file tools, and routing reminders stay silent. With the three rules, the message tells the session to call only these tools, because a refused `apply_edits` or `run_checks` call ends the run too. agy-fast cannot see rules from `agy --settings` or the `--dangerously-skip-permissions` flag, so such a session gets the same message.

@@ -116,3 +116,25 @@ agy-fast uninstall
 - **症状：** 对话框提示 Apple 无法验证 `agy-fast-mcp`，或命令以 `Killed: 9` 结束。
 - **原因：** 发布归档由浏览器下载并由访达解压，因此 macOS 隔离了该二进制文件。发布版二进制文件没有经过 Apple 公证。
 - **解决方法：** 点击 **完成**，删除解压出的副本，改用一行命令安装器或 Homebrew。它们会校验 SHA-256，且不会触发隔离。离线安装时，请把下载的归档交给安装器：`./scripts/install.sh --archive <tar.gz> --checksum <sha256 file>`。
+
+## 16. 无界面的计划模式运行结束时没有回答
+
+- **现象：** `agy -p --mode plan` 或 `agy -p "/plan ..."` 返回状态 `SUCCESS`，但回答为空。会话记录以 `user denied permission for mcp(agy-fast_fast/batch_search)` 结尾。`agy-fast doctor` 会输出 `Plan mode`。
+- **原因：** 在计划模式下，对于没有 `allow` 规则的每个 MCP 调用，`agy`（已用 1.6.2 和 1.6.3 测试）都会请求批准。无界面运行没有人可以批准，因此 `agy` 会拒绝调用并结束运行。其他无界面模式会批准 MCP 调用。`agy` 不会为被拒绝的调用运行任何钩子，因此 agy-fast 遥测不会显示错误。
+- **解决方法：** 将三个只读工具添加到 `~/.gemini/antigravity-cli/settings.json`，并保留已有的规则。针对同一工具的 `ask` 或 `deny` 规则优先于 `allow` 规则。共享文件 `~/.gemini/config/config.json`（`userSettings.globalPermissionGrants`）中的规则同样有效。如果只需用于一次运行，请将同样的 JSON 传给 `agy --settings`。
+
+  ```json
+  {
+    "permissions": {
+      "allow": [
+        "mcp(agy-fast_fast/batch_search)",
+        "mcp(agy-fast_fast/read_slices)",
+        "mcp(agy-fast_fast/quick_outline)"
+      ]
+    }
+  }
+  ```
+
+  不要为只读会话使用 `mcp(agy-fast_fast/*)`：它还会批准会修改文件的 `apply_edits` 和会运行命令的 `run_checks`。
+
+在添加这些规则之前，启动消息会让计划模式会话使用内置文件工具，路由提醒也不会出现。添加这三条规则后，启动消息会要求会话只调用这三个工具，因为被拒绝的 `apply_edits` 或 `run_checks` 调用同样会结束运行。agy-fast 无法看到 `agy --settings` 中的规则或 `--dangerously-skip-permissions` 标志，因此这类会话也会收到同样的消息。

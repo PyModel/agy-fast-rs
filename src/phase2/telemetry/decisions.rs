@@ -3,7 +3,7 @@
 
 use crate::phase2::benchmark::suggest::TuningRecommendation;
 
-use super::TelemetrySummary;
+use super::{TelemetrySummary, ToolTelemetryStats};
 
 /// Optional host/config context used to tailor telemetry recommendations and avoid
 /// suggesting settings that are already active or unsafe for the current host profile.
@@ -49,6 +49,34 @@ impl TelemetryDecisionContext<'_> {
     }
 }
 
+/// Hook events. Their own deadlines bound them, and many hooks start together when a host starts
+/// many sessions, so a slow tail shows host load and not a workspace problem.
+const HOOK_TOOLS: [&str; 2] = ["session_start", "routing_reminder"];
+const SLOW_HOOK_P50_US: u64 = 250_000;
+
+fn slow_hook_recommendation(stats: &ToolTelemetryStats) -> Option<TuningRecommendation> {
+    if stats.calls < 5 || stats.p50_us < SLOW_HOOK_P50_US {
+        return None;
+    }
+    let rationale = if stats.tool == "session_start" {
+        "The session waits for this hook. Check the host load, and the time that `git status` takes in the workspace."
+    } else {
+        "The session waits for this hook. Check the host load."
+    };
+    Some(TuningRecommendation {
+        id: format!("telemetry-slow-{}", stats.tool),
+        severity: "info".to_owned(),
+        evidence: format!(
+            "{} median latency reached {} ms across {} calls.",
+            stats.tool,
+            stats.p50_us / 1000,
+            stats.calls
+        ),
+        command: format!("agy-fast telemetry slow --tool {}", stats.tool),
+        rationale: rationale.to_owned(),
+    })
+}
+
 /// Evaluate a [`TelemetrySummary`] and emit deterministic, actionable recommendations.
 #[must_use]
 pub fn evaluate_telemetry_decisions(
@@ -84,7 +112,10 @@ pub fn evaluate_telemetry_decisions_with_context(
         .get("corrupted_host_args")
         .copied()
         .unwrap_or(0);
-    if corrupted_count >= 2 {
+    // Old corruption leaves nothing to do once telemetry shows that the active mitigation works.
+    let solved =
+        ctx.corrupted_args_already_mitigated() && summary.corrupted_args_quiet_until.is_some();
+    if corrupted_count >= 2 && !solved {
         let (command, rationale) = ctx.corrupted_args_fix();
         let severity = if ctx.corrupted_args_already_mitigated() {
             "info"
@@ -221,6 +252,10 @@ pub fn evaluate_telemetry_decisions_with_context(
     }
 
     for tool_stats in &summary.by_tool {
+        if HOOK_TOOLS.contains(&tool_stats.tool.as_str()) {
+            recs.extend(slow_hook_recommendation(tool_stats));
+            continue;
+        }
         // Exclude inline `verify` execution time (including pre-v0.8.0 inline-verify records) so
         // slow user build/test suites inside `apply_edits(verify=...)` do not trigger false alerts.
         let eval_p95_us = if tool_stats.has_alert_latency_stats {
@@ -275,4 +310,138 @@ pub fn evaluate_telemetry_decisions_with_context(
     }
 
     recs
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::phase2::telemetry::{TelemetryFilter, aggregate_events};
+    use crate::utils::telemetry::{ReadEventsResult, TelemetryEvent};
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    fn event(
+        tool: &str,
+        surface: &str,
+        hour: u64,
+        total_us: u64,
+        error: Option<&str>,
+    ) -> TelemetryEvent {
+        serde_json::from_value(json!({
+            "v": 1, "ts_ms": hour * HOUR_MS, "surface": surface, "tool": tool, "ws": "ws:1",
+            "total_us": total_us, "batch_size": 3, "ok": error.is_none(), "error_code": error,
+        }))
+        .unwrap_or_else(|err| unreachable!("sample event: {err}"))
+    }
+
+    fn filtered(events: Vec<TelemetryEvent>, filter: &TelemetryFilter) -> TelemetrySummary {
+        let read = ReadEventsResult {
+            events,
+            corrupt_lines: 0,
+            files_read: 1,
+            total_bytes: 0,
+            read_errors: 0,
+            gap_markers: Vec::new(),
+        };
+        aggregate_events(&read, filter)
+    }
+
+    fn summary(events: Vec<TelemetryEvent>) -> TelemetrySummary {
+        filtered(events, &TelemetryFilter::default())
+    }
+
+    fn recommends(summary: &TelemetrySummary, edits_format: &str, id: &str) -> bool {
+        let ctx = TelemetryDecisionContext {
+            tool_loading: Some("lazy"),
+            acp_eager_risk: Some(true),
+            edits_format: Some(edits_format),
+            ..TelemetryDecisionContext::default()
+        };
+        evaluate_telemetry_decisions_with_context(summary, &ctx)
+            .iter()
+            .any(|rec| rec.id == id)
+    }
+
+    /// Two corrupted calls in hours 1 and 2, then `count` good calls in `hour`.
+    fn corrupted_then_good(surface: &str, hour: u64, count: usize) -> Vec<TelemetryEvent> {
+        let mut events = vec![event("batch_search", surface, hour, 10, None); count];
+        for hour in [1, 2] {
+            events.push(event(
+                "apply_edits",
+                "mcp",
+                hour,
+                10,
+                Some("corrupted_host_args"),
+            ));
+        }
+        events
+    }
+
+    #[test]
+    fn corrupted_arguments_are_history_after_a_day_of_good_calls_with_the_fix_active() {
+        let shown = |surface: &str, hour, count, format: &str| {
+            recommends(
+                &summary(corrupted_then_good(surface, hour, count)),
+                format,
+                "telemetry-corrupted-host-args",
+            )
+        };
+        assert!(!shown("mcp", 26, 100, "string"));
+        assert!(shown("mcp", 25, 100, "string"), "less than a day");
+        assert!(shown("mcp", 26, 99, "string"), "too few calls to prove it");
+        assert!(shown("mcp", 26, 100, "array"), "no fix is active");
+        assert!(
+            shown("cli", 26, 100, "string"),
+            "CLI calls do not pass the MCP host"
+        );
+    }
+
+    #[test]
+    fn a_filter_does_not_hide_corruption_in_another_tool() {
+        let mut events = corrupted_then_good("mcp", 26, 100);
+        let only_search = TelemetryFilter {
+            tool: Some("batch_search".to_owned()),
+            ..TelemetryFilter::default()
+        };
+        let quiet = filtered(events.clone(), &only_search);
+        assert!(quiet.corrupted_args_quiet_until.is_some());
+        let hour = |h: i64| Some(h * 3_600_000);
+        assert!(quiet.corruption_ended(hour(2)));
+        assert!(
+            !quiet.corruption_ended(hour(3)),
+            "a transcript shows newer corruption"
+        );
+        assert!(!quiet.corruption_ended(Some(i64::MAX)), "no time is known");
+        events.push(event(
+            "apply_edits",
+            "mcp",
+            26,
+            10,
+            Some("corrupted_host_args"),
+        ));
+        assert!(
+            filtered(events, &only_search)
+                .corrupted_args_quiet_until
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_slow_hook_tail_is_host_load_but_a_slow_median_is_reported() {
+        const ID: &str = "telemetry-slow-session_start";
+        let starts = |slow: u64| {
+            summary(
+                (0..10)
+                    .map(|i| {
+                        let us = if i < slow { 1_000_000 } else { 20_000 };
+                        event("session_start", "hook", i, us, None)
+                    })
+                    .collect(),
+            )
+        };
+        assert!(!recommends(&starts(3), "string", ID));
+        assert!(recommends(&starts(8), "string", ID));
+    }
 }

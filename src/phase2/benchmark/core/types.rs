@@ -174,6 +174,9 @@ pub struct BenchmarkMetrics {
     pub agy_corrupted_arg_calls: u64,
     pub agy_corrupted_arg_wasted_sec: f64,
     pub agy_corrupted_arg_wasted_out_tokens: u64,
+    /// Time of the latest corrupted call. A call without a time counts as `i64::MAX`.
+    #[serde(skip)]
+    pub agy_corrupted_arg_last_ms: Option<i64>,
     pub swarm_worker_sessions: u64,
     pub swarm_worker_sessions_with_agy_fast: u64,
     pub multi_mcp_turns: u64,

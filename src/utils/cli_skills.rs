@@ -412,19 +412,24 @@ pub(crate) fn measure_cli_skills(
     Some(found)
 }
 
-/// Whether the CLI session that writes `transcript` probably has no MCP tools.
+/// `<gemini>/antigravity-cli` of the CLI session that writes `transcript`.
 ///
 /// The transcript path names the Gemini root in use, which `HOME` does not when the host runs with
-/// another one. Other hosts keep their transcripts elsewhere, so they give `false`.
-/// When `agy` is known to be `>= 1.6.2`, CLI sessions retain MCP tools under large skill sets and
-/// return `false` without scanning the skills directory.
-pub(crate) fn cli_session_may_lack_mcp(transcript: &Path, deadline: Instant) -> bool {
-    let Some(app) = transcript
+/// another one. Other hosts keep their transcripts elsewhere, so they give `None`.
+pub(crate) fn cli_app_dir(transcript: &Path) -> Option<&Path> {
+    transcript
         .ancestors()
         .find(|dir| dir.file_name() == Some(OsStr::new("brain")))
         .and_then(Path::parent)
         .filter(|app| app.is_absolute() && app.file_name() == Some(OsStr::new(CLI_APP_DIR)))
-    else {
+}
+
+/// Whether the CLI session that writes `transcript` probably has no MCP tools.
+///
+/// When `agy` is known to be `>= 1.6.2`, CLI sessions retain MCP tools under large skill sets and
+/// return `false` without scanning the skills directory.
+pub(crate) fn cli_session_may_lack_mcp(transcript: &Path, deadline: Instant) -> bool {
+    let Some(app) = cli_app_dir(transcript) else {
         return false;
     };
     let skills_budget = deadline.saturating_duration_since(Instant::now());

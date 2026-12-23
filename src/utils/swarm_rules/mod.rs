@@ -13,7 +13,11 @@ use serde_json::Value;
 
 mod git;
 pub use git::ensure_git_info_exclude_entry;
-use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info, write_file_atomically_sync};
+pub(crate) use git::strip_exclude_entry;
+use git::{
+    TrackedState, is_git_tracked_file, remove_git_info_exclude_entry_sync, resolve_git_repo_info,
+    write_file_atomically_sync,
+};
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user,
@@ -71,6 +75,7 @@ pub enum SwarmRulesSyncStatus {
     SkippedSymlink,
     SkippedBinary,
     SkippedTracked,
+    SkippedReadOnly,
     SkippedSizeCap,
     Unchanged,
     Created,
@@ -522,6 +527,19 @@ pub fn strip_marked_block(
     }
 }
 
+/// Whether this process can create a file in `dir`, with file modes and a sandbox taken into account.
+fn is_writable_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, access};
+        access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir())
+    }
+}
+
 async fn is_safe_swarm_rules_workspace(
     workspace_dir: &Path,
     plugin_dir: &Path,
@@ -801,12 +819,19 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         };
     }
 
-    let git_info = resolve_git_repo_info(&canon_ws).await;
-    let mut exclude_path: Option<String> = None;
-    let mut exclude_entry: Option<String> = None;
-    let mut exclude_updated = false;
+    // A sandbox reports each refused write as a fault of the run, so do not try one.
+    if !is_writable_dir(&canon_ws) {
+        return SwarmRulesSyncResult {
+            status: SwarmRulesSyncStatus::SkippedReadOnly,
+            file_path: Some(gemini_path),
+            exclude_updated: false,
+        };
+    }
 
-    if let Some(info) = git_info {
+    // Before the rules file, so that an interrupted sync never leaves that file visible to Git.
+    let mut added_exclude: Option<ExcludeEntryResult> = None;
+    let mut exclude_target: Option<(PathBuf, String)> = None;
+    if let Some(info) = resolve_git_repo_info(&canon_ws).await {
         let rel_posix = to_posix_path(&relative_path(&info.repo_root, &gemini_path));
         let tracked = is_git_tracked_file(&info.repo_root, &rel_posix).await;
         if tracked != TrackedState::Untracked {
@@ -816,14 +841,11 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
                 exclude_updated: false,
             };
         }
-        if existing_text.is_none()
-            && let Some(ex_res) =
-                ensure_git_info_exclude_entry(&info.git_common_dir, &rel_posix).await
-            && ex_res.added
-        {
-            exclude_path = Some(ex_res.exclude_path.to_string_lossy().into_owned());
-            exclude_entry = Some(ex_res.entry);
-            exclude_updated = true;
+        if existing_text.is_none() {
+            added_exclude = ensure_git_info_exclude_entry(&info.git_common_dir, &rel_posix)
+                .await
+                .filter(|res| res.added);
+            exclude_target = Some((info.git_common_dir, rel_posix));
         }
     }
 
@@ -835,12 +857,36 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     .await
     .unwrap_or(false);
     if !write_ok {
+        if let Some(added) = added_exclude {
+            let rules_file = gemini_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                // Another session can have written the file, and then it needs the entry.
+                if std::fs::symlink_metadata(&rules_file).is_err() {
+                    remove_git_info_exclude_entry_sync(&added);
+                }
+            })
+            .await;
+        }
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::Error,
             file_path: Some(gemini_path),
-            exclude_updated,
+            exclude_updated: false,
         };
     }
+
+    // Again, because a session whose write failed can have taken the entry back in the meantime.
+    // The record names the entry also when another session added it, so that cleanup removes it.
+    let exclude = match exclude_target {
+        Some((common_dir, rel_posix)) => {
+            ensure_git_info_exclude_entry(&common_dir, &rel_posix).await
+        }
+        None => None,
+    };
+    let exclude_updated = added_exclude.is_some() || exclude.as_ref().is_some_and(|res| res.added);
+    let (exclude_path, exclude_entry) = exclude
+        .or(added_exclude)
+        .map(|res| (res.exclude_path.to_string_lossy().into_owned(), res.entry))
+        .unzip();
 
     let created = existing_text.is_none();
     record_tracked_swarm_rule(
