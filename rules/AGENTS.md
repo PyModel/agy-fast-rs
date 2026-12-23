@@ -1,6 +1,6 @@
 # agy-fast tool routing
 
-`read_file` is local and free. Each MCP, edit or shell call costs a model turn and can wait seconds for review, so batch the work of one turn into one call:
+Read only lines that you need. Each MCP, edit or shell call costs a model turn and can wait seconds for review, so batch the work of one turn into one call:
 
 - 2-20 searches or git reads: `batch_search {queries: [{type: text|regex|glob|fuzzy|symbol|related|git, pattern, path?, glob?, contextLines?, enclosing?}]}`
 - 1-2 small files: `read_file` in parallel. Unknown length, `>800` lines or 3+ files: `quick_outline {paths, mode: "skeleton"}`, then `read_file` with a line range. Symbol bodies: `read_slices {symbols: ["path::name"]}`
