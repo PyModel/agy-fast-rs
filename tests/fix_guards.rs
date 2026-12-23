@@ -246,6 +246,38 @@ fn a_search_uses_the_global_ignore_file_of_the_git_configuration() -> TestResult
         !after.contains("a.bak") && after.contains("a.txt"),
         "{after}"
     );
+    // Git uses the default file when an optional file is missing, and only then.
+    let default = home.join(".config").join("git");
+    fs::create_dir_all(&default)?;
+    fs::write(default.join("ignore"), "*.txt\n")?;
+    for (value, hidden, shown) in [
+        (":(optional)~/global-ignore", "a.bak", "a.txt"),
+        (":(optional)~/missing", "a.txt", "a.bak"),
+        (":(optional)", "a.txt", "a.bak"),
+    ] {
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[core]\n\texcludesFile = {value}\n"),
+        )?;
+        let found = search()?;
+        assert!(
+            !found.contains(hidden) && found.contains(shown),
+            "{value}: {found}"
+        );
+    }
+    fs::write(
+        home.join(".gitconfig"),
+        "[core]\n\texcludesFile = ~/missing\n",
+    )?;
+    let found = search()?;
+    assert!(
+        found.contains("a.bak") && found.contains("a.txt"),
+        "{found}"
+    );
+    fs::write(
+        home.join(".gitconfig"),
+        "[core]\n\texcludesFile = ~/global-ignore\n",
+    )?;
     #[cfg(unix)]
     {
         fs::rename(home.join("global-ignore"), home.join("real-ignore"))?;
