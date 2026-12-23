@@ -9,8 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Bug Fixes
 
-* **ci:** accept a release that appears during the install test ([#76](https://github.com/PyModel/agy-fast-rs/issues/76)) ([e396229](https://github.com/PyModel/agy-fast-rs/commit/e3962292006c2f8d3d3996568a79383929eabfb4))
-* **updater:** update the plugin after a Homebrew upgrade ([#75](https://github.com/PyModel/agy-fast-rs/issues/75)) ([323cd44](https://github.com/PyModel/agy-fast-rs/commit/323cd44cd107f183bd4be8e1ead1d439b9618bd8))
+* **ci:** accept a release that appears during the install test ([#76](https://github.com/PyModel/agy-fast-rs/issues/76)) ([e396229](https://github.com/PyModel/agy-fast-rs/commit/e3962292006c2f8d3d3996568a79383929eabfb4)) by @elkaix
+* **updater:** update the plugin after a Homebrew upgrade ([#75](https://github.com/PyModel/agy-fast-rs/issues/75)) ([323cd44](https://github.com/PyModel/agy-fast-rs/commit/323cd44cd107f183bd4be8e1ead1d439b9618bd8)) by @elkaix
 
 ## [0.10.0](https://github.com/PyModel/agy-fast-rs/compare/v0.9.3...v0.10.0) (2026-12-23)
 
