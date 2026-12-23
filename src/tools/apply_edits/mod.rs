@@ -36,6 +36,7 @@ use crate::utils::output_filter::{
     truncate_head_tail_with_byte_notice, truncate_with_byte_notice,
 };
 use crate::utils::spill::{SpillToolName, reserve_and_commit_spill_async};
+use crate::utils::telemetry::{scrub_command_output, scrub_secrets};
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{
     format_did_you_mean_suffix_sync, invalidate_caches_after_write,
@@ -710,17 +711,18 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             };
             let verify_prefix = format!(
                 "\n\nVerify [{status} in {}ms] `{}`:\n",
-                res.duration_ms, verify_spec.command
+                res.duration_ms,
+                scrub_secrets(&verify_spec.command)
             );
 
             let prepared_compact =
                 prepare_compact_command_output(&FormatCompactCommandOutputParams {
-                    stdout: res.stdout.clone(),
-                    stderr: res.stderr.clone(),
+                    stdout: scrub_command_output(&res.stdout),
+                    stderr: scrub_command_output(&res.stderr),
                     exit_code: res.exit_code.map(i64::from),
                     signal: res.signal.clone(),
                     timed_out: res.timed_out,
-                    error: res.error.clone(),
+                    error: res.error.as_deref().map(|e| scrub_secrets(e).into_owned()),
                     max_chars: usize::MAX / 4,
                 });
             let full_compact =

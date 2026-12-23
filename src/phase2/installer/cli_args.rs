@@ -473,7 +473,7 @@ pub fn print_help() {
            --profile full|readonly|minimal\n\
            --rules-profile default|compact\n\
            --spill on|off | --swarm-rules on|off | --telemetry on|off\n\
-           --routing-reminders on|off    Remind long sessions to batch shell searches (default on)\n\
+           --routing-reminders on|off    Remind long sessions to batch searches and to compact (default on)\n\
            --reset                       (config) Reset persisted config.json preferences\n\
            --json | --tune               (doctor, status, config) JSON output / tuning advice\n\
            -v, --version | -h, --help    Show version or help"

@@ -157,6 +157,115 @@ fn state_dir(home: &Path) -> PathBuf {
         .join("routing")
 }
 
+/// `PreInvocation` for a transcript whose last finished turn read `cached` tokens from the cache.
+fn pre_with_context(
+    home: &Path,
+    cached: u64,
+    env: Option<(&str, &str)>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    pre_with_users(home, cached, env, 2, &json!({}))
+}
+
+fn pre_with_users(
+    home: &Path,
+    cached: u64,
+    env: Option<(&str, &str)>,
+    users: usize,
+    extra: &Value,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let transcript = home.join("transcript.jsonl");
+    let turn =
+        |n: u64| json!({"type": "PLANNER_RESPONSE", "input_tokens": 1_000, "cache_read_tokens": n});
+    let result = json!({"type": "GENERIC", "content": "x".repeat(90_000)});
+    fs::write(
+        &transcript,
+        format!(
+            "{}{}\n{}\n{result}\n",
+            "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n".repeat(users),
+            turn(1),
+            turn(cached)
+        ),
+    )?;
+    let mut payload = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": CONV,
+        "transcriptPath": transcript.to_string_lossy(),
+    });
+    if let (Some(all), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+        all.extend(extra.clone());
+    }
+    let mut cmd = agy(home);
+    if let Some((key, value)) = env {
+        cmd.env(key, value);
+    }
+    reminder(&hook_with(cmd, payload.to_string().as_bytes())?)
+}
+
+#[test]
+fn a_large_context_is_reported_once_until_it_was_compacted() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    assert_eq!(pre_with_context(&home, 298_000, None)?, None);
+    assert!(
+        !state_dir(&home).exists(),
+        "a small context writes no state"
+    );
+    let off = Some(("AGY_FAST_ROUTING_REMINDERS", "off"));
+    assert_eq!(pre_with_context(&home, 311_000, off)?, None);
+
+    let notice = pre_with_context(&home, 311_000, None)?.ok_or("no notice")?;
+    assert!(
+        notice.contains("312k") && notice.contains("/compact"),
+        "{notice}"
+    );
+    assert!(notice.len() < 400, "{}", notice.len());
+    assert_eq!(pre_with_context(&home, 480_000, None)?, None, "only once");
+    assert_eq!(pre_with_context(&home, 60_000, None)?, None);
+    assert!(
+        pre_with_context(&home, 320_000, None)?.is_some(),
+        "due again after a compaction"
+    );
+
+    // The notice does not use up a search reminder.
+    for _ in 0..3 {
+        shell(&home, "rg -n a")?;
+    }
+    let search = pre_with_context(&home, 330_000, None)?.ok_or("no reminder")?;
+    assert!(search.contains("3 shell searches"), "{search}");
+    Ok(())
+}
+
+#[test]
+fn the_context_notice_needs_a_person_and_a_readable_state() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let none = json!({});
+    assert_eq!(
+        pre_with_users(&home, 400_000, None, 1, &none)?,
+        None,
+        "a one-shot run"
+    );
+    let subagent = json!({"parentConversationId": "c0ffee00-0000-4000-8000-0000000000ff"});
+    assert_eq!(pre_with_users(&home, 400_000, None, 3, &subagent)?, None);
+    assert!(!state_dir(&home).exists(), "neither used up the notice");
+
+    // The first search creates the state directory. A file over the size limit cannot be read.
+    shell(&home, "rg -n a")?;
+    fs::write(state_dir(&home).join(CONV), "s".repeat(64 * 1024 + 1))?;
+    assert_eq!(pre_with_context(&home, 400_000, None)?, None);
+    fs::remove_file(state_dir(&home).join(CONV))?;
+
+    let stale = state_dir(&home).join("old");
+    fs::write(&stale, "s")?;
+    fs::File::options()
+        .write(true)
+        .open(&stale)?
+        .set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 3600))?;
+    assert!(pre_with_context(&home, 400_000, None)?.is_some());
+    assert!(!stale.exists(), "a notice that starts a file also prunes");
+    Ok(())
+}
+
 #[test]
 fn reminds_after_three_searches_then_doubles_the_threshold() -> TestResult {
     let tmp = tempfile::tempdir()?;

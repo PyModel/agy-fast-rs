@@ -3,7 +3,7 @@ use crate::utils::output_filter::{
     format_exit_failure_label, normalize_terminal_output, prepare_compact_command_output,
     render_prepared_compact_command_output, truncate_head_tail_with_notice,
 };
-use crate::utils::telemetry::scrub_secrets;
+use crate::utils::telemetry::{scrub_command_output, scrub_secrets};
 use crate::utils::utf16::utf16_len;
 
 use super::helpers::{
@@ -191,9 +191,13 @@ fn build_full_prepared(outcomes: &[CheckRunOutcome]) -> Vec<FullPreparedEntry> {
                 MAX_CMD_ECHO_BYTES,
             );
             let full_prefix = format!("{header_line}\n$ {echo_cmd}\n");
-            let combined = combined_output(&res.stdout, &res.stderr);
+            // Like the compact answer and the spill file, this answer redacts secrets.
+            let combined = combined_output(
+                &scrub_command_output(&res.stdout),
+                &scrub_command_output(&res.stderr),
+            );
             let raw_body = if let Some(ref e) = res.error {
-                format!("spawn error: {e}")
+                format!("spawn error: {}", scrub_secrets(e))
             } else if combined.is_empty() {
                 "(no output)".to_string()
             } else {
@@ -306,8 +310,8 @@ fn build_compact_prepared(
             continue;
         };
         // The answer redacts secrets like the spill file does.
-        let stdout = scrub_secrets(&res.stdout).into_owned();
-        let stderr = scrub_secrets(&res.stderr).into_owned();
+        let stdout = scrub_command_output(&res.stdout);
+        let stderr = scrub_command_output(&res.stderr);
         if o.passed {
             let prepared_pass = prepare_compact_command_output(&FormatCompactCommandOutputParams {
                 stdout: stdout.clone(),
@@ -315,7 +319,7 @@ fn build_compact_prepared(
                 exit_code: res.exit_code.map(i64::from),
                 signal: res.signal.clone(),
                 timed_out: res.timed_out,
-                error: res.error.clone(),
+                error: res.error.as_deref().map(|e| scrub_secrets(e).into_owned()),
                 max_chars: 300,
             });
             let (body, signal_tag, truncated) = render_pass_body(&prepared_pass, &stdout, &stderr);
@@ -356,7 +360,7 @@ fn build_compact_prepared(
             exit_code: res.exit_code.map(i64::from),
             signal: res.signal.clone(),
             timed_out: res.timed_out,
-            error: res.error.clone(),
+            error: res.error.as_deref().map(|e| scrub_secrets(e).into_owned()),
             max_chars,
         });
         let pass1_ceiling = max_chars.max(utf16_len(&prepared.body_text) + 256);

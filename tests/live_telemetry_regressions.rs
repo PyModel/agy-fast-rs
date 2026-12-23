@@ -826,7 +826,7 @@ fn d9_compact_mode_shows_the_data_that_a_passing_command_prints() -> TestResult 
 // The commands need a POSIX shell.
 #[cfg(unix)]
 #[test]
-fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
+fn answers_redact_secrets_like_the_spill_file() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;
     let token = format!("ghp_{}", "a1".repeat(18));
@@ -835,11 +835,39 @@ fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
         home.join("env"),
         format!("token {token}\n{key}\npassword=hunter2hunter2\n"),
     )?;
-    for (command, expect_pass) in [("cat env", true), ("cat env; false", false)] {
-        let args = json!({"cwd": home, "commands": [command, "true"]}).to_string();
+    fs::write(
+        home.join("coloured"),
+        format!("\u{1b}[32m{token}\u{1b}[m\n\u{1b}[1m{key}\u{1b}[0m\npassword=hunter2hunter2\n"),
+    )?;
+    fs::write(
+        home.join("conf.py"),
+        format!("A = 1\nTOKEN = '{token}'\nDB_PASSWORD = 'hunter2hunter2'\n"),
+    )?;
+    let echo = format!("echo {token}");
+    let checks = |command: &str, mode: &str| json!({"cwd": home, "commands": [command, "true"], "outputMode": mode});
+    let edit = |command: &str| json!({"cwd": home, "verify": command, "edits": [{"path": "new.txt", "create": "x\n", "overwrite": true}]});
+    for (tool, args, expect_pass) in [
+        ("run_checks", checks("cat env", "compact"), true),
+        ("run_checks", checks("cat env; false", "compact"), false),
+        ("run_checks", checks("cat env", "full"), true),
+        ("run_checks", checks("cat env >&2; false", "full"), false),
+        ("apply_edits", edit("cat env; false"), false),
+        ("run_checks", checks("cat coloured", "compact"), true),
+        ("run_checks", checks("cat coloured", "full"), true),
+        ("apply_edits", edit("cat coloured; false"), false),
+        // The commands themselves, and the source lines around an error.
+        ("run_checks", checks(&echo, "compact"), true),
+        ("run_checks", checks(&echo, "full"), true),
+        ("apply_edits", edit(&format!("{echo}; false")), false),
+        (
+            "run_checks",
+            checks("echo 'conf.py:2: error: bad'; cat env; false", "compact"),
+            false,
+        ),
+    ] {
         let out = agy(&home)
             .env("AGY_FAST_SPILL_DIR", home.join("spills"))
-            .args(["--cli", "run_checks", "--json", &args])
+            .args(["--cli", tool, "--json", &args.to_string()])
             .output_busy_retry()?;
         let text = String::from_utf8(out.stdout)?;
         assert_eq!(text.contains("FAIL"), !expect_pass, "{text}");
@@ -848,6 +876,54 @@ fn compact_answers_redact_secrets_like_the_spill_file() -> TestResult {
         }
         assert!(text.contains("[REDACTED]"), "{text}");
     }
+    // The key begins above the source lines that the answer shows.
+    let end = "-----END PRIVATE KEY-----";
+    for (data, blank, last) in [
+        (
+            "MIIEvQx7Tz0kPqW3nVb8YhR2sLdF9uJcA5gXeK1oZi6MwNtB4rSaHyQfGjUlCp7D",
+            0,
+            end,
+        ),
+        // An Ed25519 body that does not look random, and a key after blank lines. Both have no END.
+        (
+            "MC4CAQAwBQYDK2VwBCIEIOCu9DW/iq/4BDEQfoA7/465jKitjogXSJUAgm+5nSUV",
+            0,
+            "",
+        ),
+        (
+            "x7Tz0kPqW3nVb8YhR2sLdF9uJcA5gXeK1oZi6MwNtB4rSaHyQfGjUlCp7DaB3dE4",
+            9,
+            "",
+        ),
+    ] {
+        let body = format!("{}{}", "\n".repeat(blank), format!("{data}\n").repeat(8));
+        fs::write(
+            home.join("key.py"),
+            format!("K = \"\"\"\n-----BEGIN PRIVATE KEY-----\n{body}{last}\n\"\"\"\n"),
+        )?;
+        let at = blank + 7;
+        let command = format!("echo 'key.py:{at}: error: bad'; false");
+        let args = checks(&command, "compact").to_string();
+        let out = agy(&home)
+            .args(["--cli", "run_checks", "--json", &args])
+            .output_busy_retry()?;
+        let text = String::from_utf8(out.stdout)?;
+        assert!(
+            text.contains(&format!("@ key.py:{}-{}", at - 2, at + 2)) && !text.contains(data),
+            "{text}"
+        );
+    }
+    // Markers without a key hide nothing else.
+    fs::write(
+        home.join("pem.py"),
+        "A = '-----BEGIN PRIVATE KEY-----'\nwidth = 64\nB = '-----END PRIVATE KEY-----'\n",
+    )?;
+    let args = checks("echo 'pem.py:2: error: bad'; false", "compact").to_string();
+    let out = agy(&home)
+        .args(["--cli", "run_checks", "--json", &args])
+        .output_busy_retry()?;
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("width = 64"), "{text}");
     Ok(())
 }
 

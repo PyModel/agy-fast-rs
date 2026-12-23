@@ -207,3 +207,54 @@ fn a_version_that_nobody_can_read_is_an_error() -> TestResult {
     assert!(!run(writer.into())?.success());
     Ok(())
 }
+
+/// A search leaves out the files that `git status` leaves out.
+#[test]
+fn a_search_uses_the_global_ignore_file_of_the_git_configuration() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let (home, repo) = (tmp.path().join("home"), tmp.path().join("repo"));
+    fs::create_dir_all(repo.join(".git").join("info"))?;
+    fs::create_dir_all(&home)?;
+    fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(repo.join("a.bak"), "needle_x\n")?;
+    fs::write(repo.join("a.txt"), "needle_x\n")?;
+    fs::write(home.join("global-ignore"), "*.bak\n")?;
+    let search = || -> Result<String, Box<dyn std::error::Error>> {
+        let out = Command::new(Path::new(env!("CARGO_BIN_EXE_agy-fast-mcp")))
+            .args(["--cli", "search", "--text", "needle_x"])
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("AGY_FAST_TELEMETRY", "0")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .output()?;
+        assert!(out.status.success(), "{:?}", out.status);
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    let before = search()?;
+    assert!(
+        before.contains("a.bak") && before.contains("a.txt"),
+        "{before}"
+    );
+    fs::write(
+        home.join(".gitconfig"),
+        "[core]\n\texcludesFile = ~/global-ignore\n",
+    )?;
+    let after = search()?;
+    assert!(
+        !after.contains("a.bak") && after.contains("a.txt"),
+        "{after}"
+    );
+    #[cfg(unix)]
+    {
+        fs::rename(home.join("global-ignore"), home.join("real-ignore"))?;
+        std::os::unix::fs::symlink(home.join("real-ignore"), home.join("global-ignore"))?;
+        let linked = search()?;
+        assert!(
+            !linked.contains("a.bak") && linked.contains("a.txt"),
+            "{linked}"
+        );
+    }
+    Ok(())
+}

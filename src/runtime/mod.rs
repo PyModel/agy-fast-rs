@@ -3,6 +3,7 @@
 //! and `SessionStart` hook (`src/session-start.ts`).
 
 pub mod cli_runner;
+mod context_notice;
 pub mod mcp_server_core;
 pub mod routing_hook;
 pub mod session_start;

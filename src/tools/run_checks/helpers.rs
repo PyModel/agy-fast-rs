@@ -9,6 +9,7 @@ use crate::utils::output_filter::{
     TruncateMode, compute_water_fill_budgets, fit_sections_to_budget, fit_sections_to_byte_budget,
     format_exit_failure_label, normalize_terminal_output,
 };
+use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{js_trim, slice_safe_chars, slice_utf8_bytes, utf16_len};
 
 use super::{
@@ -118,12 +119,13 @@ pub(super) fn cap_cmd_display(cmd: &str, max_cmd_chars: usize, max_cmd_bytes: us
     )
 }
 
+/// The command as it is shown: on one line and without secrets.
 pub(super) fn flatten_one_line_cmd(cmd: &str) -> String {
     let replaced = WS_RUN_RE.as_ref().map_or_else(
         || cmd.to_string(),
         |re| re.replace_all(cmd, " ").into_owned(),
     );
-    js_trim(&replaced).to_string()
+    scrub_secrets(js_trim(&replaced)).into_owned()
 }
 
 pub(super) fn sanitize_one_line_cmd(cmd: &str) -> String {
