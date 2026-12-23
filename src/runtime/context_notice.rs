@@ -68,8 +68,8 @@ pub(super) fn user_came_back(payload: &Value) -> bool {
 }
 
 fn has_two_user_messages(mut transcript: impl Read) -> bool {
-    // Quotes inside a tool result are escaped, so only a real step matches.
-    const NEEDLE: &[u8] = br#""type":"USER_INPUT""#;
+    // Quotes inside a tool result are escaped, so only the type of a real step matches.
+    const NEEDLE: &[u8] = br#""USER_INPUT""#;
     let mut buf = vec![0; 256 * 1024];
     let (mut kept, mut seen) = (0, 0);
     while let Some(free) = buf.get_mut(kept..)

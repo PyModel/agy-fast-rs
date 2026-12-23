@@ -73,12 +73,17 @@ static ENV_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static CODE_VALUE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^&?[A-Za-z_][A-Za-z_.]*(?:::|[(<])").ok());
 
-/// `host:5432?user=x`: the `@` that follows belongs to the query or the fragment.
-fn is_host_and_port(userinfo: &str) -> bool {
-    userinfo.split_once(':').is_some_and(|(_, rest)| {
-        let after_port = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-        after_port.len() < rest.len() && after_port.starts_with(['?', '#'])
-    })
+/// `db://host:5432?user=x@y`: the `@` belongs to the query. A password could look similar, so the text
+/// must hold a port and a parameter, and `http` addresses are always redacted.
+fn is_host_and_port(scheme: &str, userinfo: &str) -> bool {
+    let Some((_, rest)) = userinfo.split_once(':') else {
+        return false;
+    };
+    let query = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    !scheme.to_ascii_lowercase().starts_with("http")
+        && (1..=5).contains(&(rest.len() - query.len()))
+        && query.starts_with(['?', '#'])
+        && query.contains('=')
 }
 
 /// Whether the text after a prefixed name is a reference, code or a message, and not the secret.
@@ -103,125 +108,34 @@ fn is_not_a_secret(separator: &str, value: &str) -> bool {
     is_message || CODE_VALUE_RE.as_ref().is_some_and(|re| re.is_match(value))
 }
 
-const fn is_key_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
-}
+/// How many lines after a BEGIN line can come before the first data: two headers and a blank line.
+pub(crate) const KEY_LOOKAHEAD_LINES: usize = 5;
 
-/// Splits a line into what a tool wrote before the text (a line number, a time, a name) and the last
-/// run of key characters. Quotes and other signs behind the run are ignored.
-fn split_last_run(line: &str) -> (&str, &str) {
-    let line = line.trim_end_matches(|c| !is_key_char(c));
-    let start = line
-        .rfind(|c| !is_key_char(c))
-        .and_then(|at| line.get(at..)?.chars().next().map(|c| at + c.len_utf8()))
-        .unwrap_or(0);
-    line.split_at(start)
-}
-
-/// The prefix without its numbers, which change from line to line.
-fn prefix_shape(prefix: &str) -> String {
-    let mut shape = String::with_capacity(prefix.len());
-    for c in prefix.chars() {
-        if !c.is_ascii_digit() {
-            shape.push(c);
-        } else if !shape.ends_with('0') {
-            shape.push('0');
-        }
-    }
-    shape
-}
-
-/// Whether a text holds no word. The letters of `2026-12-23T12:00:01Z` are no word.
-fn has_no_word(text: &str) -> bool {
-    text.split_whitespace()
-        .all(|part| part.chars().filter(|c| c.is_alphabetic()).count() <= 2)
-}
-
-/// Whether a short run can be the end of a key, and not a word such as `ok` or `FAILED`.
-fn is_key_end(run: &str) -> bool {
-    let has = |test: fn(&u8) -> bool| run.as_bytes().iter().any(test);
-    (run.ends_with('=') && run.len() >= 4)
-        || (has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase))
-}
-
-/// Finds the lines of key data that follow the BEGIN line of a private key.
+/// Whether a line holds a run of random base64, and not only words, names, paths or a hash.
 ///
-/// It stops at the first other line, so a text that only names the header keeps what follows. The
-/// lines can have a prefix, such as a line number, a time or a quote.
-#[derive(Default)]
-pub(crate) struct KeyDataScan {
-    state: KeyDataState,
-    /// The shape of the prefix of the last key line.
-    shape: String,
+/// Random text changes between upper case, lower case and other characters at most positions. A name
+/// such as `InvalidKeySpecException` does so at few, and a hash has one case only.
+pub(crate) fn has_key_data(line: &str) -> bool {
+    const MIN_RUN: usize = 20;
+    let class = |b: u8| match b {
+        b'A'..=b'Z' => 0,
+        b'a'..=b'z' => 1,
+        _ => 2,
+    };
+    line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+        .filter(|run| run.len() >= MIN_RUN)
+        .any(|run| {
+            // A path has many slashes, and random text has few.
+            let classes: Vec<u8> = run.bytes().filter(|b| *b != b'/').map(class).collect();
+            let changes = classes.windows(2).filter(|w| w.first() != w.last()).count();
+            classes.contains(&0) && classes.contains(&1) && changes * 5 >= run.len() * 2
+        })
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum KeyDataState {
-    #[default]
-    Start,
-    Headers,
-    Data,
-    Done,
-}
-
-impl KeyDataScan {
-    /// Full lines of a key have 64 characters. The last one is shorter.
-    const FIRST_RUN: usize = 40;
-    const NEXT_RUN: usize = 20;
-
-    /// Whether this line belongs to the key.
-    pub(crate) fn takes(&mut self, line: &str) -> bool {
-        let run = line
-            .split(|c| !is_key_char(c))
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let is_header = line.contains("Proc-Type:") || line.contains("DEK-Info:");
-        let (prefix, last) = split_last_run(line);
-        // Some tools write shorter lines. A file path or name is no key data.
-        let is_first = run >= Self::FIRST_RUN
-            || (last.len() >= Self::NEXT_RUN
-                && !last.starts_with('/')
-                && !prefix.ends_with(['.', '_']));
-        let is_last =
-            || is_key_end(last) && (has_no_word(prefix) || prefix_shape(prefix) == self.shape);
-        let (state, taken) = match self.state {
-            KeyDataState::Start | KeyDataState::Headers if is_header => {
-                (KeyDataState::Headers, true)
-            }
-            KeyDataState::Start if is_first => (KeyDataState::Data, true),
-            KeyDataState::Start if has_no_word(line) => (KeyDataState::Start, false),
-            // A blank line separates the headers from the data.
-            KeyDataState::Headers if !is_first => (KeyDataState::Start, false),
-            KeyDataState::Headers => (KeyDataState::Data, true),
-            KeyDataState::Data if run >= Self::NEXT_RUN => (KeyDataState::Data, true),
-            KeyDataState::Data if is_last() => (KeyDataState::Done, true),
-            _ => (KeyDataState::Done, false),
-        };
-        if state == KeyDataState::Data {
-            self.shape = prefix_shape(prefix);
-        }
-        self.state = state;
-        taken
-    }
-
-    /// The text behind the BEGIN marker on its own line. It can be the start of the data, or only
-    /// syntax such as `\n" +`.
-    fn takes_rest_of_begin_line(&mut self, rest: &str) -> bool {
-        let taken = self.takes(rest);
-        if !taken {
-            self.state = KeyDataState::Start;
-        }
-        taken
-    }
-
-    const fn is_done(&self) -> bool {
-        matches!(self.state, KeyDataState::Done)
-    }
-}
-
-/// Replaces private keys. A key without an END line, as in cut output, loses its data lines. One pass:
-/// a text with many BEGIN lines must not be searched again for each of them.
+/// Replaces private keys. The END line can be missing in cut output. When key data follows the BEGIN
+/// line, everything up to the next key then goes: a log can put a time, a file name or JSON around
+/// each line, so no rule tells reliably where such a key ends. Without key data, the text only names
+/// the marker, and what follows stays.
 fn redact_private_keys(text: &str) -> Cow<'_, str> {
     let (Some(begin_re), Some(end_re)) = (KEY_BEGIN_RE.as_ref(), KEY_END_RE.as_ref()) else {
         return Cow::Borrowed(text);
@@ -238,34 +152,19 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
         out.push_str("[REDACTED_PRIVATE_KEY]");
         while ends.next_if(|end| end.start() < begin.end()).is_some() {}
         let next_begin = begins.peek().map_or(text.len(), regex::Match::start);
-        if let Some(end) = ends.next_if(|end| end.start() < next_begin) {
-            done = end.end();
-            continue;
-        }
-        done = begin.end();
-        let mut scan = KeyDataScan::default();
-        let mut line_start = done;
-        // Not past the next key: it could be on a line that this one takes.
-        for line in text
-            .get(done..next_begin)
+        done = if let Some(end) = ends.next_if(|end| end.start() < next_begin) {
+            end.end()
+        } else if text
+            .get(begin.end()..next_begin)
             .unwrap_or_default()
-            .split_inclusive('\n')
+            .lines()
+            .take(KEY_LOOKAHEAD_LINES + 1)
+            .any(has_key_data)
         {
-            let content = line.trim_end_matches(['\n', '\r']);
-            let taken = if line_start == begin.end() {
-                scan.takes_rest_of_begin_line(content)
-            } else {
-                scan.takes(content)
-            };
-            if taken {
-                // The line break stays, so the next line is still on its own.
-                done = line_start + content.len();
-            }
-            line_start += line.len();
-            if scan.is_done() {
-                break;
-            }
-        }
+            next_begin
+        } else {
+            begin.end()
+        };
     }
     out.push_str(text.get(done..).unwrap_or_default());
     Cow::Owned(out)
@@ -295,7 +194,7 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
         && let Cow::Owned(replaced) = re.replace_all(&current, |caps: &Captures<'_>| {
             let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
             let (scheme, userinfo) = (part(1), part(2));
-            if is_host_and_port(userinfo) {
+            if is_host_and_port(scheme, userinfo) {
                 format!("{scheme}{userinfo}@")
             } else {
                 format!("{scheme}[REDACTED]@")
@@ -573,6 +472,8 @@ mod tests {
             ("postgres://app:pw@db/x", "postgres://"),
             ("redis://:pw@host", "redis://"),
             ("postgres://app:p?w#1@db", "postgres://"),
+            ("postgres://app:123?secret@db", "postgres://"),
+            ("https://app:123?a=secret@host", "https://"),
             ("origin_https://user:pw@host", "origin_https://"),
             // Names without a prefix are always redacted.
             ("password=$ecretWord99", "password="),
@@ -605,110 +506,100 @@ mod tests {
         }
     }
 
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    const MARK: &str = "[REDACTED_PRIVATE_KEY]";
+    /// Random bytes in base64, and no real key.
+    const DATA: &str = "MIIEvQx7Tz0kPqW3nVb8YhR2sLdF9uJcA5gXeK1oZi6MwNtB4rSaHyQfGjUlCp7D\
+                        x2VmEo9IqTk0bWnR5zLsYc8JhPfA3uGdKv1XeZi7MtNwB6rSaOyQgHjUlCq4DF+/";
+
     #[test]
     fn private_keys_are_redacted_and_the_text_around_them_is_kept() {
-        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
-        const END: &str = "-----END PRIVATE KEY-----";
-        const MARK: &str = "[REDACTED_PRIVATE_KEY]";
-        let data = "QUJD".repeat(16);
         let is = |raw: String, expected: String| assert_eq!(scrub_secrets(&raw), expected, "{raw}");
-
         is(
-            format!("a {BEGIN}\n{data}\nQQ==\n{END} b {BEGIN}\r\n{data}\r\n{END}\nc"),
+            format!("a {BEGIN}\n{DATA}\nQQ==\n{END} b {BEGIN}\r\n{DATA}\r\n{END}\nc"),
             format!("a {MARK} b {MARK}\nc"),
         );
-        // Cut before the END line, with a short last line.
-        for last in ["QQ==", "aB3dE"] {
-            is(
-                format!("{BEGIN}\n{data}\n{last}\nFAILED\nok"),
-                format!("{MARK}\nFAILED\nok"),
-            );
-        }
-        // Only the header is named.
+        // A cut key, and a full key after it.
         is(
-            format!("expected {BEGIN} header\nat /Users/me/project/src/a.rs\nFAILED tests: 3"),
-            format!("expected {MARK} header\nat /Users/me/project/src/a.rs\nFAILED tests: 3"),
-        );
-        // The END line is missing, and the lines can have a prefix.
-        for prefix in ["", "2:", "-", "12:00:01 | ", "  \"", "> "] {
-            is(
-                format!("{prefix}{BEGIN}\n{prefix}{data}\n{prefix}{data}\nFAILED tests: 3"),
-                format!("{prefix}{MARK}\n\n\nFAILED tests: 3").replace("\n\n\n", "\n"),
-            );
-        }
-        is(
-            format!("{BEGIN}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n\n{data}\nok"),
-            format!("{MARK}\nok"),
-        );
-        is(
-            format!("K = \"{BEGIN}\\n{data}\\n{data}"),
-            format!("K = \"{MARK}"),
+            format!("a {BEGIN}\n{DATA}\nxy\nb {BEGIN}\n{DATA}\n{END}\nc"),
+            format!("a {MARK}{MARK}\nc"),
         );
     }
 
     #[test]
-    fn a_key_that_starts_on_a_line_of_key_data_is_redacted() {
-        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
-        let data = "QUJD".repeat(16);
-        for joint in [
-            data.clone(),
-            format!("{data}\n/var/lib/secrets/production/apiserver/key:"),
+    fn a_text_that_only_names_the_marker_keeps_what_follows() {
+        for after in [
+            "FAILED tests: 3",
+            "==================== FAILURES ====================",
+            "Caused by: java.security.spec.InvalidKeySpecException: bad",
+            "raise UnsupportedKeyTypeError(\"RSA2048KeysAreNotSupportedHere\")",
+            "at /Users/me/Projects/active/Crypto2/src/KeyParser.rs:42",
+            "commit 3a8f5de54c6d0d52ea5065f1553a3853ca103a66",
+            "0123456789012345678901234567890123456789",
         ] {
-            let raw = format!("{BEGIN}\n{joint}{BEGIN}\n{data}\n-----END PRIVATE KEY-----\nok");
-            let scrubbed = scrub_secrets(&raw);
-            assert!(
-                !scrubbed.contains("QUJD") && scrubbed.ends_with("\nok"),
-                "{scrubbed}"
-            );
-        }
-        for gap in ["\n\n", "\n", "\n2: ", "\n12:00:01 | \""] {
-            let raw = format!("{BEGIN}{gap}{}\nok", &data[..32]);
-            assert!(!scrub_secrets(&raw).contains("QUJD"), "{raw}");
+            for name in [
+                format!("expected {BEGIN} header"),
+                format!("{BEGIN}\\n\" +"),
+            ] {
+                let raw = format!("{name}\n{after}\nlast line");
+                assert_eq!(scrub_secrets(&raw), raw.replace(BEGIN, MARK));
+            }
         }
     }
 
-    /// Cut keys in every mix of line prefix, line width, line end and last line.
+    /// Cut keys in the formats that logs and tools give them.
     #[test]
-    fn cut_keys_are_redacted_in_every_line_format() {
-        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
-        let data = "QUJDREVG".repeat(24);
-        let prefixes = [
-            "",
-            "  ",
-            "2:",
-            "17: ",
-            "-",
-            "+ ",
-            "> ",
-            "\"",
-            "12:00:01 | ",
-            "2026-12-23T12:00:01Z | ",
-            "2026-12-23T12:00:01.123456+00:00 ",
-            "[12:00:01] ",
-            "web_1  | ",
-            "Dec 23 12:00:01 host app[17]: ",
-            "INFO 2026-12-23 stdout: ",
+    fn no_part_of_a_cut_key_is_left_in_any_format() {
+        type Format = fn(usize, &str) -> String;
+        let formats: [Format; 12] = [
+            |_, l| l.to_owned(),
+            |i, l| format!("{i}: {l}"),
+            |i, l| format!("{i:>5}\t{l}"),
+            |_, l| format!("+{l}"),
+            |_, l| format!("  \"{l}\\n\" +"),
+            |i, l| format!("2026-12-23T12:00:{i:02}Z | {l}"),
+            |i, l| format!("Dec 23 12:00:{i:02} host app[17]: {l}"),
+            |i, l| format!("web_1  | [INFO] key.pem:{i}:{l}"),
+            |i, l| format!("{{\"log\":\"{l}\\n\",\"stream\":\"stdout\",\"time\":\"12:{i:02}Z\"}}"),
+            |i, l| format!("3a8f5de5 (Some Name 2026-12-23 12:00:00 +0000 {i:>2}) {l}"),
+            |i, l| {
+                if i % 3 == 0 {
+                    format!("{l}\n")
+                } else {
+                    l.to_owned()
+                }
+            },
+            |i, l| {
+                if i == 0 {
+                    format!("{l}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n")
+                } else {
+                    l.to_owned()
+                }
+            },
         ];
-        for prefix in prefixes {
-            for width in [24, 32, 64, 76] {
-                for eol in ["\n", "\r\n", "\"\n"] {
-                    for last in ["QQ==", "QUI=", "aB3dE", "QUJDREVGQUJDREVGQUI="] {
-                        let mut raw = format!("{prefix}{BEGIN}{eol}");
-                        for start in (0..data.len()).step_by(width) {
-                            let end = data.len().min(start + width);
-                            raw.push_str(&[prefix, &data[start..end], eol].concat());
-                        }
-                        raw.push_str(&[prefix, last, eol].concat());
-                        for after in ["FAILED tests: 3", "ok", "error at src/a.rs:3"] {
-                            let scrubbed =
-                                scrub_secrets(&format!("{raw}{prefix}{after}")).into_owned();
-                            assert!(
-                                !scrubbed.contains("QUJD") && !scrubbed.contains(last),
-                                "{raw}\n->\n{scrubbed}"
-                            );
-                            assert!(scrubbed.ends_with(after), "{raw}{after}\n->\n{scrubbed}");
-                        }
-                    }
+        for (n, format) in formats.iter().enumerate() {
+            for width in [24, 32, 48, 64, 76, 128] {
+                for last in ["QQ==", "aB3dE", "zz"] {
+                    let mut lines = vec![BEGIN];
+                    lines.extend(
+                        (0..DATA.len())
+                            .step_by(width)
+                            .map(|at| DATA.get(at..DATA.len().min(at + width)).unwrap_or_default()),
+                    );
+                    lines.push(last);
+                    let raw: Vec<String> = lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| format(i, l))
+                        .collect();
+                    let raw = format!("before\n{}", raw.join("\n"));
+                    let expected = format!("{}{MARK}", raw.split(BEGIN).next().unwrap_or_default());
+                    assert_eq!(
+                        scrub_secrets(&raw),
+                        expected,
+                        "format {n}, width {width}\n{raw}"
+                    );
                 }
             }
         }

@@ -877,7 +877,7 @@ fn answers_redact_secrets_like_the_spill_file() -> TestResult {
         assert!(text.contains("[REDACTED]"), "{text}");
     }
     // The key begins above the source lines that the answer shows.
-    let data = "QUJD".repeat(16);
+    let data = "MIIEvQx7Tz0kPqW3nVb8YhR2sLdF9uJcA5gXeK1oZi6MwNtB4rSaHyQfGjUlCp7D";
     let body = format!("{data}\n").repeat(8);
     fs::write(
         home.join("key.py"),
@@ -891,7 +891,7 @@ fn answers_redact_secrets_like_the_spill_file() -> TestResult {
         .output_busy_retry()?;
     let text = String::from_utf8(out.stdout)?;
     assert!(
-        text.contains("@ key.py:5-9") && !text.contains(&data),
+        text.contains("@ key.py:5-9") && !text.contains(data),
         "{text}"
     );
     // Markers without a key hide nothing else.

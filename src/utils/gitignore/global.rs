@@ -12,23 +12,28 @@ use crate::utils::fs_utils::{home_dir, read_regular_file_bounded};
 
 const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
 
+/// A relative home directory would let the workspace choose the configuration.
+fn absolute_home() -> Option<PathBuf> {
+    home_dir().filter(|home| home.is_absolute())
+}
+
 fn xdg_git_dir() -> Option<PathBuf> {
     // A relative path would depend on the workspace.
     match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
         Some(xdg) if xdg.is_absolute() => Some(xdg),
-        _ => home_dir().map(|h| h.join(".config")),
+        _ => absolute_home().map(|h| h.join(".config")),
     }
     .map(|dir| dir.join("git"))
 }
 
-/// The value of a configuration line after `=`, without quotes, escapes and a trailing comment.
-/// `None` when a backslash at the end continues it on the next line.
-fn config_value(raw: &str) -> Option<String> {
+/// The value after `=`, without quotes, escapes and a trailing comment. A backslash at the end of a
+/// line continues the value on the next one.
+fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -> String {
     let mut out = String::new();
     let mut quoted = false;
     // Length up to the last character that is quoted or not a space.
     let mut keep = 0;
-    let mut chars = raw.trim_start().chars();
+    let mut chars = first.trim_start().chars();
     while let Some(ch) = chars.next() {
         match ch {
             '"' => quoted = !quoted,
@@ -38,7 +43,10 @@ fn config_value(raw: &str) -> Option<String> {
                 Some('t') => out.push('\t'),
                 Some('b') => out.push('\u{8}'),
                 Some(escaped) => out.push(escaped),
-                None => return None,
+                None => {
+                    chars = lines.next().unwrap_or_default().chars();
+                    continue;
+                }
             },
             _ => out.push(ch),
         }
@@ -47,7 +55,7 @@ fn config_value(raw: &str) -> Option<String> {
         }
     }
     out.truncate(keep);
-    Some(out)
+    out
 }
 
 /// The last `core.excludesFile` of a Git configuration text.
@@ -71,17 +79,7 @@ fn excludes_file_of(config: &str) -> Option<String> {
         if key.starts_with(['#', ';']) {
             continue;
         }
-        let mut raw = value.to_owned();
-        let value = loop {
-            if let Some(value) = config_value(&raw) {
-                break value;
-            }
-            raw.pop();
-            let Some(next) = lines.next() else {
-                break config_value(&raw).unwrap_or_default();
-            };
-            raw.push_str(next);
-        };
+        let value = config_value(value, &mut lines);
         if in_core && key.trim().eq_ignore_ascii_case("excludesfile") {
             found = Some(value);
         }
@@ -101,7 +99,7 @@ fn expand_user_path(value: &str, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn resolve_global_gitignore_path() -> Option<PathBuf> {
-    let home = home_dir();
+    let home = absolute_home();
     let xdg = xdg_git_dir();
     // `~/.gitconfig` wins, because Git reads it last.
     let configs = match std::env::var_os("GIT_CONFIG_GLOBAL") {
@@ -203,6 +201,13 @@ mod tests {
             "a comment does not continue"
         );
         assert_eq!(of("[core]\nexcludesfile = /a\\").as_deref(), Some("/a"));
+        let long = format!(
+            "[alias]\nx = !{}y\n[core]\nexcludesfile = /a\n",
+            "z\\\n".repeat(60_000)
+        );
+        let started = Instant::now();
+        assert_eq!(of(&long).as_deref(), Some("/a"));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
     #[test]
