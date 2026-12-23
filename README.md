@@ -16,7 +16,7 @@
   English | <a href="https://github.com/PyModel/agy-fast-rs/blob/main/README.zh-CN.md">简体中文</a>
 </p>
 
-# AGY FAST
+
 
 **Built in Rust. Move faster. Use fewer tokens.**
 
