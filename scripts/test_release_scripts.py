@@ -165,6 +165,23 @@ class RetryStarvedRunsTests(unittest.TestCase):
         )
         self.assertFalse(decision_cap["rerun"])
 
+        # A job that never started gets more attempts than one whose machine was lost.
+        for attempt, starved_again, lost_again in ((2, True, True), (3, True, False), (7, True, False), (8, False, False)):
+            again = {**run, "run_attempt": attempt}
+            for case, notes, expected in (
+                (jobs, annotations, starved_again),
+                (jobs_mixed_infra, annotations_mixed, lost_again),
+            ):
+                decision = retry.decide_starved_rerun(
+                    run=again,
+                    jobs=case,
+                    annotations=notes,
+                    aggregate_jobs=["Install Matrix Report"],
+                    max_attempts=8,
+                    current_head_sha="abc123",
+                )
+                self.assertEqual(decision["rerun"], expected, (attempt, decision["reason"]))
+
         # Superseded SHA blocks rerun
         decision_old = retry.decide_starved_rerun(
             run=run,
