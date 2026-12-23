@@ -5,8 +5,8 @@
 //! pipeline) and each agy-fast call in a per-conversation marker file. A script with two or more
 //! searches is batched already, so it does not count. On `PreInvocation` it injects one short system
 //! message once the searches since the last agy-fast call or reminder cross a threshold that
-//! doubles after every reminder. Every path fails open with `{}`: a routing hint must never stop
-//! or slow a turn.
+//! doubles after every reminder. The same event carries one notice about a large context
+//! (`context_notice`). Every path fails open with `{}`: a hint must never stop or slow a turn.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::phase2::benchmark::core::{count_readonly_searches, is_agy_fast_cli_command};
+use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
@@ -24,6 +25,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
+use crate::utils::session_workspace::is_subagent_session;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
 
 /// Overrides the saved `routingReminders` preference (`on`/`off`).
@@ -206,22 +208,21 @@ fn prune_stale(dir: &Path, keep: &Path) {
     }
 }
 
-fn record(conversation: &str, marker: u8) {
-    if !reminders_enabled() {
-        return;
-    }
+/// Adds a marker and says whether it was written.
+fn record(conversation: &str, marker: u8) -> bool {
     let Some(dir) = state_dir(true) else {
-        return;
+        return false;
     };
     let path = dir.join(conversation);
     let meta = std::fs::symlink_metadata(&path);
     // A full file takes no more markers, so one long conversation stays within the read bound.
-    if meta.as_ref().is_ok_and(|m| m.len() >= MAX_STATE_BYTES) {
-        return;
+    if meta.as_ref().is_ok_and(|m| m.len() >= MAX_STATE_BYTES) || !append_marker(&path, marker) {
+        return false;
     }
-    if append_marker(&path, marker) && meta.is_err() {
+    if meta.is_err() {
         prune_stale(&dir, &path);
     }
+    true
 }
 
 /// The reminder for a session that has no MCP tools: naming one would cost a failed call.
@@ -272,7 +273,7 @@ fn workspace_of(payload: &Value) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn emit_reminder_telemetry(payload: &Value, started: Instant, emitted: usize) {
+fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitted: usize) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
     }
@@ -282,7 +283,7 @@ fn emit_reminder_telemetry(payload: &Value, started: Instant, emitted: usize) {
     let stats = crate::utils::telemetry::CallStats::default();
     let ev = crate::utils::telemetry::build_event(
         crate::utils::telemetry::TelemetrySurface::Hook,
-        "routing_reminder",
+        tool,
         &workspace_of(payload),
         u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         1,
@@ -295,18 +296,70 @@ fn emit_reminder_telemetry(payload: &Value, started: Instant, emitted: usize) {
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
+/// Prints one system message and records it as an event of `tool`.
+fn inject(tool: &str, text: &str, payload: &Value, started: Instant) -> String {
+    let response = json!({
+        "injectSteps": [{ "systemMessage": { "systemMessage": text } }]
+    });
+    let line = format!("{response}\n");
+    emit_reminder_telemetry(tool, payload, started, line.len());
+    line
+}
+
+/// The notice about a large context, when it is due.
+fn notify_large_context(
+    payload: &Value,
+    conversation: &str,
+    markers: &[u8],
+    started: Instant,
+) -> Option<String> {
+    let step = context_notice::step(markers, context_notice::tokens(payload));
+    if step == context_notice::Step::Nothing || !reminders_enabled() {
+        return None;
+    }
+    match step {
+        // Recorded before it is shown, so a failed write cannot repeat it every call.
+        context_notice::Step::Notify(tokens) => {
+            // A subagent or a one-shot run has nobody who could act on it.
+            if is_subagent_session(payload) || !context_notice::user_came_back(payload) {
+                return None;
+            }
+            record(conversation, context_notice::NOTICED).then(|| {
+                let text = context_notice::text(tokens);
+                inject("context_notice", &text, payload, started)
+            })
+        }
+        context_notice::Step::Rearm => {
+            record(conversation, context_notice::REARMED);
+            None
+        }
+        context_notice::Step::Nothing => None,
+    }
+}
+
 fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> String {
-    // Fast path: no state file means no search was seen in this conversation.
-    let Some(dir) = state_dir(false) else {
-        return EMPTY.into();
+    let state = state_dir(false).map(|dir| dir.join(conversation));
+    let markers = match state
+        .as_ref()
+        .map(|path| read_regular_file_nofollow_bounded(path, MAX_STATE_BYTES, true))
+    {
+        Some(Ok(markers)) => markers,
+        None => Vec::new(),
+        Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        // Without the markers, a message could repeat on every turn.
+        Some(Err(_)) => return EMPTY.into(),
     };
-    let path = dir.join(conversation);
-    let Ok(markers) = read_regular_file_nofollow_bounded(&path, MAX_STATE_BYTES, true) else {
+    if u64::try_from(markers.len()).map_or(true, |n| n >= MAX_STATE_BYTES) {
+        return EMPTY.into();
+    }
+    if let Some(notice) = notify_large_context(payload, conversation, &markers, started) {
+        return notice;
+    }
+    let Some(path) = state else {
         return EMPTY.into();
     };
     let t = tally(&markers);
-    let full = u64::try_from(markers.len()).map_or(true, |n| n >= MAX_STATE_BYTES);
-    if full || !is_due(t) || !reminders_enabled() {
+    if !is_due(t) || !reminders_enabled() {
         return EMPTY.into();
     }
     // A refused call ends a headless run, so a session that can get one gets no advice to try. An
@@ -332,12 +385,7 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     } else {
         reminder_text(t.since, &cli)
     };
-    let response = json!({
-        "injectSteps": [{ "systemMessage": { "systemMessage": text } }]
-    });
-    let line = format!("{response}\n");
-    emit_reminder_telemetry(payload, started, line.len());
-    line
+    inject("routing_reminder", &text, payload, started)
 }
 
 /// Handles one hook call and returns the single JSON line to print.
@@ -357,7 +405,9 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
                 Observed::AgyFastMcp => Some(AGY_FAST_MCP),
                 Observed::Other => None,
             };
-            if let Some(marker) = marker {
+            if let Some(marker) = marker
+                && reminders_enabled()
+            {
                 record(conversation, marker);
             }
             EMPTY.into()

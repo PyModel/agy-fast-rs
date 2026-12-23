@@ -51,7 +51,7 @@ impl TelemetryDecisionContext<'_> {
 
 /// Hook events. Their own deadlines bound them, and many hooks start together when a host starts
 /// many sessions, so a slow tail shows host load and not a workspace problem.
-const HOOK_TOOLS: [&str; 2] = ["session_start", "routing_reminder"];
+const HOOK_TOOLS: [&str; 3] = ["session_start", "routing_reminder", "context_notice"];
 const SLOW_HOOK_P50_US: u64 = 250_000;
 
 fn slow_hook_recommendation(stats: &ToolTelemetryStats) -> Option<TuningRecommendation> {
