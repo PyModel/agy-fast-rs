@@ -45,7 +45,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 - 较长的路径列表按目录分组。`(+N more)` 标出放不下的路径。
 - 只有当结果中缺少某个匹配或路径时，才会出现 `... [truncated: …]`。完整输出保存在该消息指出的溢出文件中。
 
-在精简模式下，如果成功命令的输出不超过 2 KB，`run_checks` 会直接显示。已知测试运行器的日志会缩减为摘要，除非其中还有其他内容。更长的输出显示摘要，并说明省略了多少行。敏感信息会被隐去，与溢出文件中的处理相同。只有必须逐行阅读日志时，才使用 `outputMode: "full"`。
+在精简模式下，如果成功命令的输出不超过 2 KB，`run_checks` 会直接显示。已知测试运行器的日志会缩减为摘要，除非其中还有其他内容。更长的输出显示摘要，并说明省略了多少行。两种模式都会隐去符合已知模式的敏感信息，与溢出文件中的处理相同，涵盖输出、命令以及错误附近的源代码行。只有必须逐行阅读日志时，才使用 `outputMode: "full"`。
 
 ### 编辑与搜索选项
 
@@ -54,7 +54,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 - 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。
 - 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化。
 - 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
-- 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
+- 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。全局忽略文件取自您自己的 Git 配置中的 `core.excludesFile`，否则为 `~/.config/git/ignore`；`include` 部分、相对路径和仓库自身的配置不会用于此目的。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
 - 在 Unix 上，内置搜索引擎会先检查文件元数据，再根据索引排除路径，并直接扫描候选文件和不受支持的模式。其他平台使用直接扫描，因为仅凭文件时间戳无法发现所有重写。外部对目录和忽略规则的更改最多可能需要五秒才会生效。`apply_edits` 写入时会使受影响的缓存失效。
 
 ### 恢复与传输限制
@@ -99,7 +99,9 @@ Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启�
 
 在长会话中，模型可能会忘记 agy-fast 规则，又开始用 shell 命令搜索。`agy-fast-routing` 钩子会统计这类搜索。`PostToolUse` 会看到每次 `run_command` 和 agy-fast MCP 调用。只含一次只读搜索（例如 `rg`、`grep` 或 `git log`）的命令计一次，即使它把结果通过管道传给 `head` 或 `sort` 也是如此。包含两次或更多搜索的脚本已经是批量操作，不计数。调用 agy-fast 会把计数清零。累计 3 次搜索后，`PreInvocation` 会在下一次模型调用之前注入一条简短的系统消息。之后的提醒出现在第 6 次和第 12 次搜索之后，每个对话最多提醒 3 次。消息会指出 `batch_search` 和备用的 `agy-fast-mcp --cli`。如果 `agy` CLI 会话的技能可能隐藏 MCP 工具，则只指出 `--cli` 命令（见[故障排查](TROUBLESHOOTING.md)第 13 节）。如果计划模式会话的设置没有批准 agy-fast，则不会收到提醒（第 16 节）。
 
-每个对话在 `~/.gemini/cache/agy-fast/routing` 中保留一个小的计数文件。新对话开始时，会顺便清理超过 7 天的文件。每次提醒写入一个遥测事件（`hook` / `routing_reminder`）。该钩子在失败时放行：输入无效、缓存缺失或超时都会输出 `{}`。用 `agy-fast config --routing-reminders off` 或 `AGY_FAST_ROUTING_REMINDERS=off` 可关闭提醒。
+同一个钩子还会报告过大的上下文。`agy` 只有在接近模型上限时才会自行压缩，而每一轮都会重新发送全部上下文。当上一轮达到或超过 300,000 个 token 时，会注入一条系统消息，请模型建议您运行 `/compact`。子智能体以及只有一条用户消息的会话（例如 `agy -p` 运行）不会收到该消息。钩子本身无法启动压缩。只有在上下文重新低于 150,000 个 token 之后，才会再次发出该消息。
+
+每个对话在 `~/.gemini/cache/agy-fast/routing` 中保留一个小的计数文件。新对话开始时，会顺便清理超过 7 天的文件。每条消息写入一个遥测事件（`hook` / `routing_reminder` 或 `context_notice`）。该钩子在失败时放行：输入无效、缓存缺失或超时都会输出 `{}`。用 `agy-fast config --routing-reminders off` 或 `AGY_FAST_ROUTING_REMINDERS=off` 可关闭这两种消息。
 
 ## 遥测
 

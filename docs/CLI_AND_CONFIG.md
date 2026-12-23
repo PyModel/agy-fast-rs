@@ -45,7 +45,7 @@ Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one 
 - A long path list is grouped by directory. `(+N more)` marks the paths that did not fit.
 - `... [truncated: …]` appears only when a match or a path is missing from the answer. The full output is then in the spill file that the message names.
 
-`run_checks` in compact mode shows the output of a passing command when it fits in 2 KB. The log of a known test runner shrinks to its summary, unless it also holds other lines. Longer output shows its summary and says how many lines it leaves out. Secrets are redacted, as in the spill file. Use `outputMode: "full"` only for a log that you must read line by line.
+`run_checks` in compact mode shows the output of a passing command when it fits in 2 KB. The log of a known test runner shrinks to its summary, unless it also holds other lines. Longer output shows its summary and says how many lines it leaves out. Secrets that match a known pattern are redacted in both modes, as in the spill file. This covers the output, the commands and the source lines around an error. Use `outputMode: "full"` only for a log that you must read line by line.
 
 ### Editing and search options
 
@@ -54,7 +54,7 @@ Check the writer before relying on edit safeguards. Confirm `tools/list` adverti
 - Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request.
 - Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations.
 - Set `rollbackOnVerifyFail: true` with `verify` to restore original bytes and remove new files after a failed check. This option excludes `bestEffort`. Rollback skips files whose contents changed during verification and reports incomplete recovery. Side effects of the command itself remain. Without this option, failed checks leave edits in place.
-- Search walks and snapshot layouts give `.antigravityignore` priority over `.rgignore`, `.ignore`, and `.gitignore`. Explicit positive search globs can override ignore rules. Ignore files are not access controls.
+- Search walks and snapshot layouts give `.antigravityignore` priority over `.rgignore`, `.ignore`, and `.gitignore`. The global ignore file is `core.excludesFile` from your own Git configuration, or else `~/.config/git/ignore`; `include` sections, relative paths and the configuration of the repository are not used for it. Explicit positive search globs can override ignore rules. Ignore files are not access controls.
 - On Unix, the built-in search engine checks file metadata before pruning indexed paths. It scans candidates and unsupported patterns directly. Other platforms use direct scans because file timestamps alone cannot detect every rewrite. External directory and ignore changes can take up to five seconds to appear. `apply_edits` invalidates affected caches on writes.
 
 ### Recovery and transport limits
@@ -99,7 +99,9 @@ Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup sna
 
 In a long session, a model can forget the agy-fast rules and search with shell commands again. The `agy-fast-routing` hook counts these searches. `PostToolUse` sees each `run_command` and agy-fast MCP call. A command with one read-only search, such as `rg`, `grep` or `git log`, adds one, also when it pipes the result into `head` or `sort`. A script with two or more searches is batched already and adds nothing. A call to agy-fast resets the count. Before the next model call, `PreInvocation` injects one short system message after 3 searches. The next reminders come after 6 and 12 searches, and a conversation gets at most 3. The message names `batch_search` and the `agy-fast-mcp --cli` fallback. It names only the `--cli` command in an `agy` CLI session whose skills can hide the MCP tools (see [Troubleshooting](TROUBLESHOOTING.md), section 13). A plan-mode session whose settings do not approve agy-fast gets no reminder (section 16).
 
-Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are pruned opportunistically when a new conversation starts. Each reminder writes one telemetry event (`hook` / `routing_reminder`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn reminders off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
+The same hook reports a large context. `agy` compacts by itself only near the limit of the model, and every turn sends the whole context again. When the last turn had 300,000 tokens or more, one system message asks the model to suggest `/compact` to you. Subagents and sessions with only one user message, such as `agy -p` runs, do not get it. The hook cannot start the compaction itself. It repeats the message only after the context was below 150,000 tokens again.
+
+Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routing`. Files older than 7 days are pruned opportunistically when a new conversation starts. Each message writes one telemetry event (`hook` / `routing_reminder` or `context_notice`). The hook fails open: bad input, a missing cache or a timeout prints `{}`. Turn both messages off with `agy-fast config --routing-reminders off` or `AGY_FAST_ROUTING_REMINDERS=off`.
 
 ## Telemetry
 
