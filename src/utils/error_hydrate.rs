@@ -11,6 +11,7 @@ use crate::utils::fs_utils::{
     resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::strip_ansi;
+use crate::utils::telemetry::{KeyDataScan, scrub_secrets};
 use crate::utils::utf16::{slice_safe_chars, utf16_len};
 
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
@@ -119,6 +120,28 @@ impl CachedSourceFile {
         }
         String::from_utf8_lossy(self.buf.get(start..end).unwrap_or(&[]))
     }
+}
+
+/// The lines from `start` to `end` that hold data of a private key. The key can begin before them.
+fn private_key_lines(file: &CachedSourceFile, start: usize, end: usize) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    let mut scan: Option<KeyDataScan> = None;
+    // One line more, because the END line shows that a short line before it is data.
+    for ln in 1..=(end + 1).min(file.line_count()) {
+        let line = file.line_cow(ln);
+        if line.contains("PRIVATE KEY-----") {
+            let begin = line.rfind("-----BEGIN ");
+            let stop = line.rfind("-----END ");
+            if stop.is_some() && ln > 2 && found.contains(&(ln - 2)) {
+                found.insert(ln - 1);
+            }
+            scan = (begin > stop).then(KeyDataScan::default);
+        } else if scan.as_mut().is_some_and(|scan| scan.takes(&line)) {
+            found.insert(ln);
+        }
+    }
+    found.retain(|ln| (start..=end).contains(ln));
+    found
 }
 
 fn has_existing_code_frames(text: &str) -> bool {
@@ -382,9 +405,16 @@ fn format_snippet(
     let end = (target_line + radius).min(file.line_count());
     let width = end.to_string().len();
     let mut out = vec![format!("@ {rel_path}:{start}-{end}")];
+    let key_lines = private_key_lines(file, start, end);
     for ln in start..=end {
         let marker = if ln == target_line { "> " } else { "  " };
-        let content = file.line_cow(ln);
+        // Scrubbed before it is cut, so that a cut cannot leave a part of a secret.
+        let line = file.line_cow(ln);
+        let content = if key_lines.contains(&ln) {
+            "[REDACTED_PRIVATE_KEY]".into()
+        } else {
+            scrub_secrets(&line)
+        };
         if utf16_len(&content) > MAX_SOURCE_LINE_CHARS {
             out.push(format!(
                 "{marker}{ln:>width$}: {}...",
@@ -394,7 +424,8 @@ fn format_snippet(
             out.push(format!("{marker}{ln:>width$}: {content}"));
         }
     }
-    out.join("\n")
+    // Again as a whole, for a private key that spans lines.
+    scrub_secrets(&out.join("\n")).into_owned()
 }
 
 #[must_use]

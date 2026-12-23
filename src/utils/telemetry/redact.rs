@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use sha2::{Digest, Sha256};
 
+use crate::utils::output_filter::normalize_terminal_output;
 use crate::utils::utf16::slice_utf8_bytes;
 
 pub const MAX_ERROR_SUMMARY_BYTES: usize = 160;
@@ -35,15 +36,14 @@ static SECRET_TOKEN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static AUTH_HEADER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{12,}").ok());
 
-static PEM_KEY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
-    )
-    .ok()
-});
+static KEY_BEGIN_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").ok());
+
+static KEY_END_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").ok());
 
 static URL_USERINFO_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(https?://)([^/\s@:]+:[^/\s@]+)@").ok());
+    LazyLock::new(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@:]*:[^/\s@]+)@").ok());
 
 static KV_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
@@ -51,6 +51,163 @@ static KV_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     )
     .ok()
 });
+
+/// The same names with a prefix or as a quoted key: `DB_PASSWORD`, `dbPassword`, `"password"`.
+/// Ordinary code and logs hold them too, so [`is_not_a_secret`] checks the value.
+static PREFIXED_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?-u:\b)([a-z0-9_-]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|client[_-]?secret)["']?)(\s*[:=]\s*["']?)([^\s"',;}{]{8,})"#,
+    )
+    .ok()
+});
+
+/// Environment variables such as `GITHUB_TOKEN=…`.
+static ENV_SECRET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?-u:\b)([A-Z][A-Z0-9_]*_(?:TOKEN|SECRET|PASS|PRIVATE_KEY|ACCESS_KEY)["']?)(\s*[:=]\s*["']?)([^\s"',;}{]{8,})"#,
+    )
+    .ok()
+});
+
+/// A type or a call, such as `Option<String>` or `std::env::var(`.
+static CODE_VALUE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^&?[A-Za-z_][A-Za-z_.]*(?:::|[(<])").ok());
+
+/// Whether the text after a prefixed name is a reference, code or a message, and not the secret.
+fn is_not_a_secret(separator: &str, value: &str) -> bool {
+    // `reset_password::tests::sends_mail`
+    if value.starts_with(':') {
+        return separator == ":";
+    }
+    // `$OTHER_NAME`, but not a hash such as `$2b$12$…`.
+    if let Some(name) = value.strip_prefix('$') {
+        return name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    if !separator.ends_with(char::is_whitespace) {
+        return false;
+    }
+    // `test_reset_password: AssertionError`
+    let is_message =
+        separator.starts_with(':') && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b':');
+    is_message || CODE_VALUE_RE.as_ref().is_some_and(|re| re.is_match(value))
+}
+
+/// Finds the lines of key data that follow the BEGIN line of a private key.
+///
+/// It stops at the first other line, so a text that only names the header keeps what follows. The
+/// lines can have a prefix, such as a line number, a time or a quote.
+#[derive(Default)]
+pub(crate) struct KeyDataScan {
+    state: KeyDataState,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum KeyDataState {
+    #[default]
+    Start,
+    Headers,
+    Data,
+    Done,
+}
+
+impl KeyDataScan {
+    /// Full lines of a key have 64 characters. The last one is shorter.
+    const FIRST_RUN: usize = 40;
+    const NEXT_RUN: usize = 20;
+
+    /// Whether this line belongs to the key.
+    pub(crate) fn takes(&mut self, line: &str) -> bool {
+        let is_other = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '=');
+        let run = line.split(is_other).map(str::len).max().unwrap_or(0);
+        let is_header = line.contains("Proc-Type:") || line.contains("DEK-Info:");
+        let trimmed = line.trim();
+        // Some tools write shorter lines. Those count only without other text.
+        let is_first =
+            run >= Self::FIRST_RUN || (run >= Self::NEXT_RUN && !trimmed.contains(is_other));
+        let (state, taken) = match self.state {
+            KeyDataState::Start | KeyDataState::Headers if is_header => {
+                (KeyDataState::Headers, true)
+            }
+            KeyDataState::Start if is_first => (KeyDataState::Data, true),
+            KeyDataState::Start if trimmed.is_empty() => (KeyDataState::Start, false),
+            // A blank line separates the headers from the data.
+            KeyDataState::Headers if !is_first => (KeyDataState::Start, false),
+            KeyDataState::Headers => (KeyDataState::Data, true),
+            KeyDataState::Data if run >= Self::NEXT_RUN => (KeyDataState::Data, true),
+            _ => (KeyDataState::Done, false),
+        };
+        self.state = state;
+        taken
+    }
+
+    /// The text behind the BEGIN marker on its own line. It can be the start of the data, or only
+    /// syntax such as `\n" +`.
+    fn takes_rest_of_begin_line(&mut self, rest: &str) -> bool {
+        let taken = self.takes(rest);
+        if !taken {
+            self.state = KeyDataState::Start;
+        }
+        taken
+    }
+
+    const fn is_done(&self) -> bool {
+        matches!(self.state, KeyDataState::Done)
+    }
+}
+
+/// Replaces private keys. A key without an END line, as in cut output, loses its data lines. One pass:
+/// a text with many BEGIN lines must not be searched again for each of them.
+fn redact_private_keys(text: &str) -> Cow<'_, str> {
+    let (Some(begin_re), Some(end_re)) = (KEY_BEGIN_RE.as_ref(), KEY_END_RE.as_ref()) else {
+        return Cow::Borrowed(text);
+    };
+    let mut begins = begin_re.find_iter(text).peekable();
+    if begins.peek().is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut ends = end_re.find_iter(text).peekable();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    while let Some(begin) = begins.next() {
+        out.push_str(text.get(done..begin.start()).unwrap_or_default());
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        while ends.next_if(|end| end.start() < begin.end()).is_some() {}
+        let next_begin = begins.peek().map_or(text.len(), regex::Match::start);
+        if let Some(end) = ends.next_if(|end| end.start() < next_begin) {
+            done = end.end();
+            continue;
+        }
+        done = begin.end();
+        let mut scan = KeyDataScan::default();
+        let mut line_start = done;
+        // Not past the next key: it could be on a line that this one takes.
+        for line in text
+            .get(done..next_begin)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+        {
+            let content = line.trim_end_matches(['\n', '\r']);
+            let taken = if line_start == begin.end() {
+                scan.takes_rest_of_begin_line(content)
+            } else {
+                scan.takes(content)
+            };
+            if taken {
+                // The line break stays, so the next line is still on its own.
+                done = line_start + content.len();
+            }
+            line_start += line.len();
+            if scan.is_done() {
+                break;
+            }
+        }
+    }
+    out.push_str(text.get(done..).unwrap_or_default());
+    Cow::Owned(out)
+}
 
 static ABS_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r#"(?:/(?:Users|home|Volumes|private|var|tmp|etc|opt)/[^\s:'",;)\]]+|[A-Za-z]:\\[^\s:'",;)\]]+)"#).ok()
@@ -69,9 +226,7 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
     {
         current = Cow::Owned(replaced);
     }
-    if let Some(re) = PEM_KEY_RE.as_ref()
-        && let Cow::Owned(replaced) = re.replace_all(&current, "[REDACTED_PRIVATE_KEY]")
-    {
+    if let Cow::Owned(replaced) = redact_private_keys(&current) {
         current = Cow::Owned(replaced);
     }
     if let Some(re) = URL_USERINFO_RE.as_ref()
@@ -84,7 +239,33 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
     {
         current = Cow::Owned(replaced);
     }
+    for re in [&PREFIXED_SECRET_RE, &ENV_SECRET_RE] {
+        if let Some(re) = re.as_ref()
+            && let Cow::Owned(replaced) = re.replace_all(&current, |caps: &Captures<'_>| {
+                let part = |i: usize| caps.get(i).map_or("", |m| m.as_str());
+                let (name, separator, value) = (part(1), part(2), part(3));
+                if is_not_a_secret(separator, value) {
+                    format!("{name}{separator}{value}")
+                } else {
+                    format!("{name}{separator}[REDACTED]")
+                }
+            })
+        {
+            current = Cow::Owned(replaced);
+        }
+    }
     current
+}
+
+/// Command output without secrets. Terminal codes go first: in `ESC[32mghp_…`, the `m` joins the
+/// token, so no pattern would match it.
+#[must_use]
+pub(crate) fn scrub_command_output(raw: &str) -> String {
+    let clean = normalize_terminal_output(raw);
+    match scrub_secrets(&clean) {
+        Cow::Owned(scrubbed) => scrubbed,
+        Cow::Borrowed(_) => clean,
+    }
 }
 
 /// Produce a short, irreversible workspace identifier (`ws:<12-hex>`) from a directory path,
@@ -295,4 +476,137 @@ pub fn classify_error(
         Some(code.to_owned()),
         (!summary.is_empty()).then_some(summary),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_secrets_are_redacted_and_references_are_kept() {
+        for (raw, kept) in [
+            ("DB_PASSWORD=hunter2hunter2", "DB_PASSWORD="),
+            (
+                "AWS_SECRET_ACCESS_KEY=abcd/efgh+ijkl",
+                "AWS_SECRET_ACCESS_KEY=",
+            ),
+            (
+                "export GITHUB_TOKEN='abcdefgh1234'",
+                "export GITHUB_TOKEN='",
+            ),
+            ("{\"api_key\": \"abcdefgh1234\"}", "{\"api_key\": \""),
+            ("db-password: hunter2hunter2", "db-password: "),
+            ("PGPASSWORD=abc(def)ghi", "PGPASSWORD="),
+            ("dbPassword = 'abcdefgh1234'", "dbPassword = '"),
+            ("GITHUB_TOKEN: abcdefgh1234", "GITHUB_TOKEN: "),
+            ("password=$2b$12$abcdefgh", "password="),
+            ("postgres://app:pw@db/x", "postgres://"),
+            ("redis://:pw@host", "redis://"),
+            ("origin_https://user:pw@host", "origin_https://"),
+            // Names without a prefix are always redacted.
+            ("password=$ecretWord99", "password="),
+            ("password: Tr(ub4dor&3xyz", "password: "),
+            ("password = my<Secret>99", "password = "),
+            ("auth_token: Token(password=hunter2hunter2)", "auth_token: "),
+        ] {
+            let scrubbed = scrub_secrets(raw);
+            assert!(
+                scrubbed.starts_with(&format!("{kept}[REDACTED]")),
+                "{raw} -> {scrubbed}"
+            );
+        }
+        for raw in [
+            "TOKEN_COUNT=123456789",
+            "GH_TOKEN=$GITHUB_TOKEN_VALUE",
+            "max_tokens = 200000000",
+            "let token = parse_token(input);",
+            "test reset_password::tests::sends_mail ... FAILED",
+            "pub db_password: Option<String>,",
+            "let my_api_key = std::env::var(\"X\");",
+            "FAILED test_reset_password: AssertionError",
+            "READ_TOKEN: unexpected end",
+            "INIT_PWD=/Users/me/project",
+            "DB_PASSWORD=$OTHER_VARIABLE",
+            "http://localhost:3000/a@b",
+        ] {
+            assert_eq!(scrub_secrets(raw), raw);
+        }
+    }
+
+    #[test]
+    fn private_keys_are_redacted_and_the_text_around_them_is_kept() {
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        const END: &str = "-----END PRIVATE KEY-----";
+        const MARK: &str = "[REDACTED_PRIVATE_KEY]";
+        let data = "QUJD".repeat(16);
+        let is = |raw: String, expected: String| assert_eq!(scrub_secrets(&raw), expected, "{raw}");
+
+        is(
+            format!("a {BEGIN}\n{data}\nQQ==\n{END} b {BEGIN}\r\n{data}\r\n{END}\nc"),
+            format!("a {MARK} b {MARK}\nc"),
+        );
+        // Only the header is named.
+        is(
+            format!("expected {BEGIN} header\nat /Users/me/project/src/a.rs\nFAILED tests: 3"),
+            format!("expected {MARK} header\nat /Users/me/project/src/a.rs\nFAILED tests: 3"),
+        );
+        // The END line is missing, and the lines can have a prefix.
+        for prefix in ["", "2:", "-", "12:00:01 | ", "  \"", "> "] {
+            is(
+                format!("{prefix}{BEGIN}\n{prefix}{data}\n{prefix}{data}\nFAILED tests: 3"),
+                format!("{prefix}{MARK}\n\n\nFAILED tests: 3").replace("\n\n\n", "\n"),
+            );
+        }
+        is(
+            format!("{BEGIN}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n\n{data}\nok"),
+            format!("{MARK}\nok"),
+        );
+        is(
+            format!("K = \"{BEGIN}\\n{data}\\n{data}"),
+            format!("K = \"{MARK}"),
+        );
+    }
+
+    #[test]
+    fn a_key_that_starts_on_a_line_of_key_data_is_redacted() {
+        const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+        let data = "QUJD".repeat(16);
+        for joint in [
+            data.clone(),
+            format!("{data}\n/var/lib/secrets/production/apiserver/key:"),
+        ] {
+            let raw = format!("{BEGIN}\n{joint}{BEGIN}\n{data}\n-----END PRIVATE KEY-----\nok");
+            let scrubbed = scrub_secrets(&raw);
+            assert!(
+                !scrubbed.contains("QUJD") && scrubbed.ends_with("\nok"),
+                "{scrubbed}"
+            );
+        }
+        for gap in ["\n\n", "\n"] {
+            let raw = format!("{BEGIN}{gap}{}\nok", &data[..32]);
+            assert!(!scrub_secrets(&raw).contains("QUJD"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn many_key_headers_without_an_end_take_linear_time() {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let raw = format!(
+            "{}{}",
+            format!("{begin}\n").repeat(20_000),
+            begin.repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let scrubbed = scrub_secrets(&raw);
+        assert_eq!(scrubbed.matches("[REDACTED_PRIVATE_KEY]").count(), 40_000);
+        // The quadratic pattern needed minutes for this text.
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn colour_codes_do_not_hide_a_token() {
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let coloured = format!("\x1b[32m{token}\x1b[m\n\x1b[01;31m\x1b[K{token}\x1b[0m");
+        assert_eq!(scrub_command_output(&coloured), "[REDACTED]\n[REDACTED]");
+    }
 }

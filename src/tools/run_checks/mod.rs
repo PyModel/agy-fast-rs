@@ -18,6 +18,7 @@ use crate::utils::exec_utils::{ExecResult, MCP_CALL_BUDGET_SEC};
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::output_filter::{DEFAULT_INLINE_MAX_BYTES, PreparedCompactCommandOutput};
 use crate::utils::spill::{SpillToolName, reserve_and_commit_spill_async};
+use crate::utils::telemetry::scrub_secrets;
 use crate::utils::utf16::{js_trim, utf16_len};
 
 use super::batch_search::clamp_usize_opt;
@@ -282,13 +283,19 @@ async fn parse_run_checks_args(
         Ok(st) if st.is_dir() => {}
         Ok(_) => {
             return Err(McpToolResult {
-                text: format!("Error: cwd is not a directory: {}", base_cwd.display()),
+                text: format!(
+                    "Error: cwd is not a directory: {}",
+                    scrub_secrets(&base_cwd.to_string_lossy())
+                ),
                 is_error: true,
             });
         }
         Err(_) => {
             return Err(McpToolResult {
-                text: format!("Error: cwd does not exist: {}", base_cwd.display()),
+                text: format!(
+                    "Error: cwd does not exist: {}",
+                    scrub_secrets(&base_cwd.to_string_lossy())
+                ),
                 is_error: true,
             });
         }
@@ -387,7 +394,7 @@ async fn parse_run_checks_args(
                     return Err(McpToolResult {
                         text: format!(
                             "Error: commands[{i}].cwd is not a directory: {}",
-                            resolved.display()
+                            scrub_secrets(&resolved.to_string_lossy())
                         ),
                         is_error: true,
                     });
@@ -396,7 +403,7 @@ async fn parse_run_checks_args(
                     return Err(McpToolResult {
                         text: format!(
                             "Error: commands[{i}].cwd does not exist: {}",
-                            resolved.display()
+                            scrub_secrets(&resolved.to_string_lossy())
                         ),
                         is_error: true,
                     });
@@ -415,7 +422,10 @@ async fn parse_run_checks_args(
             .as_deref()
             .map(js_trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("check-{}", i + 1), str::to_string);
+            .map_or_else(
+                || format!("check-{}", i + 1),
+                |s| scrub_secrets(s).into_owned(),
+            );
         normalized.push(NormalizedCommand {
             index: i,
             name,
