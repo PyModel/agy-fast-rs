@@ -313,10 +313,10 @@ fn only_an_updater_that_works_uses_up_the_early_check() -> TestResult {
     )?;
     // Git must not find the release either.
     let env = setup.env(&[("PATH", "/nonexistent")]);
-    let check = || {
+    let check = |background| {
         let status = run_plugin_update(&UpdateRunOptions {
             plugin_dir: setup.plugin.clone(),
-            background: true,
+            background,
             env: Some(&env),
             http_client: Some(&NoNetwork),
             ..UpdateRunOptions::default()
@@ -330,10 +330,12 @@ fn only_an_updater_that_works_uses_up_the_early_check() -> TestResult {
     write_update_state(UpdateStatePatch::default(), &env, Some(&setup.plugin))?;
     let other = fs::File::create(&lock)?;
     flock(&other, FlockOperation::LockExclusive)?;
-    assert_eq!(check(), (UpdateRunStatus::SkippedLocked, None));
-    drop(other);
+    assert_eq!(check(true), (UpdateRunStatus::SkippedLocked, None));
+    // A child process of another test can still have a copy of the open file.
+    flock(&other, FlockOperation::Unlock)?;
+    assert_eq!(check(false), (UpdateRunStatus::Error, None), "by hand");
     let done = Some("0.9.3".to_owned());
-    assert_eq!(check(), (UpdateRunStatus::Error, done));
+    assert_eq!(check(true), (UpdateRunStatus::Error, done));
     Ok(())
 }
 

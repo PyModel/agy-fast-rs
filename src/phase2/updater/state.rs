@@ -192,32 +192,45 @@ pub fn write_updater_config(
 
 #[must_use]
 pub fn read_update_state(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdateState {
-    read_json_map(&get_updater_paths(env, plugin_dir).state_file, true)
+    read_state_file(&get_updater_paths(env, plugin_dir).state_file)
+}
+
+fn read_state_file(path: &Path) -> UpdateState {
+    read_json_map(path, true)
         .map(|m| UpdateState::from_json_map(&m))
         .unwrap_or_default()
 }
 
-/// Waits for the turn of this process. `Ok(None)` means that no lock is usable here, which must not
-/// stop an update.
+/// Waits for the turn of this process to change the state in `file`.
 ///
 /// # Errors
 ///
-/// Fails when another process still has the lock after `wait`. A write would then lose its change.
-fn lock_state(path: &Path, wait: Duration) -> Result<Option<UpdateLockGuard>, String> {
+/// Fails when another process still has the lock after `wait`, or when the lock file is not usable.
+/// A write without a turn could lose the change of another process.
+fn lock_state(file: &Path, wait: Duration) -> Result<UpdateLockGuard, String> {
     let deadline = Instant::now() + wait;
     loop {
-        match acquire_lock(path) {
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
-            Ok(None) => {
+        match acquire_lock(&file.with_extension("lock"))? {
+            Some(guard) => return Ok(guard),
+            None if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
+            None => {
                 return Err(format!(
                     "Another agy-fast process still changes {}. Try again.",
-                    path.with_extension("json").display()
+                    file.display()
                 ));
             }
-            Ok(guard) => return Ok(guard),
-            Err(_) => return Ok(None),
         }
     }
+}
+
+/// Returns the state, which no other process can change until the caller drops the guard.
+pub(crate) fn hold_update_state(
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+) -> Result<(UpdateLockGuard, UpdateState), String> {
+    let file = get_updater_paths(env, plugin_dir).state_file;
+    let turn = lock_state(&file, STATE_LOCK_WAIT)?;
+    Ok((turn, read_state_file(&file)))
 }
 
 /// Changes the state file. Processes take turns, so that none writes back an old copy and loses
@@ -231,7 +244,7 @@ pub fn write_update_state(
 }
 
 /// The same for a session start, which cannot wait long. A change that fails here comes back at the
-/// next session start.
+/// next session start, so a notice can appear twice but does not get lost.
 fn write_update_state_from_hook(
     patch: UpdateStatePatch,
     env: &EnvMap,
@@ -267,8 +280,9 @@ fn change_state_within(
     decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
 ) -> Result<(UpdateState, bool), String> {
     let sf = get_updater_paths(env, plugin_dir).state_file;
-    let _turn = lock_state(&sf.with_extension("lock"), wait)?;
-    let mut merged = read_update_state(env, plugin_dir);
+    let _turn = lock_state(&sf, wait)?;
+    // A link in `plugin_dir` can change, so the path is resolved only once.
+    let mut merged = read_state_file(&sf);
     let Some(patch) = decide(&merged) else {
         return Ok((merged, false));
     };
@@ -500,7 +514,7 @@ fn new_homebrew_release(
     .then_some(version)
 }
 
-fn ver_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ver_eq(a: &str, b: &str) -> bool {
     a == b || compare_semver(a, b) == Ordering::Equal
 }
 
@@ -650,6 +664,35 @@ mod tests {
         let state = write_update_state(attempt(), &env, None)?;
         assert_eq!(state.last_check_attempt_at.as_deref(), Some("now"));
         assert_eq!(state.skipped_version.as_deref(), Some("0.9.3"));
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_usable_lock_nothing_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let plugin = home.path().join(".gemini/config/plugins/agy-fast");
+        let mut env = EnvMap::new();
+        let text = home.path().to_string_lossy().into_owned();
+        env.insert("HOME".into(), text.clone());
+        env.insert("USERPROFILE".into(), text);
+        env.insert("AGY_FAST_AUTO_UPDATE".into(), "auto".into());
+        let settings = resolve_updater_settings(&env);
+        let claim = || claim_background_check(&settings, &plugin, "0.9.2", &env);
+        let lock = get_updater_paths(&env, Some(&plugin))
+            .state_file
+            .with_extension("lock");
+        ensure_private_cache_dir(lock.parent().ok_or("no parent")?)?;
+        std::fs::create_dir(&lock)?;
+        assert!(!claim(), "every session start would check");
+        let refused = skip_update_version("0.9.3", &env, Some(&plugin));
+        assert!(refused.is_err_and(|e| e.contains("is not usable")));
+        assert_eq!(
+            read_update_state(&env, Some(&plugin)),
+            UpdateState::default()
+        );
+        std::fs::remove_dir(&lock)?;
+        assert!(claim(), "the check is due");
+        assert!(!claim(), "one attempt was recorded");
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! `update` subcommand delegating to `super::super::updater` with interactive
 //! prompting, native config path refresh, bin-shim sync, and post-update doctor verification.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -246,6 +247,19 @@ impl ShimState {
     }
 }
 
+/// The background update of a session start changes only the plugin of that session, so a profile
+/// with its own copy can still have an earlier release.
+fn has_older_profile(dst: &Path, profiles: &[agy_cli::IsolatedProfile]) -> bool {
+    let current = updater::read_installed_version(dst);
+    profiles.iter().any(|profile| {
+        is_executable_file(&native_binary_path(&profile.plugin_dir))
+            && updater::compare_semver(
+                &updater::read_installed_version(&profile.plugin_dir),
+                &current,
+            ) == Ordering::Less
+    })
+}
+
 /// Finishes an update, or proves that an earlier one is finished.
 ///
 /// The updater records a release as applied when its files are in place. A later step can still
@@ -294,8 +308,11 @@ fn settle(
             }
             return Ok(());
         }
+        let profile_is_older =
+            sync_isolated && has_older_profile(dst, &agy_cli::discover_isolated_plugin_dirs(dst));
         // Without a request, a PATH command of somebody else is no open step.
-        if (shims.complete || !shims_requested) && check(true)?.ok {
+        let is_complete = shims.complete || !shims_requested;
+        if is_complete && !profile_is_older && check(true)?.ok {
             return Ok(());
         }
         if !opts.quiet {
@@ -349,6 +366,41 @@ fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_installed_profile_with_an_earlier_release_is_older()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let plugin = |name: &str, version: &str, has_program: bool| {
+            let dir = tmp.path().join(name);
+            let program = native_binary_path(&dir);
+            fs::create_dir_all(program.parent().unwrap_or(&dir))?;
+            fs::write(
+                dir.join("plugin.json"),
+                format!(r#"{{"name":"agy-fast","version":"{version}"}}"#),
+            )?;
+            if has_program {
+                fs::copy(std::env::current_exe()?, program)?;
+            }
+            Ok::<_, io::Error>(dir)
+        };
+        let primary = plugin("primary", "0.10.0", true)?;
+        for (name, version, has_program, expect) in [
+            ("older", "0.9.3", true, true),
+            ("equal", "0.10.0", true, false),
+            ("newer", "0.11.0", true, false),
+            ("incomplete", "0.9.3", false, false),
+        ] {
+            let profile = agy_cli::IsolatedProfile {
+                gemini_root: tmp.path().to_path_buf(),
+                plugin_dir: plugin(name, version, has_program)?,
+                label: name.into(),
+            };
+            assert_eq!(has_older_profile(&primary, &[profile]), expect, "{name}");
+        }
+        assert!(!has_older_profile(&primary, &[]));
+        Ok(())
+    }
 
     #[test]
     fn post_update_config_error_warns_after_commit_and_fails_otherwise() {

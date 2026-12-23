@@ -52,9 +52,11 @@ brew update && brew upgrade pymodel/tap/agy-fast-rs
 agy-fast update
 ```
 
-`brew upgrade` replaces the Homebrew copy only. The plugin has its own copy of the program, and Homebrew does not let a formula change files in your home directory. `agy-fast update` updates the plugin. It gets the release from GitHub with your saved repository and channel, so it can install a later release than Homebrew has.
+`brew upgrade` replaces the Homebrew copy only. The plugin has its own copy of the program, and Homebrew does not let a formula change files in your home directory. `agy-fast update` updates the plugin. It installs the latest release from GitHub, which can be later than the one that Homebrew has. On the `main` channel, it only checks: [reinstall the plugin](#check-and-apply-updates) instead.
 
-With `agy-fast config --auto-update auto` and a plugin newer than v0.10.0, you do not need the second command. A session start sees the newer Homebrew version and updates the plugin in the background, without a wait for the normal check interval. The session after that one uses the new version. Each Homebrew version gets one such early check, and there can be a pause of 5 minutes after another check. If the update fails, the normal interval applies again. In the default `notify` mode, a session shows a notice instead.
+With `agy-fast config --auto-update auto` and a plugin newer than v0.10.0, you usually do not need the second command. A session start sees the newer Homebrew version and starts the update in the background, without a wait for the normal check interval. Sessions that start after the update is complete use the new version. Each Homebrew version gets one such early check, and there can be a pause of 5 minutes after another check. If the update fails, the normal interval applies again. In the default `notify` mode, a session shows a notice instead.
+
+This early check needs the `release` channel, the official repository, and a plugin that is a copy with its own program, not a link. It does not look for a version that you skipped. In all other cases, [update the plugin yourself](#check-and-apply-updates).
 
 An older plugin does not have this function. Run `agy-fast update` once.
 

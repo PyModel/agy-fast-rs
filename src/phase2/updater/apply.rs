@@ -23,6 +23,8 @@ use super::types::{
 };
 use super::{current_env, get_updater_paths, now_epoch_ms, now_iso};
 
+pub(crate) const SKIPPED_BY_USER: &str = "skipped by user";
+
 /// Holds the lock file open. The system releases the lock when the process ends, also after a kill.
 pub(crate) struct UpdateLockGuard {
     file: File,
@@ -282,9 +284,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 InstallKind::Symlink => Some("linked dev install"),
                 InstallKind::GitDirty => Some("uncommitted local changes"),
                 InstallKind::DevSource => Some("local source repo"),
-                InstallKind::Copied | InstallKind::GitClone if skipped_bg => {
-                    Some("skipped by user")
-                }
+                InstallKind::Copied | InstallKind::GitClone if skipped_bg => Some(SKIPPED_BY_USER),
                 InstallKind::Copied | InstallKind::GitClone
                     if settings.mode == AutoUpdateMode::Notify =>
                 {
@@ -353,6 +353,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     updated_known_tags: tags,
                     compare_url: cmp_url,
                     explicit_checksums: opts.checksums_text.as_deref(),
+                    obey_skip: opts.background && !opts.force,
                     timeout_ms,
                     timestamp: &ts,
                     env,
