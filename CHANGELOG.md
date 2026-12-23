@@ -4,6 +4,14 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1](https://github.com/PyModel/agy-fast-rs/compare/v0.10.0...v0.10.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **ci:** accept a release that appears during the install test ([#76](https://github.com/PyModel/agy-fast-rs/issues/76)) ([e396229](https://github.com/PyModel/agy-fast-rs/commit/e3962292006c2f8d3d3996568a79383929eabfb4)) by @elkaix
+* **updater:** update the plugin after a Homebrew upgrade ([#75](https://github.com/PyModel/agy-fast-rs/issues/75)) ([323cd44](https://github.com/PyModel/agy-fast-rs/commit/323cd44cd107f183bd4be8e1ead1d439b9618bd8)) by @elkaix
+
 ## [0.10.0](https://github.com/PyModel/agy-fast-rs/compare/v0.9.3...v0.10.0) (2026-12-23)
 
 
