@@ -16,8 +16,6 @@
   <a href="README.md">English</a> | 简体中文
 </p>
 
-# AGY FAST
-
 **Rust 构建，速度更快，token 更省。**
 
 `agy-fast-mcp` 是一个纯 Rust 编写的单文件程序，同时是 MCP 服务器、CLI 加速器和自包含的 Antigravity 插件，由 Elkaix — PyModel LLC 维护。
