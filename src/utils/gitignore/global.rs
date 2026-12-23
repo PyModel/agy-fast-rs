@@ -36,6 +36,7 @@ fn config_value(raw: &str) -> Option<String> {
             '\\' => match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{8}'),
                 Some(escaped) => out.push(escaped),
                 None => return None,
             },
@@ -182,6 +183,10 @@ mod tests {
         assert_eq!(of("[core \"x\"]\nexcludesfile = /a"), None);
         assert_eq!(of("[core]\n# excludesfile = /a\npager = less"), None);
         assert_eq!(of("[core]\nexcludesfile =").as_deref(), Some(""));
+        assert_eq!(
+            of("[core]\nexcludesfile = \"/a\\tb\\bc\"").as_deref(),
+            Some("/a\tb\u{8}c")
+        );
         for eol in ["\n", "\r\n"] {
             assert_eq!(
                 of(&format!(

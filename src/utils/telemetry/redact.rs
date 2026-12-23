@@ -139,13 +139,18 @@ impl KeyDataScan {
 
     /// Whether this line belongs to the key.
     pub(crate) fn takes(&mut self, line: &str) -> bool {
-        let is_other = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '=');
-        let run = line.split(is_other).map(str::len).max().unwrap_or(0);
+        let longest = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+            .max_by_key(|run| run.len())
+            .unwrap_or_default();
+        let run = longest.len();
         let is_header = line.contains("Proc-Type:") || line.contains("DEK-Info:");
         let trimmed = line.trim();
-        // Some tools write shorter lines. Those count only without other text.
+        // Some tools write shorter lines. Those count only without other words. A line number, a
+        // time or a quote is no word.
+        let letters = |text: &str| text.chars().filter(|c| c.is_alphabetic()).count();
         let is_first =
-            run >= Self::FIRST_RUN || (run >= Self::NEXT_RUN && !trimmed.contains(is_other));
+            run >= Self::FIRST_RUN || (run >= Self::NEXT_RUN && letters(line) == letters(longest));
         let (state, taken) = match self.state {
             KeyDataState::Start | KeyDataState::Headers if is_header => {
                 (KeyDataState::Headers, true)
@@ -619,7 +624,7 @@ mod tests {
                 "{scrubbed}"
             );
         }
-        for gap in ["\n\n", "\n"] {
+        for gap in ["\n\n", "\n", "\n2: ", "\n12:00:01 | \""] {
             let raw = format!("{BEGIN}{gap}{}\nok", &data[..32]);
             assert!(!scrub_secrets(&raw).contains("QUJD"), "{raw}");
         }
