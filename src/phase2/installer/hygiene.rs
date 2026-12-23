@@ -1,6 +1,6 @@
 //! Read-only `doctor` diagnostics for local Antigravity storage health
-//! and host context hygiene (oversized rules vs 24,000 B cap, stale disabled MCP dirs, and CLI
-//! skills that hide the MCP tools).
+//! and host context hygiene (oversized rules vs 24,000 B cap, stale disabled MCP dirs, CLI
+//! skills that hide the MCP tools, and CLI plan-mode approval).
 
 use std::collections::HashSet;
 use std::fs;
@@ -18,6 +18,7 @@ use crate::utils::cli_skills::{
     CLI_APP_DIR, CLI_SKILLS_WARN_BYTES, agy_version_fixes_cli_skills, measure_cli_skills,
 };
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, resolve_path};
+use crate::utils::plan_mode::{CLI_SETTINGS_FILE, missing_plan_rules};
 
 pub const STORAGE_SCAN_BUDGET_MS: u64 = 1_500;
 pub const STORAGE_STALE_DAYS: u64 = 60;
@@ -352,7 +353,12 @@ pub fn inspect_host_context_hygiene_with_agy_version(
             surfaces.push(json!({"label": label, "serverCount": cnt, "totalBytes": tot_b}));
         }
     }
-    let cli_skills = measure_cli_skills(&g_root.join(CLI_APP_DIR), deadline, None);
+    let cli_app = g_root.join(CLI_APP_DIR);
+    let cli_skills = measure_cli_skills(&cli_app, deadline, None);
+    let plan_rules = cli_app
+        .is_dir()
+        .then(|| missing_plan_rules(&cli_app))
+        .flatten();
     partial |= cli_skills.as_ref().is_some_and(|s| s.partial);
     let agy_fixes_cli_skills = agy_version_fixes_cli_skills(agy_version);
     json!({
@@ -365,6 +371,9 @@ pub fn inspect_host_context_hygiene_with_agy_version(
             "warnBytes": CLI_SKILLS_WARN_BYTES,
             "mayHideMcpTools": s.may_hide_mcp_tools() && !agy_fixes_cli_skills,
             "partial": s.partial,
+        })),
+        "cliPlanMode": plan_rules.map(|missing| json!({
+            "settings": cli_app.join(CLI_SETTINGS_FILE).to_string_lossy(), "missingRules": missing,
         })),
         "partial": partial,
     })

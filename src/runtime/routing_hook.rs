@@ -22,6 +22,7 @@ use crate::utils::fs_utils::{
     create_strict_dir_0700, open_append_nofollow, read_regular_file_nofollow_bounded,
     resolve_agy_fast_cache_dir, verify_real_dir_owned,
 };
+use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
 
@@ -305,8 +306,16 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     };
     let t = tally(&markers);
     let full = u64::try_from(markers.len()).map_or(true, |n| n >= MAX_STATE_BYTES);
+    if full || !is_due(t) || !reminders_enabled() {
+        return EMPTY.into();
+    }
+    // A refused call ends a headless run, so a session that can get one gets no advice to try. An
+    // earlier call proves nothing: outside plan mode, a headless run approves it without a rule.
+    if plan_mode::may_refuse_calls(payload) {
+        return EMPTY.into();
+    }
     // Record the reminder before showing it, so a failed write cannot repeat it every call.
-    if full || !is_due(t) || !reminders_enabled() || !append_marker(&path, REMINDED) {
+    if !append_marker(&path, REMINDED) {
         return EMPTY.into();
     }
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);

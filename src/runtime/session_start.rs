@@ -21,6 +21,7 @@ use crate::utils::host_compat::{
     resolve_host_compat,
 };
 use crate::utils::output_filter::truncate_with_byte_notice;
+use crate::utils::plan_mode;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
     SessionSnapshot, SnapshotOptions, build_session_snapshot,
@@ -291,8 +292,10 @@ async fn run_session_start_with_payload(
 
     let swarm_ws = workspace_dir.clone();
     let swarm_plugin = plugin_dir.clone();
+    // A plan-mode session must not change the workspace.
+    let sync_swarm_rules = !is_subagent && !plan_mode::is_plan_prompt(payload);
     let swarm_fut = async move {
-        if !is_subagent {
+        if sync_swarm_rules {
             let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
                 workspace_dir: swarm_ws,
                 plugin_dir: swarm_plugin,
@@ -343,7 +346,9 @@ async fn run_session_start_with_payload(
     });
     let compat_notice = format_session_start_compat_notice(&host_compat);
 
-    let notices: Vec<String> = [rule_limit_notice, compat_notice, update_notice]
+    let plan_notice = plan_mode::plan_notice(payload).map(str::to_owned);
+
+    let notices: Vec<String> = [plan_notice, rule_limit_notice, compat_notice, update_notice]
         .into_iter()
         .flatten()
         .filter(|notice| !notice.is_empty())
