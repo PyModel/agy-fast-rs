@@ -23,8 +23,8 @@ use serde_json::{Map, Value};
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 use crate::utils::saved_settings::main_home_setting;
 
-pub(crate) use redact::{KEY_LOOKAHEAD_LINES, has_key_data, scrub_command_output, scrub_secrets};
 pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
+pub(crate) use redact::{key_follows, scrub_command_output, scrub_secrets};
 pub use storage::{
     ACTIVE_SEGMENT_NAME, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
     MAX_EVENT_LINE_BYTES, PruneReport, ReadEventsResult, RotationPolicy, TelemetryPaths,

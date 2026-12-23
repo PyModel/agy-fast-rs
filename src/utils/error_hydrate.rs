@@ -11,7 +11,7 @@ use crate::utils::fs_utils::{
     resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::strip_ansi;
-use crate::utils::telemetry::{KEY_LOOKAHEAD_LINES, has_key_data, scrub_secrets};
+use crate::utils::telemetry::{key_follows, scrub_secrets};
 use crate::utils::utf16::{slice_safe_chars, utf16_len};
 
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
@@ -131,10 +131,13 @@ fn private_key_lines(file: &CachedSourceFile, end: usize) -> HashSet<usize> {
         let line = file.line_cow(ln);
         if line.contains("PRIVATE KEY-----") {
             in_key = line.rfind("-----BEGIN ") > line.rfind("-----END ")
-                && (ln + 1..=ln + KEY_LOOKAHEAD_LINES)
-                    .map(|next| file.line_cow(next))
-                    .take_while(|next| !next.contains("PRIVATE KEY-----"))
-                    .any(|next| has_key_data(&next));
+                && key_follows(
+                    std::iter::once(line).chain(
+                        (ln + 1..=file.line_count())
+                            .map(|next| file.line_cow(next))
+                            .take_while(|next| !next.contains("PRIVATE KEY-----")),
+                    ),
+                );
         } else if in_key {
             found.insert(ln);
         }

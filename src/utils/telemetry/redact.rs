@@ -108,14 +108,39 @@ fn is_not_a_secret(separator: &str, value: &str) -> bool {
     is_message || CODE_VALUE_RE.as_ref().is_some_and(|re| re.is_match(value))
 }
 
-/// How many lines after a BEGIN line can come before the first data: two headers and a blank line.
-pub(crate) const KEY_LOOKAHEAD_LINES: usize = 5;
+/// The first bytes of a key, in base64: the length and the version of the formats that OpenSSL writes,
+/// or the name of the OpenSSH format. They come before the first secret byte, so a key that was cut
+/// in its first line is found too.
+static KEY_START_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"M[A-H][AEIMQUYcgkosw048]CAQ[AE]|MI[GH].AgE[AB]|MII[A-P]..IB[AD]|b3BlbnNzaC1r|DEK-Info: ",
+    )
+    .ok()
+});
+
+/// Whether key data follows a BEGIN marker. `after` holds the lines up to the next marker.
+///
+/// The start of a key is distinctive, so it counts at any distance. Random text counts only near the
+/// marker, because hashes and tokens look similar.
+pub(crate) fn key_follows<S: AsRef<str>>(after: impl IntoIterator<Item = S>) -> bool {
+    /// The rest of the marker line, two headers, and some lines of a log.
+    const NEAR_LINES: usize = 6;
+    let mut near = 0;
+    after.into_iter().any(|line| {
+        let line = line.as_ref();
+        if !line.trim().is_empty() {
+            near += 1;
+        }
+        KEY_START_RE.as_ref().is_some_and(|re| re.is_match(line))
+            || (near <= NEAR_LINES && has_key_data(line))
+    })
+}
 
 /// Whether a line holds a run of random base64, and not only words, names, paths or a hash.
 ///
 /// Random text changes between upper case, lower case and other characters at most positions. A name
 /// such as `InvalidKeySpecException` does so at few, and a hash has one case only.
-pub(crate) fn has_key_data(line: &str) -> bool {
+fn has_key_data(line: &str) -> bool {
     const MIN_RUN: usize = 20;
     let class = |b: u8| match b {
         b'A'..=b'Z' => 0,
@@ -154,13 +179,11 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
         let next_begin = begins.peek().map_or(text.len(), regex::Match::start);
         done = if let Some(end) = ends.next_if(|end| end.start() < next_begin) {
             end.end()
-        } else if text
-            .get(begin.end()..next_begin)
-            .unwrap_or_default()
-            .lines()
-            .take(KEY_LOOKAHEAD_LINES + 1)
-            .any(has_key_data)
-        {
+        } else if key_follows(
+            text.get(begin.end()..next_begin)
+                .unwrap_or_default()
+                .lines(),
+        ) {
             next_begin
         } else {
             begin.end()
@@ -603,6 +626,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The heads are from keys that OpenSSL and OpenSSH made, and the bytes after them are random.
+    #[test]
+    fn a_key_that_was_cut_in_its_first_line_is_redacted() {
+        const SECRET: &str = "4LvUNb+Kr/jgEMRB+gDv/jrmMqK2OiBdIlQCCb7mdJQ";
+        for head in [
+            "MC4CAQAwBQYDK2VwBCIEI",
+            "MEcCAQAwBQYDK2VxBDsEO",
+            "MHcCAQEEI",
+            "MHQCAQEEI",
+            "MIGkAgEBBD",
+            "MIHcAgEBBEI",
+            "MIGHAgEAMBMGByqGSM49",
+            "MIGEAgEAMBAGByqGSM49",
+            "MIICXAIBAAKB",
+            "MIIEpAIBAAKCAQ",
+            "MIIG/gIBADANBgkqhkiG9w0BAQE",
+            "b3BlbnNzaC1rZXktdjE",
+        ] {
+            let body = format!("{head}{SECRET}");
+            for cut in head.len()..=body.len() {
+                let part = &body[..cut];
+                for raw in [
+                    format!("a {BEGIN}\n{part}"),
+                    format!("a {BEGIN}\n\n\n \n\n\n\n\n\n{part}"),
+                    format!("a {BEGIN}\\n{part}"),
+                    format!("a {BEGIN}\n[cut]\nl2\nl3\nl4\nl5\nl6\nl7\nl8: {part}"),
+                ] {
+                    assert_eq!(scrub_secrets(&raw), format!("a {MARK}"), "{raw}");
+                }
+            }
+        }
+        // This valid Ed25519 body changes between the character classes too seldom for random text.
+        let quiet = "MC4CAQAwBQYDK2VwBCIEIOCu9DW/iq/4BDEQfoA7/465jKitjogXSJUAgm+5nSUV";
+        assert!(!has_key_data(quiet));
+        assert_eq!(scrub_secrets(&format!("{BEGIN}\n{quiet}")), MARK);
+        // Blank lines do not use up the lines near the marker.
+        let data = &DATA[24..];
+        assert_eq!(
+            scrub_secrets(&format!("{BEGIN}{}{data}", "\n".repeat(30))),
+            MARK
+        );
     }
 
     #[test]

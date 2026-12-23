@@ -33,7 +33,7 @@ fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -
     let mut quoted = false;
     // Length up to the last character that is quoted or not a space.
     let mut keep = 0;
-    let mut chars = first.trim_start().chars();
+    let mut chars = first.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '"' => quoted = !quoted,
@@ -44,10 +44,13 @@ fn config_value<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -
                 Some('b') => out.push('\u{8}'),
                 Some(escaped) => out.push(escaped),
                 None => {
+                    // Git keeps the spaces before this backslash.
+                    keep = out.len();
                     chars = lines.next().unwrap_or_default().chars();
                     continue;
                 }
             },
+            _ if ch.is_whitespace() && !quoted && out.is_empty() => {}
             _ => out.push(ch),
         }
         if quoted || !ch.is_whitespace() {
@@ -115,7 +118,7 @@ fn resolve_global_gitignore_path() -> Option<PathBuf> {
         excludes_file_of(&String::from_utf8_lossy(&bytes))
     });
     match configured {
-        // An empty value turns the global ignore file off.
+        // As in Git, a set value replaces the default file, also when it is empty or not usable.
         Some(value) if value.is_empty() => None,
         Some(value) => expand_user_path(&value, home.as_deref()),
         None => xdg.map(|d| d.join("ignore")),
@@ -194,6 +197,18 @@ mod tests {
                 Some("~/git/ignore"),
                 "a continued line"
             );
+        }
+        // Each expected value is the output of `git config` 2.98.
+        for (text, expected) in [
+            ("\\\n    /tmp/ignore", "/tmp/ignore"),
+            ("\\\n  \\\n \t /tmp/ig\\\n  nore", "/tmp/ig  nore"),
+            ("\"\\\n  /a\"", "  /a"),
+            ("\"\" \\\n  /a", "/a"),
+            ("/a \\\n  \\\n  b \\\n\n", "/a     b "),
+            ("\\t /a", "\t /a"),
+        ] {
+            let config = format!("[core]\nexcludesfile = {text}");
+            assert_eq!(of(&config).as_deref(), Some(expected), "{config}");
         }
         assert_eq!(
             of("[core]\n# x = \\\nexcludesfile = /a\n").as_deref(),

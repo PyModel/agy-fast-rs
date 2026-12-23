@@ -4,9 +4,11 @@
 //! the model: at about 507k tokens on 435 measured checkpoints. No hook can start a compaction, so
 //! the message asks the model to pass the advice on to the person who can.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::borrow::Cow;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::utils::fs_utils::open_regular_file_sync;
@@ -64,26 +66,28 @@ pub(super) fn user_came_back(payload: &Value) -> bool {
         .get("transcriptPath")
         .and_then(Value::as_str)
         .and_then(|path| open_regular_file_sync(Path::new(path), true).ok())
-        .is_some_and(|(file, _)| has_two_user_messages(file.take(MAX_SCAN_BYTES)))
+        .is_some_and(|(file, _)| has_two_user_messages(BufReader::new(file.take(MAX_SCAN_BYTES))))
 }
 
-fn has_two_user_messages(mut transcript: impl Read) -> bool {
-    // Quotes inside a tool result are escaped, so only the type of a real step matches.
-    const NEEDLE: &[u8] = br#""USER_INPUT""#;
-    let mut buf = vec![0; 256 * 1024];
-    let (mut kept, mut seen) = (0, 0);
-    while let Some(free) = buf.get_mut(kept..)
-        && let Ok(read @ 1..) = transcript.read(free)
-    {
-        let filled = kept + read;
-        let chunk = buf.get(..filled).unwrap_or_default();
-        seen += memchr::memmem::find_iter(chunk, NEEDLE).count();
-        if seen >= 2 {
-            return true;
+#[derive(Deserialize)]
+struct StepType<'a> {
+    #[serde(rename = "type", borrow)]
+    name: Cow<'a, str>,
+}
+
+fn has_two_user_messages(mut transcript: impl BufRead) -> bool {
+    let (mut line, mut seen) = (Vec::new(), 0);
+    while transcript.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        // The search is fast, and only few lines are left to parse.
+        if memchr::memmem::find(&line, b"USER_INPUT").is_some()
+            && serde_json::from_slice::<StepType>(&line).is_ok_and(|step| step.name == "USER_INPUT")
+        {
+            seen += 1;
+            if seen == 2 {
+                return true;
+            }
         }
-        // A match can be split between two reads. A whole match does not fit into this rest.
-        kept = filled.min(NEEDLE.len() - 1);
-        buf.copy_within(filled - kept..filled, 0);
+        line.clear();
     }
     false
 }
@@ -141,25 +145,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_user_message_is_found_across_reads() {
-        struct Slow<'a>(&'a [u8], usize);
-        impl Read for Slow<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.1.min(self.0.len()).min(buf.len());
-                let (head, rest) = self.0.split_at(n);
-                buf[..n].copy_from_slice(head);
-                self.0 = rest;
-                Ok(n)
-            }
-        }
-        let user = r#"{"step_index":0,"type":"USER_INPUT","content":"x"}"#;
+    fn only_steps_of_the_user_count_as_user_messages() {
+        let user = r#"{"step_index":0,"type":"USER_INPUT","content":"USER_INPUT"}"#;
         let quoted = r#"{"type":"GENERIC","content":"{\"type\":\"USER_INPUT\"}"}"#;
-        let one = format!("{user}\n{quoted}\n{quoted}\n");
-        let two = format!("{one}{user}\n");
-        for step in [1, 7, 18, 19, 20, 4096] {
-            assert!(!has_two_user_messages(Slow(one.as_bytes(), step)), "{step}");
-            assert!(has_two_user_messages(Slow(two.as_bytes(), step)), "{step}");
-        }
+        let nested = r#"{"type":"GENERIC","args":{"type":"USER_INPUT"}}"#;
+        let one = format!("{user}\n{quoted}\n{nested}\nUSER_INPUT\n");
+        assert!(!has_two_user_messages(one.as_bytes()));
+        assert!(has_two_user_messages(format!("{one}{user}").as_bytes()));
+        assert!(!has_two_user_messages(&b""[..]));
     }
 
     #[test]
