@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
+use crate::phase2::updater::state::write_update_state_from_hook;
 use crate::phase2::updater::{
     AutoUpdateMode, consume_snapshot_update_notice, current_env, due_background_check,
     read_installed_version, read_update_state, resolve_updater_settings,
-    spawn_background_update_check, write_update_state,
+    spawn_background_update_check,
 };
 
 use crate::runtime::mcp_server_core::{default_plugin_root, edits_format_mode_str};
@@ -275,8 +276,10 @@ async fn run_session_start_with_payload(
                 &current_version,
                 &env,
                 Timestamp::now(),
-            ) {
-                let _ = write_update_state(attempt, &env, Some(&updater_plugin_dir));
+            )
+            // Without the record, every session start would try again.
+            && write_update_state_from_hook(attempt, &env, Some(&updater_plugin_dir)).is_ok()
+            {
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
             Some((updater_plugin_dir, env, current_version))

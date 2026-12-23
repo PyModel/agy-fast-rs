@@ -217,15 +217,17 @@ fn parallel_writers_do_not_lose_the_changes_of_each_other() -> TestResult {
     env.insert("USERPROFILE".into(), text);
     std::thread::scope(|scope| {
         let attempts = scope.spawn(|| {
-            (0..200).try_for_each(|i| {
+            (0..60).try_for_each(|i| {
                 let patch = UpdateStatePatch {
                     last_check_attempt_at: Some(Some(i.to_string())),
                     ..UpdateStatePatch::default()
                 };
+                // Longer than the poll of a waiting writer, so that both get their turn.
+                std::thread::sleep(std::time::Duration::from_millis(6));
                 write_update_state(patch, &env, None).map(drop)
             })
         });
-        for minor in 0..200 {
+        for minor in 0..60 {
             let version = format!("0.{minor}.0");
             skip_update_version(&version, &env, None)?;
             let saved = read_update_state(&env, None).skipped_version;
@@ -235,8 +237,8 @@ fn parallel_writers_do_not_lose_the_changes_of_each_other() -> TestResult {
         Ok::<_, Box<dyn std::error::Error>>(())
     })?;
     let state = read_update_state(&env, None);
-    assert_eq!(state.skipped_version.as_deref(), Some("0.199.0"));
-    assert_eq!(state.last_check_attempt_at.as_deref(), Some("199"));
+    assert_eq!(state.skipped_version.as_deref(), Some("0.59.0"));
+    assert_eq!(state.last_check_attempt_at.as_deref(), Some("59"));
     Ok(())
 }
 

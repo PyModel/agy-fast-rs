@@ -80,7 +80,7 @@ Concrete symptom-to-fix recipes for `agy-fast-rs` across Antigravity App, Antigr
 
 - **Symptom:** `agy-fast doctor` reports `ok: false` and names a plugin whose `mcpCommand` runs an older version than the CLI or than its own manifest. A newer binary only reports `newer-binary`: the CLI is behind, and the plugin works.
 - **Cause:** Homebrew or `cargo` updated the binary on `PATH`. The plugin directory, or a T3 Code ACP profile, still holds the old copy.
-- **Fix:** Run `agy-fast update`, then start a new session. It also updates the T3 Code ACP profiles, which the automatic update at session start does not do. If `doctor` still reports the old binary, the manifest already has the new version: run `agy-fast update --force` to install the release again. A running session keeps its old server until it ends.
+- **Fix:** Run `agy-fast update`, then start a new session. It also updates T3 Code ACP profiles that have their own copy of the plugin (always on Windows, elsewhere when they have local rules). The automatic update at session start does not do this. If `doctor` still reports the old binary, the manifest already has the new version: run `agy-fast update --force` to install the release again. A running session keeps its old server until it ends.
 
 ## 11. A Tool Receives `[]`, `true` or `null` Instead of Its Arguments
 

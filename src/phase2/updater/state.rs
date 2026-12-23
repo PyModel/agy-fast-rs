@@ -24,8 +24,11 @@ use super::{UpdateLockGuard, acquire_lock, get_env, get_updater_paths, homebrew}
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
 /// A shorter check interval also shortens the pause.
 const MAX_ATTEMPT_PAUSE_MS: i64 = 5 * 60 * 1000;
-/// Another process holds the state lock only while it replaces one small file.
-const STATE_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// Another process holds the state lock only while it replaces one small file, but a busy disk can
+/// make that slow.
+const STATE_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// The host ends a session start after 5 seconds, and the hook can write twice.
+const HOOK_STATE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const STATE_LOCK_POLL: Duration = Duration::from_millis(5);
 
 #[must_use]
@@ -194,15 +197,25 @@ pub fn read_update_state(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdateState
         .unwrap_or_default()
 }
 
-/// Waits for the turn of this process. A lock that is not usable must not stop an update, so the
-/// caller then continues without it.
-fn lock_state(path: &Path) -> Option<UpdateLockGuard> {
-    let deadline = Instant::now() + STATE_LOCK_WAIT;
+/// Waits for the turn of this process. `Ok(None)` means that no lock is usable here, which must not
+/// stop an update.
+///
+/// # Errors
+///
+/// Fails when another process still has the lock after `wait`. A write would then lose its change.
+fn lock_state(path: &Path, wait: Duration) -> Result<Option<UpdateLockGuard>, String> {
+    let deadline = Instant::now() + wait;
     loop {
         match acquire_lock(path) {
             Ok(None) if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
-            Ok(guard) => return guard,
-            Err(_) => return None,
+            Ok(None) => {
+                return Err(format!(
+                    "Another agy-fast process still changes {}. Try again.",
+                    path.with_extension("json").display()
+                ));
+            }
+            Ok(guard) => return Ok(guard),
+            Err(_) => return Ok(None),
         }
     }
 }
@@ -214,8 +227,27 @@ pub fn write_update_state(
     env: &EnvMap,
     plugin_dir: Option<&Path>,
 ) -> Result<UpdateState, String> {
+    write_state_within(STATE_LOCK_WAIT, patch, env, plugin_dir)
+}
+
+/// The same for a session start, which cannot wait long. A change that fails here comes back at the
+/// next session start.
+pub(crate) fn write_update_state_from_hook(
+    patch: UpdateStatePatch,
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+) -> Result<UpdateState, String> {
+    write_state_within(HOOK_STATE_LOCK_WAIT, patch, env, plugin_dir)
+}
+
+fn write_state_within(
+    wait: Duration,
+    patch: UpdateStatePatch,
+    env: &EnvMap,
+    plugin_dir: Option<&Path>,
+) -> Result<UpdateState, String> {
     let sf = get_updater_paths(env, plugin_dir).state_file;
-    let _turn = lock_state(&sf.with_extension("lock"));
+    let _turn = lock_state(&sf.with_extension("lock"), wait)?;
     let mut merged = read_json_map(&sf, true)
         .map(|m| UpdateState::from_json_map(&m))
         .unwrap_or_default();
@@ -425,7 +457,7 @@ pub fn consume_snapshot_update_notice(
             .as_deref()
             .is_some_and(|n| ver_eq(n, cur_ver))
     {
-        let _ = write_update_state(
+        let _ = write_update_state_from_hook(
             UpdateStatePatch {
                 notified_applied_version: Some(Some(cur_ver.into())),
                 ..Default::default()
@@ -450,7 +482,7 @@ pub fn consume_snapshot_update_notice(
         {
             return None;
         }
-        let _ = write_update_state(
+        let _ = write_update_state_from_hook(
             UpdateStatePatch {
                 notified_available_version: Some(Some(ver.into())),
                 ..Default::default()
@@ -496,7 +528,7 @@ pub fn consume_snapshot_update_notice(
         && st.last_applied_commit.as_deref() != Some(commit)
         && st.notified_available_commit.as_deref() != Some(commit)
     {
-        let _ = write_update_state(
+        let _ = write_update_state_from_hook(
             UpdateStatePatch {
                 notified_available_commit: Some(Some(commit.into())),
                 ..Default::default()
@@ -531,6 +563,32 @@ pub fn consume_snapshot_update_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_without_its_turn_changes_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let mut env = EnvMap::new();
+        let text = home.path().to_string_lossy().into_owned();
+        env.insert("HOME".into(), text.clone());
+        env.insert("USERPROFILE".into(), text);
+        skip_update_version("0.9.3", &env, None)?;
+        let lock = get_updater_paths(&env, None)
+            .state_file
+            .with_extension("lock");
+        let attempt = || UpdateStatePatch {
+            last_check_attempt_at: Some(Some("now".into())),
+            ..UpdateStatePatch::default()
+        };
+        let held = acquire_lock(&lock)?.ok_or("the lock is not free")?;
+        let refused = write_state_within(Duration::from_millis(20), attempt(), &env, None);
+        assert!(refused.is_err_and(|e| e.contains("Try again")));
+        assert_eq!(read_update_state(&env, None).last_check_attempt_at, None);
+        drop(held);
+        let state = write_update_state(attempt(), &env, None)?;
+        assert_eq!(state.last_check_attempt_at.as_deref(), Some("now"));
+        assert_eq!(state.skipped_version.as_deref(), Some("0.9.3"));
+        Ok(())
+    }
 
     #[test]
     fn commit_only_update_notice_emits_once_per_commit() -> Result<(), Box<dyn std::error::Error>> {
