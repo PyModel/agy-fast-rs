@@ -268,6 +268,7 @@ class Matrix:
         self.binary = (given.with_suffix(".exe") if WINDOWS else given).resolve()
         self.archive, self.checksum = pack(self.binary, work, args.target_label)
         self.shells = [s for s in ("powershell", "pwsh") if shutil.which(s)] if WINDOWS else ["bash"]
+        self.published: dict[str, str] = {}
         self.results: list[dict] = []
 
     # --- install methods -------------------------------------------------------------------
@@ -326,6 +327,18 @@ class Matrix:
         home.run([self.binary, "uninstall", "--project", repo])
         need(not plugin.exists(), "project uninstall left the plugin")
 
+    def program_of(self, which: str, shell: str) -> str:
+        """The digest of the candidate, or of the program that a new home gets from a published release."""
+        if which == "candidate":
+            return digest(self.binary)
+        if which not in self.published:
+            root = pathlib.Path(tempfile.mkdtemp(prefix="published-", dir=self.work))
+            home = Home(root, "home")
+            self.script(home, shell, "--version", which)
+            self.published[which] = digest(home.plugin / "bin" / EXE)
+            shutil.rmtree(root, ignore_errors=True)
+        return self.published[which]
+
     def crossover(self, home: Home, shell: str, first: str, second: str) -> None:
         """Moves between a published release and the candidate, in either direction."""
         def put(which: str) -> None:
@@ -333,9 +346,10 @@ class Matrix:
                 self.script(home, shell, "--archive", str(self.archive), "--checksum", str(self.checksum))
             else:
                 self.script(home, shell, "--version", which)
-            # Both can have the same version, so only the program shows which one is installed.
-            is_candidate = digest(home.plugin / "bin" / EXE) == digest(self.binary)
-            need(is_candidate == (which == "candidate"), f"the installed program is not the one of {which}")
+            # Both can have the same version, so only the program shows which one is installed. A
+            # candidate without a change to the program can even be equal to the published one.
+            installed = digest(home.plugin / "bin" / EXE)
+            need(installed == self.program_of(which, shell), f"the installed program is not the one of {which}")
             version = read_json(home.plugin / "plugin.json")["version"]
             need(which in ("candidate", f"v{version}"), f"installed {version}, expected {which}")
 
