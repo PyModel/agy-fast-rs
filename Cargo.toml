@@ -82,6 +82,16 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Installs hash and search the whole test binary (about 47 MB) many times. With these two crates
+# unoptimized, the installer tests took 26 s instead of 9 s, and minutes on the macOS runner.
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false
+
+[profile.dev.package.memchr]
+opt-level = 3
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
