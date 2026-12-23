@@ -48,11 +48,23 @@ agy-fast doctor
 以后升级时运行：
 
 ```sh
-brew update && brew upgrade pymodel/tap/agy-fast-rs &&
-  AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force
+brew update && brew upgrade pymodel/tap/agy-fast-rs
+agy-fast update
 ```
 
-请用完整路径调用 Homebrew 的副本。如果插件在 `~/.local/bin` 中也有 shim，直接运行 `agy-fast` 可能启动旧版本，旧版本随后又会把自己重新装上。`AGY_FAST_PLUGIN_SOURCE=embedded` 让插件文件取自新程序，即使您在本仓库的源码目录中运行该命令也是如此。
+`brew upgrade` 只替换 Homebrew 自己的副本。插件有自己的程序副本，而 Homebrew 不允许 formula 修改您主目录中的文件。`agy-fast update` 会更新插件。它会安装 GitHub 上的最新发行版，该版本可能比 Homebrew 中的更新。在 `main` 通道上，它只进行检查：请改为[重新安装插件](#检查并应用更新)。
+
+如果设置了 `agy-fast config --auto-update auto`，并且插件版本高于 v0.10.0，通常不需要第二条命令。会话启动时会发现 Homebrew 中的新版本，并在后台开始更新，无需等到正常的检查间隔结束。更新完成之后启动的会话会使用新版本。每个 Homebrew 版本只有一次这样的提前检查，并且在另一次检查之后可能有 5 分钟的间歇。如果更新失败，则重新按正常间隔检查。在默认的 `notify` 模式下，会话只显示通知。
+
+这种提前检查要求使用 `release` 通道和官方仓库，并且插件是带有自己程序的副本，而不是链接。它不会查找您已跳过的版本。在所有其他情况下，请[自行更新插件](#检查并应用更新)。
+
+更旧的插件没有这个功能。请运行一次 `agy-fast update`。
+
+如需让插件与 Homebrew 中的版本完全一致，或在没有网络连接时更新插件，请从 Homebrew 的副本安装。请使用完整路径，因为直接运行 `agy-fast` 可能会启动 `~/.local/bin` 中的旧副本：
+
+```sh
+AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force
+```
 
 ### Windows（PowerShell 5.1+ / 7+）
 
@@ -150,7 +162,7 @@ agy-fast update --check
 
 `SessionStart` 时的后台更新检查默认为 `notify` 模式，不会自动应用更新，除非您用 `agy-fast config --auto-update auto` 主动开启。
 
-对于 Homebrew 安装、`main` 通道更新，或链接/源码安装，请通过重新安装经校验的发布版来升级（如果使用自定义 shim 目录，请传入 `--bin-shim-dir <dir>`）：
+对于 `main` 通道更新或链接/源码安装，请通过重新安装经校验的发布版来升级（如果使用自定义 shim 目录，请传入 `--bin-shim-dir <dir>`）：
 
 ```sh
 # macOS / Linux（重新下载经校验的最新发布版，并刷新原生路径和 shim）

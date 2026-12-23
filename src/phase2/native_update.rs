@@ -12,9 +12,9 @@ use sha2::{Digest, Sha256};
 use super::installer::{NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules};
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
-    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, UpdateRunResult, UpdateRunStatus,
-    UpdateStatePatch, constant_time_eq, merge_known_tag_commits, percent_encode_component,
-    write_update_state,
+    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, SKIPPED_BY_USER, UpdateRunResult,
+    UpdateRunStatus, UpdateStatePatch, change_update_state, constant_time_eq, hold_update_state,
+    merge_known_tag_commits, percent_encode_component, ver_eq, write_update_state,
 };
 
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -227,10 +227,39 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub updated_known_tags: Option<BTreeMap<String, String>>,
     pub compare_url: Option<String>,
     pub explicit_checksums: Option<&'a str>,
+    /// Nobody asked for this update, so a release that the user skips must not be installed.
+    pub obey_skip: bool,
     pub timeout_ms: u64,
     pub timestamp: &'a str,
     pub env: &'a EnvMap,
     pub client: &'a dyn HttpClient,
+}
+
+fn skipped_meanwhile(
+    ctx: &NativeUpdateContext<'_>,
+    version: &str,
+) -> Result<UpdateRunResult, String> {
+    let patch = UpdateStatePatch::for_check(
+        ctx.timestamp,
+        Some(version.to_owned()),
+        ctx.remote,
+        ctx.updated_known_tags.clone(),
+        Some((ctx.install_kind, Some(SKIPPED_BY_USER))),
+        false,
+    );
+    write_update_state(patch, ctx.env, Some(ctx.plugin_dir))?;
+    Ok(UpdateRunResult::from_remote(
+        UpdateRunStatus::Available,
+        ctx.current_version.to_owned(),
+        Some(version.to_owned()),
+        ctx.remote,
+        ctx.compare_url.clone(),
+        ctx.install_kind,
+        format!(
+            "Update available: v{} -> v{version} ({SKIPPED_BY_USER}).",
+            ctx.current_version
+        ),
+    ))
 }
 
 pub(crate) fn apply_native_release_update(
@@ -362,8 +391,23 @@ pub(crate) fn apply_native_release_update(
             _ => {}
         }
     }
+    // The user can skip the release while it downloads. With this turn, a skip is saved either
+    // before the check or after the release is installed.
+    let turn = if ctx.obey_skip {
+        let (turn, saved) = hold_update_state(ctx.env, Some(ctx.plugin_dir))?;
+        if let (Some(skipped), Some(version)) = (&saved.skipped_version, &ctx.remote.version)
+            && ver_eq(skipped, version)
+        {
+            drop(turn);
+            return skipped_meanwhile(ctx, version);
+        }
+        Some(turn)
+    } else {
+        None
+    };
     bundle::sync_staged_dir_in_place_atomically(&stage, ctx.plugin_dir, Some(&staged_bin), &rels)
         .map_err(|err| format!("Failed while updating live plugin dir: {err}"))?;
+    drop(turn);
     let mut post_warn = String::new();
     if !stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
         let old_backup = ctx.plugin_dir.join(RULES_DEFAULT_BACKUP_REL);
@@ -387,18 +431,18 @@ pub(crate) fn apply_native_release_update(
         &ctx.remote.git_ref,
         ctx.remote.commit_sha.as_deref(),
     );
-    let warn = match write_update_state(
-        UpdateStatePatch::for_applied(
+    let receipt = change_update_state(ctx.env, Some(ctx.plugin_dir), |saved| {
+        Some(UpdateStatePatch::for_applied(
             ctx.timestamp,
             ctx.current_version,
             &next_ver,
             ctx.remote,
             known,
-        ),
-        ctx.env,
-        Some(ctx.plugin_dir),
-    ) {
-        Ok(_) => post_warn,
+            saved.skip_is_spent(&next_ver),
+        ))
+    });
+    let warn = match receipt {
+        Ok(()) => post_warn,
         Err(err) => format!(
             "{post_warn} (warning: failed to persist update receipt: {err}; reload Desktop/IDE manually if MCP was running)"
         ),

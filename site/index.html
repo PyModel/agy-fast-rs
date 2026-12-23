@@ -433,9 +433,8 @@ agy plugin validate --strict ~/.gemini/config/plugins/agy-fast</code></pre>
               <pre><code data-i18n id="update-code">agy-fast update --check
 agy-fast update
 
-# Homebrew: call its copy, because an older agy-fast can be first on PATH
-brew update &amp;&amp; brew upgrade agy-fast-rs &amp;&amp;
-  AGY_FAST_PLUGIN_SOURCE=embedded "$(brew --prefix)/bin/agy-fast" install --force</code></pre>
+# Homebrew: the plugin has its own copy, so update both
+brew update &amp;&amp; brew upgrade agy-fast-rs &amp;&amp; agy-fast update</code></pre>
               <button type="button" class="copy-btn" data-copy-target="update-code" aria-label="Copy update commands" title="Copy">
                 <svg class="icon-copy" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>

@@ -18,13 +18,14 @@ use crate::utils::fs_utils::{home_dir, resolve_path};
 
 mod apply;
 mod checksum;
+mod homebrew;
 mod http;
 mod remote;
 pub(crate) mod state;
 mod types;
 
 pub use apply::run_plugin_update;
-pub(crate) use apply::{UpdateLockGuard, acquire_lock};
+pub(crate) use apply::{SKIPPED_BY_USER, UpdateLockGuard, acquire_lock};
 pub use checksum::{
     compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
 };
@@ -38,11 +39,12 @@ pub use remote::{
     build_github_compare_url, build_github_release_url, detect_install_kind, extract_github_slug,
     fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
 };
+pub(crate) use state::{change_update_state, hold_update_state, ver_eq};
 pub use state::{
-    clear_skipped_version, consume_snapshot_update_notice, parse_auto_update_mode,
-    parse_tool_loading_mode, parse_tool_profile, parse_update_channel, read_installed_version,
-    read_update_state, read_updater_config, resolve_updater_settings,
-    should_trigger_background_check, skip_update_version, write_update_state, write_updater_config,
+    claim_background_check, clear_skipped_version, consume_snapshot_update_notice,
+    due_background_check, parse_auto_update_mode, parse_tool_loading_mode, parse_tool_profile,
+    parse_update_channel, read_installed_version, read_update_state, read_updater_config,
+    resolve_updater_settings, skip_update_version, write_update_state, write_updater_config,
 };
 pub use types::{
     AutoUpdateMode, DEFAULT_CHECK_INTERVAL_HOURS, DEFAULT_GITHUB_SLUG, DEFAULT_REPO_URL,

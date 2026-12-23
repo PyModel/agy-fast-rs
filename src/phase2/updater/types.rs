@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -8,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::utils::rules_profile::RulesProfile;
 
+use super::checksum::compare_semver;
 use super::http::HttpClient;
 use super::state::parse_update_channel;
 
@@ -151,6 +153,17 @@ state_struct! {
     notified_applied_version => "notifiedAppliedVersion",
     notified_available_version => "notifiedAvailableVersion",
     notified_available_commit => "notifiedAvailableCommit", last_error => "lastError",
+    homebrew_checked_version => "homebrewCheckedVersion",
+}
+
+impl UpdateState {
+    /// The user skipped a release that `installed` already contains, so the choice has no more use.
+    /// A skip of a later release must stay.
+    pub(crate) fn skip_is_spent(&self, installed: &str) -> bool {
+        self.skipped_version
+            .as_deref()
+            .is_some_and(|skipped| compare_semver(skipped, installed) != Ordering::Greater)
+    }
 }
 
 impl UpdateStatePatch {
@@ -195,8 +208,9 @@ impl UpdateStatePatch {
         next: &str,
         remote: &RemoteVersionInfo,
         tags: Option<BTreeMap<String, String>>,
+        clear_skip: bool,
     ) -> Self {
-        let mut p = Self::for_check(ts, Some(next.into()), remote, tags, None, true);
+        let mut p = Self::for_check(ts, Some(next.into()), remote, tags, None, clear_skip);
         p.last_applied_version = Some(Some(next.into()));
         p.last_applied_from = Some(Some(from.into()));
         p.last_applied_at = Some(Some(ts.into()));

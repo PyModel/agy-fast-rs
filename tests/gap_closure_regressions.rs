@@ -17,8 +17,9 @@ use agy_fast::phase2::native_update::{
 };
 use agy_fast::phase2::updater::{
     EnvMap, HttpBytesResponse, HttpClient, HttpResponse, InstallKind, UpdateChannel,
-    UpdateRunOptions, UpdateRunStatus, UpdateStatePatch, consume_snapshot_update_notice,
-    read_update_state, run_plugin_update, write_update_state,
+    UpdateRunOptions, UpdateRunResult, UpdateRunStatus, UpdateState, UpdateStatePatch,
+    consume_snapshot_update_notice, read_update_state, run_plugin_update, skip_update_version,
+    write_update_state,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -57,6 +58,36 @@ impl HttpClient for MockReleaseHttpClient {
                 status: 404,
                 body: Vec::new(),
             }))
+    }
+}
+
+/// The user skips a release while the updater still downloads an earlier one.
+struct SkipDuringDownload<'a> {
+    inner: MockReleaseHttpClient,
+    env: &'a EnvMap,
+    plugin_dir: &'a Path,
+    version: &'a str,
+}
+
+impl HttpClient for SkipDuringDownload<'_> {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<HttpResponse, String> {
+        self.inner.get(url, headers, timeout_ms)
+    }
+
+    fn get_bytes(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> Result<HttpBytesResponse, String> {
+        skip_update_version(self.version, self.env, Some(self.plugin_dir))?;
+        self.inner.get_bytes(url, headers, timeout_ms, max_bytes)
     }
 }
 
@@ -192,13 +223,24 @@ fn isolated_updater_env(tmp: &Path) -> EnvMap {
     env
 }
 
-#[test]
-fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically() {
-    let tmp = TempDir::new();
-    assert!(tmp.is_ok(), "tempdir");
-    let Ok(tmp) = tmp else {
-        return;
-    };
+const LATEST_URL: &str = "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest";
+const LATEST_BODY: &str = r#"{"tag_name":"v0.9.9","html_url":"https://github.com/PyModel/agy-fast-rs/releases/tag/v0.9.9","published_at":"2026-12-18T00:00:00Z"}"#;
+
+/// The updater must use the mock only, also for `git`.
+fn offline_updater_env(tmp: &Path) -> EnvMap {
+    let mut env = isolated_updater_env(tmp);
+    for key in ["GIT_HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        env.insert(key.to_string(), "http://127.0.0.1:1".to_string());
+    }
+    env
+}
+
+/// Updates v0.1.0 to v0.9.9 while the user skips `skip`.
+fn update_while_the_user_skips(
+    tmp: &Path,
+    skip: &str,
+    background: bool,
+) -> (UpdateRunResult, UpdateState, PathBuf) {
     let candidates = candidate_release_archive_names();
     assert!(
         !candidates.is_empty(),
@@ -206,58 +248,43 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     );
     let archive_name = candidates[0];
 
-    let plugin_dir = tmp.path().join("plugin");
+    let plugin_dir = tmp.join("plugin");
     seed_native_plugin_install(&plugin_dir, "0.1.0");
 
-    let archive_bytes = build_test_release_archive(tmp.path(), archive_name, "0.9.9");
+    let archive_bytes = build_test_release_archive(tmp, archive_name, "0.9.9");
     assert_ne!(archive_bytes.len(), 0);
     let digest = sha256_hex(&archive_bytes);
-    let sums_text = format!("{digest}  {archive_name}\n");
-
-    let mut text_routes = BTreeMap::new();
-    text_routes.insert(
-        "https://api.github.com/repos/PyModel/agy-fast-rs/releases/latest".to_string(),
-        HttpResponse {
-            status: 200,
-            body: r#"{"tag_name":"v0.9.9","html_url":"https://github.com/PyModel/agy-fast-rs/releases/tag/v0.9.9","published_at":"2026-12-18T00:00:00Z"}"#.to_string(),
-        },
-    );
-    text_routes.insert(
-        "https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/sha256.sum".to_string(),
-        HttpResponse {
-            status: 200,
-            body: sums_text,
-        },
-    );
-    let mut byte_routes = BTreeMap::new();
-    byte_routes.insert(
-        format!("https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9/{archive_name}"),
-        HttpBytesResponse {
-            status: 200,
-            body: archive_bytes,
-        },
-    );
-
-    let client = MockReleaseHttpClient {
-        text_routes,
-        byte_routes,
+    let download = "https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9";
+    let ok = |body: String| HttpResponse { status: 200, body };
+    let inner = MockReleaseHttpClient {
+        text_routes: BTreeMap::from([
+            (LATEST_URL.to_string(), ok(LATEST_BODY.to_string())),
+            (
+                format!("{download}/sha256.sum"),
+                ok(format!("{digest}  {archive_name}\n")),
+            ),
+        ]),
+        byte_routes: BTreeMap::from([(
+            format!("{download}/{archive_name}"),
+            HttpBytesResponse {
+                status: 200,
+                body: archive_bytes,
+            },
+        )]),
     };
-    let mut env = isolated_updater_env(tmp.path());
-    // Ensure git ls-remote fails offline by pointing PATH to empty dir? No, tar/powershell need PATH!
-    // Instead use a non-existent local/https slug that git ls-remote cannot reach in 1s, OR use
-    // an unreachable github repo slug only served by our MockReleaseHttpClient.
-    env.insert(
-        "GIT_HTTP_PROXY".to_string(),
-        "http://127.0.0.1:1".to_string(),
-    );
-    env.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string());
-    env.insert("ALL_PROXY".to_string(), "http://127.0.0.1:1".to_string());
-
+    let mut env = offline_updater_env(tmp);
+    env.insert("AGY_FAST_AUTO_UPDATE".to_string(), "auto".to_string());
+    let client = SkipDuringDownload {
+        inner,
+        env: &env,
+        plugin_dir: &plugin_dir,
+        version: skip,
+    };
     let res = run_plugin_update(&UpdateRunOptions {
         plugin_dir: plugin_dir.clone(),
         check_only: false,
-        force: true,
-        background: false,
+        force: !background,
+        background,
         channel: Some(UpdateChannel::Release),
         repo_url: Some("https://github.com/PyModel/agy-fast-rs.git".to_string()),
         timeout_ms: Some(15_000),
@@ -265,7 +292,18 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
         http_client: Some(&client),
         checksums_text: None,
     });
+    let state = read_update_state(&env, Some(&plugin_dir));
+    (res, state, plugin_dir)
+}
 
+#[test]
+fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok(), "tempdir");
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    let (res, state, plugin_dir) = update_while_the_user_skips(tmp.path(), "1.0.0", false);
     assert_eq!(
         res.status,
         UpdateRunStatus::Updated,
@@ -286,8 +324,67 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     assert!(local_rule.contains("User Custom Local Rule"));
 
     // Update state must record applied version.
-    let state = read_update_state(&env, Some(&plugin_dir));
     assert_eq!(state.last_applied_version.as_deref(), Some("0.9.9"));
+    // The user skipped it during the update, and it is later than the applied release.
+    assert_eq!(state.skipped_version.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn a_background_update_does_not_install_what_the_user_skips_during_the_download() {
+    let tmp = TempDir::new();
+    assert!(tmp.is_ok(), "tempdir");
+    let Ok(tmp) = tmp else {
+        return;
+    };
+    let (res, state, plugin_dir) = update_while_the_user_skips(tmp.path(), "0.9.9", true);
+    assert_eq!(res.status, UpdateRunStatus::Available, "{res:?}");
+    let manifest = fs::read_to_string(plugin_dir.join("plugin.json")).unwrap_or_default();
+    assert!(manifest.contains("\"0.1.0\""), "installed: {manifest}");
+    assert_eq!(state.skipped_version.as_deref(), Some("0.9.9"));
+    assert_eq!(state.last_applied_version, None);
+}
+
+#[test]
+fn a_check_removes_only_a_skip_that_has_no_more_use() {
+    // Installed version, skipped version, and whether the skip stays when v0.9.9 is the latest.
+    for (installed, skipped, stays) in [
+        ("0.9.9", "1.0.0", true),
+        ("0.9.9", "0.9.9", false),
+        ("0.1.0", "1.0.0", true),
+        ("0.1.0", "0.9.9", true),
+        ("0.1.0", "0.5.0", false),
+    ] {
+        let tmp = TempDir::new();
+        assert!(tmp.is_ok(), "tempdir");
+        let Ok(tmp) = tmp else {
+            return;
+        };
+        let env = offline_updater_env(tmp.path());
+        let plugin_dir = tmp.path().join("plugin");
+        assert!(fs::create_dir_all(&plugin_dir).is_ok());
+        let manifest = format!(r#"{{"name":"agy-fast","version":"{installed}"}}"#);
+        assert!(fs::write(plugin_dir.join("plugin.json"), manifest).is_ok());
+        assert!(skip_update_version(skipped, &env, Some(&plugin_dir)).is_ok());
+        let latest = HttpResponse {
+            status: 200,
+            body: LATEST_BODY.to_string(),
+        };
+        let client = MockReleaseHttpClient {
+            text_routes: BTreeMap::from([(LATEST_URL.to_string(), latest)]),
+            byte_routes: BTreeMap::new(),
+        };
+        let res = run_plugin_update(&UpdateRunOptions {
+            plugin_dir: plugin_dir.clone(),
+            check_only: true,
+            env: Some(&env),
+            http_client: Some(&client),
+            ..UpdateRunOptions::default()
+        });
+        assert_ne!(res.status, UpdateRunStatus::Error, "{res:?}");
+        let left = read_update_state(&env, Some(&plugin_dir)).skipped_version;
+        let expect = stays.then_some(skipped);
+        assert_eq!(left.as_deref(), expect, "{installed} skips {skipped}");
+    }
 }
 
 #[test]
