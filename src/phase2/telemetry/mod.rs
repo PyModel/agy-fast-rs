@@ -164,6 +164,41 @@ pub struct TelemetrySummary {
     pub error_counts: BTreeMap<String, u64>,
     pub recent_errors: Vec<ErrorSample>,
     pub slowest: Vec<SlowSample>,
+    /// See [`corrupted_args_are_history`].
+    #[serde(skip)]
+    pub(crate) corrupted_args_quiet: bool,
+}
+
+/// Time and successful MCP calls without corrupted arguments that show that the active setting
+/// stopped them.
+const CORRUPTED_ARGS_QUIET_MS: u64 = 24 * 3600 * 1000;
+const CORRUPTED_ARGS_QUIET_CALLS: usize = 100;
+
+/// Whether MCP calls went on long enough after the last corrupted arguments.
+///
+/// The host corrupts nested arguments of every tool in the same way, so only the time limits of
+/// `filter` apply. Otherwise a view of one tool would hide corruption in another one.
+fn corrupted_args_are_history(events: &[TelemetryEvent], filter: &TelemetryFilter) -> bool {
+    let window = TelemetryFilter {
+        since_ms: filter.since_ms,
+        until_ms: filter.until_ms,
+        ..TelemetryFilter::default()
+    };
+    let in_window = || events.iter().filter(|ev| window.matches(ev));
+    let last_corrupted_ms = in_window()
+        .filter(|ev| ev.error_code.as_deref() == Some("corrupted_host_args"))
+        .map(|ev| ev.ts_ms)
+        .max();
+    let good_calls: Vec<u64> = in_window()
+        .filter(|ev| ev.ok && ev.surface == TelemetrySurface::Mcp)
+        .map(|ev| ev.ts_ms)
+        .filter(|ts| last_corrupted_ms.is_none_or(|bad| *ts > bad))
+        .collect();
+    let (Some(first), Some(last)) = (good_calls.iter().min(), good_calls.iter().max()) else {
+        return false;
+    };
+    good_calls.len() >= CORRUPTED_ARGS_QUIET_CALLS
+        && last.saturating_sub(last_corrupted_ms.unwrap_or(*first)) >= CORRUPTED_ARGS_QUIET_MS
 }
 
 fn u64_to_f64(v: u64) -> f64 {
@@ -470,5 +505,6 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         error_counts,
         recent_errors,
         slowest: all_slow,
+        corrupted_args_quiet: corrupted_args_are_history(&read.events, filter),
     }
 }

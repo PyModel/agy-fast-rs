@@ -141,6 +141,9 @@ pub fn generate_tuning_recommendations_with_telemetry(
                 continue;
             }
             let ctx = host.decision_context(&target_flag);
+            if diag.code == "corrupted-host-args" && ctx.corrupted_args_resolved(telemetry) {
+                continue;
+            }
             let mitigated_corrupted =
                 diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated();
             let (command, rationale) = match diag.code {
