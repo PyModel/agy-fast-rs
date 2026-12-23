@@ -6,8 +6,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use crate::utils::fs_utils::libc_o_nofollow;
 use crate::utils::fs_utils::{
     create_strict_dir_0700, is_owned_by_current_user, open_append_nofollow, random_hex_bytes,
     resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
@@ -314,7 +312,8 @@ fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc_o_nofollow());
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
     }
     opts.open(lock_path)
 }

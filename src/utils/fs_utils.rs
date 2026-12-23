@@ -19,8 +19,6 @@ pub(crate) use cache_paths::{
 pub use glob::glob_to_regex;
 pub use listing::{DirCache, DirListing, WalkDirEntry};
 pub(crate) use listing::{clear_listings, is_settled};
-#[cfg(unix)]
-pub(crate) use strict_dir::libc_o_nofollow;
 pub(crate) use strict_dir::{create_strict_dir_0700, open_append_nofollow};
 pub use walk::{DirUnignoreFn, WalkOptions, WalkResult, walk_files_sync};
 
@@ -130,7 +128,7 @@ pub(crate) fn verify_real_dir_owned(dir: &Path) -> bool {
     !meta.file_type().is_symlink() && meta.is_dir() && is_owned_by_current_user(&meta)
 }
 
-fn open_regular_file_sync(
+pub(crate) fn open_regular_file_sync(
     path: &Path,
     nofollow: bool,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
