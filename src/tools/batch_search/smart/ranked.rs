@@ -15,8 +15,7 @@ use crate::tools::batch_search::content::{
 use crate::tools::batch_search::dedup::JACCARD_THRESHOLD;
 use crate::tools::batch_search::{OutputMode, QueryBudgetContext, SearchQuery, clamp_usize_opt};
 use crate::utils::bm25::{
-    Bm25Hit, Bm25LoadOutcome, CachedBm25Chunk, load_or_index_file_chunks_detailed,
-    prune_missing_files, score_bm25_chunk_groups_with_deadline,
+    Bm25Corpus, Bm25Hit, prune_missing_files, score_bm25_chunk_groups_with_deadline,
 };
 use crate::utils::fs_utils::{relative_path, to_posix_path};
 use crate::utils::utf16::{js_trim, slice_safe_chars, utf16_len};
@@ -26,7 +25,6 @@ use super::RenderedSmartSection;
 
 const DEFAULT_BM25_MAX_RESULTS: usize = 10;
 const MAX_BM25_RESULTS: usize = 200;
-const MAX_BM25_QUERY_CORPUS_BYTES: usize = 16 * 1024 * 1024;
 const BUDGET_MESSAGE: &str = "(no matches before scan budget reached — narrow 'path' or 'glob')";
 const MAX_PREVIEW_CHARS: usize = 180;
 const MAX_SNIPPET_LINE_CHARS: usize = 160;
@@ -50,28 +48,6 @@ struct Bm25ExecCtx<'a> {
     include_hidden: bool,
     max_results: usize,
     budget: &'a QueryBudgetContext,
-}
-
-#[derive(Default)]
-struct CorpusCollection {
-    chunk_groups: Vec<Arc<[CachedBm25Chunk]>>,
-    live_corpus_bytes: usize,
-    budget_exceeded: bool,
-    permission_denied: bool,
-    skipped_candidates: usize,
-}
-
-impl CorpusCollection {
-    fn admit(&mut self, chunks: Arc<[CachedBm25Chunk]>, approx_bytes: usize) -> bool {
-        let total = self.live_corpus_bytes.saturating_add(approx_bytes);
-        if total > MAX_BM25_QUERY_CORPUS_BYTES {
-            self.budget_exceeded = true;
-            return false;
-        }
-        self.live_corpus_bytes = total;
-        self.chunk_groups.push(chunks);
-        true
-    }
 }
 
 /// Executes a `batch_search` query with `type: "bm25"`.
@@ -146,38 +122,17 @@ async fn await_bm25_worker(
     })
 }
 
-fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> CorpusCollection {
-    let mut out = CorpusCollection::default();
+fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> Bm25Corpus {
+    let mut out = Bm25Corpus::default();
     if Instant::now() >= ctx.budget.call_deadline {
         out.budget_exceeded = true;
         return out;
     }
 
-    let ingest_file = |abs: &Path, rel: &str, out: &mut CorpusCollection| -> bool {
-        match load_or_index_file_chunks_detailed(ctx.base_cwd, abs, rel) {
-            Bm25LoadOutcome::Loaded {
-                chunks,
-                approx_bytes,
-            } => {
-                return out.admit(chunks, approx_bytes);
-            }
-            Bm25LoadOutcome::BinaryOrEmpty => {}
-            Bm25LoadOutcome::SkippedPermissionDenied => {
-                out.permission_denied = true;
-            }
-            Bm25LoadOutcome::SkippedOversized
-            | Bm25LoadOutcome::SkippedSymlink
-            | Bm25LoadOutcome::SkippedUnreadable => {
-                out.skipped_candidates = out.skipped_candidates.saturating_add(1);
-            }
-        }
-        true
-    };
-
     if ctx.is_single_file {
         let rel = relative_file(ctx.base_cwd, ctx.search_root);
         if ctx.filter.matches_rel(&rel, true) {
-            let _ = ingest_file(ctx.search_root, &rel, &mut out);
+            let _ = out.ingest_file(ctx.base_cwd, ctx.search_root, &rel);
         }
         if Instant::now() >= ctx.budget.call_deadline {
             out.budget_exceeded = true;
@@ -219,7 +174,7 @@ fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> CorpusCollection {
             seen.insert(norm_cache_path(&abs));
         }
         let rel_display = relative_file(ctx.base_cwd, &abs);
-        if !ingest_file(&abs, &rel_display, &mut out) {
+        if !out.ingest_file(ctx.base_cwd, &abs, &rel_display) {
             live_abs_keys = None;
             break;
         }
@@ -620,20 +575,6 @@ fn render_bm25_items(
 #[cfg(test)]
 mod corpus_tests {
     use super::*;
-
-    #[test]
-    fn corpus_cap_applies_to_first_and_later_files() {
-        let mut corpus = CorpusCollection::default();
-        assert!(!corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES + 1));
-        assert!(corpus.budget_exceeded);
-        assert!(corpus.chunk_groups.is_empty());
-
-        let mut corpus = CorpusCollection::default();
-        assert!(corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES));
-        assert!(!corpus.admit(Arc::from([]), 1));
-        assert!(corpus.budget_exceeded);
-        assert_eq!(corpus.chunk_groups.len(), 1);
-    }
 
     #[tokio::test]
     async fn pending_worker_cannot_hold_a_batch_after_its_deadline() -> Result<(), String> {

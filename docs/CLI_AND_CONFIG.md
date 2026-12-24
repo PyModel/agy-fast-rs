@@ -29,10 +29,10 @@ English | [简体中文](zh-CN/CLI_AND_CONFIG.md)
 
 ## MCP Tools
 
-1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call (`maxChars` 500–9,600).
+1. **`batch_search`** — Run 1–20 `text`, `regex`, `symbol`, `related`, `bm25`, `impact`, `glob`, `fuzzy`, or read-only `git` queries in one call (`maxChars` 500–9,600), with optional `dedup` clone collapsing and `groupNoisy` grouping.
 2. **`apply_edits`** — Apply 1–50 multi-hunk edits or file creations atomically (or with `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` (`verifyTimeoutSec` max 150s; writes scoped to `cwd`).
 3. **`quick_outline`** — Extract symbol tables or compact skeletons across up to 40 files (`mode: "outline" | "skeleton"`).
-4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), and outlines within the 9,600 B UTF-8 cap.
+4. **`read_slices`** — Read targeted line ranges (`path:start-end`), symbol bodies (`path::sym`), outlines, `delta`/`session` unchanged stubs, or QUBO-budgeted context packs (`pack: { query, path?, maxChars? }`) within the 9,600 B UTF-8 cap.
 5. **`run_checks`** — Execute 1–12 commands concurrently (`concurrency` 1–8) with compact output filtering, `CI=1` default, `failFast` cancellation, and automatic spill-to-disk for large logs.
 
 ### Broad answers
@@ -51,11 +51,17 @@ Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one 
 
 Check the writer before relying on edit safeguards. Confirm `tools/list` advertises `expectedRev` and `rollbackOnVerifyFail` on the connected server. For CLI replay, use a binary built from a revision that supports both options. Check again after a fallback or downgrade. Older writers can silently ignore these fields. UTF-16 reads are read-only and omit the revision.
 
-- Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request.
-- Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations.
+- Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request. Pass `delta: true` to emit compact unchanged stubs for spans already read at the same `[rev:…]`. In MCP mode, sessions are tracked automatically per server connection; in one-shot `--cli` mode, pass `--session <id>` alongside `--delta` (without `--session <id>`, `--delta` is a no-op). Pass `pack: { query, path?, maxChars? }` to assemble a hard-budgeted QUBO context pack combining BM25, CSR call-graph `hk-relax` diffusion, and clone penalties.
+- The packer preserves leading whitespace in `pack.path`. It rejects explicit paths with trailing whitespace and reports skipped matches with such names. This keeps a copied snippet path from selecting a different file in `apply_edits`.
+- In `batch_search`, pass `dedup: true` to collapse near-duplicate matches (Jaccard >= 0.6) and `groupNoisy: true` to group `tests / mocks / generated` hits below source hits. Use `type: "bm25"` for code-aware BM25 lexical ranking, or `type: "impact"` with `<symbol>`, `<file>::<symbol>`, `@changed`, or `@staged` for CSR call-graph blast-radius analysis.
+- Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations and appends external caller summaries when the call graph is already warm.
 - Set `rollbackOnVerifyFail: true` with `verify` to restore original bytes and remove new files after a failed check. This option excludes `bestEffort`. Rollback skips files whose contents changed during verification and reports incomplete recovery. Side effects of the command itself remain. Without this option, failed checks leave edits in place.
 - Search walks and snapshot layouts give `.antigravityignore` priority over `.rgignore`, `.ignore`, and `.gitignore`. The global ignore file is `core.excludesFile` from your own Git configuration, or else `$XDG_CONFIG_HOME/git/ignore` (`~/.config/git/ignore` when that variable is not set to an absolute path); `include` sections and the configuration of the repository are not used for it. An empty value or a relative path means no global ignore file. Explicit positive search globs can override ignore rules. Ignore files are not access controls.
 - On Unix, the built-in search engine checks file metadata before pruning indexed paths. It scans candidates and unsupported patterns directly. Other platforms use direct scans because file timestamps alone cannot detect every rewrite. External directory and ignore changes can take up to five seconds to appear. `apply_edits` invalidates affected caches on writes.
+
+### Optional Semantic Companion
+
+`agy-fast-rs` intentionally stays a single pure-Rust binary with zero ONNX, embedding-model, or vector-database dependencies (`batch_search` provides lexical `bm25` ranking and CSR call-graph `impact`, and `read_slices` provides QUBO `pack`). If you also want neural semantic-embedding search over a codebase, you can run `semantic-rust-mcp` alongside `agy-fast-mcp` as an optional separate MCP server.
 
 ### Recovery and transport limits
 
@@ -77,7 +83,11 @@ agy-fast-mcp --cli outline --skeleton src/main.rs
 
 # Run batched search queries (a query-level "cwd" in batch_search JSON overrides the call cwd for that query)
 agy-fast-mcp --cli search --path src --text "normalize_lexical" --git "status --short"
-agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+"
+agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+" --dedup --group-noisy
+agy-fast-mcp --cli search --bm25 "invoice tax calculation" --impact "@changed"
+
+# Pack token-budgeted context or read delta-aware slices
+agy-fast-mcp --cli pack "invoice tax calculation" --path src --max-chars 4000 --delta --session s1
 
 # Run concurrent checks with compact output
 agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test"
@@ -140,7 +150,7 @@ Token savings are reported in two strictly separated channels and are never merg
 | `GEMINI_HOME` | Override the default `~/.gemini` configuration/cache directory |
 | `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | Plugin directory hint for source discovery and `session-start` hook |
 | `AGY_FAST_CACHE_DIR` | Override private cache and spill directory (`~/.gemini/cache/agy-fast`) |
-| `AGY_FAST_INDEX_DISK_CACHE` | Set to `1` on Unix to persist search data across processes. Off by default. Requires an existing private cache directory outside the search root. |
+| `AGY_FAST_INDEX_DISK_CACHE` | Set to `1` on Unix to persist search and CSR call-graph data (`index-cache/`, `graphs/`) across processes. Off by default. Requires an existing private cache directory outside the search root. |
 | `AGY_FAST_STABLE_PREFIX_ONLY` | Set to `1` to omit Git from `session-start`. Subagents skip Git automatically. |
 | `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
 | `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |

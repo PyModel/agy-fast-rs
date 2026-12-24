@@ -1,11 +1,124 @@
+use crate::tools::context_pack::PackRequest;
+use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
+use crate::utils::utf16::is_js_whitespace;
+
 use super::{
     EXAMPLE_READ_SLICES, EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map,
     OwnedCorruptedItem, ParsedArrayResult, Path, RE_SLICE_SHORTHAND, Value,
-    corrupted_literal_value, is_null_or_bool, js_trim, parse_maybe_json_array, resolve_path,
-    split_symbol_shorthand_candidates, split_symbol_shorthand_spec, with_validation_example,
+    corrupted_literal_value, is_null_or_bool, js_to_f64, js_trim, parse_maybe_json_array,
+    resolve_path, split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
+    with_validation_example,
 };
 use super::{OutlineMode, ReadSlicesResult, SpillToolName, run_read_slices_sync};
 use crate::utils::read_session::{ActiveReadSession, SharedReadSession};
+
+pub(super) fn format_f64_trunc_for_display(v: f64) -> String {
+    if v.is_finite() {
+        #[expect(clippy::cast_possible_truncation, reason = "validated finite")]
+        let i = v.trunc() as i64;
+        i.to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+pub(super) fn f64_to_i64_sat(v: f64) -> i64 {
+    let t = v.trunc();
+    #[expect(clippy::cast_precision_loss, reason = "bounds check before cast")]
+    if t >= i64::MAX as f64 {
+        i64::MAX
+    } else if t <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        #[expect(clippy::cast_possible_truncation, reason = "bounds-checked above")]
+        let i = t as i64;
+        i
+    }
+}
+
+pub(super) fn parse_max_chars(args: &Map<String, Value>, min_chars: usize) -> usize {
+    let raw_max_chars = args
+        .get("maxChars")
+        .filter(|v| !v.is_null())
+        .map_or(f64::INFINITY, js_to_f64);
+    if raw_max_chars.is_finite() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the cast saturates and the result is clamped"
+        )]
+        {
+            (raw_max_chars as usize).clamp(min_chars, DEFAULT_INLINE_MAX_BYTES)
+        }
+    } else {
+        DEFAULT_INLINE_MAX_BYTES
+    }
+}
+
+pub(super) fn parse_pack_option(args: &Map<String, Value>) -> Result<Option<PackRequest>, String> {
+    let Some(raw) = args.get("pack") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err("Error: 'pack' must be a { query, path?, maxChars? } object.".to_owned());
+    };
+    let query = match obj.get("query").and_then(Value::as_str) {
+        Some(raw_q) if !js_trim(raw_q).is_empty() => js_trim(raw_q).to_owned(),
+        _ => return Err("Error: 'pack.query' must be a non-empty string.".to_owned()),
+    };
+    let path = match obj.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) if !js_trim(path).is_empty() => {
+            if path.ends_with(is_js_whitespace) {
+                return Err("Error: 'pack.path' does not support trailing whitespace.".to_owned());
+            }
+            // Keep a literal leading space through resolve_path's input trimming.
+            Some(if path.starts_with(is_js_whitespace) {
+                format!("./{path}")
+            } else {
+                path.clone()
+            })
+        }
+        _ => return Err("Error: 'pack.path' must be a non-empty string.".to_owned()),
+    };
+    let max_chars = match obj.get("maxChars") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(num)) => {
+            let valid_int = num.as_u64().filter(|&v| v > 0).or_else(|| {
+                num.as_f64()
+                    .filter(|v| {
+                        v.is_finite() && *v >= 1.0 && v.fract() == 0.0 && *v <= f64::from(u32::MAX)
+                    })
+                    .map(|v| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "validated positive integral f64 within u32 range"
+                        )]
+                        {
+                            v as u64
+                        }
+                    })
+            });
+            let Some(raw_int) = valid_int else {
+                return Err("Error: 'pack.maxChars' must be a positive integer.".to_owned());
+            };
+            let clamped = usize::try_from(raw_int)
+                .unwrap_or(DEFAULT_INLINE_MAX_BYTES)
+                .clamp(500, DEFAULT_INLINE_MAX_BYTES);
+            Some(clamped)
+        }
+        _ => return Err("Error: 'pack.maxChars' must be a positive integer.".to_owned()),
+    };
+    Ok(Some(PackRequest {
+        query,
+        path,
+        max_chars,
+    }))
+}
 
 pub(super) fn json_stringify(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())

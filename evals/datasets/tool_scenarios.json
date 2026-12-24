@@ -125,6 +125,84 @@
       "expectContains": ["type Cache"]
     },
     {
+      "id": "batch_search_dedup_and_group_noisy",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "text", "pattern": "return", "path": "src", "dedup": true, "groupNoisy": true }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["src/router.ts"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
+      "id": "batch_search_bm25_ranked",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "bm25", "pattern": "calculate invoice total", "path": "src" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["src/router.ts", "calculateInvoiceTotal"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
+      "id": "batch_search_call_graph_impact",
+      "category": "positive",
+      "tool": "batch_search",
+      "arguments": {
+        "queries": [
+          { "type": "impact", "pattern": "compute_tax" }
+        ]
+      },
+      "expectError": false,
+      "expectContains": ["compute_tax", "src/lib.rs", "public_api"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
+      "id": "read_slices_delta_first_read_body",
+      "category": "positive",
+      "tool": "read_slices",
+      "arguments": {
+        "lineRanges": ["src/router.ts:1-6"],
+        "delta": true
+      },
+      "expectError": false,
+      "expectContains": ["export const DEFAULT_TIMEOUT_MS", "calculateInvoiceTotal"],
+      "expectNotContains": ["ERROR", "already read in session"]
+    },
+    {
+      "id": "read_slices_delta_second_read_stub",
+      "category": "positive",
+      "tool": "read_slices",
+      "arguments": {
+        "lineRanges": ["src/router.ts:1-6"],
+        "delta": true
+      },
+      "expectError": false,
+      "expectContains": ["unchanged (L1-L6 already read in session)"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
+      "id": "read_slices_context_pack_qubo",
+      "category": "positive",
+      "tool": "read_slices",
+      "arguments": {
+        "pack": {
+          "query": "calculate invoice total",
+          "path": "src",
+          "maxChars": 2000
+        }
+      },
+      "expectError": false,
+      "expectContains": ["## Context Pack:", "calculateInvoiceTotal", "[rev:"],
+      "expectNotContains": ["ERROR"]
+    },
+    {
       "id": "apply_edits_dry_run_and_diff",
       "category": "positive",
       "tool": "apply_edits",

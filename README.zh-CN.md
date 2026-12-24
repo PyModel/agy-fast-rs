@@ -59,7 +59,7 @@
 | 相比直接读取文件节省的上下文（`quick_outline`，6 个文件） | 原文 `48,322 tok` | 骨架 `2,107 tok` | **token 减少到 1/22.9（-95.6%）** |
 | 相比直接读取文件节省的上下文（`read_slices`，2 个符号） | 原文 `16,943 tok` | 切片 `2,107 tok` | **token 减少到 1/8.0（-87.6%）** |
 
-上表记录的是 v0.6.0 的对比结果。此后默认规则已缩减到 `370 tok`（`1,477 B`），启动快照的上限为 `210 tok`（840 字节）。`--swarm-rules on` 会在 `GEMINI.md` 中增加 `70 tok`。关于宿主、更新或规则文件过大的通知只在适用时出现，最多增加 `165 tok`。
+上表记录的是 v0.6.0 的对比结果。此后默认规则已缩减到 `367 tok`（`1,468 B`），启动快照的上限为 `210 tok`（840 字节）。`--swarm-rules on` 会在 `GEMINI.md` 中增加 `70 tok`。关于宿主、更新或规则文件过大的通知只在适用时出现，最多增加 `165 tok`。
 
 在本地重新生成 JSON 数据集和 SVG 图表：
 
@@ -115,10 +115,10 @@ cd agy-fast-rs
 
 | 工具 | 用途 | 主要限制 |
 | :--- | :--- | :--- |
-| `batch_search` | 一次调用执行 1–20 个 `text`、`regex`、`symbol`、`related`、`glob`、`fuzzy` 或只读 `git` 查询 | 1–20 个查询，内联上限 `<= 9.6 KB` |
+| `batch_search` | 一次调用执行 1–20 个 `text`、`regex`、`symbol`、`related`、`bm25`、`impact`、`glob`、`fuzzy` 或只读 `git` 查询（可选 `dedup` 和 `groupNoisy`） | 1–20 个查询，内联上限 `<= 9.6 KB` |
 | `apply_edits` | 原子地应用 1–50 个多块编辑或新建文件（也可设置 `bestEffort: true`），可选 `dryRun`、`diff` 和内联 `verify` | `create` 与 `hunks` 二选一，限于 `cwd` 之内 |
 | `quick_outline` | 从多个文件中提取符号表或精简骨架 | 最多 40 个文件，内联上限 `<= 9.6 KB` |
-| `read_slices` | 一次调用读取指定的符号体、行范围和大纲 | 最多 30 个目标，内联上限 `<= 9.6 KB` |
+| `read_slices` | 一次调用读取指定的符号体、行范围、大纲、`delta` 未变化存根或 QUBO 预算上下文包（`pack`） | 最多 30 个目标，内联上限 `<= 9.6 KB` |
 | `run_checks` | 并发执行 1–12 项检查，支持精简过滤、`CI=1`、`failFast`，大日志写入磁盘 | 1–12 条命令，共享 150 秒预算 |
 
 `read_slices` 会为行范围和符号体返回 `[rev:…]` 标记。在编辑中把其中的 12 位十六进制数字作为 `expectedRev` 传入，即可拒绝基于过期内容的编辑。设置 `rollbackOnVerifyFail: true` 后，如果 `verify` 失败，之后未再改动的文件会恢复到编辑前的内容。请参阅[编辑与搜索选项](docs/zh-CN/CLI_AND_CONFIG.md#编辑与搜索选项)。

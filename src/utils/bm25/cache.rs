@@ -194,24 +194,6 @@ fn promote_entry_lru(cache: &mut GlobalBm25Cache, root_key: &str, file_key: &str
     }
 }
 
-/// Extract or reuse cached BM25 chunks (zero-clone `Arc` slice) for `(abs_path, rel_path)`
-/// under `root`. Returns `None` for unreadable, oversized, binary, or non-regular files.
-#[expect(dead_code, reason = "used by downstream context_pack lexical seeding")]
-pub(crate) fn load_or_index_file_chunks_arc(
-    root: &Path,
-    abs_path: &Path,
-    rel_path: &str,
-) -> Option<Arc<[CachedBm25Chunk]>> {
-    match load_or_index_file_chunks_detailed(root, abs_path, rel_path) {
-        Bm25LoadOutcome::Loaded { chunks, .. } => Some(chunks),
-        Bm25LoadOutcome::BinaryOrEmpty
-        | Bm25LoadOutcome::SkippedOversized
-        | Bm25LoadOutcome::SkippedSymlink
-        | Bm25LoadOutcome::SkippedPermissionDenied
-        | Bm25LoadOutcome::SkippedUnreadable => None,
-    }
-}
-
 /// Extract or reuse cached BM25 chunks for `(abs_path, rel_path)` under `root`,
 /// preserving the distinction between binary/empty files and skipped/unreadable candidates.
 pub(crate) fn load_or_index_file_chunks_detailed(
@@ -408,7 +390,8 @@ fn build_file_entry(
         };
 
     let generated_header = has_generated_header(rel_path, &decoded.content);
-    let chunks_vec = chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header);
+    let chunks_vec =
+        chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header, content_hash);
     let approx_bytes: usize = chunks_vec.iter().map(CachedBm25Chunk::approx_bytes).sum();
     BuildFileOutcome::Built(CachedBm25File {
         fingerprint: fp,

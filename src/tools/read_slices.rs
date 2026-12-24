@@ -158,30 +158,6 @@ impl RenderedSection {
     }
 }
 
-fn format_f64_trunc_for_display(v: f64) -> String {
-    if v.is_finite() {
-        #[expect(clippy::cast_possible_truncation, reason = "validated finite")]
-        let i = v.trunc() as i64;
-        i.to_string()
-    } else {
-        v.to_string()
-    }
-}
-
-fn f64_to_i64_sat(v: f64) -> i64 {
-    let t = v.trunc();
-    #[expect(clippy::cast_precision_loss, reason = "bounds check before cast")]
-    if t >= i64::MAX as f64 {
-        i64::MAX
-    } else if t <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        #[expect(clippy::cast_possible_truncation, reason = "bounds-checked above")]
-        let i = t as i64;
-        i
-    }
-}
-
 struct QualifiedSym<'a> {
     sym: &'a SymbolEntry,
     qualified_name: String,
@@ -296,6 +272,7 @@ fn run_read_slices_sync(
     let raw_slices = args.get("slices");
     let raw_line_ranges = args.get("lineRanges");
     let raw_symbols = args.get("symbols");
+    let raw_pack = args.get("pack");
     let base_cwd = match args.get("cwd").and_then(Value::as_str) {
         Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
         _ => resolve_path(&default_cwd.to_string_lossy(), None),
@@ -304,7 +281,8 @@ fn run_read_slices_sync(
     let has_non_null_selector = raw_outlines.is_some_and(|v| !v.is_null())
         || raw_slices.is_some_and(|v| !v.is_null())
         || raw_line_ranges.is_some_and(|v| !v.is_null())
-        || raw_symbols.is_some_and(|v| !v.is_null());
+        || raw_symbols.is_some_and(|v| !v.is_null())
+        || raw_pack.is_some_and(|v| !v.is_null());
 
     let mut corrupted_items: Vec<OwnedCorruptedItem> = Vec::new();
     let mut slice_format_error: Option<String> = None;
@@ -714,10 +692,39 @@ fn run_read_slices_sync(
         };
     }
 
+    let pack_opt = match parse_pack_option(args) {
+        Ok(opt) => opt,
+        Err(msg) => {
+            return ReadSlicesResult {
+                text: msg,
+                is_error: true,
+                all_sections_failed: true,
+            };
+        }
+    };
+    if let Some(pack_req) = pack_opt {
+        if !outlines.is_empty() || !slices.is_empty() || !symbol_requests.is_empty() {
+            return ReadSlicesResult {
+                text: "Error: 'pack' cannot be combined with 'outlines', 'slices', 'lineRanges', or 'symbols' in the same call.".to_owned(),
+                is_error: true,
+                all_sections_failed: true,
+            };
+        }
+        let pack_max_chars = pack_req
+            .max_chars
+            .unwrap_or_else(|| parse_max_chars(args, 500));
+        return crate::tools::context_pack::run_context_pack(
+            &base_cwd,
+            &pack_req,
+            pack_max_chars,
+            session,
+        );
+    }
+
     if outlines.is_empty() && slices.is_empty() && symbol_requests.is_empty() {
         return ReadSlicesResult {
             text: with_validation_example(
-                "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', or 'symbols'.",
+                "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', 'symbols', or 'pack'.",
                 EXAMPLE_READ_SLICES,
             ),
             is_error: true,
@@ -734,22 +741,7 @@ fn run_read_slices_sync(
         };
     }
 
-    let raw_max_chars = args
-        .get("maxChars")
-        .filter(|v| !v.is_null())
-        .map_or(f64::INFINITY, js_to_f64);
-    let max_chars = if raw_max_chars.is_finite() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the cast saturates and the result is clamped"
-        )]
-        {
-            (raw_max_chars as usize).clamp(1_000, DEFAULT_INLINE_MAX_BYTES)
-        }
-    } else {
-        DEFAULT_INLINE_MAX_BYTES
-    };
+    let max_chars = parse_max_chars(args, 1_000);
     let fallback = match args.get("skeletonFallback") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
@@ -761,6 +753,7 @@ fn run_read_slices_sync(
             };
         }
     };
+
     render_slices(
         &base_cwd,
         &outlines,
@@ -970,6 +963,7 @@ use render::{RenderOptions, render_slices};
 
 mod requests;
 use requests::{
-    RawSliceRequest, SymbolSliceRequest, json_stringify, parse_slice_shorthand,
+    RawSliceRequest, SymbolSliceRequest, f64_to_i64_sat, format_f64_trunc_for_display,
+    json_stringify, parse_max_chars, parse_pack_option, parse_slice_shorthand,
     parse_symbol_shorthand, validate_slice_object_ranges,
 };

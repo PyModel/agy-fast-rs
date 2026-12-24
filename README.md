@@ -61,7 +61,7 @@ Head-to-head release benchmarks against upstream [INK-Q/agy-fast](https://github
 | Context saved vs raw file reads (`quick_outline` 6 files) | `48,322 tok` raw | `2,107 tok` skeleton | **22.9x fewer tokens (-95.6%)** |
 | Context saved vs raw file reads (`read_slices` 2 symbols) | `16,943 tok` raw | `2,107 tok` slices | **8.0x fewer tokens (-87.6%)** |
 
-The table records the v0.6.0 comparison. The default rules have since shrunk to `370 tok` (`1,477 B`), and the startup snapshot has a limit of `210 tok` (840 bytes). `--swarm-rules on` adds `70 tok` to `GEMINI.md`. A notice about the host, an update or an oversized rule file appears only when it applies, and adds at most `165 tok`.
+The table records the v0.6.0 comparison. The default rules have since shrunk to `367 tok` (`1,468 B`), and the startup snapshot has a limit of `210 tok` (840 bytes). `--swarm-rules on` adds `70 tok` to `GEMINI.md`. A notice about the host, an update or an oversized rule file appears only when it applies, and adds at most `165 tok`.
 
 Reproduce both the JSON dataset and SVG charts locally:
 
@@ -117,10 +117,10 @@ See [Install & Integration Guide](docs/INSTALL_AND_INTEGRATION.md) for workspace
 
 | Tool | Purpose | Key Bounds |
 | :--- | :--- | :--- |
-| `batch_search` | Run 1–20 `text`, `regex`, `symbol`, `related`, `glob`, `fuzzy`, or read-only `git` queries in one call | 1–20 queries, `<= 9.6 KB` inline cap |
+| `batch_search` | Run 1–20 `text`, `regex`, `symbol`, `related`, `bm25`, `impact`, `glob`, `fuzzy`, or read-only `git` queries in one call (with optional `dedup` and `groupNoisy`) | 1–20 queries, `<= 9.6 KB` inline cap |
 | `apply_edits` | Apply 1–50 multi-hunk edits or file creations atomically (or `bestEffort: true`), with optional `dryRun`, `diff`, and inline `verify` | `create` XOR `hunks`, scoped to `cwd` |
 | `quick_outline` | Extract symbol tables or compact skeletons across multiple files | Up to 40 files, `<= 9.6 KB` inline cap |
-| `read_slices` | Read targeted symbol bodies, line ranges, and outlines in one call | Up to 30 targets, `<= 9.6 KB` inline cap |
+| `read_slices` | Read targeted symbol bodies, line ranges, outlines, `delta` unchanged stubs, or QUBO-budgeted context packs (`pack`) in one call | Up to 30 targets, `<= 9.6 KB` inline cap |
 | `run_checks` | Execute 1–12 checks concurrently with compact filtering, `CI=1`, `failFast`, and spill-to-disk for large logs | 1–12 commands, 150s shared budget |
 
 `read_slices` returns a `[rev:…]` token for ranges and symbol bodies. Pass its 12 hex digits as `expectedRev` on an edit to reject stale reads. Set `rollbackOnVerifyFail: true` to restore unchanged writes after a failed `verify`. See [editing and search options](docs/CLI_AND_CONFIG.md#editing-and-search-options).

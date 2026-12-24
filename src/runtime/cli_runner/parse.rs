@@ -433,6 +433,14 @@ pub(super) fn parse_tool_flags(
                         .push(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
+                "--pack" => {
+                    opts.pack_query = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                    true
+                }
+                "--path" | "-p" => {
+                    opts.pack_path = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                    true
+                }
                 "--delta" => {
                     opts.delta = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true

@@ -73,7 +73,7 @@ static CHECKS_FAIL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static VERIFY_FAIL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?:\A|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b").ok());
 static OUTLINE_SLICE_HEADING_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^## (?:Outline|Skeleton|Slice|Symbols): ").ok());
+    LazyLock::new(|| Regex::new(r"(?m)^## (?:Outline|Skeleton|Slice|Symbols|Context Pack): ").ok());
 static QUERY_HEADING_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^## Query [0-9]+ \[").ok());
 
@@ -108,7 +108,7 @@ pub fn resolve_cli_tool_alias(name: Option<&str>) -> Option<CliCanonicalTool> {
     match js_trim(raw).to_ascii_lowercase().as_str() {
         "search" | "batch_search" => Some(CliCanonicalTool::BatchSearch),
         "outline" | "quick_outline" => Some(CliCanonicalTool::QuickOutline),
-        "slice" | "slices" | "read_slices" => Some(CliCanonicalTool::ReadSlices),
+        "slice" | "slices" | "read_slices" | "pack" => Some(CliCanonicalTool::ReadSlices),
         "edit" | "apply_edits" => Some(CliCanonicalTool::ApplyEdits),
         "check" | "checks" | "run_checks" => Some(CliCanonicalTool::RunChecks),
         _ => None,
@@ -136,7 +136,8 @@ pub fn format_cli_usage() -> String {
         "",
         "Commands (aliases):",
         "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
-        "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--delta --session <id>] [--cwd <dir>] (positional path:s-e, not --lineRanges; --delta is a no-op in one-shot --cli without --session <id>)",
+        "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--pack <q>] [--path <dir>] [--delta --session <id>] [--cwd <dir>] (positional path:s-e, not --lineRanges; --delta is a no-op in one-shot --cli without --session <id>)",
+        "  pack                    <query...> [--path <dir>] [--max-chars <N>] [--delta --session <id>] [--cwd <dir>] (shorthand for read_slices {pack})",
         "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--bm25 <q>] [--impact <sym|@changed|@staged>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
         "                          [--pattern|--query <p>] [--type text|regex|symbol|related|bm25|impact|glob|fuzzy|git]",
         "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing] [--dedup] [--group-noisy]",
