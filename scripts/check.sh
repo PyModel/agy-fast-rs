@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# The gate that must pass before a pull request. CI runs this script in the
+# "Workspace Gate & MSRV" job. Only CI covers these, because they take minutes or
+# need another system: the dist-profile build (5 min from a cold target directory),
+# and Clippy and the tests on Windows and Intel macOS.
 set -euo pipefail
 set -E
 
