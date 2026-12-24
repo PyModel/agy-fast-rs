@@ -106,9 +106,26 @@ pub fn generate_tuning_recommendations(
     metrics: Option<&BenchmarkMetrics>,
     doctor_report: Option<&Value>,
 ) -> Vec<TuningRecommendation> {
+    generate_tuning_recommendations_for_window(metrics, doctor_report, &TelemetryFilter::default())
+}
+
+/// Generate concrete local configuration and routing recommendations using live
+/// local telemetry filtered by `telemetry_filter` (for example, matching CLI
+/// `--days` / `--since` / `--until` bounds).
+#[must_use]
+pub fn generate_tuning_recommendations_for_window(
+    metrics: Option<&BenchmarkMetrics>,
+    doctor_report: Option<&Value>,
+    telemetry_filter: &TelemetryFilter,
+) -> Vec<TuningRecommendation> {
     let live_telemetry = if crate::utils::telemetry::is_telemetry_enabled(None) {
         let read = merge_source_events(&read_all_sources());
-        (!read.events.is_empty()).then(|| aggregate_events(&read, &TelemetryFilter::default()))
+        if read.events.is_empty() {
+            None
+        } else {
+            let summary = aggregate_events(&read, telemetry_filter);
+            (summary.calls > 0 || !summary.by_tool.is_empty()).then_some(summary)
+        }
     } else {
         None
     };
@@ -134,15 +151,19 @@ pub fn generate_tuning_recommendations_with_telemetry(
 
     if let Some(m) = metrics {
         for diag in evaluate_benchmark_diagnostics(m, None) {
-            if diag.code == "swarm-low-coverage" && host.swarm_rules_enabled == Some(true) {
-                continue;
-            }
-            if diag.code == "run-checks-full-overuse" && host.spill_enabled == Some(true) {
-                continue;
-            }
+            let mitigated_swarm =
+                diag.code == "swarm-low-coverage" && host.swarm_rules_enabled == Some(true);
+            let mitigated_full_checks =
+                diag.code == "run-checks-full-overuse" && host.spill_enabled == Some(true);
             let ctx = host.decision_context(&target_flag);
-            let mitigated_corrupted =
-                diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated();
+            let corrupted_tools = telemetry
+                .map(|t| &t.corrupted_arg_tools)
+                .filter(|tools| !tools.is_empty());
+            let mitigated_corrupted = diag.code == "corrupted-host-args"
+                && corrupted_tools.map_or_else(
+                    || ctx.corrupted_args_already_mitigated(),
+                    |tools| ctx.corrupted_args_mitigated_for_tools(tools),
+                );
             if mitigated_corrupted
                 && telemetry.is_some_and(|t| t.corruption_ended(m.agy_corrupted_arg_last_ms))
             {
@@ -153,6 +174,10 @@ pub fn generate_tuning_recommendations_with_telemetry(
                     format!("agy-fast config --rules-profile default{target_flag}"),
                     "Keep multi-file edit batching rules active so consecutive edits collapse into one apply_edits call.".to_owned(),
                 ),
+                "run-checks-full-overuse" if mitigated_full_checks => (
+                    "agy-fast telemetry summary --tool run_checks".to_owned(),
+                    "Spill cache is already enabled; omit outputMode (defaults to compact) on routine build/test checks so verbose logs stay in spill files instead of bloating inline turns.".to_owned(),
+                ),
                 "run-checks-full-overuse" => (
                     format!("agy-fast config --spill on{target_flag}"),
                     "Omit outputMode (defaults to compact) on build/test checks and enable spill cache for verbose logs.".to_owned(),
@@ -161,24 +186,40 @@ pub fn generate_tuning_recommendations_with_telemetry(
                     format!("agy-fast doctor{target_flag}"),
                     "Route single shell commands to built-in run_command and reserve run_checks for >=2 concurrent checks.".to_owned(),
                 ),
+                "swarm-low-coverage" if mitigated_swarm => (
+                    format!("agy-fast swarm-brief{target_flag}"),
+                    "swarmRules is already enabled; verify workspace GEMINI.md/AGENTS.md includes the agy-fast swarm CLI block and inspect subagent prompts for --cli adoption.".to_owned(),
+                ),
                 "swarm-low-coverage" => (
                     format!("agy-fast config --swarm-rules on{target_flag}"),
                     "Enable swarm worker routing guidance so subagents and swarm workers use agy-fast-mcp --cli.".to_owned(),
                 ),
-                "corrupted-host-args" => ctx.corrupted_args_fix(),
+                "corrupted-host-args" => {
+                    if let Some(tools) = corrupted_tools {
+                        let (cmd, rat, _) = ctx.corrupted_args_guidance_for_tools(tools);
+                        (cmd, rat)
+                    } else {
+                        ctx.corrupted_args_fix()
+                    }
+                }
                 _ => (
                     format!("agy-fast doctor{target_flag}"),
                     "Review local routing rules and tool configuration.".to_owned(),
                 ),
             };
-            let evidence = if mitigated_corrupted {
-                diag.message
-                    .split_once("; prefer eager tool loading")
-                    .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
-            } else {
-                diag.message
-            };
-            let severity = if mitigated_corrupted {
+            let evidence =
+                if diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated() {
+                    diag.message
+                        .split_once("; prefer eager tool loading")
+                        .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
+                } else if mitigated_swarm {
+                    diag.message
+                        .split_once("; workers read the workspace")
+                        .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
+                } else {
+                    diag.message
+                };
+            let severity = if mitigated_corrupted || mitigated_swarm || mitigated_full_checks {
                 "info"
             } else {
                 diag.severity
@@ -312,11 +353,15 @@ pub fn generate_tuning_recommendations_with_telemetry(
     if let Some(summary) = telemetry {
         let ctx = host.decision_context(&target_flag);
         for rec in evaluate_telemetry_decisions_with_context(summary, &ctx) {
-            if !recs.iter().any(|existing| {
-                existing.id == rec.id
-                    || (rec.id == "telemetry-corrupted-host-args"
-                        && existing.id == "corrupted-host-args")
-            }) {
+            if rec.id == "telemetry-corrupted-host-args"
+                && let Some(pos) = recs.iter().position(|e| e.id == "corrupted-host-args")
+            {
+                if rec.severity == "warn" && recs[pos].severity != "warn" {
+                    recs[pos] = rec;
+                }
+                continue;
+            }
+            if !recs.iter().any(|existing| existing.id == rec.id) {
                 recs.push(rec);
             }
         }
