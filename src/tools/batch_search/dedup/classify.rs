@@ -187,10 +187,9 @@ fn file_name_and_ext_lower(path: &str) -> (String, String) {
     (file_name, ext)
 }
 
-fn uses_hash_comments(path: &str) -> bool {
-    let (file_name, ext) = file_name_and_ext_lower(path);
+fn uses_hash_comments(file_name: &str, ext: &str) -> bool {
     if matches!(
-        file_name.as_str(),
+        file_name,
         "makefile"
             | "gnumakefile"
             | "dockerfile"
@@ -202,13 +201,16 @@ fn uses_hash_comments(path: &str) -> bool {
             | "procfile"
             | "brewfile"
             | "cmakelists.txt"
-    ) {
+    ) || file_name.starts_with("dockerfile.")
+        || file_name.starts_with("containerfile.")
+    {
         return true;
     }
     matches!(
-        ext.as_str(),
+        ext,
         "py" | "pyi"
             | "pyw"
+            | "gd"
             | "rb"
             | "sh"
             | "bash"
@@ -243,39 +245,39 @@ fn uses_hash_comments(path: &str) -> bool {
             | "phtml"
             | "graphql"
             | "gql"
+            | "graphqls"
             | "awk"
             | "sed"
             | "tcl"
             | "nim"
             | "coffee"
             | "dockerfile"
+            | "containerfile"
+            | "bzl"
+            | "bazel"
     )
 }
 
-fn uses_dash_comments(path: &str) -> bool {
-    let (_, ext) = file_name_and_ext_lower(path);
+fn uses_dash_comments(ext: &str) -> bool {
     matches!(
-        ext.as_str(),
+        ext,
         "sql" | "lua" | "hs" | "elm" | "ada" | "adb" | "ads" | "vhd" | "vhdl" | "applescript"
     )
 }
 
-fn is_php_path(path: &str) -> bool {
-    let (_, ext) = file_name_and_ext_lower(path);
-    matches!(ext.as_str(), "php" | "phtml")
+fn is_php_ext(ext: &str) -> bool {
+    matches!(ext, "php" | "phtml")
 }
 
-fn is_markup_path(path: &str) -> bool {
-    let (_, ext) = file_name_and_ext_lower(path);
+fn is_markup_ext(ext: &str) -> bool {
     matches!(
-        ext.as_str(),
+        ext,
         "xml" | "html" | "htm" | "xhtml" | "svg" | "xsl" | "xslt" | "xsd" | "plist" | "xaml"
     )
 }
 
-fn is_yaml_path(path: &str) -> bool {
-    let (_, ext) = file_name_and_ext_lower(path);
-    matches!(ext.as_str(), "yml" | "yaml")
+fn is_yaml_ext(ext: &str) -> bool {
+    matches!(ext, "yml" | "yaml")
 }
 
 #[derive(Clone, Copy)]
@@ -419,11 +421,12 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
         end -= 1;
     }
     let prefix = content.get(..end).unwrap_or("");
-    let mut hash_comments = uses_hash_comments(path);
-    let mut dash_comments = uses_dash_comments(path);
-    let mut php_file = is_php_path(path);
-    let markup_file = is_markup_path(path);
-    let yaml_file = is_yaml_path(path);
+    let (file_name, ext) = file_name_and_ext_lower(path);
+    let mut hash_comments = uses_hash_comments(&file_name, &ext);
+    let mut dash_comments = uses_dash_comments(&ext);
+    let mut php_file = is_php_ext(&ext);
+    let markup_file = is_markup_ext(&ext);
+    let yaml_file = is_yaml_ext(&ext);
 
     let mut in_c_block = false;
     let mut in_html_block = false;
@@ -556,6 +559,13 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
             if code_comments_allowed
                 && (rest.starts_with("//") || (dash_comments && rest.starts_with("--")))
             {
+                // In PHP, `?>` terminates single-line `//` comments and exits PHP mode.
+                if php_file
+                    && rest.starts_with("//")
+                    && let Some(close_idx) = rest.find("?>")
+                {
+                    return contains_generated_header_marker(&rest[..close_idx]);
+                }
                 if contains_generated_header_marker(rest) {
                     return true;
                 }
@@ -577,6 +587,10 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
                 // PHP 8 attributes (`#[...]`) begin source code rather than a comment.
                 if php_file && rest.starts_with("#[") {
                     return false;
+                }
+                // In PHP, `?>` terminates single-line `#` comments and exits PHP mode.
+                if php_file && let Some(close_idx) = rest.find("?>") {
+                    return contains_generated_header_marker(&rest[..close_idx]);
                 }
                 if contains_generated_header_marker(rest) {
                     return true;
