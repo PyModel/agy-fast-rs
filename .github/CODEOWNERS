@@ -1,0 +1,14 @@
+# The files that decide what passes. This blocks a merge only when the rules of the
+# branch require a review from code owners.
+/.github/ @elkaix
+/.claude/ @elkaix
+/REVIEW.md @elkaix
+/scripts/check.sh @elkaix
+/scripts/check-*.sh @elkaix
+/scripts/check_*.py @elkaix
+/scripts/ci_test_report.py @elkaix
+/.config/nextest.toml @elkaix
+/Cargo.toml @elkaix
+/deny.toml @elkaix
+/dist-workspace.toml @elkaix
+/rust-toolchain.toml @elkaix

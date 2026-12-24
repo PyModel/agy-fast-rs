@@ -423,10 +423,6 @@ fn dedup_bm25_hits(hits: Vec<(usize, Bm25Hit)>, deadline: Instant) -> DedupOutco
         if Instant::now() >= deadline {
             return DedupOutcome::TimedOut(hits);
         }
-        if hit.is_low_entropy && kept_indices.len() >= 3 {
-            collapsed += 1;
-            continue;
-        }
         let tokens = hit.dedup_tokens.as_ref();
         let is_dup = !tokens.is_empty()
             && kept_indices.iter().any(|&kept_pos| {

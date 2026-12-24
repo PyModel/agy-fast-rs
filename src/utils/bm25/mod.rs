@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::outliners::SymbolEntry;
-use crate::tools::batch_search::dedup::{is_low_entropy, is_noisy_path, tokenize_code_snippet};
+use crate::tools::batch_search::dedup::{is_noisy_path, tokenize_code_snippet};
 pub use crate::utils::code_tokens::tokenize_code_terms;
 
 use cache::{Bm25LoadOutcome, load_or_index_file_chunks_detailed};
@@ -141,7 +141,6 @@ pub(crate) struct CachedBm25Chunk {
     pub(crate) snippet_lines: Vec<String>,
     /// Sorted unique code-snippet tokens derived from the complete chunk body for dedup.
     pub(crate) dedup_tokens: Arc<[String]>,
-    pub(crate) is_low_entropy: bool,
     pub(crate) is_noisy: bool,
     pub(crate) term_weights: Vec<(String, f32)>,
     /// Unweighted raw body token count used for BM25 length normalization (`dl`).
@@ -188,7 +187,6 @@ pub(crate) struct Bm25Hit {
     pub(crate) preview: String,
     pub(crate) snippet_lines: Vec<String>,
     pub(crate) dedup_tokens: Arc<[String]>,
-    pub(crate) is_low_entropy: bool,
     pub(crate) is_noisy: bool,
     pub(crate) score: f64,
 }
@@ -272,7 +270,6 @@ fn build_chunk(
         .into_iter()
         .collect::<Vec<_>>()
         .into();
-    let low_entropy = is_low_entropy(&full_body);
     let doc_len = usize_to_f32(raw_body_tokens.max(1));
     let term_weights: Vec<(String, f32)> = tf.into_iter().collect();
 
@@ -286,7 +283,6 @@ fn build_chunk(
         preview,
         snippet_lines,
         dedup_tokens,
-        is_low_entropy: low_entropy,
         is_noisy: ctx.noisy,
         term_weights,
         doc_len,
@@ -558,7 +554,6 @@ fn score_bm25_chunk_refs_with_deadline(
                 preview: chunk.preview.clone(),
                 snippet_lines: chunk.snippet_lines.clone(),
                 dedup_tokens: Arc::clone(&chunk.dedup_tokens),
-                is_low_entropy: chunk.is_low_entropy,
                 is_noisy: chunk.is_noisy,
                 score,
             })
