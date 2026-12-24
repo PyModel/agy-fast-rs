@@ -141,6 +141,9 @@ pub struct TelemetryEvent {
     pub drift_recovered: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub rollback_triggered: bool,
+    /// Number of underlying check/verify commands that failed while the MCP tool itself succeeded.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub checks_failed: u32,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
@@ -186,6 +189,7 @@ impl TelemetryEvent {
             wire_clamped: false,
             drift_recovered: 0,
             rollback_triggered: false,
+            checks_failed: 0,
             ok: true,
             error_code: None,
             error_summary: None,
@@ -220,6 +224,7 @@ pub struct CallStats {
     pub verify_us: AtomicU64,
     pub drift_recovered: AtomicU32,
     pub rollback_triggered: AtomicBool,
+    pub checks_failed: AtomicU32,
     pub corrupted_args: AtomicBool,
     pub wire_clamped: AtomicBool,
 }
@@ -375,6 +380,15 @@ pub fn record_rollback_triggered() {
 }
 
 #[inline]
+pub fn record_checks_failed(count: u32) {
+    if count > 0
+        && let Some(stats) = current_call_stats()
+    {
+        stats.checks_failed.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[inline]
 pub fn record_corrupted_args() {
     if let Some(stats) = current_call_stats() {
         stats.corrupted_args.store(true, Ordering::Relaxed);
@@ -466,8 +480,14 @@ pub fn extract_batch_size(tool: &str, args: &Map<String, Value>) -> u32 {
         "read_slices" => {
             let mut n = 0usize;
             for key in ["slices", "lineRanges", "symbols", "outlines"] {
-                if let Some(arr) = args.get(key).and_then(Value::as_array) {
-                    n = n.saturating_add(arr.len());
+                match args.get(key) {
+                    Some(Value::Array(arr)) => n = n.saturating_add(arr.len()),
+                    Some(Value::String(raw)) if key == "slices" => {
+                        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) {
+                            n = n.saturating_add(arr.len());
+                        }
+                    }
+                    _ => {}
                 }
             }
             n.max(1)
@@ -514,6 +534,7 @@ pub fn build_event(
         .unwrap_or(output_text.as_bytes());
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
         || memchr::memmem::find(tail_bytes, b"Full output saved:").is_some()
+        || memchr::memmem::find(tail_bytes, b"Output saved (capped at ").is_some()
         || memchr::memmem::find(tail_bytes, b"[truncated:").is_some()
         || memchr::memmem::find(tail_bytes, b"[output truncated").is_some();
     let (error_code, error_summary) = classify_error(
@@ -551,6 +572,7 @@ pub fn build_event(
         wire_clamped,
         drift_recovered,
         rollback_triggered,
+        checks_failed: stats.checks_failed.load(Ordering::Relaxed),
         ok: !is_error,
         error_code,
         error_summary,
@@ -580,8 +602,9 @@ pub fn parse_telemetry_flag_str(raw: &str) -> Option<bool> {
 /// Determine whether local telemetry is enabled (default `true`; opt-out via
 /// `AGY_FAST_TELEMETRY=0|off|false|no` or `"telemetry": false` in the `config.json` of this
 /// home or of `~/.gemini`).
-/// Under `cargo test` (`CARGO_MANIFEST_DIR` set without an explicit cache/telemetry override),
-/// defaults to `false` so unit/integration tests never pollute the user's real home cache.
+/// Under a test runner (`CARGO_MANIFEST_DIR`, `NEXTEST_RUN_ID`, `PYTEST_CURRENT_TEST`, or
+/// `AGY_FAST_TEST_MODE=1` set without an explicit cache/telemetry override), defaults to `false`
+/// so unit/integration tests and smoke scripts never pollute the user's real home cache.
 #[must_use]
 #[expect(
     clippy::implicit_hasher,
@@ -599,7 +622,7 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
     {
         return parse_telemetry_flag_str(&raw).unwrap_or(true);
     }
-    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+    if crate::utils::env_flags::is_test_runner_env(env)
         && get("AGY_FAST_TELEMETRY_DIR").is_none()
         && get("AGY_FAST_CACHE_DIR").is_none()
     {

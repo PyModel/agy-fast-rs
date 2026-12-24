@@ -1,7 +1,7 @@
 //! Port of `src/utils/spill.ts`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, random_hex_bytes, resolve_agy_fast_cache_dir, resolve_path,
-    verify_real_dir_owned,
+    create_strict_dir_0700, is_owned_by_current_user, random_hex_bytes, resolve_agy_fast_cache_dir,
+    resolve_path, verify_real_dir_owned,
 };
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::telemetry::scrub_secrets;
@@ -35,6 +35,8 @@ pub enum SpillToolName {
     RunChecks,
     ApplyEdits,
     BatchSearch,
+    QuickOutline,
+    ReadSlices,
 }
 
 impl SpillToolName {
@@ -44,6 +46,8 @@ impl SpillToolName {
             Self::RunChecks => "run_checks",
             Self::ApplyEdits => "apply_edits",
             Self::BatchSearch => "batch_search",
+            Self::QuickOutline => "quick_outline",
+            Self::ReadSlices => "read_slices",
         }
     }
 }
@@ -118,6 +122,12 @@ pub fn resolve_spill_dir(env: Option<&HashMap<String, String>>) -> Option<PathBu
     resolve_spill_paths(env).map(|p| p.spill_dir)
 }
 
+fn has_explicit_spill_env_scope(env: Option<&HashMap<String, String>>) -> bool {
+    env_get(env, "AGY_FAST_SPILL_DIR").is_some_and(|v| !v.trim().is_empty())
+        || env_get(env, "AGY_FAST_CACHE_DIR").is_some_and(|v| !v.trim().is_empty())
+        || env_get(env, "GEMINI_HOME").is_some_and(|v| !v.trim().is_empty())
+}
+
 #[must_use]
 #[expect(
     clippy::implicit_hasher,
@@ -132,15 +142,9 @@ pub fn is_spill_enabled(env: Option<&HashMap<String, String>>) -> bool {
     }
     let has_custom_spill_dir =
         env_get(env, "AGY_FAST_SPILL_DIR").is_some_and(|v| !v.trim().is_empty());
-    let has_custom_cache = env_get(env, "AGY_FAST_CACHE_DIR").is_some_and(|v| !v.trim().is_empty());
-    let has_gemini_home = env_get(env, "GEMINI_HOME").is_some_and(|v| !v.trim().is_empty());
-    // Under `cargo test`, default spill to off unless an explicit spill/cache/GEMINI_HOME
+    // Under a test runner, default spill to off unless an explicit spill/cache/GEMINI_HOME
     // override is supplied so tests never pollute `~/.gemini/cache/agy-fast/spills`.
-    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
-        && !has_custom_spill_dir
-        && !has_custom_cache
-        && !has_gemini_home
-    {
+    if crate::utils::env_flags::is_test_runner_env(env) && !has_explicit_spill_env_scope(env) {
         return false;
     }
     if has_custom_spill_dir {
@@ -168,11 +172,32 @@ pub fn format_spill_byte_size(bytes: usize) -> String {
 
 #[must_use]
 pub fn format_spill_footer(file_path: &Path, byte_length: usize) -> String {
-    format!(
-        "\n... [Full output saved: {} ({}); inspect with read_file(StartLine, EndLine) or batch_search]",
-        file_path.display(),
-        format_spill_byte_size(byte_length)
-    )
+    format_spill_footer_with_cap(file_path, byte_length, byte_length, false)
+}
+
+/// Formats the inline spill footer, explicitly reporting when the spill file hit the per-file
+/// byte cap so callers know omitted content must be read from original source files.
+#[must_use]
+pub fn format_spill_footer_with_cap(
+    file_path: &Path,
+    byte_length: usize,
+    original_bytes: usize,
+    capped: bool,
+) -> String {
+    if capped {
+        format!(
+            "\n... [Output saved (capped at {} of {}): {}; inspect with read_file(StartLine, EndLine) or batch_search, and read omitted ranges from original source files]",
+            format_spill_byte_size(byte_length),
+            format_spill_byte_size(original_bytes),
+            file_path.display(),
+        )
+    } else {
+        format!(
+            "\n... [Full output saved: {} ({}); inspect with read_file(StartLine, EndLine) or batch_search]",
+            file_path.display(),
+            format_spill_byte_size(byte_length)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -260,29 +285,47 @@ fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
     Some(real_spill)
 }
 
-fn is_spill_filename(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("spill-") else {
-        return false;
-    };
-    let Some(body) = rest.strip_suffix(".txt") else {
-        return false;
-    };
-    let mut parts = body.splitn(2, '-');
-    let Some(ts) = parts.next() else {
-        return false;
-    };
-    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+fn verify_existing_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(&paths.spill_dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
     }
-    let Some(tail) = parts.next() else {
-        return false;
-    };
-    let Some((tool, hex_part)) = tail.rsplit_once('-') else {
-        return false;
-    };
-    !tool.is_empty() && !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    let real_spill = std::fs::canonicalize(&paths.spill_dir).ok()?;
+    if !verify_real_dir_owned(&real_spill) {
+        return None;
+    }
+    for d in &paths.strict_dirs {
+        if !verify_real_dir_owned(d) {
+            return None;
+        }
+    }
+    if !paths.custom_spill_dir {
+        if real_spill.file_name() != Some(std::ffi::OsStr::new("spills")) {
+            return None;
+        }
+        let real_cache = std::fs::canonicalize(&paths.cache_dir).ok()?;
+        if !verify_real_dir_owned(&real_cache) || real_spill.parent() != Some(real_cache.as_path())
+        {
+            return None;
+        }
+    }
+    Some(real_spill)
 }
 
+fn spill_filename_tool(name: &str) -> Option<&str> {
+    let body = name.strip_prefix("spill-")?.strip_suffix(".txt")?;
+    let (ts, tail) = body.split_once('-')?;
+    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (tool, hex_part) = tail.rsplit_once('-')?;
+    (!tool.is_empty() && !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(tool)
+}
+
+/// Rotates spill files with TTL cleanup across expired files and owner-scoped count retention so
+/// a spill commit from one tool (e.g. `read_slices`/`quick_outline`) never count-evicts unexpired
+/// spill files owned by another tool (e.g. an in-flight `batch_search` writer).
 pub fn rotate_spill_files(
     spill_dir: &Path,
     keep_file_name: &str,
@@ -294,17 +337,18 @@ pub fn rotate_spill_files(
         return;
     };
     let cutoff = now_ms.saturating_sub(ttl_ms);
-    let mut survivors: Vec<(String, PathBuf, u64)> = Vec::new();
+    let owner_tool = spill_filename_tool(keep_file_name);
+    let mut survivors_by_tool: BTreeMap<String, Vec<(String, PathBuf, u64)>> = BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_spill_filename(&name) {
+        let Some(tool) = spill_filename_tool(&name).map(str::to_owned) else {
             continue;
-        }
+        };
         let full = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta) {
             continue;
         }
         let mtime_ms = meta
@@ -316,26 +360,125 @@ pub fn rotate_spill_files(
             let _ = std::fs::remove_file(&full);
             continue;
         }
-        survivors.push((name, full, mtime_ms));
+        // Only count-rotate the calling tool's bucket when known so concurrent writers in other
+        // tool buckets cannot have their unexpired spill files evicted cross-tool.
+        if let Some(owner) = owner_tool
+            && tool != owner
+        {
+            continue;
+        }
+        survivors_by_tool
+            .entry(tool)
+            .or_default()
+            .push((name, full, mtime_ms));
     }
     let limit = max_files.max(1);
-    if survivors.len() <= limit {
-        return;
+    for mut survivors in survivors_by_tool.into_values() {
+        if survivors.len() <= limit {
+            continue;
+        }
+        survivors.sort_by(|a, b| {
+            if a.0 == keep_file_name && b.0 != keep_file_name {
+                return std::cmp::Ordering::Less;
+            }
+            if b.0 == keep_file_name && a.0 != keep_file_name {
+                return std::cmp::Ordering::Greater;
+            }
+            b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0))
+        });
+        for (name, full, _) in survivors.into_iter().skip(limit) {
+            if name != keep_file_name {
+                let _ = std::fs::remove_file(full);
+            }
+        }
     }
-    survivors.sort_by(|a, b| {
-        if a.0 == keep_file_name && b.0 != keep_file_name {
-            return std::cmp::Ordering::Less;
+}
+
+fn sweep_resolved_spill_paths(
+    paths: &ResolvedSpillPaths,
+    should_remove: impl Fn(u64) -> bool,
+) -> usize {
+    let Some(real_spill_dir) = verify_existing_safe_spill_dir(paths) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&real_spill_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if spill_filename_tool(&name).is_none() {
+            continue;
         }
-        if b.0 == keep_file_name && a.0 != keep_file_name {
-            return std::cmp::Ordering::Greater;
+        let full = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta) {
+            continue;
         }
-        b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0))
-    });
-    for (name, full, _) in survivors.into_iter().skip(limit) {
-        if name != keep_file_name {
-            let _ = std::fs::remove_file(full);
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if should_remove(mtime_ms) && std::fs::remove_file(&full).is_ok() {
+            removed += 1;
         }
     }
+    removed
+}
+
+/// Prunes recognized regular spill files strictly older than `ttl_ms` without creating any
+/// directories. Safe to run opportunistically on session start so idle installations do not retain
+/// expired spill copies indefinitely when no new spills are written.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "callers pass Option::None without hasher turbofish"
+)]
+pub fn prune_expired_spill_files(
+    env: Option<&HashMap<String, String>>,
+    now_ms: Option<u64>,
+    ttl_ms: u64,
+) -> usize {
+    if crate::utils::env_flags::is_test_runner_env(env) && !has_explicit_spill_env_scope(env) {
+        return 0;
+    }
+    let Some(paths) = resolve_spill_paths(env) else {
+        return 0;
+    };
+    let cutoff = now_ms.unwrap_or_else(now_epoch_ms).saturating_sub(ttl_ms);
+    sweep_resolved_spill_paths(&paths, |mtime_ms| mtime_ms < cutoff)
+}
+
+/// Removes all recognized regular spill files in the resolved spill directory without touching
+/// symlinks or unrelated files. Used when the user explicitly disables spilling (`--spill off`).
+#[expect(
+    clippy::implicit_hasher,
+    reason = "callers pass Option::None without hasher turbofish"
+)]
+pub fn purge_spill_files(env: Option<&HashMap<String, String>>) -> usize {
+    let Some(paths) = resolve_spill_paths(env) else {
+        return 0;
+    };
+    sweep_resolved_spill_paths(&paths, |_| true)
+}
+
+/// Removes all recognized regular spill files under a specific resolved `agy-fast` cache
+/// directory (`<cache_dir>/spills`) without creating directories or touching symlinks.
+pub(crate) fn purge_spill_files_in_cache_dir(cache_dir: &Path, strict_dirs: &[PathBuf]) -> usize {
+    let spill_dir = cache_dir.join("spills");
+    let mut dirs = strict_dirs.to_vec();
+    if dirs.last().map(PathBuf::as_path) != Some(spill_dir.as_path()) {
+        dirs.push(spill_dir.clone());
+    }
+    let paths = ResolvedSpillPaths {
+        cache_dir: cache_dir.to_path_buf(),
+        spill_dir,
+        strict_dirs: dirs,
+        custom_spill_dir: false,
+    };
+    sweep_resolved_spill_paths(&paths, |_| true)
 }
 
 fn write_exclusive_spill(
@@ -423,9 +566,11 @@ impl SpillReservation {
             SPILL_MAX_FILES,
             SPILL_TTL_MS,
         );
-        Some(format_spill_footer(
+        Some(format_spill_footer_with_cap(
             &self.paths.spill_dir.join(written_name),
             self.capped.bytes,
+            self.capped.original_bytes,
+            self.capped.capped,
         ))
     }
 }
@@ -440,7 +585,12 @@ pub fn reserve_spill(options: &ReserveSpillOptions<'_>) -> Option<SpillReservati
     let now_ms = options.now_ms.unwrap_or_else(now_epoch_ms);
     let initial_hex = random_hex_12();
     let cand_name = build_spill_filename(options.tool, now_ms, &initial_hex);
-    let cand_footer = format_spill_footer(&paths.spill_dir.join(cand_name), capped.bytes);
+    let cand_footer = format_spill_footer_with_cap(
+        &paths.spill_dir.join(cand_name),
+        capped.bytes,
+        capped.original_bytes,
+        capped.capped,
+    );
     let footer_chars = utf16_len(&cand_footer);
     let footer_bytes = cand_footer.len();
 
@@ -528,7 +678,12 @@ pub fn write_spill_file(
         SPILL_TTL_MS,
     );
     let file_path = paths.spill_dir.join(&written_name);
-    let footer = format_spill_footer(&file_path, capped.bytes);
+    let footer = format_spill_footer_with_cap(
+        &file_path,
+        capped.bytes,
+        capped.original_bytes,
+        capped.capped,
+    );
     Some(WriteSpillResult {
         file_path,
         file_name: written_name,
@@ -575,4 +730,210 @@ pub(crate) async fn reserve_and_commit_spill_async(
         crate::utils::telemetry::record_wire_clamped();
     }
     committed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strict_temp_spill_env(tmp: &tempfile::TempDir) -> (PathBuf, HashMap<String, String>) {
+        let spill_dir = tmp.path().join("spills");
+        let _ = std::fs::create_dir_all(&spill_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&spill_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let env = HashMap::from([
+            ("HOME".to_owned(), tmp.path().to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".to_owned(),
+                tmp.path().to_string_lossy().into_owned(),
+            ),
+            ("AGY_FAST_SPILL".to_owned(), "1".to_owned()),
+            (
+                "AGY_FAST_SPILL_DIR".to_owned(),
+                spill_dir.to_string_lossy().into_owned(),
+            ),
+        ]);
+        (spill_dir, env)
+    }
+
+    #[test]
+    fn rotate_does_not_evict_concurrent_over_limit_peer_tool_bucket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (spill_dir, env) = strict_temp_spill_env(&tmp);
+        let now_ms = now_epoch_ms();
+
+        // Simulate a concurrent BatchSearch writer that temporarily left SPILL_MAX_FILES + 3
+        // fresh files on disk before its own rotation completed.
+        let mut peer_paths = Vec::new();
+        for i in 0..(SPILL_MAX_FILES + 3) {
+            let name = build_spill_filename(
+                SpillToolName::BatchSearch,
+                now_ms + u64::try_from(i).unwrap_or(0),
+                &format!("{i:012x}"),
+            );
+            let path = spill_dir.join(name);
+            std::fs::write(&path, format!("batch search result {i}"))?;
+            peer_paths.push(path);
+        }
+
+        // Committing ReadSlices and QuickOutline spills must only count-rotate their own buckets,
+        // leaving every unexpired BatchSearch file intact.
+        for i in 0..(SPILL_MAX_FILES + 2) {
+            let _ = write_spill_file(
+                SpillToolName::ReadSlices,
+                &format!("slice {i}"),
+                Some(&env),
+                None,
+            )
+            .ok_or("expected read_slices spill")?;
+        }
+        let _ = write_spill_file(
+            SpillToolName::QuickOutline,
+            "outline payload",
+            Some(&env),
+            None,
+        )
+        .ok_or("expected quick_outline spill")?;
+
+        for path in &peer_paths {
+            assert!(
+                path.is_file(),
+                "concurrent over-limit batch_search spill must not be evicted by read_slices/quick_outline: {}",
+                path.display()
+            );
+        }
+        let read_slices_count = std::fs::read_dir(&spill_dir)?
+            .flatten()
+            .filter(|e| {
+                spill_filename_tool(&e.file_name().to_string_lossy()) == Some("read_slices")
+            })
+            .count();
+        assert_eq!(read_slices_count, SPILL_MAX_FILES);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_expired_and_purge_only_remove_recognized_regular_spill_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (spill_dir, env) = strict_temp_spill_env(&tmp);
+        let note = spill_dir.join("notes.txt");
+        std::fs::write(&note, "keep me")?;
+        #[cfg(unix)]
+        let symlink_spill = {
+            let link = spill_dir.join("spill-1000-read_slices-abcdef012345.txt");
+            std::os::unix::fs::symlink(&note, &link)?;
+            link
+        };
+
+        let first = write_spill_file(SpillToolName::ReadSlices, "old excerpt", Some(&env), None)
+            .ok_or("expected first spill")?;
+        let now_ms = now_epoch_ms();
+
+        // Fresh file is kept when pruning with current time.
+        assert_eq!(
+            prune_expired_spill_files(Some(&env), Some(now_ms), SPILL_TTL_MS),
+            0
+        );
+        assert!(first.file_path.is_file());
+
+        // Past-TTL prune removes only the recognized regular spill file.
+        let future_ms = now_ms.saturating_add(SPILL_TTL_MS).saturating_add(60_000);
+        assert_eq!(
+            prune_expired_spill_files(Some(&env), Some(future_ms), SPILL_TTL_MS),
+            1
+        );
+        assert!(!first.file_path.exists());
+        assert!(note.is_file());
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&symlink_spill)?
+                .file_type()
+                .is_symlink()
+        );
+
+        // Explicit purge removes fresh spill files too while preserving unrelated files/symlinks.
+        let second = write_spill_file(
+            SpillToolName::QuickOutline,
+            "fresh outline",
+            Some(&env),
+            None,
+        )
+        .ok_or("expected second spill")?;
+        assert!(second.file_path.is_file());
+        assert_eq!(purge_spill_files(Some(&env)), 1);
+        assert!(!second.file_path.exists());
+        assert!(note.is_file());
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&symlink_spill)?
+                .file_type()
+                .is_symlink()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_cache_layout_prune_and_purge_verify_non_custom_spill_dir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = if cfg!(windows) {
+            tmp.path().to_path_buf()
+        } else {
+            std::fs::canonicalize(tmp.path())?
+        };
+        let gemini_home = root.join("gemini-home");
+        let env = HashMap::from([
+            ("HOME".to_owned(), root.to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".to_owned(),
+                root.to_string_lossy().into_owned(),
+            ),
+            (
+                "GEMINI_HOME".to_owned(),
+                gemini_home.to_string_lossy().into_owned(),
+            ),
+            ("AGY_FAST_SPILL".to_owned(), "1".to_owned()),
+        ]);
+        // Missing spill dir returns 0 without creating it.
+        assert_eq!(
+            prune_expired_spill_files(Some(&env), Some(now_epoch_ms()), SPILL_TTL_MS),
+            0
+        );
+        assert!(!gemini_home.join("cache/agy-fast/spills").exists());
+
+        let first = write_spill_file(
+            SpillToolName::ReadSlices,
+            "default layout spill",
+            Some(&env),
+            None,
+        )
+        .ok_or("expected default-layout spill")?;
+        assert!(first.file_path.is_file());
+        let future_ms = now_epoch_ms()
+            .saturating_add(SPILL_TTL_MS)
+            .saturating_add(60_000);
+        assert_eq!(
+            prune_expired_spill_files(Some(&env), Some(future_ms), SPILL_TTL_MS),
+            1
+        );
+        assert!(!first.file_path.exists());
+
+        // Explicit purge succeeds even when only HOME/USERPROFILE is set under cargo test.
+        let second = write_spill_file(
+            SpillToolName::QuickOutline,
+            "second spill",
+            Some(&env),
+            None,
+        )
+        .ok_or("expected second default-layout spill")?;
+        assert!(second.file_path.is_file());
+        assert_eq!(purge_spill_files(Some(&env)), 1);
+        assert!(!second.file_path.exists());
+        Ok(())
+    }
 }

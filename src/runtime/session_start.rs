@@ -249,7 +249,7 @@ async fn run_session_start_with_payload(
     let snapshot_opts = SnapshotOptions {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
-        git_timeout_ms: Some(800),
+        git_timeout_ms: Some(500),
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
@@ -259,6 +259,11 @@ async fn run_session_start_with_payload(
         }
         let updater_plugin_dir = plugin_dir.clone();
         tokio::task::spawn_blocking(move || {
+            let _ = crate::utils::spill::prune_expired_spill_files(
+                None,
+                None,
+                crate::utils::spill::SPILL_TTL_MS,
+            );
             let env = current_env();
             let settings = resolve_updater_settings(&env);
             if settings.mode == AutoUpdateMode::Off {
@@ -269,6 +274,30 @@ async fn run_session_start_with_payload(
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
             Some((updater_plugin_dir, env, current_version))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
+    let transcript_path = pick_str_field(payload, "transcriptPath", "transcript_path");
+    let artifact_directory_path =
+        pick_str_field(payload, "artifactDirectoryPath", "artifact_directory_path");
+    let model_name = pick_str_field(payload, "modelName", "model_name");
+    let compat_notice_fut = async move {
+        tokio::task::spawn_blocking(move || {
+            let config_edits_format = read_saved_edits_format_sync(None);
+            let host_compat = resolve_host_compat(&HostSignals {
+                client_name: None,
+                client_version: None,
+                transcript_path,
+                artifact_directory_path,
+                model_name,
+                env: None,
+                config_edits_format: config_edits_format
+                    .map(|m| edits_format_mode_str(m).to_owned()),
+            });
+            format_session_start_compat_notice(&host_compat)
         })
         .await
         .ok()
@@ -291,16 +320,18 @@ async fn run_session_start_with_payload(
         }
     };
 
-    let (snapshot_opt, oversized_rule_res, updater_prep, config_edits_res, ()) = tokio::join!(
+    let (snapshot_opt, oversized_rule_res, updater_prep, compat_notice, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
         updater_prep_fut,
-        tokio::task::spawn_blocking(|| read_saved_edits_format_sync(None)),
+        compat_notice_fut,
         swarm_fut,
     );
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
-    let config_edits_format = config_edits_res.ok().flatten();
+    let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
 
+    // Mutate update-notice state only after concurrent work completes, right before writing the
+    // response, so cancelled/aborted joins never drop a one-shot update notice.
     let update_notice = if !stable_prefix_only
         && let Some((updater_plugin_dir, env, current_version)) = updater_prep
     {
@@ -313,23 +344,6 @@ async fn run_session_start_with_payload(
     } else {
         None
     };
-
-    let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
-
-    let host_compat = resolve_host_compat(&HostSignals {
-        client_name: None,
-        client_version: None,
-        transcript_path: pick_str_field(payload, "transcriptPath", "transcript_path"),
-        artifact_directory_path: pick_str_field(
-            payload,
-            "artifactDirectoryPath",
-            "artifact_directory_path",
-        ),
-        model_name: pick_str_field(payload, "modelName", "model_name"),
-        env: None,
-        config_edits_format: config_edits_format.map(|m| edits_format_mode_str(m).to_owned()),
-    });
-    let compat_notice = format_session_start_compat_notice(&host_compat);
 
     let plan_notice = plan_mode::plan_notice(payload).map(str::to_owned);
 

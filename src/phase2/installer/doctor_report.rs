@@ -203,7 +203,7 @@ pub(crate) fn print_doctor_text_report(
     }
     println!("  - SessionStart: {hook_line}");
     println!(
-        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | routing={} | telemetry={} ({} calls/{} err) | update={} ({}h, {})",
+        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | routing={} | telemetry={} (24h: {} calls/{} err) | update={} ({}h, {})",
         on(sb("spillCache", "enabled")),
         su("spillCache", "fileCount"),
         format_byte_size(su("spillCache", "totalBytes")),
