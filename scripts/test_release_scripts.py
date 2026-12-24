@@ -624,27 +624,35 @@ class HomebrewFormulaTests(unittest.TestCase):
 
 
 class StackedPrConcurrencyTests(unittest.TestCase):
+    def concurrency(self, name: str) -> dict[str, str]:
+        # Accept only the flat block mapping used here. Comments and job-level
+        # settings must never count as workflow-level concurrency controls.
+        path = release_config.ROOT / ".github/workflows" / name
+        lines = [line.split("#", 1)[0].rstrip() for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([line for line in lines if line.startswith("concurrency:")], ["concurrency:"], name)
+        fields = {}
+        for line in lines[lines.index("concurrency:") + 1:]:
+            if not line:
+                continue
+            if not line.startswith(" "):
+                break
+            self.assertRegex(line, r"^  (group|cancel-in-progress): .+", name)
+            key, value = line.strip().split(": ", 1)
+            self.assertNotIn(key, fields, name)
+            fields[key] = value
+        return fields
+
     def test_pull_request_workflows_do_not_cancel_stacked_prs(self) -> None:
-        wf_dir = release_config.ROOT / ".github/workflows"
         for name in ("ci.yml", "install-matrix.yml"):
-            text = (wf_dir / name).read_text(encoding="utf-8")
-            self.assertIn(
-                "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}",
-                text,
-                f"{name} must not cancel stacked PR runs targeting non-main base branches",
-            )
-            self.assertIn(
-                "group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.run_id || github.ref }}",
-                text,
-                f"{name} must isolate stacked runs even when another run is pending",
-            )
-        pr_title = (wf_dir / "pr-title.yml").read_text(encoding="utf-8")
-        self.assertIn("group: pr-title-${{ github.run_id }}", pr_title)
-        self.assertIn(
-            "cancel-in-progress: false",
-            pr_title,
-            "pr-title.yml must not cancel same-SHA stacked PR duplicates",
-        )
+            with self.subTest(workflow=name):
+                self.assertEqual(self.concurrency(name), {
+                    "group": "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.run_id || github.ref }}",
+                    "cancel-in-progress": "${{ github.ref != 'refs/heads/main' && (github.event_name != 'pull_request' || github.base_ref == 'main') }}",
+                })
+        self.assertEqual(self.concurrency("pr-title.yml"), {
+            "group": "pr-title-${{ github.run_id }}",
+            "cancel-in-progress": "false",
+        })
 
 
 if __name__ == "__main__":
