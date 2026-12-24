@@ -12,13 +12,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::outliners::SymbolEntry;
-use crate::tools::batch_search::dedup::is_noisy_path;
+use crate::tools::batch_search::dedup::{is_low_entropy, is_noisy_path, tokenize_code_snippet};
 pub use crate::utils::code_tokens::tokenize_code_terms;
 
+#[expect(
+    unused_imports,
+    reason = "re-exported for downstream context_pack lexical seeding"
+)]
+pub(crate) use cache::load_or_index_file_chunks_arc;
 pub(crate) use cache::{
-    clear_cache, invalidate_paths, load_or_index_file_chunks_arc, prune_missing_files,
+    Bm25LoadOutcome, clear_cache, invalidate_paths, load_or_index_file_chunks_detailed,
+    prune_missing_files,
 };
 
 /// Robertson/Zaragoza BM25 term-frequency saturation parameter.
@@ -92,6 +99,9 @@ pub(crate) struct CachedBm25Chunk {
     pub(crate) end_line: usize,
     pub(crate) preview: String,
     pub(crate) snippet_lines: Vec<String>,
+    /// Sorted unique code-snippet tokens derived from the complete chunk body for dedup.
+    pub(crate) dedup_tokens: Arc<[String]>,
+    pub(crate) is_low_entropy: bool,
     pub(crate) is_noisy: bool,
     pub(crate) term_weights: Vec<(String, f32)>,
     /// Unweighted raw body token count used for BM25 length normalization (`dl`).
@@ -100,17 +110,29 @@ pub(crate) struct CachedBm25Chunk {
 
 impl CachedBm25Chunk {
     pub(super) fn approx_bytes(&self) -> usize {
-        let base = self.rel_path.len()
-            + self.symbol_name.as_ref().map_or(0, String::len)
-            + self.symbol_kind.as_ref().map_or(0, String::len)
-            + self.preview.len()
-            + self.snippet_lines.iter().map(String::len).sum::<usize>();
+        let snippet_bytes: usize = self
+            .snippet_lines
+            .iter()
+            .map(|s| s.len().saturating_add(std::mem::size_of::<String>()))
+            .sum();
+        let dedup_bytes: usize = self
+            .dedup_tokens
+            .iter()
+            .map(|s| s.len().saturating_add(std::mem::size_of::<String>()))
+            .sum();
         let terms: usize = self
             .term_weights
             .iter()
-            .map(|(t, _)| t.len().saturating_add(24))
+            .map(|(t, _)| t.len().saturating_add(std::mem::size_of::<(String, f32)>()))
             .sum();
-        base.saturating_add(terms).saturating_add(128)
+        std::mem::size_of::<Self>()
+            .saturating_add(self.rel_path.len())
+            .saturating_add(self.symbol_name.as_ref().map_or(0, String::len))
+            .saturating_add(self.symbol_kind.as_ref().map_or(0, String::len))
+            .saturating_add(self.preview.len())
+            .saturating_add(snippet_bytes)
+            .saturating_add(dedup_bytes)
+            .saturating_add(terms)
     }
 }
 
@@ -124,8 +146,17 @@ pub(crate) struct Bm25Hit {
     pub(crate) end_line: usize,
     pub(crate) preview: String,
     pub(crate) snippet_lines: Vec<String>,
+    pub(crate) dedup_tokens: Arc<[String]>,
+    pub(crate) is_low_entropy: bool,
     pub(crate) is_noisy: bool,
     pub(crate) score: f64,
+}
+
+/// Outcome of deadline-aware BM25 chunk scoring.
+#[derive(Debug, Clone)]
+pub(crate) struct Bm25ScoreResult {
+    pub(crate) hits: Vec<Bm25Hit>,
+    pub(crate) timed_out: bool,
 }
 
 fn path_stem_terms(rel_path: &str) -> Vec<String> {
@@ -194,6 +225,12 @@ fn build_chunk(
         .take(8)
         .map(|line| line.trim_end().to_owned())
         .collect();
+    let full_body = body_slice.join("\n");
+    let dedup_tokens: Arc<[String]> = tokenize_code_snippet(&full_body)
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into();
+    let low_entropy = is_low_entropy(&full_body);
     let doc_len = usize_to_f32(raw_body_tokens.max(1));
     let term_weights: Vec<(String, f32)> = tf.into_iter().collect();
 
@@ -205,9 +242,30 @@ fn build_chunk(
         end_line,
         preview,
         snippet_lines,
+        dedup_tokens,
+        is_low_entropy: low_entropy,
         is_noisy: ctx.noisy,
         term_weights,
         doc_len,
+    }
+}
+
+fn push_window_chunks(
+    ctx: &ChunkFileCtx<'_>,
+    range_start: usize,
+    range_end: usize,
+    chunks: &mut Vec<CachedBm25Chunk>,
+) {
+    let mut start = range_start;
+    while start <= range_end {
+        let end = start
+            .saturating_add(FALLBACK_WINDOW_LINES - 1)
+            .min(range_end);
+        chunks.push(build_chunk(ctx, None, None, start, end));
+        if end == range_end {
+            break;
+        }
+        start = start.saturating_add(FALLBACK_WINDOW_STRIDE);
     }
 }
 
@@ -224,39 +282,58 @@ pub(super) fn chunk_file_for_bm25_with_symbols(
         lines,
         noisy: generated_header || is_noisy_path(rel_path),
     };
-    if !symbols.is_empty() {
-        let mut chunks = Vec::with_capacity(symbols.len());
-        for sym in symbols {
-            let start = sym.start_line.max(1);
-            let end = sym.end_line.max(start).min(lines.len());
-            if start > lines.len() {
-                continue;
-            }
-            chunks.push(build_chunk(
-                &ctx,
-                Some(sym.name),
-                Some(sym.kind),
-                start,
-                end,
-            ));
+    let mut chunks = Vec::new();
+    let mut covered = vec![false; lines.len()];
+    for sym in symbols {
+        let start = sym.start_line.max(1);
+        let end = sym.end_line.max(start).min(lines.len());
+        if start > lines.len() {
+            continue;
         }
-        if !chunks.is_empty() {
-            return chunks;
+        if let Some(span) = covered.get_mut(start.saturating_sub(1)..end) {
+            span.fill(true);
         }
+        chunks.push(build_chunk(
+            &ctx,
+            Some(sym.name),
+            Some(sym.kind),
+            start,
+            end,
+        ));
     }
 
-    let mut chunks = Vec::new();
-    let mut start = 1usize;
-    while start <= lines.len() {
-        let end = start
-            .saturating_add(FALLBACK_WINDOW_LINES - 1)
-            .min(lines.len());
-        chunks.push(build_chunk(&ctx, None, None, start, end));
-        if end == lines.len() {
-            break;
+    if chunks.is_empty() {
+        if !lines.is_empty() {
+            push_window_chunks(&ctx, 1, lines.len(), &mut chunks);
         }
-        start = start.saturating_add(FALLBACK_WINDOW_STRIDE);
+        return chunks;
     }
+
+    // Index contiguous lines outside extracted symbols (file headers, imports, module docs,
+    // top-level comments) so symbols keep 3x boosting without hiding surrounding lines.
+    let mut idx = 0usize;
+    while idx < covered.len() {
+        if covered[idx] {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < covered.len() && !covered[idx] {
+            idx += 1;
+        }
+        let has_content = lines
+            .get(run_start..idx)
+            .is_some_and(|slice| slice.iter().any(|line| !line.trim().is_empty()));
+        if has_content {
+            push_window_chunks(&ctx, run_start + 1, idx, &mut chunks);
+        }
+    }
+    chunks.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| a.end_line.cmp(&b.end_line))
+            .then_with(|| a.symbol_name.is_none().cmp(&b.symbol_name.is_none()))
+    });
     chunks
 }
 
@@ -274,14 +351,26 @@ pub(crate) fn chunk_file_for_bm25(
 
 /// Score chunk slices (avoiding deep per-chunk clones on warm queries) against `query`
 /// using Robertson/Zaragoza BM25.
+#[expect(dead_code, reason = "used by downstream context_pack lexical seeding")]
 #[must_use]
 pub(crate) fn score_bm25_chunk_groups(
     groups: &[Arc<[CachedBm25Chunk]>],
     query: &str,
     limit: usize,
 ) -> Vec<Bm25Hit> {
+    score_bm25_chunk_groups_with_deadline(groups, query, limit, None).hits
+}
+
+/// Score chunk slices against `query` while respecting an optional call deadline.
+#[must_use]
+pub(crate) fn score_bm25_chunk_groups_with_deadline(
+    groups: &[Arc<[CachedBm25Chunk]>],
+    query: &str,
+    limit: usize,
+    deadline: Option<Instant>,
+) -> Bm25ScoreResult {
     let refs: Vec<&CachedBm25Chunk> = groups.iter().flat_map(|g| g.iter()).collect();
-    score_bm25_chunk_refs(&refs, query, limit)
+    score_bm25_chunk_refs_with_deadline(&refs, query, limit, deadline)
 }
 
 /// Score a flat slice of pre-tokenized chunks against `query` using Robertson/Zaragoza BM25.
@@ -293,23 +382,49 @@ pub(crate) fn score_bm25_chunks(
     limit: usize,
 ) -> Vec<Bm25Hit> {
     let refs: Vec<&CachedBm25Chunk> = chunks.iter().collect();
-    score_bm25_chunk_refs(&refs, query, limit)
+    score_bm25_chunk_refs_with_deadline(&refs, query, limit, None).hits
 }
 
-fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize) -> Vec<Bm25Hit> {
+fn deadline_reached(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|dl| Instant::now() >= dl)
+}
+
+fn score_bm25_chunk_refs_with_deadline(
+    chunks: &[&CachedBm25Chunk],
+    query: &str,
+    limit: usize,
+    deadline: Option<Instant>,
+) -> Bm25ScoreResult {
     if chunks.is_empty() || limit == 0 {
-        return Vec::new();
+        return Bm25ScoreResult {
+            hits: Vec::new(),
+            timed_out: false,
+        };
+    }
+    if deadline_reached(deadline) {
+        return Bm25ScoreResult {
+            hits: Vec::new(),
+            timed_out: true,
+        };
     }
     let mut q_terms = tokenize_code_terms(query);
     if q_terms.is_empty() {
-        return Vec::new();
+        return Bm25ScoreResult {
+            hits: Vec::new(),
+            timed_out: false,
+        };
     }
     q_terms.sort();
     q_terms.dedup();
 
     let mut postings: HashMap<&str, Vec<(usize, f64)>> = HashMap::new();
     let mut total_len = 0.0_f64;
+    let mut timed_out = false;
     for (idx, chunk) in chunks.iter().enumerate() {
+        if idx.trailing_zeros() >= 8 && deadline_reached(deadline) {
+            timed_out = true;
+            break;
+        }
         total_len += f64::from(chunk.doc_len);
         for (term, weight) in &chunk.term_weights {
             if q_terms.binary_search(term).is_ok() {
@@ -320,18 +435,32 @@ fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize)
             }
         }
     }
+    if timed_out {
+        return Bm25ScoreResult {
+            hits: Vec::new(),
+            timed_out: true,
+        };
+    }
 
     let n = usize_to_f64(chunks.len());
     let avgdl = (total_len / n).max(1.0);
     let mut scores: HashMap<usize, f64> = HashMap::new();
 
     for term in &q_terms {
+        if deadline_reached(deadline) {
+            timed_out = true;
+            break;
+        }
         let Some(list) = postings.get(term.as_str()) else {
             continue;
         };
         let df = usize_to_f64(list.len());
         let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-        for &(doc_idx, tf) in list {
+        for (p_idx, &(doc_idx, tf)) in list.iter().enumerate() {
+            if p_idx.trailing_zeros() >= 8 && deadline_reached(deadline) {
+                timed_out = true;
+                break;
+            }
             let dl = chunks
                 .get(doc_idx)
                 .map_or(avgdl, |chunk| f64::from(chunk.doc_len));
@@ -341,6 +470,15 @@ fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize)
                 *scores.entry(doc_idx).or_insert(0.0) += contrib;
             }
         }
+        if timed_out {
+            break;
+        }
+    }
+    if timed_out || deadline_reached(deadline) {
+        return Bm25ScoreResult {
+            hits: Vec::new(),
+            timed_out: true,
+        };
     }
 
     let mut ranked: Vec<(usize, f64)> = scores
@@ -350,12 +488,7 @@ fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize)
     ranked.sort_by(|&(ia, sa), &(ib, sb)| {
         let ca = chunks.get(ia);
         let cb = chunks.get(ib);
-        let score_ord = if (sa - sb).abs() <= 1e-9 {
-            std::cmp::Ordering::Equal
-        } else {
-            sb.total_cmp(&sa)
-        };
-        score_ord.then_with(|| match (ca, cb) {
+        sb.total_cmp(&sa).then_with(|| match (ca, cb) {
             (Some(a), Some(b)) => a
                 .is_noisy
                 .cmp(&b.is_noisy)
@@ -366,7 +499,7 @@ fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize)
     });
     ranked.truncate(limit);
 
-    ranked
+    let hits = ranked
         .into_iter()
         .filter_map(|(idx, score)| {
             let chunk = *chunks.get(idx)?;
@@ -378,11 +511,17 @@ fn score_bm25_chunk_refs(chunks: &[&CachedBm25Chunk], query: &str, limit: usize)
                 end_line: chunk.end_line,
                 preview: chunk.preview.clone(),
                 snippet_lines: chunk.snippet_lines.clone(),
+                dedup_tokens: Arc::clone(&chunk.dedup_tokens),
+                is_low_entropy: chunk.is_low_entropy,
                 is_noisy: chunk.is_noisy,
                 score,
             })
         })
-        .collect()
+        .collect();
+    Bm25ScoreResult {
+        hits,
+        timed_out: false,
+    }
 }
 
 #[cfg(test)]
@@ -463,5 +602,81 @@ mod tests {
         assert_eq!((chunks[0].start_line, chunks[0].end_line), (1, 40));
         assert_eq!((chunks[1].start_line, chunks[1].end_line), (31, 70));
         assert_eq!((chunks[2].start_line, chunks[2].end_line), (61, 85));
+    }
+
+    #[test]
+    fn bm25_indexes_lines_outside_extracted_symbols() {
+        let lines = vec![
+            "// quasar module preamble comment".to_owned(),
+            "use std::collections::HashMap;".to_owned(),
+            String::new(),
+            "pub fn noop_worker() {".to_owned(),
+            "    let _ = 1;".to_owned(),
+            "}".to_owned(),
+            "// trailing nebula footer note".to_owned(),
+        ];
+        let chunks = chunk_file_for_bm25("src/engine.rs", "src/engine.rs", &lines);
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.symbol_name.as_deref() == Some("noop_worker")),
+            "symbol chunk must be preserved"
+        );
+        let quasar_hits = score_bm25_chunks(&chunks, "quasar", 5);
+        assert_eq!(quasar_hits.len(), 1, "preamble comment must be searchable");
+        assert_eq!((quasar_hits[0].start_line, quasar_hits[0].end_line), (1, 3));
+        let nebula_hits = score_bm25_chunks(&chunks, "nebula", 5);
+        assert_eq!(nebula_hits.len(), 1, "trailing comment must be searchable");
+    }
+
+    #[test]
+    fn bm25_score_comparison_is_strictly_transitive() {
+        let mk = |path: &str, count: usize| {
+            let line = vec!["needle"; count].join(" ");
+            chunk_file_for_bm25(path, path, &[line])
+        };
+        let mut chunks = Vec::new();
+        chunks.extend(mk("a.txt", 12_000));
+        chunks.extend(mk("b.txt", 12_001));
+        chunks.extend(mk("c.txt", 12_002));
+        let hits = score_bm25_chunks(&chunks, "needle", 3);
+        let paths: Vec<&str> = hits.iter().map(|h| h.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["c.txt", "b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn bm25_scoring_respects_expired_deadline() {
+        let lines = vec!["pub fn deadline_probe() {}".to_owned()];
+        let group: Arc<[CachedBm25Chunk]> =
+            Arc::from(chunk_file_for_bm25("src/a.rs", "src/a.rs", &lines));
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let result = score_bm25_chunk_groups_with_deadline(&[group], "deadline", 5, Some(expired));
+        assert!(result.timed_out);
+        assert!(result.hits.is_empty());
+    }
+
+    #[test]
+    fn bm25_chunk_approx_bytes_accounts_for_headers_and_tuples() {
+        let lines = vec![
+            "pub fn budget_calc(alpha: i32, beta: i32) -> i32 {".to_owned(),
+            "    alpha + beta".to_owned(),
+            "}".to_owned(),
+        ];
+        let chunks = chunk_file_for_bm25("src/math.rs", "src/math.rs", &lines);
+        let chunk = &chunks[0];
+        let raw_strings = chunk.rel_path.len()
+            + chunk.preview.len()
+            + chunk.snippet_lines.iter().map(String::len).sum::<usize>()
+            + chunk
+                .term_weights
+                .iter()
+                .map(|(t, _)| t.len())
+                .sum::<usize>();
+        let min_overhead = std::mem::size_of::<CachedBm25Chunk>()
+            + chunk.snippet_lines.len() * std::mem::size_of::<String>()
+            + chunk.term_weights.len() * std::mem::size_of::<(String, f32)>();
+        assert!(chunk.approx_bytes() >= raw_strings + min_overhead);
     }
 }

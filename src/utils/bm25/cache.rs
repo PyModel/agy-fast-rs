@@ -1,6 +1,7 @@
 //! Bounded (`<= 16 MiB`) fingerprint-validated workspace chunk cache for BM25 ranking.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -9,7 +10,7 @@ use indexmap::IndexMap;
 use crate::tools::batch_search::dedup::has_generated_header;
 use crate::utils::fs_utils::{
     DecodeTextBufferOptions, FileFingerprint, decode_text_buffer, fingerprint_from_meta,
-    is_likely_binary, read_regular_file_nofollow_bounded,
+    read_regular_file_nofollow_bounded,
 };
 use crate::utils::workspace_cache::{
     content_sha256, fingerprint_matches, get_cached_outline_with_hash, is_racy_mtime, lock_recover,
@@ -21,6 +22,20 @@ use super::{CachedBm25Chunk, chunk_file_for_bm25_with_symbols};
 const MAX_INDEXABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_BM25_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_WORKSPACES: usize = 8;
+
+/// Detailed outcome of loading or indexing one candidate file for BM25 ranking.
+#[derive(Debug, Clone)]
+pub(crate) enum Bm25LoadOutcome {
+    Loaded {
+        chunks: Arc<[CachedBm25Chunk]>,
+        approx_bytes: usize,
+    },
+    BinaryOrEmpty,
+    SkippedOversized,
+    SkippedSymlink,
+    SkippedPermissionDenied,
+    SkippedUnreadable,
+}
 
 #[derive(Debug, Clone)]
 struct CachedBm25File {
@@ -161,16 +176,64 @@ pub(crate) fn clear_cache() {
     cache.total_bytes = 0;
 }
 
+fn promote_entry_lru(cache: &mut GlobalBm25Cache, root_key: &str, file_key: &str) {
+    let Some(ws_idx) = cache.workspaces.get_index_of(root_key) else {
+        return;
+    };
+    let last_ws = cache.workspaces.len().saturating_sub(1);
+    if ws_idx != last_ws {
+        cache.workspaces.move_index(ws_idx, last_ws);
+    }
+    if let Some((_, ws)) = cache.workspaces.get_index_mut(last_ws)
+        && let Some(file_idx) = ws.files.get_index_of(file_key)
+    {
+        let last_file = ws.files.len().saturating_sub(1);
+        if file_idx != last_file {
+            ws.files.move_index(file_idx, last_file);
+        }
+    }
+}
+
 /// Extract or reuse cached BM25 chunks (zero-clone `Arc` slice) for `(abs_path, rel_path)`
 /// under `root`. Returns `None` for unreadable, oversized, binary, or non-regular files.
+#[expect(dead_code, reason = "used by downstream context_pack lexical seeding")]
 pub(crate) fn load_or_index_file_chunks_arc(
     root: &Path,
     abs_path: &Path,
     rel_path: &str,
 ) -> Option<Arc<[CachedBm25Chunk]>> {
-    let meta = std::fs::symlink_metadata(abs_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEXABLE_FILE_BYTES {
-        return None;
+    match load_or_index_file_chunks_detailed(root, abs_path, rel_path) {
+        Bm25LoadOutcome::Loaded { chunks, .. } => Some(chunks),
+        Bm25LoadOutcome::BinaryOrEmpty
+        | Bm25LoadOutcome::SkippedOversized
+        | Bm25LoadOutcome::SkippedSymlink
+        | Bm25LoadOutcome::SkippedPermissionDenied
+        | Bm25LoadOutcome::SkippedUnreadable => None,
+    }
+}
+
+/// Extract or reuse cached BM25 chunks for `(abs_path, rel_path)` under `root`,
+/// preserving the distinction between binary/empty files and skipped/unreadable candidates.
+pub(crate) fn load_or_index_file_chunks_detailed(
+    root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+) -> Bm25LoadOutcome {
+    let meta = match std::fs::symlink_metadata(abs_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Bm25LoadOutcome::SkippedPermissionDenied;
+        }
+        Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
+    };
+    if meta.file_type().is_symlink() {
+        return Bm25LoadOutcome::SkippedSymlink;
+    }
+    if !meta.is_file() {
+        return Bm25LoadOutcome::BinaryOrEmpty;
+    }
+    if meta.len() > MAX_INDEXABLE_FILE_BYTES {
+        return Bm25LoadOutcome::SkippedOversized;
     }
     let fp = fingerprint_from_meta(&meta);
     let root_key = norm_cache_path(root);
@@ -178,36 +241,105 @@ pub(crate) fn load_or_index_file_chunks_arc(
     let now = now_ms_u128();
 
     let cached_candidate = {
-        let cache = lock_recover(&BM25_CACHE);
-        cache
+        let mut cache = lock_recover(&BM25_CACHE);
+        let found = cache
             .workspaces
             .get(&root_key)
             .and_then(|ws| ws.files.get(&file_key))
             .filter(|entry| fingerprint_matches(entry.fingerprint, fp))
-            .map(|entry| (entry.racy, entry.content_hash, Arc::clone(&entry.chunks)))
+            .map(|entry| {
+                (
+                    entry.racy,
+                    entry.content_hash,
+                    Arc::clone(&entry.chunks),
+                    entry.approx_bytes,
+                )
+            });
+        if let Some((was_racy, _, _, _)) = found.as_ref()
+            && !*was_racy
+            && !is_racy_mtime(fp, now)
+        {
+            promote_entry_lru(&mut cache, &root_key, &file_key);
+        }
+        found
     };
 
-    if let Some((was_racy, cached_hash, chunks)) = cached_candidate {
+    if let Some((was_racy, cached_hash, chunks, approx_bytes)) = cached_candidate {
         if !was_racy && !is_racy_mtime(fp, now) {
-            return Some(chunks);
+            return Bm25LoadOutcome::Loaded {
+                chunks,
+                approx_bytes,
+            };
         }
         let bytes =
-            read_regular_file_nofollow_bounded(abs_path, MAX_INDEXABLE_FILE_BYTES, false).ok()?;
+            match read_regular_file_nofollow_bounded(abs_path, MAX_INDEXABLE_FILE_BYTES, false) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    return Bm25LoadOutcome::SkippedPermissionDenied;
+                }
+                Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
+            };
         if content_sha256(&bytes) == cached_hash {
-            return Some(chunks);
+            let mut cache = lock_recover(&BM25_CACHE);
+            if let Some(entry) = cache
+                .workspaces
+                .get_mut(&root_key)
+                .and_then(|ws| ws.files.get_mut(&file_key))
+                && fingerprint_matches(entry.fingerprint, fp)
+                && entry.content_hash == cached_hash
+            {
+                if entry.racy && !is_racy_mtime(fp, now_ms_u128()) {
+                    entry.racy = false;
+                }
+                promote_entry_lru(&mut cache, &root_key, &file_key);
+            }
+            return Bm25LoadOutcome::Loaded {
+                chunks,
+                approx_bytes,
+            };
         }
-        let rebuilt = build_file_entry(abs_path, rel_path, fp, &bytes)?;
-        let out = Arc::clone(&rebuilt.chunks);
-        store_file_entry(&root_key, file_key, rebuilt);
-        return Some(out);
+        return match build_file_entry(abs_path, rel_path, fp, &bytes) {
+            BuildFileOutcome::Built(rebuilt) => {
+                let out = Arc::clone(&rebuilt.chunks);
+                let out_bytes = rebuilt.approx_bytes;
+                store_file_entry(&root_key, file_key, rebuilt);
+                Bm25LoadOutcome::Loaded {
+                    chunks: out,
+                    approx_bytes: out_bytes,
+                }
+            }
+            BuildFileOutcome::BinaryOrEmpty => Bm25LoadOutcome::BinaryOrEmpty,
+            BuildFileOutcome::Unreadable => Bm25LoadOutcome::SkippedUnreadable,
+        };
     }
 
-    let bytes =
-        read_regular_file_nofollow_bounded(abs_path, MAX_INDEXABLE_FILE_BYTES, false).ok()?;
-    let built = build_file_entry(abs_path, rel_path, fp, &bytes)?;
-    let out = Arc::clone(&built.chunks);
-    store_file_entry(&root_key, file_key, built);
-    Some(out)
+    let bytes = match read_regular_file_nofollow_bounded(abs_path, MAX_INDEXABLE_FILE_BYTES, false)
+    {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return Bm25LoadOutcome::SkippedPermissionDenied;
+        }
+        Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
+    };
+    match build_file_entry(abs_path, rel_path, fp, &bytes) {
+        BuildFileOutcome::Built(built) => {
+            let out = Arc::clone(&built.chunks);
+            let out_bytes = built.approx_bytes;
+            store_file_entry(&root_key, file_key, built);
+            Bm25LoadOutcome::Loaded {
+                chunks: out,
+                approx_bytes: out_bytes,
+            }
+        }
+        BuildFileOutcome::BinaryOrEmpty => Bm25LoadOutcome::BinaryOrEmpty,
+        BuildFileOutcome::Unreadable => Bm25LoadOutcome::SkippedUnreadable,
+    }
+}
+
+enum BuildFileOutcome {
+    Built(CachedBm25File),
+    BinaryOrEmpty,
+    Unreadable,
 }
 
 fn store_file_entry(root_key: &str, file_key: String, entry: CachedBm25File) {
@@ -229,27 +361,27 @@ fn build_file_entry(
     rel_path: &str,
     fp: FileFingerprint,
     bytes: &[u8],
-) -> Option<CachedBm25File> {
-    if is_likely_binary(bytes) {
-        return None;
-    }
+) -> BuildFileOutcome {
     let label = abs_path.display().to_string();
-    let decoded = decode_text_buffer(
+    let decoded = match decode_text_buffer(
         bytes,
         &DecodeTextBufferOptions {
             decode_utf16: true,
             allow_legacy_encoding: true,
             file_path: Some(&label),
         },
-    )
-    .ok()?;
+    ) {
+        Ok(decoded) => decoded,
+        Err(err) if err.starts_with("Binary file") => return BuildFileOutcome::BinaryOrEmpty,
+        Err(_) => return BuildFileOutcome::Unreadable,
+    };
     let lines: Vec<String> = decoded
         .content
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
         .collect();
     if lines.is_empty() {
-        return None;
+        return BuildFileOutcome::BinaryOrEmpty;
     }
 
     let content_hash = content_sha256(bytes);
@@ -274,11 +406,102 @@ fn build_file_entry(
     let generated_header = has_generated_header(rel_path, &decoded.content);
     let chunks_vec = chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header);
     let approx_bytes: usize = chunks_vec.iter().map(CachedBm25Chunk::approx_bytes).sum();
-    Some(CachedBm25File {
+    BuildFileOutcome::Built(CachedBm25File {
         fingerprint: fp,
         racy: is_racy_mtime(fp, now_ms_u128()),
         content_hash,
         chunks: Arc::from(chunks_vec),
-        approx_bytes: approx_bytes.saturating_add(128),
+        approx_bytes: approx_bytes.saturating_add(std::mem::size_of::<CachedBm25File>()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bm25_cache_promotes_entries_on_hit_and_clears_racy_after_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        clear_cache();
+        let tmp = tempfile::tempdir()?;
+        let file_a = tmp.path().join("a.rs");
+        let file_b = tmp.path().join("b.rs");
+        std::fs::write(&file_a, "pub fn alpha_lru_probe() {}\n")?;
+        std::fs::write(&file_b, "pub fn beta_lru_probe() {}\n")?;
+
+        assert!(matches!(
+            load_or_index_file_chunks_detailed(tmp.path(), &file_a, "a.rs"),
+            Bm25LoadOutcome::Loaded { .. }
+        ));
+        assert!(matches!(
+            load_or_index_file_chunks_detailed(tmp.path(), &file_b, "b.rs"),
+            Bm25LoadOutcome::Loaded { .. }
+        ));
+
+        let root_key = norm_cache_path(tmp.path());
+        let key_a = norm_cache_path(&file_a);
+        let key_b = norm_cache_path(&file_b);
+
+        // Wait past the 250ms racy-mtime window so validation can clear the racy flag and promote LRU.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let bytes_before = {
+            let cache = lock_recover(&BM25_CACHE);
+            let ws = cache
+                .workspaces
+                .get(&root_key)
+                .ok_or("missing workspace entry")?;
+            let keys: Vec<&str> = ws.files.keys().map(String::as_str).collect();
+            assert_eq!(keys, vec![key_a.as_str(), key_b.as_str()]);
+            cache.total_bytes
+        };
+
+        assert!(matches!(
+            load_or_index_file_chunks_detailed(tmp.path(), &file_a, "a.rs"),
+            Bm25LoadOutcome::Loaded { .. }
+        ));
+        {
+            let cache = lock_recover(&BM25_CACHE);
+            assert_eq!(cache.total_bytes, bytes_before);
+            let ws = cache
+                .workspaces
+                .get(&root_key)
+                .ok_or("missing workspace entry")?;
+            let keys: Vec<&str> = ws.files.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                vec![key_b.as_str(), key_a.as_str()],
+                "hitting file_a must promote it to MRU position"
+            );
+            let entry_a = ws.files.get(&key_a).ok_or("missing file_a entry")?;
+            assert!(
+                !entry_a.racy,
+                "racy flag must clear after hash validation outside the 250ms window"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bm25_cache_decodes_utf16_bom_files() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("utf16_notes.txt");
+        let text = "UTF-16 deployment constellation beacon\n";
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, &bytes)?;
+
+        let outcome = load_or_index_file_chunks_detailed(tmp.path(), &path, "utf16_notes.txt");
+        let Bm25LoadOutcome::Loaded { chunks, .. } = outcome else {
+            return Err(format!("expected Loaded for UTF-16 BOM text, got {outcome:?}").into());
+        };
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.term_weights.iter().any(|(t, _)| t == "constellation")),
+            "UTF-16 BOM text must be tokenized into BM25 chunks"
+        );
+        Ok(())
+    }
 }
