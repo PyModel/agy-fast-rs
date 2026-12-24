@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use crate::tools::batch_search::dedup::has_generated_header;
 use crate::utils::fs_utils::{
     DecodeTextBufferOptions, FileFingerprint, decode_text_buffer, fingerprint_from_meta,
-    read_regular_file_nofollow_bounded,
+    open_regular_file_sync, read_regular_file_nofollow_bounded,
 };
 use crate::utils::workspace_cache::{
     content_sha256, fingerprint_matches, get_cached_outline_with_hash, is_racy_mtime, lock_recover,
@@ -201,15 +201,6 @@ pub(crate) fn load_or_index_file_chunks_detailed(
     abs_path: &Path,
     rel_path: &str,
 ) -> Bm25LoadOutcome {
-    load_or_index_in(&BM25_CACHE, root, abs_path, rel_path)
-}
-
-fn load_or_index_in(
-    cache_store: &Mutex<GlobalBm25Cache>,
-    root: &Path,
-    abs_path: &Path,
-    rel_path: &str,
-) -> Bm25LoadOutcome {
     let meta = match std::fs::symlink_metadata(abs_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
@@ -226,81 +217,48 @@ fn load_or_index_in(
     if meta.len() > MAX_INDEXABLE_FILE_BYTES {
         return Bm25LoadOutcome::SkippedOversized;
     }
-    let fp = fingerprint_from_meta(&meta);
+    load_or_index_in(
+        &BM25_CACHE,
+        root,
+        abs_path,
+        rel_path,
+        fingerprint_from_meta(&meta),
+        now_ms_u128(),
+    )
+}
+
+fn load_or_index_in(
+    cache_store: &Mutex<GlobalBm25Cache>,
+    root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+    fp: FileFingerprint,
+    now: u128,
+) -> Bm25LoadOutcome {
     let root_key = norm_cache_path(root);
     let file_key = norm_cache_path(abs_path);
-    let now = now_ms_u128();
 
-    let cached_candidate = {
-        let mut cache = lock_recover(cache_store);
-        let found = cache
-            .workspaces
-            .get(&root_key)
-            .and_then(|ws| ws.files.get(&file_key))
-            .filter(|entry| fingerprint_matches(entry.fingerprint, fp))
-            .map(|entry| {
-                (
-                    entry.racy,
-                    entry.content_hash,
-                    Arc::clone(&entry.chunks),
-                    entry.approx_bytes,
-                )
-            });
-        if let Some((was_racy, _, _, _)) = found.as_ref()
-            && !*was_racy
-            && !is_racy_mtime(fp, now)
-        {
-            promote_entry_lru(&mut cache, &root_key, &file_key);
-        }
-        found
-    };
+    let cached_candidate = lock_recover(cache_store)
+        .workspaces
+        .get(&root_key)
+        .and_then(|ws| ws.files.get(&file_key))
+        .filter(|entry| fingerprint_matches(entry.fingerprint, fp))
+        .cloned();
 
-    if let Some((was_racy, cached_hash, chunks, approx_bytes)) = cached_candidate {
-        if !was_racy && !is_racy_mtime(fp, now) {
-            return Bm25LoadOutcome::Loaded {
-                chunks,
-                approx_bytes,
-            };
-        }
-        let bytes =
-            match read_regular_file_nofollow_bounded(abs_path, MAX_INDEXABLE_FILE_BYTES, false) {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                    return Bm25LoadOutcome::SkippedPermissionDenied;
-                }
-                Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
-            };
-        if content_sha256(&bytes) == cached_hash {
-            let mut cache = lock_recover(cache_store);
-            if let Some(entry) = cache
-                .workspaces
-                .get_mut(&root_key)
-                .and_then(|ws| ws.files.get_mut(&file_key))
-                && fingerprint_matches(entry.fingerprint, fp)
-                && entry.content_hash == cached_hash
-            {
-                if entry.racy && !is_racy_mtime(fp, now_ms_u128()) {
-                    entry.racy = false;
-                }
-                promote_entry_lru(&mut cache, &root_key, &file_key);
+    if let Some(cached) = &cached_candidate
+        && !cached.racy
+        && !is_racy_mtime(fp, now)
+    {
+        // An ACL change on Windows need not change any fingerprint field.
+        // Check read access and identity on the opened file outside the mutex.
+        return match open_regular_file_sync(abs_path, true) {
+            Ok((_file, meta)) if fingerprint_matches(fp, fingerprint_from_meta(&meta)) => {
+                validated_hit(cache_store, &root_key, &file_key, cached, now)
             }
-            return Bm25LoadOutcome::Loaded {
-                chunks,
-                approx_bytes,
-            };
-        }
-        return match build_file_entry(abs_path, rel_path, fp, &bytes) {
-            BuildFileOutcome::Built(rebuilt) => {
-                let out = Arc::clone(&rebuilt.chunks);
-                let out_bytes = rebuilt.approx_bytes;
-                store_file_entry(cache_store, &root_key, file_key, rebuilt);
-                Bm25LoadOutcome::Loaded {
-                    chunks: out,
-                    approx_bytes: out_bytes,
-                }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                Bm25LoadOutcome::SkippedPermissionDenied
             }
-            BuildFileOutcome::BinaryOrEmpty => Bm25LoadOutcome::BinaryOrEmpty,
-            BuildFileOutcome::Unreadable => Bm25LoadOutcome::SkippedUnreadable,
+            _ => Bm25LoadOutcome::SkippedUnreadable,
         };
     }
 
@@ -312,7 +270,12 @@ fn load_or_index_in(
         }
         Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
     };
-    match build_file_entry(abs_path, rel_path, fp, &bytes) {
+    if let Some(cached) = &cached_candidate
+        && content_sha256(&bytes) == cached.content_hash
+    {
+        return validated_hit(cache_store, &root_key, &file_key, cached, now);
+    }
+    match build_file_entry(abs_path, rel_path, fp, &bytes, now) {
         BuildFileOutcome::Built(built) => {
             let out = Arc::clone(&built.chunks);
             let out_bytes = built.approx_bytes;
@@ -324,6 +287,32 @@ fn load_or_index_in(
         }
         BuildFileOutcome::BinaryOrEmpty => Bm25LoadOutcome::BinaryOrEmpty,
         BuildFileOutcome::Unreadable => Bm25LoadOutcome::SkippedUnreadable,
+    }
+}
+
+fn validated_hit(
+    cache_store: &Mutex<GlobalBm25Cache>,
+    root_key: &str,
+    file_key: &str,
+    cached: &CachedBm25File,
+    now: u128,
+) -> Bm25LoadOutcome {
+    // A concurrent invalidation or replacement must not promote a different entry.
+    let mut cache = lock_recover(cache_store);
+    if let Some(entry) = cache
+        .workspaces
+        .get_mut(root_key)
+        .and_then(|ws| ws.files.get_mut(file_key))
+        && Arc::ptr_eq(&entry.chunks, &cached.chunks)
+    {
+        if entry.racy && !is_racy_mtime(entry.fingerprint, now) {
+            entry.racy = false;
+        }
+        promote_entry_lru(&mut cache, root_key, file_key);
+    }
+    Bm25LoadOutcome::Loaded {
+        chunks: Arc::clone(&cached.chunks),
+        approx_bytes: cached.approx_bytes,
     }
 }
 
@@ -357,6 +346,7 @@ fn build_file_entry(
     rel_path: &str,
     fp: FileFingerprint,
     bytes: &[u8],
+    now: u128,
 ) -> BuildFileOutcome {
     let label = abs_path.display().to_string();
     let decoded = match decode_text_buffer(
@@ -405,7 +395,7 @@ fn build_file_entry(
     let approx_bytes: usize = chunks_vec.iter().map(CachedBm25Chunk::approx_bytes).sum();
     BuildFileOutcome::Built(CachedBm25File {
         fingerprint: fp,
-        racy: is_racy_mtime(fp, now_ms_u128()),
+        racy: is_racy_mtime(fp, now),
         content_hash,
         chunks: Arc::from(chunks_vec),
         approx_bytes: approx_bytes.saturating_add(std::mem::size_of::<CachedBm25File>()),
@@ -427,12 +417,15 @@ mod tests {
         std::fs::write(&file_a, "pub fn alpha_lru_probe() {}\n")?;
         std::fs::write(&file_b, "pub fn beta_lru_probe() {}\n")?;
 
+        let fp_a = fingerprint_from_meta(&std::fs::symlink_metadata(&file_a)?);
+        let fp_b = fingerprint_from_meta(&std::fs::symlink_metadata(&file_b)?);
+        let start = fp_a.mtime_ms;
         assert!(matches!(
-            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs", fp_a, start),
             Bm25LoadOutcome::Loaded { .. }
         ));
         assert!(matches!(
-            load_or_index_in(&cache_store, tmp.path(), &file_b, "b.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_b, "b.rs", fp_b, start),
             Bm25LoadOutcome::Loaded { .. }
         ));
 
@@ -440,8 +433,6 @@ mod tests {
         let key_a = norm_cache_path(&file_a);
         let key_b = norm_cache_path(&file_b);
 
-        // Wait past the 250ms racy-mtime window so validation can clear the racy flag and promote LRU.
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let bytes_before = {
             let cache = lock_recover(&cache_store);
             let ws = cache
@@ -450,11 +441,12 @@ mod tests {
                 .ok_or("missing workspace entry")?;
             let keys: Vec<&str> = ws.files.keys().map(String::as_str).collect();
             assert_eq!(keys, vec![key_a.as_str(), key_b.as_str()]);
+            assert!(ws.files.get(&key_a).ok_or("missing file_a entry")?.racy);
             cache.total_bytes
         };
 
         assert!(matches!(
-            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs", fp_a, start + 251),
             Bm25LoadOutcome::Loaded { .. }
         ));
         {
@@ -476,6 +468,45 @@ mod tests {
                 "racy flag must clear after hash validation outside the 250ms window"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stable_bm25_hit_requires_a_readable_file() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("a.rs");
+        std::fs::write(&path, "pub fn alpha_probe() {}\n")?;
+        let fp = fingerprint_from_meta(&std::fs::symlink_metadata(&path)?);
+        let cache_store = Mutex::new(GlobalBm25Cache::default());
+        let lookup = || {
+            load_or_index_in(
+                &cache_store,
+                tmp.path(),
+                &path,
+                "a.rs",
+                fp,
+                fp.mtime_ms + 251,
+            )
+        };
+        let Bm25LoadOutcome::Loaded { chunks: first, .. } = lookup() else {
+            return Err("initial load failed".into());
+        };
+        let Bm25LoadOutcome::Loaded { chunks: second, .. } = lookup() else {
+            return Err("stable hit failed".into());
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Keep the stat result fixed, as with an ACL change on Windows.
+        std::fs::rename(&path, tmp.path().join("moved.rs"))?;
+        assert!(
+            matches!(lookup(), Bm25LoadOutcome::SkippedUnreadable),
+            "a matching fingerprint alone must not authorize cached contents"
+        );
+        std::fs::write(&path, "pub fn different_source_probe() {}\n")?;
+        assert!(
+            matches!(lookup(), Bm25LoadOutcome::SkippedUnreadable),
+            "a replacement between stat and open must not return the old chunks"
+        );
         Ok(())
     }
 
