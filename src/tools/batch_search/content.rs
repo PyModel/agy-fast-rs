@@ -624,7 +624,7 @@ pub(crate) fn is_noise_excluded_basename(basename: &str, flags: NoiseExcludeFlag
     false
 }
 
-pub(super) struct CompiledContentFilter {
+pub(crate) struct CompiledContentFilter {
     pub(super) matches_type: FileTypeMatcher,
     pub(super) noise_flags: NoiseExcludeFlags,
     pub(super) glob_regex: Option<Regex>,
@@ -635,7 +635,7 @@ pub(super) struct CompiledContentFilter {
 }
 
 impl CompiledContentFilter {
-    pub(super) fn compile(
+    pub(crate) fn compile(
         query: &SearchQuery,
         use_fast_prefix: bool,
         root_rel: &str,
@@ -670,7 +670,7 @@ impl CompiledContentFilter {
         })
     }
 
-    pub(super) fn matches_rel(&self, rel_from_root: &str, is_single_file_target: bool) -> bool {
+    pub(crate) fn matches_rel(&self, rel_from_root: &str, is_single_file_target: bool) -> bool {
         let candidate = if self.glob_prefix.is_empty() || is_single_file_target {
             std::borrow::Cow::Borrowed(rel_from_root)
         } else {
@@ -696,7 +696,7 @@ impl CompiledContentFilter {
 
 /// Lists every file a content search of `root` covers, before the query's own path filters.
 /// Queries of one call share one walk.
-fn walk_content_files_sync(
+pub(crate) fn walk_content_files_sync(
     root: &Path,
     cwd: &Path,
     include_hidden: bool,

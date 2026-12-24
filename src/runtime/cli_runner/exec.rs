@@ -661,7 +661,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
                 }
                 if queries.is_empty() {
                     return fail_with_stderr(
-                        "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).",
+                        "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--bm25/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).",
                         Some(effective_cwd),
                     );
                 }
