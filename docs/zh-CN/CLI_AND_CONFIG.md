@@ -131,9 +131,9 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 `agy-fast dashboard` 把一个零依赖的只读可观测性仪表板直接内嵌在 `agy-fast-mcp` 中。它只绑定本机回环地址（`127.0.0.1:4878`，被占用时改用临时端口），拒绝非回环的 `Host`/`Origin` 请求头和跨站请求，执行严格的内容安全策略且不加载任何外部资源，并通过 SSE 推送实时遥测更新。
 
-点击标志旁的菜单按钮，可将侧边栏折叠为图标。在窄屏上，选择分区后菜单会自动关闭。
+在宽屏上，点击标志旁的菜单按钮可将侧边栏折叠为图标或展开。在窄屏（`920 px` 及以下）上，菜单默认关闭；点击菜单按钮可打开或关闭导航，选择分区后菜单也会自动关闭。
 
-在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
+在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
 
 已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用正在运行的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
 

@@ -5,7 +5,7 @@
 .error-heading .sh{margin:0}
 .error-heading .ry{margin:0}
 @media (hover:hover) and (pointer:fine){
-  #sidebar-toggle:hover,.error-heading button:hover{border-color:var(--br);color:var(--br)}
+  #sidebar-toggle:hover,.error-heading :is(.bt,.bq):hover:not(:disabled){border-color:var(--br);color:var(--br)}
 }
 #sidebar-toggle:active,.error-heading button:active{transform:scale(.97)}
 @media (width > 920px){
@@ -19,6 +19,8 @@
 @media (max-width:920px){
   .compact .sn{display:none}
   .compact .br0{padding-block-end:2px}
+  .compact #sidebar-toggle{position:relative}
+  .compact #sidebar-toggle[data-alert]::after{content:"";position:absolute;inset-block-start:2px;inset-inline-end:2px;inline-size:7px;block-size:7px;border-radius:50%;background:var(--rd);box-shadow:0 0 0 1.5px var(--i)}
 }
 .wr{grid-template-columns:minmax(0,1fr)}
 .tl,.seg,.fl,.tr{flex-wrap:wrap}
