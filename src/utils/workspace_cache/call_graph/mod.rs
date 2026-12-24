@@ -142,6 +142,17 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
     };
 
     let graph_arc = Arc::new(built.graph);
+    // A partial scan must never replace a complete snapshot or supply caller hints.
+    if built.truncated {
+        let mut cache = lock_recover(&CALL_GRAPH_CACHE);
+        if let Some(old) = cache.workspaces.shift_remove(&root_key) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        return Ok(LoadedCallGraph {
+            graph: graph_arc,
+            truncated: true,
+        });
+    }
     save_graph_to_disk(root, &graph_arc, &built.files);
 
     let entry = WorkspaceGraphEntry {

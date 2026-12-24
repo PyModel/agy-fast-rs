@@ -450,3 +450,201 @@ fn cli_impact_flag_runs_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn staged_impact_uses_index_for_targets_and_callers() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    run_git(root, &["init", "--quiet"])?;
+    fs::write(root.join("lib.rs"), "pub fn greet() -> u32 {\n    1\n}\n")?;
+    fs::write(root.join("caller.rs"), "fn staged_caller() { greet(); }\n")?;
+    run_git(root, &["add", "--", "lib.rs", "caller.rs"])?;
+    run_git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    )?;
+    fs::write(root.join("lib.rs"), "pub fn greet() -> u32 {\n    2\n}\n")?;
+    run_git(root, &["add", "--", "lib.rs"])?;
+    fs::write(
+        root.join("lib.rs"),
+        "pub fn other() -> u32 {\n    3\n}\npub fn greet() -> u32 {\n    2\n}\n",
+    )?;
+    fs::remove_file(root.join("caller.rs"))?;
+    fs::write(root.join("new.rs"), "fn unstaged_caller() { greet(); }\n")?;
+    let args = json_obj(json!({"queries":[{"type":"impact", "pattern":"@staged"}]}))?;
+    let res = run_batch_search(&args, root).await;
+    assert!(
+        res.text.contains("greet (function) lib.rs:1-3"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("staged_caller (function) caller.rs:1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("unstaged_caller") && !res.text.contains("other (function)"),
+        "{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_finds_rust_go_despite_keyword_in_another_language()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("lib.rs"), "pub fn go() {}\nfn run() { go(); }\n")?;
+    let args = json_obj(json!({"queries":[{"type":"impact", "pattern":"go"}]}))?;
+    let res = run_batch_search(&args, root).await;
+    assert!(
+        res.text.contains("run (function) lib.rs:2 d=1"),
+        "{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_warns_about_unindexed_callers_even_on_warm_queries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("lib.rs"), "pub fn leaf() {}\n")?;
+    let query = json_obj(json!({"queries":[{"type":"impact", "pattern":"leaf"}]}))?;
+    let warm = run_batch_search(&query, root).await;
+    assert!(
+        warm.text.contains("impact: leaf") && !warm.text.contains("incomplete"),
+        "{}",
+        warm.text
+    );
+    fs::write(
+        root.join("oversize.rs"),
+        format!("fn caller() {{ leaf(); }}\n{}", " ".repeat(2 * 1024 * 1024)),
+    )?;
+    for _ in 0..2 {
+        let res = run_batch_search(&query, root).await;
+        assert!(res.text.contains("call graph incomplete"), "{}", res.text);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_impact_preserves_duplicate_blobs_and_subdirectory_scope()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let subdir = root.join("nested");
+    fs::create_dir(&subdir)?;
+    run_git(root, &["init", "--quiet"])?;
+    let caller = "fn same_caller() {\n    greet();\n}  ";
+    fs::write(subdir.join("a.rs"), caller)?;
+    fs::write(subdir.join("b différent.rs"), caller)?;
+    fs::write(subdir.join("café.rs"), "\n\npub fn greet() {\n}\n")?;
+    fs::write(
+        root.join("outside.rs"),
+        "fn outside_caller() { greet(); }\n",
+    )?;
+    run_git(root, &["add", "--", "nested", "outside.rs"])?;
+    fs::remove_file(subdir.join("a.rs"))?;
+    fs::remove_file(subdir.join("b différent.rs"))?;
+    let args =
+        json_obj(json!({"queries":[{"type":"impact", "pattern":"@staged", "path":"café.rs"}]}))?;
+    let res = run_batch_search(&args, &subdir).await;
+    assert!(
+        res.text.contains("greet (function) café.rs:3-4"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("same_caller (function) a.rs:1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("same_caller (function) b différent.rs:1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("outside") && !res.text.contains("nested/"),
+        "{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_keywords_only_apply_to_their_source_language()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("lib.rs"),
+        "pub fn default() {}\npub fn from() {}\nfn rust_caller() { default(); from(); }\n",
+    )?;
+    fs::write(
+        root.join("code.py"),
+        "def switch():\n    pass\ndef python_caller():\n    switch()\n",
+    )?;
+    fs::write(
+        root.join("web.js"),
+        "function match() {}\nfunction js_caller() { match(); }\n",
+    )?;
+    for (target, caller) in [
+        ("default", "rust_caller"),
+        ("from", "rust_caller"),
+        ("switch", "python_caller"),
+        ("match", "js_caller"),
+    ] {
+        let query = json_obj(json!({"queries":[{"type":"impact", "pattern":target}]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(
+            res.text.contains(&format!("{caller} (function)")),
+            "{}",
+            res.text
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_impact_isolates_non_utf8_blobs() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    run_git(root, &["init", "--quiet"])?;
+    fs::write(
+        root.join("before.rs"),
+        "fn before() { greet(); } // \u{fffd}\n",
+    )?;
+    fs::write(root.join("legacy.rs"), b"// \xff\n")?;
+    fs::write(root.join("target.rs"), "pub fn greet() {}\n")?;
+    run_git(root, &["add", "--", "before.rs", "legacy.rs", "target.rs"])?;
+    let query =
+        json_obj(json!({"queries":[{"type":"impact","pattern":"@staged","path":"target.rs"}]}))?;
+    let res = run_batch_search(&query, root).await;
+    assert!(
+        res.text.contains("greet (function) target.rs:1-1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("before (function) before.rs:1"),
+        "{}",
+        res.text
+    );
+    assert!(res.text.contains("call graph incomplete"), "{}", res.text);
+    Ok(())
+}

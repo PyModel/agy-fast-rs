@@ -6,6 +6,8 @@
 //! - `pattern: "@changed"` — blast radius for unstaged git diff hunks.
 //! - `pattern: "@staged"` — blast radius for staged git diff hunks.
 
+mod staged;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,10 +17,10 @@ use crate::utils::exec_utils::{ExecOptions, exec_binary_async};
 use crate::utils::fs_utils::{HARDENED_GIT_CONFIG_ARGS, relative_path, to_posix_path};
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::call_graph::diff::{analyze_changed_diff, render_changed_human};
-use crate::utils::workspace_cache::call_graph::get_or_build;
 use crate::utils::workspace_cache::call_graph::impact::{
     ImpactOptions, analyze_impact_named, render_impact_human,
 };
+use crate::utils::workspace_cache::call_graph::{LoadedCallGraph, get_or_build};
 
 use super::{CustomFitFn, RenderedSmartSection, is_inside_dir};
 
@@ -55,30 +57,55 @@ pub(crate) async fn run_impact_query(
 
     let is_changed = raw_pattern.eq_ignore_ascii_case("@changed");
     let is_staged = raw_pattern.eq_ignore_ascii_case("@staged");
-    let pre_fetched_diff = if is_changed || is_staged {
-        Some(fetch_hardened_git_diff(&graph_root, is_staged, path_scope.as_deref(), budget).await?)
+    let before = if is_staged {
+        Some(staged::manifest(&graph_root, budget).await?)
     } else {
         None
     };
+    let pre_fetched_diff = if is_changed || is_staged {
+        let diff =
+            fetch_hardened_git_diff(&graph_root, is_staged, path_scope.as_deref(), budget).await?;
+        Some(diff)
+    } else {
+        None
+    };
+    if let Some(files) = &before
+        && staged::manifest(&graph_root, budget).await? != *files
+    {
+        return Err("impact @staged index changed while reading the diff".to_owned());
+    }
 
     let pattern_owned = raw_pattern.to_owned();
     let call_stats = crate::utils::telemetry::current_call_stats();
-    tokio::task::spawn_blocking(move || {
+    let worker_budget = budget.clone();
+    let worker = tokio::task::spawn_blocking(move || {
         crate::utils::telemetry::with_sync_call_stats(call_stats, || {
+            // Keep extraction and graph assembly off the async runtime for both snapshots.
+            let staged_graph = if let Some(files) = before {
+                Some(tokio::runtime::Handle::current().block_on(staged::load(
+                    &graph_root,
+                    &files,
+                    &worker_budget,
+                ))?)
+            } else {
+                None
+            };
             execute_impact_sync(
                 &header,
                 &pattern_owned,
                 &graph_root,
                 path_scope,
                 pre_fetched_diff,
-                is_staged,
+                staged_graph,
                 max_items,
                 timeout_ms,
             )
         })
-    })
-    .await
-    .map_err(|err| format!("Impact analysis task failed: {err}"))?
+    });
+    tokio::time::timeout_at(budget.call_deadline.into(), worker)
+        .await
+        .map_err(|_| "impact analysis exceeded the call deadline".to_owned())?
+        .map_err(|err| format!("Impact analysis task failed: {err}"))?
 }
 
 /// Keep the graph rooted at `base_cwd` whenever `search_root` is inside `base_cwd` so
@@ -115,55 +142,68 @@ async fn fetch_hardened_git_diff(
     path_scope: Option<&str>,
     budget: &QueryBudgetContext,
 ) -> Result<(String, bool), String> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--unified=0",
+        "--no-renames",
+        "--relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    if let Some(scope) = path_scope {
+        args.push(scope);
+    }
+    run_git(graph_root, staged, &args, MAX_IMPACT_GIT_DIFF_BYTES, budget).await
+}
+
+async fn run_git(
+    graph_root: &Path,
+    staged: bool,
+    command: &[&str],
+    max_bytes: usize,
+    budget: &QueryBudgetContext,
+) -> Result<(String, bool), String> {
+    let label = if staged { "@staged" } else { "@changed" };
     let remaining_ms = budget.remaining_ms();
     if remaining_ms == 0 {
-        return Err("impact @changed git diff timed out".to_owned());
+        return Err(format!("impact {label} git operation timed out"));
     }
-    let mut args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
+    let args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
         .iter()
-        .map(|s| (*s).to_owned())
+        .copied()
+        .chain(["--no-pager", "--literal-pathspecs", "--no-replace-objects"])
+        .chain(command.iter().copied())
+        .map(str::to_owned)
         .collect();
-    args.extend([
-        "-c".to_owned(),
-        "core.quotepath=false".to_owned(),
-        "--no-pager".to_owned(),
-        "--literal-pathspecs".to_owned(),
-        "diff".to_owned(),
-        "--no-ext-diff".to_owned(),
-        "--no-textconv".to_owned(),
-        "--no-color".to_owned(),
-        "--unified=0".to_owned(),
-        "--no-renames".to_owned(),
-        "--relative".to_owned(),
-    ]);
-    if staged {
-        args.push("--cached".to_owned());
-    }
-    args.push("--".to_owned());
-    if let Some(scope) = path_scope {
-        args.push(scope.to_owned());
-    }
-
+    let mut env = non_interactive_git_env();
+    env.insert("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned());
     let opts = ExecOptions {
         cwd: Some(graph_root.to_path_buf()),
-        timeout_ms: Some(remaining_ms.clamp(250, 10_000)),
-        max_output_bytes: Some(MAX_IMPACT_GIT_DIFF_BYTES),
-        env: Some(non_interactive_git_env()),
+        timeout_ms: Some(remaining_ms.min(10_000)),
+        max_output_bytes: Some(max_bytes),
+        env: Some(env),
         cancel: None,
     };
     let res = exec_binary_async("git", &args, &opts).await;
     if let Some(err) = res.error {
-        return Err(format!("impact @changed could not run git: {err}"));
+        return Err(format!("impact {label} could not run git: {err}"));
     }
     if res.timed_out {
-        return Err("impact @changed git diff timed out".to_owned());
+        return Err(format!("impact {label} git operation timed out"));
     }
     if res.exit_code != Some(0) {
         let detail = js_trim(&res.stderr);
         return Err(if detail.is_empty() {
-            "impact @changed failed to read git changes".to_owned()
+            format!("impact {label} failed to read git data")
         } else {
-            format!("impact @changed failed to read git changes: {detail}")
+            format!("impact {label} failed to read git data: {detail}")
         });
     }
     Ok((res.stdout, res.truncated))
@@ -214,7 +254,7 @@ where
                 }
                 limit = (limit / 2).max(1);
             }
-            let minimal = format!("{header_arc}\n{minimal_body}");
+            let minimal = format!("{header_arc}\n{minimal_body}{note_arc}");
             (utf16_len(&minimal) <= max_chars && minimal.len() <= max_bytes).then_some(minimal)
         },
     )
@@ -230,13 +270,17 @@ fn execute_impact_sync(
     graph_root: &Path,
     path_scope: Option<String>,
     pre_fetched_diff: Option<(String, bool)>,
-    staged: bool,
+    staged_graph: Option<LoadedCallGraph>,
     max_items: usize,
     timeout_ms: u64,
 ) -> Result<RenderedSmartSection, String> {
-    let loaded = get_or_build(graph_root, timeout_ms)?;
+    let staged = staged_graph.is_some();
+    let loaded = match staged_graph {
+        Some(graph) => graph,
+        None => get_or_build(graph_root, timeout_ms)?,
+    };
     let trunc_note = if loaded.truncated {
-        "\n... [call graph truncated by scan budget — narrow 'path']"
+        "\n... [call graph incomplete — skipped source files or scan limit reached]"
     } else {
         ""
     };
@@ -253,8 +297,13 @@ fn execute_impact_sync(
         )?;
         let full_body = render_changed_human(&report, max_items);
         let full_text = format!("{header}\n{full_body}{trunc_note}");
+        let diff_note = if diff_truncated {
+            " [git diff truncated]"
+        } else {
+            ""
+        };
         let minimal = format!(
-            "changed: {} file(s), {} symbol(s), {} caller(s), {} test file(s)",
+            "changed: {} file(s), {} symbol(s), {} caller(s), {} test file(s){diff_note}",
             report.files.len(),
             report.symbols.len(),
             report.callers.len(),
@@ -275,7 +324,8 @@ fn execute_impact_sync(
         file: file_filter,
         ..ImpactOptions::default()
     };
-    let report = analyze_impact_named(&loaded.graph, symbol_name, &options)?;
+    let report = analyze_impact_named(&loaded.graph, symbol_name, &options)
+        .map_err(|err| format!("{err}{trunc_note}"))?;
     let full_body = render_impact_human(&report, max_items);
     let full_text = format!("{header}\n{full_body}{trunc_note}");
     let minimal = format!(

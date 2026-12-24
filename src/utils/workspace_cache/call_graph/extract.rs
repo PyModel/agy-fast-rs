@@ -1,7 +1,11 @@
 //! Pure-Rust symbol, import, and call/reference extractor built on `agy-fast-rs`'s
 //! multi-language outliners (`extract_symbols_from_lines`), with zero tree-sitter deps.
 
+mod keywords;
+
 use std::collections::HashSet;
+
+use self::keywords::is_language_keyword;
 
 use crate::outliners::extract_symbols_from_lines;
 
@@ -680,139 +684,6 @@ fn record_candidate_ident(
     if seen.insert(token.to_owned()) {
         calls.push(token.to_owned());
     }
-}
-
-fn is_language_keyword(token: &str, language: &str) -> bool {
-    const COMMON_KEYWORDS: &[&str] = &[
-        "as",
-        "async",
-        "await",
-        "break",
-        "case",
-        "catch",
-        "class",
-        "const",
-        "continue",
-        "default",
-        "def",
-        "del",
-        "do",
-        "elif",
-        "else",
-        "enum",
-        "export",
-        "extends",
-        "extern",
-        "false",
-        "finally",
-        "fn",
-        "for",
-        "from",
-        "func",
-        "function",
-        "go",
-        "if",
-        "impl",
-        "import",
-        "in",
-        "interface",
-        "is",
-        "let",
-        "loop",
-        "match",
-        "mod",
-        "mut",
-        "nil",
-        "none",
-        "null",
-        "package",
-        "pass",
-        "private",
-        "protected",
-        "pub",
-        "public",
-        "raise",
-        "ref",
-        "return",
-        "self",
-        "Self",
-        "static",
-        "struct",
-        "super",
-        "switch",
-        "this",
-        "throw",
-        "trait",
-        "true",
-        "try",
-        "type",
-        "typeof",
-        "undefined",
-        "unsafe",
-        "use",
-        "using",
-        "val",
-        "var",
-        "void",
-        "where",
-        "while",
-        "with",
-        "yield",
-        "True",
-        "False",
-        "None",
-        "bool",
-        "char",
-        "str",
-        "i8",
-        "i16",
-        "i32",
-        "i64",
-        "i128",
-        "isize",
-        "u8",
-        "u16",
-        "u32",
-        "u64",
-        "u128",
-        "usize",
-        "f32",
-        "f64",
-        "int",
-        "float",
-        "string",
-        "number",
-        "boolean",
-        "any",
-        "unknown",
-        "never",
-        "object",
-    ];
-    if COMMON_KEYWORDS.contains(&token) {
-        return true;
-    }
-    matches!(
-        (language, token),
-        (
-            "rust",
-            "crate"
-                | "move"
-                | "dyn"
-                | "Some"
-                | "Ok"
-                | "Err"
-                | "Option"
-                | "Result"
-                | "Vec"
-                | "String"
-        ) | (
-            "python",
-            "lambda" | "global" | "nonlocal" | "assert" | "not" | "and" | "or"
-        ) | (
-            "go",
-            "defer" | "chan" | "select" | "range" | "fallthrough" | "make" | "append" | "error"
-        )
-    )
 }
 
 #[cfg(test)]

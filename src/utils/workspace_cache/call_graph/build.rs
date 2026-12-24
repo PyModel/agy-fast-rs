@@ -22,8 +22,8 @@ use crate::utils::workspace_cache::{
 use super::extract::{ExtractedFile, extract_file, language_for_path};
 use super::schema::{CallGraph, GraphFile, GraphImport, GraphSymbol};
 
-const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_GRAPH_FILES: usize = 12_000;
+pub(crate) const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_GRAPH_FILES: usize = 12_000;
 const MAX_GRAPH_DIRS: usize = 20_000;
 const MAX_WORKERS: usize = 6;
 
@@ -81,7 +81,10 @@ pub(crate) fn build_or_refresh_workspace_graph(
             ..WalkOptions::default()
         },
     );
-    let mut truncated = walked.truncated || walked.timed_out || walked.dirs_truncated;
+    let mut truncated = walked.truncated
+        || walked.timed_out
+        || walked.dirs_truncated
+        || walked.permission_denied_count > 0;
 
     let now = now_ms_u128();
     let mut reused: HashMap<String, CachedGraphFile> = HashMap::new();
@@ -99,9 +102,11 @@ pub(crate) fn build_or_refresh_workspace_graph(
         };
         let abs_path = root.join(rel);
         let Ok(meta) = std::fs::symlink_metadata(&abs_path) else {
+            truncated = true;
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INDEX_FILE_BYTES {
+            truncated = true;
             continue;
         }
         let fp = fingerprint_from_meta(&meta);
@@ -140,12 +145,21 @@ pub(crate) fn build_or_refresh_workspace_graph(
     }
 
     let deleted_any = existing.is_some_and(|map| map.keys().any(|k| !current_keys.contains(k)));
-    if existing.is_some() && dirty_files.is_empty() && !deleted_any && tasks.is_empty() {
+    if !truncated
+        && existing.is_some()
+        && dirty_files.is_empty()
+        && !deleted_any
+        && tasks.is_empty()
+    {
         return Ok(None);
     }
 
     let (extracted_entries, any_racy_changed) = run_extract_tasks(&tasks, deadline);
-    if existing.is_some()
+    // A worker may skip queued files after a deadline, a read error or a failed join.
+    // Never return the previous graph as complete when validation was partial.
+    truncated |= extracted_entries.len() != tasks.len();
+    if !truncated
+        && existing.is_some()
         && dirty_files.is_empty()
         && !deleted_any
         && !any_racy_changed
@@ -161,7 +175,7 @@ pub(crate) fn build_or_refresh_workspace_graph(
     let mut ordered: Vec<(String, CachedGraphFile)> = reused.into_iter().collect();
     ordered.sort_by(|(_, a), (_, b)| a.extracted.rel_path.cmp(&b.extracted.rel_path));
 
-    let graph = assemble_call_graph(&ordered)?;
+    let graph = assemble_call_graph(ordered.iter().map(|(_, entry)| &entry.extracted))?;
     let files_bytes: usize = ordered.iter().map(|(_, entry)| entry.approx_bytes).sum();
     let approx_bytes = files_bytes.saturating_add(graph.approx_bytes());
     let files: IndexMap<String, CachedGraphFile> = ordered.into_iter().collect();
@@ -231,35 +245,15 @@ fn extract_chunk(
             continue;
         }
         any_changed = true;
-        if is_likely_binary(&bytes) {
-            continue;
-        }
-        let abs_label = task.abs_path.display().to_string();
-        let Ok(decoded) = decode_text_buffer(
+        let Some(extracted) = extract_source(
+            &task.abs_path.display().to_string(),
+            &task.rel_path,
+            task.language,
+            hash,
             &bytes,
-            &DecodeTextBufferOptions {
-                decode_utf16: true,
-                allow_legacy_encoding: true,
-                file_path: Some(&abs_label),
-            },
         ) else {
             continue;
         };
-        let lines: Vec<String> = decoded
-            .content
-            .split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let extracted = extract_file(
-            &abs_label,
-            &task.rel_path,
-            task.language,
-            hex::encode(hash),
-            &lines,
-        );
         let approx_bytes = extracted.approx_bytes().saturating_add(96);
         out.push((
             task.file_key.clone(),
@@ -276,17 +270,51 @@ fn extract_chunk(
     (out, any_changed)
 }
 
-fn assemble_call_graph(entries: &[(String, CachedGraphFile)]) -> Result<CallGraph, String> {
+pub(crate) fn extract_source(
+    label: &str,
+    rel_path: &str,
+    language: &str,
+    hash: [u8; 32],
+    bytes: &[u8],
+) -> Option<ExtractedFile> {
+    if is_likely_binary(bytes) {
+        return None;
+    }
+    let decoded = decode_text_buffer(
+        bytes,
+        &DecodeTextBufferOptions {
+            decode_utf16: true,
+            allow_legacy_encoding: true,
+            file_path: Some(label),
+        },
+    )
+    .ok()?;
+    let lines: Vec<String> = decoded
+        .content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect();
+    Some(extract_file(
+        label,
+        rel_path,
+        language,
+        hex::encode(hash),
+        &lines,
+    ))
+}
+
+pub(crate) fn assemble_call_graph<'a>(
+    entries: impl ExactSizeIterator<Item = &'a ExtractedFile>,
+) -> Result<CallGraph, String> {
     let mut files = Vec::with_capacity(entries.len());
     let mut symbols = Vec::new();
     let mut imports = Vec::new();
     let mut raw_call_offsets = vec![0u32];
     let mut raw_call_names = Vec::new();
 
-    for (file_idx, (_, cached)) in entries.iter().enumerate() {
+    for (file_idx, ex) in entries.enumerate() {
         let file_id =
             u32::try_from(file_idx).map_err(|_| "too many files in call graph".to_owned())?;
-        let ex = &cached.extracted;
         files.push(GraphFile {
             path: ex.rel_path.clone(),
             language: ex.language.clone(),

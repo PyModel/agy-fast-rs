@@ -13,7 +13,7 @@ use crate::utils::workspace_cache::bounded_edit_distance;
 
 /// Current serialized schema version for optional disk-cached graphs.
 #[cfg(unix)]
-pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 1;
+pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 2;
 
 /// Cross-file names defined more often than this are treated as ambiguous generic names
 /// (`get`, `new`, `run`, ...) and only linked to candidate files referenced by the source

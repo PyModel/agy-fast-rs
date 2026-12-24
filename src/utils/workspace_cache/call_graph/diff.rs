@@ -71,11 +71,15 @@ pub(crate) fn parse_unified_diff(diff: &str) -> Vec<ChangedFile> {
             active_deleted = false;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("--- ") {
+        if active_path.is_none()
+            && let Some(rest) = line.strip_prefix("--- ")
+        {
             pending_old_path = parse_diff_header_path(rest, "a/");
             continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if active_path.is_none()
+            && let Some(rest) = line.strip_prefix("+++ ")
+        {
             if rest.trim() == "/dev/null" {
                 active_deleted = true;
                 active_path.clone_from(&pending_old_path);
@@ -404,5 +408,15 @@ diff --git a/src/gone.rs b/src/gone.rs
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "src/gone.rs");
         assert_eq!(files[0].ranges, Vec::new());
+    }
+
+    #[test]
+    fn hunk_body_cannot_change_active_path() {
+        let files = parse_unified_diff(
+            "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-old\n+++ b/wrong.rs\n@@ -8 +8 @@\n-old\n+new\n",
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "lib.rs");
+        assert_eq!(files[0].ranges.len(), 2);
     }
 }
