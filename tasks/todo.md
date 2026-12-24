@@ -51,6 +51,6 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 
 ## Open feature stack verification
 
-- [ ] Preserve delta tracking, range validation, and spill output across the base merge.
-- [ ] Verify review findings and run the repository gate on each updated branch.
+- [x] Preserve delta tracking, range validation, and spill output across the base merge.
+- [x] Verify review findings and run the repository gate on each updated branch.
 - [ ] Confirm remote checks and review status for each published head.

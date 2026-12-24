@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -60,8 +60,8 @@ pub(crate) struct ReadSession {
     files: IndexMap<String, TrackedIntervals>,
 }
 
-static DEFAULT_SESSION: LazyLock<Mutex<ReadSession>> =
-    LazyLock::new(|| Mutex::new(ReadSession::default()));
+pub(crate) type SharedReadSession = Arc<Mutex<ReadSession>>;
+static DEFAULT_SESSION: LazyLock<SharedReadSession> = LazyLock::new(SharedReadSession::default);
 
 fn norm_session_path_for(abs_path: &Path, case_insensitive: bool) -> String {
     let resolved = resolve_path(&abs_path.to_string_lossy(), None)
@@ -100,7 +100,13 @@ pub(crate) fn validate_session_id(raw: &str) -> Result<String, String> {
 impl ReadSession {
     /// Returns `true` when `[start, end]` was already emitted for `abs_path` at `rev`.
     #[must_use]
-    pub(crate) fn is_covered(&self, abs_path: &Path, rev: &str, start: usize, end: usize) -> bool {
+    pub(crate) fn is_covered(
+        &mut self,
+        abs_path: &Path,
+        rev: &str,
+        start: usize,
+        end: usize,
+    ) -> bool {
         if rev.is_empty() || start == 0 || start > end {
             return false;
         }
@@ -111,18 +117,22 @@ impl ReadSession {
         if entry.rev != rev {
             return false;
         }
-        entry
+        let covered = entry
             .ranges
             .range(..=start)
             .next_back()
-            .is_some_and(|(_, &ie)| ie >= end)
+            .is_some_and(|(_, &ie)| ie >= end);
+        if covered {
+            self.touch(&key);
+        }
+        covered
     }
 
     /// Partition inclusive `[start, end]` into contiguous seen/unseen segments against
     /// intervals already recorded for `(abs_path, rev)`.
     #[must_use]
     pub(crate) fn partition_range(
-        &self,
+        &mut self,
         abs_path: &Path,
         rev: &str,
         start: usize,
@@ -147,6 +157,20 @@ impl ReadSession {
             }];
         };
 
+        let segments = Self::segments(entry, start, end);
+        if segments.iter().any(|seg| seg.already_seen) {
+            self.touch(&key);
+        }
+        segments
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(index) = self.files.get_index_of(key) {
+            self.files.move_index(index, self.files.len() - 1);
+        }
+    }
+
+    fn segments(entry: &TrackedIntervals, start: usize, end: usize) -> Vec<RangeSegment> {
         let mut out = Vec::new();
         let mut cursor = start;
 
@@ -299,7 +323,10 @@ fn merge_interval(ranges: &mut BTreeMap<usize, usize>, start: usize, end: usize)
 
 /// Active read session handle for one `read_slices` invocation.
 pub(crate) enum ActiveReadSession {
-    InMemory,
+    InMemory {
+        shared: SharedReadSession,
+        pending: ReadSession,
+    },
     NamedDisk {
         id: String,
         state: ReadSession,
@@ -310,17 +337,20 @@ pub(crate) enum ActiveReadSession {
 }
 
 impl ActiveReadSession {
-    /// Open either the shared in-memory session (`session_id = None`), a validated
-    /// persisted session (`session_id = Some(id)` with `delta = true`), or `Noop` when a
-    /// named session is supplied while `delta` is disabled.
-    #[must_use]
-    pub(crate) fn open(session_id: Option<&str>, delta: bool) -> Self {
-        let Some(id) = session_id else {
-            return Self::InMemory;
-        };
+    pub(crate) fn open(
+        session_id: Option<&str>,
+        delta: bool,
+        shared: Option<SharedReadSession>,
+    ) -> Self {
         if !delta {
             return Self::Noop;
         }
+        let Some(id) = session_id else {
+            return Self::InMemory {
+                shared: shared.unwrap_or_else(|| Arc::clone(&DEFAULT_SESSION)),
+                pending: ReadSession::default(),
+            };
+        };
         let state = load_disk_session(id).unwrap_or_default();
         Self::NamedDisk {
             id: id.to_owned(),
@@ -330,27 +360,43 @@ impl ActiveReadSession {
     }
 
     #[must_use]
-    pub(crate) fn is_covered(&self, abs_path: &Path, rev: &str, start: usize, end: usize) -> bool {
+    pub(crate) fn is_covered(
+        &mut self,
+        abs_path: &Path,
+        rev: &str,
+        start: usize,
+        end: usize,
+    ) -> bool {
         match self {
-            Self::InMemory => lock_recover(&DEFAULT_SESSION).is_covered(abs_path, rev, start, end),
-            Self::NamedDisk { state, .. } => state.is_covered(abs_path, rev, start, end),
+            Self::InMemory { shared, .. } => {
+                lock_recover(shared).is_covered(abs_path, rev, start, end)
+            }
+            Self::NamedDisk { state, dirty, .. } => {
+                let covered = state.is_covered(abs_path, rev, start, end);
+                *dirty |= covered;
+                covered
+            }
             Self::Noop => false,
         }
     }
 
     #[must_use]
     pub(crate) fn partition_range(
-        &self,
+        &mut self,
         abs_path: &Path,
         rev: &str,
         start: usize,
         end: usize,
     ) -> Vec<RangeSegment> {
         match self {
-            Self::InMemory => {
-                lock_recover(&DEFAULT_SESSION).partition_range(abs_path, rev, start, end)
+            Self::InMemory { shared, .. } => {
+                lock_recover(shared).partition_range(abs_path, rev, start, end)
             }
-            Self::NamedDisk { state, .. } => state.partition_range(abs_path, rev, start, end),
+            Self::NamedDisk { state, dirty, .. } => {
+                let parts = state.partition_range(abs_path, rev, start, end);
+                *dirty |= parts.iter().any(|p| p.already_seen);
+                parts
+            }
             Self::Noop => vec![RangeSegment {
                 start,
                 end,
@@ -364,8 +410,8 @@ impl ActiveReadSession {
             return;
         }
         match self {
-            Self::InMemory => {
-                lock_recover(&DEFAULT_SESSION).record_emitted(abs_path, rev, start, end);
+            Self::InMemory { pending, .. } => {
+                pending.record_emitted(abs_path, rev, start, end);
             }
             Self::NamedDisk { state, dirty, .. } => {
                 state.record_emitted(abs_path, rev, start, end);
@@ -375,9 +421,16 @@ impl ActiveReadSession {
         }
     }
 
-    /// Persist any updated ranges for named disk sessions. In-memory sessions are updated inline.
+    /// Publish pending coverage only once the response is delivered.
     pub(crate) fn commit(self) {
-        if let Self::NamedDisk {
+        if let Self::InMemory { shared, pending } = self {
+            let mut session = lock_recover(&shared);
+            for (key, entry) in pending.files {
+                for (start, end) in entry.ranges {
+                    session.record_emitted(Path::new(&key), &entry.rev, start, end);
+                }
+            }
+        } else if let Self::NamedDisk {
             id,
             state,
             dirty: true,
@@ -510,6 +563,18 @@ mod tests {
                 already_seen: false
             }]
         );
+    }
+
+    #[test]
+    fn covered_reads_refresh_recency() {
+        let mut session = ReadSession::default();
+        for i in 0..MAX_TRACKED_FILES {
+            session.record_emitted(Path::new(&i.to_string()), "rev", 1, 2);
+        }
+        assert!(session.is_covered(Path::new("0"), "rev", 1, 2));
+        assert!(session.partition_range(Path::new("1"), "rev", 2, 4)[0].already_seen);
+        session.record_emitted(Path::new("new"), "rev", 1, 2);
+        assert!(!session.is_covered(Path::new("2"), "rev", 1, 2));
     }
 
     #[test]

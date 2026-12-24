@@ -4,17 +4,45 @@ use super::{
     corrupted_literal_value, is_null_or_bool, js_trim, parse_maybe_json_array, resolve_path,
     split_symbol_shorthand_candidates, split_symbol_shorthand_spec, with_validation_example,
 };
+use super::{OutlineMode, ReadSlicesResult, SpillToolName, run_read_slices_sync};
+use crate::utils::read_session::{ActiveReadSession, SharedReadSession};
 
 pub(super) fn json_stringify(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
 }
 
-pub(super) struct DeltaOptions {
-    pub(super) delta: bool,
-    pub(super) session_id: Option<String>,
+pub(crate) fn prepare_read_slices(
+    args: &Map<String, Value>,
+    cwd: &Path,
+    shared: Option<SharedReadSession>,
+) -> (ReadSlicesResult, ActiveReadSession) {
+    let mut session = match open_read_session(args, shared) {
+        Ok(session) => session,
+        Err(text) => {
+            return (
+                ReadSlicesResult {
+                    text,
+                    is_error: true,
+                    all_sections_failed: true,
+                },
+                ActiveReadSession::Noop,
+            );
+        }
+    };
+    let result = run_read_slices_sync(
+        args,
+        cwd,
+        OutlineMode::Outline,
+        SpillToolName::ReadSlices,
+        &mut session,
+    );
+    (result, session)
 }
 
-pub(super) fn parse_delta_options(args: &Map<String, Value>) -> Result<DeltaOptions, String> {
+fn open_read_session(
+    args: &Map<String, Value>,
+    shared: Option<SharedReadSession>,
+) -> Result<ActiveReadSession, String> {
     let delta = match args.get("delta") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
@@ -25,7 +53,14 @@ pub(super) fn parse_delta_options(args: &Map<String, Value>) -> Result<DeltaOpti
         Some(Value::String(raw)) => Some(crate::utils::read_session::validate_session_id(raw)?),
         _ => return Err("Error: session must be a non-empty string".to_owned()),
     };
-    Ok(DeltaOptions { delta, session_id })
+    if shared.is_some() && session_id.is_some() {
+        return Err("Error: named sessions are only available on the CLI".into());
+    }
+    Ok(ActiveReadSession::open(
+        session_id.as_deref(),
+        delta,
+        shared,
+    ))
 }
 
 pub(super) enum RawSliceRequest {
