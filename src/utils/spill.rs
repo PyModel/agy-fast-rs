@@ -547,6 +547,10 @@ pub struct SpillReservation {
 
 impl SpillReservation {
     pub fn commit(&mut self) -> Option<String> {
+        self.commit_with_delta(false)
+    }
+
+    pub(crate) fn commit_with_delta(&mut self, delta: bool) -> Option<String> {
         if self.committed {
             return None;
         }
@@ -566,8 +570,17 @@ impl SpillReservation {
             SPILL_MAX_FILES,
             SPILL_TTL_MS,
         );
+        let path = self.paths.spill_dir.join(written_name);
+        // Keep this suffix within the standard footer reservation.
+        if delta && !self.capped.capped {
+            return Some(format!(
+                "\n... [Full output saved: {} ({}); delta only, use delta=false for unchanged ranges]",
+                path.display(),
+                format_spill_byte_size(self.capped.bytes)
+            ));
+        }
         Some(format_spill_footer_with_cap(
-            &self.paths.spill_dir.join(written_name),
+            &path,
             self.capped.bytes,
             self.capped.original_bytes,
             self.capped.capped,
