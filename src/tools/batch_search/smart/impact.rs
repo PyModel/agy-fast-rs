@@ -249,6 +249,7 @@ async fn fetch_hardened_git_diff(
         "--text",
         "--no-color",
         "--unified=0",
+        "--inter-hunk-context=0",
         "--no-renames",
         "--relative",
         "--src-prefix=a/",

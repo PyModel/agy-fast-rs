@@ -15,7 +15,17 @@ use crate::utils::workspace_cache::bounded_edit_distance;
 
 /// Current serialized schema version for optional disk-cached graphs.
 #[cfg(unix)]
-pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 3;
+pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 4;
+
+// Keep source spellings for display and keyword filtering. Only Rust identifiers
+// have equivalent raw and ordinary spellings.
+fn identifier_key(name: &str, rust: bool) -> &str {
+    if rust {
+        name.strip_prefix("r#").unwrap_or(name)
+    } else {
+        name
+    }
+}
 
 /// Cross-file names defined more often than this are treated as ambiguous generic names
 /// (`get`, `new`, `run`, ...) and only linked to candidate files referenced by the source
@@ -245,6 +255,12 @@ impl CallGraph {
             "raw call",
         )?;
 
+        let is_rust = |id: u32| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|i| self.files.get(i))
+                .is_some_and(|file| file.language == "rust")
+        };
         let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
         for (index, symbol) in self.symbols.iter().enumerate() {
             check_budget()?;
@@ -256,7 +272,8 @@ impl CallGraph {
                 ));
             }
             if !symbol.name.is_empty() {
-                by_name.entry(symbol.name.as_str()).or_default().push(id);
+                let key = identifier_key(&symbol.name, is_rust(symbol.file_id));
+                by_name.entry(key).or_default().push(id);
             }
         }
 
@@ -277,6 +294,7 @@ impl CallGraph {
         let mut callee_targets = Vec::new();
         callee_offsets.push(0u32);
         let mut targets = Vec::new();
+        let mut candidates = Vec::new();
 
         for source in 0..symbol_count {
             check_budget()?;
@@ -284,44 +302,43 @@ impl CallGraph {
             let start = usize::try_from(self.raw_call_offsets[source]).unwrap_or(0);
             let end = usize::try_from(self.raw_call_offsets[source + 1]).unwrap_or(start);
             let source_file = self.symbols[source].file_id;
+            let rust_source = is_rust(source_file);
             targets.clear();
 
             for name in self.raw_call_names.get(start..end).unwrap_or(&[]) {
-                let Some(candidates) = by_name.get(name.as_str()) else {
+                let Some(bucket) = by_name.get(identifier_key(name, rust_source)) else {
                     continue;
                 };
+                candidates.clear();
                 let mut has_same_file = false;
-                for &id in candidates {
+                for &id in bucket {
                     check_budget()?;
-                    if let Some(cand_sym) = self.symbols.get(usize::try_from(id).unwrap_or(0))
-                        && cand_sym.file_id == source_file
-                    {
+                    let Some(target) = self.symbols.get(usize::try_from(id).unwrap_or(usize::MAX))
+                    else {
+                        continue;
+                    };
+                    if target.file_id == source_file {
                         has_same_file = true;
                         if id != source_id {
                             targets.push(id);
                         }
+                    } else if target.name == *name || (rust_source && is_rust(target.file_id)) {
+                        // Cross-language references still require the exact spelling.
+                        candidates.push(id);
                     }
                 }
                 if has_same_file {
                     continue;
                 }
                 if candidates.len() <= MAX_CROSS_FILE_FANOUT {
-                    for &id in candidates {
-                        check_budget()?;
-                        if id != source_id {
-                            targets.push(id);
-                        }
-                    }
+                    targets.extend_from_slice(&candidates);
                     continue;
                 }
                 let Some(import_tokens) = import_tokens_by_file.get(&source_file) else {
                     continue;
                 };
-                for &id in candidates {
+                for &id in &candidates {
                     check_budget()?;
-                    if id == source_id {
-                        continue;
-                    }
                     let Some(cand_sym) = self.symbols.get(usize::try_from(id).unwrap_or(0)) else {
                         continue;
                     };
@@ -491,7 +508,7 @@ impl CallGraph {
         let filter = file_filter.map(normalize_path_filter);
         let mut matches: Vec<(u32, &str, u32)> = Vec::new();
         for (idx, symbol) in self.symbols.iter().enumerate() {
-            if symbol.kind == "impl" || symbol.name != trimmed {
+            if symbol.kind == "impl" {
                 continue;
             }
             let Some(file) = self
@@ -500,6 +517,10 @@ impl CallGraph {
             else {
                 continue;
             };
+            let rust = file.language == "rust";
+            if identifier_key(&symbol.name, rust) != identifier_key(trimmed, rust) {
+                continue;
+            }
             if let Some(filter_str) = filter.as_deref()
                 && !path_matches_filter(&file.path, filter_str)
             {

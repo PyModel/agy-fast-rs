@@ -71,10 +71,17 @@ fn walk_sources(root: &Path, timeout_ms: u64) -> WalkResult {
 
 /// An edit can race with changes outside the server. Validate the source set and
 /// bytes once per edit batch, without rebuilding the graph or holding its lock.
-pub(super) fn matches_workspace(root: &Path, graph: &CallGraph) -> bool {
-    const BUDGET_MS: u64 = 100;
-    let deadline = Instant::now() + Duration::from_millis(BUDGET_MS);
-    let walked = walk_sources(root, BUDGET_MS);
+pub(super) fn matches_workspace(root: &Path, graph: &CallGraph, deadline: Instant) -> bool {
+    let remaining_ms = u64::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    if remaining_ms == 0 {
+        return false;
+    }
+    let walked = walk_sources(root, remaining_ms);
     if walked.truncated
         || walked.timed_out
         || walked.dirs_truncated

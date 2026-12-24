@@ -4,7 +4,7 @@
 //! intersecting ONLY post-edit (`+new`) hunk coordinates against post-edit graph symbols so
 //! upstream insertions or deletions never misattribute shifted lines to untouched functions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use super::impact::{
@@ -51,6 +51,7 @@ pub(crate) struct ChangedImpactReport {
     pub(crate) diff_truncated: bool,
     pub(crate) diffusion_truncated: bool,
     pub(crate) files: Vec<ChangedFile>,
+    unassessed_files: Vec<usize>,
     pub(crate) symbols: Vec<ImpactTarget>,
     pub(crate) callers: Vec<ImpactNode>,
     pub(crate) contracts: Vec<ImpactContract>,
@@ -60,6 +61,21 @@ pub(crate) struct ChangedImpactReport {
 impl ChangedImpactReport {
     pub(crate) fn notes(&self) -> String {
         let mut notes = String::new();
+        if let Some(&first) = self.unassessed_files.first() {
+            let count = self.unassessed_files.len();
+            let noun = if count == 1 { "path" } else { "paths" };
+            let _ = write!(
+                notes,
+                "\n[impact not assessed for {count} {noun} missing from call graph"
+            );
+            // Keep an example visible even when the output budget omits the file list.
+            let path = &self.files[first].path;
+            if path.len() <= 64 {
+                let example = if count == 1 { " — " } else { ", including " };
+                let _ = write!(notes, "{example}{path}");
+            }
+            notes.push(']');
+        }
         if self.diff_truncated {
             notes.push_str("\n... [git diff output truncated at 2 MiB — narrow 'path']");
         }
@@ -281,6 +297,15 @@ pub(crate) fn analyze_changed_diff(
         .collect();
 
     check_budget()?;
+    // A graph file with no declarations is still indexed. Deleted files have no
+    // post-edit ranges and are already covered by the removals notice.
+    let indexed: HashSet<_> = graph.files.iter().map(|file| file.path.as_str()).collect();
+    let unassessed_files = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| !file.ranges.is_empty() && !indexed.contains(file.path.as_str()))
+        .map(|(index, _)| index)
+        .collect();
     let changed_symbols = intersecting_symbols(graph, &files, check_budget)?;
     let mut diffusion_truncated = false;
     let mut callers = BTreeMap::<u32, ImpactNode>::new();
@@ -337,6 +362,7 @@ pub(crate) fn analyze_changed_diff(
         staged,
         diff_truncated,
         diffusion_truncated,
+        unassessed_files,
         files,
         symbols: changed_symbols,
         callers,
@@ -351,7 +377,7 @@ pub(crate) fn render_changed_human(report: &ChangedImpactReport, limit: usize) -
     let mut out = String::new();
     let mode = if report.staged { "staged" } else { "unstaged" };
     let _ = writeln!(out, "changed files ({}, {mode}):", report.files.len());
-    for file in report.files.iter().take(limit) {
+    for (index, file) in report.files.iter().take(limit).enumerate() {
         let _ = write!(out, "  {}", file.path);
         if !file.ranges.is_empty() {
             let ranges = file
@@ -370,6 +396,9 @@ pub(crate) fn render_changed_human(report: &ChangedImpactReport, limit: usize) -
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = write!(out, " ({ranges})");
+        }
+        if report.unassessed_files.binary_search(&index).is_ok() {
+            out.push_str(" [impact not assessed]");
         }
         out.push('\n');
     }

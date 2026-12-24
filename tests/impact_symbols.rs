@@ -198,3 +198,62 @@ def actual():
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn raw_rust_calls_resolve_ordinary_declarations() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        "fn target() {}\nfn caller() { r#target(); }\n",
+    )?;
+    for query in ["target", "r#target", "lib.rs::r#target"] {
+        let text = impact(tmp.path(), query).await?;
+        assert!(
+            text.contains("direct callers (1):") && text.contains("caller (function) lib.rs:2"),
+            "{query}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_rust_declarations_resolve_ordinary_calls_but_not_foreign_aliases() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("lib.rs"), "pub fn r#target() {}\n")?;
+    fs::write(tmp.path().join("other.rs"), "fn caller() { target(); }\n")?;
+    fs::write(
+        tmp.path().join("other.py"),
+        "def unrelated():\n    target()\n",
+    )?;
+    for query in ["r#target", "target", "lib.rs::target"] {
+        let text = impact(tmp.path(), query).await?;
+        assert!(
+            text.contains("direct callers (1):") && text.contains("caller (function) other.rs:1"),
+            "{query}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_rust_keywords_remain_callable_and_aliases_stay_local_to_rust() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        "fn r#type() {}\nfn unrelated() { type Alias = u8; }\n",
+    )?;
+    fs::write(tmp.path().join("other.rs"), "fn caller() { r#type(); }\n")?;
+    fs::write(tmp.path().join("other.py"), "def type():\n    pass\n")?;
+    for query in ["r#type", "lib.rs::type"] {
+        let text = impact(tmp.path(), query).await?;
+        assert!(
+            text.contains("direct callers (1):") && text.contains("caller (function) other.rs:1"),
+            "{query}: {text}"
+        );
+    }
+    let text = impact(tmp.path(), "other.py::r#type").await?;
+    assert!(text.contains("Symbol 'r#type' not found"), "{text}");
+    let text = impact(tmp.path(), "other.py::type").await?;
+    assert!(text.contains("direct callers (0):"), "{text}");
+    Ok(())
+}
