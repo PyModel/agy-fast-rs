@@ -179,32 +179,114 @@ pub(crate) fn is_low_entropy(text: &str) -> bool {
     false
 }
 
-fn is_preprocessor_or_attr_hash(line: &str) -> bool {
-    if line.starts_with("#[") || line.starts_with("#![") {
+fn file_name_and_ext_lower(path: &str) -> (String, String) {
+    let (_, file_name) = lower_path_parts(path);
+    let ext = file_name
+        .rsplit_once('.')
+        .map_or_else(String::new, |(_, ext)| ext.to_owned());
+    (file_name, ext)
+}
+
+fn uses_hash_comments(path: &str) -> bool {
+    let (file_name, ext) = file_name_and_ext_lower(path);
+    if matches!(
+        file_name.as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "containerfile"
+            | "gemfile"
+            | "rakefile"
+            | "vagrantfile"
+            | "justfile"
+            | "procfile"
+            | "brewfile"
+            | "cmakelists.txt"
+    ) {
         return true;
     }
-    let after_hash = line.strip_prefix('#').unwrap_or("").trim_start();
-    let directive = after_hash
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("");
     matches!(
-        directive,
-        "include"
-            | "define"
-            | "ifdef"
-            | "ifndef"
-            | "if"
-            | "elif"
-            | "else"
-            | "endif"
-            | "pragma"
-            | "undef"
-            | "error"
-            | "line"
-            | "warning"
-            | "import"
+        ext.as_str(),
+        "py" | "pyi"
+            | "pyw"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "pl"
+            | "pm"
+            | "r"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "properties"
+            | "env"
+            | "mk"
+            | "cmake"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "ex"
+            | "exs"
+            | "cr"
+            | "jl"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "php"
+            | "phtml"
+            | "graphql"
+            | "gql"
+            | "awk"
+            | "sed"
+            | "tcl"
+            | "nim"
+            | "coffee"
+            | "dockerfile"
     )
+}
+
+fn uses_dash_comments(path: &str) -> bool {
+    let (_, ext) = file_name_and_ext_lower(path);
+    matches!(
+        ext.as_str(),
+        "sql" | "lua" | "hs" | "elm" | "ada" | "adb" | "ads" | "vhd" | "vhdl" | "applescript"
+    )
+}
+
+fn is_php_path(path: &str) -> bool {
+    let (_, ext) = file_name_and_ext_lower(path);
+    matches!(ext.as_str(), "php" | "phtml")
+}
+
+fn is_markup_path(path: &str) -> bool {
+    let (_, ext) = file_name_and_ext_lower(path);
+    matches!(
+        ext.as_str(),
+        "xml" | "html" | "htm" | "xhtml" | "svg" | "xsl" | "xslt" | "xsd" | "plist" | "xaml"
+    )
+}
+
+fn strip_ci_keyword_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = text.split_at(prefix.len());
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    // Require end-of-line or whitespace/comment/tag boundary so `<?php_custom` does not match.
+    match tail.as_bytes().first() {
+        None => Some(tail),
+        Some(&b) if b.is_ascii_whitespace() || matches!(b, b'?' | b'>' | b'/') => Some(tail),
+        Some(_) => None,
+    }
 }
 
 fn contains_generated_header_marker(comment_fragment: &str) -> bool {
@@ -216,17 +298,27 @@ fn contains_generated_header_marker(comment_fragment: &str) -> bool {
 
 /// True when the leading comment header of a source file marks it as machine-generated
 /// (for example `// Code generated`, `@generated`, `DO NOT EDIT`, `auto-generated`).
-/// Stops scanning as soon as non-comment source code begins so body comments are never
-/// misclassified as file-level generated headers.
+/// Uses file type information to recognize language-specific comment/preamble syntax
+/// (such as `#` comments, `--` comments, multi-line `<?xml ... ?>` declarations, and
+/// `<?php` opening tags) and stops immediately once non-comment source code begins.
 #[must_use]
-pub(crate) fn has_generated_header(content: &str) -> bool {
+pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
     let mut end = content.len().min(GENERATED_HEADER_SCAN_BYTES);
     while end > 0 && !content.is_char_boundary(end) {
         end -= 1;
     }
     let prefix = content.get(..end).unwrap_or("");
+    let hash_comments = uses_hash_comments(path);
+    let dash_comments = uses_dash_comments(path);
+    let php_file = is_php_path(path);
+    let markup_file = is_markup_path(path);
+
     let mut in_c_block = false;
     let mut in_html_block = false;
+    let mut in_xml_decl = false;
+    let mut in_doctype = false;
+    let mut seen_non_ws = false;
+    let mut seen_php_tag = false;
 
     for (line_idx, raw_line) in prefix.lines().take(GENERATED_HEADER_SCAN_LINES).enumerate() {
         let mut rest = if line_idx == 0 {
@@ -264,11 +356,53 @@ pub(crate) fn has_generated_header(content: &str) -> bool {
                 }
                 break;
             }
+            if in_xml_decl {
+                if let Some(close_idx) = rest.find("?>") {
+                    in_xml_decl = false;
+                    rest = rest[close_idx + 2..].trim_start();
+                    continue;
+                }
+                break;
+            }
+            if in_doctype {
+                if let Some(close_idx) = rest.find('>') {
+                    in_doctype = false;
+                    rest = rest[close_idx + 1..].trim_start();
+                    continue;
+                }
+                break;
+            }
 
             if rest.is_empty() {
                 break;
             }
-            if rest.starts_with("//") || rest.starts_with("--") {
+            let is_first_token = !seen_non_ws;
+            seen_non_ws = true;
+
+            // Unix shebang (`#!/...`) on line 1; exclude Rust inner attributes (`#![...]`).
+            if line_idx == 0 && is_first_token && rest.starts_with("#!") && !rest.starts_with("#![")
+            {
+                break;
+            }
+            if php_file
+                && !seen_php_tag
+                && let Some(after_php) = strip_ci_keyword_prefix(rest, "<?php")
+            {
+                seen_php_tag = true;
+                rest = after_php.trim_start();
+                continue;
+            }
+            if let Some(after_xml) = strip_ci_keyword_prefix(rest, "<?xml") {
+                in_xml_decl = true;
+                rest = after_xml;
+                continue;
+            }
+            if markup_file && let Some(after_dt) = strip_ci_keyword_prefix(rest, "<!doctype") {
+                in_doctype = true;
+                rest = after_dt;
+                continue;
+            }
+            if rest.starts_with("//") || (dash_comments && rest.starts_with("--")) {
                 if contains_generated_header_marker(rest) {
                     return true;
                 }
@@ -284,15 +418,9 @@ pub(crate) fn has_generated_header(content: &str) -> bool {
                 rest = after;
                 continue;
             }
-            if rest.starts_with("<?xml") {
-                if let Some(close_idx) = rest.find("?>") {
-                    rest = rest[close_idx + 2..].trim_start();
-                    continue;
-                }
-                break;
-            }
-            if rest.starts_with('#') {
-                if is_preprocessor_or_attr_hash(rest) {
+            if hash_comments && rest.starts_with('#') {
+                // PHP 8 attributes (`#[...]`) begin source code rather than a comment.
+                if rest.starts_with("#[") {
                     return false;
                 }
                 if contains_generated_header_marker(rest) {
