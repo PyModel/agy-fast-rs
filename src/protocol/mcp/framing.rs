@@ -81,6 +81,7 @@ pub(super) async fn send_frame(
 ) {
     let _ = tx
         .send(OutgoingFrame {
+            deliveries: Vec::new(),
             payload,
             use_content_length,
         })

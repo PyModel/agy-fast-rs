@@ -421,3 +421,136 @@ fn cli_slice_supports_delta_across_processes_and_skips_disk_when_delta_false() -
     assert!(!tmp.path().join(".agy-fast").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_delta_never_hides_wire_truncated_ranges_or_shares_cli_history() -> TestResult {
+    use agy_fast::protocol::mcp::McpFraming;
+    use agy_fast::runtime::{AgyFastServerOptions, create_agy_fast_server};
+    let tmp = tempfile::tempdir()?;
+    let server = create_agy_fast_server(AgyFastServerOptions::default())?;
+    let call = |id: usize, args: Value| {
+        server.handle_message(
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"read_slices","arguments":args}}),
+        McpFraming::Ndjson,
+    )
+    };
+    for lines in [90, 120] {
+        let file = format!("slashes{lines}.txt");
+        fs::write(
+            tmp.path().join(&file),
+            format!("{}\n", "\\".repeat(96)).repeat(lines),
+        )?;
+        let first = call(
+            1,
+            json!({"cwd":tmp.path(),"lineRanges":[format!("{file}:1-{lines}")],"delta":true}),
+        )
+        .await
+        .ok_or("no response")?;
+        let text = first["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("no text")?;
+        assert!(text.contains("truncated for wire budget"), "{text}");
+        assert!(!text.contains("85: "));
+        let args = json!({"cwd":tmp.path(),"lineRanges":[format!("{file}:85-85")],"delta":true});
+        let retry = call(2, args.clone()).await.ok_or("no retry")?;
+        assert!(
+            retry["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("85: ")),
+            "{retry}"
+        );
+        let repeated = call(3, args).await.ok_or("no repeat")?;
+        assert!(repeated.to_string().contains("already read in session"));
+    }
+    let rejected = call(
+        4,
+        json!({"cwd":tmp.path(),"lineRanges":["slashes90.txt:1-2"],"session":"named"}),
+    )
+    .await
+    .ok_or("no response")?;
+    assert_eq!(rejected["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn ordinary_reads_do_not_seed_delta_history() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("ordinary.txt"), "visible body\n")?;
+    call_read_slices(tmp.path(), json!({"lineRanges":["ordinary.txt:1-1"]}))?;
+    let (text, _) = call_read_slices(
+        tmp.path(),
+        json!({"lineRanges":["ordinary.txt:1-1"],"delta":true}),
+    )?;
+    assert!(text.contains("visible body"), "{text}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_stdout_does_not_commit_named_delta() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&home)?;
+    fs::write(tmp.path().join("output.txt"), "deliver me\n")?;
+    let args = [
+        "--cli",
+        "slice",
+        "--delta",
+        "--session",
+        "write-test",
+        "output.txt:1-1",
+    ];
+    let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+    drop(reader);
+    let invalid = isolated_cli_cmd(&home, &cache, tmp.path())
+        .args(args)
+        .stdout(fs::File::open(tmp.path().join("output.txt"))?)
+        .status()?;
+    assert!(!invalid.success());
+    let failed = isolated_cli_cmd(&home, &cache, tmp.path())
+        .args(args)
+        .stdout(std::os::fd::OwnedFd::from(writer))
+        .status()?;
+    let retry = isolated_cli_cmd(&home, &cache, tmp.path())
+        .args(args)
+        .output()?;
+    assert!(String::from_utf8_lossy(&retry.stdout).contains("deliver me"));
+    assert!(!failed.success());
+    Ok(())
+}
+
+#[test]
+fn delta_spill_explains_how_to_recover_unchanged_ranges() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    let spill = tmp.path().join("spill");
+    fs::create_dir_all(&home)?;
+    fs::write(
+        tmp.path().join("large.txt"),
+        format!("{}\n", "x".repeat(100)).repeat(150),
+    )?;
+    for range in ["large.txt:1-2", "large.txt:1-150"] {
+        let result = isolated_cli_cmd(&home, &cache, tmp.path())
+            .env("AGY_FAST_SPILL", "1")
+            .env("AGY_FAST_SPILL_DIR", &spill)
+            .args(["--cli", "slice", "--session", "spill", "--delta", range])
+            .output()?;
+        let text = String::from_utf8(result.stdout)?;
+        assert!(result.status.success(), "{text}");
+        if range.ends_with("150") {
+            assert!(
+                text.contains("delta=false"),
+                "{}",
+                text.lines().last().unwrap_or_default()
+            );
+            assert!(text.len() <= 9601);
+            let file = fs::read_dir(&spill)?.next().ok_or("missing spill")??;
+            let saved = fs::read_to_string(file.path())?;
+            assert!(saved.contains("already read in session"));
+            assert!(saved.contains("delta disabled"));
+        }
+    }
+    Ok(())
+}

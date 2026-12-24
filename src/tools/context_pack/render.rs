@@ -34,7 +34,7 @@ fn format_rev_tag(cand: &PackCandidate) -> String {
 fn render_candidate_block(
     cand: &PackCandidate,
     delta: bool,
-    session: &ActiveReadSession,
+    session: &mut ActiveReadSession,
 ) -> RenderedCandidateBlock {
     let rev_tag = format_rev_tag(cand);
     if delta
@@ -110,8 +110,7 @@ pub(crate) fn pack_and_render(
     query: &str,
     collection: &CandidateCollection,
     max_chars: usize,
-    delta: bool,
-    session_id: Option<&str>,
+    read_session: &mut ActiveReadSession,
 ) -> ReadSlicesResult {
     let budget = max_chars.clamp(500, DEFAULT_INLINE_MAX_BYTES);
     let query_label = sanitize_query_label(query, MAX_DISPLAY_QUERY_BYTES);
@@ -133,11 +132,11 @@ pub(crate) fn pack_and_render(
         };
     }
 
-    let mut read_session = ActiveReadSession::open(session_id, delta);
+    let delta = !matches!(read_session, ActiveReadSession::Noop);
     let rendered: Vec<RenderedCandidateBlock> = collection
         .candidates
         .iter()
-        .map(|cand| render_candidate_block(cand, delta, &read_session))
+        .map(|cand| render_candidate_block(cand, delta, read_session))
         .collect();
     let unchanged_flags: Vec<bool> = rendered.iter().map(|b| b.unchanged_stub).collect();
     let costs: Vec<usize> = rendered
@@ -284,7 +283,6 @@ pub(crate) fn pack_and_render(
             read_session.record_emitted(&cand.abs_path, &cand.rev, cand.start_line, cand.end_line);
         }
     }
-    read_session.commit();
 
     ReadSlicesResult {
         text: final_text,

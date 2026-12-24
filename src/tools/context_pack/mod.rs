@@ -28,8 +28,7 @@ pub(crate) fn run_context_pack(
     base_cwd: &Path,
     request: &PackRequest,
     max_chars: usize,
-    delta: bool,
-    session_id: Option<&str>,
+    session: &mut crate::utils::read_session::ActiveReadSession,
 ) -> ReadSlicesResult {
     let trimmed_query = js_trim(&request.query);
     if trimmed_query.is_empty() {
@@ -52,5 +51,5 @@ pub(crate) fn run_context_pack(
             }
         };
 
-    render::pack_and_render(trimmed_query, &collection, max_chars, delta, session_id)
+    render::pack_and_render(trimmed_query, &collection, max_chars, session)
 }
