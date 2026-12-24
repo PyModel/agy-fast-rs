@@ -145,6 +145,7 @@ async fn impact_discloses_unassessed_dependents_for_file_and_symbol_removals() -
             }
             let text = query(root, pattern, 4000).await?;
             assert!(text.contains("touched symbols (0)"), "{text}");
+            assert!(!text.contains("missing from call graph"), "{text}");
             assert!(
                 text.contains("removed symbols and their callers are not assessed"),
                 "{pattern}: {text}"
@@ -193,5 +194,75 @@ async fn staged_impact_preserves_raw_utf16_blob_boundaries() -> TestResult {
     assert!(text.contains("receipt (function) a.rs:1"), "{text}");
     assert!(text.contains("invoice (function) callers.rs:1"), "{text}");
     assert!(!text.contains("graph incomplete"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_ignores_git_inter_hunk_context() -> TestResult {
+    let tmp = repository(
+        "fn first() {}\n\nfn unchanged() {}\n\nfn last() {}\n",
+        "fn unrelated() { unchanged(); }\n",
+    )?;
+    let root = tmp.path();
+    git(root, &["config", "--local", "diff.interHunkContext", "5"])?;
+    fs::write(
+        root.join("lib.rs"),
+        "fn first() { }\n\nfn unchanged() {}\n\nfn last() { }\n",
+    )?;
+    for pattern in ["@changed", "@staged"] {
+        if pattern == "@staged" {
+            git(root, &["add", "--", "lib.rs"])?;
+        }
+        let text = query(root, pattern, 4000).await?;
+        assert!(text.contains("touched symbols (2)"), "{pattern}: {text}");
+        assert!(text.contains("first (function) lib.rs:1"), "{text}");
+        assert!(text.contains("last (function) lib.rs:5"), "{text}");
+        assert!(!text.contains("unchanged"), "{text}");
+        assert!(!text.contains("unrelated"), "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_discloses_paths_missing_from_graph_in_full_and_condensed_reports() -> TestResult {
+    let tmp = repository("// no symbols\n", "fn existing() {}\n")?;
+    let root = tmp.path();
+    fs::create_dir(root.join(".hidden"))?;
+    let hidden = ".hidden/source.rs";
+    fs::write(root.join(hidden), "fn hidden() {}\n")?;
+    git(root, &["add", "--", hidden])?;
+    let added = query(root, "@staged", 4000).await?;
+    assert!(added.contains("touched symbols (0)"), "{added}");
+    assert!(
+        added.contains(".hidden/source.rs (new:1) [impact not assessed]"),
+        "{added}"
+    );
+    git(root, &["commit", "--quiet", "-m", "tracked hidden source"])?;
+    fs::write(root.join(hidden), "fn hidden() {}\nfn unindexed() {}\n")?;
+    // An indexed file with no symbols must not count as an unassessed path.
+    fs::write(root.join("lib.rs"), "// no symbols\n// added comment\n")?;
+    let name = "force_condensed_report_".repeat(12);
+    fs::write(
+        root.join("callers.rs"),
+        format!("fn existing() {{}}\nfn {name}() {{}}\n"),
+    )?;
+    for pattern in ["@changed", "@staged"] {
+        if pattern == "@staged" {
+            git(root, &["add", "--", hidden, "lib.rs", "callers.rs"])?;
+        }
+        let full = query(root, pattern, 4000).await?;
+        let compact = query(root, pattern, 500).await?;
+        for text in [&full, &compact] {
+            assert!(
+                text.contains("1 path missing from call graph"),
+                "{pattern}: {text}"
+            );
+            assert!(text.contains("impact not assessed"), "{text}");
+            assert!(text.contains(hidden), "{text}");
+            assert!(!text.contains("removed symbols"), "{text}");
+        }
+        assert!(full.contains("touched symbols (1)"), "{full}");
+        assert!(compact.contains("3 file(s), 1 symbol(s)"), "{compact}");
+    }
     Ok(())
 }

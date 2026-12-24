@@ -14,6 +14,7 @@ pub(crate) mod schema;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use indexmap::IndexMap;
 
@@ -21,7 +22,7 @@ use crate::utils::workspace_cache::{lock_recover, norm_cache_path};
 
 use self::build::{CachedGraphFile, build_or_refresh_workspace_graph};
 use self::impact::DEFAULT_IMPACT_DEPTH;
-use self::schema::{CallGraph, normalize_path_filter};
+use self::schema::CallGraph;
 
 const MAX_CALL_GRAPH_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_CACHED_WORKSPACES: usize = 4;
@@ -224,11 +225,15 @@ fn load_graph(
 /// Read an already-warm, clean in-memory graph for `root` without ever triggering a build.
 /// Returns `None` if any file in the workspace has been invalidated since the last build.
 #[must_use]
-pub(crate) fn get_warm_only(root: &Path) -> Option<Arc<CallGraph>> {
-    warm_snapshot(&CALL_GRAPH_CACHE, root)
+pub(crate) fn get_warm_only(root: &Path, deadline: Instant) -> Option<Arc<CallGraph>> {
+    warm_snapshot(&CALL_GRAPH_CACHE, root, deadline)
 }
 
-fn warm_snapshot(store: &Mutex<GlobalCallGraphCache>, root: &Path) -> Option<Arc<CallGraph>> {
+fn warm_snapshot(
+    store: &Mutex<GlobalCallGraphCache>,
+    root: &Path,
+    deadline: Instant,
+) -> Option<Arc<CallGraph>> {
     let root_key = norm_cache_path(root);
     let graph = {
         let cache = lock_recover(store);
@@ -238,7 +243,7 @@ fn warm_snapshot(store: &Mutex<GlobalCallGraphCache>, root: &Path) -> Option<Arc
         }
         Arc::clone(&entry.graph)
     };
-    if !build::matches_workspace(root, &graph) {
+    if !build::matches_workspace(root, &graph, deadline) {
         return None;
     }
     let cache = lock_recover(store);
@@ -252,12 +257,13 @@ fn warm_snapshot(store: &Mutex<GlobalCallGraphCache>, root: &Path) -> Option<Arc
 pub(crate) fn summarize_warm_file_callers(
     graph: &CallGraph,
     rel_path: &str,
+    deadline: Instant,
 ) -> Option<WarmCallerSummary> {
-    let target_rel = normalize_path_filter(rel_path);
+    // The planner already produced the exact relative path. Whitespace is significant.
     let target_file_id = graph
         .files
         .iter()
-        .position(|f| f.path == target_rel)
+        .position(|f| f.path == rel_path)
         .and_then(|idx| u32::try_from(idx).ok())?;
 
     let mut caller_ids: BTreeSet<u32> = BTreeSet::new();
@@ -274,6 +280,9 @@ pub(crate) fn summarize_warm_file_callers(
     }
 
     while let Some((node_id, depth)) = queue.pop_front() {
+        if Instant::now() >= deadline {
+            return None;
+        }
         if depth >= DEFAULT_IMPACT_DEPTH {
             continue;
         }
@@ -530,7 +539,14 @@ mod tests {
         std::fs::write(&file_b, "pub fn caller() -> u32 { leaf() }\n")?;
 
         let _ = load_graph(&store, root, 5_000)?;
-        assert!(warm_snapshot(&store, root).is_some());
+        assert!(
+            warm_snapshot(
+                &store,
+                root,
+                Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .is_some()
+        );
         let before_total = lock_recover(&store).total_bytes;
         assert!(before_total > 0);
 
@@ -546,7 +562,12 @@ mod tests {
         );
         assert!(after_total < before_total);
         assert!(
-            warm_snapshot(&store, root).is_none(),
+            warm_snapshot(
+                &store,
+                root,
+                Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .is_none(),
             "dirty graph must not be served via get_warm_only"
         );
         Ok(())

@@ -9,6 +9,7 @@ use std::fs;
 async fn apply_edits_enriches_api_impact_with_tests_only_when_clean_and_invalidates_after_write()
 -> Result<(), Box<dyn std::error::Error>> {
     clear_workspace_caches();
+    planned_paths_preserve_leading_spaces().await?;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::create_dir_all(root.join("src"))?;
@@ -154,5 +155,33 @@ async fn apply_edits_enriches_api_impact_with_tests_only_when_clean_and_invalida
         "{}",
         after_res.text
     );
+    Ok(())
+}
+
+async fn planned_paths_preserve_leading_spaces() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join(" api.rs"), "pub fn spaced() {}\n")?;
+    fs::write(root.join("api.rs"), "pub fn plain() {}\n")?;
+    fs::write(root.join("right.rs"), "fn correct() { spaced(); }\n")?;
+    fs::write(root.join("wrong.rs"), "fn incorrect() { plain(); }\n")?;
+    let query = serde_json::from_value(json!({
+        "queries": [{"type": "impact", "pattern": "spaced"}]
+    }))?;
+    let warm = run_batch_search(&query, root).await;
+    assert!(!warm.is_error, "{}", warm.text);
+    let edit = serde_json::from_value(json!({
+        "dryRun": true,
+        "edits": [{"path": "./ api.rs", "hunks": [{
+            "target":"pub fn spaced() {}", "replacement":"pub fn spaced(arg: u32) {}"
+        }]}]
+    }))?;
+    let result = run_apply_edits(&edit, root).await;
+    assert!(
+        !result.is_error && result.text.contains("right.rs"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("wrong.rs"), "{}", result.text);
     Ok(())
 }
