@@ -10,12 +10,14 @@ use crate::utils::fs_utils::{relative_path, to_posix_path};
 mod comments;
 mod enclosing;
 mod imports;
+pub(crate) mod ranked;
 mod related;
 mod symbol;
 
 pub(crate) use comments::strip_comments_preserving_strings;
 pub(super) use enclosing::build_enclosing_section;
 pub(crate) use enclosing::{EnclosingSectionOpts, SymbolModeOpts};
+pub(crate) use ranked::run_bm25_query;
 pub(crate) use related::{run_related_queries_fused, run_related_query};
 pub(crate) use symbol::{SymbolSectionOpts, build_symbol_section};
 

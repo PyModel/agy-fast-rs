@@ -147,6 +147,7 @@ pub(super) fn parse_search_query_type(raw: &str) -> Option<&'static str> {
         "git" => Some("git"),
         "symbol" => Some("symbol"),
         "related" => Some("related"),
+        "bm25" => Some("bm25"),
         _ => None,
     }
 }
@@ -165,6 +166,7 @@ pub(super) fn is_batch_search_value_long_flag(flag: &str) -> bool {
             | "--regex"
             | "--symbol"
             | "--related"
+            | "--bm25"
             | "--glob"
             | "--fuzzy"
             | "--git"
@@ -296,7 +298,7 @@ pub(super) fn get_misused_flag_hint(tool: CliCanonicalTool, flag: &str) -> &'sta
     let lower = base.to_ascii_lowercase();
     match (tool, lower.as_str()) {
         (CliCanonicalTool::BatchSearch, "--queries") => {
-            " Pass queries via --text/--regex/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin)."
+            " Pass queries via --text/--regex/--bm25/--glob/--fuzzy/--git flags (or --symbol/--related) or UTF-8 JSON (--from-file / --json / --stdin)."
         }
         (CliCanonicalTool::BatchSearch, "--rg") => {
             " Use --regex <pattern> (or -r) for regex search, or --text <pattern> for literal search."
@@ -340,7 +342,7 @@ pub(super) fn get_misused_flag_hint(tool: CliCanonicalTool, flag: &str) -> &'sta
 pub(super) const fn valid_flags_hint(tool: CliCanonicalTool) -> &'static str {
     match tool {
         CliCanonicalTool::BatchSearch => {
-            "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --dedup --group-noisy --max-chars --json --json-b64 --file --from-file --stdin"
+            "--cwd --text -t --regex -r --symbol -s --related --bm25 --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --dedup --group-noisy --max-chars --json --json-b64 --file --from-file --stdin"
         }
         CliCanonicalTool::QuickOutline => {
             "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin"

@@ -78,6 +78,65 @@ pub(crate) async fn run_content_search_in_process(
         .ok_or_else(|| String::from("content query missing result"))
 }
 
+/// Synchronously lists files below `search_root` matching `filter`, honoring explicit-glob
+/// ignore overrides and running filtered discovery whenever a narrowing filter is active.
+pub(crate) fn walk_content_files_for_query_sync(
+    has_narrowing_filter: bool,
+    filter: &CompiledContentFilter,
+    search_root: &Path,
+    base_cwd: &Path,
+    include_hidden: bool,
+    walk_remaining_ms: u64,
+    budget: &QueryBudgetContext,
+) -> SharedWalkResult {
+    let has_positive_glob = filter.positive_glob.is_some();
+    let ignore_dirs = filter
+        .positive_glob
+        .as_deref()
+        .and_then(ignored_dirs_unless_targeted);
+    let matches = |rel_posix: &str| filter.matches_rel(rel_posix, false);
+    if !has_positive_glob {
+        let mut walked = walk_content_files_sync(
+            search_root,
+            base_cwd,
+            include_hidden,
+            walk_remaining_ms,
+            budget,
+        );
+        if !(walked.truncated && has_narrowing_filter) {
+            if !walked.files.iter().all(|rel| matches(rel)) {
+                walked.files = walked
+                    .files
+                    .iter()
+                    .filter(|rel| matches(rel))
+                    .cloned()
+                    .collect();
+            }
+            return walked;
+        }
+    }
+    let walked = walk_files_sync(
+        search_root,
+        &WalkOptions {
+            max_files: 8000,
+            include_hidden,
+            ignore_dirs: ignore_dirs.as_ref(),
+            file_filter: Some(&matches),
+            file_filter_overrides_ignore: has_positive_glob,
+            require_git_for_gitignore: true,
+            timeout_ms: Some(walk_remaining_ms),
+            max_dirs: Some(budget.walk_max_dirs),
+            dir_cache: budget.dir_cache.as_deref(),
+            respect_gitignore: true,
+            ignore_cache: budget.ignore_cache.as_deref(),
+            ignore_boundary_root: Some(base_cwd),
+            ..WalkOptions::default()
+        },
+    );
+    walked.record_reuse();
+    walked.into()
+}
+
 /// Lists the files below `search_root` that satisfy the path filters of `query`.
 async fn walk_for_query(
     query: &SearchQuery,
@@ -88,11 +147,6 @@ async fn walk_for_query(
     budget: &QueryBudgetContext,
 ) -> Result<SharedWalkResult, String> {
     let include_hidden = should_include_hidden(search_root, base_cwd, &[query.glob.as_deref()]);
-    let has_positive_glob = filter.positive_glob.is_some();
-    let ignore_dirs = filter
-        .positive_glob
-        .as_deref()
-        .and_then(ignored_dirs_unless_targeted);
     let has_narrowing_filter = query.file_type.is_some() || query.glob.is_some();
     let root_owned = search_root.to_path_buf();
     let cwd_owned = base_cwd.to_path_buf();
@@ -101,47 +155,15 @@ async fn walk_for_query(
 
     tokio::task::spawn_blocking(move || {
         crate::utils::telemetry::with_sync_call_stats(call_stats, || {
-            let filter = |rel_posix: &str| filter.matches_rel(rel_posix, false);
-            if !has_positive_glob {
-                let mut walked = walk_content_files_sync(
-                    &root_owned,
-                    &cwd_owned,
-                    include_hidden,
-                    walk_remaining_ms,
-                    &budget_owned,
-                );
-                if !(walked.truncated && has_narrowing_filter) {
-                    if !walked.files.iter().all(|rel| filter(rel)) {
-                        walked.files = walked
-                            .files
-                            .iter()
-                            .filter(|rel| filter(rel))
-                            .cloned()
-                            .collect();
-                    }
-                    return walked;
-                }
-            }
-            let walked = walk_files_sync(
+            walk_content_files_for_query_sync(
+                has_narrowing_filter,
+                &filter,
                 &root_owned,
-                &WalkOptions {
-                    max_files: 8000,
-                    include_hidden,
-                    ignore_dirs: ignore_dirs.as_ref(),
-                    file_filter: Some(&filter),
-                    file_filter_overrides_ignore: has_positive_glob,
-                    require_git_for_gitignore: true,
-                    timeout_ms: Some(walk_remaining_ms),
-                    max_dirs: Some(budget_owned.walk_max_dirs),
-                    dir_cache: budget_owned.dir_cache.as_deref(),
-                    respect_gitignore: true,
-                    ignore_cache: budget_owned.ignore_cache.as_deref(),
-                    ignore_boundary_root: Some(&cwd_owned),
-                    ..WalkOptions::default()
-                },
-            );
-            walked.record_reuse();
-            walked.into()
+                &cwd_owned,
+                include_hidden,
+                walk_remaining_ms,
+                &budget_owned,
+            )
         })
     })
     .await

@@ -210,6 +210,24 @@ pub(super) fn parse_tool_flags(
                     );
                     true
                 }
+                "--bm25" => {
+                    if let Some(prev_type) = pending_type {
+                        return Err(format!(
+                            "Cannot combine '--type {prev_type}' with '{arg}'. Use '{arg} \"<pattern>\"' directly or '--type {prev_type} --pattern \"<pattern>\"'."
+                        ));
+                    }
+                    let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "bm25")?;
+                    push_scoped_query(
+                        &mut opts,
+                        "bm25",
+                        pat,
+                        true,
+                        &mut pending_mods,
+                        &mut pending_type,
+                        &mut pending_path_flag,
+                    );
+                    true
+                }
                 "--glob" | "-g" => {
                     if let Some(prev_type) = pending_type {
                         return Err(format!(
@@ -269,7 +287,7 @@ pub(super) fn parse_tool_flags(
                     let Some(qt) = parse_search_query_type(&raw_type) else {
                         let norm = js_trim(&raw_type).to_ascii_lowercase();
                         return Err(format!(
-                            "Invalid --type: {norm} (expected text, regex, symbol, related, glob, fuzzy, or git)"
+                            "Invalid --type: {norm} (expected text, regex, symbol, related, bm25, glob, fuzzy, or git)"
                         ));
                     };
                     pending_type = Some(qt);

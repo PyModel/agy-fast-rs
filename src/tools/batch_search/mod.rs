@@ -41,7 +41,7 @@ use self::git::run_git_query;
 use self::glob_fuzzy::{has_glob_fallback_candidate, run_fuzzy_query, run_glob_query};
 use self::smart::{
     CustomFitFn, SymbolModeOpts, build_enclosing_section, build_symbol_regex_pattern,
-    build_symbol_section, run_related_queries_fused, run_related_query,
+    build_symbol_section, run_bm25_query, run_related_queries_fused, run_related_query,
 };
 
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS: u64 = 60_000;
@@ -58,6 +58,7 @@ pub enum SearchQueryType {
     Git,
     Symbol,
     Related,
+    Bm25,
 }
 
 impl SearchQueryType {
@@ -70,6 +71,7 @@ impl SearchQueryType {
             "git" => Some(Self::Git),
             "symbol" => Some(Self::Symbol),
             "related" => Some(Self::Related),
+            "bm25" => Some(Self::Bm25),
             _ => None,
         }
     }
@@ -481,7 +483,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         .filter(|q| {
             matches!(
                 q.get("type").and_then(Value::as_str),
-                Some("glob" | "fuzzy" | "text" | "regex" | "symbol" | "related")
+                Some("glob" | "fuzzy" | "text" | "regex" | "symbol" | "related" | "bm25")
             )
         })
         .count();

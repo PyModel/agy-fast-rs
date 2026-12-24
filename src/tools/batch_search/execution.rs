@@ -6,8 +6,9 @@ use super::{
     PathListing, QueryBudgetContext, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
     build_enclosing_section, build_symbol_regex_pattern, build_symbol_section, clamp_usize_opt,
     format_did_you_mean_suffix_sync, format_matched_file_header, js_trim, non_null,
-    non_null_non_empty_str, resolve_path, run_content_search_in_process, run_fuzzy_query,
-    run_git_query, run_glob_query, run_related_query, runtime_err, schema_err, value_as_js_string,
+    non_null_non_empty_str, resolve_path, run_bm25_query, run_content_search_in_process,
+    run_fuzzy_query, run_git_query, run_glob_query, run_related_query, runtime_err, schema_err,
+    value_as_js_string,
 };
 
 fn parse_optional_string(
@@ -156,15 +157,24 @@ pub(super) fn parse_raw_query(
             "Symbol 'pattern' must be a non-empty identifier",
         ));
     }
+    if query_type == SearchQueryType::Bm25 && js_trim(&pattern).is_empty() {
+        return Err(schema_err(
+            &header,
+            "BM25 'pattern' must be a non-empty search query",
+        ));
+    }
 
     if dedup == Some(true) || group_noisy == Some(true) {
         if !matches!(
             query_type,
-            SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
+            SearchQueryType::Text
+                | SearchQueryType::Regex
+                | SearchQueryType::Symbol
+                | SearchQueryType::Bm25
         ) {
             return Err(schema_err(
                 &header,
-                "dedup and groupNoisy are only supported for content queries (not glob, fuzzy, git, or related)",
+                "dedup and groupNoisy are only supported for content/bm25 queries (not glob, fuzzy, git, or related)",
             ));
         }
         if output_mode != OutputMode::Content {
@@ -173,11 +183,13 @@ pub(super) fn parse_raw_query(
                 "dedup and groupNoisy are only supported when outputMode is 'content'",
             ));
         }
-        if dedup == Some(true) && (enclosing == Some(true) || query_type == SearchQueryType::Symbol)
+        if dedup == Some(true)
+            && ((enclosing == Some(true) && query_type != SearchQueryType::Bm25)
+                || query_type == SearchQueryType::Symbol)
         {
             return Err(schema_err(
                 &header,
-                "dedup is only supported for text/regex content queries (not symbol or enclosing mode)",
+                "dedup is only supported for text/regex/bm25 content queries (not symbol or non-bm25 enclosing mode)",
             ));
         }
     }
@@ -511,6 +523,21 @@ pub(super) async fn execute_parsed_query(
                 Ok(related) => {
                     ExecutedQuerySection::with_custom_fit(related.text, related.custom_fit)
                 }
+                Err(msg) => runtime_err(&header, &msg),
+            }
+        }
+        SearchQueryType::Bm25 => {
+            match run_bm25_query(
+                header.clone(),
+                &query,
+                &search_root,
+                base_cwd,
+                target_stat.is_file(),
+                budget,
+            )
+            .await
+            {
+                Ok(ranked) => ExecutedQuerySection::with_custom_fit(ranked.text, ranked.custom_fit),
                 Err(msg) => runtime_err(&header, &msg),
             }
         }
