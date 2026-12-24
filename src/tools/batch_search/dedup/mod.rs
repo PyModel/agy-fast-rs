@@ -8,7 +8,6 @@ use std::fmt::Write as _;
 
 use super::content::{FileMatches, SearchLine};
 
-#[cfg(test)]
 pub(crate) use classify::is_test_path;
 pub(crate) use classify::{has_generated_header, is_generated_path, is_low_entropy, is_noisy_path};
 pub use classify::{jaccard_similarity, tokenize_code_snippet};

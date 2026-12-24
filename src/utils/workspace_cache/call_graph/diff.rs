@@ -1,0 +1,408 @@
+//! Pure unified-diff hunk parser and `@changed` / `@staged` blast-radius aggregation.
+//!
+//! Operates purely on diff stdout collected asynchronously via hardened `exec_binary_async`,
+//! intersecting ONLY post-edit (`+new`) hunk coordinates against post-edit graph symbols so
+//! upstream insertions or deletions never misattribute shifted lines to untouched functions.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use super::impact::{
+    ContractKind, ImpactContract, ImpactNode, ImpactOptions, ImpactTarget, LinkedTest,
+    LinkedTestSymbol, analyze_impact_id, push_node_section, sort_nodes,
+};
+use super::schema::{CallGraph, is_public_symbol, normalize_path_filter, path_matches_filter};
+
+/// One changed file and its post-edit (`+new`) hunk intervals from `git diff --unified=0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangedFile {
+    pub(crate) path: String,
+    pub(crate) ranges: Vec<ChangedLineRange>,
+}
+
+/// One post-edit changed interval in a file.
+///
+/// When `deletion_anchor` is `true`, lines were removed strictly in the gap between
+/// `start_line` and `start_line + 1` in the post-edit file (`+start_line,0`), so the hunk
+/// intersects a surviving symbol only when `sym.start_line <= start_line && start_line < sym.end_line`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChangedLineRange {
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) deletion_anchor: bool,
+}
+
+impl ChangedLineRange {
+    #[must_use]
+    pub(crate) const fn intersects_symbol(&self, sym_start: u32, sym_end: u32) -> bool {
+        if self.deletion_anchor {
+            self.start_line > 0 && sym_start <= self.start_line && self.start_line < sym_end
+        } else {
+            sym_start <= self.end_line && sym_end >= self.start_line
+        }
+    }
+}
+
+/// Aggregated blast radius across all indexed symbols intersecting a git diff.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangedImpactReport {
+    pub(crate) staged: bool,
+    pub(crate) diff_truncated: bool,
+    pub(crate) files: Vec<ChangedFile>,
+    pub(crate) symbols: Vec<ImpactTarget>,
+    pub(crate) callers: Vec<ImpactNode>,
+    pub(crate) contracts: Vec<ImpactContract>,
+    pub(crate) linked_tests: Vec<LinkedTest>,
+}
+
+/// Parse a multi-file `git diff --unified=0 --no-renames` output into post-edit changed files.
+#[must_use]
+pub(crate) fn parse_unified_diff(diff: &str) -> Vec<ChangedFile> {
+    let mut by_path: BTreeMap<String, Vec<ChangedLineRange>> = BTreeMap::new();
+    let mut pending_old_path: Option<String> = None;
+    let mut active_path: Option<String> = None;
+    let mut active_deleted = false;
+
+    for raw_line in diff.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with("diff --git ") {
+            pending_old_path = None;
+            active_path = None;
+            active_deleted = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            pending_old_path = parse_diff_header_path(rest, "a/");
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if rest.trim() == "/dev/null" {
+                active_deleted = true;
+                active_path.clone_from(&pending_old_path);
+                if let Some(ref p) = active_path {
+                    by_path.entry(p.clone()).or_default();
+                }
+            } else {
+                active_deleted = false;
+                active_path = parse_diff_header_path(rest, "b/");
+                if let Some(ref p) = active_path {
+                    by_path.entry(p.clone()).or_default();
+                }
+            }
+            continue;
+        }
+        if active_deleted {
+            continue;
+        }
+        if line.starts_with("@@ ")
+            && let Some(ref path) = active_path
+            && let Some(range) = parse_hunk_new_range(line)
+        {
+            by_path.entry(path.clone()).or_default().push(range);
+        }
+    }
+
+    by_path
+        .into_iter()
+        .map(|(path, ranges)| ChangedFile { path, ranges })
+        .collect()
+}
+
+fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    // Strip optional trailing tab metadata emitted by some git formats.
+    let token = raw.split('\t').next().unwrap_or(raw).trim();
+    if token.is_empty() || token == "/dev/null" {
+        return None;
+    }
+    let unquoted = token
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(token);
+    let stripped = unquoted.strip_prefix(prefix).unwrap_or(unquoted);
+    let norm = normalize_path_filter(stripped);
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn parse_hunk_new_range(line: &str) -> Option<ChangedLineRange> {
+    let header = line
+        .strip_prefix("@@ ")
+        .and_then(|rest| rest.split_once(" @@").map(|(range, _)| range))?;
+    let mut sides = header.split_whitespace();
+    let _old = sides.next()?;
+    let new_side = sides.next()?;
+    let value = new_side.strip_prefix('+')?;
+    let (start, length) = match value.split_once(',') {
+        Some((s, l)) => (s.parse::<u32>().ok()?, l.parse::<u32>().ok()?),
+        None => (value.parse::<u32>().ok()?, 1),
+    };
+    if length == 0 {
+        Some(ChangedLineRange {
+            start_line: start,
+            end_line: start,
+            deletion_anchor: true,
+        })
+    } else {
+        Some(ChangedLineRange {
+            start_line: start,
+            end_line: start.saturating_add(length - 1),
+            deletion_anchor: false,
+        })
+    }
+}
+
+/// Analyze pre-fetched git diff text against `graph`, optionally scoped to `path_scope`.
+///
+/// # Errors
+/// Returns an error if `options.depth == 0` or inner impact analysis fails.
+pub(crate) fn analyze_changed_diff(
+    graph: &CallGraph,
+    diff_text: &str,
+    staged: bool,
+    path_scope: Option<&str>,
+    diff_truncated: bool,
+    options: &ImpactOptions,
+) -> Result<ChangedImpactReport, String> {
+    if options.depth == 0 {
+        return Err("impact depth must be at least 1".to_owned());
+    }
+    let scope_norm = path_scope
+        .map(normalize_path_filter)
+        .filter(|s| !s.is_empty());
+    let files: Vec<ChangedFile> = parse_unified_diff(diff_text)
+        .into_iter()
+        .filter(|file| {
+            scope_norm
+                .as_deref()
+                .is_none_or(|scope| path_matches_filter(&file.path, scope))
+        })
+        .collect();
+
+    let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
+    for file in &files {
+        let Some(file_id) = graph
+            .files
+            .iter()
+            .position(|entry| entry.path == file.path)
+            .and_then(|idx| u32::try_from(idx).ok())
+        else {
+            continue;
+        };
+        for symbol in graph.symbols.iter().filter(|sym| {
+            sym.file_id == file_id
+                && file
+                    .ranges
+                    .iter()
+                    .any(|range| range.intersects_symbol(sym.start_line, sym.end_line))
+        }) {
+            if let Some(meta) = graph.symbol_meta(symbol.id) {
+                let public = is_public_symbol(&meta);
+                changed_symbols
+                    .entry(meta.id)
+                    .or_insert_with(|| ImpactTarget {
+                        id: meta.id,
+                        name: meta.name,
+                        kind: meta.kind,
+                        path: meta.path,
+                        line: meta.start_line,
+                        end_line: meta.end_line,
+                        public,
+                    });
+            }
+        }
+    }
+
+    let mut callers = BTreeMap::<u32, ImpactNode>::new();
+    let mut contracts = BTreeMap::<(ContractKind, String, u32, String), ImpactContract>::new();
+    let mut tests = BTreeMap::<String, BTreeMap<(u32, String, String), LinkedTestSymbol>>::new();
+
+    for target in changed_symbols.values() {
+        let report = analyze_impact_id(graph, target.id, options)?;
+        for node in report
+            .direct_callers
+            .iter()
+            .chain(report.transitive_callers.iter())
+        {
+            callers
+                .entry(node.id)
+                .and_modify(|existing| {
+                    existing.distance = existing.distance.min(node.distance);
+                    existing.score = existing.score.max(node.score);
+                })
+                .or_insert_with(|| node.clone());
+        }
+        for contract in report
+            .contracts
+            .into_iter()
+            .filter(|c| c.kind != ContractKind::Import)
+        {
+            contracts
+                .entry((
+                    contract.kind,
+                    contract.path.clone(),
+                    contract.line,
+                    contract.signature.clone(),
+                ))
+                .or_insert(contract);
+        }
+        for linked_test in report.linked_tests {
+            let symbols = tests.entry(linked_test.path).or_default();
+            for sym in linked_test.symbols {
+                symbols
+                    .entry((sym.line, sym.name.clone(), sym.kind.clone()))
+                    .and_modify(|existing| {
+                        existing.distance = existing.distance.min(sym.distance);
+                        existing.direct |= sym.direct;
+                    })
+                    .or_insert(sym);
+            }
+        }
+    }
+
+    let mut callers: Vec<ImpactNode> = callers.into_values().collect();
+    sort_nodes(&mut callers);
+    let linked_tests = tests
+        .into_iter()
+        .map(|(path, symbols)| LinkedTest {
+            path,
+            symbols: symbols.into_values().collect(),
+        })
+        .collect();
+
+    Ok(ChangedImpactReport {
+        staged,
+        diff_truncated,
+        files,
+        symbols: changed_symbols.into_values().collect(),
+        callers,
+        contracts: contracts.into_values().collect(),
+        linked_tests,
+    })
+}
+
+/// Render a git diff changed-symbols impact report as concise human-readable text.
+#[must_use]
+pub(crate) fn render_changed_human(report: &ChangedImpactReport, limit: usize) -> String {
+    let mut out = String::new();
+    let mode = if report.staged { "staged" } else { "unstaged" };
+    let _ = writeln!(out, "changed files ({}, {mode}):", report.files.len());
+    for file in report.files.iter().take(limit) {
+        let _ = write!(out, "  {}", file.path);
+        if !file.ranges.is_empty() {
+            let ranges = file
+                .ranges
+                .iter()
+                .take(8)
+                .map(|r| {
+                    if r.deletion_anchor {
+                        format!("del@{}", r.start_line)
+                    } else if r.start_line == r.end_line {
+                        format!("new:{}", r.start_line)
+                    } else {
+                        format!("new:{}-{}", r.start_line, r.end_line)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(out, " ({ranges})");
+        }
+        out.push('\n');
+    }
+    if report.diff_truncated {
+        let _ = writeln!(
+            out,
+            "  ... [git diff output truncated at 2 MiB — narrow 'path']"
+        );
+    }
+    let _ = writeln!(out, "touched symbols ({}):", report.symbols.len());
+    for target in report.symbols.iter().take(limit) {
+        let _ = writeln!(
+            out,
+            "  {} ({}) {}:{}-{}",
+            target.name, target.kind, target.path, target.line, target.end_line
+        );
+    }
+    push_node_section(&mut out, "impacted callers", &report.callers, limit);
+    let _ = writeln!(out, "contracts ({}):", report.contracts.len());
+    for contract in report.contracts.iter().take(limit) {
+        let _ = writeln!(
+            out,
+            "  {} {}:{} {}",
+            contract.kind.as_str(),
+            contract.path,
+            contract.line,
+            contract.signature
+        );
+    }
+    let _ = writeln!(out, "linked tests ({}):", report.linked_tests.len());
+    for test in report.linked_tests.iter().take(limit) {
+        let _ = writeln!(out, "  {}", test.path);
+        for sym in test.symbols.iter().take(limit) {
+            let _ = writeln!(out, "    {} L{}", sym.name, sym.line);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_diff_uses_only_new_coordinates_and_accurate_deletion_gaps() {
+        // 1. Insertion at top of file shifts lines down: untouched symbol at post-edit 30..35
+        //    must NOT intersect `+1,20`.
+        let ins_diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -0,0 +1,20 @@
++// header comment
+";
+        let files = parse_unified_diff(ins_diff);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/lib.rs");
+        assert!(files[0].ranges[0].intersects_symbol(1, 5));
+        assert!(!files[0].ranges[0].intersects_symbol(30, 35));
+
+        // 2. Pure deletion of lines 1..20 shifts untouched symbol from 30..35 up to 10..15.
+        //    Git emits `@@ -1,20 +0,0 @@`; post-edit 10..15 must NOT intersect!
+        let del_top = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,20 +0,0 @@
+-old
+";
+        let files = parse_unified_diff(del_top);
+        assert!(!files[0].ranges[0].intersects_symbol(10, 15));
+
+        // 3. Pure deletion inside a function body (post-edit 10..14, deleted after line 12 -> +12,0)
+        //    intersects 10..14, while pure deletion after `}` at line 14 (+14,0) does NOT!
+        let del_mid = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,1 +12,0 @@
+-removed_stmt();
+@@ -16,3 +14,0 @@
+-fn removed_next() {}
+";
+        let files = parse_unified_diff(del_mid);
+        assert_eq!(files[0].ranges.len(), 2);
+        assert!(files[0].ranges[0].intersects_symbol(10, 14));
+        assert!(!files[0].ranges[1].intersects_symbol(10, 14));
+
+        // 4. Deleted file (`+++ /dev/null`) records file with zero post-edit ranges.
+        let del_file = "\
+diff --git a/src/gone.rs b/src/gone.rs
+--- a/src/gone.rs
++++ /dev/null
+@@ -1,5 +0,0 @@
+-pub fn gone() {}
+";
+        let files = parse_unified_diff(del_file);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/gone.rs");
+        assert_eq!(files[0].ranges, Vec::new());
+    }
+}

@@ -1,0 +1,452 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use agy_fast::tools::apply_edits::run_apply_edits;
+use agy_fast::tools::batch_search::run_batch_search;
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+use agy_fast::utils::workspace_cache::clear_workspace_caches;
+use serde_json::{Map, Value, json};
+
+fn json_obj(val: Value) -> Result<Map<String, Value>, String> {
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err("expected JSON object".to_owned()),
+    }
+}
+
+fn isolated_cli_command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"));
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env_remove("GEMINI_HOME")
+        .env_remove("AGY_FAST_CACHE_DIR")
+        .env_remove("AGY_FAST_INDEX_DISK_CACHE");
+    cmd
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new("git").args(args).current_dir(dir).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_finds_direct_transitive_callers_callees_tests_and_ignores_comments()
+-> Result<(), Box<dyn std::error::Error>> {
+    clear_workspace_caches();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+
+    fs::write(
+        root.join("src/tax.rs"),
+        "pub struct TaxRate {\n    pub bps: u32,\n}\n\npub fn compute_tax(amount: u64, rate: &TaxRate) -> u64 {\n    round_cents(amount * u64::from(rate.bps))\n}\n\nfn round_cents(raw: u64) -> u64 {\n    raw / 10_000\n}\n",
+    )?;
+    fs::write(
+        root.join("src/checkout.rs"),
+        "use crate::tax::{TaxRate, compute_tax};\n\npub fn calc_total(amount: u64, rate: &TaxRate) -> u64 {\n    amount + compute_tax(amount, rate)\n}\n\npub fn place_order(amount: u64, rate: &TaxRate) -> u64 {\n    calc_total(amount, rate)\n}\n\npub fn comment_only() -> &'static str {\n    // compute_tax should not create a phantom edge in comments\n    \"compute_tax inside string literal\"\n}\n",
+    )?;
+    fs::write(
+        root.join("tests/tax_test.rs"),
+        "use crate::checkout::place_order;\nuse crate::tax::{TaxRate, compute_tax};\n\nfn test_compute_tax_direct() {\n    let r = TaxRate { bps: 500 };\n    let _ = compute_tax(100, &r);\n}\n\nfn test_place_order_indirect() {\n    let r = TaxRate { bps: 500 };\n    let _ = place_order(100, &r);\n}\n",
+    )?;
+
+    let args = json_obj(json!({
+        "queries": [
+            { "type": "impact", "pattern": "compute_tax" }
+        ]
+    }))?;
+    let res = run_batch_search(&args, root).await;
+    assert!(!res.is_error, "unexpected error: {}", res.text);
+    assert!(
+        res.text
+            .contains("impact: compute_tax (function) src/tax.rs:5-7 public"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("calc_total (function) src/checkout.rs:3 d=1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("place_order (function) src/checkout.rs:7 d=2"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("round_cents (function) src/tax.rs:9 d=1"),
+        "{}",
+        res.text
+    );
+    assert!(res.text.contains("tests/tax_test.rs"), "{}", res.text);
+    assert!(res.text.contains("test_compute_tax_direct"), "{}", res.text);
+    assert!(
+        res.text.contains("test_place_order_indirect"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("type_declaration src/tax.rs:1 TaxRate"),
+        "{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("comment_only"),
+        "comment/string mention must not create phantom caller:\n{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_supports_polyglot_ts_python_go_and_typo_suggestions()
+-> Result<(), Box<dyn std::error::Error>> {
+    clear_workspace_caches();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("web"))?;
+    fs::create_dir_all(root.join("py"))?;
+    fs::create_dir_all(root.join("go"))?;
+
+    fs::write(
+        root.join("web/auth.ts"),
+        "export function verifyJwtToken(raw: string): boolean {\n  return raw.length > 0;\n}\nexport function guardRequest(raw: string): boolean {\n  return verifyJwtToken(raw);\n}\n",
+    )?;
+    fs::write(
+        root.join("py/billing.py"),
+        "def charge_invoice(amount):\n    return amount * 100\n\ndef settle_account(amount):\n    return charge_invoice(amount)\n",
+    )?;
+    fs::write(
+        root.join("go/cache.go"),
+        "package cache\n\nfunc EvictStale() int {\n\treturn 1\n}\n\nfunc SweepAll() int {\n\treturn EvictStale()\n}\n",
+    )?;
+
+    let args = json_obj(json!({
+        "queries": [
+            { "type": "impact", "pattern": "web/auth.ts::verifyJwtToken" },
+            { "type": "impact", "pattern": "charge_invoice", "path": "py/billing.py" },
+            { "type": "impact", "pattern": "EvictStale" },
+            { "type": "impact", "pattern": "verifyJwtTokn" }
+        ]
+    }))?;
+    let res = run_batch_search(&args, root).await;
+    assert!(!res.is_error, "{}", res.text);
+    assert!(
+        res.text
+            .contains("guardRequest (function) web/auth.ts:4 d=1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text
+            .contains("settle_account (function) py/billing.py:4 d=1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("SweepAll (function) go/cache.go:7 d=1"),
+        "{}",
+        res.text
+    );
+    assert!(
+        res.text.contains("Did you mean: `verifyJwtToken`"),
+        "expected typo suggestion:\n{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_changed_and_staged_map_git_hunks_to_symbols_and_tests()
+-> Result<(), Box<dyn std::error::Error>> {
+    clear_workspace_caches();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\n\npub fn untouched() -> i32 {\n    42\n}\n",
+    )?;
+    fs::write(
+        root.join("tests/greet_test.rs"),
+        "fn test_greet_output() {\n    let _ = greet(\"world\");\n}\n",
+    )?;
+
+    run_git(root, &["init", "--quiet"])?;
+    run_git(root, &["add", "--", "src/lib.rs", "tests/greet_test.rs"])?;
+    run_git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "baseline",
+        ],
+    )?;
+
+    // Unstaged modification inside `greet`, plus top-of-file comment insertions shifting `untouched`
+    // down by 12 lines — `untouched` must NOT be falsely flagged via pre-edit `-old` coordinates.
+    let mut shifted = String::new();
+    for i in 0..12 {
+        let _ = writeln!(shifted, "// header line {i}");
+    }
+    shifted.push_str(
+        "pub fn greet(name: &str) -> String {\n    format!(\"hello {name}!\")\n}\n\npub fn untouched() -> i32 {\n    42\n}\n",
+    );
+    fs::write(root.join("src/lib.rs"), &shifted)?;
+
+    // Also scope with subdirectory `path: "src"` — sibling callers in `tests/` must still appear!
+    let unstaged_args = json_obj(json!({
+        "queries": [
+            { "type": "impact", "pattern": "@changed", "path": "src" }
+        ]
+    }))?;
+    let unstaged = run_batch_search(&unstaged_args, root).await;
+    assert!(!unstaged.is_error, "{}", unstaged.text);
+    assert!(
+        unstaged.text.contains("changed files (1, unstaged):"),
+        "{}",
+        unstaged.text
+    );
+    assert!(
+        unstaged.text.contains("greet (function) src/lib.rs:13-15"),
+        "{}",
+        unstaged.text
+    );
+    assert!(
+        !unstaged.text.contains("untouched (function)"),
+        "shifted untouched symbol must not be falsely flagged:\n{}",
+        unstaged.text
+    );
+    assert!(
+        unstaged.text.contains("tests/greet_test.rs"),
+        "subdirectory path scope must keep sibling callers in tests/:\n{}",
+        unstaged.text
+    );
+
+    // Stage the modification and query `@staged`.
+    run_git(root, &["add", "--", "src/lib.rs"])?;
+    let staged_args = json_obj(json!({
+        "queries": [
+            { "type": "impact", "pattern": "@staged" }
+        ]
+    }))?;
+    let staged = run_batch_search(&staged_args, root).await;
+    assert!(!staged.is_error, "{}", staged.text);
+    assert!(
+        staged.text.contains("changed files (1, staged):"),
+        "{}",
+        staged.text
+    );
+    assert!(
+        staged.text.contains("greet (function) src/lib.rs:13-15"),
+        "{}",
+        staged.text
+    );
+    assert!(
+        staged.text.contains("tests/greet_test.rs"),
+        "{}",
+        staged.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_respects_gitignore_and_preserves_cross_dir_callers_and_new_calls()
+-> Result<(), Box<dyn std::error::Error>> {
+    clear_workspace_caches();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+    fs::create_dir_all(root.join("ignored_build"))?;
+
+    run_git(root, &["init", "--quiet"])?;
+    fs::write(root.join(".gitignore"), "ignored_build/\n")?;
+    fs::write(
+        root.join("src/widget.rs"),
+        "pub struct Widget;\nimpl Widget {\n    pub fn new() -> Self { Self }\n}\n",
+    )?;
+    fs::write(
+        root.join("tests/widget_test.rs"),
+        "fn test_make_widget() {\n    let _ = Widget::new();\n}\n",
+    )?;
+    fs::write(
+        root.join("ignored_build/generated.rs"),
+        "pub fn phantom_ignored_caller() {\n    let _ = Widget::new();\n}\n",
+    )?;
+
+    let args = json_obj(json!({
+        "queries": [
+            { "type": "impact", "pattern": "new", "path": "src" }
+        ]
+    }))?;
+    let res = run_batch_search(&args, root).await;
+    assert!(!res.is_error, "{}", res.text);
+    assert!(
+        res.text.contains("test_make_widget"),
+        "Widget::new caller in tests/ must be found even with path='src':\n{}",
+        res.text
+    );
+    assert!(
+        !res.text.contains("phantom_ignored_caller"),
+        "gitignored file must be excluded from call graph:\n{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_edits_enriches_api_impact_with_tests_only_when_clean_and_invalidates_after_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    clear_workspace_caches();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+
+    fs::write(
+        root.join("src/api.rs"),
+        "pub fn validate_key(k: &str) -> bool {\n    !k.is_empty()\n}\n",
+    )?;
+    fs::write(
+        root.join("src/handler.rs"),
+        "use crate::api::validate_key;\n\npub fn handle_req(k: &str) -> bool {\n    validate_key(k)\n}\n",
+    )?;
+    fs::write(
+        root.join("tests/handler_test.rs"),
+        "fn test_handle_req_flow() {\n    let _ = handle_req(\"abc\");\n}\n",
+    )?;
+
+    // Cold graph: dry-run signature change keeps generic fallback and does NOT warm the graph.
+    let edit_cold = json_obj(json!({
+        "dryRun": true,
+        "edits": [{
+            "path": "src/api.rs",
+            "hunks": [{
+                "target": "pub fn validate_key(k: &str) -> bool {",
+                "replacement": "pub fn validate_key(k: &str, strict: bool) -> bool {"
+            }]
+        }]
+    }))?;
+    let cold_res = run_apply_edits(&edit_cold, root).await;
+    assert!(!cold_res.is_error, "{}", cold_res.text);
+    assert!(
+        cold_res.text.contains("[api-impact] check callers"),
+        "cold cache must keep generic hint:\n{}",
+        cold_res.text
+    );
+
+    // Warm the graph via `impact`.
+    let warm_args = json_obj(json!({
+        "queries": [{ "type": "impact", "pattern": "validate_key" }]
+    }))?;
+    let warm_res = run_batch_search(&warm_args, root).await;
+    assert!(!warm_res.is_error, "{}", warm_res.text);
+
+    // Now a real write altering the public signature surfaces concrete caller + transitive test count.
+    let edit_warm = json_obj(json!({
+        "edits": [{
+            "path": "src/api.rs",
+            "hunks": [{
+                "target": "pub fn validate_key(k: &str) -> bool {\n    !k.is_empty()\n}",
+                "replacement": "pub fn validate_key_v2(k: &str) -> bool {\n    !k.is_empty()\n}"
+            }]
+        }]
+    }))?;
+    let warm_edit_res = run_apply_edits(&edit_warm, root).await;
+    assert!(!warm_edit_res.is_error, "{}", warm_edit_res.text);
+    assert!(
+        warm_edit_res
+            .text
+            .contains("[api-impact] 1 caller(s), 1 linked test(s): src/handler.rs (run impact)"),
+        "warm graph must enrich api-impact hint with transitive linked tests:\n{}",
+        warm_edit_res.text
+    );
+
+    // A second immediate edit before graph refresh must NOT serve stale pre-edit callers.
+    let edit_stale = json_obj(json!({
+        "dryRun": true,
+        "edits": [{
+            "path": "src/api.rs",
+            "hunks": [{
+                "target": "pub fn validate_key_v2(k: &str) -> bool {",
+                "replacement": "pub fn validate_key_v3(k: &str) -> bool {"
+            }]
+        }]
+    }))?;
+    let stale_res = run_apply_edits(&edit_stale, root).await;
+    assert!(!stale_res.is_error, "{}", stale_res.text);
+    assert!(
+        stale_res.text.contains("[api-impact] check callers"),
+        "dirty graph must fall back to generic hint rather than serving stale callers:\n{}",
+        stale_res.text
+    );
+
+    // Subsequent impact query sees the renamed symbol after invalidation.
+    let after_args = json_obj(json!({
+        "queries": [{ "type": "impact", "pattern": "validate_key_v2" }]
+    }))?;
+    let after_res = run_batch_search(&after_args, root).await;
+    assert!(!after_res.is_error, "{}", after_res.text);
+    assert!(
+        after_res
+            .text
+            .contains("impact: validate_key_v2 (function) src/api.rs:1-3 public"),
+        "{}",
+        after_res.text
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_impact_flag_runs_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("src/core.rs"),
+        "pub fn format_badge(n: u32) -> String {\n    n.to_string()\n}\n\npub fn render_card(n: u32) -> String {\n    format_badge(n)\n}\n",
+    )?;
+
+    let out = isolated_cli_command(home.path())
+        .args([
+            "--cli",
+            "search",
+            "--cwd",
+            &root.display().to_string(),
+            "--impact",
+            "format_badge",
+        ])
+        .output_busy_retry()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}\nstdout: {stdout}");
+    assert!(stdout.contains("impact: format_badge"), "{stdout}");
+    assert!(
+        stdout.contains("render_card (function) src/core.rs:5 d=1"),
+        "{stdout}"
+    );
+    Ok(())
+}

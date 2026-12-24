@@ -14,6 +14,7 @@ use crate::utils::fs_utils::{
     resolve_path,
 };
 
+pub(crate) mod call_graph;
 #[cfg(unix)]
 mod catalog;
 pub(crate) mod content_index;
@@ -284,13 +285,14 @@ fn remove_path_keys<V>(cache: &mut IndexMap<String, V>, written_paths: &[PathBuf
     }
 }
 
-/// Drops outlines, read-session delta entries, and BM25 entries for files this process just wrote.
-/// Listings and the content index notice every change by themselves.
+/// Drops outlines, read-session delta entries, BM25 entries, and call-graph entries for
+/// files this process just wrote. Listings and the content index notice every change by themselves.
 pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf]) {
     remove_path_keys(&mut lock_recover(&OUTLINE_CACHE), written_paths);
     remove_path_keys(&mut lock_recover(&SKELETON_CACHE), written_paths);
     crate::utils::read_session::invalidate_paths(written_paths);
     crate::utils::bm25::invalidate_paths(written_paths);
+    call_graph::invalidate_paths(written_paths);
 }
 
 pub fn clear_workspace_caches() {
@@ -298,6 +300,7 @@ pub fn clear_workspace_caches() {
     lock_recover(&SKELETON_CACHE).clear();
     crate::utils::read_session::clear();
     crate::utils::bm25::clear_cache();
+    call_graph::clear();
     clear_listings();
     content_index::clear();
 }

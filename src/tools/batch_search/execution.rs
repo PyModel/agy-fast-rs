@@ -7,8 +7,8 @@ use super::{
     build_enclosing_section, build_symbol_regex_pattern, build_symbol_section, clamp_usize_opt,
     format_did_you_mean_suffix_sync, format_matched_file_header, js_trim, non_null,
     non_null_non_empty_str, resolve_path, run_bm25_query, run_content_search_in_process,
-    run_fuzzy_query, run_git_query, run_glob_query, run_related_query, runtime_err, schema_err,
-    value_as_js_string,
+    run_fuzzy_query, run_git_query, run_glob_query, run_impact_query, run_related_query,
+    runtime_err, schema_err, value_as_js_string,
 };
 
 fn parse_optional_string(
@@ -163,6 +163,12 @@ pub(super) fn parse_raw_query(
             "BM25 'pattern' must be a non-empty search query",
         ));
     }
+    if query_type == SearchQueryType::Impact && js_trim(&pattern).is_empty() {
+        return Err(schema_err(
+            &header,
+            "Impact 'pattern' must be a symbol name, '<file>::<symbol>', '@changed', or '@staged'",
+        ));
+    }
 
     if dedup == Some(true) || group_noisy == Some(true) {
         if !matches!(
@@ -174,7 +180,7 @@ pub(super) fn parse_raw_query(
         ) {
             return Err(schema_err(
                 &header,
-                "dedup and groupNoisy are only supported for content/bm25 queries (not glob, fuzzy, git, or related)",
+                "dedup and groupNoisy are only supported for content/bm25 queries (not glob, fuzzy, git, related, or impact)",
             ));
         }
         if output_mode != OutputMode::Content {
@@ -529,6 +535,21 @@ pub(super) async fn execute_parsed_query(
             .await
             {
                 Ok(ranked) => ExecutedQuerySection::with_custom_fit(ranked.text, ranked.custom_fit),
+                Err(msg) => runtime_err(&header, &msg),
+            }
+        }
+        SearchQueryType::Impact => {
+            match run_impact_query(
+                header.clone(),
+                &query,
+                &search_root,
+                base_cwd,
+                target_stat.is_file(),
+                budget,
+            )
+            .await
+            {
+                Ok(impact) => ExecutedQuerySection::with_custom_fit(impact.text, impact.custom_fit),
                 Err(msg) => runtime_err(&header, &msg),
             }
         }

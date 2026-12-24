@@ -1,6 +1,33 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::utils::workspace_cache::call_graph::{WarmCallerSummary, summarize_warm_file_callers};
+
 use super::{TruncateMode, fit_sections_to_byte_budget, truncate_with_byte_notice};
 
-pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<String> {
+/// Snapshot caller hints from an already-warm call graph before `apply_edits` mutates files.
+/// Never triggers a cold graph build.
+pub(super) fn collect_warm_api_impact(
+    plans: &[super::PlannedWrite],
+    base_cwd: &Path,
+) -> HashMap<String, WarmCallerSummary> {
+    let mut hints = HashMap::new();
+    for p in plans {
+        if !p.api_impact || p.is_no_op || hints.contains_key(&p.rel_path) {
+            continue;
+        }
+        if let Some(summary) = summarize_warm_file_callers(base_cwd, &p.rel_path) {
+            hints.insert(p.rel_path.clone(), summary);
+        }
+    }
+    hints
+}
+
+pub(super) fn summarize(
+    plans: &[super::PlannedWrite],
+    numbered: bool,
+    warm_callers: &HashMap<String, WarmCallerSummary>,
+) -> Vec<String> {
     plans
         .iter()
         .enumerate()
@@ -27,10 +54,28 @@ pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<St
                 let plural = if p.hunk_count == 1 { "" } else { "es" };
                 format!("updated ({} match{plural}{shifted_note})", p.hunk_count)
             };
-            let hint = if p.api_impact {
-                " [api-impact] check callers"
+            let hint = if !p.api_impact {
+                String::new()
+            } else if let Some(summary) = warm_callers.get(&p.rel_path) {
+                let test_part = if summary.linked_test_count > 0 {
+                    format!(", {} linked test(s)", summary.linked_test_count)
+                } else {
+                    String::new()
+                };
+                if summary.sample_files.is_empty() {
+                    format!(
+                        " [api-impact] {} caller(s){test_part} (run impact)",
+                        summary.caller_count
+                    )
+                } else {
+                    format!(
+                        " [api-impact] {} caller(s){test_part}: {} (run impact)",
+                        summary.caller_count,
+                        summary.sample_files.join(", ")
+                    )
+                }
             } else {
-                ""
+                " [api-impact] check callers".to_owned()
             };
             format!(
                 "- {id}{}: {action}, lines {:+}{hint}",
