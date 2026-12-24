@@ -27,6 +27,7 @@ use super::RenderedSmartSection;
 const DEFAULT_BM25_MAX_RESULTS: usize = 10;
 const MAX_BM25_RESULTS: usize = 200;
 const MAX_BM25_QUERY_CORPUS_BYTES: usize = 16 * 1024 * 1024;
+const BUDGET_MESSAGE: &str = "(no matches before scan budget reached — narrow 'path' or 'glob')";
 const MAX_PREVIEW_CHARS: usize = 180;
 const MAX_SNIPPET_LINE_CHARS: usize = 160;
 const NOISY_GROUP_DIVIDER_PREFIX: &str = "--- tests / mocks / generated:";
@@ -54,9 +55,23 @@ struct Bm25ExecCtx<'a> {
 #[derive(Default)]
 struct CorpusCollection {
     chunk_groups: Vec<Arc<[CachedBm25Chunk]>>,
+    live_corpus_bytes: usize,
     budget_exceeded: bool,
     permission_denied: bool,
     skipped_candidates: usize,
+}
+
+impl CorpusCollection {
+    fn admit(&mut self, chunks: Arc<[CachedBm25Chunk]>, approx_bytes: usize) -> bool {
+        let total = self.live_corpus_bytes.saturating_add(approx_bytes);
+        if total > MAX_BM25_QUERY_CORPUS_BYTES {
+            self.budget_exceeded = true;
+            return false;
+        }
+        self.live_corpus_bytes = total;
+        self.chunk_groups.push(chunks);
+        true
+    }
 }
 
 /// Executes a `batch_search` query with `type: "bm25"`.
@@ -95,10 +110,11 @@ pub(crate) async fn run_bm25_query(
     let budget_clone = budget.clone();
     let call_stats = crate::utils::telemetry::current_call_stats();
 
-    tokio::task::spawn_blocking(move || {
+    let worker_header = header.clone();
+    let worker = tokio::task::spawn_blocking(move || {
         crate::utils::telemetry::with_sync_call_stats(call_stats, || {
             let ctx = Bm25ExecCtx {
-                header: &header,
+                header: &worker_header,
                 query: &query_clone,
                 filter: &filter,
                 search_root: &search_root_buf,
@@ -110,9 +126,24 @@ pub(crate) async fn run_bm25_query(
             };
             execute_bm25_sync(&ctx)
         })
+    });
+    await_bm25_worker(worker, budget.call_deadline, &header).await
+}
+
+async fn await_bm25_worker(
+    mut worker: tokio::task::JoinHandle<RenderedSmartSection>,
+    deadline: Instant,
+    header: &str,
+) -> Result<RenderedSmartSection, String> {
+    if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut worker).await {
+        return result.map_err(|err| format!("BM25 search task failed: {err}"));
+    }
+    // Abort queued work. Running workers also check the deadline cooperatively.
+    worker.abort();
+    Ok(RenderedSmartSection {
+        text: format!("{header}\n{BUDGET_MESSAGE}"),
+        custom_fit: None,
     })
-    .await
-    .map_err(|err| format!("BM25 search task failed: {err}"))
 }
 
 fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> CorpusCollection {
@@ -122,21 +153,13 @@ fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> CorpusCollection {
         return out;
     }
 
-    let mut live_corpus_bytes = 0usize;
-    let mut ingest_file = |abs: &Path, rel: &str, out: &mut CorpusCollection| -> bool {
+    let ingest_file = |abs: &Path, rel: &str, out: &mut CorpusCollection| -> bool {
         match load_or_index_file_chunks_detailed(ctx.base_cwd, abs, rel) {
             Bm25LoadOutcome::Loaded {
                 chunks,
                 approx_bytes,
             } => {
-                if live_corpus_bytes > 0
-                    && live_corpus_bytes.saturating_add(approx_bytes) > MAX_BM25_QUERY_CORPUS_BYTES
-                {
-                    out.budget_exceeded = true;
-                    return false;
-                }
-                live_corpus_bytes = live_corpus_bytes.saturating_add(approx_bytes);
-                out.chunk_groups.push(chunks);
+                return out.admit(chunks, approx_bytes);
             }
             Bm25LoadOutcome::BinaryOrEmpty => {}
             Bm25LoadOutcome::SkippedPermissionDenied => {
@@ -279,7 +302,7 @@ fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> RenderedSmartSection {
 
     if hits.is_empty() {
         let msg = if budget_exceeded {
-            "(no matches before scan budget reached — narrow 'path' or 'glob')"
+            BUDGET_MESSAGE
         } else {
             "(no matches)"
         };
@@ -585,4 +608,37 @@ fn render_bm25_items(
     }
     out.push_str(footer);
     out
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+
+    #[test]
+    fn corpus_cap_applies_to_first_and_later_files() {
+        let mut corpus = CorpusCollection::default();
+        assert!(!corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES + 1));
+        assert!(corpus.budget_exceeded);
+        assert!(corpus.chunk_groups.is_empty());
+
+        let mut corpus = CorpusCollection::default();
+        assert!(corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES));
+        assert!(!corpus.admit(Arc::from([]), 1));
+        assert!(corpus.budget_exceeded);
+        assert_eq!(corpus.chunk_groups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_worker_cannot_hold_a_batch_after_its_deadline() -> Result<(), String> {
+        let worker = tokio::spawn(std::future::pending::<RenderedSmartSection>());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_bm25_worker(worker, Instant::now(), "query"),
+        )
+        .await
+        .map_err(|err| err.to_string())??;
+        assert!(result.text.starts_with("query\n"));
+        assert!(result.text.contains("scan budget reached"));
+        Ok(())
+    }
 }

@@ -730,6 +730,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 render_prepared_compact_command_output(&prepared_compact, usize::MAX / 4).text;
 
             let rolled_back = rollback && status != "PASS";
+            if status != "PASS" {
+                crate::utils::telemetry::record_checks_failed(1);
+            }
             if rolled_back {
                 crate::utils::telemetry::record_rollback_triggered();
             }

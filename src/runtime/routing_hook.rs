@@ -98,7 +98,25 @@ fn mentions_agy_fast(text: &str) -> bool {
     text.contains("agy-fast")
 }
 
+fn is_error_status(val: &Value) -> bool {
+    val.get("isError").and_then(Value::as_bool) == Some(true)
+        || val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("denied"))
+}
+
+fn post_tool_failed(payload: &Value) -> bool {
+    is_error_status(payload)
+        || payload.get("toolCall").is_some_and(is_error_status)
+        || payload.get("toolResponse").is_some_and(is_error_status)
+        || payload.get("toolResult").is_some_and(is_error_status)
+}
+
 fn observe(tool_call: &Value) -> Observed {
+    if is_error_status(tool_call) {
+        return Observed::Other;
+    }
     let args = tool_call.get("args");
     match tool_call.get("name").and_then(Value::as_str) {
         Some("run_command") => {
@@ -116,14 +134,27 @@ fn observe(tool_call: &Value) -> Observed {
                 Observed::Other
             }
         }
-        // The hook matcher names the step `mcp_tool`; transcripts call it `call_mcp_tool`. The
-        // server shows up in its arguments (`ServerName: "agy-fast_fast"`). Eager tools start with
-        // `mcp_agy-fast_`.
+        // The hook matcher names the step `mcp_tool`; transcripts call it `call_mcp_tool`. Match
+        // explicit server/tool name keys only so arbitrary arguments (e.g. searching for "agy-fast"
+        // or "fast" on another MCP server) never reset search tracking or mark MCP as available.
         Some("mcp_tool" | "call_mcp_tool") => {
             let calls_agy_fast = args.and_then(Value::as_object).is_some_and(|a| {
-                a.values()
-                    .filter_map(Value::as_str)
-                    .any(|s| mentions_agy_fast(s) || s == "fast")
+                let server_matches = [
+                    "ServerName",
+                    "serverName",
+                    "server_name",
+                    "server",
+                    "mcpServer",
+                    "mcp_server",
+                ]
+                .into_iter()
+                .filter_map(|k| a.get(k).and_then(Value::as_str))
+                .any(|s| mentions_agy_fast(s) || s == "fast");
+                let tool_matches = ["ToolName", "toolName", "tool_name"]
+                    .into_iter()
+                    .filter_map(|k| a.get(k).and_then(Value::as_str))
+                    .any(|s| s.starts_with("mcp_agy-fast_"));
+                server_matches || tool_matches
             });
             if calls_agy_fast {
                 Observed::AgyFastMcp
@@ -310,6 +341,7 @@ fn inject(tool: &str, text: &str, payload: &Value, started: Instant) -> String {
 fn notify_large_context(
     payload: &Value,
     conversation: &str,
+    state_dir: Option<&Path>,
     markers: &[u8],
     started: Instant,
 ) -> Option<String> {
@@ -317,8 +349,11 @@ fn notify_large_context(
     match step {
         // Recorded before it is shown, so a failed write cannot repeat it every call.
         context_notice::Step::Notify(tokens) => {
+            let cursor_path = state_dir.map(|dir| dir.join(format!("{conversation}.ctx")));
             // A subagent or a one-shot run has nobody who could act on it.
-            if is_subagent_session(payload) || !context_notice::user_came_back(payload) {
+            if is_subagent_session(payload)
+                || !context_notice::user_came_back(payload, cursor_path.as_deref())
+            {
                 return None;
             }
             record(conversation, context_notice::NOTICED).then(|| {
@@ -339,7 +374,8 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     if !reminders_enabled() {
         return EMPTY.into();
     }
-    let state = state_dir(false).map(|dir| dir.join(conversation));
+    let dir = state_dir(false);
+    let state = dir.as_ref().map(|d| d.join(conversation));
     let markers = match state
         .as_ref()
         .map(|path| read_regular_file_nofollow_bounded(path, MAX_STATE_BYTES, true))
@@ -353,7 +389,9 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     if u64::try_from(markers.len()).map_or(true, |n| n >= MAX_STATE_BYTES) {
         return EMPTY.into();
     }
-    if let Some(notice) = notify_large_context(payload, conversation, &markers, started) {
+    if let Some(notice) =
+        notify_large_context(payload, conversation, dir.as_deref(), &markers, started)
+    {
         return notice;
     }
     let Some(path) = state else {
@@ -400,6 +438,9 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
     };
     match payload.get("hookEventName").and_then(Value::as_str) {
         Some("PostToolUse") => {
+            if post_tool_failed(payload) {
+                return EMPTY.into();
+            }
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
                 Observed::Search => Some(SEARCH),
                 Observed::AgyFastCli => Some(AGY_FAST),
@@ -519,6 +560,36 @@ mod tests {
         );
         assert_eq!(
             mcp(json!({"ServerName": "github", "ToolName": "search"})),
+            Observed::Other
+        );
+        // Arbitrary argument values containing "agy-fast" or "fast" on another MCP server must not
+        // falsely match agy-fast or reset search reminders.
+        assert_eq!(
+            mcp(json!({"ServerName": "github", "ToolName": "search", "query": "agy-fast"})),
+            Observed::Other
+        );
+        assert_eq!(
+            mcp(json!({"ServerName": "context7", "ToolName": "query-docs", "mode": "fast"})),
+            Observed::Other
+        );
+        assert_eq!(
+            mcp(json!({"ServerName": "fast", "ToolName": "batch_search"})),
+            Observed::AgyFastMcp
+        );
+        assert_eq!(
+            observe(&json!({
+                "name": "call_mcp_tool",
+                "isError": true,
+                "args": {"ServerName": "agy-fast_fast", "ToolName": "batch_search"}
+            })),
+            Observed::Other
+        );
+        assert_eq!(
+            observe(&json!({
+                "name": "mcp_agy-fast_fast_batch_search",
+                "status": "ERROR",
+                "args": {}
+            })),
             Observed::Other
         );
         assert_eq!(
