@@ -633,7 +633,13 @@ class StackedPrConcurrencyTests(unittest.TestCase):
                 text,
                 f"{name} must not cancel stacked PR runs targeting non-main base branches",
             )
+            self.assertIn(
+                "group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.run_id || github.ref }}",
+                text,
+                f"{name} must isolate stacked runs even when another run is pending",
+            )
         pr_title = (wf_dir / "pr-title.yml").read_text(encoding="utf-8")
+        self.assertIn("group: pr-title-${{ github.run_id }}", pr_title)
         self.assertIn(
             "cancel-in-progress: false",
             pr_title,

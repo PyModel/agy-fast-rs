@@ -47,6 +47,33 @@ pub fn env_var_is_truthy(name: &str) -> bool {
     matches!(read_optional_env_bool(name), Ok(Some(true)))
 }
 
+/// Returns `true` when the environment belongs to a known test harness (`cargo test`,
+/// `cargo nextest`, `pytest`, or `AGY_FAST_TEST_MODE=1`).
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "matches spill/telemetry Option<&HashMap<String, String>> env API"
+)]
+pub fn is_test_runner_env(env: Option<&std::collections::HashMap<String, String>>) -> bool {
+    let env_has_non_empty = |key: &str| {
+        env.is_some_and(|map| map.get(key).is_some_and(|v| !v.trim().is_empty()))
+            || std::env::var_os(key).is_some_and(|v| !v.is_empty())
+    };
+    if env_has_non_empty("CARGO_MANIFEST_DIR")
+        || env_has_non_empty("NEXTEST_RUN_ID")
+        || env_has_non_empty("PYTEST_CURRENT_TEST")
+    {
+        return true;
+    }
+    if let Some(map) = env
+        && let Some(raw) = map.get("AGY_FAST_TEST_MODE")
+        && !raw.trim().is_empty()
+    {
+        return parse_env_bool("AGY_FAST_TEST_MODE", raw).unwrap_or(false);
+    }
+    env_var_is_truthy("AGY_FAST_TEST_MODE")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

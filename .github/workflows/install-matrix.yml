@@ -21,10 +21,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Cancel stale runs on PRs targeting main, but keep stacked PRs (non-main base)
-  # queued so simultaneous base+head pushes do not cancel same-SHA duplicate runs
-  # and poison statusCheckRollup.
+  # A shared group can replace a pending run even when cancellation is disabled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}
 
 permissions: {}

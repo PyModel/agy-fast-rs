@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile, WorkspaceTrigramIndex};
@@ -38,27 +38,70 @@ pub(crate) fn should_index() -> bool {
     cfg!(unix) && (!ONESHOT_CLI.load(Ordering::Relaxed) || is_persistent())
 }
 
+struct CachedText {
+    stamp: FileStamp,
+    text: Arc<[u8]>,
+    last_used: AtomicU64,
+}
+
 /// The bytes of files that searches keep opening, up to a fixed total.
 #[derive(Default)]
 struct TextCache {
-    files: HashMap<String, (FileStamp, Arc<[u8]>)>,
+    files: HashMap<String, CachedText>,
     bytes: usize,
+    clock: AtomicU64,
 }
 
 const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 impl TextCache {
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn get(&self, path: &str, stamp: FileStamp) -> Option<Arc<[u8]>> {
+        let entry = self.files.get(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
+        entry.last_used.store(self.next_tick(), Ordering::Relaxed);
+        Some(Arc::clone(&entry.text))
+    }
+
     fn record(&mut self, path: String, stamp: FileStamp, text: Arc<[u8]>) {
         if text.len() > MAX_TEXT_BYTES / 16 {
             return;
         }
+        if let Some(old) = self.files.remove(&path) {
+            self.bytes = self.bytes.saturating_sub(old.text.len());
+        }
         if self.bytes + text.len() > MAX_TEXT_BYTES {
-            *self = Self::default();
+            let target = (MAX_TEXT_BYTES.saturating_mul(3) / 4).saturating_sub(text.len());
+            let mut order: Vec<(u64, String)> = self
+                .files
+                .iter()
+                .map(|(k, v)| (v.last_used.load(Ordering::Relaxed), k.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(tick, _)| *tick);
+            for (_, key) in order {
+                if self.bytes <= target {
+                    break;
+                }
+                if let Some(evicted) = self.files.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(evicted.text.len());
+                }
+            }
         }
+        let tick = self.next_tick();
         self.bytes += text.len();
-        if let Some((_, old)) = self.files.insert(path, (stamp, text)) {
-            self.bytes -= old.len();
-        }
+        self.files.insert(
+            path,
+            CachedText {
+                stamp,
+                text,
+                last_used: AtomicU64::new(tick),
+            },
+        );
     }
 }
 
@@ -92,11 +135,7 @@ pub(crate) fn lookup<'p>(
                     .is_none_or(|query| file.contents.admits(query));
                 mask | (u64::from(may_match) << bit)
             });
-            let text = texts
-                .files
-                .get(path)
-                .filter(|(of, _)| admits != 0 && *of == stamp)
-                .map(|(_, text)| Arc::clone(text));
+            let text = (admits != 0).then(|| texts.get(path, stamp)).flatten();
             Some(KnownFile {
                 stamp,
                 admits,
@@ -185,7 +224,17 @@ pub(crate) fn save(root: &Path) {
 
 #[cfg(unix)]
 fn is_persistent() -> bool {
-    crate::utils::env_flags::env_var_is_truthy("AGY_FAST_INDEX_DISK_CACHE")
+    if let Ok(Some(flag)) =
+        crate::utils::env_flags::read_optional_env_bool("AGY_FAST_INDEX_DISK_CACHE")
+    {
+        return flag;
+    }
+    crate::utils::saved_settings::saved_setting(
+        None,
+        "indexDiskCache",
+        crate::utils::env_flags::parse_bool_value,
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
@@ -221,11 +270,28 @@ fn texts_stay_within_their_budget_and_match_the_indexed_version() -> std::io::Re
     for n in 0..40 {
         cache.record(format!("f{n}"), one, Arc::clone(&chunk));
         cache.record(format!("f{n}"), one, Arc::clone(&chunk));
-        let held: usize = cache.files.values().map(|(_, text)| text.len()).sum();
+        let held: usize = cache.files.values().map(|entry| entry.text.len()).sum();
         assert_eq!(cache.bytes, held);
         assert!(held <= MAX_TEXT_BYTES);
         assert!(cache.files.contains_key(&format!("f{n}")));
     }
+    // LRU eviction preserves hot entries when capacity is exceeded.
+    let mut lru = TextCache::default();
+    lru.record("hot".into(), one, Arc::clone(&chunk));
+    for n in 0..15 {
+        lru.record(format!("cold{n}"), one, Arc::clone(&chunk));
+    }
+    assert!(lru.get("hot", one).is_some(), "touch hot entry");
+    lru.record("overflow".into(), one, Arc::clone(&chunk));
+    assert!(
+        lru.files.contains_key("hot"),
+        "hot entry must survive LRU overflow"
+    );
+    assert!(
+        !lru.files.contains_key("cold0"),
+        "oldest cold entry should be evicted first"
+    );
+    assert!(lru.bytes <= MAX_TEXT_BYTES);
 
     // Bytes of another version than the one that the index describes are never handed out.
     let key = tmp.path().join("one").to_string_lossy().into_owned();

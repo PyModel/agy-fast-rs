@@ -7,7 +7,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-title-${{ github.event.pull_request.number }}
+  group: pr-title-${{ github.run_id }}
   # Fast metadata check (~3s); never cancel same-SHA stacked-PR duplicates.
   cancel-in-progress: false
 
