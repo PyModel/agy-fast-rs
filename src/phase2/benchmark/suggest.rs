@@ -106,9 +106,26 @@ pub fn generate_tuning_recommendations(
     metrics: Option<&BenchmarkMetrics>,
     doctor_report: Option<&Value>,
 ) -> Vec<TuningRecommendation> {
+    generate_tuning_recommendations_for_window(metrics, doctor_report, &TelemetryFilter::default())
+}
+
+/// Generate concrete local configuration and routing recommendations using live
+/// local telemetry filtered by `telemetry_filter` (for example, matching CLI
+/// `--days` / `--since` / `--until` bounds).
+#[must_use]
+pub fn generate_tuning_recommendations_for_window(
+    metrics: Option<&BenchmarkMetrics>,
+    doctor_report: Option<&Value>,
+    telemetry_filter: &TelemetryFilter,
+) -> Vec<TuningRecommendation> {
     let live_telemetry = if crate::utils::telemetry::is_telemetry_enabled(None) {
         let read = merge_source_events(&read_all_sources());
-        (!read.events.is_empty()).then(|| aggregate_events(&read, &TelemetryFilter::default()))
+        if read.events.is_empty() {
+            None
+        } else {
+            let summary = aggregate_events(&read, telemetry_filter);
+            (summary.calls > 0 || !summary.by_tool.is_empty()).then_some(summary)
+        }
     } else {
         None
     };

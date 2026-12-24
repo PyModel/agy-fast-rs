@@ -303,15 +303,26 @@ pub fn evaluate_telemetry_decisions_with_context(
     let skeleton_ops = summary
         .skeleton_hits_total
         .saturating_add(summary.skeleton_misses_total);
-    if skeleton_ops >= 10 {
+    // Single-pass MCP `quick_outline` discovery legitimately outlines distinct files once, so only
+    // warn on low skeleton cache hit rate when cold `--cli` invocations drive at least half of
+    // the skeleton misses.
+    if skeleton_ops >= 10
+        && summary.cli_skeleton_misses >= 5
+        && summary.cli_skeleton_misses.saturating_mul(2) >= summary.skeleton_misses_total
+    {
         #[expect(
             clippy::cast_precision_loss,
             reason = "display-only cache hit-rate ratio"
         )]
         let skel_rate = (summary.skeleton_hits_total as f64) / (skeleton_ops as f64);
         if skel_rate < 0.15 {
-            let command = if summary.skeleton_tools.len() == 1
-                && let Some(only_tool) = summary.skeleton_tools.iter().next()
+            let tools = if summary.cli_skeleton_tools.is_empty() {
+                &summary.skeleton_tools
+            } else {
+                &summary.cli_skeleton_tools
+            };
+            let command = if tools.len() == 1
+                && let Some(only_tool) = tools.iter().next()
             {
                 format!("agy-fast telemetry summary --tool {only_tool}")
             } else {
@@ -321,13 +332,14 @@ pub fn evaluate_telemetry_decisions_with_context(
                 id: "telemetry-low-skeleton-cache-hit-rate".to_owned(),
                 severity: "info".to_owned(),
                 evidence: format!(
-                    "Skeleton/outline cache hit rate is {:.1}% ({} hits / {} lookups).",
+                    "Skeleton/outline cache hit rate is {:.1}% ({} hits / {} lookups; {} misses from cold --cli runs).",
                     skel_rate * 100.0,
                     summary.skeleton_hits_total,
-                    skeleton_ops
+                    skeleton_ops,
+                    summary.cli_skeleton_misses,
                 ),
                 command,
-                rationale: "Prefer long-lived MCP quick_outline/read_slices calls over cold --cli runs and avoid repeatedly outlining rapidly changing files.".to_owned(),
+                rationale: "Prefer long-lived MCP quick_outline/read_slices calls over cold --cli runs so parsed skeletons stay warm across repeated lookups.".to_owned(),
             });
         }
     }
@@ -573,7 +585,7 @@ mod tests {
             events.push(ev);
         }
         for i in 0..12 {
-            let mut ev = event("quick_outline", "mcp", i, 5_000, None);
+            let mut ev = event("quick_outline", "cli", i, 5_000, None);
             ev.skeleton_misses = 1;
             events.push(ev);
         }
@@ -589,10 +601,28 @@ mod tests {
             "blended cache rate stays high while skeleton alert still fires"
         );
 
-        // read_slices-only skeleton misses must target read_slices, not quick_outline.
+        // Healthy long-lived MCP single-pass outlining (0 hits across distinct files) must not
+        // trigger a contradictory "prefer MCP over cold --cli" alert.
+        let mcp_only: Vec<TelemetryEvent> = (0..14)
+            .map(|i| {
+                let mut ev = event("quick_outline", "mcp", i, 5_000, None);
+                ev.skeleton_misses = 2;
+                ev
+            })
+            .collect();
+        assert!(
+            !recommends(
+                &summary(mcp_only),
+                "string",
+                "telemetry-low-skeleton-cache-hit-rate"
+            ),
+            "MCP-only single-pass outlining must not emit cold --cli skeleton cache warning"
+        );
+
+        // read_slices-only cold CLI skeleton misses must target read_slices, not quick_outline.
         let rs_only: Vec<TelemetryEvent> = (0..10)
             .map(|i| {
-                let mut ev = event("read_slices", "mcp", i, 5_000, None);
+                let mut ev = event("read_slices", "cli", i, 5_000, None);
                 ev.skeleton_misses = 1;
                 ev
             })
@@ -606,12 +636,12 @@ mod tests {
             Some("agy-fast telemetry summary --tool read_slices")
         );
 
-        // Mixed read_slices + quick_outline misses must not filter out either contributing tool.
+        // Mixed read_slices + quick_outline cold CLI misses must not filter out either tool.
         let mut mixed = Vec::new();
         for i in 0..5 {
-            let mut a = event("read_slices", "mcp", i, 5_000, None);
+            let mut a = event("read_slices", "cli", i, 5_000, None);
             a.skeleton_misses = 1;
-            let mut b = event("quick_outline", "mcp", i, 5_000, None);
+            let mut b = event("quick_outline", "cli", i, 5_000, None);
             b.skeleton_misses = 1;
             mixed.push(a);
             mixed.push(b);
