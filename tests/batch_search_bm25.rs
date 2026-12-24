@@ -558,3 +558,30 @@ async fn bm25_count_accepts_200_files() -> TestResult {
     assert_eq!(text.matches(".txt: 1").count(), 200, "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn bm25_dedup_preserves_distinct_repetitive_matches() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    for (file, word) in [
+        ("a", "alpha"),
+        ("b", "beta"),
+        ("c", "gamma"),
+        ("d", "delta"),
+    ] {
+        fs::write(
+            tmp.path().join(format!("{file}.txt")),
+            format!("{word} ").repeat(8),
+        )?;
+    }
+    let (text, error) = search_bm25(
+        tmp.path(),
+        json!({"type":"bm25", "pattern":"alpha beta gamma delta", "dedup":true}),
+    )
+    .await?;
+    assert!(!error, "{text}");
+    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        assert!(text.contains(file), "missing {file}: {text}");
+    }
+    assert!(!text.contains("dedup: collapsed"), "{text}");
+    Ok(())
+}
