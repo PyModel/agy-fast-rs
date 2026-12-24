@@ -1,6 +1,7 @@
 //! Port of `src/tools/batch-search.ts`.
 
 pub mod content;
+pub(crate) mod dedup;
 mod fit;
 pub mod format;
 pub mod git;
@@ -92,6 +93,8 @@ pub struct SearchQuery {
     pub file_type: Option<String>,
     pub multiline: Option<bool>,
     pub enclosing: Option<bool>,
+    pub dedup: Option<bool>,
+    pub group_noisy: Option<bool>,
     pub output_mode: OutputMode,
     pub sort_by: Option<String>,
     pub case_sensitive: Option<bool>,

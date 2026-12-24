@@ -8,14 +8,16 @@ use regex::Regex;
 use crate::utils::fs_utils::{relative_path, to_posix_path};
 
 mod comments;
+mod enclosing;
 mod imports;
 mod related;
 mod symbol;
 
 pub(crate) use comments::strip_comments_preserving_strings;
+pub(super) use enclosing::build_enclosing_section;
+pub(crate) use enclosing::{EnclosingSectionOpts, SymbolModeOpts};
 pub(crate) use related::{run_related_queries_fused, run_related_query};
-pub(super) use symbol::build_enclosing_section;
-pub(crate) use symbol::{SymbolModeOpts, build_symbol_section};
+pub(crate) use symbol::{SymbolSectionOpts, build_symbol_section};
 
 pub const MAX_ENCLOSING_FILES: usize = 20;
 pub const MAX_ENCLOSING_CONCURRENCY: usize = 6;

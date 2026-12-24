@@ -1,3 +1,5 @@
+use super::dedup::prepare_match_set;
+use super::smart::{EnclosingSectionOpts, SymbolSectionOpts};
 use super::{
     ContentSearchResult, DEFAULT_TEXT_MATCHES, ExecutedQuerySection, FileLines, ListedPath,
     MAX_CONTEXT_LINES, Map, MatchSection, OutputMode, PERMISSION_DENIED_WARNING, Path, PathBuf,
@@ -102,6 +104,15 @@ pub(super) fn parse_raw_query(
         Ok(v) => v,
         Err(msg) => return Err(schema_err(&header, msg)),
     };
+    let dedup = match parse_optional_bool(raw_query, "dedup", "dedup must be a boolean") {
+        Ok(v) => v,
+        Err(msg) => return Err(schema_err(&header, msg)),
+    };
+    let group_noisy =
+        match parse_optional_bool(raw_query, "groupNoisy", "groupNoisy must be a boolean") {
+            Ok(v) => v,
+            Err(msg) => return Err(schema_err(&header, msg)),
+        };
     let case_sensitive = match parse_optional_bool(
         raw_query,
         "caseSensitive",
@@ -146,6 +157,31 @@ pub(super) fn parse_raw_query(
         ));
     }
 
+    if dedup == Some(true) || group_noisy == Some(true) {
+        if !matches!(
+            query_type,
+            SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
+        ) {
+            return Err(schema_err(
+                &header,
+                "dedup and groupNoisy are only supported for content queries (not glob, fuzzy, git, or related)",
+            ));
+        }
+        if output_mode != OutputMode::Content {
+            return Err(schema_err(
+                &header,
+                "dedup and groupNoisy are only supported when outputMode is 'content'",
+            ));
+        }
+        if dedup == Some(true) && (enclosing == Some(true) || query_type == SearchQueryType::Symbol)
+        {
+            return Err(schema_err(
+                &header,
+                "dedup is only supported for text/regex content queries (not symbol or enclosing mode)",
+            ));
+        }
+    }
+
     let query = SearchQuery {
         query_type,
         pattern,
@@ -155,6 +191,8 @@ pub(super) fn parse_raw_query(
         file_type,
         multiline,
         enclosing,
+        dedup,
+        group_noisy,
         output_mode,
         sort_by,
         case_sensitive,
@@ -293,36 +331,38 @@ pub(super) async fn render_content_query_section(
         .into();
     }
 
+    let want_group_noisy = query.group_noisy == Some(true);
+    let want_dedup = query.dedup == Some(true);
+
     if query.enclosing == Some(true) {
         let sm_opts = SymbolModeOpts {
             symbol: sym_name,
             case_sensitive: query.case_sensitive != Some(false),
             max_results: requested_max,
         };
-        return build_enclosing_section(
-            header,
-            base_cwd,
-            &res.files,
-            is_symbol.then_some(&sm_opts),
-            res.truncated,
-            res.budget_exceeded,
-            true,
-            budget.remaining_ms(),
-        )
-        .await
-        .with_warning(perm_note);
+        let enc_opts = EnclosingSectionOpts {
+            symbol_mode: is_symbol.then_some(&sm_opts),
+            group_noisy: want_group_noisy,
+            scan_truncated: res.truncated,
+            budget_exceeded: res.budget_exceeded,
+            use_outline_cache: true,
+            remaining_ms: budget.remaining_ms(),
+        };
+        return build_enclosing_section(header, base_cwd, res.files.as_slice(), &enc_opts)
+            .await
+            .with_warning(perm_note);
     }
 
     if is_symbol {
-        let sec = build_symbol_section(
-            header,
-            &res.files,
-            sym_name,
-            query.case_sensitive != Some(false),
-            requested_max,
-            res.truncated,
-            res.budget_exceeded,
-        );
+        let sym_opts = SymbolSectionOpts {
+            symbol: sym_name,
+            case_sensitive: query.case_sensitive != Some(false),
+            group_noisy: want_group_noisy,
+            max_results: requested_max,
+            scan_truncated: res.truncated,
+            budget_exceeded: res.budget_exceeded,
+        };
+        let sec = build_symbol_section(header, res.files.as_slice(), &sym_opts);
         return ExecutedQuerySection::with_custom_fit(sec.text, sec.custom_fit)
             .with_warning(perm_note);
     }
@@ -332,13 +372,52 @@ pub(super) async fn render_content_query_section(
     } else {
         ""
     };
+    let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
+    let (file_lines, dedup_note) = if want_dedup || want_group_noisy {
+        let prepared = prepare_match_set(
+            &res.files,
+            want_dedup,
+            want_group_noisy,
+            context_lines,
+            Some(budget.call_deadline),
+        );
+        let note = if prepared.dedup_skipped_budget {
+            "\n... [dedup skipped: call time budget reached]".to_owned()
+        } else if prepared.collapsed_duplicates > 0 {
+            format!(
+                "\n... [dedup: collapsed {} near-duplicate match(es)]",
+                prepared.collapsed_duplicates
+            )
+        } else {
+            String::new()
+        };
+        let lines = prepared
+            .files
+            .into_iter()
+            .map(|item| {
+                FileLines::from_prepared(
+                    &item.file,
+                    &item.line_notes,
+                    &item.line_similar_counts,
+                    item.collapsed_match_lines,
+                    item.group_divider,
+                )
+            })
+            .collect();
+        (lines, note)
+    } else {
+        (
+            res.files.iter().map(FileLines::new).collect(),
+            String::new(),
+        )
+    };
     MatchSection {
         header,
-        files: res.files.iter().map(FileLines::new).collect(),
+        files: file_lines,
         is_capped: res.truncated,
-        context_lines: clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0),
+        context_lines,
         max_text: requested_max,
-        footer: format!("{budget_notice}{perm_note}"),
+        footer: format!("{dedup_note}{budget_notice}{perm_note}"),
     }
     .into()
 }

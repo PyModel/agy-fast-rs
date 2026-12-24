@@ -1,3 +1,4 @@
+use super::super::dedup::has_generated_header;
 use super::{
     BTreeMap, DecodeTextBufferOptions, DecodedTextBuffer, FileMatches, MAX_CONTENT_FILE_BYTES,
     MatchedLineInfo, OutputMode, Path, REGEX_UNSAFE_WHOLE_FILE_RE, Regex, RegexBuilder, SearchLine,
@@ -146,6 +147,7 @@ pub(super) fn build_file_matches(
     kept_matches: &[MatchedLineInfo],
     context_lines: usize,
     encoding: TextFileEncoding,
+    is_generated_header: bool,
 ) -> FileMatches {
     let mut line_map: BTreeMap<usize, SearchLine> = BTreeMap::new();
     for m in kept_matches {
@@ -188,6 +190,7 @@ pub(super) fn build_file_matches(
         } else {
             None
         },
+        is_generated_header,
     }
 }
 
@@ -237,6 +240,7 @@ pub(super) struct ScannedFile {
     pub(super) count: usize,
     pub(super) file_truncated: bool,
     pub(super) encoding: TextFileEncoding,
+    pub(super) is_generated_header: bool,
 }
 
 #[derive(Clone)]
@@ -466,8 +470,9 @@ pub(super) fn scan_file_bytes(
     if plan.output_mode == OutputMode::FilesWithMatches
         && !plan.multiline
         && plan.can_raw_fmatch_fast_path
-        && std::str::from_utf8(buf).is_ok()
+        && let Ok(raw_utf8) = std::str::from_utf8(buf)
     {
+        let is_generated_header = has_generated_header(&rel_file, raw_utf8);
         return Some(ScannedFile {
             rel_file,
             lines: BTreeMap::new(),
@@ -479,6 +484,7 @@ pub(super) fn scan_file_bytes(
             count: 1,
             file_truncated: false,
             encoding: TextFileEncoding::Utf8,
+            is_generated_header,
         });
     }
 
@@ -575,6 +581,7 @@ pub(super) fn scan_file_bytes(
     if count == 0 {
         return None;
     }
+    let is_generated_header = has_generated_header(&rel_file, content);
     Some(ScannedFile {
         rel_file,
         lines: if summary {
@@ -586,6 +593,7 @@ pub(super) fn scan_file_bytes(
         count,
         file_truncated,
         encoding: decoded.encoding,
+        is_generated_header,
     })
 }
 
@@ -616,6 +624,8 @@ mod tests {
             file_type: None,
             multiline: None,
             enclosing: None,
+            dedup: None,
+            group_noisy: None,
             sort_by: None,
             context_lines: None,
             max_results: None,
@@ -691,6 +701,7 @@ mod tests {
                     &file.matched_lines,
                     context,
                     file.encoding,
+                    file.is_generated_header,
                 );
                 let lines: Vec<_> = shown
                     .lines

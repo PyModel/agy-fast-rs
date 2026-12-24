@@ -104,6 +104,7 @@ pub struct FileMatches {
     pub lines: Vec<SearchLine>,
     pub count: Option<usize>,
     pub encoding: Option<TextFileEncoding>,
+    pub is_generated_header: bool,
 }
 
 #[derive(Debug, Clone, Default)]

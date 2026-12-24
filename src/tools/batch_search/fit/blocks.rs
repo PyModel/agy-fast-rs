@@ -12,6 +12,8 @@ pub(in super::super) struct Block {
     pub(in super::super) body: String,
     /// Only the first line of the symbol and its first match.
     pub(in super::super) compact_body: String,
+    /// Optional noisy-group divider heading emitted immediately above this file.
+    pub(in super::super) group_divider: Option<String>,
 }
 
 /// How much of a block an answer shows.
@@ -74,7 +76,10 @@ impl BlockSection {
             files
                 .entry(&block.file)
                 .or_insert_with(|| FileBlocks {
-                    header: format!("\n{}", block.file),
+                    header: match &block.group_divider {
+                        Some(divider) => format!("{divider}\n{}", block.file),
+                        None => format!("\n{}", block.file),
+                    },
                     blocks: Vec::new(),
                 })
                 .blocks
@@ -197,6 +202,7 @@ mod tests {
                     hits: vec![line, line + 5],
                     body: format!("  [fn f{line}]{}", "\n> hit".repeat(2)),
                     compact_body: format!("  [fn f{line}]\n> hit\n  ..."),
+                    group_divider: None,
                 })
                 .collect(),
             is_capped: false,
