@@ -67,6 +67,7 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
         wire_clamped: false,
         drift_recovered: 0,
         rollback_triggered: false,
+        checks_failed: 0,
         ok,
         error_code: (!ok).then(|| "tool_error".to_owned()),
         error_summary: summary.map(sanitize_diagnostic_summary),

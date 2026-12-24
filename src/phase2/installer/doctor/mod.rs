@@ -24,7 +24,8 @@ use super::{
     tool_profile_tools_or_default,
 };
 use crate::phase2::telemetry::{
-    SourceSummary, TelemetryFilter, merge_source_events, read_all_sources, summarize_sources,
+    SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
+    read_all_sources, summarize_sources,
 };
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
@@ -95,6 +96,13 @@ impl DoctorOutcome {
 
 #[must_use]
 pub fn inspect_telemetry_status(now_ms: u64) -> Value {
+    inspect_telemetry_status_and_summary(now_ms, false).0
+}
+
+fn inspect_telemetry_status_and_summary(
+    now_ms: u64,
+    include_summary: bool,
+) -> (Value, Option<TelemetrySummary>) {
     let enabled = is_telemetry_enabled(None);
     let paths = resolve_telemetry_paths(None);
     let window = TelemetryFilter {
@@ -108,6 +116,12 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     };
     let sources = summarize_sources(&stores, &window);
     let merged = merge_source_events(&stores);
+    let summary = if include_summary && enabled && !merged.events.is_empty() {
+        let agg = aggregate_events(&merged, &window);
+        (agg.calls > 0 || !agg.by_tool.is_empty()).then_some(agg)
+    } else {
+        None
+    };
     let sum = |f: fn(&SourceSummary) -> usize| {
         u64::try_from(sources.iter().map(f).sum::<usize>()).unwrap_or(u64::MAX)
     };
@@ -118,11 +132,13 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
     } else {
         ((errs as f64 / calls as f64) * 10_000.0).round() / 10_000.0
     };
-    json!({
+    let status = json!({
         "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
+        "windowHours": 24,
         "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
         "droppedEvents": dropped_event_count(merged.events.iter().chain(&merged.gap_markers).filter(|ev| window.matches(ev))), "corruptLines": merged.corrupt_lines, "sources": sources,
-    })
+    });
+    (status, summary)
 }
 
 fn is_valid_host_override(raw: &str) -> bool {
@@ -688,7 +704,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         m.insert("invalidRepoEnv".into(), bad.clone());
     }
 
-    let telemetry = inspect_telemetry_status(now_ms);
+    let (telemetry, telemetry_summary) = inspect_telemetry_status_and_summary(now_ms, opts.tune);
     let mut report = json!({
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
         "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver, &repair), "ripgrep": explicit_rg.is_some() || has_rg,
@@ -714,10 +730,12 @@ pub(crate) fn run_doctor_with_agy_probe(
     }
 
     let tuning = opts.tune.then(|| {
-        let recs = crate::phase2::benchmark::suggest::generate_tuning_recommendations(
-            None,
-            Some(&Value::Object(report.clone())),
-        );
+        let recs =
+            crate::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry(
+                None,
+                Some(&Value::Object(report.clone())),
+                telemetry_summary.as_ref(),
+            );
         report.insert(
             "tuningRecommendations".into(),
             serde_json::to_value(&recs).unwrap_or_else(|_| json!([])),

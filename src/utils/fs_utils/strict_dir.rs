@@ -299,6 +299,16 @@ mod tests {
             open_append_nofollow(&fifo).is_err(),
             "must reject readerless FIFO without blocking"
         );
+        assert!(
+            write_regular_file_nofollow(&link, b"nope").is_err(),
+            "write_regular_file_nofollow must reject symlink"
+        );
+        assert!(
+            write_regular_file_nofollow(&fifo, b"nope").is_err(),
+            "write_regular_file_nofollow must reject readerless FIFO without blocking"
+        );
+        write_regular_file_nofollow(&target, b"updated")?;
+        assert_eq!(std::fs::read(&target)?, b"updated");
         Ok(())
     }
 }
@@ -355,4 +365,57 @@ pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File
         ));
     }
     Ok(file)
+}
+
+/// Replaces `path` with `content`, creating it `0o600` on Unix without following a symlink,
+/// and refuses anything other than a regular file owned by the current user before truncating.
+pub(crate) fn write_regular_file_nofollow(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd =
+            rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR).map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        match std::fs::symlink_metadata(path) {
+            Ok(lmeta) => {
+                if lmeta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to follow symlink",
+                    ));
+                }
+                if !lmeta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "not a user-owned regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owned_by_current_user(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a user-owned regular file",
+        ));
+    }
+    file.set_len(0)?;
+    file.write_all(content)?;
+    Ok(())
 }

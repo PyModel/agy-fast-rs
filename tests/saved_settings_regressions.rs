@@ -103,8 +103,11 @@ fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
             .current_dir(&workspace)
             .env("GEMINI_HOME", &acp)
             .env_remove("AGY_FAST_TELEMETRY")
-            // `cargo test` sets this variable, and the server then keeps telemetry off.
+            // Test runners set these variables, and the server then keeps telemetry off.
             .env_remove("CARGO_MANIFEST_DIR")
+            .env_remove("NEXTEST_RUN_ID")
+            .env_remove("PYTEST_CURRENT_TEST")
+            .env_remove("AGY_FAST_TEST_MODE")
             .args(["--cli", "outline", "demo.rs"])
             .output()?;
         assert!(out.status.success(), "{out:?}");
@@ -169,6 +172,97 @@ fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
     assert_eq!(
         read_saved_edits_format_sync(Some(&env)),
         Some(EditsFormatMode::Array)
+    );
+    Ok(())
+}
+
+#[test]
+fn config_spill_off_purges_main_and_isolated_acp_spill_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let main_spills = home.join(".gemini/cache/agy-fast/spills");
+    let acp_root = home.join(".t3/userdata/providers/antigravity/abcd1234-0000");
+    let acp_spills = acp_root.join("cache/agy-fast/spills");
+    // Seed an isolated ACP profile plugin dir so `discover_isolated_plugin_dirs` finds it.
+    fs::create_dir_all(acp_root.join("config/plugins/agy-fast"))?;
+    fs::create_dir_all(&main_spills)?;
+    fs::create_dir_all(&acp_spills)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [
+            home.join(".gemini/cache"),
+            home.join(".gemini/cache/agy-fast"),
+            main_spills.clone(),
+            acp_root.join("cache"),
+            acp_root.join("cache/agy-fast"),
+            acp_spills.clone(),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let main_spill = main_spills.join("spill-1700000000000-read_slices-aabbccddeeff.txt");
+    let acp_spill = acp_spills.join("spill-1700000000001-quick_outline-112233445566.txt");
+    let main_note = main_spills.join("notes.txt");
+    let acp_note = acp_spills.join("notes.txt");
+    fs::write(&main_spill, "main spill excerpt")?;
+    fs::write(&acp_spill, "acp spill excerpt")?;
+    fs::write(&main_note, "keep main")?;
+    fs::write(&acp_note, "keep acp")?;
+
+    // Explicit `config --spill off` purges spills in both `~/.gemini` and isolated ACP profiles
+    // even when invoked under test-runner env vars (`CARGO_MANIFEST_DIR` / `NEXTEST_RUN_ID`).
+    let out = agy(&home)
+        .args(["config", "--spill", "off", "--json"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        parsed.get("spillCleanupNote").and_then(|v| v.as_str()),
+        Some("Removed 2 cached spill file(s).")
+    );
+    assert!(!main_spill.exists(), "main spill file must be purged");
+    assert!(
+        !acp_spill.exists(),
+        "isolated ACP spill file must be purged"
+    );
+    assert!(main_note.is_file(), "unrelated main file must stay");
+    assert!(acp_note.is_file(), "unrelated ACP file must stay");
+
+    // Invoking from inside an isolated `GEMINI_HOME` also purges `~/.gemini/cache/agy-fast/spills`.
+    fs::write(&main_spill, "main spill excerpt 2")?;
+    let out2 = agy(&home)
+        .env("GEMINI_HOME", &acp_root)
+        .args(["config", "--spill", "off", "--json"])
+        .output()?;
+    assert!(out2.status.success(), "{out2:?}");
+    assert!(
+        !main_spill.exists(),
+        "config --spill off under GEMINI_HOME must also purge ~/.gemini spills"
+    );
+
+    // Passing `--no-acp` must purge `~/.gemini` spills while leaving isolated ACP spills intact.
+    fs::write(&main_spill, "main spill excerpt 3")?;
+    fs::write(&acp_spill, "acp spill excerpt 3")?;
+    let out_no_acp = agy(&home)
+        .args(["config", "--no-acp", "--spill", "off", "--json"])
+        .output()?;
+    assert!(out_no_acp.status.success(), "{out_no_acp:?}");
+    let parsed_no_acp: serde_json::Value = serde_json::from_slice(&out_no_acp.stdout)?;
+    assert_eq!(
+        parsed_no_acp
+            .get("spillCleanupNote")
+            .and_then(|v| v.as_str()),
+        Some("Removed 1 cached spill file(s).")
+    );
+    assert!(
+        !main_spill.exists(),
+        "main spill file must still be purged under --no-acp"
+    );
+    assert!(
+        acp_spill.is_file(),
+        "isolated ACP spill file must be preserved under --no-acp"
     );
     Ok(())
 }
