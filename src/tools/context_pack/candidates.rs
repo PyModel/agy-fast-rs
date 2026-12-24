@@ -140,7 +140,8 @@ impl SourceLoader {
 }
 
 fn read_source_file(root: &Path, rel_path: &str) -> Option<CachedSourceFile> {
-    let abs_path = resolve_path(rel_path, Some(root));
+    // Indexed paths are literal. User-input resolution trims spaces and expands tildes.
+    let abs_path = root.join(rel_path);
     let raw = read_regular_file_nofollow_bounded(&abs_path, MAX_SOURCE_FILE_BYTES, false).ok()?;
     let label = abs_path.display().to_string();
     let decoded = decode_text_buffer(
@@ -202,6 +203,16 @@ fn resolve_pack_root_and_scope(
         (parent, scope)
     } else {
         (search_root.to_path_buf(), None)
+    }
+}
+
+// Preserve the selected file when callers reuse a snippet path in apply_edits.
+fn snippet_path(base_cwd: &Path, absolute: &Path) -> String {
+    let path = to_posix_path(&relative_path(base_cwd, absolute));
+    if path.starts_with(char::is_whitespace) || path.starts_with("~/") {
+        format!("./{path}")
+    } else {
+        path
     }
 }
 
@@ -493,7 +504,7 @@ fn rank_candidates(
         let generated = is_generated_path(&meta.path);
         let tokens = tokenize_code_snippet(&body_text);
         let type_ref_tokens = extract_identifier_tokens(&body_text);
-        let abs_path = resolve_path(&meta.path, Some(graph_root));
+        let abs_path = graph_root.join(&meta.path);
 
         let primary_mode = if lexical > 0.0 {
             if span_len <= MAX_FULL_SNIPPET_LINES && !lines.is_empty() {
@@ -512,7 +523,7 @@ fn rank_candidates(
 
         primary_candidates.push(PackCandidate {
             symbol_id: Some(sym_id),
-            path: to_posix_path(&relative_path(base_cwd, &abs_path)),
+            path: snippet_path(base_cwd, &abs_path),
             abs_path,
             name: meta.name,
             kind: meta.kind,
@@ -565,7 +576,7 @@ fn rank_candidates(
             dropped_boilerplate += 1;
             continue;
         }
-        let abs_path = resolve_path(&hit.rel_path, Some(graph_root));
+        let abs_path = graph_root.join(&hit.rel_path);
         let mode = if span_len <= MAX_FULL_SNIPPET_LINES && !lines.is_empty() {
             SnippetMode::Full
         } else {
@@ -573,7 +584,7 @@ fn rank_candidates(
         };
         primary_candidates.push(PackCandidate {
             symbol_id: None,
-            path: to_posix_path(&relative_path(base_cwd, &abs_path)),
+            path: snippet_path(base_cwd, &abs_path),
             abs_path,
             name: hit
                 .symbol_name

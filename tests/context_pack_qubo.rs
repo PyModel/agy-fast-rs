@@ -486,3 +486,19 @@ fn context_pack_rejects_invalid_inputs_and_supports_cli_pack() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn pack_uses_exact_file_when_names_differ_by_a_leading_space() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join(" api.rs"), "pub fn intended_receipt() {}\n")?;
+    fs::write(tmp.path().join("api.rs"), "pub fn wrong_receipt() {}\n")?;
+    let args = as_map(json!({
+        "pack": {"query": "receipt", "path": "./ api.rs", "maxChars": 1000}
+    }))?;
+    let res = run_read_slices(&args, tmp.path());
+    assert!(!res.is_error, "{}", res.text);
+    assert!(res.text.contains("./ api.rs:1-1"), "{}", res.text);
+    assert!(res.text.contains("intended_receipt"), "{}", res.text);
+    assert!(!res.text.contains("wrong_receipt"), "{}", res.text);
+    Ok(())
+}
