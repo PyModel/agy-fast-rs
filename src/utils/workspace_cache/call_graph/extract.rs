@@ -98,7 +98,11 @@ pub(crate) fn extract_file(
     language: &str,
     hash_hex: String,
     lines: &[String],
-) -> ExtractedFile {
+    expired: &dyn Fn() -> bool,
+) -> Option<ExtractedFile> {
+    if expired() {
+        return None;
+    }
     let imports = extract_imports(language, lines);
     let mut stripped_lines = strip_comments_and_strings(lines, language);
     let mut test_lines = HashSet::new();
@@ -114,6 +118,9 @@ pub(crate) fn extract_file(
     let mut normalized: Vec<(String, String, String, usize, usize)> =
         Vec::with_capacity(raw_symbols.len());
     for sym in raw_symbols {
+        if expired() {
+            return None;
+        }
         let start = sym.start_line.max(1);
         let end = sym.end_line.max(start).min(lines.len().max(1));
         if start > lines.len() {
@@ -126,21 +133,26 @@ pub(crate) fn extract_file(
         normalized.push((kind, sym.name, sig, start, end));
     }
 
+    // Only declarations starting inside this symbol can be children. Index
+    // spans separately so the outliner's declaration order remains stable.
+    let mut spans: Vec<_> = normalized.iter().map(|s| (s.3, s.4)).collect();
+    spans.sort_unstable();
     let mut symbols = Vec::with_capacity(normalized.len());
-    for (idx, (kind, name, signature, start, end)) in normalized.iter().enumerate() {
-        // Compute spans of strictly nested child symbols so container declarations (class/impl)
-        // do not absorb calls belonging to their child methods.
-        let child_spans: Vec<(usize, usize)> = normalized
-            .iter()
-            .enumerate()
-            .filter_map(|(other_idx, (_, _, _, cs, ce))| {
-                if other_idx == idx {
-                    return None;
-                }
-                let nested = *cs >= *start && *ce <= *end && (*cs > *start || *ce < *end);
-                nested.then_some((*cs, *ce))
-            })
-            .collect();
+    let mut child_spans = Vec::new();
+    for (kind, name, signature, start, end) in &normalized {
+        if expired() {
+            return None;
+        }
+        child_spans.clear();
+        let first = spans.partition_point(|(cs, _)| cs < start);
+        for &(cs, ce) in &spans[first..] {
+            if cs > *end {
+                break;
+            }
+            if ce <= *end && (cs != *start || ce != *end) {
+                child_spans.push((cs, ce));
+            }
+        }
 
         let raw_calls =
             extract_symbol_calls(&stripped_lines, *start, *end, name, &child_spans, language);
@@ -155,14 +167,14 @@ pub(crate) fn extract_file(
         });
     }
 
-    ExtractedFile {
+    Some(ExtractedFile {
         rel_path: rel_path.to_owned(),
         language: language.to_owned(),
         line_count,
         hash_hex,
         symbols,
         imports,
-    }
+    })
 }
 
 fn normalize_symbol_kind(raw: &str) -> &'static str {
@@ -657,11 +669,13 @@ fn extract_symbol_calls(
     let mut calls = Vec::new();
     let mut skipped_own_decl_name = false;
 
+    let mut children = child_spans.iter().peekable();
+    let mut covered_through = 0;
     for line_no in start_line..=end_line {
-        if child_spans
-            .iter()
-            .any(|&(cs, ce)| line_no >= cs && line_no <= ce)
-        {
+        while let Some(&(_, end)) = children.next_if(|(start, _)| *start <= line_no) {
+            covered_through = covered_through.max(end);
+        }
+        if line_no <= covered_through {
             continue;
         }
         let Some(line) = stripped_lines.get(line_no.saturating_sub(1)) else {
@@ -743,7 +757,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_handles_rust_raw_strings_and_js_template_interpolations() {
+    fn extraction_stops_before_processing_all_declarations() {
+        let lines: Vec<_> = (0..100).map(|id| format!("fn f{id}() {{}}")).collect();
+        let checks = std::cell::Cell::new(0);
+        let partial = extract_file("lib.rs", "lib.rs", "rust", String::new(), &lines, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 110
+        });
+        assert!(partial.is_none());
+        assert_eq!(checks.get(), 110);
+    }
+
+    #[test]
+    fn strip_handles_rust_raw_strings_and_js_template_interpolations() -> Result<(), String> {
         let rust_lines = vec![
             "pub fn demo() {".to_owned(),
             r#"    let s = r#"phantom_call("quoted") // still string"#.to_owned(),
@@ -757,7 +783,9 @@ mod tests {
             "rust",
             "a".repeat(64),
             &rust_lines,
-        );
+            &|| false,
+        )
+        .ok_or("unexpected cancellation")?;
         assert_eq!(ex.symbols.len(), 1);
         let calls = &ex.symbols[0].raw_calls;
         assert!(
@@ -782,7 +810,9 @@ mod tests {
             "typescript",
             "b".repeat(64),
             &ts_lines,
-        );
+            &|| false,
+        )
+        .ok_or("unexpected cancellation")?;
         assert_eq!(ts_ex.symbols.len(), 1);
         let ts_calls = &ts_ex.symbols[0].raw_calls;
         assert!(
@@ -795,5 +825,6 @@ mod tests {
                 .any(|c| c == "ignored_prose" || c == "tail_prose"),
             "template literal prose must be stripped: {ts_calls:?}"
         );
+        Ok(())
     }
 }

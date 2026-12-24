@@ -127,7 +127,7 @@ pub(crate) fn build_or_refresh_workspace_graph(
     dirty_files: &HashSet<String>,
     timeout_ms: u64,
 ) -> Result<Option<BuiltWorkspaceGraph>, String> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let walked = walk_sources(root, timeout_ms);
     let mut truncated = walked.truncated
         || walked.timed_out
@@ -223,7 +223,12 @@ pub(crate) fn build_or_refresh_workspace_graph(
     let mut ordered: Vec<(String, CachedGraphFile)> = reused.into_iter().collect();
     ordered.sort_by(|(_, a), (_, b)| a.extracted.rel_path.cmp(&b.extracted.rel_path));
 
-    let graph = assemble_call_graph(ordered.iter().map(|(_, entry)| &entry.extracted))?;
+    let graph = assemble_call_graph(ordered.iter().map(|(_, entry)| &entry.extracted), &|| {
+        if Instant::now() >= deadline {
+            return Err("call graph assembly deadline exceeded".to_owned());
+        }
+        Ok(())
+    })?;
     let files_bytes: usize = ordered.iter().map(|(_, entry)| entry.approx_bytes).sum();
     let approx_bytes = files_bytes.saturating_add(graph.approx_bytes());
     let files: IndexMap<String, CachedGraphFile> = ordered.into_iter().collect();
@@ -299,6 +304,7 @@ fn extract_chunk(
             task.language,
             hash,
             &bytes,
+            &|| Instant::now() >= deadline,
         ) else {
             continue;
         };
@@ -324,6 +330,7 @@ pub(crate) fn extract_source(
     language: &str,
     hash: [u8; 32],
     bytes: &[u8],
+    expired: &dyn Fn() -> bool,
 ) -> Option<ExtractedFile> {
     let decoded = decode_text_buffer(
         bytes,
@@ -339,17 +346,19 @@ pub(crate) fn extract_source(
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
         .collect();
-    Some(extract_file(
+    extract_file(
         label,
         rel_path,
         language,
         hex::encode(hash),
         &lines,
-    ))
+        expired,
+    )
 }
 
 pub(crate) fn assemble_call_graph<'a>(
     entries: impl ExactSizeIterator<Item = &'a ExtractedFile>,
+    check_budget: &dyn Fn() -> Result<(), String>,
 ) -> Result<CallGraph, String> {
     let mut files = Vec::with_capacity(entries.len());
     let mut symbols = Vec::new();
@@ -358,6 +367,7 @@ pub(crate) fn assemble_call_graph<'a>(
     let mut raw_call_names = Vec::new();
 
     for (file_idx, ex) in entries.enumerate() {
+        check_budget()?;
         let file_id =
             u32::try_from(file_idx).map_err(|_| "too many files in call graph".to_owned())?;
         files.push(GraphFile {
@@ -374,6 +384,7 @@ pub(crate) fn assemble_call_graph<'a>(
             });
         }
         for sym in &ex.symbols {
+            check_budget()?;
             let sym_id = u32::try_from(symbols.len())
                 .map_err(|_| "too many symbols in call graph".to_owned())?;
             symbols.push(GraphSymbol {
@@ -394,7 +405,8 @@ pub(crate) fn assemble_call_graph<'a>(
     }
 
     let mut graph = CallGraph::new(files, symbols, imports, raw_call_offsets, raw_call_names);
-    graph.rebuild_edges()?;
+    graph.rebuild_edges(check_budget)?;
+    check_budget()?;
     graph.validate()?;
     Ok(graph)
 }

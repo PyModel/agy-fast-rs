@@ -468,25 +468,17 @@ async fn await_stream_drain(
     }
 }
 
-pub(crate) async fn spawn_and_collect(
-    command_or_bin: &str,
-    args: &[String],
-    shell_mode: ShellMode,
-    opts: &ExecOptions,
-) -> ExecResult {
-    let spawn_env = match opts.env.as_ref() {
-        Some(map) => Arc::new(map.clone()),
-        None => Arc::new(build_spawn_env(None)),
-    };
-    spawn_and_collect_with_env(command_or_bin, args, shell_mode, opts, spawn_env).await
-}
+mod direct;
+pub use direct::exec_binary_async;
+pub(crate) use direct::{exec_binary_bytes, spawn_and_collect};
 
-pub(crate) async fn spawn_and_collect_with_env(
+async fn spawn_and_collect_with_env(
     command_or_bin: &str,
     args: &[String],
     shell_mode: ShellMode,
     opts: &ExecOptions,
     spawn_env: Arc<HashMap<String, String>>,
+    raw_stdout: Option<&mut Vec<u8>>,
 ) -> ExecResult {
     if opts
         .cancel
@@ -732,7 +724,12 @@ pub(crate) async fn spawn_and_collect_with_env(
     tree_guard.disarm();
 
     ExecResult {
-        stdout: decode_process_output(&stdout_bytes, stdout_trunc),
+        stdout: if let Some(raw) = raw_stdout {
+            *raw = stdout_bytes;
+            String::new()
+        } else {
+            decode_process_output(&stdout_bytes, stdout_trunc)
+        },
         stderr: decode_process_output(&stderr_bytes, stderr_trunc),
         exit_code,
         signal,
@@ -916,11 +913,6 @@ fn try_parse_direct_unix_command(
     Some((resolved_bin, args))
 }
 
-/// Executes a binary directly (no shell) and collects bounded stdout/stderr.
-pub async fn exec_binary_async(bin: &str, args: &[String], opts: &ExecOptions) -> ExecResult {
-    spawn_and_collect(bin, args, ShellMode::Probe, opts).await
-}
-
 /// Executes a shell command (POSIX `sh -c` on Unix, routed via `plan_windows_shell_route`
 /// on Windows) with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never` injected when unset.
 pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecResult {
@@ -954,6 +946,7 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
                 ShellMode::None,
                 opts,
                 Arc::clone(&spawn_env),
+                None,
             )
             .await;
             // Fall back to POSIX shell if direct exec failed with ENOEXEC (e.g. shebang-less script).
@@ -968,12 +961,14 @@ pub async fn run_shell_command_async(command: &str, opts: &ExecOptions) -> ExecR
                     ShellMode::PosixDefault,
                     opts,
                     spawn_env,
+                    None,
                 )
                 .await;
             }
             return res;
         }
-        spawn_and_collect_with_env(command, &[], ShellMode::PosixDefault, opts, spawn_env).await
+        spawn_and_collect_with_env(command, &[], ShellMode::PosixDefault, opts, spawn_env, None)
+            .await
     }
 }
 

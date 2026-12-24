@@ -16,7 +16,8 @@ use tokio::sync::Semaphore;
 
 use crate::tools::batch_search::git::non_interactive_git_env;
 use crate::tools::batch_search::{QueryBudgetContext, SearchQuery, clamp_usize_opt};
-use crate::utils::exec_utils::{ExecOptions, exec_binary_async};
+use crate::utils::exec_utils::ExecOptions;
+use crate::utils::exec_utils::spawn::exec_binary_bytes;
 use crate::utils::fs_utils::{HARDENED_GIT_CONFIG_ARGS, relative_path, to_posix_path};
 use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::call_graph::diff::{analyze_changed_diff, render_changed_human};
@@ -260,7 +261,9 @@ async fn fetch_hardened_git_diff(
     if let Some(scope) = path_scope {
         args.push(scope);
     }
-    run_git(graph_root, staged, &args, MAX_IMPACT_GIT_DIFF_BYTES, budget).await
+    let (diff, truncated) =
+        run_git(graph_root, staged, &args, MAX_IMPACT_GIT_DIFF_BYTES, budget).await?;
+    Ok((String::from_utf8_lossy(&diff).into_owned(), truncated))
 }
 
 async fn run_git(
@@ -269,7 +272,7 @@ async fn run_git(
     command: &[&str],
     max_bytes: usize,
     budget: &ImpactBudget,
-) -> Result<(String, bool), String> {
+) -> Result<(Vec<u8>, bool), String> {
     let label = if staged { "@staged" } else { "@changed" };
     let remaining_ms = budget.remaining_ms()?;
     let args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
@@ -288,7 +291,7 @@ async fn run_git(
         env: Some(env),
         cancel: Some(Arc::clone(&budget.cancelled)),
     };
-    let res = exec_binary_async("git", &args, &opts).await;
+    let (stdout, res) = exec_binary_bytes("git", &args, &opts).await;
     if let Some(err) = res.error {
         return Err(format!("impact {label} could not run git: {err}"));
     }
@@ -303,7 +306,7 @@ async fn run_git(
             format!("impact {label} failed to read git data: {detail}")
         });
     }
-    Ok((res.stdout, res.truncated))
+    Ok((stdout, res.truncated))
 }
 
 fn split_pattern_file_and_symbol(

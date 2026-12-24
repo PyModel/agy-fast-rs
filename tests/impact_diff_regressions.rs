@@ -176,3 +176,22 @@ async fn changed_contracts_combine_both_signatures_without_duplicates() -> TestR
     assert!(!text.contains("Unrelated"), "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn staged_impact_preserves_raw_utf16_blob_boundaries() -> TestResult {
+    let tmp = repository("pub fn cost() -> i32 { 1 }\n", "fn invoice() { cost(); }\n")?;
+    let root = tmp.path();
+    let utf16 = "\u{feff}fn receipt() { cost(); }\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    fs::write(root.join("a.rs"), utf16)?;
+    fs::write(root.join("lib.rs"), "pub fn cost() -> i32 { 2 }\n")?;
+    git(root, &["add", "--", "lib.rs", "a.rs"])?;
+    fs::remove_file(root.join("a.rs"))?;
+    let text = query(root, "@staged", 4000).await?;
+    assert!(text.contains("receipt (function) a.rs:1"), "{text}");
+    assert!(text.contains("invoice (function) callers.rs:1"), "{text}");
+    assert!(!text.contains("graph incomplete"), "{text}");
+    Ok(())
+}

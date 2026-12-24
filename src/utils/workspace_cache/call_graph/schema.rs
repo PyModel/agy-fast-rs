@@ -232,7 +232,10 @@ impl CallGraph {
     ///
     /// # Errors
     /// Returns an error if symbol/edge counts overflow `u32` or raw offsets are malformed.
-    pub(crate) fn rebuild_edges(&mut self) -> Result<(), String> {
+    pub(crate) fn rebuild_edges(
+        &mut self,
+        check_budget: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         let symbol_count = self.symbols.len();
         u32::try_from(symbol_count).map_err(|_| "call graph has too many symbols".to_owned())?;
         validate_offsets(
@@ -244,6 +247,7 @@ impl CallGraph {
 
         let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
         for (index, symbol) in self.symbols.iter().enumerate() {
+            check_budget()?;
             let id = u32::try_from(index).map_err(|_| "symbol id overflow".to_owned())?;
             if symbol.id != id {
                 return Err(format!(
@@ -275,6 +279,7 @@ impl CallGraph {
         let mut targets = Vec::new();
 
         for source in 0..symbol_count {
+            check_budget()?;
             let source_id = u32::try_from(source).map_err(|_| "symbol id overflow".to_owned())?;
             let start = usize::try_from(self.raw_call_offsets[source]).unwrap_or(0);
             let end = usize::try_from(self.raw_call_offsets[source + 1]).unwrap_or(start);
@@ -287,6 +292,7 @@ impl CallGraph {
                 };
                 let mut has_same_file = false;
                 for &id in candidates {
+                    check_budget()?;
                     if let Some(cand_sym) = self.symbols.get(usize::try_from(id).unwrap_or(0))
                         && cand_sym.file_id == source_file
                     {
@@ -301,6 +307,7 @@ impl CallGraph {
                 }
                 if candidates.len() <= MAX_CROSS_FILE_FANOUT {
                     for &id in candidates {
+                        check_budget()?;
                         if id != source_id {
                             targets.push(id);
                         }
@@ -311,6 +318,7 @@ impl CallGraph {
                     continue;
                 };
                 for &id in candidates {
+                    check_budget()?;
                     if id == source_id {
                         continue;
                     }
@@ -359,6 +367,7 @@ impl CallGraph {
         let mut next = rev_offsets.clone();
         let mut caller_sources = vec![0u32; callee_targets.len()];
         for source in 0..symbol_count {
+            check_budget()?;
             let source_id = u32::try_from(source).map_err(|_| "symbol id overflow".to_owned())?;
             let start = usize::try_from(callee_offsets[source]).unwrap_or(0);
             let end = usize::try_from(callee_offsets[source + 1]).unwrap_or(start);
