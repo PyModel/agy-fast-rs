@@ -386,8 +386,16 @@ pub(super) async fn render_content_query_section(
     };
     let context_lines = clamp_usize_opt(query.context_lines.as_ref(), 0, MAX_CONTEXT_LINES, 0);
     let (file_lines, dedup_note) = if want_dedup || want_group_noisy {
-        let prepared = prepare_match_set(&res.files, want_dedup, want_group_noisy, context_lines);
-        let note = if prepared.collapsed_duplicates > 0 {
+        let prepared = prepare_match_set(
+            &res.files,
+            want_dedup,
+            want_group_noisy,
+            context_lines,
+            Some(budget.call_deadline),
+        );
+        let note = if prepared.dedup_skipped_budget {
+            "\n... [dedup skipped: call time budget reached]".to_owned()
+        } else if prepared.collapsed_duplicates > 0 {
             format!(
                 "\n... [dedup: collapsed {} near-duplicate match(es)]",
                 prepared.collapsed_duplicates
@@ -403,6 +411,7 @@ pub(super) async fn render_content_query_section(
                     &item.file,
                     &item.line_notes,
                     &item.line_similar_counts,
+                    item.collapsed_match_lines,
                     item.group_divider,
                 )
             })

@@ -41,17 +41,28 @@ pub(in super::super) struct FileLines {
     number_sizes: Vec<usize>,
     /// Total duplicates collapsed onto canonical matches in this file.
     collapsed_similar: usize,
+    /// Match line numbers in this file that were collapsed into another canonical match.
+    /// Treated as contiguous distance-bridging anchors for surviving context lines without
+    /// rendering the collapsed match lines themselves.
+    collapsed_match_lines: BTreeSet<usize>,
 }
 
 impl FileLines {
     pub(in super::super) fn new(file: &FileMatches) -> Self {
-        Self::from_prepared(file, &HashMap::new(), &HashMap::new(), None)
+        Self::from_prepared(
+            file,
+            &HashMap::new(),
+            &HashMap::new(),
+            BTreeSet::new(),
+            None,
+        )
     }
 
     pub(in super::super) fn from_prepared(
         file: &FileMatches,
         line_notes: &HashMap<usize, String>,
         line_similar_counts: &HashMap<usize, usize>,
+        collapsed_match_lines: BTreeSet<usize>,
         group_divider: Option<String>,
     ) -> Self {
         let mut matches = Vec::new();
@@ -117,6 +128,7 @@ impl FileLines {
             text_sizes,
             number_sizes,
             collapsed_similar,
+            collapsed_match_lines,
         }
     }
 
@@ -169,6 +181,19 @@ impl Pick<'_> {
                 .iter()
                 .take(self.texts)
                 .any(|line| line.number == number)
+    }
+
+    /// True when every intermediate line strictly between a shown match and `target`
+    /// is either displayed or a deduplicated match line collapsed by `dedup`.
+    fn has_contiguous_anchor_path(&self, matched_line: usize, target: usize) -> bool {
+        let (start, end) = if matched_line < target {
+            (matched_line + 1, target)
+        } else {
+            (target + 1, matched_line)
+        };
+        (start..end).all(|line_no| {
+            self.shows(line_no) || self.file.collapsed_match_lines.contains(&line_no)
+        })
     }
 
     fn render(&self) -> String {
@@ -309,15 +334,14 @@ impl MatchSection {
                 let file = pick.file;
                 for matched in file.matches.iter().take(pick.texts) {
                     let before = matched.number.checked_sub(distance);
-                    let candidates = [
-                        before.map(|number| (number, number + 1)),
-                        Some((matched.number + distance, matched.number + distance - 1)),
-                    ];
-                    for (number, neighbor) in candidates.into_iter().flatten() {
+                    let candidates = [before, Some(matched.number + distance)];
+                    for number in candidates.into_iter().flatten() {
                         let Some(line) = file.contexts.get(&number) else {
                             continue;
                         };
-                        if pick.contexts.contains(&number) || !pick.shows(neighbor) {
+                        if pick.contexts.contains(&number)
+                            || !pick.has_contiguous_anchor_path(matched.number, number)
+                        {
                             continue;
                         }
                         let grown = used + Size::of(&line.text);
@@ -512,7 +536,7 @@ mod tests {
         let section = MatchSection {
             header: "## Query 1 [text] build_item".to_owned(),
             files: vec![
-                FileLines::from_prepared(&file, &notes, &similar, None),
+                FileLines::from_prepared(&file, &notes, &similar, BTreeSet::new(), None),
                 FileLines::new(&file2),
             ],
             is_capped: false,
