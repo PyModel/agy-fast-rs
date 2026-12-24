@@ -518,7 +518,7 @@ mod tests {
         if rustix::process::geteuid().as_raw() != 0 {
             use std::os::unix::fs::PermissionsExt;
             let original = std::fs::metadata(&path)?.permissions();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
             let denied = lookup();
             std::fs::set_permissions(&path, original)?;
             assert!(matches!(denied, Bm25LoadOutcome::SkippedPermissionDenied));
