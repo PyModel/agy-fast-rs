@@ -271,7 +271,7 @@ fn build_file_entry(
             extracted
         };
 
-    let generated_header = has_generated_header(&decoded.content);
+    let generated_header = has_generated_header(rel_path, &decoded.content);
     let chunks_vec = chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header);
     let approx_bytes: usize = chunks_vec.iter().map(CachedBm25Chunk::approx_bytes).sum();
     Some(CachedBm25File {
