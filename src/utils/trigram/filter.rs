@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{FileStamp, GramQuery, four_gram};
 
@@ -156,12 +157,19 @@ pub(crate) struct IndexedFile {
     pub(crate) contents: IndexedContents,
 }
 
+#[derive(Debug)]
+struct TrackedFile {
+    file: IndexedFile,
+    last_used: AtomicU64,
+}
+
 /// Summaries of every file a content search has read, keyed by path.
 #[derive(Debug)]
 pub struct WorkspaceTrigramIndex {
-    files: HashMap<String, IndexedFile>,
+    files: HashMap<String, TrackedFile>,
     words: usize,
     max_words: usize,
+    clock: AtomicU64,
 }
 
 /// 64 MiB of filters, which is several large repositories.
@@ -174,11 +182,16 @@ impl Default for WorkspaceTrigramIndex {
             files: HashMap::new(),
             words: 0,
             max_words: MAX_FILTER_WORDS,
+            clock: AtomicU64::new(0),
         }
     }
 }
 
 impl WorkspaceTrigramIndex {
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
     /// Returns `true` when `path` has been recorded, whether or not it can be ruled out.
     #[must_use]
     pub fn contains_path(&self, path: &str) -> bool {
@@ -204,12 +217,39 @@ impl WorkspaceTrigramIndex {
         self.invalidate_path(&path);
         let added = file.contents.heap_words();
         if self.words + added > self.max_words || self.files.len() >= MAX_INDEXED_FILES {
-            // Starting over keeps the bound simple. Whatever is still in use comes straight back.
-            self.files.clear();
-            self.words = 0;
+            if added >= self.max_words {
+                self.files.clear();
+                self.words = 0;
+            } else {
+                let target_words = (self.max_words.saturating_mul(3) / 4).saturating_sub(added);
+                let target_files = (MAX_INDEXED_FILES.saturating_mul(3) / 4).saturating_sub(1);
+                let mut order: Vec<(u64, String)> = self
+                    .files
+                    .iter()
+                    .map(|(k, v)| (v.last_used.load(Ordering::Relaxed), k.clone()))
+                    .collect();
+                order.sort_unstable_by_key(|(tick, _)| *tick);
+                for (_, key) in order {
+                    if self.words <= target_words && self.files.len() <= target_files {
+                        break;
+                    }
+                    if let Some(evicted) = self.files.remove(&key) {
+                        self.words = self
+                            .words
+                            .saturating_sub(evicted.file.contents.heap_words());
+                    }
+                }
+            }
         }
+        let tick = self.next_tick();
         self.words += added;
-        self.files.insert(path, file);
+        self.files.insert(
+            path,
+            TrackedFile {
+                file,
+                last_used: AtomicU64::new(tick),
+            },
+        );
     }
 
     /// `true` while `files` fit and leave a quarter of the index free.
@@ -221,18 +261,20 @@ impl WorkspaceTrigramIndex {
 
     pub fn invalidate_path(&mut self, path: &str) {
         if let Some(old) = self.files.remove(path) {
-            self.words -= old.contents.heap_words();
+            self.words = self.words.saturating_sub(old.file.contents.heap_words());
         }
     }
 
     pub(crate) fn get(&self, path: &str) -> Option<&IndexedFile> {
-        self.files.get(path)
+        let entry = self.files.get(path)?;
+        entry.last_used.store(self.next_tick(), Ordering::Relaxed);
+        Some(&entry.file)
     }
 
     /// For saving the index, which only Unix does.
     #[cfg(unix)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &IndexedFile)> {
-        self.files.iter()
+        self.files.iter().map(|(k, v)| (k, &v.file))
     }
 
     /// Returns the recorded paths that may contain all `required_trigrams`. A path that is not
@@ -247,7 +289,7 @@ impl WorkspaceTrigramIndex {
         );
         self.files
             .iter()
-            .filter(|(_, file)| file.contents.admits(&query))
+            .filter(|(_, tracked)| tracked.file.contents.admits(&query))
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -348,5 +390,26 @@ mod tests {
         assert!(index.candidate_paths(&[150]).contains("b"));
         index.invalidate_path("b");
         assert_eq!(index.words, 0);
+    }
+
+    #[test]
+    fn lru_overflow_evicts_cold_entries_and_preserves_hot_entries() {
+        let mut index = WorkspaceTrigramIndex {
+            max_words: 6,
+            ..WorkspaceTrigramIndex::default()
+        };
+        for i in 0..6 {
+            index.upsert_file(format!("f{i}"), Some(vec![i + 1]));
+        }
+        assert_eq!(index.words, 6);
+        assert!(index.get("f0").is_some());
+        index.upsert_file("f6".into(), Some(vec![99]));
+        assert!(index.words <= 6);
+        assert!(index.contains_path("f0"), "hot entry must survive overflow");
+        assert!(index.contains_path("f6"), "newly inserted entry must exist");
+        assert!(
+            !index.contains_path("f1"),
+            "oldest cold entry should be evicted"
+        );
     }
 }

@@ -508,7 +508,20 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     };
     warn_skipped_files(&opts.skipped_files);
     let sessions_analyzed = metrics.as_ref().map_or(0, |m| m.sessions);
-    let recs = suggest::generate_tuning_recommendations(metrics.as_ref(), None);
+    let telemetry_filter = crate::phase2::telemetry::TelemetryFilter {
+        since_ms: window_opts
+            .since_ms
+            .map(|ms| u64::try_from(ms).unwrap_or(0)),
+        until_ms: window_opts
+            .until_ms
+            .map(|ms| u64::try_from(ms).unwrap_or(0)),
+        ..crate::phase2::telemetry::TelemetryFilter::default()
+    };
+    let recs = suggest::generate_tuning_recommendations_for_window(
+        metrics.as_ref(),
+        None,
+        &telemetry_filter,
+    );
     if as_json {
         let payload = serde_json::json!({
             "sessionsAnalyzed": sessions_analyzed,

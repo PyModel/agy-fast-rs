@@ -60,6 +60,7 @@ fn sample_event(tool: &str, ok: bool, error_code: Option<&str>, total_us: u64) -
         wire_clamped: false,
         drift_recovered: 0,
         rollback_triggered: false,
+        checks_failed: 0,
         ok,
         error_code: error_code.map(str::to_owned),
         error_summary: error_code.map(|c| format!("simulated {c}")),

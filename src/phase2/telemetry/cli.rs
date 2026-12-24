@@ -128,6 +128,13 @@ pub fn format_summary_markdown(
             summary.cache_misses_total,
         );
     }
+    let checks_failed_total: u64 = summary.by_tool.iter().map(|t| t.checks_failed_total).sum();
+    if checks_failed_total > 0 {
+        let _ = writeln!(
+            out,
+            "- **Check Failures:** {checks_failed_total} failed check/verify runs",
+        );
+    }
 
     out.push_str(
         "\n| Tool | Calls | Errors | p50 | p95 | Avg Batch | Tokens Saved | Comp. | Cache Hit |\n",

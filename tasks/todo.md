@@ -1,3 +1,25 @@
+# Telemetry Audit Robustness & Performance Fixes
+
+Branch: `fix/telemetry-audit-robustness` (base: `origin/main` `cbeba57`).
+
+## Acceptance Criteria
+
+- [x] `S1` `context_notice::user_came_back` persists a bounded, no-follow incremental scan cursor (`<conv>.ctx`) verified by line boundary and 64-byte tail fingerprint, avoiding repeated full-transcript scans while preserving rewrite/truncation safety and auto-pruning.
+- [x] `S2` `routing_hook::observe` matches `mcp_tool` / `call_mcp_tool` strictly on server/tool keys instead of arbitrary argument string values, and `PostToolUse` defensively ignores error/denied tool calls (`S3` live premise refuted against 38 CLI sessions and `77b82b7`).
+- [x] `S4` `benchmark::suggest` keeps `swarm-low-coverage` and `run-checks-full-overuse` visible at `info` severity with mitigation-aware guidance when `swarmRules=true` / `spill=true` instead of silently dropping them.
+- [x] `S5` `telemetry::decisions` tracks which tools emitted `corrupted_host_args` (`corrupted_arg_tools`) so `editsFormat=string` only mitigates/clears tools covered by string-mode schemas (`apply_edits`, `read_slices`).
+- [x] `S6` `read_slices` tool schema honors `compat.edits_format == ResolvedEditsFormat::String` (dynamic schema provider, stringified `slices` description, nested stringified `ranges` support, and stringified `batch_size` accounting).
+- [x] `S7` Over-budget `quick_outline` and `read_slices` responses spill full untruncated content via `SpillToolName::QuickOutline` / `SpillToolName::ReadSlices`, reserve space cleanly for the spill footer, and record `raw_bytes`, `spilled_bytes`, and `wire_clamped` telemetry.
+- [x] `S8` `telemetry::decisions` triggers `apply_edits` hunk/rev miss warnings at `>= 10%` once `calls >= 10` (preserving `>= 25%` at `4..9` calls) and emits `telemetry-low-skeleton-cache-hit-rate` only when cold `--cli` invocations drive at least half of skeleton misses (`>= 5` CLI misses, `>= 10` total lookups, `< 15%` hit rate) so healthy single-pass MCP `quick_outline` sessions do not false-alert.
+- [x] `S9` Telemetry records `checks_failed` on `TelemetryEvent` and `checks_failed_total` on `ToolTelemetryStats` for failing `run_checks` commands and failing `apply_edits` inline `verify` commands without altering MCP `is_error: false`.
+- [x] `S10` `TextCache` and `WorkspaceTrigramIndex` use bounded lock-free-tick LRU eviction down to 75% capacity on overflow instead of full-cache clears; `indexDiskCache` is supported as an optional saved setting (default `false`, preserving `F9a`).
+- [x] `S11` `session_start` overlaps `consume_snapshot_update_notice` and `resolve_host_compat` inside `tokio::join!` with `build_session_snapshot` and tightens snapshot git timeouts (`500 ms` primary / `250 ms` `-uno` fallback).
+- [x] `S12` `doctor` reports `"windowHours": 24` in telemetry JSON, labels text output `telemetry=on (24h: N calls/M err)`, and reuses that same 24h `TelemetrySummary` in `doctor --tune` without a second disk read; `benchmark suggest` applies its `--days` / `--since` / `--until` window to telemetry recommendations via `generate_tuning_recommendations_for_window`.
+- [x] `S13` Shared `is_test_runner_env` helper guards both telemetry and spill defaults under `CARGO_MANIFEST_DIR`, `NEXTEST_RUN_ID`, `PYTEST_CURRENT_TEST`, and `AGY_FAST_TEST_MODE`.
+- [x] `V2` Unit/integration regression tests added, all maintained source files stay `<= 1,000` lines, and full `./scripts/check.sh` passes cleanly.
+
+---
+
 # Live Session Monitoring & 0.9.x Robustness / Performance Fixes
 
 Branch: `fix/session-perf-and-robustness` (PR #65).
@@ -26,3 +48,9 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 - Cold `--cli search` on `agy-fast-rs`: wall `133.3 ms -> 18.2 ms` (7.3x faster), internal `127.9 ms -> 11.1 ms` (11.5x faster), `trigram_misses` `1 -> 0`.
 - `doctor --json` on `agy 1.6.2`: `ok=true`, `cliSkills.mayHideMcpTools=false`.
 - `session-start` on a Bun + pnpm monorepo: `Env: pnpm | test: bun` (and install-only `bunfig.toml` preserves subproject test runners).
+
+## Open feature stack verification
+
+- [ ] Preserve delta tracking, range validation, and spill output across the base merge.
+- [ ] Verify review findings and run the repository gate on each updated branch.
+- [ ] Confirm remote checks and review status for each published head.

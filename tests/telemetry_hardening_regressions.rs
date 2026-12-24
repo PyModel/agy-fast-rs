@@ -74,6 +74,7 @@ fn sample_apply_edits_event(total_us: u64, verify_us: u64) -> TelemetryEvent {
         wire_clamped: false,
         drift_recovered: 0,
         rollback_triggered: false,
+        checks_failed: 0,
         ok: true,
         error_code: None,
         error_summary: None,
