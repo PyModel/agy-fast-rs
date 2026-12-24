@@ -20,8 +20,7 @@ pub(super) struct RenderOptions<'a> {
     pub(super) outline_mode: OutlineMode,
     pub(super) max_chars: usize,
     pub(super) fallback: bool,
-    pub(super) delta: bool,
-    pub(super) session_id: Option<&'a str>,
+    pub(super) session: &'a mut ActiveReadSession,
 }
 
 pub(super) fn render_slices(
@@ -29,13 +28,13 @@ pub(super) fn render_slices(
     outlines: &[String],
     slices: &[RawSliceRequest],
     symbol_requests: &[SymbolSliceRequest],
-    opts: &RenderOptions<'_>,
+    opts: RenderOptions<'_>,
 ) -> ReadSlicesResult {
     let outline_mode = opts.outline_mode;
     let max_chars = opts.max_chars;
     let fallback = opts.fallback;
-    let delta = opts.delta;
-    let mut read_session = ActiveReadSession::open(opts.session_id, delta);
+    let read_session = opts.session;
+    let delta = !matches!(read_session, ActiveReadSession::Noop);
     let max_bytes = super::DEFAULT_INLINE_MAX_BYTES;
     let mut remaining_suggest_hints = 5usize;
     let mut section_entries: Vec<RenderedSection> = Vec::new();
@@ -712,7 +711,6 @@ pub(super) fn render_slices(
                 candidate.end_line,
             );
         }
-        read_session.commit();
         return ReadSlicesResult {
             text: joined,
             is_error: false,
@@ -762,11 +760,17 @@ pub(super) fn render_slices(
     let body_max_bytes_base = max_bytes.saturating_sub(reserved_bytes);
 
     let mut spill_reservation = if is_spill_enabled(None) {
-        let full_spill_content = section_entries
+        let mut full_spill_content = section_entries
             .iter()
             .map(RenderedSection::full_text)
             .collect::<Vec<_>>()
             .join(separator);
+        if delta {
+            full_spill_content.insert_str(
+                0,
+                "Delta output. Repeat with delta disabled to retrieve unchanged ranges.\n\n",
+            );
+        }
         let raw_spill_len = u64::try_from(full_spill_content.len()).unwrap_or(u64::MAX);
         reserve_spill(&ReserveSpillOptions {
             tool: opts.spill_tool,
@@ -885,8 +889,7 @@ pub(super) fn render_slices(
         }
     }
 
-    record_emitted_within_fitted_sections(&mut read_session, &fitted_parts, &emitted_candidates);
-    read_session.commit();
+    record_emitted_within_fitted_sections(read_session, &fitted_parts, &emitted_candidates);
 
     let mut combined_footer = String::new();
     if !actual_footer.is_empty()
@@ -898,7 +901,7 @@ pub(super) fn render_slices(
     if let Some((mut reservation, raw_spill_len)) = spill_reservation.take()
         && utf16_len(&body) + utf16_len(&combined_footer) + reservation.footer_chars <= max_chars
         && body.len() + combined_footer.len() + reservation.footer_bytes <= max_bytes
-        && let Some(spill_footer) = reservation.commit()
+        && let Some(spill_footer) = reservation.commit_with_delta(delta)
     {
         crate::utils::telemetry::record_spilled_bytes(raw_spill_len);
         combined_footer.push_str(&spill_footer);
