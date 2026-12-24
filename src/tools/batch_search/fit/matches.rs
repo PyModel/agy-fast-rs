@@ -1,10 +1,10 @@
 //! The matches of one content query, with text where it fits and line numbers everywhere else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::content::{FileMatches, format_matched_file_header};
 use super::super::format::{MAX_SEARCH_LINE_CHARS, format_line_snippet};
-use super::locations::{FileLocations, fit_locations, numbers_label, numbers_text};
+use super::locations::{FileLocations, fit_locations, numbers_label};
 use super::{Fitted, Size};
 
 /// How many matches show their text when the caller sets no `maxResults`.
@@ -26,6 +26,7 @@ pub(in super::super) struct MatchSection {
 
 struct Line {
     number: usize,
+    number_label: String,
     text: String,
 }
 
@@ -38,18 +39,50 @@ pub(in super::super) struct FileLines {
     text_sizes: Vec<Size>,
     /// `number_sizes[k]` is the size of the line numbers from match `k` on.
     number_sizes: Vec<usize>,
+    /// Total duplicates collapsed onto canonical matches in this file.
+    collapsed_similar: usize,
 }
 
 impl FileLines {
     pub(in super::super) fn new(file: &FileMatches) -> Self {
+        Self::from_prepared(file, &HashMap::new(), &HashMap::new(), None)
+    }
+
+    pub(in super::super) fn from_prepared(
+        file: &FileMatches,
+        line_notes: &HashMap<usize, String>,
+        line_similar_counts: &HashMap<usize, usize>,
+        group_divider: Option<String>,
+    ) -> Self {
         let mut matches = Vec::new();
         let mut contexts = BTreeMap::new();
+        let mut collapsed_similar = 0usize;
         for line in &file.lines {
             let mark = if line.is_match { ':' } else { '-' };
+            let suffix = if line.is_match {
+                line_notes.get(&line.line_number).map_or("", String::as_str)
+            } else {
+                ""
+            };
+            let similar = if line.is_match {
+                line_similar_counts
+                    .get(&line.line_number)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            collapsed_similar = collapsed_similar.saturating_add(similar);
+            let number_label = if similar > 0 {
+                format!("{} (+{similar} similar)", line.line_number)
+            } else {
+                line.line_number.to_string()
+            };
             let rendered = Line {
                 number: line.line_number,
+                number_label,
                 text: format!(
-                    "\n  {}{mark} {}",
+                    "\n  {}{mark} {}{suffix}",
                     line.line_number,
                     format_line_snippet(line, MAX_SEARCH_LINE_CHARS)
                 ),
@@ -69,16 +102,21 @@ impl FileLines {
         let mut number_sizes = vec![0];
         let mut total = 0;
         for line in matches.iter().rev() {
-            total += line.number.to_string().len() + ", ".len();
+            total += line.number_label.len() + ", ".len();
             number_sizes.push(total);
         }
         number_sizes.reverse();
+        let header = match group_divider {
+            Some(divider) => format!("{divider}\n{}", format_matched_file_header(file)),
+            None => format!("\n{}", format_matched_file_header(file)),
+        };
         Self {
-            header: format!("\n{}", format_matched_file_header(file)),
+            header,
             matches,
             contexts,
             text_sizes,
             number_sizes,
+            collapsed_similar,
         }
     }
 
@@ -99,13 +137,18 @@ impl FileLines {
             }
     }
 
-    /// The line numbers from match `texts` on.
-    fn numbers(&self, texts: usize) -> Vec<usize> {
-        self.matches
+    /// Formatted line labels from match `texts` on (preserving `(+N similar)` notes).
+    fn rendered_numbers_text(&self, texts: usize) -> String {
+        let remaining = self.matches.get(texts..).unwrap_or_default();
+        if remaining.is_empty() {
+            return String::new();
+        }
+        let joined = remaining
             .iter()
-            .skip(texts)
-            .map(|line| line.number)
-            .collect()
+            .map(|line| line.number_label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{}{joined}", numbers_label(texts > 0, remaining.len()))
     }
 }
 
@@ -138,10 +181,7 @@ impl Pick<'_> {
         lines.sort_by_key(|line| line.number);
         let mut text = self.file.header.clone();
         text.extend(lines.iter().map(|line| line.text.as_str()));
-        text.push_str(&numbers_text(
-            self.texts > 0,
-            &self.file.numbers(self.texts),
-        ));
+        text.push_str(&self.file.rendered_numbers_text(self.texts));
         text
     }
 }
@@ -207,9 +247,16 @@ impl MatchSection {
             let files: Vec<FileLocations> = self
                 .files
                 .iter()
-                .map(|file| FileLocations {
-                    header: file.header.clone(),
-                    numbers: file.numbers(0),
+                .map(|file| {
+                    let header = if file.collapsed_similar > 0 {
+                        format!("{} (+{} similar)", file.header, file.collapsed_similar)
+                    } else {
+                        file.header.clone()
+                    };
+                    FileLocations {
+                        header,
+                        numbers: file.matches.iter().map(|line| line.number).collect(),
+                    }
                 })
                 .collect();
             return fit_locations(&self.header, &files, self.is_capped, &self.footer, budget);
@@ -313,6 +360,7 @@ mod tests {
                     .collect(),
                 count: None,
                 encoding: None,
+                is_generated_header: false,
             })
             .map(|file| FileLines::new(&file))
             .collect();
@@ -415,6 +463,81 @@ mod tests {
         }
         assert!(
             text.ends_with("\n... [7 of 90 matches shown with text, the others by line number]")
+        );
+    }
+
+    #[test]
+    fn collapsed_similar_counts_survive_tight_budget_fallback() {
+        let file = FileMatches {
+            file: "src/app.rs".to_owned(),
+            lines: vec![
+                SearchLine {
+                    line_number: 10,
+                    text: "let alpha = build_item(1);".to_owned(),
+                    is_match: true,
+                    match_start: Some(0),
+                    match_end: None,
+                },
+                SearchLine {
+                    line_number: 20,
+                    text: "let beta = build_item(2);".to_owned(),
+                    is_match: true,
+                    match_start: Some(0),
+                    match_end: None,
+                },
+            ],
+            count: None,
+            encoding: None,
+            is_generated_header: false,
+        };
+        let file2 = FileMatches {
+            file: "src/second_module_with_long_name.rs".to_owned(),
+            lines: (1..=10)
+                .map(|ln| SearchLine {
+                    line_number: ln * 10,
+                    text: format!("let other_{ln} = build_item({ln});"),
+                    is_match: true,
+                    match_start: Some(0),
+                    match_end: None,
+                })
+                .collect(),
+            count: None,
+            encoding: None,
+            is_generated_header: false,
+        };
+        let mut notes = HashMap::new();
+        notes.insert(20, "\n    + 2 similar: src/b.rs:5, src/c.rs:9".to_owned());
+        let mut similar = HashMap::new();
+        similar.insert(20, 2);
+        let section = MatchSection {
+            header: "## Query 1 [text] build_item".to_owned(),
+            files: vec![
+                FileLines::from_prepared(&file, &notes, &similar, None),
+                FileLines::new(&file2),
+            ],
+            is_capped: false,
+            context_lines: 0,
+            max_text: 1,
+            footer: "\n... [dedup: collapsed 2 near-duplicate match(es)]".to_owned(),
+        };
+        let wanted = section.wanted_text();
+        assert!(wanted.contains("20 (+2 similar)"), "{wanted}");
+        // Tight budget below `complete_size` triggers `fit_locations` fallback while keeping
+        // room to list the file header (`src/app.rs (+2 similar)`) and dedup footer.
+        let tight_budget = section.complete_size().bytes.saturating_sub(15);
+        let tight = section.fit(Size {
+            chars: tight_budget,
+            bytes: tight_budget,
+        });
+        assert!(!tight.is_complete, "{}", tight.text);
+        assert!(tight.text.len() <= tight_budget, "{}", tight.text);
+        assert!(tight.text.contains("(+2 similar)"), "{}", tight.text);
+        assert!(
+            tight
+                .text
+                .contains("dedup: collapsed 2 near-duplicate match(es)"),
+            "{}",
+            tight.text
         );
     }
 }

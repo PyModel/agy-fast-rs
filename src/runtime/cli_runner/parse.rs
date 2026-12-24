@@ -354,6 +354,14 @@ pub(super) fn parse_tool_flags(
                     pending_mods.enclosing = Some(parse_inline_bool_flag(arg, inline_value)?);
                     true
                 }
+                "--dedup" => {
+                    pending_mods.dedup = Some(parse_inline_bool_flag(arg, inline_value)?);
+                    true
+                }
+                "--group-noisy" | "--groupNoisy" => {
+                    pending_mods.group_noisy = Some(parse_inline_bool_flag(arg, inline_value)?);
+                    true
+                }
                 _ => false,
             },
             CliCanonicalTool::QuickOutline => match arg {

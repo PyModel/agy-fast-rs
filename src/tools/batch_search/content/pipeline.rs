@@ -314,6 +314,7 @@ impl Collector {
                 lines: Vec::new(),
                 count: Some(item.count),
                 encoding: (item.encoding == TextFileEncoding::Gb18030).then_some(item.encoding),
+                is_generated_header: item.is_generated_header,
             });
             return;
         }
@@ -334,6 +335,7 @@ impl Collector {
             kept,
             spec.context_lines,
             item.encoding,
+            item.is_generated_header,
         ));
     }
 

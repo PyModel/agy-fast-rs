@@ -135,7 +135,9 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
                             "caseSensitive": { "type": "boolean" },
                             "contextLines": { "type": "integer", "minimum": 0 },
                             "maxResults": { "type": "integer", "minimum": 1, "maximum": 200 },
-                            "enclosing": { "type": "boolean" }
+                            "enclosing": { "type": "boolean" },
+                            "dedup": { "type": "boolean" },
+                            "groupNoisy": { "type": "boolean" }
                         },
                         "required": ["type", "pattern"]
                     }
