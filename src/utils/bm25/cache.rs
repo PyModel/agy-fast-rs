@@ -497,6 +497,24 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
 
         // Keep the stat result fixed, as with an ACL change on Windows.
+        #[cfg(unix)]
+        if rustix::process::geteuid().as_raw() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let original = std::fs::metadata(&path)?.permissions();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0))?;
+            let denied = lookup();
+            std::fs::set_permissions(&path, original)?;
+            assert!(matches!(denied, Bm25LoadOutcome::SkippedPermissionDenied));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _exclusive = std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&path)?;
+            assert!(matches!(lookup(), Bm25LoadOutcome::SkippedUnreadable));
+        }
         std::fs::rename(&path, tmp.path().join("moved.rs"))?;
         assert!(
             matches!(lookup(), Bm25LoadOutcome::SkippedUnreadable),
