@@ -11,7 +11,7 @@ use super::impact::{
     ContractKind, ImpactContract, ImpactNode, ImpactOptions, ImpactTarget, LinkedTest,
     LinkedTestSymbol, analyze_impact_id, push_node_section, sort_nodes,
 };
-use super::schema::{CallGraph, is_public_symbol, normalize_path_filter, path_matches_filter};
+use super::schema::{CallGraph, is_public_symbol};
 
 /// One changed file and its post-edit (`+new`) hunk intervals from `git diff --unified=0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,18 +113,49 @@ pub(crate) fn parse_unified_diff(diff: &str) -> Vec<ChangedFile> {
 }
 
 fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
-    // Strip optional trailing tab metadata emitted by some git formats.
-    let token = raw.split('\t').next().unwrap_or(raw).trim();
+    let token = raw.split('\t').next()?;
     if token.is_empty() || token == "/dev/null" {
         return None;
     }
-    let unquoted = token
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(token);
-    let stripped = unquoted.strip_prefix(prefix).unwrap_or(unquoted);
-    let norm = normalize_path_filter(stripped);
-    (!norm.is_empty()).then_some(norm)
+    // Git still quotes control bytes, double quotes and backslashes with
+    // core.quotePath=false. Decode them before stripping the forced a/ or b/ prefix.
+    let path = if let Some(quoted) = token.strip_prefix('"') {
+        unquote_git_path(quoted.strip_suffix('"')?)?
+    } else {
+        token.to_owned()
+    };
+    let path = path.strip_prefix(prefix).unwrap_or(&path);
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+fn unquote_git_path(quoted: &str) -> Option<String> {
+    let mut bytes = quoted.bytes();
+    let mut out = Vec::with_capacity(quoted.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        out.push(match bytes.next()? {
+            b'\\' => b'\\',
+            b'"' => b'"',
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            high @ b'0'..=b'3' => {
+                let (mid @ b'0'..=b'7', low @ b'0'..=b'7') = (bytes.next()?, bytes.next()?) else {
+                    return None;
+                };
+                ((high - b'0') << 6) | ((mid - b'0') << 3) | (low - b'0')
+            }
+            _ => return None,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 fn parse_hunk_new_range(line: &str) -> Option<ChangedLineRange> {
@@ -169,15 +200,12 @@ pub(crate) fn analyze_changed_diff(
     if options.depth == 0 {
         return Err("impact depth must be at least 1".to_owned());
     }
-    let scope_norm = path_scope
-        .map(normalize_path_filter)
-        .filter(|s| !s.is_empty());
+    // Both the scope and the Git paths are already relative to graph_root.
+    // A backslash is part of a filename on Unix, never a separator.
     let files: Vec<ChangedFile> = parse_unified_diff(diff_text)
         .into_iter()
         .filter(|file| {
-            scope_norm
-                .as_deref()
-                .is_none_or(|scope| path_matches_filter(&file.path, scope))
+            path_scope.is_none_or(|scope| std::path::Path::new(&file.path).starts_with(scope))
         })
         .collect();
 

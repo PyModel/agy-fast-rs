@@ -40,6 +40,14 @@ pub(super) async fn manifest(root: &Path, budget: &QueryBudgetContext) -> Result
     Ok(files)
 }
 
+pub(super) fn contains_path(files: &str, scope: &str) -> bool {
+    files.split_terminator('\0').any(|row| {
+        row.splitn(5, ' ')
+            .nth(4)
+            .is_some_and(|path| Path::new(path).starts_with(scope))
+    })
+}
+
 struct Blob<'a> {
     path: &'a str,
     language: &'static str,

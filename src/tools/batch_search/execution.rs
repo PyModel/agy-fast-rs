@@ -452,7 +452,16 @@ pub(super) async fn execute_parsed_query(
         search_root,
         ..
     } = pq;
-    let target_stat = match tokio::fs::metadata(&search_root).await {
+    // Git paths can exist only in HEAD or the index. For a local diff the graph
+    // always uses the workspace root and the selected path is a literal pathspec.
+    let stat_root = if query.query_type == SearchQueryType::Impact
+        && super::smart::impact::is_workspace_diff(&query.pattern, &search_root, base_cwd)
+    {
+        base_cwd
+    } else {
+        &search_root
+    };
+    let target_stat = match tokio::fs::metadata(stat_root).await {
         Ok(st) => st,
         Err(err) => {
             let hint = if err.kind() == std::io::ErrorKind::NotFound {
