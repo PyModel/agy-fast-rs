@@ -176,6 +176,9 @@ pub struct TelemetrySummary {
     pub(crate) skeleton_hits_total: u64,
     #[serde(skip)]
     pub(crate) skeleton_misses_total: u64,
+    /// Distinct tool names that recorded skeleton cache lookups within this summary's window.
+    #[serde(skip)]
+    pub(crate) skeleton_tools: BTreeSet<String>,
 }
 
 impl TelemetrySummary {
@@ -296,6 +299,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut cache_misses_total = 0u64;
     let mut skeleton_hits_total = 0u64;
     let mut skeleton_misses_total = 0u64;
+    let mut skeleton_tools: BTreeSet<String> = BTreeSet::new();
     let mut corrupted_arg_tools: BTreeSet<String> = BTreeSet::new();
 
     for ev in &read.events {
@@ -317,6 +321,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         cache_misses_total = cache_misses_total.saturating_add(misses);
         skeleton_hits_total = skeleton_hits_total.saturating_add(u64::from(ev.skeleton_hits));
         skeleton_misses_total = skeleton_misses_total.saturating_add(u64::from(ev.skeleton_misses));
+        if ev.skeleton_hits > 0 || ev.skeleton_misses > 0 {
+            skeleton_tools.insert(ev.tool.clone());
+        }
 
         tokens_in = tokens_in.saturating_add(ev.tokens_in);
         tokens_out = tokens_out.saturating_add(ev.tokens_out);
@@ -541,5 +548,6 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         corrupted_arg_tools,
         skeleton_hits_total,
         skeleton_misses_total,
+        skeleton_tools,
     }
 }

@@ -310,6 +310,13 @@ pub fn evaluate_telemetry_decisions_with_context(
         )]
         let skel_rate = (summary.skeleton_hits_total as f64) / (skeleton_ops as f64);
         if skel_rate < 0.15 {
+            let command = if summary.skeleton_tools.len() == 1
+                && let Some(only_tool) = summary.skeleton_tools.iter().next()
+            {
+                format!("agy-fast telemetry summary --tool {only_tool}")
+            } else {
+                "agy-fast telemetry summary".to_owned()
+            };
             recs.push(TuningRecommendation {
                 id: "telemetry-low-skeleton-cache-hit-rate".to_owned(),
                 severity: "info".to_owned(),
@@ -319,7 +326,7 @@ pub fn evaluate_telemetry_decisions_with_context(
                     summary.skeleton_hits_total,
                     skeleton_ops
                 ),
-                command: "agy-fast telemetry summary --tool quick_outline".to_owned(),
+                command,
                 rationale: "Prefer long-lived MCP quick_outline/read_slices calls over cold --cli runs and avoid repeatedly outlining rapidly changing files.".to_owned(),
             });
         }
@@ -580,6 +587,42 @@ mod tests {
         assert!(
             !recommends(&s, "string", "telemetry-low-cache-hit-rate"),
             "blended cache rate stays high while skeleton alert still fires"
+        );
+
+        // read_slices-only skeleton misses must target read_slices, not quick_outline.
+        let rs_only: Vec<TelemetryEvent> = (0..10)
+            .map(|i| {
+                let mut ev = event("read_slices", "mcp", i, 5_000, None);
+                ev.skeleton_misses = 1;
+                ev
+            })
+            .collect();
+        let rs_recs = evaluate_telemetry_decisions(&summary(rs_only), Some(true), "");
+        let rs_skel = rs_recs
+            .iter()
+            .find(|r| r.id == "telemetry-low-skeleton-cache-hit-rate");
+        assert_eq!(
+            rs_skel.map(|r| r.command.as_str()),
+            Some("agy-fast telemetry summary --tool read_slices")
+        );
+
+        // Mixed read_slices + quick_outline misses must not filter out either contributing tool.
+        let mut mixed = Vec::new();
+        for i in 0..5 {
+            let mut a = event("read_slices", "mcp", i, 5_000, None);
+            a.skeleton_misses = 1;
+            let mut b = event("quick_outline", "mcp", i, 5_000, None);
+            b.skeleton_misses = 1;
+            mixed.push(a);
+            mixed.push(b);
+        }
+        let mixed_recs = evaluate_telemetry_decisions(&summary(mixed), Some(true), "");
+        let mixed_skel = mixed_recs
+            .iter()
+            .find(|r| r.id == "telemetry-low-skeleton-cache-hit-rate");
+        assert_eq!(
+            mixed_skel.map(|r| r.command.as_str()),
+            Some("agy-fast telemetry summary")
         );
     }
 }
