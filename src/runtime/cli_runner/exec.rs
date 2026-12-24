@@ -227,6 +227,14 @@ fn write_output(text: &str) -> std::io::Result<()> {
     };
     #[cfg(not(unix))]
     let mut output = std::io::stdout().lock();
+    // Detached Windows processes can silently discard writes to null stdout.
+    #[cfg(windows)]
+    if std::os::windows::io::AsRawHandle::as_raw_handle(&output).is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "standard output is unavailable",
+        ));
+    }
     output.write_all(text.as_bytes())?;
     if !text.ends_with('\n') {
         output.write_all(b"\n")?;

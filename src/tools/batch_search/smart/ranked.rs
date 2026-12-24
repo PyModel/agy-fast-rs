@@ -354,8 +354,19 @@ fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> RenderedSmartSection {
                 count -= 1;
             }
             let total_omitted = items_arc.len().saturating_add(omitted_by_limit);
-            let minimal = format!("{header_arc}\n... [{total_omitted} {item_noun} omitted]");
-            (utf16_len(&minimal) <= max_chars && minimal.len() <= max_bytes).then_some(minimal)
+            let mut minimal = format!("{header_arc}\n... [{total_omitted} {item_noun} omitted]");
+            if utf16_len(&minimal) > max_chars || minimal.len() > max_bytes {
+                return None;
+            }
+            for warning in footer_arc.lines().filter(|line| !line.is_empty()) {
+                if minimal.len() + 1 + warning.len() <= max_bytes
+                    && utf16_len(&minimal) + 1 + utf16_len(warning) <= max_chars
+                {
+                    minimal.push('\n');
+                    minimal.push_str(warning);
+                }
+            }
+            Some(minimal)
         },
     );
 
