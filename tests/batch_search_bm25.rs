@@ -521,3 +521,40 @@ async fn bm25_reports_skipped_oversized_candidates() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn bm25_minimal_output_keeps_scan_warnings() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let body = format!("    // {}\n", "x".repeat(150)).repeat(10);
+    fs::write(
+        tmp.path().join("tiny.rs"),
+        format!("pub fn tiny_compass_needle() {{\n{body}}}\n"),
+    )?;
+    fs::write(tmp.path().join("huge.rs"), "a".repeat(2 * 1024 * 1024 + 1))?;
+    let args = json!({"maxChars":500, "queries":[{"type":"bm25","pattern":"tiny compass needle","enclosing":true, "maxChars":500}]});
+    let res = run_batch_search(args.as_object().ok_or("invalid fixture")?, tmp.path()).await;
+    assert!(!res.is_error && res.text.len() <= 500, "{}", res.text);
+    assert!(res.text.contains("ranked hit(s) omitted"), "{}", res.text);
+    assert!(
+        res.text.contains("skipped 1 oversized/unreadable"),
+        "{}",
+        res.text
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_count_accepts_200_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    for idx in 0..200 {
+        fs::write(tmp.path().join(format!("{idx}.txt")), "needle")?;
+    }
+    let (text, err) = search_bm25(
+        tmp.path(),
+        json!({"type":"bm25", "pattern":"needle", "outputMode":"count", "maxResults":200}),
+    )
+    .await?;
+    assert!(!err, "{text}");
+    assert_eq!(text.matches(".txt: 1").count(), 200, "{text}");
+    Ok(())
+}
