@@ -4,6 +4,74 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/PyModel/agy-fast-rs/compare/v0.10.1...v0.11.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **read-slices:** add QUBO token-budgeted context packing ([#83](https://github.com/PyModel/agy-fast-rs/issues/83))
+* **search:** add pure-Rust CSR call graph and impact analysis ([#82](https://github.com/PyModel/agy-fast-rs/issues/82))
+* **search:** add pure-Rust code-aware BM25 search and RRF ([#81](https://github.com/PyModel/agy-fast-rs/issues/81))
+* **read-slices:** add delta-aware session tracking ([#80](https://github.com/PyModel/agy-fast-rs/issues/80))
+* **cli:** reject missing Windows stdout before recording delivery
+* **read-slices:** commit delta history only after delivery
+
+### Features
+
+* **read-slices:** add delta-aware session tracking ([e190e5b](https://github.com/PyModel/agy-fast-rs/commit/e190e5bb2374598376b9bfa73f842263cb0ea650))
+* **read-slices:** add delta-aware session tracking ([#80](https://github.com/PyModel/agy-fast-rs/issues/80)) ([617bce1](https://github.com/PyModel/agy-fast-rs/commit/617bce18af5a294b81dea92aa6239044807e00dc))
+* **read-slices:** add QUBO token-budgeted context packing ([5e8cf4a](https://github.com/PyModel/agy-fast-rs/commit/5e8cf4a807a830a7199a9a1cce0670f6c57cc5c1))
+* **read-slices:** add QUBO token-budgeted context packing ([#83](https://github.com/PyModel/agy-fast-rs/issues/83)) ([515efde](https://github.com/PyModel/agy-fast-rs/commit/515efdebeb7bc655403299764a3dc8b1808207ce))
+* **runtime:** harden hooks, spills, caches, and telemetry diagnostics ([#78](https://github.com/PyModel/agy-fast-rs/issues/78)) ([cfa90b1](https://github.com/PyModel/agy-fast-rs/commit/cfa90b13f21655ce0769e1af75174de1dd829eba))
+* **search:** add dedup and noisy-path grouping to batch_search ([2850005](https://github.com/PyModel/agy-fast-rs/commit/2850005c4ef552e2d762781ed5295dd1b3efe880))
+* **search:** add dedup and noisy-path grouping to batch_search ([42e51e1](https://github.com/PyModel/agy-fast-rs/commit/42e51e133d27987d0129f2596177486dae10bbd1))
+* **search:** add dedup and noisy-path grouping to batch_search ([#79](https://github.com/PyModel/agy-fast-rs/issues/79)) ([2850005](https://github.com/PyModel/agy-fast-rs/commit/2850005c4ef552e2d762781ed5295dd1b3efe880))
+* **search:** add pure-Rust code-aware BM25 search and RRF ([4703288](https://github.com/PyModel/agy-fast-rs/commit/470328880311cadde8678c96026b5e71542e1ebf))
+* **search:** add pure-Rust code-aware BM25 search and RRF ([#81](https://github.com/PyModel/agy-fast-rs/issues/81)) ([a156d7d](https://github.com/PyModel/agy-fast-rs/commit/a156d7d5d1acd4d594505a2eace76b098f70f4fe))
+* **search:** add pure-Rust CSR call graph and impact analysis ([a3e3283](https://github.com/PyModel/agy-fast-rs/commit/a3e3283874887fda18533f9412a3d4270fd87157))
+* **search:** add pure-Rust CSR call graph and impact analysis ([#82](https://github.com/PyModel/agy-fast-rs/issues/82)) ([32add83](https://github.com/PyModel/agy-fast-rs/commit/32add83a1d6758abcb5382e914c69028240ad40e))
+
+
+### Bug Fixes
+
+* **ci:** isolate pending runs for stacked pull requests ([fd1abfa](https://github.com/PyModel/agy-fast-rs/commit/fd1abfa1f3ede5b9a7343170a0025ad818d3c9b7))
+* **ci:** preserve manual rerun cancellation outside main ([4f02b24](https://github.com/PyModel/agy-fast-rs/commit/4f02b2450678a337269ce728fe9ae3aca932b181))
+* **ci:** prevent stacked PR concurrency self-cancellation ([55d1a19](https://github.com/PyModel/agy-fast-rs/commit/55d1a19d7ecddc77982c04532eddbc68f9fa675f))
+* **ci:** prevent stacked PR concurrency self-cancellation ([#84](https://github.com/PyModel/agy-fast-rs/issues/84)) ([68be2a3](https://github.com/PyModel/agy-fast-rs/commit/68be2a39b8c369f9febdf2f1663182937cafc29f))
+* **cli:** reject missing Windows stdout before recording delivery ([ba32a2e](https://github.com/PyModel/agy-fast-rs/commit/ba32a2e7532f6383bbce48931cb0bbc1e219cd65))
+* **read-slices:** bound pack output and verify indexed source identity ([2ff3621](https://github.com/PyModel/agy-fast-rs/commit/2ff36213d29bfc9b17819010ff07dc5c804013af))
+* **read-slices:** commit delta history only after delivery ([a87996b](https://github.com/PyModel/agy-fast-rs/commit/a87996bfb10742f39e9d6efd16e1bc79754cd065))
+* **read-slices:** distinguish filtered snippets from empty searches ([0b3c845](https://github.com/PyModel/agy-fast-rs/commit/0b3c84593275589593f45820a3a90073423426f5))
+* **read-slices:** preserve literal paths in context packs ([c62cbbd](https://github.com/PyModel/agy-fast-rs/commit/c62cbbd1422be03649c2bddf8ecae65f20137df3))
+* **read-slices:** preserve reusable paths for follow-up edits ([8597d93](https://github.com/PyModel/agy-fast-rs/commit/8597d934109981bb56cd6826e52aff4aa49e9720))
+* **read-slices:** reject ambiguous trailing spaces in pack paths ([bfca3c0](https://github.com/PyModel/agy-fast-rs/commit/bfca3c0a9b757c0bddea14d16660cfb0cb50e900))
+* **read-slices:** report partial scans and honor delivered spans ([50c5f9f](https://github.com/PyModel/agy-fast-rs/commit/50c5f9f726f610fc5c9823b4860c4caf3dbb0099))
+* **search:** address bm25 review findings for ranking, cache, and limits ([1025670](https://github.com/PyModel/agy-fast-rs/commit/1025670f4823e8b28725b8c3a6ddf8fae01c85d7))
+* **search:** align staged impact with the index and flag partial graphs ([fcfba1d](https://github.com/PyModel/agy-fast-rs/commit/fcfba1db7ecf9c2f5177513f7f54da747b28d491))
+* **search:** bound BM25 corpus admission and worker wait time ([1761580](https://github.com/PyModel/agy-fast-rs/commit/1761580e66cfe22eb5307b695532681c8907221e))
+* **search:** bound graph assembly and preserve staged blob bytes ([19079ec](https://github.com/PyModel/agy-fast-rs/commit/19079ecfac1a4a75f7b522ad9f528703b1cedc06))
+* **search:** count decorated declaration tokens once in BM25 ([624a382](https://github.com/PyModel/agy-fast-rs/commit/624a382f8eb4aad1e44845bf0d4ab9cee0e073ea))
+* **search:** cover gd/hash exts, PHP ?&gt; close, and dedup deadline ([4dca915](https://github.com/PyModel/agy-fast-rs/commit/4dca91537625dfce63b49e354e1b15149452a1fd))
+* **search:** handle index-only and quoted Git paths in impact queries ([0955a1e](https://github.com/PyModel/agy-fast-rs/commit/0955a1e3ed6cd9a394c20c52400bb3cfcaf0e230))
+* **search:** handle shebangs, YAML markers, PHP mode, and DTDs ([626d0d1](https://github.com/PyModel/agy-fast-rs/commit/626d0d1a54bed3f8779df053a363d8c1782f631e))
+* **search:** harden dedup header, suffix, context, and budget bounds ([572ea91](https://github.com/PyModel/agy-fast-rs/commit/572ea91ce5eb0563ae48078d263093d853b4ab85))
+* **search:** keep BM25 scan warnings when no result fits ([131d045](https://github.com/PyModel/agy-fast-rs/commit/131d0458efd8dfa618207d806b95f020923be994))
+* **search:** keep distinct repetitive BM25 matches during dedup ([66e01c2](https://github.com/PyModel/agy-fast-rs/commit/66e01c2e569f736236105a5bbda367dee3616958))
+* **search:** make generated header check path-aware for XML, PHP, CSS ([bacded1](https://github.com/PyModel/agy-fast-rs/commit/bacded1f938fb45afa6aa080560e6a7854667118))
+* **search:** preserve exact paths and Rust names in impact reports ([8dfaa66](https://github.com/PyModel/agy-fast-rs/commit/8dfaa66bd082517e3c54e21207667e6822abb013))
+* **search:** recheck file access before serving cached BM25 results ([d4c55ca](https://github.com/PyModel/agy-fast-rs/commit/d4c55ca3b483b6196e0f48b6c674e43f756f1937))
+* **search:** scope named impact and resolve Rust import contracts ([bff4fb8](https://github.com/PyModel/agy-fast-rs/commit/bff4fb8f25a5af10c897b2117b32ecf8cbabaebb))
+* **search:** validate graph hints and bound changed-code analysis ([4c6bb19](https://github.com/PyModel/agy-fast-rs/commit/4c6bb19f0325ba49cb34dc8c8e9fb6b822a1f5ba))
+
+
+### Documentation
+
+* add a verify skill and a review guide ([6562c47](https://github.com/PyModel/agy-fast-rs/commit/6562c4732d83b508e551d744e20536bab66831d4))
+* refresh measured binary and outline sizes for context packing ([767b39a](https://github.com/PyModel/agy-fast-rs/commit/767b39a6625f97dce673220949032ee8dbd88ac8))
+* refresh measured binary size after impact fixes ([51f63bc](https://github.com/PyModel/agy-fast-rs/commit/51f63bc6c7184aab4f5e621e0e32bb4b6c09ecb6))
+* refresh measured context pack binary size ([6eab6b4](https://github.com/PyModel/agy-fast-rs/commit/6eab6b484a39d803eeb2354bec68a972d687f22d))
+* say in check.sh what only CI covers ([4e9db16](https://github.com/PyModel/agy-fast-rs/commit/4e9db16c0a4e2aef2c49c50dbfd060c0af1b635b))
+
 ## [0.10.1](https://github.com/PyModel/agy-fast-rs/compare/v0.10.0...v0.10.1) (2026-12-23)
 
 
