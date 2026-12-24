@@ -257,3 +257,83 @@ async fn raw_rust_keywords_remain_callable_and_aliases_stay_local_to_rust() -> T
     assert!(text.contains("direct callers (0):"), "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn raw_rust_declarations_match_imports_without_aliasing_foreign_references() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("lib.rs"), "pub fn r#target() {}\n")?;
+    fs::write(
+        tmp.path().join("consumer.rs"),
+        "use crate::target;\nfn caller() { target(); }\n",
+    )?;
+    fs::write(tmp.path().join("raw.rs"), "use crate::r#target;\n")?;
+    fs::write(tmp.path().join("other.py"), "from other import target\n")?;
+    let text = impact(tmp.path(), "target").await?;
+    assert!(text.contains("caller (function) consumer.rs:2"), "{text}");
+    assert!(
+        text.contains("import consumer.rs:1 use crate::target;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("import raw.rs:1 use crate::r#target;"),
+        "{text}"
+    );
+    assert!(!text.contains("other.py"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_rust_imports_and_signatures_do_not_reference_the_prefix() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        "pub struct r;\npub struct Item;\n",
+    )?;
+    fs::write(
+        tmp.path().join("consumer.rs"),
+        "use crate::r#Item;\npub fn build() -> r#Item { r#Item }\n",
+    )?;
+    let text = impact(tmp.path(), "r").await?;
+    assert!(text.contains("impact: r (struct)"), "{text}");
+    assert!(!text.contains("consumer.rs"), "{text}");
+    let text = impact(tmp.path(), "Item").await?;
+    assert!(
+        text.contains("import consumer.rs:1 use crate::r#Item;"),
+        "{text}"
+    );
+    assert!(text.contains("public_api consumer.rs:2 build "), "{text}");
+    let text = impact(tmp.path(), "build").await?;
+    assert!(text.contains("type_declaration lib.rs:2 Item "), "{text}");
+    assert!(!text.contains("type_declaration lib.rs:1 r "), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_rust_keywords_in_contracts_are_distinct_from_syntax() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("lib.rs"), "pub fn r#use() {}\n")?;
+    fs::write(
+        tmp.path().join("consumer.rs"),
+        "use crate::r#use;\nuse crate::other;\n",
+    )?;
+    let text = impact(tmp.path(), "r#use").await?;
+    assert!(
+        text.contains("import consumer.rs:1 use crate::r#use;"),
+        "{text}"
+    );
+    assert!(!text.contains("import consumer.rs:2"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_rust_pub_identifier_does_not_publish_a_private_function() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("lib.rs"), "fn r#pub() {}\n")?;
+    let text = impact(tmp.path(), "r#pub").await?;
+    assert!(
+        text.contains("impact: r#pub (function) lib.rs:1-1"),
+        "{text}"
+    );
+    assert!(!text.contains("public_api"), "{text}");
+    Ok(())
+}

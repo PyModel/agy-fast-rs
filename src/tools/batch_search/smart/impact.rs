@@ -310,10 +310,7 @@ async fn run_git(
     Ok((stdout, res.truncated))
 }
 
-fn split_pattern_file_and_symbol(
-    pattern: &str,
-    path_filter: Option<String>,
-) -> (Option<String>, &str) {
+fn split_pattern_file_and_symbol(pattern: &str) -> (Option<String>, &str) {
     if let Some((file_part, sym_part)) = pattern.rsplit_once("::") {
         let file_trimmed = file_part.trim();
         let sym_trimmed = sym_part.trim();
@@ -326,7 +323,7 @@ fn split_pattern_file_and_symbol(
             return (Some(file_trimmed.to_owned()), sym_trimmed);
         }
     }
-    (path_filter, pattern)
+    (None, pattern)
 }
 
 fn make_halving_fit<F>(
@@ -424,9 +421,10 @@ fn execute_impact_sync(
         });
     }
 
-    let (file_filter, symbol_name) = split_pattern_file_and_symbol(pattern, path_scope);
+    let (file_filter, symbol_name) = split_pattern_file_and_symbol(pattern);
     let options = ImpactOptions {
         file: file_filter,
+        path_scope,
         ..ImpactOptions::default()
     };
     let report = analyze_impact_named(&loaded.graph, symbol_name, &options)

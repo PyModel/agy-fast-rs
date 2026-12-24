@@ -1,6 +1,9 @@
 // Filter syntax in the caller's language only. A Go keyword can name a Rust function,
 // and predeclared names such as Go's make or Python's str can be rebound.
-pub(super) fn is_language_keyword(token: &str, language: &str) -> bool {
+pub(in crate::utils::workspace_cache::call_graph) fn is_language_keyword(
+    token: &str,
+    language: &str,
+) -> bool {
     let keywords: &[&str] = match language {
         "rust" => &[
             "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
