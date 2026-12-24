@@ -47,6 +47,8 @@ fn build_reverse_importer_query(needle: &str) -> SearchQuery {
         file_type: None,
         multiline: None,
         enclosing: None,
+        dedup: None,
+        group_noisy: None,
         output_mode: OutputMode::Content,
         sort_by: None,
         case_sensitive: None,

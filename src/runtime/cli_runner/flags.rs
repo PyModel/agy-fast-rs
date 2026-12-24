@@ -18,6 +18,8 @@ pub(super) struct SearchQueryModifiers {
     pub(super) case_sensitive: Option<bool>,
     pub(super) multiline: Option<bool>,
     pub(super) enclosing: Option<bool>,
+    pub(super) dedup: Option<bool>,
+    pub(super) group_noisy: Option<bool>,
 }
 
 impl SearchQueryModifiers {
@@ -32,6 +34,8 @@ impl SearchQueryModifiers {
             && self.case_sensitive.is_none()
             && self.multiline.is_none()
             && self.enclosing.is_none()
+            && self.dedup.is_none()
+            && self.group_noisy.is_none()
     }
 }
 
@@ -82,6 +86,12 @@ impl CliSearchQuery {
         if self.mods.enclosing.is_none() {
             self.mods.enclosing = mods.enclosing;
         }
+        if self.mods.dedup.is_none() {
+            self.mods.dedup = mods.dedup;
+        }
+        if self.mods.group_noisy.is_none() {
+            self.mods.group_noisy = mods.group_noisy;
+        }
     }
 
     pub(super) fn to_json(&self) -> Value {
@@ -117,6 +127,12 @@ impl CliSearchQuery {
         }
         if let Some(enc) = self.mods.enclosing {
             map.insert("enclosing".to_owned(), Value::Bool(enc));
+        }
+        if let Some(dedup) = self.mods.dedup {
+            map.insert("dedup".to_owned(), Value::Bool(dedup));
+        }
+        if let Some(group_noisy) = self.mods.group_noisy {
+            map.insert("groupNoisy".to_owned(), Value::Bool(group_noisy));
         }
         Value::Object(map)
     }
@@ -206,6 +222,9 @@ pub(super) fn is_bool_long_flag(flag: &str) -> bool {
             | "--ignoreCase"
             | "--multiline"
             | "--enclosing"
+            | "--dedup"
+            | "--group-noisy"
+            | "--groupNoisy"
             | "--fail-fast"
             | "--failFast"
             | "--replace-all"
@@ -236,6 +255,9 @@ pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
             | "--ignoreCase"
             | "--multiline"
             | "--enclosing"
+            | "--dedup"
+            | "--group-noisy"
+            | "--groupNoisy"
             | "--stdin"
     ) || is_batch_search_value_long_flag(token)
     {
@@ -247,7 +269,13 @@ pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
         && (is_batch_search_value_long_flag(candidate)
             || matches!(
                 candidate,
-                "--ignore-case" | "--ignoreCase" | "--multiline" | "--enclosing"
+                "--ignore-case"
+                    | "--ignoreCase"
+                    | "--multiline"
+                    | "--enclosing"
+                    | "--dedup"
+                    | "--group-noisy"
+                    | "--groupNoisy"
             ))
     {
         return true;
@@ -310,7 +338,7 @@ pub(super) fn get_misused_flag_hint(tool: CliCanonicalTool, flag: &str) -> &'sta
 pub(super) const fn valid_flags_hint(tool: CliCanonicalTool) -> &'static str {
     match tool {
         CliCanonicalTool::BatchSearch => {
-            "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --max-chars --json --json-b64 --file --from-file --stdin"
+            "--cwd --text -t --regex -r --symbol -s --related --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --enclosing --dedup --group-noisy --max-chars --json --json-b64 --file --from-file --stdin"
         }
         CliCanonicalTool::QuickOutline => {
             "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin"

@@ -1,43 +1,38 @@
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+//! Symbol classification (`type: "symbol"`) and shared budgeted rendering for `batch_search`.
 
-use indexmap::IndexMap;
 use regex::{Regex, RegexBuilder};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
-use crate::outliners::{SymbolEntry, extract_symbols_from_lines};
-use crate::utils::fs_utils::{
-    DecodeTextBufferOptions, decode_text_buffer, fingerprint_from_meta, resolve_path,
-};
 use crate::utils::utf16::{js_trim, slice_safe_chars, utf16_len};
-use crate::utils::workspace_cache::{
-    content_sha256, get_cached_outline_with_hash, set_cached_outline_with_hash,
-};
 
-use super::super::ExecutedQuerySection;
 use super::super::content::FileMatches;
-use super::super::fit::{Block, BlockSection};
+use super::super::dedup::{is_noisy_path, partition_noisy_files};
 use super::super::format::{MAX_SEARCH_LINE_CHARS, format_line_snippet};
 use super::{
-    C_EXTS, CTRL_KEYWORDS, MAX_ENC_LINES, MAX_ENCLOSING_CONCURRENCY, MAX_ENCLOSING_FILES,
-    MAX_FILE_BYTES, RenderedSmartSection, STMT_KW_RE, SYMBOL_CAP_NO_DEFS_NOTE, SYMBOL_SCAN_CAP,
-    SymbolBucket, build_symbol_regex_pattern_ascii, is_comment_line, is_test_file_path,
-    posix_extname,
+    C_EXTS, CTRL_KEYWORDS, RenderedSmartSection, STMT_KW_RE, SYMBOL_CAP_NO_DEFS_NOTE,
+    SYMBOL_SCAN_CAP, SymbolBucket, build_symbol_regex_pattern_ascii, is_comment_line,
+    is_test_file_path, posix_extname,
 };
 
-struct SymbolClassifier {
+pub(crate) struct SymbolSectionOpts<'a> {
+    pub symbol: &'a str,
+    pub case_sensitive: bool,
+    pub group_noisy: bool,
+    pub max_results: usize,
+    pub scan_truncated: bool,
+    pub budget_exceeded: bool,
+}
+
+pub(super) struct SymbolClassifier {
     imp_exp_re: Option<Regex>,
     def_res: Vec<Regex>,
     bare_method_re: Option<Regex>,
     c_method_re: Option<Regex>,
     is_ctrl: bool,
+    group_noisy: bool,
 }
 
 impl SymbolClassifier {
-    fn new(symbol: &str, case_sensitive: bool) -> Self {
+    pub(super) fn new(symbol: &str, case_sensitive: bool, group_noisy: bool) -> Self {
         let s = build_symbol_regex_pattern_ascii(symbol);
         let mod_kw = "(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|virtual|override|async|synchronized|inline|constexpr|explicit|extern|friend|get|set)";
         let compile = |pat: String| -> Option<Regex> {
@@ -85,12 +80,22 @@ impl SymbolClassifier {
             bare_method_re,
             c_method_re,
             is_ctrl: CTRL_KEYWORDS.contains(&symbol),
+            group_noisy,
         }
     }
 
-    fn classify(&self, rel: &str, line: &str) -> SymbolBucket {
+    pub(super) fn classify(
+        &self,
+        rel: &str,
+        line: &str,
+        is_generated_header: bool,
+    ) -> SymbolBucket {
         let t = js_trim(line);
-        if t.is_empty() || is_comment_line(t, Some(rel)) || is_test_file_path(rel) {
+        if t.is_empty()
+            || is_comment_line(t, Some(rel))
+            || is_test_file_path(rel)
+            || (self.group_noisy && (is_generated_header || is_noisy_path(rel)))
+        {
             return SymbolBucket::TestsComments;
         }
         if self.imp_exp_re.as_ref().is_some_and(|re| re.is_match(t)) {
@@ -151,18 +156,18 @@ fn shrink_line(prefix: &str, text: &str, max_c: usize, max_b: usize) -> Option<S
 }
 
 #[derive(Clone)]
-struct RenderItem {
-    bucket: Option<SymbolBucket>,
-    file: String,
-    body: String,
-    compact_body: Option<String>,
-    shrink_prefix: Option<String>,
-    shrink_text: Option<String>,
-    hit_count: usize,
+pub(super) struct RenderItem {
+    pub(super) bucket: Option<SymbolBucket>,
+    pub(super) file: String,
+    pub(super) body: String,
+    pub(super) compact_body: Option<String>,
+    pub(super) shrink_prefix: Option<String>,
+    pub(super) shrink_text: Option<String>,
+    pub(super) hit_count: usize,
 }
 
 #[derive(Clone, Copy)]
-enum CountUnit {
+pub(super) enum CountUnit {
     Hits,
     Blocks,
 }
@@ -176,7 +181,7 @@ impl CountUnit {
     }
 }
 
-fn cap_bucketed_items(
+pub(super) fn cap_bucketed_items(
     items: Vec<RenderItem>,
     max_hits: usize,
     unit: CountUnit,
@@ -205,7 +210,7 @@ fn cap_bucketed_items(
     clippy::too_many_arguments,
     reason = "mirrors TS createBudgetedRenderer parameters"
 )]
-fn create_budgeted_renderer(
+pub(super) fn create_budgeted_renderer(
     header: String,
     items: Vec<RenderItem>,
     unit: CountUnit,
@@ -425,26 +430,32 @@ fn create_budgeted_renderer(
 pub(crate) fn build_symbol_section(
     header: String,
     files: &[FileMatches],
-    symbol: &str,
-    case_sensitive: bool,
-    max_results: usize,
-    scan_truncated: bool,
-    budget_exceeded: bool,
+    opts: &SymbolSectionOpts<'_>,
 ) -> RenderedSmartSection {
-    let classifier = SymbolClassifier::new(symbol, case_sensitive);
+    let (reordered, noisy_hits, noisy_files) = if opts.group_noisy {
+        partition_noisy_files(files)
+    } else {
+        (Vec::new(), 0, 0)
+    };
+    let target_files = if opts.group_noisy {
+        reordered.as_slice()
+    } else {
+        files
+    };
+    let classifier = SymbolClassifier::new(opts.symbol, opts.case_sensitive, opts.group_noisy);
     let mut b_defs = Vec::new();
     let mut b_imp = Vec::new();
     let mut b_use = Vec::new();
     let mut b_test = Vec::new();
     let mut raw_match_count = 0usize;
 
-    for fm in files {
+    for fm in target_files {
         for line in &fm.lines {
             if !line.is_match {
                 continue;
             }
             raw_match_count += 1;
-            let bucket = classifier.classify(&fm.file, &line.text);
+            let bucket = classifier.classify(&fm.file, &line.text, fm.is_generated_header);
             let prefix = format!("  {}: ", line.line_number);
             let item = RenderItem {
                 bucket: Some(bucket),
@@ -474,478 +485,29 @@ pub(crate) fn build_symbol_section(
     ordered.extend(b_use);
     ordered.extend(b_test);
 
-    let (kept, om_non_test, om_test) = cap_bucketed_items(ordered, max_results, CountUnit::Hits);
+    let (kept, om_non_test, om_test) =
+        cap_bucketed_items(ordered, opts.max_results, CountUnit::Hits);
     let lead_note = if !has_defs
         && raw_match_count > 0
-        && (raw_match_count >= SYMBOL_SCAN_CAP || scan_truncated)
+        && (raw_match_count >= SYMBOL_SCAN_CAP || opts.scan_truncated)
     {
         Some(SYMBOL_CAP_NO_DEFS_NOTE.to_string())
     } else {
         None
     };
 
+    let noisy_footer_note = (opts.group_noisy && noisy_files > 0).then(|| {
+        format!("tests / mocks / generated: {noisy_hits} hit(s) in {noisy_files} file(s)")
+    });
     create_budgeted_renderer(
         header,
         kept,
         CountUnit::Hits,
         om_non_test,
         om_test,
-        scan_truncated,
-        budget_exceeded,
+        opts.scan_truncated,
+        opts.budget_exceeded,
         lead_note,
-        None,
+        noisy_footer_note,
     )
 }
-
-fn find_innermost_symbol(symbols: &[SymbolEntry], ln: usize) -> Option<&SymbolEntry> {
-    let mut best: Option<&SymbolEntry> = None;
-    let mut best_span = usize::MAX;
-    for s in symbols {
-        if s.start_line > ln || ln > s.end_line {
-            continue;
-        }
-        let span = s.end_line - s.start_line;
-        let is_better = match best {
-            None => true,
-            Some(b) => {
-                span < best_span
-                    || (span == best_span
-                        && (s.depth > b.depth
-                            || (s.depth == b.depth && s.start_line > b.start_line)))
-            }
-        };
-        if is_better {
-            best = Some(s);
-            best_span = span;
-        }
-    }
-    best
-}
-
-fn fmt_code_line(lines: &[String], ln: usize, hit: bool) -> String {
-    let raw = ln
-        .checked_sub(1)
-        .and_then(|i| lines.get(i))
-        .map_or("", String::as_str);
-    let marker = if hit { '>' } else { ' ' };
-    if utf16_len(raw) > 240 {
-        format!("{marker} {ln}: {}...", slice_safe_chars(raw, 240))
-    } else {
-        format!("{marker} {ln}: {raw}")
-    }
-}
-
-fn render_enclosing_block(
-    sym: Option<&SymbolEntry>,
-    hits: &[usize],
-    lines: &[String],
-    fallback: &str,
-) -> (String, String, String) {
-    let mut sorted: Vec<usize> = hits.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let hit_set: HashSet<usize> = sorted.iter().copied().collect();
-
-    let Some(s) = sym else {
-        let out: Vec<String> = sorted
-            .iter()
-            .map(|&ln| {
-                if !lines.is_empty() {
-                    fmt_code_line(lines, ln, true)
-                } else if utf16_len(fallback) > 240 {
-                    format!("> {ln}: {}...", slice_safe_chars(fallback, 240))
-                } else {
-                    format!("> {ln}: {fallback}")
-                }
-            })
-            .collect();
-        let first = out.first().cloned().unwrap_or_default();
-        return (out.join("\n"), first.clone(), first);
-    };
-
-    let start = s.start_line.max(1);
-    let max_end = if lines.is_empty() {
-        s.end_line
-    } else {
-        lines.len()
-    };
-    let end = s.end_line.max(start).min(max_end);
-    let range_str = if end > start {
-        format!("L{start}-L{end}")
-    } else {
-        format!("L{start}")
-    };
-    let hdr = format!("  [{} {} {range_str}]", s.kind, s.name);
-    let h0 = sorted.first().copied().unwrap_or(start);
-    let h0_line = fmt_code_line(lines, h0, true);
-    let mut compact_lines = vec![
-        hdr.clone(),
-        fmt_code_line(lines, start, hit_set.contains(&start)),
-    ];
-    if h0 != start {
-        if h0 > start + 1 {
-            compact_lines.push("  ...".to_string());
-        }
-        compact_lines.push(h0_line.clone());
-    }
-    let compact = compact_lines.join("\n");
-
-    if end.saturating_sub(start) < MAX_ENC_LINES {
-        let mut out = vec![hdr];
-        for ln in start..=end {
-            out.push(fmt_code_line(lines, ln, hit_set.contains(&ln)));
-        }
-        return (out.join("\n"), compact, h0_line);
-    }
-
-    let mut ivs: Vec<(usize, usize)> = vec![(start, (start + 2).min(end))];
-    let mut omitted: Vec<usize> = Vec::new();
-    for &hit in &sorted {
-        let mut cand = ivs.clone();
-        cand.push((hit.saturating_sub(3).max(start), (hit + 3).min(end)));
-        cand.sort_unstable_by_key(|&(lo, _)| lo);
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (lo, hi) in cand {
-            if let Some(prev) = merged.last_mut()
-                && lo <= prev.1 + 1
-            {
-                prev.1 = prev.1.max(hi);
-            } else {
-                merged.push((lo, hi));
-            }
-        }
-        let total: usize = merged.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-        if total <= MAX_ENC_LINES {
-            ivs = merged;
-        } else {
-            omitted.push(hit);
-        }
-    }
-
-    let mut out = vec![hdr];
-    let mut prev_end = 0usize;
-    for (lo, hi) in ivs {
-        if prev_end > 0 && lo > prev_end + 1 {
-            out.push("  ...".to_string());
-        }
-        for ln in lo..=hi {
-            out.push(fmt_code_line(lines, ln, hit_set.contains(&ln)));
-        }
-        prev_end = hi;
-    }
-    if !omitted.is_empty() {
-        let preview: Vec<String> = omitted.iter().take(4).map(|l| format!("L{l}")).collect();
-        let more = if omitted.len() > 4 { ",..." } else { "" };
-        out.push(format!(
-            "  ... (+{} more hits in symbol at {}{more})",
-            omitted.len(),
-            preview.join(",")
-        ));
-    } else if prev_end < end {
-        out.push("  ...".to_string());
-    }
-    (out.join("\n"), compact, h0_line)
-}
-
-pub(crate) struct SymbolModeOpts<'a> {
-    pub symbol: &'a str,
-    pub case_sensitive: bool,
-    pub max_results: usize,
-}
-
-struct LoadedFileOutline {
-    lines: Vec<String>,
-    symbols: Vec<SymbolEntry>,
-}
-
-fn load_file_outline_sync(abs: &Path, use_cache: bool) -> Option<LoadedFileOutline> {
-    let meta1 = std::fs::metadata(abs).ok()?;
-    if !meta1.is_file() || meta1.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let fp1 = fingerprint_from_meta(&meta1);
-    let buf = std::fs::read(abs).ok()?;
-    let label = abs.display().to_string();
-    let decoded = decode_text_buffer(
-        &buf,
-        &DecodeTextBufferOptions {
-            decode_utf16: false,
-            allow_legacy_encoding: true,
-            file_path: Some(&label),
-        },
-    )
-    .ok()?;
-    let lines: Vec<String> = decoded
-        .content
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(str::to_string)
-        .collect();
-    let stable = if use_cache && u64::try_from(buf.len()).ok() == Some(meta1.len()) {
-        std::fs::metadata(abs).is_ok_and(|meta2| fingerprint_from_meta(&meta2) == fp1)
-    } else {
-        false
-    };
-    let content_hash = content_sha256(&buf);
-    let cached = if stable {
-        let hit = get_cached_outline_with_hash(abs, fp1, Some(content_hash));
-        crate::utils::telemetry::record_cache_event(
-            crate::utils::telemetry::TelemetryCacheKind::Skeleton,
-            hit.is_some(),
-        );
-        hit
-    } else {
-        None
-    };
-    let symbols = if let Some(entry) = cached {
-        entry.symbols
-    } else {
-        let mut sym_lines = lines.clone();
-        if let Some(first) = sym_lines.first_mut()
-            && let Some(stripped) = first.strip_prefix('\u{FEFF}')
-        {
-            *first = stripped.to_string();
-        }
-        let extracted = extract_symbols_from_lines(&label, &sym_lines);
-        if stable && !decoded.content.contains('\u{FFFD}') {
-            set_cached_outline_with_hash(
-                abs,
-                fp1,
-                lines.len(),
-                decoded.encoding,
-                extracted.clone(),
-                Some(content_hash),
-            );
-        }
-        extracted
-    };
-    Some(LoadedFileOutline { lines, symbols })
-}
-
-struct DedupEntry {
-    file: String,
-    sym: Option<SymbolEntry>,
-    hits: Vec<usize>,
-    fallback: String,
-    bucket: Option<SymbolBucket>,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "section builder mirrors the batch search result contract"
-)]
-pub(in super::super) async fn build_enclosing_section(
-    header: String,
-    base_cwd: &Path,
-    files: &[FileMatches],
-    symbol_mode: Option<&SymbolModeOpts<'_>>,
-    scan_truncated: bool,
-    budget_exceeded: bool,
-    use_outline_cache: bool,
-    remaining_ms: u64,
-) -> ExecutedQuerySection {
-    let classifier = symbol_mode.map(|sm| SymbolClassifier::new(sm.symbol, sm.case_sensitive));
-    let mut unique_files: Vec<(String, usize, usize)> = Vec::new();
-    let mut seen_files: HashSet<&str> = HashSet::new();
-
-    for fm in files {
-        if !seen_files.insert(fm.file.as_str()) {
-            continue;
-        }
-        let mut has_match = false;
-        let mut best_rank = SymbolBucket::ALL.len();
-        for line in &fm.lines {
-            if !line.is_match {
-                continue;
-            }
-            has_match = true;
-            if let Some(ref cls) = classifier {
-                best_rank = best_rank.min(cls.classify(&fm.file, &line.text).rank());
-            }
-        }
-        if has_match {
-            let order = unique_files.len();
-            unique_files.push((fm.file.clone(), best_rank, order));
-        }
-    }
-
-    let mut to_inspect = unique_files.clone();
-    if classifier.is_some() {
-        to_inspect.sort_by_key(|&(_, rank, order)| (rank, order));
-    }
-    to_inspect.truncate(MAX_ENCLOSING_FILES);
-    let inspected_count = to_inspect.len();
-
-    let sem = Arc::new(Semaphore::new(MAX_ENCLOSING_CONCURRENCY));
-    let call_stats = crate::utils::telemetry::current_call_stats();
-    let mut join_set = JoinSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining_ms);
-    let mut enclosing_timed_out = false;
-    for (file, _, _) in to_inspect {
-        if tokio::time::Instant::now() >= deadline {
-            enclosing_timed_out = true;
-            break;
-        }
-        let abs = resolve_path(&file, Some(base_cwd));
-        let sem_clone = Arc::clone(&sem);
-        let stats_clone = call_stats.clone();
-        join_set.spawn(async move {
-            let Ok(permit) = sem_clone.acquire_owned().await else {
-                return (file, None);
-            };
-            let loaded = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                crate::utils::telemetry::with_sync_call_stats(stats_clone, || {
-                    load_file_outline_sync(&abs, use_outline_cache)
-                })
-            })
-            .await
-            .ok()
-            .flatten();
-            (file, loaded)
-        });
-    }
-
-    let mut file_data: HashMap<String, LoadedFileOutline> = HashMap::new();
-    loop {
-        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            Ok(Some(Ok((file, Some(data))))) => {
-                file_data.insert(file, data);
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) => {
-                enclosing_timed_out = true;
-                join_set.abort_all();
-                break;
-            }
-        }
-    }
-
-    let mut dedup: IndexMap<String, DedupEntry> = IndexMap::new();
-    let mut raw_match_count = 0usize;
-    let mut def_match_count = 0usize;
-
-    for fm in files {
-        let data = file_data.get(&fm.file);
-        for line in &fm.lines {
-            if !line.is_match {
-                continue;
-            }
-            raw_match_count += 1;
-            let sym = data.and_then(|d| find_innermost_symbol(&d.symbols, line.line_number));
-            let key = match sym {
-                Some(s) => format!("{}\0{}\0{}", fm.file, s.start_line, s.end_line),
-                None => format!("{}\0raw\0{}", fm.file, line.line_number),
-            };
-            let bucket = classifier
-                .as_ref()
-                .map(|cls| cls.classify(&fm.file, &line.text));
-            if bucket == Some(SymbolBucket::Definitions) {
-                def_match_count += 1;
-            }
-            if let Some(ex) = dedup.get_mut(&key) {
-                ex.hits.push(line.line_number);
-                if let (Some(b), Some(eb)) = (bucket, ex.bucket)
-                    && b.rank() < eb.rank()
-                {
-                    ex.bucket = Some(b);
-                }
-            } else {
-                dedup.insert(
-                    key,
-                    DedupEntry {
-                        file: fm.file.clone(),
-                        sym: sym.cloned(),
-                        hits: vec![line.line_number],
-                        fallback: line.text.clone(),
-                        bucket,
-                    },
-                );
-            }
-        }
-    }
-
-    let is_out_of_time = budget_exceeded || enclosing_timed_out;
-    let file_cap_note = (unique_files.len() > MAX_ENCLOSING_FILES).then(|| {
-        format!(
-            "enclosing expanded for {inspected_count} of {} matched files",
-            unique_files.len()
-        )
-    });
-    let Some(sm) = symbol_mode else {
-        let blocks = dedup.into_values().map(|entry| {
-            let lines = file_data
-                .get(&entry.file)
-                .map_or(&[][..], |data| data.lines.as_slice());
-            let (body, compact_body, _) =
-                render_enclosing_block(entry.sym.as_ref(), &entry.hits, lines, &entry.fallback);
-            let mut hits = entry.hits;
-            hits.sort_unstable();
-            hits.dedup();
-            Block {
-                file: entry.file,
-                hits,
-                body,
-                compact_body,
-            }
-        });
-        return BlockSection {
-            header,
-            blocks: blocks.collect(),
-            is_capped: scan_truncated,
-            is_out_of_time,
-            note: file_cap_note,
-            footer: String::new(),
-        }
-        .into();
-    };
-
-    let mut items: Vec<RenderItem> = dedup
-        .into_values()
-        .map(|e| {
-            let lines = file_data
-                .get(&e.file)
-                .map_or(&[][..], |d| d.lines.as_slice());
-            let (body, compact_body, last_hit) =
-                render_enclosing_block(e.sym.as_ref(), &e.hits, lines, &e.fallback);
-            let unique_hits: HashSet<usize> = e.hits.into_iter().collect();
-            RenderItem {
-                bucket: e.bucket,
-                file: e.file,
-                body,
-                compact_body: Some(compact_body),
-                shrink_prefix: None,
-                shrink_text: Some(last_hit),
-                hit_count: unique_hits.len(),
-            }
-        })
-        .collect();
-
-    items.sort_by_key(|a| a.bucket.unwrap_or(SymbolBucket::Usages).rank());
-    let (items, om_non_test, om_test) =
-        cap_bucketed_items(items, sm.max_results, CountUnit::Blocks);
-
-    let lead_note = if def_match_count == 0
-        && raw_match_count > 0
-        && (raw_match_count >= SYMBOL_SCAN_CAP || scan_truncated)
-    {
-        Some(SYMBOL_CAP_NO_DEFS_NOTE.to_string())
-    } else {
-        None
-    };
-    let section = create_budgeted_renderer(
-        header,
-        items,
-        CountUnit::Blocks,
-        om_non_test,
-        om_test,
-        scan_truncated,
-        is_out_of_time,
-        lead_note,
-        file_cap_note,
-    );
-    ExecutedQuerySection::with_custom_fit(section.text, section.custom_fit)
-}
-
-// --- Related files discovery (type: "related") ---

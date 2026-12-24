@@ -2,6 +2,7 @@
 
 pub mod arg_validation;
 pub(crate) mod cli_skills;
+pub mod code_tokens;
 pub mod env_flags;
 pub mod error_hydrate;
 pub mod exec_utils;

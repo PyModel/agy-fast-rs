@@ -137,7 +137,7 @@ pub fn format_cli_usage() -> String {
         "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
         "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
         "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
-        "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing]",
+        "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing] [--dedup] [--group-noisy]",
         "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
         "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
         "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
