@@ -259,6 +259,11 @@ async fn run_session_start_with_payload(
         }
         let updater_plugin_dir = plugin_dir.clone();
         tokio::task::spawn_blocking(move || {
+            let _ = crate::utils::spill::prune_expired_spill_files(
+                None,
+                None,
+                crate::utils::spill::SPILL_TTL_MS,
+            );
             let env = current_env();
             let settings = resolve_updater_settings(&env);
             if settings.mode == AutoUpdateMode::Off {

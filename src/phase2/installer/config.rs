@@ -1,5 +1,6 @@
 //! `config` subcommand, `config.json` read/write/validation, and environment/path resolution.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,7 @@ use super::{
     PLUGIN_NAME, doctor, has_control_chars, is_safe_owned_entry, lstat_safe, mcp_config,
     path_exists, rules,
 };
-use crate::utils::fs_utils::{resolve_agy_fast_cache_dir, resolve_path};
+use crate::utils::fs_utils::{main_home_cache_dir, resolve_agy_fast_cache_dir, resolve_path};
 use crate::utils::saved_settings::main_home_setting;
 
 #[derive(Debug, Clone)]
@@ -501,6 +502,38 @@ fn build_patch(
     (patch, dels)
 }
 
+/// Purges cached spill files across every home governed by `config.json` (`~/.gemini`, the active
+/// `GEMINI_HOME`, and discovered isolated ACP profiles) unless an explicit spill/cache dir
+/// override restricts the scope.
+fn purge_all_spill_files() -> usize {
+    if env_trimmed("AGY_FAST_SPILL_DIR").is_some() || env_trimmed("AGY_FAST_CACHE_DIR").is_some() {
+        return crate::utils::spill::purge_spill_files(None);
+    }
+    let mut homes = Vec::from_iter(resolve_agy_fast_cache_dir(
+        None::<&HashMap<String, String>>,
+        None,
+        true,
+    ));
+    homes.extend(main_home_cache_dir(None::<&HashMap<String, String>>));
+    let isolated = doctor::discover_isolated_plugin_dirs(&get_global_plugin_dir());
+    homes.extend(isolated.iter().filter_map(|iso| {
+        let root = iso.gemini_root.to_string_lossy().into_owned();
+        let env = HashMap::from([("GEMINI_HOME".to_owned(), root)]);
+        resolve_agy_fast_cache_dir(Some(&env), None, false)
+    }));
+    let mut seen = HashSet::new();
+    let mut removed = 0usize;
+    for home in homes {
+        if seen.insert(home.cache_dir.clone()) {
+            removed += crate::utils::spill::purge_spill_files_in_cache_dir(
+                &home.cache_dir,
+                &home.strict_dirs,
+            );
+        }
+    }
+    removed
+}
+
 pub(crate) fn persist_config_patch_from_opts(
     opts: &InstallerOptions,
     include_repo: bool,
@@ -512,6 +545,9 @@ pub(crate) fn persist_config_patch_from_opts(
     let _ = write_updater_config_file(&patch, &dels)?;
     if opts.swarm_rules == Some(false) {
         let _ = rules::cleanup_tracked_swarm_rules(true);
+    }
+    if opts.spill == Some(false) {
+        let _ = purge_all_spill_files();
     }
     Ok(true)
 }
@@ -604,6 +640,15 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
                     c.cleaned_files + c.deleted_files,
                     c.cleaned_excludes
                 ),
+            ));
+        }
+    }
+    if opts.spill == Some(false) {
+        let removed = purge_all_spill_files();
+        if removed > 0 {
+            notes.push((
+                "spillCleanupNote",
+                format!("Removed {removed} cached spill file(s)."),
             ));
         }
     }
