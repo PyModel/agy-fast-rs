@@ -1,5 +1,6 @@
 use crate::tools::context_pack::PackRequest;
 use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
+use crate::utils::utf16::is_js_whitespace;
 
 use super::{
     EXAMPLE_READ_SLICES, EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map,
@@ -70,7 +71,17 @@ pub(super) fn parse_pack_option(args: &Map<String, Value>) -> Result<Option<Pack
     };
     let path = match obj.get("path") {
         None | Some(Value::Null) => None,
-        Some(Value::String(raw_p)) if !js_trim(raw_p).is_empty() => Some(js_trim(raw_p).to_owned()),
+        Some(Value::String(path)) if !js_trim(path).is_empty() => {
+            if path.ends_with(is_js_whitespace) {
+                return Err("Error: 'pack.path' does not support trailing whitespace.".to_owned());
+            }
+            // Keep a literal leading space through resolve_path's input trimming.
+            Some(if path.starts_with(is_js_whitespace) {
+                format!("./{path}")
+            } else {
+                path.clone()
+            })
+        }
         _ => return Err("Error: 'pack.path' must be a non-empty string.".to_owned()),
     };
     let max_chars = match obj.get("maxChars") {

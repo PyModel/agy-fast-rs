@@ -538,3 +538,24 @@ fn pack_discloses_paths_that_would_lose_trailing_spaces() -> TestResult {
     assert!(res.text.contains("trailing whitespace"), "{}", res.text);
     Ok(())
 }
+
+#[test]
+fn pack_never_silently_trims_an_explicit_path() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(tmp.path().join("api.rs"), "pub fn wrong_receipt() {}\n")?;
+    fs::write(tmp.path().join(" api.rs"), "pub fn intended_receipt() {}\n")?;
+    let query = |path: &str| as_map(json!({"pack":{"query":"receipt", "path":path}}));
+    let trailing = run_read_slices(&query("./api.rs ")?, tmp.path());
+    assert!(
+        trailing.is_error && trailing.text.contains("trailing whitespace"),
+        "{}",
+        trailing.text
+    );
+    let leading = run_read_slices(&query(" api.rs")?, tmp.path());
+    assert!(
+        leading.text.contains("intended_receipt"),
+        "{}",
+        leading.text
+    );
+    Ok(())
+}

@@ -52,6 +52,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 依赖编辑保护功能之前，请先检查写入端。确认已连接服务器的 `tools/list` 中列出了 `expectedRev` 和 `rollbackOnVerifyFail`。通过 CLI 重放时，请使用由同时支持这两个选项的版本构建的二进制文件。回退或降级之后要重新检查，因为旧版写入端可能会静默忽略这些字段。以 UTF-16 读取的内容是只读的，不带修订标记。
 
 - 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。传入 `delta: true` 可为同一修订 `[rev:…]` 下已读取的范围输出精简的未变化存根。在 MCP 模式下，服务器会按连接自动跟踪会话；在单次 `--cli` 模式下，需同时传入 `--session <id>` 和 `--delta`（未传 `--session <id>` 时，`--delta` 为空操作）。传入 `pack: { query, path?, maxChars? }` 可结合 BM25、CSR 调用图 `hk-relax` 扩散与重复惩罚，在严格字节预算内打包上下文。
+- 打包工具保留 `pack.path` 开头的空白字符。如果指定的路径以空白字符结尾，工具会拒绝该路径。扫描时遇到此类匹配项，工具会跳过并提示，以免将片段路径复制到 `apply_edits` 后选中其他文件。
 - 在 `batch_search` 中，传入 `dedup: true` 可折叠近似重复命中（Jaccard >= 0.6），传入 `groupNoisy: true` 可把 `tests / mocks / generated` 命中分组排在源码之后。使用 `type: "bm25"` 进行代码感知的 BM25 词法排序，或使用 `type: "impact"` 搭配 `<symbol>`、`<file>::<symbol>`、`@changed` 或 `@staged` 进行 CSR 调用图影响面分析。
 - 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化，并在调用图已预热时附加外部调用方摘要。
 - 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
