@@ -503,9 +503,9 @@ fn build_patch(
 }
 
 /// Purges cached spill files across every home governed by `config.json` (`~/.gemini`, the active
-/// `GEMINI_HOME`, and discovered isolated ACP profiles) unless an explicit spill/cache dir
-/// override restricts the scope.
-fn purge_all_spill_files() -> usize {
+/// `GEMINI_HOME`, and optionally discovered isolated ACP profiles) unless an explicit spill/cache
+/// dir override restricts the scope.
+fn purge_all_spill_files(include_isolated_acp: bool) -> usize {
     if env_trimmed("AGY_FAST_SPILL_DIR").is_some() || env_trimmed("AGY_FAST_CACHE_DIR").is_some() {
         return crate::utils::spill::purge_spill_files(None);
     }
@@ -515,12 +515,14 @@ fn purge_all_spill_files() -> usize {
         true,
     ));
     homes.extend(main_home_cache_dir(None::<&HashMap<String, String>>));
-    let isolated = doctor::discover_isolated_plugin_dirs(&get_global_plugin_dir());
-    homes.extend(isolated.iter().filter_map(|iso| {
-        let root = iso.gemini_root.to_string_lossy().into_owned();
-        let env = HashMap::from([("GEMINI_HOME".to_owned(), root)]);
-        resolve_agy_fast_cache_dir(Some(&env), None, false)
-    }));
+    if include_isolated_acp {
+        let isolated = doctor::discover_isolated_plugin_dirs(&get_global_plugin_dir());
+        homes.extend(isolated.iter().filter_map(|iso| {
+            let root = iso.gemini_root.to_string_lossy().into_owned();
+            let env = HashMap::from([("GEMINI_HOME".to_owned(), root)]);
+            resolve_agy_fast_cache_dir(Some(&env), None, false)
+        }));
+    }
     let mut seen = HashSet::new();
     let mut removed = 0usize;
     for home in homes {
@@ -547,7 +549,8 @@ pub(crate) fn persist_config_patch_from_opts(
         let _ = rules::cleanup_tracked_swarm_rules(true);
     }
     if opts.spill == Some(false) {
-        let _ = purge_all_spill_files();
+        let include_isolated_acp = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
+        let _ = purge_all_spill_files(include_isolated_acp);
     }
     Ok(true)
 }
@@ -644,7 +647,8 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
         }
     }
     if opts.spill == Some(false) {
-        let removed = purge_all_spill_files();
+        let include_isolated_acp = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
+        let removed = purge_all_spill_files(include_isolated_acp);
         if removed > 0 {
             notes.push((
                 "spillCleanupNote",

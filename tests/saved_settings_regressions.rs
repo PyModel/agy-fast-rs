@@ -241,5 +241,28 @@ fn config_spill_off_purges_main_and_isolated_acp_spill_files() -> TestResult {
         !main_spill.exists(),
         "config --spill off under GEMINI_HOME must also purge ~/.gemini spills"
     );
+
+    // Passing `--no-acp` must purge `~/.gemini` spills while leaving isolated ACP spills intact.
+    fs::write(&main_spill, "main spill excerpt 3")?;
+    fs::write(&acp_spill, "acp spill excerpt 3")?;
+    let out_no_acp = agy(&home)
+        .args(["config", "--no-acp", "--spill", "off", "--json"])
+        .output()?;
+    assert!(out_no_acp.status.success(), "{out_no_acp:?}");
+    let parsed_no_acp: serde_json::Value = serde_json::from_slice(&out_no_acp.stdout)?;
+    assert_eq!(
+        parsed_no_acp
+            .get("spillCleanupNote")
+            .and_then(|v| v.as_str()),
+        Some("Removed 1 cached spill file(s).")
+    );
+    assert!(
+        !main_spill.exists(),
+        "main spill file must still be purged under --no-acp"
+    );
+    assert!(
+        acp_spill.is_file(),
+        "isolated ACP spill file must be preserved under --no-acp"
+    );
     Ok(())
 }
