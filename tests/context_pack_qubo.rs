@@ -307,6 +307,38 @@ async fn context_pack_delta_marks_already_packed_spans_unchanged() -> TestResult
 }
 
 #[test]
+fn context_pack_delta_covers_signature_fallbacks_only_after_full_delivery() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let body = "    total = total.saturating_add(1);\n".repeat(16);
+    fs::write(
+        tmp.path().join("billing.rs"),
+        format!("pub fn billing_total(mut total: usize) -> usize {{\n{body}    total\n}}\n"),
+    )?;
+    let read = |budget| -> Result<String, Box<dyn std::error::Error>> {
+        let args = as_map(json!({
+            "pack": {"query": "billing total", "maxChars": budget},
+            "delta": true
+        }))?;
+        let result = run_read_slices(&args, tmp.path());
+        assert!(!result.is_error, "{}", result.text);
+        Ok(result.text)
+    };
+
+    let preview = read(500)?;
+    assert!(preview.contains("[signature]"), "{preview}");
+    let full = read(3000)?;
+    assert!(full.contains("total.saturating_add(1)"), "{full}");
+    let repeat = read(3000)?;
+    assert_eq!(
+        repeat.matches("already read in session)").count(),
+        1,
+        "{repeat}"
+    );
+    assert!(!repeat.contains("[signature]"), "{repeat}");
+    Ok(())
+}
+
+#[test]
 fn context_pack_delta_prefers_fresh_unread_symbol_over_already_read_stub() -> TestResult {
     let tmp = tempfile::tempdir()?;
     fs::create_dir_all(tmp.path().join("src"))?;

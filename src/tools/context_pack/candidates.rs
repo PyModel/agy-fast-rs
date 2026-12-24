@@ -100,7 +100,14 @@ pub(crate) struct CandidateCollection {
     pub(crate) graph: Arc<CallGraph>,
     pub(crate) dropped_boilerplate: usize,
     pub(crate) diffusion_visited: usize,
+    pub(crate) scan: ScanStatus,
+}
+
+#[derive(Default)]
+pub(crate) struct ScanStatus {
     pub(crate) truncated: bool,
+    pub(crate) skipped_candidates: usize,
+    pub(crate) permission_denied: bool,
 }
 
 struct CachedSourceFile {
@@ -265,11 +272,12 @@ pub(crate) fn collect_candidates(
                 ..WalkOptions::default()
             },
         );
+        corpus.permission_denied = walked.permission_denied_count > 0;
         let walk_complete = !walked.timed_out && !walked.truncated && !walked.dirs_truncated;
         if !walk_complete {
             truncated = true;
         }
-        let track_live = walk_complete && scope_rel.is_none();
+        let track_live = walk_complete && !corpus.permission_denied && scope_rel.is_none();
         if track_live {
             live_abs_keys.reserve(walked.files.len());
         }
@@ -291,7 +299,11 @@ pub(crate) fn collect_candidates(
             prune_missing_files(&graph_root, &live_abs_keys);
         }
     }
-    truncated |= corpus.budget_exceeded;
+    let scan = ScanStatus {
+        truncated: truncated || corpus.budget_exceeded,
+        skipped_candidates: corpus.skipped_candidates,
+        permission_denied: corpus.permission_denied,
+    };
     let bm25_hits = score_bm25_chunk_groups(&corpus.chunk_groups, query, MAX_LEXICAL_CANDIDATES);
     drop(corpus);
 
@@ -302,7 +314,7 @@ pub(crate) fn collect_candidates(
         scope_rel.as_deref(),
         graph,
         &bm25_hits,
-        truncated,
+        scan,
     ))
 }
 
@@ -313,7 +325,7 @@ fn rank_candidates(
     scope_rel: Option<&str>,
     graph: Arc<CallGraph>,
     bm25_hits: &[Bm25Hit],
-    mut truncated: bool,
+    mut scan: ScanStatus,
 ) -> CandidateCollection {
     let query_terms = extract_query_terms(query);
     // Channel B: Direct symbol matching over CSR CallGraph symbols.
@@ -396,7 +408,7 @@ fn rank_candidates(
         if let Ok(diff) = diffuse(&graph, seed_id, &hk_cfg) {
             diffusion_visited = diffusion_visited.saturating_add(diff.visited);
             if diff.truncated {
-                truncated = true;
+                scan.truncated = true;
             }
             for (neighbor_id, score) in diff.scores {
                 let Some(meta) = graph.symbol_meta(neighbor_id) else {
@@ -458,7 +470,7 @@ fn rank_candidates(
                 .and_then(|idx| graph.files.get(idx))
                 .is_some_and(|indexed| indexed.hash == hex::encode(file.content_hash))
         }) else {
-            truncated = true;
+            scan.truncated = true;
             continue;
         };
         let (lines, rev, read_only_utf16) = extract_lines_and_rev(
@@ -534,7 +546,7 @@ fn rank_candidates(
             .load(&hit.rel_path)
             .filter(|file| file.content_hash == hit.content_hash)
         else {
-            truncated = true;
+            scan.truncated = true;
             continue;
         };
         let (lines, rev, read_only_utf16) = extract_lines_and_rev(
@@ -613,7 +625,7 @@ fn rank_candidates(
         graph,
         dropped_boilerplate,
         diffusion_visited,
-        truncated,
+        scan,
     }
 }
 
@@ -674,9 +686,17 @@ mod tests {
         assert_eq!(hits.len(), 1);
         std::fs::write(&rust, "pub fn other_function() -> usize { 17 }\n")?;
         std::fs::write(&plain, "unrelated notes about another project")?;
-        let result = rank_candidates("billing total", root, root, None, graph, &hits, false);
+        let result = rank_candidates(
+            "billing total",
+            root,
+            root,
+            None,
+            graph,
+            &hits,
+            ScanStatus::default(),
+        );
         assert!(result.candidates.is_empty(), "{:?}", result.candidates);
-        assert!(result.truncated);
+        assert!(result.scan.truncated);
         Ok(())
     }
 }

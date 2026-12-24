@@ -32,15 +32,11 @@ fn format_rev_tag(cand: &PackCandidate) -> String {
 
 fn render_candidate_block(
     cand: &PackCandidate,
-    delta: bool,
     session: &mut ActiveReadSession,
 ) -> RenderedCandidateBlock {
     let rev_tag = format_rev_tag(cand);
-    if delta
-        && cand.mode == SnippetMode::Full
-        && !cand.rev.is_empty()
-        && session.is_covered(&cand.abs_path, &cand.rev, cand.start_line, cand.end_line)
-    {
+    // Coverage belongs to the delivered span, including its signature fallback.
+    if session.is_covered(&cand.abs_path, &cand.rev, cand.start_line, cand.end_line) {
         let text = format!(
             "--- {}:{}-{}{rev_tag} [{}] {} ---\nunchanged (L{}-L{} already read in session)",
             cand.path,
@@ -103,6 +99,14 @@ fn fits_budget(text: &str, budget: usize) -> bool {
     text.len() <= budget && utf16_len(text) <= budget
 }
 
+fn format_meta_notes(notes: &[String]) -> String {
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", notes.join(", "))
+    }
+}
+
 /// Solve QUBO packing under `budget` (hard UTF-8 byte & UTF-16 char cap) and
 /// record emitted full spans into `ActiveReadSession`.
 pub(crate) fn pack_and_render(
@@ -112,13 +116,22 @@ pub(crate) fn pack_and_render(
     read_session: &mut ActiveReadSession,
 ) -> ReadSlicesResult {
     let query_label = sanitize_query_label(query, MAX_DISPLAY_QUERY_BYTES);
+    let mut meta_notes = Vec::new();
+    if collection.scan.truncated {
+        meta_notes.push("scan capped".to_owned());
+    }
+    if collection.scan.skipped_candidates > 0 {
+        meta_notes.push(format!(
+            "skipped {} oversized/unreadable file(s)",
+            collection.scan.skipped_candidates
+        ));
+    }
+    if collection.scan.permission_denied {
+        meta_notes.push("permission denied for some files or directories".to_owned());
+    }
 
     if collection.candidates.is_empty() {
-        let note = if collection.truncated {
-            "; scan capped"
-        } else {
-            ""
-        };
+        let note = format_meta_notes(&meta_notes);
         let text = format!(
             "## Context Pack: \"{query_label}\" (0 snippets, 0/{budget}B{note})\n(no matching code snippets)"
         );
@@ -129,11 +142,10 @@ pub(crate) fn pack_and_render(
         };
     }
 
-    let delta = !matches!(read_session, ActiveReadSession::Noop);
     let rendered: Vec<RenderedCandidateBlock> = collection
         .candidates
         .iter()
-        .map(|cand| render_candidate_block(cand, delta, read_session))
+        .map(|cand| render_candidate_block(cand, read_session))
         .collect();
     let unchanged_flags: Vec<bool> = rendered.iter().map(|b| b.unchanged_stub).collect();
     let costs: Vec<usize> = rendered
@@ -197,7 +209,6 @@ pub(crate) fn pack_and_render(
         emitted_indices.push(idx);
     }
 
-    let mut meta_notes = Vec::new();
     if duplicate_pairs > 0 {
         meta_notes.push(format!("{duplicate_pairs} clone pair(s) penalized"));
     }
@@ -213,14 +224,7 @@ pub(crate) fn pack_and_render(
     if collection.diffusion_visited > 0 {
         meta_notes.push(format!("{} graph node(s)", collection.diffusion_visited));
     }
-    if collection.truncated {
-        meta_notes.push("scan capped".to_owned());
-    }
-    let meta_suffix = if meta_notes.is_empty() {
-        String::new()
-    } else {
-        format!("; {}", meta_notes.join(", "))
-    };
+    let meta_suffix = format_meta_notes(&meta_notes);
 
     let final_text = loop {
         let body = body_parts.join(BLOCK_SEPARATOR);

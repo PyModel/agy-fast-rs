@@ -80,3 +80,27 @@ fn pack_reports_capped_lexical_scan_even_without_matches() -> TestResult {
     assert!(text.contains("scan capped"), "{text}");
     Ok(())
 }
+
+#[test]
+fn pack_reports_skipped_files_with_and_without_matches() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("notes.txt"),
+        format!("billing total {}", ".".repeat(2 * 1024 * 1024)),
+    )?;
+    fs::write(
+        root.join("service.rs"),
+        "pub fn billing_total(price: usize) -> usize { price + 17 }\n",
+    )?;
+
+    let single = pack(root, "notes.txt", "billing total")?;
+    assert!(single.contains("skipped 1"), "{single}");
+    assert!(!single.contains("billing_total"), "{single}");
+    let partial = pack(root, ".", "billing total")?;
+    assert!(partial.contains("skipped 1"), "{partial}");
+    assert!(partial.contains("billing_total"), "{partial}");
+    let complete = pack(root, "service.rs", "billing total")?;
+    assert!(!complete.contains("skipped"), "{complete}");
+    Ok(())
+}
