@@ -1,9 +1,16 @@
 //! Closed-loop decision engine converting local telemetry aggregates into concrete,
 //! evidence-backed tuning and debugging recommendations.
 
+use std::collections::BTreeSet;
+
 use crate::phase2::benchmark::suggest::TuningRecommendation;
 
 use super::{TelemetrySummary, ToolTelemetryStats};
+
+/// Tools whose nested-array parameters have string-mode schema support under `editsFormat=string`.
+fn tool_mitigated_by_string_mode(tool: &str) -> bool {
+    matches!(tool, "apply_edits" | "read_slices")
+}
 
 /// Optional host/config context used to tailor telemetry recommendations and avoid
 /// suggesting settings that are already active or unsafe for the current host profile.
@@ -23,6 +30,18 @@ impl TelemetryDecisionContext<'_> {
     pub(crate) fn corrupted_args_already_mitigated(&self) -> bool {
         self.edits_format == Some("string")
             && (self.tool_loading != Some("lazy") || self.acp_eager_risk == Some(true))
+    }
+
+    /// True when every tool that experienced `corrupted_host_args` is covered by the active
+    /// mitigation (`toolLoading=eager` without ACP risk, or `editsFormat=string` for tools that
+    /// actually expose string-mode schemas).
+    #[must_use]
+    pub(crate) fn corrupted_args_mitigated_for_tools(&self, tools: &BTreeSet<String>) -> bool {
+        if self.tool_loading == Some("eager") && self.acp_eager_risk != Some(true) {
+            return true;
+        }
+        self.corrupted_args_already_mitigated()
+            && tools.iter().all(|t| tool_mitigated_by_string_mode(t))
     }
 
     /// The one config change that addresses collapsed `call_mcp_tool` arguments on this
@@ -112,16 +131,32 @@ pub fn evaluate_telemetry_decisions_with_context(
         .get("corrupted_host_args")
         .copied()
         .unwrap_or(0);
-    // Old corruption leaves nothing to do once telemetry shows that the active mitigation works.
-    let solved =
-        ctx.corrupted_args_already_mitigated() && summary.corrupted_args_quiet_until.is_some();
+    let mitigated_all = ctx.corrupted_args_mitigated_for_tools(&summary.corrupted_arg_tools);
+    // Old corruption leaves nothing to do once telemetry shows that the active mitigation covers
+    // every affected tool and works cleanly over the quiet window.
+    let solved = mitigated_all && summary.corrupted_args_quiet_until.is_some();
     if corrupted_count >= 2 && !solved {
-        let (command, rationale) = ctx.corrupted_args_fix();
-        let severity = if ctx.corrupted_args_already_mitigated() {
-            "info"
+        let unmitigated_tools: Vec<&str> = summary
+            .corrupted_arg_tools
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !tool_mitigated_by_string_mode(t))
+            .collect();
+        let (command, rationale) = if !mitigated_all
+            && ctx.corrupted_args_already_mitigated()
+            && let Some(&first_tool) = unmitigated_tools.first()
+        {
+            (
+                format!("agy-fast telemetry errors --tool {first_tool}"),
+                format!(
+                    "editsFormat=string mitigates apply_edits/read_slices only; {} still recorded call_mcp_tool argument corruption and needs host-level inspection or built-in fallback.",
+                    unmitigated_tools.join(", ")
+                ),
+            )
         } else {
-            "warn"
+            ctx.corrupted_args_fix()
         };
+        let severity = if mitigated_all { "info" } else { "warn" };
         recs.push(TuningRecommendation {
             id: "telemetry-corrupted-host-args".to_owned(),
             severity: severity.to_owned(),
@@ -191,7 +226,9 @@ pub fn evaluate_telemetry_decisions_with_context(
                     .copied()
                     .unwrap_or(0),
             );
-        if ae.calls >= 4 && hunk_errs.saturating_mul(4) >= ae.calls {
+        if (ae.calls >= 4 && hunk_errs.saturating_mul(4) >= ae.calls)
+            || (ae.calls >= 10 && hunk_errs.saturating_mul(10) >= ae.calls)
+        {
             recs.push(TuningRecommendation {
                 id: "telemetry-apply-edits-miss-rate".to_owned(),
                 severity: "warn".to_owned(),
@@ -249,6 +286,31 @@ pub fn evaluate_telemetry_decisions_with_context(
             command: "agy-fast telemetry slow".to_owned(),
             rationale: "Prefer long-lived MCP tool calls over cold --cli invocations and check for noisy build dirs missing from .gitignore.".to_owned(),
         });
+    }
+
+    let skeleton_ops = summary
+        .skeleton_hits_total
+        .saturating_add(summary.skeleton_misses_total);
+    if skeleton_ops >= 10 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "display-only cache hit-rate ratio"
+        )]
+        let skel_rate = (summary.skeleton_hits_total as f64) / (skeleton_ops as f64);
+        if skel_rate < 0.15 {
+            recs.push(TuningRecommendation {
+                id: "telemetry-low-skeleton-cache-hit-rate".to_owned(),
+                severity: "info".to_owned(),
+                evidence: format!(
+                    "Skeleton/outline cache hit rate is {:.1}% ({} hits / {} lookups).",
+                    skel_rate * 100.0,
+                    summary.skeleton_hits_total,
+                    skeleton_ops
+                ),
+                command: "agy-fast telemetry summary --tool quick_outline".to_owned(),
+                rationale: "Prefer long-lived MCP quick_outline/read_slices calls over cold --cli runs and avoid repeatedly outlining rapidly changing files.".to_owned(),
+            });
+        }
     }
 
     for tool_stats in &summary.by_tool {
@@ -443,5 +505,69 @@ mod tests {
         };
         assert!(!recommends(&starts(3), "string", ID));
         assert!(recommends(&starts(8), "string", ID));
+    }
+
+    #[test]
+    fn edits_format_string_does_not_silence_unmitigated_tool_corruption() {
+        let mut events = vec![event("batch_search", "mcp", 26, 10, None); 100];
+        for hour in [1, 2] {
+            events.push(event(
+                "batch_search",
+                "mcp",
+                hour,
+                10,
+                Some("corrupted_host_args"),
+            ));
+        }
+        let s = summary(events);
+        let ctx = TelemetryDecisionContext {
+            tool_loading: Some("lazy"),
+            acp_eager_risk: Some(true),
+            edits_format: Some("string"),
+            ..TelemetryDecisionContext::default()
+        };
+        let recs = evaluate_telemetry_decisions_with_context(&s, &ctx);
+        let rec = recs
+            .iter()
+            .find(|r| r.id == "telemetry-corrupted-host-args");
+        assert!(
+            rec.is_some(),
+            "unmitigated batch_search corruption must alert"
+        );
+        if let Some(rec) = rec {
+            assert_eq!(rec.severity, "warn");
+            assert!(rec.command.contains("batch_search"), "{rec:?}");
+        }
+    }
+
+    #[test]
+    fn apply_edits_miss_rate_alerts_at_ten_percent_with_ten_calls_and_skeleton_cache_alerts_independently()
+     {
+        let mut events = Vec::new();
+        for i in 0..10 {
+            let err = if i == 0 { Some("hunk_miss") } else { None };
+            events.push(event("apply_edits", "mcp", i, 10_000, err));
+        }
+        for i in 0..15 {
+            let mut ev = event("batch_search", "mcp", i, 5_000, None);
+            ev.file_index_hits = 10;
+            events.push(ev);
+        }
+        for i in 0..12 {
+            let mut ev = event("quick_outline", "mcp", i, 5_000, None);
+            ev.skeleton_misses = 1;
+            events.push(ev);
+        }
+        let s = summary(events);
+        assert!(recommends(&s, "string", "telemetry-apply-edits-miss-rate"));
+        assert!(recommends(
+            &s,
+            "string",
+            "telemetry-low-skeleton-cache-hit-rate"
+        ));
+        assert!(
+            !recommends(&s, "string", "telemetry-low-cache-hit-rate"),
+            "blended cache rate stays high while skeleton alert still fires"
+        );
     }
 }

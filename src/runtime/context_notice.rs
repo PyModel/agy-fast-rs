@@ -11,7 +11,9 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::utils::fs_utils::open_regular_file_sync;
+use crate::utils::fs_utils::{
+    open_regular_file_sync, read_regular_file_nofollow_bounded, write_regular_file_nofollow,
+};
 
 /// Context size at which the message is due.
 const NOTICE_TOKENS: u64 = 300_000;
@@ -21,6 +23,9 @@ const REARM_TOKENS: u64 = 150_000;
 const TAIL_BYTES: u64 = 256 * 1024;
 /// The largest of 619 measured transcripts had 28 MB.
 const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Trailing bytes hashed to validate an incremental scan offset without re-reading the file.
+const TAIL_VERIFY_BYTES: u64 = 64;
+const MAX_CURSOR_BYTES: u64 = 128;
 
 pub(super) const NOTICED: u8 = b'c';
 pub(super) const REARMED: u8 = b'k';
@@ -31,6 +36,13 @@ pub(super) enum Step {
     Notify(u64),
     Rearm,
     Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScanCursor {
+    offset: u64,
+    seen: u8,
+    tail_hash: u64,
 }
 
 pub(super) fn step(markers: &[u8], tokens: Option<u64>) -> Step {
@@ -61,12 +73,15 @@ pub(super) fn tokens(payload: &Value) -> Option<u64> {
 
 /// Whether the transcript holds a second user message. Most sessions with one message are one-shot
 /// runs: their answer can go to a program, and nobody is there to compact the session.
-pub(super) fn user_came_back(payload: &Value) -> bool {
+///
+/// When `cursor_path` is provided, persists the last complete-line scan offset, seen count, and
+/// trailing fingerprint so repeated `PreInvocation` calls scan only newly appended bytes.
+pub(super) fn user_came_back(payload: &Value, cursor_path: Option<&Path>) -> bool {
     payload
         .get("transcriptPath")
         .and_then(Value::as_str)
         .and_then(|path| open_regular_file_sync(Path::new(path), true).ok())
-        .is_some_and(|(file, _)| has_two_user_messages(BufReader::new(file.take(MAX_SCAN_BYTES))))
+        .is_some_and(|(file, meta)| scan_user_messages(file, meta.len(), cursor_path))
 }
 
 #[derive(Deserialize)]
@@ -75,13 +90,141 @@ struct StepType<'a> {
     name: Cow<'a, str>,
 }
 
+fn is_user_input_line(line: &[u8]) -> bool {
+    memchr::memmem::find(line, b"USER_INPUT").is_some()
+        && serde_json::from_slice::<StepType>(line).is_ok_and(|step| step.name == "USER_INPUT")
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn append_tail(buf: &mut Vec<u8>, chunk: &[u8]) {
+    let keep = usize::try_from(TAIL_VERIFY_BYTES).unwrap_or(64);
+    if chunk.len() >= keep {
+        buf.clear();
+        if let Some(slice) = chunk.get(chunk.len() - keep..) {
+            buf.extend_from_slice(slice);
+        }
+        return;
+    }
+    let total = buf.len() + chunk.len();
+    if total > keep {
+        buf.drain(..total - keep);
+    }
+    buf.extend_from_slice(chunk);
+}
+
+fn read_cursor(path: &Path) -> Option<ScanCursor> {
+    let raw = read_regular_file_nofollow_bounded(path, MAX_CURSOR_BYTES, true).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let mut parts = text.split_whitespace();
+    let offset = parts.next()?.parse::<u64>().ok()?;
+    let seen = parts.next()?.parse::<u8>().ok()?;
+    let tail_hash = u64::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() || seen > 2 || offset > MAX_SCAN_BYTES {
+        return None;
+    }
+    Some(ScanCursor {
+        offset,
+        seen,
+        tail_hash,
+    })
+}
+
+fn write_cursor(path: &Path, cursor: ScanCursor) {
+    let text = format!(
+        "{} {} {:016x}\n",
+        cursor.offset, cursor.seen, cursor.tail_hash
+    );
+    let _ = write_regular_file_nofollow(path, text.as_bytes());
+}
+
+fn resume_if_valid(file: &mut std::fs::File, file_len: u64, saved: ScanCursor) -> Option<Vec<u8>> {
+    if saved.offset == 0 {
+        return (saved.seen == 0 && saved.tail_hash == fnv1a64(&[])).then(Vec::new);
+    }
+    if saved.offset > file_len || saved.offset > MAX_SCAN_BYTES {
+        return None;
+    }
+    let start = saved.offset.saturating_sub(TAIL_VERIFY_BYTES);
+    let need = usize::try_from(saved.offset - start).ok()?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; need];
+    file.read_exact(&mut buf).ok()?;
+    if buf.last() != Some(&b'\n') || fnv1a64(&buf) != saved.tail_hash {
+        return None;
+    }
+    Some(buf)
+}
+
+fn scan_user_messages(mut file: std::fs::File, file_len: u64, cursor_path: Option<&Path>) -> bool {
+    let saved = cursor_path.and_then(read_cursor);
+    let (mut offset, mut seen, mut tail_buf, prev_cursor) = if let Some(c) = saved
+        && let Some(buf) = resume_if_valid(&mut file, file_len, c)
+    {
+        if c.seen >= 2 {
+            return true;
+        }
+        if file_len == c.offset {
+            return false;
+        }
+        (c.offset, c.seen, buf, Some(c))
+    } else {
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        (0u64, 0u8, Vec::new(), None)
+    };
+
+    let remaining_limit = MAX_SCAN_BYTES.saturating_sub(offset);
+    let mut reader = BufReader::new(file.take(remaining_limit));
+    let mut line = Vec::new();
+    let mut found_two = seen >= 2;
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let complete = line.ends_with(b"\n");
+        let is_user = is_user_input_line(&line);
+        if complete {
+            offset = offset.saturating_add(u64::try_from(line.len()).unwrap_or(0));
+            append_tail(&mut tail_buf, &line);
+            if is_user {
+                seen = seen.saturating_add(1).min(2);
+                if seen >= 2 {
+                    found_two = true;
+                    break;
+                }
+            }
+        } else if is_user && seen.saturating_add(1) >= 2 {
+            found_two = true;
+            break;
+        }
+        line.clear();
+    }
+
+    if let Some(cp) = cursor_path {
+        let next = ScanCursor {
+            offset,
+            seen,
+            tail_hash: fnv1a64(&tail_buf),
+        };
+        if prev_cursor != Some(next) {
+            write_cursor(cp, next);
+        }
+    }
+    found_two
+}
+
+#[cfg(test)]
 fn has_two_user_messages(mut transcript: impl BufRead) -> bool {
     let (mut line, mut seen) = (Vec::new(), 0);
     while transcript.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
         // The search is fast, and only few lines are left to parse.
-        if memchr::memmem::find(&line, b"USER_INPUT").is_some()
-            && serde_json::from_slice::<StepType>(&line).is_ok_and(|step| step.name == "USER_INPUT")
-        {
+        if is_user_input_line(&line) {
             seen += 1;
             if seen == 2 {
                 return true;
@@ -153,6 +296,55 @@ mod tests {
         assert!(!has_two_user_messages(one.as_bytes()));
         assert!(has_two_user_messages(format!("{one}{user}").as_bytes()));
         assert!(!has_two_user_messages(&b""[..]));
+    }
+
+    #[test]
+    fn incremental_cursor_resumes_and_invalidates_on_rewrite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let transcript = tmp.path().join("transcript.jsonl");
+        let cursor = tmp.path().join("conv.ctx");
+        let user = r#"{"type":"USER_INPUT","content":"hello"}"#;
+        let generic = r#"{"type":"GENERIC","content":"tool result"}"#;
+        let payload = serde_json::json!({"transcriptPath": transcript.to_string_lossy()});
+
+        // Initial 1-user transcript writes cursor at complete-line boundary.
+        std::fs::write(&transcript, format!("{user}\n{generic}\n"))?;
+        assert!(!user_came_back(&payload, Some(&cursor)));
+        let first = read_cursor(&cursor).ok_or("expected saved cursor")?;
+        assert_eq!(first.seen, 1);
+        assert_eq!(
+            first.offset,
+            u64::try_from(format!("{user}\n{generic}\n").len()).unwrap_or(0)
+        );
+
+        // Unchanged transcript stays false and leaves cursor intact.
+        assert!(!user_came_back(&payload, Some(&cursor)));
+        assert_eq!(read_cursor(&cursor), Some(first));
+
+        // Unterminated trailing line does not advance saved offset.
+        std::fs::write(
+            &transcript,
+            format!("{user}\n{generic}\n{{\"type\":\"GENERIC\""),
+        )?;
+        assert!(!user_came_back(&payload, Some(&cursor)));
+        assert_eq!(read_cursor(&cursor), Some(first));
+
+        // Appending a second complete USER_INPUT flips true and persists seen=2.
+        std::fs::write(&transcript, format!("{user}\n{generic}\n{user}\n"))?;
+        assert!(user_came_back(&payload, Some(&cursor)));
+        let second = read_cursor(&cursor).ok_or("expected updated cursor")?;
+        assert_eq!(second.seen, 2);
+
+        // Rewriting the file with different bytes invalidates the old cursor cleanly.
+        std::fs::write(
+            &transcript,
+            format!("{generic}\n{generic}\n{generic}\n{generic}\n{generic}\n{generic}\n"),
+        )?;
+        assert!(!user_came_back(&payload, Some(&cursor)));
+        let reset = read_cursor(&cursor).ok_or("expected reset cursor")?;
+        assert_eq!(reset.seen, 0);
+        Ok(())
     }
 
     #[test]

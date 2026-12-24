@@ -4,7 +4,7 @@ pub mod cli;
 pub mod decisions;
 pub mod sources;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,8 @@ pub struct ToolTelemetryStats {
     pub wire_clamped_count: u64,
     pub drift_recovered_total: u64,
     pub rollback_count: u64,
+    #[serde(default)]
+    pub checks_failed_total: u64,
     pub concurrency_saved_us: u64,
     #[serde(skip)]
     pub(crate) has_alert_latency_stats: bool,
@@ -167,6 +169,13 @@ pub struct TelemetrySummary {
     /// See [`corrupted_args_quiet_until`].
     #[serde(skip)]
     pub(crate) corrupted_args_quiet_until: Option<u64>,
+    /// Distinct tool names that recorded `corrupted_host_args` within this summary's window.
+    #[serde(skip)]
+    pub(crate) corrupted_arg_tools: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) skeleton_hits_total: u64,
+    #[serde(skip)]
+    pub(crate) skeleton_misses_total: u64,
 }
 
 impl TelemetrySummary {
@@ -260,6 +269,7 @@ struct ToolAccum {
     wire_clamped_count: u64,
     drift_recovered_total: u64,
     rollback_count: u64,
+    checks_failed_total: u64,
     concurrency_saved_us: u64,
 }
 
@@ -284,6 +294,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut wire_clamped_total = 0u64;
     let mut cache_hits_total = 0u64;
     let mut cache_misses_total = 0u64;
+    let mut skeleton_hits_total = 0u64;
+    let mut skeleton_misses_total = 0u64;
+    let mut corrupted_arg_tools: BTreeSet<String> = BTreeSet::new();
 
     for ev in &read.events {
         if !filter.matches(ev) {
@@ -302,6 +315,8 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             .saturating_add(u64::from(ev.skeleton_misses));
         cache_hits_total = cache_hits_total.saturating_add(hits);
         cache_misses_total = cache_misses_total.saturating_add(misses);
+        skeleton_hits_total = skeleton_hits_total.saturating_add(u64::from(ev.skeleton_hits));
+        skeleton_misses_total = skeleton_misses_total.saturating_add(u64::from(ev.skeleton_misses));
 
         tokens_in = tokens_in.saturating_add(ev.tokens_in);
         tokens_out = tokens_out.saturating_add(ev.tokens_out);
@@ -321,6 +336,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 .clone()
                 .unwrap_or_else(|| "tool_error".to_owned());
             *error_counts.entry(code.clone()).or_insert(0) += 1;
+            if code == "corrupted_host_args" {
+                corrupted_arg_tools.insert(ev.tool.clone());
+            }
             recent_errors.push(ErrorSample {
                 ts_ms: ev.ts_ms,
                 surface: ev.surface,
@@ -392,6 +410,9 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         if ev.rollback_triggered {
             acc.rollback_count += 1;
         }
+        acc.checks_failed_total = acc
+            .checks_failed_total
+            .saturating_add(u64::from(ev.checks_failed));
         acc.concurrency_saved_us = acc
             .concurrency_saved_us
             .saturating_add(ev.concurrency_saved_us);
@@ -452,6 +473,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 wire_clamped_count: acc.wire_clamped_count,
                 drift_recovered_total: acc.drift_recovered_total,
                 rollback_count: acc.rollback_count,
+                checks_failed_total: acc.checks_failed_total,
                 concurrency_saved_us: acc.concurrency_saved_us,
                 has_alert_latency_stats: true,
                 alert_calls: u64::try_from(acc.alert_net_latencies.len()).unwrap_or(u64::MAX),
@@ -516,5 +538,8 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         recent_errors,
         slowest: all_slow,
         corrupted_args_quiet_until: corrupted_args_quiet_until(&read.events, filter),
+        corrupted_arg_tools,
+        skeleton_hits_total,
+        skeleton_misses_total,
     }
 }

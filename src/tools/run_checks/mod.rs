@@ -460,6 +460,12 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         safe_budget_ms,
     )
     .await;
+    let failed_checks = batch
+        .outcomes
+        .iter()
+        .filter(|o| !o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast)
+        .count();
+    crate::utils::telemetry::record_checks_failed(u32::try_from(failed_checks).unwrap_or(u32::MAX));
 
     let separator = "\n\n";
     let prep = prepare_check_render(

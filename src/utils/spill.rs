@@ -35,6 +35,8 @@ pub enum SpillToolName {
     RunChecks,
     ApplyEdits,
     BatchSearch,
+    QuickOutline,
+    ReadSlices,
 }
 
 impl SpillToolName {
@@ -44,6 +46,8 @@ impl SpillToolName {
             Self::RunChecks => "run_checks",
             Self::ApplyEdits => "apply_edits",
             Self::BatchSearch => "batch_search",
+            Self::QuickOutline => "quick_outline",
+            Self::ReadSlices => "read_slices",
         }
     }
 }
@@ -134,9 +138,9 @@ pub fn is_spill_enabled(env: Option<&HashMap<String, String>>) -> bool {
         env_get(env, "AGY_FAST_SPILL_DIR").is_some_and(|v| !v.trim().is_empty());
     let has_custom_cache = env_get(env, "AGY_FAST_CACHE_DIR").is_some_and(|v| !v.trim().is_empty());
     let has_gemini_home = env_get(env, "GEMINI_HOME").is_some_and(|v| !v.trim().is_empty());
-    // Under `cargo test`, default spill to off unless an explicit spill/cache/GEMINI_HOME
+    // Under a test runner, default spill to off unless an explicit spill/cache/GEMINI_HOME
     // override is supplied so tests never pollute `~/.gemini/cache/agy-fast/spills`.
-    if std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+    if crate::utils::env_flags::is_test_runner_env(env)
         && !has_custom_spill_dir
         && !has_custom_cache
         && !has_gemini_home

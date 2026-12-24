@@ -103,8 +103,11 @@ fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
             .current_dir(&workspace)
             .env("GEMINI_HOME", &acp)
             .env_remove("AGY_FAST_TELEMETRY")
-            // `cargo test` sets this variable, and the server then keeps telemetry off.
+            // Test runners set these variables, and the server then keeps telemetry off.
             .env_remove("CARGO_MANIFEST_DIR")
+            .env_remove("NEXTEST_RUN_ID")
+            .env_remove("PYTEST_CURRENT_TEST")
+            .env_remove("AGY_FAST_TEST_MODE")
             .args(["--cli", "outline", "demo.rs"])
             .output()?;
         assert!(out.status.success(), "{out:?}");

@@ -28,6 +28,7 @@ use crate::utils::fs_utils::{
 use crate::utils::output_filter::{
     DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
 };
+use crate::utils::spill::SpillToolName;
 use crate::utils::symbol_shorthand::{
     split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
 };
@@ -286,6 +287,7 @@ fn run_read_slices_sync(
     args: &Map<String, Value>,
     default_cwd: &Path,
     outline_mode: OutlineMode,
+    spill_tool: SpillToolName,
 ) -> ReadSlicesResult {
     let raw_outlines = args.get("outlines");
     let raw_slices = args.get("slices");
@@ -412,7 +414,7 @@ fn run_read_slices_sync(
                         });
                         continue;
                     }
-                    let Value::Object(obj) = item else {
+                    let Value::Object(mut obj) = item else {
                         if slice_format_error.is_none() {
                             slice_format_error = Some(with_validation_example(
                                 &format!(
@@ -423,32 +425,12 @@ fn run_read_slices_sync(
                         }
                         continue;
                     };
-                    if let Some(ranges_val) = obj.get("ranges") {
-                        if is_null_or_bool(ranges_val) {
-                            corrupted_items.push(OwnedCorruptedItem {
-                                label: format!("slices[{i}].ranges"),
-                                value: Some(ranges_val.clone()),
-                                expected: "an array of [startLine, endLine] pairs",
-                            });
-                        } else if let Value::Array(arr) = ranges_val {
-                            for (j, r) in arr.iter().enumerate() {
-                                if is_null_or_bool(r) {
-                                    corrupted_items.push(OwnedCorruptedItem {
-                                        label: format!("slices[{i}].ranges[{j}]"),
-                                        value: Some(r.clone()),
-                                        expected: "a [startLine, endLine] pair",
-                                    });
-                                }
-                            }
-                        } else if slice_format_error.is_none() {
-                            slice_format_error = Some(with_validation_example(
-                                &format!(
-                                    "Error: slices[{i}].ranges must be an array of [startLine, endLine] pairs."
-                                ),
-                                EXAMPLE_READ_SLICES,
-                            ));
-                        }
-                    }
+                    validate_slice_object_ranges(
+                        &mut obj,
+                        i,
+                        &mut corrupted_items,
+                        &mut slice_format_error,
+                    );
                     normalized.push(RawSliceRequest::RawObject(obj));
                 }
                 if corrupted_items.is_empty() {
@@ -783,6 +765,7 @@ fn run_read_slices_sync(
         &slices,
         &symbol_requests,
         outline_mode,
+        spill_tool,
         max_chars,
         fallback,
     )
@@ -790,13 +773,24 @@ fn run_read_slices_sync(
 /// Detailed `read_slices` entrypoint exposing `all_sections_failed` for CLI callers.
 #[must_use]
 pub fn run_read_slices_detailed(args: &Map<String, Value>, default_cwd: &Path) -> ReadSlicesResult {
-    run_read_slices_sync(args, default_cwd, OutlineMode::Outline)
+    run_read_slices_sync(
+        args,
+        default_cwd,
+        OutlineMode::Outline,
+        SpillToolName::ReadSlices,
+    )
 }
 
 /// MCP `read_slices` tool entrypoint.
 #[must_use]
 pub fn run_read_slices(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
-    run_read_slices_sync(args, default_cwd, OutlineMode::Outline).into()
+    run_read_slices_sync(
+        args,
+        default_cwd,
+        OutlineMode::Outline,
+        SpillToolName::ReadSlices,
+    )
+    .into()
 }
 
 /// Detailed `quick_outline` entrypoint exposing `all_sections_failed` for CLI callers.
@@ -943,7 +937,7 @@ pub fn run_quick_outline_detailed(
     if let Some(mc) = args.get("maxChars") {
         forwarded.insert("maxChars".to_string(), mc.clone());
     }
-    run_read_slices_sync(&forwarded, default_cwd, mode)
+    run_read_slices_sync(&forwarded, default_cwd, mode, SpillToolName::QuickOutline)
 }
 
 /// MCP `quick_outline` tool entrypoint.
@@ -970,5 +964,5 @@ use render::render_slices;
 mod requests;
 use requests::{
     RawSliceRequest, SymbolSliceRequest, json_stringify, parse_slice_shorthand,
-    parse_symbol_shorthand,
+    parse_symbol_shorthand, validate_slice_object_ranges,
 };

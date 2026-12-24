@@ -807,11 +807,12 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
     }
 
     if should_register(AgyFastToolName::ReadSlices) {
+        let def_shared = Arc::clone(&shared);
         server.register_tool(
-            McpToolDefinitionProvider::Static(apply_schema_compat(
-                build_read_slices_tool_definition(),
-                schema_compat,
-            )),
+            McpToolDefinitionProvider::Dynamic(Arc::new(move || {
+                let compat = lock_or_recover(&def_shared).host_compat.clone();
+                apply_schema_compat(build_read_slices_tool_definition(&compat), schema_compat)
+            })),
             make_tool_handler(
                 Arc::clone(&resolver),
                 AgyFastToolName::ReadSlices,
