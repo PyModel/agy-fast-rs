@@ -21,8 +21,9 @@ pub use compact::{
 pub use truncate::{
     DEFAULT_INLINE_MAX_BYTES, FenceTracker, TruncateMode, clamp_text_to_wire_bytes,
     compute_water_fill_budgets, fit_sections_to_budget, fit_sections_to_byte_budget,
-    json_string_encoded_len, truncate_head_tail_with_byte_notice, truncate_head_tail_with_notice,
-    truncate_with_byte_notice, truncate_with_notice,
+    fit_sections_to_byte_budget_with_parts, json_string_encoded_len,
+    truncate_head_tail_with_byte_notice, truncate_head_tail_with_notice, truncate_with_byte_notice,
+    truncate_with_notice,
 };
 
 fn clears_frame(mut text: &str) -> bool {

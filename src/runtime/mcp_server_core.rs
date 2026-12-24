@@ -807,6 +807,7 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
     }
 
     if should_register(AgyFastToolName::ReadSlices) {
+        let history = crate::utils::read_session::SharedReadSession::default();
         let def_shared = Arc::clone(&shared);
         server.register_tool(
             McpToolDefinitionProvider::Dynamic(Arc::new(move || {
@@ -816,20 +817,30 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
             make_tool_handler(
                 Arc::clone(&resolver),
                 AgyFastToolName::ReadSlices,
-                |args_map, cwd| async move {
-                    let call_stats = crate::utils::telemetry::current_call_stats();
-                    match tokio::task::spawn_blocking(move || {
-                        let _guard =
-                            call_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
-                        crate::tools::read_slices::run_read_slices(&args_map, &cwd)
-                    })
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => McpToolResult {
-                            text: format!("Error: read_slices task failed: {err}"),
-                            is_error: true,
-                        },
+                move |args_map, cwd| {
+                    let history = Arc::clone(&history);
+                    async move {
+                        let call_stats = crate::utils::telemetry::current_call_stats();
+                        match tokio::task::spawn_blocking(move || {
+                            let _guard =
+                                call_stats.map(crate::utils::telemetry::SyncCallStatsGuard::enter);
+                            crate::tools::read_slices::prepare_read_slices(
+                                &args_map,
+                                &cwd,
+                                Some(history),
+                            )
+                        })
+                        .await
+                        {
+                            Ok((res, session)) => {
+                                crate::protocol::mcp::on_delivery(move || session.commit());
+                                res.into()
+                            }
+                            Err(err) => McpToolResult {
+                                text: format!("Error: read_slices task failed: {err}"),
+                                is_error: true,
+                            },
+                        }
                     }
                 },
             ),

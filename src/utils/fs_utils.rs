@@ -20,7 +20,8 @@ pub use glob::glob_to_regex;
 pub use listing::{DirCache, DirListing, WalkDirEntry};
 pub(crate) use listing::{clear_listings, is_settled};
 pub(crate) use strict_dir::{
-    create_strict_dir_0700, open_append_nofollow, write_regular_file_nofollow,
+    create_strict_dir_0700, open_append_nofollow, write_private_file_atomic,
+    write_regular_file_nofollow,
 };
 pub use walk::{DirUnignoreFn, WalkOptions, WalkResult, walk_files_sync};
 

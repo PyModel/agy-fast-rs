@@ -402,6 +402,7 @@ fn request_roots(
     state.prune_known_roots_ids();
 
     outgoing_roots.push(OutgoingFrame {
+        deliveries: Vec::new(),
         payload: json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -453,7 +454,7 @@ pub(super) async fn execute_tool_call(
     inner: &ServerInner,
     call: PendingToolCall,
     out_tx: Option<&mpsc::Sender<OutgoingFrame>>,
-) -> Value {
+) -> OutgoingFrame {
     if let Some(min_seq) = call.wait_roots_seq {
         wait_for_roots(inner, min_seq).await;
     }
@@ -462,7 +463,13 @@ pub(super) async fn execute_tool_call(
         emit_progress_notification(tx, token, 0, 1, call.use_content_length).await;
     }
 
-    let (text, is_error) = match (call.handler)(call.args).await {
+    let (result, delivery) = super::ON_DELIVERY
+        .scope(std::cell::Cell::default(), async {
+            let result = (call.handler)(call.args).await;
+            (result, super::ON_DELIVERY.with(std::cell::Cell::take))
+        })
+        .await;
+    let (text, is_error) = match result {
         Ok(res) => (res.text, res.is_error),
         Err(message) => (format!("Tool error: {message}"), true),
     };
@@ -472,7 +479,14 @@ pub(super) async fn execute_tool_call(
         emit_progress_notification(tx, token, 1, 1, call.use_content_length).await;
     }
 
-    response
+    // A shortened response cannot certify every span. Repeat it on the next delta read.
+    let complete =
+        !is_error && response["result"]["content"][0]["text"].as_str() == Some(text.as_str());
+    OutgoingFrame {
+        payload: response,
+        use_content_length: call.use_content_length,
+        deliveries: delivery.filter(|_| complete).into_iter().collect(),
+    }
 }
 
 fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {

@@ -158,7 +158,18 @@ struct PendingRoots {
     timer: JoinHandle<()>,
 }
 
+type Delivery = Box<dyn FnOnce() + Send>;
+tokio::task_local! {
+    static ON_DELIVERY: std::cell::Cell<Option<Delivery>>;
+}
+
+/// A tool may defer state changes until its entire result survives framing and flush.
+pub(crate) fn on_delivery(callback: impl FnOnce() + Send + 'static) {
+    let _ = ON_DELIVERY.try_with(|slot| slot.set(Some(Box::new(callback))));
+}
+
 struct OutgoingFrame {
+    deliveries: Vec<Delivery>,
     payload: Value,
     use_content_length: bool,
 }
@@ -413,7 +424,11 @@ impl McpStdioServer {
         match prepared {
             PreparedDispatch::Ready(resp) => resp,
             PreparedDispatch::Pending(call) => {
-                Some(execute_tool_call(&self.inner, call, None).await)
+                let frame = execute_tool_call(&self.inner, call, None).await;
+                for deliver in frame.deliveries {
+                    deliver();
+                }
+                Some(frame.payload)
             }
         }
     }
@@ -516,6 +531,9 @@ impl McpStdioServer {
                     {
                         break;
                     }
+                    for deliver in frame.deliveries {
+                        deliver();
+                    }
                     if frame_buf.capacity() > BUFFER_SHRINK_THRESHOLD {
                         frame_buf.shrink_to(READ_CHUNK_BYTES * 4);
                     }
@@ -605,7 +623,7 @@ fn spawn_tracked_tool_call(
     inner: &Arc<ServerInner>,
     call: PendingToolCall,
     out_tx: mpsc::Sender<OutgoingFrame>,
-) -> AbortOnDrop<Value> {
+) -> AbortOnDrop<OutgoingFrame> {
     let key = request_id_key(&call.id);
     let mut state = lock_state(&inner.state);
     state.tool_call_seq = state.tool_call_seq.saturating_add(1);
@@ -619,7 +637,11 @@ fn spawn_tracked_tool_call(
             seq,
         };
         let Ok(_permit) = task_inner.tool_semaphore.acquire().await else {
-            return jsonrpc_error(call.id, -32603, "Internal error");
+            return OutgoingFrame {
+                payload: jsonrpc_error(call.id, -32603, "Internal error"),
+                use_content_length: call.use_content_length,
+                deliveries: Vec::new(),
+            };
         };
         execute_tool_call(&task_inner, call, Some(&out_tx)).await
     });
@@ -733,7 +755,7 @@ async fn dispatch_raw_json(
         }
 
         let mut slots: Vec<Option<Value>> = Vec::with_capacity(prepared.len());
-        let mut pending_tasks: Vec<(usize, Value, AbortOnDrop<Value>)> = Vec::new();
+        let mut pending_tasks: Vec<(usize, Value, AbortOnDrop<OutgoingFrame>)> = Vec::new();
         for (idx, entry) in prepared.into_iter().enumerate() {
             match entry {
                 PreparedDispatch::Ready(resp) => slots.push(resp),
@@ -748,9 +770,13 @@ async fn dispatch_raw_json(
 
         let tx_clone = out_tx.clone();
         join_set.spawn(async move {
+            let mut deliveries = Vec::new();
             for (idx, call_id, guard) in pending_tasks {
                 let resp = match guard.join().await {
-                    Ok(resp) => Some(resp),
+                    Ok(frame) => {
+                        deliveries.extend(frame.deliveries);
+                        Some(frame.payload)
+                    }
                     Err(err) if err.is_cancelled() => None,
                     Err(_) => Some(jsonrpc_error(call_id, -32603, "Internal error")),
                 };
@@ -761,7 +787,13 @@ async fn dispatch_raw_json(
 
             let non_null: Vec<Value> = slots.into_iter().flatten().collect();
             if !non_null.is_empty() {
-                send_frame(&tx_clone, Value::Array(non_null), use_content_length).await;
+                let _ = tx_clone
+                    .send(OutgoingFrame {
+                        payload: Value::Array(non_null),
+                        use_content_length,
+                        deliveries,
+                    })
+                    .await;
             }
         });
         return;
@@ -785,7 +817,9 @@ async fn dispatch_raw_json(
             let tx_clone = out_tx.clone();
             join_set.spawn(async move {
                 match guard.join().await {
-                    Ok(resp) => send_frame(&tx_clone, resp, use_content_length).await,
+                    Ok(frame) => {
+                        let _ = tx_clone.send(frame).await;
+                    }
                     Err(err) if err.is_cancelled() => {}
                     Err(_) => {
                         send_frame(

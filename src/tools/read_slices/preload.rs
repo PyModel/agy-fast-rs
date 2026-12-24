@@ -60,6 +60,7 @@ fn open_file_for_slice_read(path: &Path) -> std::io::Result<std::fs::File> {
 
 pub(super) struct LoadedFile {
     pub(super) revision: String,
+    pub(super) content_rev: String,
     pub(super) lines: Vec<String>,
     pub(super) total_lines: usize,
     pub(super) raw_bytes: usize,
@@ -141,20 +142,24 @@ fn read_text_file_bounded_single_open(
         };
         lines.push(line.to_string());
     }
+    let content_rev = if need_revision {
+        crate::utils::revision::content_rev(&decoded.content)
+    } else {
+        String::new()
+    };
+    let revision = if matches!(
+        decoded.encoding,
+        TextFileEncoding::Utf16Le | TextFileEncoding::Utf16Be
+    ) {
+        " [read-only]".to_owned()
+    } else if need_revision {
+        format!(" [rev:{content_rev}]")
+    } else {
+        String::new()
+    };
     Ok(LoadedFile {
-        revision: if matches!(
-            decoded.encoding,
-            TextFileEncoding::Utf16Le | TextFileEncoding::Utf16Be
-        ) {
-            " [read-only]".to_owned()
-        } else if need_revision {
-            format!(
-                " [rev:{}]",
-                crate::utils::revision::content_rev(&decoded.content)
-            )
-        } else {
-            String::new()
-        },
+        revision,
+        content_rev,
         lines,
         total_lines,
         raw_bytes: buf.len(),

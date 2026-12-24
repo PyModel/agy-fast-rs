@@ -194,6 +194,7 @@ pub(super) fn is_value_long_flag(flag: &str) -> bool {
         || matches!(
             flag,
             "--outline"
+                | "--session"
                 | "--mode"
                 | "--concurrency"
                 | "--timeout"
@@ -225,6 +226,7 @@ pub(super) fn is_bool_long_flag(flag: &str) -> bool {
             | "--dedup"
             | "--group-noisy"
             | "--groupNoisy"
+            | "--delta"
             | "--fail-fast"
             | "--failFast"
             | "--replace-all"
@@ -344,7 +346,7 @@ pub(super) const fn valid_flags_hint(tool: CliCanonicalTool) -> &'static str {
             "--cwd --skeleton --mode --max-chars --json --json-b64 --file --from-file --stdin"
         }
         CliCanonicalTool::ReadSlices => {
-            "--cwd --outline -o --symbol -s --max-chars --json --json-b64 --file --from-file --stdin"
+            "--cwd --outline -o --symbol -s --delta --session --max-chars --json --json-b64 --file --from-file --stdin"
         }
         CliCanonicalTool::ApplyEdits => {
             "--cwd --path --old --new --replace-all --start-line --end-line --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --json-b64 --file --from-file --stdin"
@@ -428,6 +430,8 @@ pub(super) struct ParsedCliOptions {
     // slice flags
     pub(super) outline_files: Vec<String>,
     pub(super) symbol_specs: Vec<String>,
+    pub(super) delta: Option<bool>,
+    pub(super) session: Option<String>,
     // check flags
     pub(super) output_mode: Option<&'static str>,
     pub(super) concurrency: Option<i64>,

@@ -1,33 +1,44 @@
+use crate::utils::read_session::{ActiveReadSession, RangeSegment};
+
 use super::{
-    BTreeMap, FileLoadPlan, HashMap, HashSet, OutlineMode, PathBuf, PreloadedFile, QualifiedSym,
-    RawSliceRequest, ReadSlicesResult, RenderedSection, SLICE_TRUNCATION_TIP, SymbolEntry,
-    SymbolSliceRequest, TruncateMode, Value, build_qualified_symbols, build_skeleton_section,
-    compute_water_fill_budgets, contains_word_bounded, ensure_plan, extract_symbols_from_lines,
-    f64_to_i64_sat, fit_sections_to_byte_budget, format_did_you_mean_suffix_sync,
+    BTreeMap, EmittedSpanCandidate, FileLoadPlan, HashMap, HashSet, OutlineMode, PathBuf,
+    PreloadedFile, QualifiedSym, RawSliceRequest, ReadSlicesResult, RenderedSection,
+    SLICE_TRUNCATION_TIP, SymbolEntry, SymbolSliceRequest, TruncateMode, Value,
+    build_qualified_symbols, build_skeleton_section, compute_water_fill_budgets,
+    contains_word_bounded, ensure_plan, extract_symbols_from_lines, f64_to_i64_sat,
+    fit_sections_to_byte_budget_with_parts, fit_symbols, format_did_you_mean_suffix_sync,
     format_encoding_tag, format_f64_trunc_for_display, format_outline_truncation_footer,
     format_standard_outline_section, js_string_of_value, js_to_f64, js_trim,
     normalize_qualified_sep, normalize_symbol_query, pack_outline_to_budget,
-    pack_skeleton_to_budget, preload_unique_files, rel_display_path, resolve_path, utf16_len,
+    pack_skeleton_to_budget, preload_unique_files, record_emitted_within_fitted_sections,
+    rel_display_path, resolve_path, utf16_len,
 };
 use crate::utils::spill::{ReserveSpillOptions, SpillToolName, is_spill_enabled, reserve_spill};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal render helper threading tool options and spill identity"
-)]
+pub(super) struct RenderOptions<'a> {
+    pub(super) spill_tool: SpillToolName,
+    pub(super) outline_mode: OutlineMode,
+    pub(super) max_chars: usize,
+    pub(super) fallback: bool,
+    pub(super) session: &'a mut ActiveReadSession,
+}
+
 pub(super) fn render_slices(
     base_cwd: &std::path::Path,
     outlines: &[String],
     slices: &[RawSliceRequest],
     symbol_requests: &[SymbolSliceRequest],
-    outline_mode: OutlineMode,
-    spill_tool: SpillToolName,
-    max_chars: usize,
-    fallback: bool,
+    opts: RenderOptions<'_>,
 ) -> ReadSlicesResult {
+    let outline_mode = opts.outline_mode;
+    let max_chars = opts.max_chars;
+    let fallback = opts.fallback;
+    let read_session = opts.session;
+    let delta = !matches!(read_session, ActiveReadSession::Noop);
     let max_bytes = super::DEFAULT_INLINE_MAX_BYTES;
     let mut remaining_suggest_hints = 5usize;
     let mut section_entries: Vec<RenderedSection> = Vec::new();
+    let mut emitted_candidates: Vec<EmittedSpanCandidate> = Vec::new();
 
     // Build parallel preload plan for all unique files across outlines, slices, and symbol requests.
     let mut plan_order: Vec<PathBuf> = Vec::new();
@@ -372,14 +383,43 @@ pub(super) fn render_slices(
                     }
 
                     for &(us, ue) in &uncovered {
-                        let width = ue.to_string().len();
-                        let mut snippet = Vec::with_capacity(ue - us + 2);
-                        snippet.push(format!("--- L{us}-L{ue} (of {total_lines}) ---"));
-                        for ln in us..=ue {
-                            let line_text = loaded.lines.get(ln - 1).map_or("", String::as_str);
-                            snippet.push(format!("{ln:>width$}: {line_text}"));
+                        let segments = if delta && !loaded.content_rev.is_empty() {
+                            read_session.partition_range(&abs_path, &loaded.content_rev, us, ue)
+                        } else {
+                            vec![RangeSegment {
+                                start: us,
+                                end: ue,
+                                already_seen: false,
+                            }]
+                        };
+                        for seg in segments {
+                            let (seg_s, seg_e) = (seg.start, seg.end);
+                            if seg.already_seen {
+                                blocks.push(format!(
+                                    "unchanged (L{seg_s}-L{seg_e} already read in session)"
+                                ));
+                                continue;
+                            }
+                            let width = seg_e.to_string().len();
+                            let mut snippet = Vec::with_capacity(seg_e - seg_s + 2);
+                            snippet.push(format!("--- L{seg_s}-L{seg_e} (of {total_lines}) ---"));
+                            for ln in seg_s..=seg_e {
+                                let line_text = loaded.lines.get(ln - 1).map_or("", String::as_str);
+                                snippet.push(format!("{ln:>width$}: {line_text}"));
+                            }
+                            let block_text = snippet.join("\n");
+                            if !loaded.content_rev.is_empty() {
+                                emitted_candidates.push(EmittedSpanCandidate {
+                                    section_idx: section_entries.len(),
+                                    abs_path: abs_path.clone(),
+                                    rev: loaded.content_rev.clone(),
+                                    start_line: seg_s,
+                                    end_line: seg_e,
+                                    block_text: block_text.clone(),
+                                });
+                            }
+                            blocks.push(block_text);
                         }
-                        blocks.push(snippet.join("\n"));
                     }
 
                     let mut new_start = start_u;
@@ -530,6 +570,17 @@ pub(super) fn render_slices(
                             ));
                             continue;
                         }
+                        if delta
+                            && start <= end
+                            && !loaded.content_rev.is_empty()
+                            && read_session.is_covered(&abs_path, &loaded.content_rev, start, end)
+                        {
+                            blocks.push(format!(
+                                "--- [{}] {}{detail_tag} ---\nunchanged (L{start}-L{end} already read in session)",
+                                hit.sym.kind, hit.qualified_name
+                            ));
+                            continue;
+                        }
                         let width = end.to_string().len();
                         if fallback && start < end {
                             let first = loaded.lines.get(start - 1).map_or("", |s| s.trim());
@@ -559,7 +610,18 @@ pub(super) fn render_slices(
                                 snippet.push(format!("{ln:>width$}: {line_text}"));
                             }
                         }
-                        blocks.push(snippet.join("\n"));
+                        let block_text = snippet.join("\n");
+                        if start <= end && !loaded.content_rev.is_empty() {
+                            emitted_candidates.push(EmittedSpanCandidate {
+                                section_idx: section_entries.len(),
+                                abs_path: abs_path.clone(),
+                                rev: loaded.content_rev.clone(),
+                                start_line: start,
+                                end_line: end,
+                                block_text: block_text.clone(),
+                            });
+                        }
+                        blocks.push(block_text);
                     }
                     if hits.len() > shown_count {
                         blocks.push(format!(
@@ -641,6 +703,14 @@ pub(super) fn render_slices(
             .map(RenderedSection::into_full_text)
             .collect::<Vec<_>>()
             .join(separator);
+        for candidate in &emitted_candidates {
+            read_session.record_emitted(
+                &candidate.abs_path,
+                &candidate.rev,
+                candidate.start_line,
+                candidate.end_line,
+            );
+        }
         return ReadSlicesResult {
             text: joined,
             is_error: false,
@@ -690,14 +760,20 @@ pub(super) fn render_slices(
     let body_max_bytes_base = max_bytes.saturating_sub(reserved_bytes);
 
     let mut spill_reservation = if is_spill_enabled(None) {
-        let full_spill_content = section_entries
+        let mut full_spill_content = section_entries
             .iter()
             .map(RenderedSection::full_text)
             .collect::<Vec<_>>()
             .join(separator);
+        if delta {
+            full_spill_content.insert_str(
+                0,
+                "Delta output. Repeat with delta disabled to retrieve unchanged ranges.\n\n",
+            );
+        }
         let raw_spill_len = u64::try_from(full_spill_content.len()).unwrap_or(u64::MAX);
         reserve_spill(&ReserveSpillOptions {
-            tool: spill_tool,
+            tool: opts.spill_tool,
             raw_content: &full_spill_content,
             total_max_chars: max_chars,
             total_max_bytes: max_bytes,
@@ -779,7 +855,7 @@ pub(super) fn render_slices(
         })
         .collect();
 
-    let body = fit_sections_to_byte_budget(
+    let (body, fitted_parts) = fit_sections_to_byte_budget_with_parts(
         &sections,
         body_max_chars,
         Some(body_max_bytes),
@@ -813,6 +889,8 @@ pub(super) fn render_slices(
         }
     }
 
+    record_emitted_within_fitted_sections(read_session, &fitted_parts, &emitted_candidates);
+
     let mut combined_footer = String::new();
     if !actual_footer.is_empty()
         && utf16_len(&body) + utf16_len(&actual_footer) + spill_footer_chars <= max_chars
@@ -823,7 +901,7 @@ pub(super) fn render_slices(
     if let Some((mut reservation, raw_spill_len)) = spill_reservation.take()
         && utf16_len(&body) + utf16_len(&combined_footer) + reservation.footer_chars <= max_chars
         && body.len() + combined_footer.len() + reservation.footer_bytes <= max_bytes
-        && let Some(spill_footer) = reservation.commit()
+        && let Some(spill_footer) = reservation.commit_with_delta(delta)
     {
         crate::utils::telemetry::record_spilled_bytes(raw_spill_len);
         combined_footer.push_str(&spill_footer);
@@ -845,41 +923,4 @@ pub(super) fn render_slices(
         is_error: false,
         all_sections_failed,
     }
-}
-
-fn fit_symbols(
-    mut text: String,
-    mut alternatives: Vec<(std::ops::Range<usize>, String)>,
-    chars: usize,
-    bytes: usize,
-) -> String {
-    let mut remaining_chars = utf16_len(&text);
-    let mut remaining_bytes = text.len();
-    let char_deficit = remaining_chars.saturating_sub(chars);
-    let byte_deficit = remaining_bytes.saturating_sub(bytes);
-    alternatives.sort_by_cached_key(|(range, short)| {
-        let units =
-            utf16_len(text.get(range.clone()).unwrap_or_default()).saturating_sub(utf16_len(short));
-        let saved = range.len() - short.len();
-        std::cmp::Reverse((
-            units >= char_deficit && saved >= byte_deficit,
-            if char_deficit > 0 { units } else { saved },
-        ))
-    });
-    let mut selected = Vec::new();
-    for (range, short) in alternatives {
-        if remaining_chars <= chars && remaining_bytes <= bytes {
-            break;
-        }
-        if let Some(body) = text.get(range.clone()) {
-            remaining_chars -= utf16_len(body) - utf16_len(&short);
-            remaining_bytes -= range.len() - short.len();
-            selected.push((range, short));
-        }
-    }
-    selected.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    for (range, short) in selected {
-        text.replace_range(range, &short);
-    }
-    text
 }
