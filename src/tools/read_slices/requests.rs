@@ -2,9 +2,11 @@ use crate::tools::context_pack::PackRequest;
 use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
 
 use super::{
-    EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map, Path, RE_SLICE_SHORTHAND,
-    Value, js_to_f64, js_trim, resolve_path, split_symbol_shorthand_candidates,
-    split_symbol_shorthand_spec, with_validation_example,
+    EXAMPLE_READ_SLICES, EXAMPLE_READ_SLICES_LINE_RANGE, EXAMPLE_READ_SLICES_SYMBOLS, Map,
+    OwnedCorruptedItem, ParsedArrayResult, Path, RE_SLICE_SHORTHAND, Value,
+    corrupted_literal_value, is_null_or_bool, js_to_f64, js_trim, parse_maybe_json_array,
+    resolve_path, split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
+    with_validation_example,
 };
 
 pub(super) fn format_f64_trunc_for_display(v: f64) -> String {
@@ -139,6 +141,56 @@ pub(super) enum RawSliceRequest {
 pub(super) struct SymbolSliceRequest {
     pub(super) path: String,
     pub(super) names: Vec<String>,
+}
+
+pub(super) fn validate_slice_object_ranges(
+    obj: &mut Map<String, Value>,
+    index: usize,
+    corrupted_items: &mut Vec<OwnedCorruptedItem>,
+    slice_format_error: &mut Option<String>,
+) {
+    let Some(ranges_val) = obj.get("ranges").cloned() else {
+        return;
+    };
+    match parse_maybe_json_array(Some(&ranges_val)) {
+        ParsedArrayResult::CorruptedLiteral { value, .. } => {
+            corrupted_items.push(OwnedCorruptedItem {
+                label: format!("slices[{index}].ranges"),
+                value: Some(corrupted_literal_value(value)),
+                expected: "an array of [startLine, endLine] pairs",
+            });
+        }
+        ParsedArrayResult::Ok(arr) => {
+            for (j, r) in arr.iter().enumerate() {
+                if is_null_or_bool(r) {
+                    corrupted_items.push(OwnedCorruptedItem {
+                        label: format!("slices[{index}].ranges[{j}]"),
+                        value: Some(r.clone()),
+                        expected: "a [startLine, endLine] pair",
+                    });
+                }
+            }
+            if ranges_val.is_string() {
+                obj.insert("ranges".to_string(), Value::Array(arr));
+            }
+        }
+        _ if is_null_or_bool(&ranges_val) => {
+            corrupted_items.push(OwnedCorruptedItem {
+                label: format!("slices[{index}].ranges"),
+                value: Some(ranges_val),
+                expected: "an array of [startLine, endLine] pairs",
+            });
+        }
+        _ if slice_format_error.is_none() => {
+            *slice_format_error = Some(with_validation_example(
+                &format!(
+                    "Error: slices[{index}].ranges must be an array of [startLine, endLine] pairs."
+                ),
+                EXAMPLE_READ_SLICES,
+            ));
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn parse_slice_shorthand(

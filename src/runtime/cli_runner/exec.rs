@@ -234,6 +234,7 @@ fn emit_cli_result(
         .get(text.len().saturating_sub(512)..)
         .unwrap_or(text.as_bytes());
     if memchr::memmem::find(tail, b"Full output saved:").is_some()
+        || memchr::memmem::find(tail, b"Output saved (capped at ").is_some()
         || memchr::memmem::find(tail, b"[truncated:").is_some()
         || memchr::memmem::find(tail, b"[output truncated").is_some()
     {

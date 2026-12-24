@@ -541,9 +541,22 @@ fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
     text.get(..end).unwrap_or("")
 }
 
+fn split_trailing_spill_footer(text: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = text.rfind('\n') {
+        let tail = &text[idx..];
+        if (tail.starts_with("\n... [Full output saved: ")
+            || tail.starts_with("\n... [Output saved (capped at "))
+            && tail.ends_with(']')
+        {
+            return (&text[..idx], Some(tail));
+        }
+    }
+    (text, None)
+}
+
 /// Clamps `text` so its JSON-encoded representation (plus `envelope_overhead_bytes`) stays within
 /// `max_wire_bytes` UTF-8 bytes even with dense quotes/backslashes/newlines, while closing any
-/// Markdown code fence left open by truncation.
+/// Markdown code fence left open by truncation and preserving any trailing spill footer.
 #[must_use]
 pub fn clamp_text_to_wire_bytes(
     text: &str,
@@ -559,10 +572,28 @@ pub fn clamp_text_to_wire_bytes(
         return text.to_owned();
     }
 
-    let notice_extra = json_string_encoded_len(WIRE_NOTICE).saturating_sub(2);
-    if text_json_budget > notice_extra + 2 {
-        let prefix_budget = text_json_budget - notice_extra;
-        let mut prefix = slice_prefix_for_json_budget(text, prefix_budget);
+    let (body, spill_footer) = split_trailing_spill_footer(text);
+    let (prefix_source, trailer) = if let Some(footer) = spill_footer {
+        let combined = format!("{WIRE_NOTICE}{footer}");
+        let combined_extra = json_string_encoded_len(&combined).saturating_sub(2);
+        if text_json_budget > combined_extra + 2 {
+            (body, combined)
+        } else {
+            let footer_extra = json_string_encoded_len(footer).saturating_sub(2);
+            if text_json_budget > footer_extra + 2 {
+                (body, footer.to_owned())
+            } else {
+                (text, WIRE_NOTICE.to_owned())
+            }
+        }
+    } else {
+        (text, WIRE_NOTICE.to_owned())
+    };
+
+    let trailer_extra = json_string_encoded_len(&trailer).saturating_sub(2);
+    if text_json_budget > trailer_extra + 2 {
+        let prefix_budget = text_json_budget - trailer_extra;
+        let mut prefix = slice_prefix_for_json_budget(prefix_source, prefix_budget);
         if let Some(last_nl) = prefix.rfind('\n')
             && last_nl.saturating_mul(10) > prefix.len().saturating_mul(6)
         {
@@ -592,13 +623,13 @@ pub fn clamp_text_to_wire_bytes(
                 close = None;
             }
         }
-        let mut out = String::with_capacity(prefix.len() + 48);
+        let mut out = String::with_capacity(prefix.len() + trailer.len() + 16);
         out.push_str(prefix);
         if let Some(close) = close {
             out.push('\n');
             out.push_str(&close);
         }
-        out.push_str(WIRE_NOTICE);
+        out.push_str(&trailer);
         if json_string_encoded_len(&out) <= text_json_budget {
             return out;
         }

@@ -157,7 +157,37 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     }
 }
 
-pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
+pub(super) fn build_read_slices_tool_definition(compat: &ResolvedHostCompat) -> McpToolDefinition {
+    let prefer_string_slices = compat.edits_format == ResolvedEditsFormat::String;
+    let slices_schema = if prefer_string_slices {
+        json!({
+            "type": "string",
+            "description": "JSON array string (max 30): [{\"path\",\"ranges\":[[start,end],...]}] or ['path:s-e']. Prefer lineRanges for simple slices. Native arrays also work, but call_mcp_tool can turn nested ones into []."
+        })
+    } else {
+        json!({
+            "type": "array",
+            "maxItems": 30,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "ranges": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "items": { "type": "integer", "minimum": 1 }
+                        }
+                    }
+                },
+                "required": ["path", "ranges"]
+            }
+        })
+    };
+
     McpToolDefinition {
         name: "read_slices".to_owned(),
         description: "Batch outlines (max 40), symbol bodies ('path::sym,Cls.m'), <=120-line slices ('path:s-e', 1-based), or budgeted QUBO context pack ({pack:{query}}). delta skips seen spans. For >150 known lines use parallel read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
@@ -176,27 +206,7 @@ pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
                     "maxItems": 30,
                     "items": { "type": "string" }
                 },
-                "slices": {
-                    "type": "array",
-                    "maxItems": 30,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "ranges": {
-                                "type": "array",
-                                "minItems": 1,
-                                "items": {
-                                    "type": "array",
-                                    "minItems": 2,
-                                    "maxItems": 2,
-                                    "items": { "type": "integer", "minimum": 1 }
-                                }
-                            }
-                        },
-                        "required": ["path", "ranges"]
-                    }
-                },
+                "slices": slices_schema,
                 "lineRanges": {
                     "type": "array",
                     "maxItems": 30,

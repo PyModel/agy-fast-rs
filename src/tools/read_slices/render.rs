@@ -13,8 +13,10 @@ use super::{
     pack_skeleton_to_budget, preload_unique_files, record_emitted_within_fitted_sections,
     rel_display_path, resolve_path, utf16_len,
 };
+use crate::utils::spill::{ReserveSpillOptions, SpillToolName, is_spill_enabled, reserve_spill};
 
 pub(super) struct RenderOptions<'a> {
+    pub(super) spill_tool: SpillToolName,
     pub(super) outline_mode: OutlineMode,
     pub(super) max_chars: usize,
     pub(super) fallback: bool,
@@ -718,6 +720,11 @@ pub(super) fn render_slices(
         };
     }
 
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(raw_bytes).unwrap_or(u64::MAX),
+    );
+    crate::utils::telemetry::record_wire_clamped();
+
     let has_slices_or_symbols = !slices.is_empty() || !symbol_requests.is_empty();
     let is_multi_file_outline = outlines.len() > 1;
     let max_possible_footer = if has_slices_or_symbols {
@@ -751,8 +758,38 @@ pub(super) fn render_slices(
         }
         _ => (false, 0, 0),
     };
-    let body_max_chars = max_chars.saturating_sub(reserved_chars);
-    let body_max_bytes = max_bytes.saturating_sub(reserved_bytes);
+    let body_max_chars_base = max_chars.saturating_sub(reserved_chars);
+    let body_max_bytes_base = max_bytes.saturating_sub(reserved_bytes);
+
+    let mut spill_reservation = if is_spill_enabled(None) {
+        let full_spill_content = section_entries
+            .iter()
+            .map(RenderedSection::full_text)
+            .collect::<Vec<_>>()
+            .join(separator);
+        let raw_spill_len = u64::try_from(full_spill_content.len()).unwrap_or(u64::MAX);
+        reserve_spill(&ReserveSpillOptions {
+            tool: opts.spill_tool,
+            raw_content: &full_spill_content,
+            total_max_chars: max_chars,
+            total_max_bytes: max_bytes,
+            available_body_chars: body_max_chars_base,
+            available_body_bytes: body_max_bytes_base,
+            min_body_chars: None,
+            min_body_bytes: None,
+            max_footer_share: None,
+            env: None,
+            now_ms: None,
+        })
+        .map(|res| (res, raw_spill_len))
+    } else {
+        None
+    };
+    let (spill_footer_chars, spill_footer_bytes) = spill_reservation
+        .as_ref()
+        .map_or((0, 0), |(r, _)| (r.footer_chars, r.footer_bytes));
+    let body_max_chars = body_max_chars_base.saturating_sub(spill_footer_chars);
+    let body_max_bytes = body_max_bytes_base.saturating_sub(spill_footer_bytes);
 
     let avail_chars = body_max_chars.saturating_sub(sep_chars);
     let avail_bytes = body_max_bytes.saturating_sub(sep_bytes);
@@ -851,12 +888,28 @@ pub(super) fn render_slices(
     record_emitted_within_fitted_sections(&mut read_session, &fitted_parts, &emitted_candidates);
     read_session.commit();
 
+    let mut combined_footer = String::new();
     if !actual_footer.is_empty()
-        && utf16_len(&body) + utf16_len(&actual_footer) <= max_chars
-        && body.len() + actual_footer.len() <= max_bytes
+        && utf16_len(&body) + utf16_len(&actual_footer) + spill_footer_chars <= max_chars
+        && body.len() + actual_footer.len() + spill_footer_bytes <= max_bytes
+    {
+        combined_footer.push_str(&actual_footer);
+    }
+    if let Some((mut reservation, raw_spill_len)) = spill_reservation.take()
+        && utf16_len(&body) + utf16_len(&combined_footer) + reservation.footer_chars <= max_chars
+        && body.len() + combined_footer.len() + reservation.footer_bytes <= max_bytes
+        && let Some(spill_footer) = reservation.commit()
+    {
+        crate::utils::telemetry::record_spilled_bytes(raw_spill_len);
+        combined_footer.push_str(&spill_footer);
+    }
+
+    if !combined_footer.is_empty()
+        && utf16_len(&body) + utf16_len(&combined_footer) <= max_chars
+        && body.len() + combined_footer.len() <= max_bytes
     {
         return ReadSlicesResult {
-            text: format!("{body}{actual_footer}"),
+            text: format!("{body}{combined_footer}"),
             is_error: false,
             all_sections_failed,
         };
