@@ -273,6 +273,116 @@ fn is_markup_path(path: &str) -> bool {
     )
 }
 
+fn is_yaml_path(path: &str) -> bool {
+    let (_, ext) = file_name_and_ext_lower(path);
+    matches!(ext.as_str(), "yml" | "yaml")
+}
+
+#[derive(Clone, Copy)]
+enum ShebangLang {
+    Hash,
+    Dash,
+    Php,
+}
+
+fn has_versioned_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+fn shebang_interpreter(line: &str) -> Option<String> {
+    let body = line.strip_prefix("#!")?.trim_start();
+    let mut tokens = body.split_ascii_whitespace();
+    let first = tokens.next()?;
+    let cmd = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if cmd != "env" {
+        return Some(cmd);
+    }
+    let mut skip_next = false;
+    for tok in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(tok, "-u" | "-C") {
+            skip_next = true;
+            continue;
+        }
+        if tok.starts_with('-') || tok.contains('=') {
+            continue;
+        }
+        let resolved = tok
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tok)
+            .to_ascii_lowercase();
+        return Some(resolved);
+    }
+    None
+}
+
+fn shebang_language(line: &str) -> Option<ShebangLang> {
+    let interp = shebang_interpreter(line)?;
+    let base = interp.strip_suffix(".exe").unwrap_or(&interp);
+    if has_versioned_prefix(base, "php") {
+        return Some(ShebangLang::Php);
+    }
+    if base == "luajit" || has_versioned_prefix(base, "lua") {
+        return Some(ShebangLang::Dash);
+    }
+    let is_hash = matches!(
+        base,
+        "sh" | "dash"
+            | "ash"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "sed"
+            | "jruby"
+            | "rscript"
+            | "wish"
+            | "nix-shell"
+            | "nix"
+            | "elixir"
+            | "crystal"
+            | "coffee"
+            | "make"
+            | "just"
+    ) || [
+        "python", "ruby", "perl", "tclsh", "bash", "zsh", "fish", "ksh", "julia", "pwsh",
+    ]
+    .iter()
+    .any(|prefix| has_versioned_prefix(base, prefix));
+    is_hash.then_some(ShebangLang::Hash)
+}
+
+fn advance_doctype(rest: &str, bracket_depth: &mut usize, quote: &mut Option<u8>) -> Option<usize> {
+    for (idx, b) in rest.bytes().enumerate() {
+        if let Some(q) = *quote {
+            if b == q {
+                *quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => *quote = Some(b),
+            b'[' => *bracket_depth = bracket_depth.saturating_add(1),
+            b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if *bracket_depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_ci_keyword_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     if text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) {
         return None;
@@ -298,9 +408,10 @@ fn contains_generated_header_marker(comment_fragment: &str) -> bool {
 
 /// True when the leading comment header of a source file marks it as machine-generated
 /// (for example `// Code generated`, `@generated`, `DO NOT EDIT`, `auto-generated`).
-/// Uses file type information to recognize language-specific comment/preamble syntax
-/// (such as `#` comments, `--` comments, multi-line `<?xml ... ?>` declarations, and
-/// `<?php` opening tags) and stops immediately once non-comment source code begins.
+/// Uses file type and line-1 shebang information to recognize language-specific comment and
+/// preamble syntax (such as `#` comments, `--` comments, YAML `---` document markers,
+/// multi-line `<?xml ... ?>` / `<!DOCTYPE ...>` declarations, and `<?php` opening tags)
+/// and stops immediately once non-comment source code begins.
 #[must_use]
 pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
     let mut end = content.len().min(GENERATED_HEADER_SCAN_BYTES);
@@ -308,17 +419,21 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
         end -= 1;
     }
     let prefix = content.get(..end).unwrap_or("");
-    let hash_comments = uses_hash_comments(path);
-    let dash_comments = uses_dash_comments(path);
-    let php_file = is_php_path(path);
+    let mut hash_comments = uses_hash_comments(path);
+    let mut dash_comments = uses_dash_comments(path);
+    let mut php_file = is_php_path(path);
     let markup_file = is_markup_path(path);
+    let yaml_file = is_yaml_path(path);
 
     let mut in_c_block = false;
     let mut in_html_block = false;
     let mut in_xml_decl = false;
     let mut in_doctype = false;
+    let mut doctype_bracket_depth = 0usize;
+    let mut doctype_quote: Option<u8> = None;
     let mut seen_non_ws = false;
     let mut seen_php_tag = false;
+    let mut seen_yaml_doc = false;
 
     for (line_idx, raw_line) in prefix.lines().take(GENERATED_HEADER_SCAN_LINES).enumerate() {
         let mut rest = if line_idx == 0 {
@@ -365,7 +480,9 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
                 break;
             }
             if in_doctype {
-                if let Some(close_idx) = rest.find('>') {
+                if let Some(close_idx) =
+                    advance_doctype(rest, &mut doctype_bracket_depth, &mut doctype_quote)
+                {
                     in_doctype = false;
                     rest = rest[close_idx + 1..].trim_start();
                     continue;
@@ -382,6 +499,15 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
             // Unix shebang (`#!/...`) on line 1; exclude Rust inner attributes (`#![...]`).
             if line_idx == 0 && is_first_token && rest.starts_with("#!") && !rest.starts_with("#![")
             {
+                match shebang_language(rest) {
+                    Some(ShebangLang::Hash) => hash_comments = true,
+                    Some(ShebangLang::Dash) => dash_comments = true,
+                    Some(ShebangLang::Php) => {
+                        php_file = true;
+                        hash_comments = true;
+                    }
+                    None => {}
+                }
                 break;
             }
             if php_file
@@ -392,35 +518,64 @@ pub(crate) fn has_generated_header(path: &str, content: &str) -> bool {
                 rest = after_php.trim_start();
                 continue;
             }
-            if let Some(after_xml) = strip_ci_keyword_prefix(rest, "<?xml") {
+            if (!php_file || !seen_php_tag)
+                && let Some(after_xml) = strip_ci_keyword_prefix(rest, "<?xml")
+            {
                 in_xml_decl = true;
                 rest = after_xml;
                 continue;
             }
-            if markup_file && let Some(after_dt) = strip_ci_keyword_prefix(rest, "<!doctype") {
+            if (markup_file || (php_file && !seen_php_tag))
+                && let Some(after_dt) = strip_ci_keyword_prefix(rest, "<!doctype")
+            {
                 in_doctype = true;
+                doctype_bracket_depth = 0;
+                doctype_quote = None;
                 rest = after_dt;
                 continue;
             }
-            if rest.starts_with("//") || (dash_comments && rest.starts_with("--")) {
+            if yaml_file && !seen_yaml_doc {
+                if strip_ci_keyword_prefix(rest, "%yaml").is_some()
+                    || strip_ci_keyword_prefix(rest, "%tag").is_some()
+                {
+                    break;
+                }
+                if let Some(after_doc) = rest.strip_prefix("---")
+                    && after_doc
+                        .as_bytes()
+                        .first()
+                        .is_none_or(u8::is_ascii_whitespace)
+                {
+                    seen_yaml_doc = true;
+                    rest = after_doc.trim_start();
+                    continue;
+                }
+            }
+
+            let code_comments_allowed = !php_file || seen_php_tag;
+            if code_comments_allowed
+                && (rest.starts_with("//") || (dash_comments && rest.starts_with("--")))
+            {
                 if contains_generated_header_marker(rest) {
                     return true;
                 }
                 break;
             }
-            if let Some(after) = rest.strip_prefix("/*") {
+            if code_comments_allowed && let Some(after) = rest.strip_prefix("/*") {
                 in_c_block = true;
                 rest = after;
                 continue;
             }
-            if let Some(after) = rest.strip_prefix("<!--") {
+            if (!php_file || !seen_php_tag)
+                && let Some(after) = rest.strip_prefix("<!--")
+            {
                 in_html_block = true;
                 rest = after;
                 continue;
             }
-            if hash_comments && rest.starts_with('#') {
+            if code_comments_allowed && hash_comments && rest.starts_with('#') {
                 // PHP 8 attributes (`#[...]`) begin source code rather than a comment.
-                if rest.starts_with("#[") {
+                if php_file && rest.starts_with("#[") {
                     return false;
                 }
                 if contains_generated_header_marker(rest) {
