@@ -96,16 +96,16 @@
     "measuredOn": {
       "version": "0.10.1"
     },
-    "binaryBytes": 9870864,
-    "binaryMb": 9.41,
+    "binaryBytes": 10003184,
+    "binaryMb": 9.54,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,
-        "rawBytes": 139129,
-        "rawEstTokens": 34783,
-        "batchedBytes": 9461,
-        "batchedEstTokens": 2366,
-        "reductionRatio": 14.71,
+        "rawBytes": 139778,
+        "rawEstTokens": 34945,
+        "batchedBytes": 9558,
+        "batchedEstTokens": 2390,
+        "reductionRatio": 14.62,
         "tokensSavedPct": 93.2
       },
       "readSlices2Symbols": {
