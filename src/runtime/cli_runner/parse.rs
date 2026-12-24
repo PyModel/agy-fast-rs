@@ -396,6 +396,14 @@ pub(super) fn parse_tool_flags(
                         .push(consume_value(raw_args, &mut i, arg, inline_value)?);
                     true
                 }
+                "--delta" => {
+                    opts.delta = Some(parse_inline_bool_flag(arg, inline_value)?);
+                    true
+                }
+                "--session" => {
+                    opts.session = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                    true
+                }
                 _ => false,
             },
             CliCanonicalTool::RunChecks => match arg {

@@ -26,7 +26,8 @@ use crate::utils::fs_utils::{
     fingerprint_from_meta, relative_path, resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::{
-    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
+    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets,
+    fit_sections_to_byte_budget_with_parts,
 };
 use crate::utils::symbol_shorthand::{
     split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
@@ -776,15 +777,29 @@ fn run_read_slices_sync(
             };
         }
     };
+    let delta_opts = match parse_delta_options(args) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            return ReadSlicesResult {
+                text: msg,
+                is_error: true,
+                all_sections_failed: true,
+            };
+        }
+    };
 
     render_slices(
         &base_cwd,
         &outlines,
         &slices,
         &symbol_requests,
-        outline_mode,
-        max_chars,
-        fallback,
+        &RenderOptions {
+            outline_mode,
+            max_chars,
+            fallback,
+            delta: delta_opts.delta,
+            session_id: delta_opts.session_id.as_deref(),
+        },
     )
 }
 /// Detailed `read_slices` entrypoint exposing `all_sections_failed` for CLI callers.
@@ -953,7 +968,10 @@ pub fn run_quick_outline(args: &Map<String, Value>, default_cwd: &Path) -> McpTo
 }
 
 mod budget;
-use budget::{format_outline_truncation_footer, pack_outline_to_budget};
+use budget::{
+    EmittedSpanCandidate, fit_symbols, format_outline_truncation_footer, pack_outline_to_budget,
+    record_emitted_within_fitted_sections,
+};
 mod preload;
 use preload::{
     FileLoadPlan, PreloadedFile, ensure_plan, format_encoding_tag, preload_unique_files,
@@ -965,10 +983,10 @@ use symbols::{
     normalize_qualified_sep, normalize_symbol_query,
 };
 mod render;
-use render::render_slices;
+use render::{RenderOptions, render_slices};
 
 mod requests;
 use requests::{
-    RawSliceRequest, SymbolSliceRequest, json_stringify, parse_slice_shorthand,
-    parse_symbol_shorthand,
+    RawSliceRequest, SymbolSliceRequest, json_stringify, parse_delta_options,
+    parse_slice_shorthand, parse_symbol_shorthand,
 };

@@ -23,27 +23,6 @@ pub enum TruncateMode {
     HeadTail,
 }
 
-fn join_sections<S: AsRef<str>>(sections: &[S], separator: &str) -> String {
-    if sections.is_empty() {
-        return String::new();
-    }
-    let sep_total = separator
-        .len()
-        .saturating_mul(sections.len().saturating_sub(1));
-    let total_len: usize = sections
-        .iter()
-        .map(|s| s.as_ref().len())
-        .fold(sep_total, usize::saturating_add);
-    let mut out = String::with_capacity(total_len);
-    for (idx, sec) in sections.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(separator);
-        }
-        out.push_str(sec.as_ref());
-    }
-    out
-}
-
 /// Truncate `text` to at most `max_bytes` UTF-8 bytes, keeping head (~38%) and
 /// tail (~62%) with a folded-middle byte notice.
 #[must_use]
@@ -304,38 +283,139 @@ pub fn fit_sections_to_budget<S: AsRef<str>>(
     separator: &str,
     truncate_mode: TruncateMode,
 ) -> String {
+    fit_sections_to_budget_with_parts(sections, max_chars, separator, truncate_mode).0
+}
+
+fn clip_parts_to_final_body(parts: &[String], separator: &str, final_body: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(parts.len());
+    let mut offset = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            if final_body
+                .get(offset..)
+                .is_some_and(|rest| rest.starts_with(separator))
+            {
+                offset += separator.len();
+            } else {
+                out.push(String::new());
+                continue;
+            }
+        }
+        let Some(rest) = final_body.get(offset..) else {
+            out.push(String::new());
+            continue;
+        };
+        if rest.starts_with(part.as_str()) {
+            out.push(part.clone());
+            offset += part.len();
+        } else {
+            out.push(rest.to_owned());
+            offset = final_body.len();
+        }
+    }
+    out
+}
+
+fn fit_sections_to_budget_with_parts<S: AsRef<str>>(
+    sections: &[S],
+    max_chars: usize,
+    separator: &str,
+    truncate_mode: TruncateMode,
+) -> (String, Vec<String>) {
     if sections.is_empty() || max_chars == 0 {
-        return String::new();
+        return (String::new(), vec![String::new(); sections.len()]);
     }
     let truncate_char: fn(&str, usize) -> String = match truncate_mode {
         TruncateMode::HeadTail => truncate_head_tail_with_notice,
         TruncateMode::Head => truncate_with_notice,
     };
 
+    let raw_parts: Vec<String> = sections.iter().map(|s| s.as_ref().to_owned()).collect();
     let sep_total = utf16_len(separator).saturating_mul(sections.len().saturating_sub(1));
-    let sizes: Vec<usize> = sections.iter().map(|s| utf16_len(s.as_ref())).collect();
+    let sizes: Vec<usize> = raw_parts.iter().map(|s| utf16_len(s)).collect();
     let total_utf16 = sizes.iter().copied().fold(sep_total, usize::saturating_add);
     if total_utf16 <= max_chars {
-        return join_sections(sections, separator);
+        let joined = raw_parts.join(separator);
+        return (joined, raw_parts);
     }
 
     if sep_total >= max_chars {
-        let joined = join_sections(sections, separator);
-        return truncate_char(&joined, max_chars);
+        let joined = raw_parts.join(separator);
+        let clipped = truncate_char(&joined, max_chars);
+        let parts = clip_parts_to_final_body(&raw_parts, separator, &clipped);
+        return (clipped, parts);
     }
 
     let budgets = compute_water_fill_budgets(&sizes, max_chars - sep_total);
 
-    let fitted_sections: Vec<String> = sections
+    let fitted_sections: Vec<String> = raw_parts
         .iter()
         .enumerate()
-        .map(|(idx, sec)| truncate_char(sec.as_ref(), budgets.get(idx).copied().unwrap_or(0)))
+        .map(|(idx, sec)| truncate_char(sec, budgets.get(idx).copied().unwrap_or(0)))
         .collect();
     let fitted = fitted_sections.join(separator);
     if utf16_len(&fitted) <= max_chars {
-        fitted
+        (fitted, fitted_sections)
     } else {
-        truncate_char(&fitted, max_chars)
+        let clipped = truncate_char(&fitted, max_chars);
+        let parts = clip_parts_to_final_body(&fitted_sections, separator, &clipped);
+        (clipped, parts)
+    }
+}
+
+/// Fits sections within both a `UTF-16` character budget and an optional `UTF-8`
+/// byte budget, returning both the joined output and each section's exact emitted slice.
+pub fn fit_sections_to_byte_budget_with_parts<S: AsRef<str>>(
+    sections: &[S],
+    max_chars: usize,
+    max_bytes: Option<usize>,
+    separator: &str,
+    truncate_mode: TruncateMode,
+) -> (String, Vec<String>) {
+    let truncate_bytes: fn(&str, usize) -> String = match truncate_mode {
+        TruncateMode::HeadTail => truncate_head_tail_with_byte_notice,
+        TruncateMode::Head => truncate_with_byte_notice,
+    };
+    let (char_fitted, char_parts) =
+        fit_sections_to_budget_with_parts(sections, max_chars, separator, truncate_mode);
+    let Some(max_b) = max_bytes else {
+        return (char_fitted, char_parts);
+    };
+    if max_b == 0 {
+        return (String::new(), vec![String::new(); sections.len()]);
+    }
+    if char_fitted.len() <= max_b {
+        return (char_fitted, char_parts);
+    }
+
+    let sep_bytes = separator
+        .len()
+        .saturating_mul(sections.len().saturating_sub(1));
+    if sep_bytes >= max_b {
+        let clipped = truncate_bytes(&char_fitted, max_b);
+        let parts = clip_parts_to_final_body(&char_parts, separator, &clipped);
+        return (clipped, parts);
+    }
+
+    let byte_sizes: Vec<usize> = sections.iter().map(|s| s.as_ref().len()).collect();
+    let byte_budgets = compute_water_fill_budgets(&byte_sizes, max_b - sep_bytes);
+
+    let byte_fitted_sections: Vec<String> = sections
+        .iter()
+        .enumerate()
+        .map(|(idx, sec)| truncate_bytes(sec.as_ref(), byte_budgets.get(idx).copied().unwrap_or(0)))
+        .collect();
+    let (mut fitted, mut parts) = (byte_fitted_sections.join(separator), byte_fitted_sections);
+    if utf16_len(&fitted) > max_chars {
+        (fitted, parts) =
+            fit_sections_to_budget_with_parts(&parts, max_chars, separator, truncate_mode);
+    }
+    if fitted.len() <= max_b {
+        (fitted, parts)
+    } else {
+        let clipped = truncate_bytes(&fitted, max_b);
+        let final_parts = clip_parts_to_final_body(&parts, separator, &clipped);
+        (clipped, final_parts)
     }
 }
 
@@ -349,45 +429,8 @@ pub fn fit_sections_to_byte_budget<S: AsRef<str>>(
     separator: &str,
     truncate_mode: TruncateMode,
 ) -> String {
-    let truncate_bytes: fn(&str, usize) -> String = match truncate_mode {
-        TruncateMode::HeadTail => truncate_head_tail_with_byte_notice,
-        TruncateMode::Head => truncate_with_byte_notice,
-    };
-    let char_fitted = fit_sections_to_budget(sections, max_chars, separator, truncate_mode);
-    let Some(max_b) = max_bytes else {
-        return char_fitted;
-    };
-    if max_b == 0 {
-        return String::new();
-    }
-    if char_fitted.len() <= max_b {
-        return char_fitted;
-    }
-
-    let sep_bytes = separator
-        .len()
-        .saturating_mul(sections.len().saturating_sub(1));
-    if sep_bytes >= max_b {
-        return truncate_bytes(&char_fitted, max_b);
-    }
-
-    let byte_sizes: Vec<usize> = sections.iter().map(|s| s.as_ref().len()).collect();
-    let byte_budgets = compute_water_fill_budgets(&byte_sizes, max_b - sep_bytes);
-
-    let byte_fitted_sections: Vec<String> = sections
-        .iter()
-        .enumerate()
-        .map(|(idx, sec)| truncate_bytes(sec.as_ref(), byte_budgets.get(idx).copied().unwrap_or(0)))
-        .collect();
-    let mut fitted = byte_fitted_sections.join(separator);
-    if utf16_len(&fitted) > max_chars {
-        fitted = fit_sections_to_budget(&byte_fitted_sections, max_chars, separator, truncate_mode);
-    }
-    if fitted.len() <= max_b {
-        fitted
-    } else {
-        truncate_bytes(&fitted, max_b)
-    }
+    fit_sections_to_byte_budget_with_parts(sections, max_chars, max_bytes, separator, truncate_mode)
+        .0
 }
 
 /// `CommonMark` fenced code block state tracker (```` ``` ```` and `~~~`).

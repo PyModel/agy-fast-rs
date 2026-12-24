@@ -324,3 +324,91 @@ pub(super) fn pack_outline_to_budget(
     };
     (text, true)
 }
+
+pub(super) struct EmittedSpanCandidate {
+    pub(super) section_idx: usize,
+    pub(super) abs_path: std::path::PathBuf,
+    pub(super) rev: String,
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
+    pub(super) block_text: String,
+}
+
+pub(super) fn record_emitted_within_fitted_sections(
+    read_session: &mut crate::utils::read_session::ActiveReadSession,
+    fitted_sections: &[String],
+    candidates: &[EmittedSpanCandidate],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    for candidate in candidates {
+        let Some(window) = fitted_sections.get(candidate.section_idx) else {
+            continue;
+        };
+        if contains_complete_block(window, &candidate.block_text) {
+            read_session.record_emitted(
+                &candidate.abs_path,
+                &candidate.rev,
+                candidate.start_line,
+                candidate.end_line,
+            );
+        }
+    }
+}
+
+fn contains_complete_block(window: &str, block: &str) -> bool {
+    if block.is_empty() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = window.get(offset..).and_then(|s| s.find(block)) {
+        let pos = offset + rel;
+        let before_ok = pos == 0 || window.as_bytes().get(pos - 1) == Some(&b'\n');
+        let after_pos = pos + block.len();
+        let after_ok =
+            after_pos == window.len() || window.as_bytes().get(after_pos) == Some(&b'\n');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = pos.saturating_add(1);
+    }
+    false
+}
+
+pub(super) fn fit_symbols(
+    mut text: String,
+    mut alternatives: Vec<(std::ops::Range<usize>, String)>,
+    chars: usize,
+    bytes: usize,
+) -> String {
+    let mut remaining_chars = utf16_len(&text);
+    let mut remaining_bytes = text.len();
+    let char_deficit = remaining_chars.saturating_sub(chars);
+    let byte_deficit = remaining_bytes.saturating_sub(bytes);
+    alternatives.sort_by_cached_key(|(range, short)| {
+        let units =
+            utf16_len(text.get(range.clone()).unwrap_or_default()).saturating_sub(utf16_len(short));
+        let saved = range.len() - short.len();
+        std::cmp::Reverse((
+            units >= char_deficit && saved >= byte_deficit,
+            if char_deficit > 0 { units } else { saved },
+        ))
+    });
+    let mut selected = Vec::new();
+    for (range, short) in alternatives {
+        if remaining_chars <= chars && remaining_bytes <= bytes {
+            break;
+        }
+        if let Some(body) = text.get(range.clone()) {
+            remaining_chars -= utf16_len(body) - utf16_len(&short);
+            remaining_bytes -= range.len() - short.len();
+            selected.push((range, short));
+        }
+    }
+    selected.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, short) in selected {
+        text.replace_range(range, &short);
+    }
+    text
+}

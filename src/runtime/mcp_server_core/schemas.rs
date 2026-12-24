@@ -202,6 +202,7 @@ pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
                     "maxItems": 30,
                     "items": { "type": "string" }
                 },
+                "delta": { "type": "boolean", "description": "Emit unchanged stubs for ranges already read." },
                 "maxChars": { "type": "integer", "minimum": 1000, "maximum": DEFAULT_INLINE_MAX_BYTES }
             }
         })),

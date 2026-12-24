@@ -361,6 +361,12 @@ fn run_sync_outline_or_slice(
                 map
             };
             payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
+            if let Some(delta) = opts.delta {
+                payload.insert("delta".to_owned(), Value::Bool(delta));
+            }
+            if let Some(session) = opts.session {
+                payload.insert("session".to_owned(), Value::String(session));
+            }
             if let Some(mc) = opts.max_chars {
                 payload.insert("maxChars".to_owned(), json!(mc));
             }

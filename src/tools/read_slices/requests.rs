@@ -8,6 +8,25 @@ pub(super) fn json_stringify(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".to_string())
 }
 
+pub(super) struct DeltaOptions {
+    pub(super) delta: bool,
+    pub(super) session_id: Option<String>,
+}
+
+pub(super) fn parse_delta_options(args: &Map<String, Value>) -> Result<DeltaOptions, String> {
+    let delta = match args.get("delta") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return Err("Error: delta must be a boolean".to_owned()),
+    };
+    let session_id = match args.get("session") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(crate::utils::read_session::validate_session_id(raw)?),
+        _ => return Err("Error: session must be a non-empty string".to_owned()),
+    };
+    Ok(DeltaOptions { delta, session_id })
+}
+
 pub(super) enum RawSliceRequest {
     Parsed {
         path: String,
