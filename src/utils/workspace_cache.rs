@@ -70,17 +70,17 @@ static OUTLINE_CACHE: LazyLock<Mutex<IndexMap<String, OutlineCacheSlot>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
 static SKELETON_CACHE: LazyLock<Mutex<IndexMap<String, SkeletonCacheSlot>>> =
     LazyLock::new(|| Mutex::new(IndexMap::new()));
-fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn now_ms_u128() -> u128 {
+pub(crate) fn now_ms_u128() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
 }
 
-const fn is_racy_mtime(fp: FileFingerprint, now: u128) -> bool {
+pub(crate) const fn is_racy_mtime(fp: FileFingerprint, now: u128) -> bool {
     fp.mtime_ms == 0 || now <= fp.mtime_ms.saturating_add(RACY_MTIME_WINDOW_MS)
 }
 
@@ -97,14 +97,14 @@ fn hash_file_for_racy_check(abs_path: &Path, fp: FileFingerprint) -> Option<[u8;
     Some(content_sha256(&bytes))
 }
 
-fn norm_cache_path(p: &Path) -> String {
+pub(crate) fn norm_cache_path(p: &Path) -> String {
     let s = resolve_path(&p.to_string_lossy(), None)
         .to_string_lossy()
         .into_owned();
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-const fn fingerprint_matches(cached: FileFingerprint, fp: FileFingerprint) -> bool {
+pub(crate) const fn fingerprint_matches(cached: FileFingerprint, fp: FileFingerprint) -> bool {
     cached.mtime_ms == fp.mtime_ms
         && cached.ctime_ms == fp.ctime_ms
         && cached.mtime_nsec == fp.mtime_nsec
@@ -284,16 +284,18 @@ fn remove_path_keys<V>(cache: &mut IndexMap<String, V>, written_paths: &[PathBuf
     }
 }
 
-/// Drops outlines of files this process just wrote. Listings and the content index notice every
-/// change by themselves.
+/// Drops outlines and read-session delta entries for files this process just wrote.
+/// Listings and the content index notice every change by themselves.
 pub(crate) fn invalidate_caches_after_write(written_paths: &[PathBuf]) {
     remove_path_keys(&mut lock_recover(&OUTLINE_CACHE), written_paths);
     remove_path_keys(&mut lock_recover(&SKELETON_CACHE), written_paths);
+    crate::utils::read_session::invalidate_paths(written_paths);
 }
 
 pub fn clear_workspace_caches() {
     lock_recover(&OUTLINE_CACHE).clear();
     lock_recover(&SKELETON_CACHE).clear();
+    crate::utils::read_session::clear();
     clear_listings();
     content_index::clear();
 }

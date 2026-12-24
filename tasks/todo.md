@@ -48,3 +48,9 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 - Cold `--cli search` on `agy-fast-rs`: wall `133.3 ms -> 18.2 ms` (7.3x faster), internal `127.9 ms -> 11.1 ms` (11.5x faster), `trigram_misses` `1 -> 0`.
 - `doctor --json` on `agy 1.6.2`: `ok=true`, `cliSkills.mayHideMcpTools=false`.
 - `session-start` on a Bun + pnpm monorepo: `Env: pnpm | test: bun` (and install-only `bunfig.toml` preserves subproject test runners).
+
+## Open feature stack verification
+
+- [x] Preserve delta tracking, range validation, and spill output across the base merge.
+- [x] Verify review findings and run the repository gate on each updated branch.
+- [ ] Confirm remote checks and review status for each published head.

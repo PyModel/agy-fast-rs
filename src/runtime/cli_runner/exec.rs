@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::utils::fs_utils::{detect_utf16_bom, resolve_path};
+use crate::utils::read_session::ActiveReadSession;
 use crate::utils::utf16::js_trim;
 
 use super::flags::{CliSearchQuery, InlineEditFileSpec, ParsedCliOptions};
@@ -217,14 +218,49 @@ fn fail_with_stderr(msg: &str, effective_cwd: Option<PathBuf>) -> CliRunOutcome 
     CliRunOutcome::err(sanitize_cli_error_for_telemetry(msg), effective_cwd)
 }
 
+fn write_output(text: &str) -> std::io::Result<()> {
+    // Rust's stdout wrapper treats EBADF as success. A session needs an actual write.
+    #[cfg(unix)]
+    let mut output = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(not(unix))]
+    let mut output = std::io::stdout().lock();
+    // Detached Windows processes can silently discard writes to null stdout.
+    #[cfg(windows)]
+    if std::os::windows::io::AsRawHandle::as_raw_handle(&output).is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "standard output is unavailable",
+        ));
+    }
+    output.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        output.write_all(b"\n")?;
+    }
+    output.flush()
+}
+
 fn emit_cli_result(
     tool: CliCanonicalTool,
-    payload: &Map<String, Value>,
     effective_cwd: PathBuf,
-    text: &str,
-    is_error: bool,
-    all_sections_failed: Option<bool>,
+    exec: CliToolExecution,
 ) -> CliRunOutcome {
+    let CliToolExecution {
+        ref payload,
+        ref text,
+        is_error,
+        all_sections_failed,
+        session,
+    } = exec;
+    if let Err(err) = write_output(text) {
+        return fail_with_stderr(
+            &format!("Error: failed to write CLI output: {err}"),
+            Some(effective_cwd),
+        );
+    }
+    session.commit();
     let emitted = text
         .len()
         .saturating_add(usize::from(!text.ends_with('\n')));
@@ -239,15 +275,6 @@ fn emit_cli_result(
         || memchr::memmem::find(tail, b"[output truncated").is_some()
     {
         crate::utils::telemetry::record_wire_clamped();
-    }
-    {
-        let mut stdout = std::io::stdout().lock();
-        if text.ends_with('\n') {
-            let _ = stdout.write_all(text.as_bytes());
-        } else {
-            let _ = writeln!(stdout, "{text}");
-        }
-        let _ = stdout.flush();
     }
     let exit_code = u8::from(should_cli_exit_non_zero(
         tool,
@@ -269,6 +296,7 @@ fn emit_cli_result(
 }
 
 struct CliToolExecution {
+    session: ActiveReadSession,
     payload: Map<String, Value>,
     text: String,
     is_error: bool,
@@ -309,6 +337,7 @@ fn run_sync_outline_or_slice(
             let res =
                 crate::tools::read_slices::run_quick_outline_detailed(&payload, effective_cwd);
             Ok(CliToolExecution {
+                session: ActiveReadSession::Noop,
                 payload,
                 text: res.text,
                 is_error: res.is_error,
@@ -362,11 +391,19 @@ fn run_sync_outline_or_slice(
                 map
             };
             payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
+            if let Some(delta) = opts.delta {
+                payload.insert("delta".to_owned(), Value::Bool(delta));
+            }
+            if let Some(session) = opts.session {
+                payload.insert("session".to_owned(), Value::String(session));
+            }
             if let Some(mc) = opts.max_chars {
                 payload.insert("maxChars".to_owned(), json!(mc));
             }
-            let res = crate::tools::read_slices::run_read_slices_detailed(&payload, effective_cwd);
+            let (res, session) =
+                crate::tools::read_slices::prepare_read_slices(&payload, effective_cwd, None);
             Ok(CliToolExecution {
+                session,
                 payload,
                 text: res.text,
                 is_error: res.is_error,
@@ -486,14 +523,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
         .map(|c| resolve_path(c, Some(&default_cwd)));
     let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
-        Ok(exec) => Some(emit_cli_result(
-            tool,
-            &exec.payload,
-            effective_cwd,
-            &exec.text,
-            exec.is_error,
-            exec.all_sections_failed,
-        )),
+        Ok(exec) => Some(emit_cli_result(tool, effective_cwd, exec)),
         Err(msg) => Some(fail_with_stderr(&msg, Some(effective_cwd))),
     }
 }
@@ -673,6 +703,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
             let res = crate::tools::batch_search::run_batch_search(&payload, &effective_cwd).await;
             CliToolExecution {
+                session: ActiveReadSession::Noop,
                 payload,
                 text: res.text,
                 is_error: res.is_error,
@@ -741,6 +772,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
             let res = crate::tools::apply_edits::run_apply_edits(&payload, &effective_cwd).await;
             CliToolExecution {
+                session: ActiveReadSession::Noop,
                 payload,
                 text: res.text,
                 is_error: res.is_error,
@@ -787,6 +819,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
             let res = crate::tools::run_checks::run_checks(&payload, &effective_cwd).await;
             CliToolExecution {
+                session: ActiveReadSession::Noop,
                 payload,
                 text: res.text,
                 is_error: res.is_error,
@@ -795,12 +828,5 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         }
     };
 
-    emit_cli_result(
-        tool,
-        &exec.payload,
-        effective_cwd,
-        &exec.text,
-        exec.is_error,
-        exec.all_sections_failed,
-    )
+    emit_cli_result(tool, effective_cwd, exec)
 }

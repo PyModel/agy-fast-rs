@@ -26,8 +26,10 @@ use crate::utils::fs_utils::{
     fingerprint_from_meta, relative_path, resolve_path, to_posix_path,
 };
 use crate::utils::output_filter::{
-    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets, fit_sections_to_byte_budget,
+    DEFAULT_INLINE_MAX_BYTES, TruncateMode, compute_water_fill_budgets,
+    fit_sections_to_byte_budget_with_parts,
 };
+use crate::utils::read_session::ActiveReadSession;
 use crate::utils::spill::SpillToolName;
 use crate::utils::symbol_shorthand::{
     split_symbol_shorthand_candidates, split_symbol_shorthand_spec,
@@ -288,6 +290,7 @@ fn run_read_slices_sync(
     default_cwd: &Path,
     outline_mode: OutlineMode,
     spill_tool: SpillToolName,
+    session: &mut ActiveReadSession,
 ) -> ReadSlicesResult {
     let raw_outlines = args.get("outlines");
     let raw_slices = args.get("slices");
@@ -758,39 +761,34 @@ fn run_read_slices_sync(
             };
         }
     };
-
     render_slices(
         &base_cwd,
         &outlines,
         &slices,
         &symbol_requests,
-        outline_mode,
-        spill_tool,
-        max_chars,
-        fallback,
+        RenderOptions {
+            spill_tool,
+            outline_mode,
+            max_chars,
+            fallback,
+            session,
+        },
     )
 }
 /// Detailed `read_slices` entrypoint exposing `all_sections_failed` for CLI callers.
 #[must_use]
 pub fn run_read_slices_detailed(args: &Map<String, Value>, default_cwd: &Path) -> ReadSlicesResult {
-    run_read_slices_sync(
-        args,
-        default_cwd,
-        OutlineMode::Outline,
-        SpillToolName::ReadSlices,
-    )
+    let (result, session) = prepare_read_slices(args, default_cwd, None);
+    session.commit();
+    result
 }
 
-/// MCP `read_slices` tool entrypoint.
+pub(crate) use requests::prepare_read_slices;
+
+/// Direct callers receive the complete returned text without protocol framing.
 #[must_use]
 pub fn run_read_slices(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
-    run_read_slices_sync(
-        args,
-        default_cwd,
-        OutlineMode::Outline,
-        SpillToolName::ReadSlices,
-    )
-    .into()
+    run_read_slices_detailed(args, default_cwd).into()
 }
 
 /// Detailed `quick_outline` entrypoint exposing `all_sections_failed` for CLI callers.
@@ -937,7 +935,13 @@ pub fn run_quick_outline_detailed(
     if let Some(mc) = args.get("maxChars") {
         forwarded.insert("maxChars".to_string(), mc.clone());
     }
-    run_read_slices_sync(&forwarded, default_cwd, mode, SpillToolName::QuickOutline)
+    run_read_slices_sync(
+        &forwarded,
+        default_cwd,
+        mode,
+        SpillToolName::QuickOutline,
+        &mut ActiveReadSession::Noop,
+    )
 }
 
 /// MCP `quick_outline` tool entrypoint.
@@ -947,7 +951,10 @@ pub fn run_quick_outline(args: &Map<String, Value>, default_cwd: &Path) -> McpTo
 }
 
 mod budget;
-use budget::{format_outline_truncation_footer, pack_outline_to_budget};
+use budget::{
+    EmittedSpanCandidate, fit_symbols, format_outline_truncation_footer, pack_outline_to_budget,
+    record_emitted_within_fitted_sections,
+};
 mod preload;
 use preload::{
     FileLoadPlan, PreloadedFile, ensure_plan, format_encoding_tag, preload_unique_files,
@@ -959,7 +966,7 @@ use symbols::{
     normalize_qualified_sep, normalize_symbol_query,
 };
 mod render;
-use render::render_slices;
+use render::{RenderOptions, render_slices};
 
 mod requests;
 use requests::{

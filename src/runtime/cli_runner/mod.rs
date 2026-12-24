@@ -47,11 +47,13 @@ static GIT_QUERY_ERROR_LINE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 static SLICE_VALID_BLOCK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"\n--- L[0-9]+-L[0-9]+ \((?:of [0-9]+|out of bounds; file has [0-9]+ lines)\) ---")
+    Regex::new(r"\n(?:--- L[0-9]+-L[0-9]+ \((?:of [0-9]+|out of bounds; file has [0-9]+ lines)\) ---|unchanged \(L[0-9]+-L[0-9]+ already read in session\))")
         .ok()
 });
-static SYMBOLS_VALID_BLOCK_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\n--- \[[^\]]+\] [^\n]+ L[0-9]+-L[0-9]+ \(of [0-9]+\) ---").ok());
+static SYMBOLS_VALID_BLOCK_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\n--- \[[^\]]+\] [^\n]+ (?:L[0-9]+-L[0-9]+ \(of [0-9]+\) ---|---\nunchanged \(L[0-9]+-L[0-9]+ already read in session\))")
+        .ok()
+});
 static OUTLINE_OR_SLICE_ERROR_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\A## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: ").ok());
 static SYMBOLS_NOT_FOUND_RE: LazyLock<Option<Regex>> =
@@ -134,7 +136,7 @@ pub fn format_cli_usage() -> String {
         "",
         "Commands (aliases):",
         "  outline | quick_outline <file...> [--skeleton] [--mode outline|skeleton] [--cwd <dir>] [--max-chars <N>]",
-        "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--cwd <dir>] (positional path:s-e, not --lineRanges)",
+        "  slice   | read_slices   <path:start-end | path::sym1,sym2...> [--outline <file>] [--symbol <path::sym>] [--delta --session <id>] [--cwd <dir>] (positional path:s-e, not --lineRanges; --delta is a no-op in one-shot --cli without --session <id>)",
         "  search  | batch_search  [--text <p>] [--regex <p>] [--symbol <id>] [--related <file>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
         "                          [--pattern|--query <p>] [--type text|regex|symbol|related|glob|fuzzy|git]",
         "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing] [--dedup] [--group-noisy]",

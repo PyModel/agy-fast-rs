@@ -1,9 +1,10 @@
 //! Strict `0o700` directory creation and ownership verification with TOCTOU-safe healing.
 
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::{is_owned_by_current_user, normalize_lexical, verify_real_dir_owned};
+use super::{is_owned_by_current_user, normalize_lexical, random_hex_bytes, verify_real_dir_owned};
 
 #[cfg(unix)]
 fn parent_dir_trusted_for_heal(path: &Path) -> Option<rustix::fd::OwnedFd> {
@@ -365,6 +366,60 @@ pub(crate) fn open_append_nofollow(path: &Path) -> std::io::Result<std::fs::File
         ));
     }
     Ok(file)
+}
+
+/// Atomically writes `payload` to `dir.join(file_name)` using a private `0o600` sibling temp
+/// file (`O_NOFOLLOW | O_CLOEXEC` on Unix), `sync_all()`, and atomic rename (with Windows
+/// replacement fallback). Cleans up the temp file on any error.
+pub(crate) fn write_private_file_atomic(
+    dir: &Path,
+    file_name: &str,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let final_path = dir.join(file_name);
+    let tmp_path = dir.join(format!(".{file_name}.{}.tmp", random_hex_bytes(8)));
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = rustix::fs::open(&tmp_path, flags, Mode::RUSR | Mode::WUSR)
+                .map_err(std::io::Error::from)?;
+            std::fs::File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?
+        }
+    };
+    if let Err(err) = file
+        .write_all(payload)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    match std::fs::rename(&tmp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(&final_path);
+                if std::fs::rename(&tmp_path, &final_path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
 }
 
 /// Replaces `path` with `content`, creating it `0o600` on Unix without following a symlink,
