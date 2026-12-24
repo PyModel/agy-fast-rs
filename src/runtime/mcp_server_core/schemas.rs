@@ -105,7 +105,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
 pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "batch_search".to_owned(),
-        description: "Parallel text|regex|symbol|related|bm25|fuzzy|glob(*/{a,b})|git(ro). outputMode: content|files_with_matches|count. Query path/cwd; abs cwd if no roots/list. Skips lockfiles/*.min.*/*.map. Defaults: content, contextLines=0(<=20). 40 matches show text, the rest line numbers; maxResults(<=200) limits both. 9600B max.".to_owned(),
+        description: "Parallel text|regex|symbol|related|bm25|impact|fuzzy|glob(*/{a,b})|git(ro). outputMode: content|files_with_matches|count. Query path/cwd; abs cwd if no roots/list. Skips lockfiles/*.min.*/*.map. Defaults: content, contextLines=0(<=20). 40 matches show text, the rest line numbers; maxResults(<=200) limits both. 9600B max.".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -119,7 +119,7 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
                         "properties": {
                             "type": {
                                 "type": "string",
-                                "enum": ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "bm25"]
+                                "enum": ["text", "regex", "glob", "fuzzy", "git", "symbol", "related", "bm25", "impact"]
                             },
                             "pattern": { "type": "string" },
                             "path": { "type": "string" },

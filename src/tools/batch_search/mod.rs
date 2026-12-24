@@ -41,7 +41,8 @@ use self::git::run_git_query;
 use self::glob_fuzzy::{has_glob_fallback_candidate, run_fuzzy_query, run_glob_query};
 use self::smart::{
     CustomFitFn, SymbolModeOpts, build_enclosing_section, build_symbol_regex_pattern,
-    build_symbol_section, run_bm25_query, run_related_queries_fused, run_related_query,
+    build_symbol_section, run_bm25_query, run_impact_query, run_related_queries_fused,
+    run_related_query,
 };
 
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS: u64 = 60_000;
@@ -59,6 +60,7 @@ pub enum SearchQueryType {
     Symbol,
     Related,
     Bm25,
+    Impact,
 }
 
 impl SearchQueryType {
@@ -72,6 +74,7 @@ impl SearchQueryType {
             "symbol" => Some(Self::Symbol),
             "related" => Some(Self::Related),
             "bm25" => Some(Self::Bm25),
+            "impact" => Some(Self::Impact),
             _ => None,
         }
     }

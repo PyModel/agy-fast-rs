@@ -1,6 +1,78 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::utils::workspace_cache::call_graph::{
+    WarmCallerSummary, get_warm_only, summarize_warm_file_callers,
+};
+
 use super::{TruncateMode, fit_sections_to_byte_budget, truncate_with_byte_notice};
 
-pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<String> {
+/// Snapshot caller hints from an already-warm call graph before `apply_edits` mutates files.
+/// Never triggers a cold graph build.
+pub(super) async fn collect_warm_api_impact(
+    plans: &[super::PlannedWrite],
+    base_cwd: &Path,
+) -> HashMap<String, WarmCallerSummary> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut hints = HashMap::new();
+    let targets: Vec<_> = plans
+        .iter()
+        .filter(|p| p.api_impact && !p.is_no_op)
+        .map(|p| p.rel_path.clone())
+        .collect();
+    if targets.is_empty() {
+        return hints;
+    }
+    let root = base_cwd.to_path_buf();
+    bounded_hints(deadline, move || {
+        let Some(graph) = get_warm_only(&root, deadline) else {
+            return hints;
+        };
+        for path in targets {
+            if Instant::now() >= deadline {
+                return HashMap::new();
+            }
+            if !hints.contains_key(&path)
+                && let Some(summary) = summarize_warm_file_callers(&graph, &path, deadline)
+            {
+                hints.insert(path, summary);
+            }
+        }
+        hints
+    })
+    .await
+}
+
+// Include worker queue time in the advisory budget. A slow filesystem must
+// neither hold up a write indefinitely nor accumulate detached hint workers.
+async fn bounded_hints(
+    deadline: Instant,
+    work: impl FnOnce() -> HashMap<String, WarmCallerSummary> + Send + 'static,
+) -> HashMap<String, WarmCallerSummary> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return HashMap::new();
+    };
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        if Instant::now() >= deadline {
+            return HashMap::new();
+        }
+        work()
+    });
+    if let Ok(Ok(hints)) = tokio::time::timeout_at(deadline.into(), &mut worker).await {
+        return hints;
+    }
+    worker.abort();
+    HashMap::new()
+}
+
+pub(super) fn summarize(
+    plans: &[super::PlannedWrite],
+    numbered: bool,
+    warm_callers: &HashMap<String, WarmCallerSummary>,
+) -> Vec<String> {
     plans
         .iter()
         .enumerate()
@@ -27,10 +99,28 @@ pub(super) fn summarize(plans: &[super::PlannedWrite], numbered: bool) -> Vec<St
                 let plural = if p.hunk_count == 1 { "" } else { "es" };
                 format!("updated ({} match{plural}{shifted_note})", p.hunk_count)
             };
-            let hint = if p.api_impact {
-                " [api-impact] check callers"
+            let hint = if !p.api_impact {
+                String::new()
+            } else if let Some(summary) = warm_callers.get(&p.rel_path) {
+                let test_part = if summary.linked_test_count > 0 {
+                    format!(", {} linked test(s)", summary.linked_test_count)
+                } else {
+                    String::new()
+                };
+                if summary.sample_files.is_empty() {
+                    format!(
+                        " [api-impact] {} caller(s){test_part} (run impact)",
+                        summary.caller_count
+                    )
+                } else {
+                    format!(
+                        " [api-impact] {} caller(s){test_part}: {} (run impact)",
+                        summary.caller_count,
+                        summary.sample_files.join(", ")
+                    )
+                }
             } else {
-                ""
+                " [api-impact] check callers".to_owned()
             };
             format!(
                 "- {id}{}: {action}, lines {:+}{hint}",
@@ -295,5 +385,30 @@ pub(super) fn format_best_effort_partial_result(
         assembled
     } else {
         truncate_with_byte_notice(&assembled, max_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_hint_worker_does_not_hold_the_write() -> Result<(), Box<dyn std::error::Error>> {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let hints = bounded_hints(Instant::now() + Duration::from_millis(20), move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            HashMap::from([(
+                "api.rs".to_owned(),
+                WarmCallerSummary {
+                    caller_count: 1,
+                    linked_test_count: 0,
+                    sample_files: vec![],
+                },
+            )])
+        })
+        .await;
+        drop(release);
+        assert!(hints.is_empty());
+        Ok(())
     }
 }
