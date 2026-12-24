@@ -700,3 +700,34 @@ async fn impact_decodes_bom_marked_utf16_callers() -> Result<(), Box<dyn std::er
     assert!(!res.text.contains("incomplete"), "{}", res.text);
     Ok(())
 }
+
+#[tokio::test]
+async fn named_impact_honors_exact_resolved_paths() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("nested"))?;
+    for file in [" api.rs", "api.rs", "nested/api.rs"] {
+        fs::write(root.join(file), "fn target() {}\n")?;
+    }
+    for file in [" api.rs", "api.rs", "nested/api.rs"] {
+        let query = json_obj(json!({"queries": [{
+            "type": "impact", "pattern": "target", "path": format!("./{file}")
+        }]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(
+            res.text.contains(&format!("target (function) {file}:1-1")),
+            "{}",
+            res.text
+        );
+    }
+    let query = json_obj(json!({"queries": [{
+        "type": "impact", "pattern": "api.rs::target", "path": "nested"
+    }]}))?;
+    let res = run_batch_search(&query, root).await;
+    assert!(
+        res.text.contains("target (function) nested/api.rs:1-1"),
+        "{}",
+        res.text
+    );
+    Ok(())
+}

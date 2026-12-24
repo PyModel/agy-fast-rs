@@ -19,7 +19,7 @@ pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 4;
 
 // Keep source spellings for display and keyword filtering. Only Rust identifiers
 // have equivalent raw and ordinary spellings.
-fn identifier_key(name: &str, rust: bool) -> &str {
+pub(super) fn identifier_key(name: &str, rust: bool) -> &str {
     if rust {
         name.strip_prefix("r#").unwrap_or(name)
     } else {
@@ -484,12 +484,21 @@ impl CallGraph {
         &self,
         name: &str,
         file_filter: Option<&str>,
+        path_scope: Option<&str>,
     ) -> Result<u32, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Symbol name must not be empty".to_owned());
         }
         let filter = file_filter.map(normalize_path_filter);
+        // Only the shorthand file name may use suffix matching. A resolved
+        // query path always refers to the exact file or subtree under the graph root.
+        let in_scope = |path: &str| {
+            path_scope.is_none_or(|root| std::path::Path::new(path).starts_with(root))
+                && filter
+                    .as_deref()
+                    .is_none_or(|hint| path_matches_filter(path, hint))
+        };
         let mut matches: Vec<(u32, &str, u32)> = Vec::new();
         for (idx, symbol) in self.symbols.iter().enumerate() {
             if symbol.kind == "impl" {
@@ -505,9 +514,7 @@ impl CallGraph {
             if identifier_key(&symbol.name, rust) != identifier_key(trimmed, rust) {
                 continue;
             }
-            if let Some(filter_str) = filter.as_deref()
-                && !path_matches_filter(&file.path, filter_str)
-            {
+            if !in_scope(&file.path) {
                 continue;
             }
             let id = u32::try_from(idx).unwrap_or(u32::MAX);
@@ -523,15 +530,13 @@ impl CallGraph {
                     let file = self
                         .files
                         .get(usize::try_from(symbol.file_id).unwrap_or(usize::MAX))?;
-                    if let Some(filter_str) = filter.as_deref()
-                        && !path_matches_filter(&file.path, filter_str)
-                    {
+                    if !in_scope(&file.path) {
                         return None;
                     }
                     Some(symbol.name.as_str())
                 });
                 let suggestions = suggest_names(candidates, trimmed);
-                let base = match file_filter {
+                let base = match file_filter.or(path_scope) {
                     Some(file) => {
                         format!("Symbol '{trimmed}' not found in call graph for '{file}'")
                     }
@@ -557,7 +562,7 @@ impl CallGraph {
                     .map(|(_, path, line)| format!("{path}:{line}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                if filter.is_some() {
+                if filter.is_some() || path_scope.is_some() {
                     Err(format!(
                         "Symbol '{trimmed}' is still ambiguous ({locations})"
                     ))
@@ -630,16 +635,17 @@ pub(crate) fn suggest_names<'a>(
 #[must_use]
 pub(crate) fn is_public_symbol(meta: &SymbolMeta) -> bool {
     let sig = meta.signature.trim_start();
+    let has = |needle: &str| identifiers(sig, meta.language == "rust").any(|token| token == needle);
     match meta.language.as_str() {
-        "rust" => contains_identifier(sig, "pub"),
+        "rust" => has("pub"),
         "python" => !meta.name.starts_with('_'),
         "go" => meta
             .name
             .chars()
             .next()
             .is_some_and(|ch| ch.is_ascii_uppercase()),
-        "java" | "kotlin" | "csharp" | "swift" => contains_identifier(sig, "public"),
-        "typescript" | "tsx" | "javascript" => contains_identifier(sig, "export"),
+        "java" | "kotlin" | "csharp" | "swift" => has("public"),
+        "typescript" | "tsx" | "javascript" => has("export"),
         _ => false,
     }
 }
@@ -653,15 +659,19 @@ pub(crate) fn is_type_declaration(kind: &str) -> bool {
     )
 }
 
-/// True when `text` contains `needle` as a whole identifier token.
-#[must_use]
-pub(crate) fn contains_identifier(text: &str, needle: &str) -> bool {
-    identifiers(text).any(|token| token == needle)
-}
-
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-        .filter(|token| !token.is_empty())
+/// Keep Rust raw names whole so `r#pub` cannot act as a visibility modifier.
+pub(super) fn identifiers(mut text: &str, rust: bool) -> impl Iterator<Item = &str> {
+    let separator = |ch: char| !(ch.is_alphanumeric() || ch == '_');
+    std::iter::from_fn(move || {
+        let start = text.trim_start_matches(separator);
+        if start.is_empty() {
+            return None;
+        }
+        let body = identifier_key(start, rust);
+        let tail = body.trim_start_matches(|ch| !separator(ch));
+        text = tail;
+        Some(&start[..start.len() - tail.len()])
+    })
 }
 
 fn edge_slice<'a>(
@@ -747,7 +757,7 @@ fn import_identifier_tokens(signature: &str) -> Vec<String> {
 }
 
 pub(crate) fn normalize_path_filter(input: &str) -> String {
-    to_posix_path(std::path::Path::new(input.trim()))
+    to_posix_path(std::path::Path::new(input))
         .trim_start_matches("./")
         .to_owned()
 }

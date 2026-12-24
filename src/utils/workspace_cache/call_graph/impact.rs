@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+use super::extract::is_language_keyword;
 use super::hk::{
     self, DEFAULT_DIFFUSION_TIME, DEFAULT_EPSILON, DiffusionConfig, DiffusionDirection,
 };
-use super::schema::{CallGraph, identifiers, is_public_symbol, is_type_declaration};
+use super::schema::{
+    CallGraph, identifier_key, identifiers, is_public_symbol, is_type_declaration,
+};
 
 /// Default maximum BFS hop depth for impact traversal.
 pub(crate) const DEFAULT_IMPACT_DEPTH: usize = 4;
@@ -15,6 +18,7 @@ pub(crate) const DEFAULT_IMPACT_DEPTH: usize = 4;
 #[derive(Debug, Clone)]
 pub(crate) struct ImpactOptions {
     pub(crate) file: Option<String>,
+    pub(crate) path_scope: Option<String>,
     pub(crate) depth: usize,
     pub(crate) time: f64,
     pub(crate) epsilon: f64,
@@ -24,6 +28,7 @@ impl Default for ImpactOptions {
     fn default() -> Self {
         Self {
             file: None,
+            path_scope: None,
             depth: DEFAULT_IMPACT_DEPTH,
             time: DEFAULT_DIFFUSION_TIME,
             epsilon: DEFAULT_EPSILON,
@@ -134,7 +139,11 @@ pub(crate) fn analyze_impact_named(
     if options.depth == 0 {
         return Err("impact depth must be at least 1".to_owned());
     }
-    let target_id = graph.resolve_symbol(symbol, options.file.as_deref())?;
+    let target_id = graph.resolve_symbol(
+        symbol,
+        options.file.as_deref(),
+        options.path_scope.as_deref(),
+    )?;
     let mut scope = ContractScope::default();
     let mut report = analyze_impact_id(graph, target_id, options, &mut scope)?;
     report.contracts = scope.collect(graph, true, &|| Ok(()))?;
@@ -223,10 +232,11 @@ pub(super) fn analyze_impact_id<'a>(
         .collect();
 
     let symbol = &graph.symbols[usize::try_from(target_id).map_err(|e| e.to_string())?];
-    scope.names.insert(&symbol.name);
-    scope
-        .signature_tokens
-        .extend(identifiers(&symbol.signature));
+    let rust = target_meta.language == "rust";
+    scope.names.insert(&symbol.name, rust);
+    for token in contract_identifiers(&symbol.signature, rust) {
+        scope.signature_tokens.insert(token, rust);
+    }
     scope.blast_ids.insert(target_id);
     scope.blast_ids.extend(incoming_distances.keys().copied());
     scope.blast_ids.extend(outgoing_distances.keys().copied());
@@ -412,12 +422,41 @@ fn round_score(score: f64) -> f64 {
     (score * 1_000_000.0).round() / 1_000_000.0
 }
 
+fn contract_identifiers(text: &str, rust: bool) -> impl Iterator<Item = &str> {
+    identifiers(text, rust).filter(move |word| !rust || !is_language_keyword(word, "rust"))
+}
+
+/// Cross-language matches require the original spelling. Aliases only apply
+/// when both the declaration and the reference come from Rust.
+#[derive(Default)]
+struct ContractNames<'a> {
+    exact: HashSet<&'a str>,
+    rust_keys: HashSet<&'a str>,
+}
+
+impl<'a> ContractNames<'a> {
+    fn insert(&mut self, name: &'a str, rust: bool) {
+        self.exact.insert(name);
+        if rust {
+            self.rust_keys.insert(identifier_key(name, rust));
+        }
+    }
+
+    fn contains(&self, name: &str, rust: bool) -> bool {
+        self.exact.contains(name) || (rust && self.rust_keys.contains(identifier_key(name, rust)))
+    }
+
+    fn referenced_by(&self, signature: &str, rust: bool) -> bool {
+        contract_identifiers(signature, rust).any(|word| self.contains(word, rust))
+    }
+}
+
 /// Union the targets before scanning public signatures. A multi-symbol diff
 /// needs the same contract only once, regardless of how many targets touch it.
 #[derive(Default)]
 pub(super) struct ContractScope<'a> {
-    names: HashSet<&'a str>,
-    signature_tokens: HashSet<&'a str>,
+    names: ContractNames<'a>,
+    signature_tokens: ContractNames<'a>,
     blast_ids: HashSet<u32>,
 }
 
@@ -444,8 +483,9 @@ impl ContractScope<'_> {
                 continue;
             }
             let in_blast = self.blast_ids.contains(&meta.id);
-            let refs_target = identifiers(&meta.signature).any(|word| self.names.contains(word));
-            let target_refs_type = type_decl && self.signature_tokens.contains(meta.name.as_str());
+            let rust = meta.language == "rust";
+            let refs_target = self.names.referenced_by(&meta.signature, rust);
+            let target_refs_type = type_decl && self.signature_tokens.contains(&meta.name, rust);
             if !in_blast && !refs_target && !target_refs_type {
                 continue;
             }
@@ -474,15 +514,18 @@ impl ContractScope<'_> {
         if include_imports {
             for import in &graph.imports {
                 check_budget()?;
-                if !identifiers(&import.signature).any(|word| self.names.contains(word)) {
-                    continue;
-                }
                 let Some(file) = graph
                     .files
                     .get(usize::try_from(import.file_id).unwrap_or(usize::MAX))
                 else {
                     continue;
                 };
+                if !self
+                    .names
+                    .referenced_by(&import.signature, file.language == "rust")
+                {
+                    continue;
+                }
                 let contract = ImpactContract {
                     kind: ContractKind::Import,
                     name: None,

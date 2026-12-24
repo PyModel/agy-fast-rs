@@ -6,7 +6,7 @@ mod rust_attributes;
 
 use std::collections::HashSet;
 
-use self::keywords::is_language_keyword;
+pub(super) use self::keywords::is_language_keyword;
 
 use crate::outliners::extract_symbols_from_lines;
 

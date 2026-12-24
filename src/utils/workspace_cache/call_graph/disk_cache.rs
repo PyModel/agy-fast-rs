@@ -299,7 +299,7 @@ mod tests {
             .ok_or("expected valid roundtrip load")?;
         assert_eq!(loaded_graph, built.graph);
         assert_eq!(loaded_files.len(), built.files.len());
-        let test_id = loaded_graph.resolve_symbol("checks_leaf", None)?;
+        let test_id = loaded_graph.resolve_symbol("checks_leaf", None, None)?;
         assert!(loaded_graph.is_test_symbol(test_id));
         let restored = loaded_files.values().next().ok_or("missing source file")?;
         assert!(
