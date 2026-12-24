@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -272,5 +273,251 @@ fn cli_search_supports_bm25_flag() -> TestResult {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}\nstdout: {stdout}");
     assert!(stdout.contains("verify_oauth_handshake"), "{stdout}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_honors_max_results_up_to_200_and_reports_omitted_hits() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut src = String::new();
+    for idx in 1..=60 {
+        let _ = write!(
+            src,
+            "pub fn zeta_shard_{idx}() -> usize {{\n    {idx}\n}}\n\n"
+        );
+    }
+    fs::write(tmp.path().join("shards.rs"), src)?;
+
+    let (default_text, err1) = search_bm25(
+        tmp.path(),
+        json!({ "type": "bm25", "pattern": "zeta shard" }),
+    )
+    .await?;
+    assert!(!err1, "{default_text}");
+    assert!(
+        default_text.contains("(+50 more ranked hit(s))"),
+        "default maxResults=10 must report 50 omitted hits:\n{default_text}"
+    );
+
+    let (wide_text, err2) = search_bm25(
+        tmp.path(),
+        json!({
+            "type": "bm25",
+            "pattern": "zeta shard",
+            "maxResults": 60,
+            "maxChars": 32_768,
+            "outputMode": "content"
+        }),
+    )
+    .await?;
+    assert!(!err2, "{wide_text}");
+    assert!(
+        wide_text.contains("55. ") && !wide_text.contains("(+10 more"),
+        "maxResults=60 must not silently clamp to 50:\n{wide_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_applies_result_limit_after_aggregation_and_dedup() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir_all(tmp.path().join("src"))?;
+    fs::create_dir_all(tmp.path().join("tests"))?;
+    fs::write(
+        tmp.path().join("src/alpha.rs"),
+        concat!(
+            "pub fn omega_alpha_one() -> i32 { 1 }\n",
+            "pub fn omega_alpha_two() -> i32 { 2 }\n",
+            "pub fn omega_alpha_three() -> i32 { 3 }\n",
+        ),
+    )?;
+    fs::write(
+        tmp.path().join("src/beta.rs"),
+        "pub fn omega_beta_only() -> i32 { 4 }\n",
+    )?;
+
+    let (files_text, err1) = search_bm25(
+        tmp.path(),
+        json!({
+            "type": "bm25",
+            "pattern": "omega",
+            "outputMode": "files_with_matches",
+            "maxResults": 2
+        }),
+    )
+    .await?;
+    assert!(!err1, "{files_text}");
+    assert!(files_text.contains("src/alpha.rs"), "{files_text}");
+    assert!(
+        files_text.contains("src/beta.rs"),
+        "files_with_matches must aggregate files before maxResults:\n{files_text}"
+    );
+
+    let (count_text, err2) = search_bm25(
+        tmp.path(),
+        json!({
+            "type": "bm25",
+            "pattern": "omega",
+            "outputMode": "count",
+            "maxResults": 1
+        }),
+    )
+    .await?;
+    assert!(!err2, "{count_text}");
+    assert!(
+        count_text.contains("src/alpha.rs: 3"),
+        "count mode must preserve full per-file chunk count before maxResults:\n{count_text}"
+    );
+    assert!(
+        count_text.contains("(+1 more matching file(s))"),
+        "count mode must report omitted matching files:\n{count_text}"
+    );
+
+    // 4 higher-scoring test duplicates must not crowd out the production copy under maxResults=1.
+    for i in 1..=4 {
+        fs::write(
+            tmp.path()
+                .join(format!("tests/aurora_ledger_copy_{i}_test.rs")),
+            "pub fn aurora_ledger_reconcile(x: u64) -> u64 {\n    let fee = x / 5;\n    x + fee\n}\n",
+        )?;
+    }
+    fs::write(
+        tmp.path().join("src/core.rs"),
+        "pub fn aurora_ledger_reconcile(x: u64) -> u64 {\n    let fee = x / 5;\n    x + fee\n}\n",
+    )?;
+    let (dedup_text, err3) = search_bm25(
+        tmp.path(),
+        json!({
+            "type": "bm25",
+            "pattern": "aurora ledger reconcile",
+            "dedup": true,
+            "maxResults": 1
+        }),
+    )
+    .await?;
+    assert!(!err3, "{dedup_text}");
+    assert!(
+        dedup_text.contains("src/core.rs"),
+        "production copy must survive even with >3 higher-scoring test duplicates:\n{dedup_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_dedup_uses_full_chunk_body_and_enclosing_notes_body_truncation() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let shared_prefix = concat!(
+        "pub fn pipeline_stage() -> usize {\n",
+        "    let step_one = 1;\n",
+        "    let step_two = 2;\n",
+        "    let step_three = 3;\n",
+        "    let step_four = 4;\n",
+        "    let step_five = 5;\n",
+        "    let step_six = 6;\n",
+        "    let step_seven = 7;\n",
+    );
+    let body_a = format!(
+        "{shared_prefix}    let pulsar_alpha = step_one + step_two;\n    let quasar_alpha = step_three * 9;\n    let comet_alpha = step_four + 11;\n    let meteor_alpha = step_five + 13;\n    let nebula_alpha = step_six + 17;\n    pulsar_alpha + quasar_alpha + comet_alpha + meteor_alpha + nebula_alpha + step_seven\n}}\n"
+    );
+    let body_b = format!(
+        "{shared_prefix}    let pulsar_beta = step_one + step_two;\n    let fjord_beta = step_three * 19;\n    let glacier_beta = step_four + 23;\n    let tundra_beta = step_five + 29;\n    let canyon_beta = step_six + 31;\n    pulsar_beta + fjord_beta + glacier_beta + tundra_beta + canyon_beta + step_seven\n}}\n"
+    );
+    fs::write(tmp.path().join("first.rs"), body_a)?;
+    fs::write(tmp.path().join("second.rs"), body_b)?;
+
+    let (dedup_text, err1) = search_bm25(
+        tmp.path(),
+        json!({
+            "type": "bm25",
+            "pattern": "pulsar pipeline stage",
+            "dedup": true,
+            "enclosing": true
+        }),
+    )
+    .await?;
+    assert!(!err1, "{dedup_text}");
+    assert!(dedup_text.contains("first.rs"), "{dedup_text}");
+    assert!(
+        dedup_text.contains("second.rs"),
+        "chunks with distinct bodies after line 8 must not collapse as duplicates:\n{dedup_text}"
+    );
+    assert!(
+        dedup_text.contains("body truncated"),
+        "enclosing output for >8-line chunks must note body truncation:\n{dedup_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_honors_out_of_tree_glob_and_explicit_ignored_dir_override() -> TestResult {
+    let parent = tempfile::tempdir()?;
+    let main_dir = parent.path().join("main");
+    let sibling_dir = parent.path().join("sibling");
+    fs::create_dir_all(main_dir.join("dist"))?;
+    fs::create_dir_all(sibling_dir.join("src"))?;
+    fs::write(
+        sibling_dir.join("src/example.rs"),
+        "pub fn sibling_telescope_signal() {}\n",
+    )?;
+    fs::write(
+        main_dir.join("dist/generated_bundle.rs"),
+        "pub fn dist_override_beacon() {}\n",
+    )?;
+
+    let (sibling_text, err1) = search_bm25(
+        &main_dir,
+        json!({
+            "type": "bm25",
+            "pattern": "sibling telescope signal",
+            "path": "../sibling",
+            "glob": "src/*.rs"
+        }),
+    )
+    .await?;
+    assert!(!err1, "{sibling_text}");
+    assert!(
+        sibling_text.contains("example.rs"),
+        "out-of-tree path + glob must match:\n{sibling_text}"
+    );
+
+    let (dist_text, err2) = search_bm25(
+        &main_dir,
+        json!({
+            "type": "bm25",
+            "pattern": "dist override beacon",
+            "glob": "dist/*.rs"
+        }),
+    )
+    .await?;
+    assert!(!err2, "{dist_text}");
+    assert!(
+        dist_text.contains("dist/generated_bundle.rs"),
+        "explicit glob targeting dist/ must override default ignore:\n{dist_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bm25_reports_skipped_oversized_candidates() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("small.rs"),
+        "pub fn tiny_compass_needle() {}\n",
+    )?;
+    // Exceed MAX_INDEXABLE_FILE_BYTES (2 MiB).
+    let huge = "a".repeat(2 * 1024 * 1024 + 64);
+    fs::write(tmp.path().join("huge.rs"), huge)?;
+
+    let (text, is_err) = search_bm25(
+        tmp.path(),
+        json!({ "type": "bm25", "pattern": "tiny compass needle" }),
+    )
+    .await?;
+    assert!(!is_err, "{text}");
+    assert!(text.contains("small.rs"), "{text}");
+    assert!(
+        text.contains("skipped 1 oversized/unreadable candidate file(s)"),
+        "oversized candidate skip must be reported:\n{text}"
+    );
     Ok(())
 }

@@ -736,6 +736,6 @@ use scan::{
 mod pipeline;
 mod single;
 pub(crate) mod warm;
-pub(crate) use single::run_content_search_in_process;
+pub(crate) use single::{run_content_search_in_process, walk_content_files_for_query_sync};
 mod fused;
 pub(crate) use fused::{is_fusable_directory_content_query, run_fused_content_searches_in_process};
