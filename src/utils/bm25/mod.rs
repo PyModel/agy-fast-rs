@@ -193,20 +193,16 @@ fn build_chunk(
         }
     }
 
-    // Apply exact 3.0x boost on symbol-name tokens without double-counting the
-    // single occurrence already present on the symbol declaration line.
+    // A symbol span can begin with decorators. Replace the weight already counted
+    // for each name token, leaving any additional body occurrences at 1x.
     if let Some(ref sym) = symbol_name {
-        let decl_terms: std::collections::HashSet<String> = body_slice
-            .first()
-            .map(|line| tokenize_code_terms(line).into_iter().collect())
-            .unwrap_or_default();
+        let mut name_counts = BTreeMap::new();
         for term in tokenize_code_terms(sym) {
-            let delta = if decl_terms.contains(&term) {
-                SYMBOL_NAME_BOOST - 1.0
-            } else {
-                SYMBOL_NAME_BOOST
-            };
-            *tf.entry(term).or_insert(0.0) += delta;
+            *name_counts.entry(term).or_insert(0.0) += 1.0;
+        }
+        for (term, count) in name_counts {
+            let weight = tf.entry(term).or_default();
+            *weight = (*weight - count).max(0.0) + count * SYMBOL_NAME_BOOST;
         }
     }
 
@@ -547,6 +543,30 @@ mod tests {
             .map_or(0.0, |(_, w)| *w);
         // Exact 3.0x total weight for symbol-name token occurring once on declaration line.
         assert!((settle_weight - 3.0).abs() < 1e-5, "weight={settle_weight}");
+    }
+
+    #[test]
+    fn decorated_symbol_boost_counts_each_declaration_token_once() {
+        let lines = vec![
+            "@cache".to_owned(),
+            "def foo_foo():".to_owned(),
+            "    return foo()".to_owned(),
+        ];
+        let chunks = chunk_file_for_bm25("engine.py", "engine.py", &lines);
+        let chunk = &chunks[0];
+        assert_eq!(chunk.symbol_name.as_deref(), Some("foo_foo"));
+        assert_eq!(chunk.start_line, 1);
+        assert_eq!(chunk.snippet_lines, lines);
+        // Two declaration tokens at 3x, one ordinary call at 1x.
+        assert!(
+            chunk
+                .term_weights
+                .iter()
+                .any(|(t, weight)| t == "foo" && (*weight - 7.0).abs() < f32::EPSILON),
+            "{:?}",
+            chunk.term_weights
+        );
+        assert!((chunk.doc_len - 6.0).abs() < f32::EPSILON);
     }
 
     #[test]
