@@ -472,6 +472,7 @@ pub(super) fn scan_file_bytes(
         && plan.can_raw_fmatch_fast_path
         && let Ok(raw_utf8) = std::str::from_utf8(buf)
     {
+        let is_generated_header = has_generated_header(&rel_file, raw_utf8);
         return Some(ScannedFile {
             rel_file,
             lines: BTreeMap::new(),
@@ -483,7 +484,7 @@ pub(super) fn scan_file_bytes(
             count: 1,
             file_truncated: false,
             encoding: TextFileEncoding::Utf8,
-            is_generated_header: has_generated_header(raw_utf8),
+            is_generated_header,
         });
     }
 
@@ -580,6 +581,7 @@ pub(super) fn scan_file_bytes(
     if count == 0 {
         return None;
     }
+    let is_generated_header = has_generated_header(&rel_file, content);
     Some(ScannedFile {
         rel_file,
         lines: if summary {
@@ -591,7 +593,7 @@ pub(super) fn scan_file_bytes(
         count,
         file_truncated,
         encoding: decoded.encoding,
-        is_generated_header: has_generated_header(content),
+        is_generated_header,
     })
 }
 
