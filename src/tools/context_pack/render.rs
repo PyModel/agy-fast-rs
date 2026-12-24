@@ -126,6 +126,9 @@ pub(crate) fn pack_and_render(
             collection.scan.skipped_candidates
         ));
     }
+    if collection.scan.skipped_trailing_whitespace {
+        meta_notes.push("skipped paths with trailing whitespace".to_owned());
+    }
     if collection.scan.permission_denied {
         meta_notes.push("permission denied for some files or directories".to_owned());
     }

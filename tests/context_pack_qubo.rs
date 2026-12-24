@@ -502,3 +502,39 @@ fn pack_uses_exact_file_when_names_differ_by_a_leading_space() -> TestResult {
     assert!(!res.text.contains("wrong_receipt"), "{}", res.text);
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pack_paths_round_trip_through_edits_without_home_expansion() -> TestResult {
+    for path in [r"./~\api.rs", "./\u{feff}api.rs"] {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join(path), "pub fn receipt_total() {}\n")?;
+        let args = as_map(json!({"pack": {"query": "receipt", "path": path}}))?;
+        let res = run_read_slices(&args, tmp.path());
+        assert!(res.text.contains(&format!("{path}:1-1")), "{}", res.text);
+        let rev = extract_rev_for_file(&res.text, path).ok_or("missing revision")?;
+        let edit = as_map(json!({"edits": [{
+            "path": path, "expectedRev": rev,
+            "hunks": [{"target":"receipt_total", "replacement":"invoice_total"}]
+        }]}))?;
+        let edited = run_apply_edits(&edit, tmp.path()).await;
+        assert!(!edited.is_error, "{}", edited.text);
+        assert!(fs::read_to_string(tmp.path().join(path))?.contains("invoice_total"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_discloses_paths_that_would_lose_trailing_spaces() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("note.txt "),
+        "receipt payment invoice customer credit order balance\n",
+    )?;
+    let args = as_map(json!({"pack": {"query": "receipt"}}))?;
+    let res = run_read_slices(&args, tmp.path());
+    assert!(!res.text.contains("[rev:"), "{}", res.text);
+    assert!(res.text.contains("trailing whitespace"), "{}", res.text);
+    Ok(())
+}

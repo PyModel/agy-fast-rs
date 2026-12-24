@@ -18,6 +18,7 @@ use crate::utils::fs_utils::{
     walk_files_sync,
 };
 use crate::utils::revision::content_rev;
+use crate::utils::utf16::is_js_whitespace;
 use crate::utils::workspace_cache::call_graph::hk::{
     DEFAULT_DIFFUSION_TIME, DEFAULT_EPSILON, DiffusionConfig, DiffusionDirection, diffuse,
 };
@@ -106,6 +107,7 @@ pub(crate) struct CandidateCollection {
 #[derive(Default)]
 pub(crate) struct ScanStatus {
     pub(crate) truncated: bool,
+    pub(crate) skipped_trailing_whitespace: bool,
     pub(crate) skipped_candidates: usize,
     pub(crate) permission_denied: bool,
 }
@@ -209,7 +211,7 @@ fn resolve_pack_root_and_scope(
 // Preserve the selected file when callers reuse a snippet path in apply_edits.
 fn snippet_path(base_cwd: &Path, absolute: &Path) -> String {
     let path = to_posix_path(&relative_path(base_cwd, absolute));
-    if path.starts_with(char::is_whitespace) || path.starts_with("~/") {
+    if path.starts_with(is_js_whitespace) || path.starts_with('~') {
         format!("./{path}")
     } else {
         path
@@ -312,6 +314,7 @@ pub(crate) fn collect_candidates(
     }
     let scan = ScanStatus {
         truncated: truncated || corpus.budget_exceeded,
+        skipped_trailing_whitespace: false,
         skipped_candidates: corpus.skipped_candidates,
         permission_denied: corpus.permission_denied,
     };
@@ -606,6 +609,13 @@ fn rank_candidates(
         });
     }
 
+    // Unlike leading whitespace, trailing whitespace cannot be protected by
+    // a ./ prefix when the next tool trims its path argument.
+    primary_candidates.retain(|candidate| {
+        let trailing = candidate.path.ends_with(is_js_whitespace);
+        scan.skipped_trailing_whitespace |= trailing;
+        !trailing
+    });
     sort_candidates(&mut primary_candidates);
     primary_candidates.truncate(MAX_PRIMARY_CANDIDATES);
 
