@@ -648,3 +648,128 @@ async fn staged_impact_isolates_non_utf8_blobs() -> Result<(), Box<dyn std::erro
     assert!(res.text.contains("call graph incomplete"), "{}", res.text);
     Ok(())
 }
+
+#[tokio::test]
+async fn staged_impact_scopes_missing_working_files_and_directories()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let root = workspace.as_path();
+    run_git(root, &["init", "--quiet"])?;
+    fs::create_dir_all(root.join("nested/src"))?;
+    fs::write(root.join("lib.rs"), "pub fn greet() {}\n")?;
+    fs::write(root.join("nested/src/tools.rs"), "pub fn winner() {}\n")?;
+    fs::write(
+        root.join("caller.rs"),
+        "fn caller() { greet(); winner(); }\n",
+    )?;
+    run_git(root, &["add", "--", "."])?;
+    fs::remove_file(root.join("lib.rs"))?;
+    fs::remove_file(root.join("nested/src/tools.rs"))?;
+    fs::remove_dir(root.join("nested/src"))?;
+    fs::remove_dir(root.join("nested"))?;
+    for (scope, target) in [
+        ("lib.rs", "greet (function) lib.rs:1-1"),
+        (
+            "nested/src/tools.rs",
+            "winner (function) nested/src/tools.rs:1-1",
+        ),
+        ("nested/src", "winner (function) nested/src/tools.rs:1-1"),
+    ] {
+        let query =
+            json_obj(json!({"queries":[{"type":"impact", "pattern":"@staged", "path":scope}]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(
+            res.text.contains("changed files (1, staged)") && res.text.contains(target),
+            "{}",
+            res.text
+        );
+        assert!(
+            res.text.contains("caller (function) caller.rs:1"),
+            "{}",
+            res.text
+        );
+    }
+    for path in ["not-in-index.rs", "../missing-workspace/not-in-index.rs"] {
+        let query =
+            json_obj(json!({"queries":[{"type":"impact", "pattern":"@staged", "path":path}]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(res.text.contains("Path does not exist"), "{}", res.text);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_scopes_staged_and_unstaged_deletions() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    run_git(root, &["init", "--quiet"])?;
+    fs::write(root.join("deleted.rs"), "pub fn gone() {}\n")?;
+    run_git(root, &["add", "--", "deleted.rs"])?;
+    run_git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    )?;
+    fs::remove_file(root.join("deleted.rs"))?;
+    let unchanged =
+        json_obj(json!({"queries":[{"type":"impact", "pattern":"@staged","path":"deleted.rs"}]}))?;
+    let res = run_batch_search(&unchanged, root).await;
+    assert!(
+        res.text.contains("changed files (0, staged)"),
+        "{}",
+        res.text
+    );
+    for (pattern, marker) in [("@changed", "unstaged"), ("@staged", "staged")] {
+        if pattern == "@staged" {
+            run_git(root, &["add", "--", "deleted.rs"])?;
+        }
+        let query =
+            json_obj(json!({"queries":[{"type":"impact","pattern":pattern,"path":"deleted.rs"}]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(
+            res.text
+                .contains(&format!("changed files (1, {marker}):\n  deleted.rs")),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("touched symbols (0)"), "{}", res.text);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staged_impact_preserves_git_quoted_names() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    run_git(root, &["init", "--quiet"])?;
+    for (path, symbol) in [
+        ("a\"b.rs", "quoted"),
+        ("back\\slash.rs", "literal_backslash"),
+        ("tab\tname.rs", "tabbed"),
+        ("octal\x01name.rs", "octal_escape"),
+    ] {
+        fs::write(root.join(path), format!("pub fn {symbol}() {{}}\n"))?;
+        run_git(root, &["add", "--", path])?;
+        let query =
+            json_obj(json!({"queries":[{"type":"impact","pattern":"@staged","path":path}]}))?;
+        let res = run_batch_search(&query, root).await;
+        assert!(
+            res.text
+                .contains(&format!("{symbol} (function) {path}:1-1")),
+            "{}",
+            res.text
+        );
+    }
+    Ok(())
+}

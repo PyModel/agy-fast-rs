@@ -28,6 +28,31 @@ const DEFAULT_IMPACT_MAX_RESULTS: usize = 20;
 const MAX_IMPACT_RESULTS: usize = 100;
 const MAX_IMPACT_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    Staged,
+    Unstaged,
+}
+
+fn diff_mode(pattern: &str) -> Option<DiffMode> {
+    let pattern = js_trim(pattern);
+    if pattern.eq_ignore_ascii_case("@staged") {
+        Some(DiffMode::Staged)
+    } else if pattern.eq_ignore_ascii_case("@changed") {
+        Some(DiffMode::Unstaged)
+    } else {
+        None
+    }
+}
+
+pub(in crate::tools::batch_search) fn is_workspace_diff(
+    pattern: &str,
+    search_root: &Path,
+    base_cwd: &Path,
+) -> bool {
+    diff_mode(pattern).is_some() && is_inside_dir(base_cwd, search_root)
+}
+
 /// Execute a `batch_search` query with `type: "impact"`.
 pub(crate) async fn run_impact_query(
     header: String,
@@ -55,16 +80,27 @@ pub(crate) async fn run_impact_query(
     );
     let timeout_ms = budget.effective_walk_timeout_ms().max(2_000);
 
-    let is_changed = raw_pattern.eq_ignore_ascii_case("@changed");
-    let is_staged = raw_pattern.eq_ignore_ascii_case("@staged");
+    let mode = diff_mode(raw_pattern);
+    let is_staged = mode == Some(DiffMode::Staged);
     let before = if is_staged {
         Some(staged::manifest(&graph_root, budget).await?)
     } else {
         None
     };
-    let pre_fetched_diff = if is_changed || is_staged {
+    let pre_fetched_diff = if mode.is_some() {
         let diff =
             fetch_hardened_git_diff(&graph_root, is_staged, path_scope.as_deref(), budget).await?;
+        if diff.0.is_empty()
+            && let Some(scope) = path_scope.as_deref()
+            && !before
+                .as_deref()
+                .is_some_and(|files| staged::contains_path(files, scope))
+            && !tokio::fs::try_exists(search_root)
+                .await
+                .map_err(|err| err.to_string())?
+        {
+            return Err(format!("Path does not exist: {scope}"));
+        }
         Some(diff)
     } else {
         None
