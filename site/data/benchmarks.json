@@ -148,12 +148,12 @@
     },
     "rules": {
       "default": {
-        "bytes": 1462,
-        "estTokens": 366
+        "bytes": 1468,
+        "estTokens": 367
       },
       "compact": {
-        "bytes": 1030,
-        "estTokens": 258
+        "bytes": 1049,
+        "estTokens": 263
       }
     }
   },

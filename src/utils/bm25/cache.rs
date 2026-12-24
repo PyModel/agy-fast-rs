@@ -194,26 +194,18 @@ fn promote_entry_lru(cache: &mut GlobalBm25Cache, root_key: &str, file_key: &str
     }
 }
 
-/// Extract or reuse cached BM25 chunks (zero-clone `Arc` slice) for `(abs_path, rel_path)`
-/// under `root`. Returns `None` for unreadable, oversized, binary, or non-regular files.
-pub(crate) fn load_or_index_file_chunks_arc(
-    root: &Path,
-    abs_path: &Path,
-    rel_path: &str,
-) -> Option<Arc<[CachedBm25Chunk]>> {
-    match load_or_index_file_chunks_detailed(root, abs_path, rel_path) {
-        Bm25LoadOutcome::Loaded { chunks, .. } => Some(chunks),
-        Bm25LoadOutcome::BinaryOrEmpty
-        | Bm25LoadOutcome::SkippedOversized
-        | Bm25LoadOutcome::SkippedSymlink
-        | Bm25LoadOutcome::SkippedPermissionDenied
-        | Bm25LoadOutcome::SkippedUnreadable => None,
-    }
-}
-
 /// Extract or reuse cached BM25 chunks for `(abs_path, rel_path)` under `root`,
 /// preserving the distinction between binary/empty files and skipped/unreadable candidates.
 pub(crate) fn load_or_index_file_chunks_detailed(
+    root: &Path,
+    abs_path: &Path,
+    rel_path: &str,
+) -> Bm25LoadOutcome {
+    load_or_index_in(&BM25_CACHE, root, abs_path, rel_path)
+}
+
+fn load_or_index_in(
+    cache_store: &Mutex<GlobalBm25Cache>,
     root: &Path,
     abs_path: &Path,
     rel_path: &str,
@@ -240,7 +232,7 @@ pub(crate) fn load_or_index_file_chunks_detailed(
     let now = now_ms_u128();
 
     let cached_candidate = {
-        let mut cache = lock_recover(&BM25_CACHE);
+        let mut cache = lock_recover(cache_store);
         let found = cache
             .workspaces
             .get(&root_key)
@@ -279,7 +271,7 @@ pub(crate) fn load_or_index_file_chunks_detailed(
                 Err(_) => return Bm25LoadOutcome::SkippedUnreadable,
             };
         if content_sha256(&bytes) == cached_hash {
-            let mut cache = lock_recover(&BM25_CACHE);
+            let mut cache = lock_recover(cache_store);
             if let Some(entry) = cache
                 .workspaces
                 .get_mut(&root_key)
@@ -301,7 +293,7 @@ pub(crate) fn load_or_index_file_chunks_detailed(
             BuildFileOutcome::Built(rebuilt) => {
                 let out = Arc::clone(&rebuilt.chunks);
                 let out_bytes = rebuilt.approx_bytes;
-                store_file_entry(&root_key, file_key, rebuilt);
+                store_file_entry(cache_store, &root_key, file_key, rebuilt);
                 Bm25LoadOutcome::Loaded {
                     chunks: out,
                     approx_bytes: out_bytes,
@@ -324,7 +316,7 @@ pub(crate) fn load_or_index_file_chunks_detailed(
         BuildFileOutcome::Built(built) => {
             let out = Arc::clone(&built.chunks);
             let out_bytes = built.approx_bytes;
-            store_file_entry(&root_key, file_key, built);
+            store_file_entry(cache_store, &root_key, file_key, built);
             Bm25LoadOutcome::Loaded {
                 chunks: out,
                 approx_bytes: out_bytes,
@@ -341,8 +333,13 @@ enum BuildFileOutcome {
     Unreadable,
 }
 
-fn store_file_entry(root_key: &str, file_key: String, entry: CachedBm25File) {
-    let mut cache = lock_recover(&BM25_CACHE);
+fn store_file_entry(
+    cache_store: &Mutex<GlobalBm25Cache>,
+    root_key: &str,
+    file_key: String,
+    entry: CachedBm25File,
+) {
+    let mut cache = lock_recover(cache_store);
     let mut ws = cache.workspaces.shift_remove(root_key).unwrap_or_default();
     let before = ws.total_bytes;
     ws.insert(file_key, entry);
@@ -403,7 +400,8 @@ fn build_file_entry(
         };
 
     let generated_header = has_generated_header(rel_path, &decoded.content);
-    let chunks_vec = chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header);
+    let chunks_vec =
+        chunk_file_for_bm25_with_symbols(rel_path, &lines, symbols, generated_header, content_hash);
     let approx_bytes: usize = chunks_vec.iter().map(CachedBm25Chunk::approx_bytes).sum();
     BuildFileOutcome::Built(CachedBm25File {
         fingerprint: fp,
@@ -421,7 +419,8 @@ mod tests {
     #[test]
     fn bm25_cache_promotes_entries_on_hit_and_clears_racy_after_window()
     -> Result<(), Box<dyn std::error::Error>> {
-        clear_cache();
+        // Other tests may clear the process cache during timestamp validation.
+        let cache_store = Mutex::new(GlobalBm25Cache::default());
         let tmp = tempfile::tempdir()?;
         let file_a = tmp.path().join("a.rs");
         let file_b = tmp.path().join("b.rs");
@@ -429,11 +428,11 @@ mod tests {
         std::fs::write(&file_b, "pub fn beta_lru_probe() {}\n")?;
 
         assert!(matches!(
-            load_or_index_file_chunks_detailed(tmp.path(), &file_a, "a.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs"),
             Bm25LoadOutcome::Loaded { .. }
         ));
         assert!(matches!(
-            load_or_index_file_chunks_detailed(tmp.path(), &file_b, "b.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_b, "b.rs"),
             Bm25LoadOutcome::Loaded { .. }
         ));
 
@@ -444,7 +443,7 @@ mod tests {
         // Wait past the 250ms racy-mtime window so validation can clear the racy flag and promote LRU.
         std::thread::sleep(std::time::Duration::from_millis(300));
         let bytes_before = {
-            let cache = lock_recover(&BM25_CACHE);
+            let cache = lock_recover(&cache_store);
             let ws = cache
                 .workspaces
                 .get(&root_key)
@@ -455,11 +454,11 @@ mod tests {
         };
 
         assert!(matches!(
-            load_or_index_file_chunks_detailed(tmp.path(), &file_a, "a.rs"),
+            load_or_index_in(&cache_store, tmp.path(), &file_a, "a.rs"),
             Bm25LoadOutcome::Loaded { .. }
         ));
         {
-            let cache = lock_recover(&BM25_CACHE);
+            let cache = lock_recover(&cache_store);
             assert_eq!(cache.total_bytes, bytes_before);
             let ws = cache
                 .workspaces

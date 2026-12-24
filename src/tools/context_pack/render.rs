@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 
 use crate::tools::read_slices::ReadSlicesResult;
-use crate::utils::output_filter::DEFAULT_INLINE_MAX_BYTES;
 use crate::utils::read_session::ActiveReadSession;
 use crate::utils::utf16::{slice_safe_chars, slice_utf8_bytes, utf16_len};
 
@@ -104,27 +103,25 @@ fn fits_budget(text: &str, budget: usize) -> bool {
     text.len() <= budget && utf16_len(text) <= budget
 }
 
-/// Solve QUBO packing under `max_chars` (hard UTF-8 byte & UTF-16 char cap) and
+/// Solve QUBO packing under `budget` (hard UTF-8 byte & UTF-16 char cap) and
 /// record emitted full spans into `ActiveReadSession`.
 pub(crate) fn pack_and_render(
     query: &str,
     collection: &CandidateCollection,
-    max_chars: usize,
+    budget: usize,
     read_session: &mut ActiveReadSession,
 ) -> ReadSlicesResult {
-    let budget = max_chars.clamp(500, DEFAULT_INLINE_MAX_BYTES);
     let query_label = sanitize_query_label(query, MAX_DISPLAY_QUERY_BYTES);
 
     if collection.candidates.is_empty() {
-        let mut text = format!(
-            "## Context Pack: \"{query_label}\" (0 snippets, 0/{budget}B)\n(no matching code snippets)"
+        let note = if collection.truncated {
+            "; scan capped"
+        } else {
+            ""
+        };
+        let text = format!(
+            "## Context Pack: \"{query_label}\" (0 snippets, 0/{budget}B{note})\n(no matching code snippets)"
         );
-        if !fits_budget(&text, budget) {
-            let short_q = sanitize_query_label(query, 32);
-            text = format!(
-                "## Context Pack: \"{short_q}\" (0 snippets, 0/{budget}B)\n(no matching code snippets)"
-            );
-        }
         return ReadSlicesResult {
             text,
             is_error: false,

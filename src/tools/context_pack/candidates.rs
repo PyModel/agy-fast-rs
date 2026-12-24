@@ -10,11 +10,10 @@ use crate::tools::batch_search::dedup::{
     is_generated_path, is_low_entropy, is_noisy_path, tokenize_code_snippet,
 };
 use crate::utils::bm25::{
-    Bm25Hit, CachedBm25Chunk, DEFAULT_RRF_K, fuse_rrf, load_or_index_file_chunks_arc,
-    prune_missing_files, score_bm25_chunk_groups,
+    Bm25Corpus, Bm25Hit, DEFAULT_RRF_K, fuse_rrf, prune_missing_files, score_bm25_chunk_groups,
 };
 use crate::utils::fs_utils::{
-    DecodeTextBufferOptions, TextFileEncoding, WalkOptions, decode_text_buffer, is_likely_binary,
+    DecodeTextBufferOptions, TextFileEncoding, WalkOptions, decode_text_buffer,
     read_regular_file_nofollow_bounded, relative_path, resolve_path, to_posix_path,
     walk_files_sync,
 };
@@ -25,7 +24,7 @@ use crate::utils::workspace_cache::call_graph::hk::{
 use crate::utils::workspace_cache::call_graph::schema::{
     CallGraph, is_type_declaration, normalize_path_filter,
 };
-use crate::utils::workspace_cache::{call_graph, norm_cache_path};
+use crate::utils::workspace_cache::{call_graph, content_sha256, norm_cache_path};
 
 use super::scoring::{
     build_file_symbol_index, extract_identifier_tokens, extract_query_terms,
@@ -105,6 +104,7 @@ pub(crate) struct CandidateCollection {
 }
 
 struct CachedSourceFile {
+    content_hash: [u8; 32],
     lines: Vec<String>,
     rev: String,
     read_only_utf16: bool,
@@ -135,9 +135,6 @@ impl SourceLoader {
 fn read_source_file(root: &Path, rel_path: &str) -> Option<CachedSourceFile> {
     let abs_path = resolve_path(rel_path, Some(root));
     let raw = read_regular_file_nofollow_bounded(&abs_path, MAX_SOURCE_FILE_BYTES, false).ok()?;
-    if is_likely_binary(&raw) {
-        return None;
-    }
     let label = abs_path.display().to_string();
     let decoded = decode_text_buffer(
         &raw,
@@ -163,6 +160,7 @@ fn read_source_file(root: &Path, rel_path: &str) -> Option<CachedSourceFile> {
         .map(|seg| seg.strip_suffix('\r').unwrap_or(seg).to_owned())
         .collect();
     Some(CachedSourceFile {
+        content_hash: content_sha256(&raw),
         lines,
         rev,
         read_only_utf16,
@@ -240,22 +238,18 @@ pub(crate) fn collect_candidates(
     let is_single_file = std::fs::metadata(&search_root).is_ok_and(|meta| meta.is_file());
     let (graph_root, scope_rel) =
         resolve_pack_root_and_scope(base_cwd, &search_root, is_single_file);
-    let query_terms = extract_query_terms(query);
 
     let loaded_graph = call_graph::get_or_build(&graph_root, GRAPH_BUILD_TIMEOUT_MS)?;
     let graph = loaded_graph.graph;
     let mut truncated = loaded_graph.truncated;
 
     // Channel A: BM25 lexical scoring over walked workspace files (respecting .gitignore).
-    let mut chunk_groups: Vec<Arc<[CachedBm25Chunk]>> = Vec::new();
+    let mut corpus = Bm25Corpus::default();
     let mut live_abs_keys: HashSet<String> = HashSet::new();
     if is_single_file {
         let rel = normalize_path_filter(&to_posix_path(&relative_path(&graph_root, &search_root)));
-        if !should_skip_noise_file(&rel)
-            && let Some(file_chunks) =
-                load_or_index_file_chunks_arc(&graph_root, &search_root, &rel)
-        {
-            chunk_groups.push(file_chunks);
+        if !should_skip_noise_file(&rel) {
+            corpus.ingest_file(&graph_root, &search_root, &rel);
         }
     } else {
         let walked = walk_files_sync(
@@ -289,24 +283,45 @@ pub(crate) fn collect_candidates(
             if should_skip_noise_file(&rel_display) {
                 continue;
             }
-            if let Some(file_chunks) =
-                load_or_index_file_chunks_arc(&graph_root, &abs, &rel_display)
-            {
-                chunk_groups.push(file_chunks);
+            if !corpus.ingest_file(&graph_root, &abs, &rel_display) {
+                break;
             }
         }
-        if track_live {
+        if track_live && !corpus.budget_exceeded {
             prune_missing_files(&graph_root, &live_abs_keys);
         }
     }
-    let bm25_hits = score_bm25_chunk_groups(&chunk_groups, query, MAX_LEXICAL_CANDIDATES);
+    truncated |= corpus.budget_exceeded;
+    let bm25_hits = score_bm25_chunk_groups(&corpus.chunk_groups, query, MAX_LEXICAL_CANDIDATES);
+    drop(corpus);
 
+    Ok(rank_candidates(
+        query,
+        base_cwd,
+        &graph_root,
+        scope_rel.as_deref(),
+        graph,
+        &bm25_hits,
+        truncated,
+    ))
+}
+
+fn rank_candidates(
+    query: &str,
+    base_cwd: &Path,
+    graph_root: &Path,
+    scope_rel: Option<&str>,
+    graph: Arc<CallGraph>,
+    bm25_hits: &[Bm25Hit],
+    mut truncated: bool,
+) -> CandidateCollection {
+    let query_terms = extract_query_terms(query);
     // Channel B: Direct symbol matching over CSR CallGraph symbols.
     let by_file = build_file_symbol_index(&graph);
     let mut bm25_sym_ids: Vec<u32> = Vec::new();
     let mut seen_bm25_syms: HashSet<u32> = HashSet::new();
     let mut standalone_bm25_hits: Vec<Bm25Hit> = Vec::new();
-    for hit in &bm25_hits {
+    for hit in bm25_hits {
         if let Some(sym_id) = match_hit_to_graph_symbol(hit, &graph, &by_file) {
             if seen_bm25_syms.insert(sym_id) {
                 bm25_sym_ids.push(sym_id);
@@ -324,7 +339,7 @@ pub(crate) fn collect_candidates(
         else {
             continue;
         };
-        if !path_matches_scope(&file.path, scope_rel.as_deref()) {
+        if !path_matches_scope(&file.path, scope_rel) {
             continue;
         }
         let score = score_symbol_direct(sym, &file.path, &query_terms);
@@ -387,7 +402,7 @@ pub(crate) fn collect_candidates(
                 let Some(meta) = graph.symbol_meta(neighbor_id) else {
                     continue;
                 };
-                if !path_matches_scope(&meta.path, scope_rel.as_deref()) {
+                if !path_matches_scope(&meta.path, scope_rel) {
                     continue;
                 }
                 diffusion_by_sym
@@ -414,7 +429,7 @@ pub(crate) fn collect_candidates(
     }
 
     // Materialize primary candidates first so signature fallbacks never evict distinct symbols.
-    let mut source_cache = SourceLoader::new(&graph_root);
+    let mut source_cache = SourceLoader::new(graph_root);
     let mut primary_candidates: Vec<PackCandidate> = Vec::new();
     let mut dropped_boilerplate = 0usize;
     let mut all_sym_ids: Vec<u32> = fused_syms.iter().map(|&(id, _)| id).collect();
@@ -436,12 +451,20 @@ pub(crate) fn collect_candidates(
             .unwrap_or(start_line)
             .max(start_line);
         let span_len = end_line.saturating_sub(start_line).saturating_add(1);
-        let loaded = source_cache.load(&meta.path);
+        // The graph and lexical index can each predate this source read.
+        let Some(loaded) = source_cache.load(&meta.path).filter(|file| {
+            usize::try_from(meta.file_id)
+                .ok()
+                .and_then(|idx| graph.files.get(idx))
+                .is_some_and(|indexed| indexed.hash == hex::encode(file.content_hash))
+        }) else {
+            truncated = true;
+            continue;
+        };
         let (lines, rev, read_only_utf16) = extract_lines_and_rev(
             loaded,
             start_line,
             end_line,
-            &meta.signature,
             span_len <= MAX_FULL_SNIPPET_LINES,
         );
         let body_text = if lines.is_empty() {
@@ -458,7 +481,7 @@ pub(crate) fn collect_candidates(
         let generated = is_generated_path(&meta.path);
         let tokens = tokenize_code_snippet(&body_text);
         let type_ref_tokens = extract_identifier_tokens(&body_text);
-        let abs_path = resolve_path(&meta.path, Some(&graph_root));
+        let abs_path = resolve_path(&meta.path, Some(graph_root));
 
         let primary_mode = if lexical > 0.0 {
             if span_len <= MAX_FULL_SNIPPET_LINES && !lines.is_empty() {
@@ -477,7 +500,7 @@ pub(crate) fn collect_candidates(
 
         primary_candidates.push(PackCandidate {
             symbol_id: Some(sym_id),
-            path: meta.path,
+            path: to_posix_path(&relative_path(base_cwd, &abs_path)),
             abs_path,
             name: meta.name,
             kind: meta.kind,
@@ -507,12 +530,17 @@ pub(crate) fn collect_candidates(
         let start_line = hit.start_line.max(1);
         let end_line = hit.end_line.max(start_line);
         let span_len = end_line.saturating_sub(start_line).saturating_add(1);
-        let loaded = source_cache.load(&hit.rel_path);
+        let Some(loaded) = source_cache
+            .load(&hit.rel_path)
+            .filter(|file| file.content_hash == hit.content_hash)
+        else {
+            truncated = true;
+            continue;
+        };
         let (lines, rev, read_only_utf16) = extract_lines_and_rev(
             loaded,
             start_line,
             end_line,
-            &hit.preview,
             span_len <= MAX_FULL_SNIPPET_LINES,
         );
         let body_text = if lines.is_empty() {
@@ -525,7 +553,7 @@ pub(crate) fn collect_candidates(
             dropped_boilerplate += 1;
             continue;
         }
-        let abs_path = resolve_path(&hit.rel_path, Some(&graph_root));
+        let abs_path = resolve_path(&hit.rel_path, Some(graph_root));
         let mode = if span_len <= MAX_FULL_SNIPPET_LINES && !lines.is_empty() {
             SnippetMode::Full
         } else {
@@ -533,7 +561,7 @@ pub(crate) fn collect_candidates(
         };
         primary_candidates.push(PackCandidate {
             symbol_id: None,
-            path: hit.rel_path.clone(),
+            path: to_posix_path(&relative_path(base_cwd, &abs_path)),
             abs_path,
             name: hit
                 .symbol_name
@@ -580,13 +608,13 @@ pub(crate) fn collect_candidates(
     sort_candidates(&mut candidates);
     candidates.truncate(MAX_CANDIDATES);
 
-    Ok(CandidateCollection {
+    CandidateCollection {
         candidates,
         graph,
         dropped_boilerplate,
         diffusion_visited,
         truncated,
-    })
+    }
 }
 
 fn sort_candidates(candidates: &mut [PackCandidate]) {
@@ -604,15 +632,11 @@ fn sort_candidates(candidates: &mut [PackCandidate]) {
 }
 
 fn extract_lines_and_rev(
-    loaded: Option<&CachedSourceFile>,
+    file: &CachedSourceFile,
     start_line: usize,
     end_line: usize,
-    fallback_sig: &str,
     want_lines: bool,
 ) -> (Vec<String>, String, bool) {
-    let Some(file) = loaded else {
-        return (vec![fallback_sig.to_owned()], String::new(), false);
-    };
     let lines = if want_lines {
         let start_idx = start_line.saturating_sub(1);
         let end_idx = end_line.min(file.lines.len());
@@ -627,4 +651,32 @@ fn extract_lines_and_rev(
         Vec::new()
     };
     (lines, file.rev.clone(), file.read_only_utf16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_sources_do_not_inherit_old_graph_or_lexical_labels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let rust = root.join("billing.rs");
+        let plain = root.join("notes.txt");
+        std::fs::write(&rust, "pub fn billing_total() -> usize { 42 }\n")?;
+        std::fs::write(&plain, "billing total is calculated from the item price")?;
+        let graph = call_graph::get_or_build(root, GRAPH_BUILD_TIMEOUT_MS)?.graph;
+        assert!(graph.symbols.iter().any(|s| s.name == "billing_total"));
+        let mut corpus = Bm25Corpus::default();
+        assert!(corpus.ingest_file(root, &plain, "notes.txt"));
+        let hits = score_bm25_chunk_groups(&corpus.chunk_groups, "billing total", 1);
+        assert_eq!(hits.len(), 1);
+        std::fs::write(&rust, "pub fn other_function() -> usize { 17 }\n")?;
+        std::fs::write(&plain, "unrelated notes about another project")?;
+        let result = rank_candidates("billing total", root, root, None, graph, &hits, false);
+        assert!(result.candidates.is_empty(), "{:?}", result.candidates);
+        assert!(result.truncated);
+        Ok(())
+    }
 }

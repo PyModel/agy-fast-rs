@@ -503,6 +503,9 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     }
     // Swarm workers and some CLI sessions have no MCP tools. Without a ready command they ask for
     // `--help`.
+    for text in [&default_rules, &compact_rules] {
+        assert!(text.contains(r#"`agy-fast-mcp --cli pack "q"`"#), "{text}");
+    }
     for text in [&default_rules, &compact_rules, &swarm_block] {
         assert!(text.contains("agy-fast-mcp --cli"), "{text}");
         assert!(text.contains("search "), "{text}");

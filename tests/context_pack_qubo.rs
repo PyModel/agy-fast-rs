@@ -89,7 +89,11 @@ fn context_pack_enforces_hard_budget_and_includes_graph_neighbors() -> TestResul
     assert!(res.text.contains("compute_invoice_total"), "{}", res.text);
     assert!(res.text.contains("[rev:"), "{}", res.text);
     assert!(
-        res.text.contains("handle_checkout") || res.text.contains("InvoiceConfig"),
+        res.text.lines().any(|line| {
+            line.starts_with("--- ")
+                && line.ends_with(" ---")
+                && (line.contains("] handle_checkout [") || line.contains("] InvoiceConfig ["))
+        }),
         "expected call-graph/type neighbor in packed context:\n{}",
         res.text
     );
@@ -389,6 +393,19 @@ fn context_pack_rejects_invalid_inputs_and_supports_cli_pack() -> TestResult {
             .env_remove("AGY_FAST_CACHE_DIR");
         Ok(cmd.output_busy_retry()?)
     };
+
+    let request = r#"{"pack":{"query":"compute invoice total","maxChars":1500}}"#;
+    for command in ["pack", "slice"] {
+        let nested = run_cli(&["--cli", command, "--json", request])?;
+        assert!(nested.status.success(), "{nested:?}");
+        let wide = String::from_utf8(nested.stdout)?;
+        assert!(wide.contains("/1500B") && wide.len() > 501, "{wide}");
+
+        let capped = run_cli(&["--cli", command, "--json", request, "--max-chars", "500"])?;
+        assert!(capped.status.success(), "{capped:?}");
+        let narrow = String::from_utf8(capped.stdout)?;
+        assert!(narrow.contains("/500B") && narrow.len() <= 501, "{narrow}");
+    }
 
     let out1 = run_cli(&[
         "--cli",

@@ -48,7 +48,7 @@ pub fn render_compact_plugin_rules() -> String {
         "- 2+ hunks: `apply_edits {edits: [{path, hunks: [{target, replacement}]} | {path, create}]}`. If `edits` arrives as `[]` or `null`, use `edit_file`.",
         "- 2+ checks: `run_checks {commands: [{command}]}`",
         "",
-        "Tools missing: `agy-fast-mcp --cli search --text foo --git \"status --short\"`, `pack \"q\"`, `outline a b`, `check \"c1\" \"c2\"`. Never write in Plan Mode.",
+        "Tools missing: `agy-fast-mcp --cli search --text foo --git \"status --short\"`, `agy-fast-mcp --cli pack \"q\"`, `outline a b`, `check \"c1\" \"c2\"`. Never write in Plan Mode.",
         "",
     ]
     .join("\n")

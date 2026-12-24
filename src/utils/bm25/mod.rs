@@ -18,10 +18,8 @@ use crate::outliners::SymbolEntry;
 use crate::tools::batch_search::dedup::{is_low_entropy, is_noisy_path, tokenize_code_snippet};
 pub use crate::utils::code_tokens::tokenize_code_terms;
 
-pub(crate) use cache::{
-    Bm25LoadOutcome, clear_cache, invalidate_paths, load_or_index_file_chunks_arc,
-    load_or_index_file_chunks_detailed, prune_missing_files,
-};
+use cache::{Bm25LoadOutcome, load_or_index_file_chunks_detailed};
+pub(crate) use cache::{clear_cache, invalidate_paths, prune_missing_files};
 
 /// Robertson/Zaragoza BM25 term-frequency saturation parameter.
 pub const BM25_K1: f64 = 1.2;
@@ -84,9 +82,56 @@ pub fn fuse_rrf<K: Eq + Hash + Clone + Ord>(
     ranked
 }
 
+const MAX_BM25_QUERY_CORPUS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-query retention is bounded independently of workspace cache eviction.
+#[derive(Default)]
+pub(crate) struct Bm25Corpus {
+    pub(crate) chunk_groups: Vec<Arc<[CachedBm25Chunk]>>,
+    live_corpus_bytes: usize,
+    pub(crate) budget_exceeded: bool,
+    pub(crate) permission_denied: bool,
+    pub(crate) skipped_candidates: usize,
+}
+
+impl Bm25Corpus {
+    fn admit(&mut self, chunks: Arc<[CachedBm25Chunk]>, approx_bytes: usize) -> bool {
+        let total = self.live_corpus_bytes.saturating_add(approx_bytes);
+        if total > MAX_BM25_QUERY_CORPUS_BYTES {
+            self.budget_exceeded = true;
+            return false;
+        }
+        self.live_corpus_bytes = total;
+        self.chunk_groups.push(chunks);
+        true
+    }
+
+    pub(crate) fn ingest_file(&mut self, root: &Path, abs: &Path, rel: &str) -> bool {
+        match load_or_index_file_chunks_detailed(root, abs, rel) {
+            Bm25LoadOutcome::Loaded {
+                chunks,
+                approx_bytes,
+            } => {
+                return self.admit(chunks, approx_bytes);
+            }
+            Bm25LoadOutcome::BinaryOrEmpty => {}
+            Bm25LoadOutcome::SkippedPermissionDenied => {
+                self.permission_denied = true;
+            }
+            Bm25LoadOutcome::SkippedOversized
+            | Bm25LoadOutcome::SkippedSymlink
+            | Bm25LoadOutcome::SkippedUnreadable => {
+                self.skipped_candidates = self.skipped_candidates.saturating_add(1);
+            }
+        }
+        true
+    }
+}
+
 /// One indexed symbol or sliding-window chunk stored in the BM25 cache.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedBm25Chunk {
+    pub(crate) content_hash: [u8; 32],
     pub(crate) rel_path: String,
     pub(crate) symbol_name: Option<String>,
     pub(crate) symbol_kind: Option<String>,
@@ -134,6 +179,7 @@ impl CachedBm25Chunk {
 /// Ranked BM25 hit returned to `batch_search` (`type: "bm25"`) and `context_pack`.
 #[derive(Debug, Clone)]
 pub(crate) struct Bm25Hit {
+    pub(crate) content_hash: [u8; 32],
     pub(crate) rel_path: String,
     pub(crate) symbol_name: Option<String>,
     pub(crate) symbol_kind: Option<String>,
@@ -163,6 +209,7 @@ fn path_stem_terms(rel_path: &str) -> Vec<String> {
 }
 
 struct ChunkFileCtx<'a> {
+    content_hash: [u8; 32],
     rel_path: &'a str,
     path_terms: &'a [String],
     lines: &'a [String],
@@ -230,6 +277,7 @@ fn build_chunk(
     let term_weights: Vec<(String, f32)> = tf.into_iter().collect();
 
     CachedBm25Chunk {
+        content_hash: ctx.content_hash,
         rel_path: ctx.rel_path.to_owned(),
         symbol_name,
         symbol_kind,
@@ -269,9 +317,11 @@ pub(super) fn chunk_file_for_bm25_with_symbols(
     lines: &[String],
     symbols: Vec<SymbolEntry>,
     generated_header: bool,
+    content_hash: [u8; 32],
 ) -> Vec<CachedBm25Chunk> {
     let path_terms = path_stem_terms(rel_path);
     let ctx = ChunkFileCtx {
+        content_hash,
         rel_path,
         path_terms: &path_terms,
         lines,
@@ -341,7 +391,8 @@ pub(crate) fn chunk_file_for_bm25(
     lines: &[String],
 ) -> Vec<CachedBm25Chunk> {
     let symbols = crate::outliners::extract_symbols_from_lines(abs_label, lines);
-    chunk_file_for_bm25_with_symbols(rel_path, lines, symbols, false)
+    let content_hash = crate::utils::workspace_cache::content_sha256(lines.join("\n").as_bytes());
+    chunk_file_for_bm25_with_symbols(rel_path, lines, symbols, false, content_hash)
 }
 
 /// Score chunk slices (avoiding deep per-chunk clones on warm queries) against `query`
@@ -498,6 +549,7 @@ fn score_bm25_chunk_refs_with_deadline(
         .filter_map(|(idx, score)| {
             let chunk = *chunks.get(idx)?;
             Some(Bm25Hit {
+                content_hash: chunk.content_hash,
                 rel_path: chunk.rel_path.clone(),
                 symbol_name: chunk.symbol_name.clone(),
                 symbol_kind: chunk.symbol_kind.clone(),
@@ -521,6 +573,20 @@ fn score_bm25_chunk_refs_with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_cap_applies_to_first_and_later_files() {
+        let mut corpus = Bm25Corpus::default();
+        assert!(!corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES + 1));
+        assert!(corpus.budget_exceeded);
+        assert!(corpus.chunk_groups.is_empty());
+
+        let mut corpus = Bm25Corpus::default();
+        assert!(corpus.admit(Arc::from([]), MAX_BM25_QUERY_CORPUS_BYTES));
+        assert!(!corpus.admit(Arc::from([]), 1));
+        assert!(corpus.budget_exceeded);
+        assert_eq!(corpus.chunk_groups.len(), 1);
+    }
 
     #[test]
     fn bm25_boosts_symbol_name_exactly_3x_without_inflating_doc_len() {

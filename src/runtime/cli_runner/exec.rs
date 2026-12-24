@@ -372,9 +372,6 @@ fn run_sync_outline_or_slice(
                 if let Some(path) = opts.pack_path {
                     pack_obj.insert("path".to_owned(), Value::String(path));
                 }
-                if let Some(mc) = opts.max_chars {
-                    pack_obj.insert("maxChars".to_owned(), json!(mc));
-                }
                 let mut map = Map::new();
                 map.insert("pack".to_owned(), Value::Object(pack_obj));
                 map
@@ -435,7 +432,11 @@ fn run_sync_outline_or_slice(
                 payload.insert("session".to_owned(), Value::String(session));
             }
             if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
+                if let Some(pack) = payload.get_mut("pack").and_then(Value::as_object_mut) {
+                    pack.insert("maxChars".to_owned(), json!(mc));
+                } else {
+                    payload.insert("maxChars".to_owned(), json!(mc));
+                }
             }
             let (res, session) =
                 crate::tools::read_slices::prepare_read_slices(&payload, effective_cwd, None);

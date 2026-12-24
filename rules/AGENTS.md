@@ -9,7 +9,7 @@ Read only lines you need. Each MCP, edit or shell call costs a turn and can wait
 
 Call `mcp_agy-fast_fast_<tool>`, or `call_mcp_tool` with `ServerName: "agy-fast_fast"` and an absolute `cwd`. Never open its schema files.
 
-Tools missing? Run in the shell without `--help`: `agy-fast-mcp --cli search --path src --text foo --bm25 "q" --impact @changed --git "status --short"`, `pack "q"`, `outline --skeleton a b`, `edit --stdin`, `check "c1" "c2"`.
+Tools missing? Run without `--help`: `agy-fast-mcp --cli search --path src --text foo --bm25 "q" --impact @changed --git "status --short"`, `agy-fast-mcp --cli pack "q"`, `outline --skeleton a b`, `edit --stdin`, `check "c1" "c2"`.
 
 - Use the startup snapshot instead of `ls` and `git status`.
 - If `edits` arrives as `[]`, `true` or `null`, do not retry: use `edit_file`.
