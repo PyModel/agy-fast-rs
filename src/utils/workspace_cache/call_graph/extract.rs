@@ -2,6 +2,7 @@
 //! multi-language outliners (`extract_symbols_from_lines`), with zero tree-sitter deps.
 
 mod keywords;
+mod rust_attributes;
 
 use std::collections::HashSet;
 
@@ -28,6 +29,7 @@ pub(crate) struct ExtractedSymbol {
     pub(crate) signature: String,
     pub(crate) start_line: u32,
     pub(crate) end_line: u32,
+    pub(crate) is_inline_test: bool,
     pub(crate) raw_calls: Vec<String>,
 }
 
@@ -97,9 +99,16 @@ pub(crate) fn extract_file(
     hash_hex: String,
     lines: &[String],
 ) -> ExtractedFile {
-    let raw_symbols = extract_symbols_from_lines(abs_label, lines);
     let imports = extract_imports(language, lines);
-    let stripped_lines = strip_comments_and_strings(lines, language);
+    let mut stripped_lines = strip_comments_and_strings(lines, language);
+    let mut test_lines = HashSet::new();
+    let outline_lines = if language == "rust" {
+        test_lines = rust_attributes::strip_outer_attributes(&mut stripped_lines);
+        &stripped_lines
+    } else {
+        lines
+    };
+    let raw_symbols = extract_symbols_from_lines(abs_label, outline_lines);
     let line_count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
 
     let mut normalized: Vec<(String, String, String, usize, usize)> =
@@ -137,6 +146,7 @@ pub(crate) fn extract_file(
             extract_symbol_calls(&stripped_lines, *start, *end, name, &child_spans, language);
         symbols.push(ExtractedSymbol {
             kind: kind.clone(),
+            is_inline_test: kind == "function" && test_lines.contains(start),
             name: name.clone(),
             signature: signature.clone(),
             start_line: u32::try_from(*start).unwrap_or(u32::MAX),
@@ -289,6 +299,7 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
     let style = comment_style_for(language);
     let mut out = Vec::with_capacity(lines.len());
     let mut block_comment_depth: usize = 0;
+    let mut multiline_quote: Option<char> = None;
     let mut triple_quote: Option<char> = None;
     let mut rust_raw_hashes: Option<usize> = None;
     let mut in_raw_backtick = false;
@@ -305,6 +316,21 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
         while i < len {
             let ch = chars[i];
             let next = chars.get(i + 1).copied();
+
+            if let Some(quote) = multiline_quote {
+                if (quote == '"' && ch == '\\' && next.is_some())
+                    || (quote == '\'' && ch == quote && next == Some(quote))
+                {
+                    i += 2;
+                    continue;
+                }
+                if ch == quote {
+                    multiline_quote = None;
+                    clean.push(' ');
+                }
+                i += 1;
+                continue;
+            }
 
             if let Some(hashes) = rust_raw_hashes {
                 if ch == '"' && has_closing_hashes(&chars, i + 1, hashes) {
@@ -396,6 +422,9 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
                     if ch == '#' {
                         break;
                     }
+                    if language == "python" && matches!(ch, '"' | '\'') {
+                        strip_literal_prefix(&mut clean, language, ch);
+                    }
                     if (ch == '"' || ch == '\'')
                         && next == Some(ch)
                         && chars.get(i + 2).copied() == Some(ch)
@@ -422,7 +451,8 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
                         continue;
                     }
                     if ch == '\'' {
-                        i = skip_sql_single_quoted(&chars, i);
+                        multiline_quote = Some(ch);
+                        i += 1;
                         clean.push(' ');
                         continue;
                     }
@@ -475,7 +505,13 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
                         }
                     }
                     if ch == '"' {
-                        i = skip_quoted_line(&chars, i, '"');
+                        if rust_syntax {
+                            strip_literal_prefix(&mut clean, language, ch);
+                            multiline_quote = Some(ch);
+                            i += 1;
+                        } else {
+                            i = skip_quoted_line(&chars, i, '"');
+                        }
                         clean.push(' ');
                         continue;
                     }
@@ -494,12 +530,20 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
                             // Rust char literals are `'x'` or `'\x'`; lifetimes like `'a` or `'static`
                             // must not swallow the rest of the line.
                             if let Some(after_char) = skip_rust_char_literal(&chars, i) {
+                                strip_literal_prefix(&mut clean, language, ch);
                                 i = after_char;
                                 clean.push(' ');
                                 continue;
                             }
-                            clean.push(ch);
+                            // A lifetime or loop label is a separate Rust namespace.
                             i += 1;
+                            if chars.get(i) == Some(&'r') && chars.get(i + 1) == Some(&'#') {
+                                i += 2;
+                            }
+                            while i < len && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                                i += 1;
+                            }
+                            clean.push(' ');
                             continue;
                         }
                         i = skip_quoted_line(&chars, i, '\'');
@@ -516,6 +560,24 @@ pub(crate) fn strip_comments_and_strings(lines: &[String], language: &str) -> Ve
     }
 
     out
+}
+
+fn strip_literal_prefix(clean: &mut String, language: &str, quote: char) {
+    let start = clean
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .len();
+    let prefix = &clean[start..];
+    let is_prefix = match language {
+        "rust" => prefix == "b" || (prefix == "c" && quote == '"'),
+        "python" if prefix.len() <= 2 => matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "b" | "r" | "u" | "f" | "t" | "br" | "rb" | "fr" | "rf" | "rt" | "tr"
+        ),
+        _ => false,
+    };
+    if is_prefix {
+        clean.truncate(start);
+    }
 }
 
 fn try_start_rust_raw_string(chars: &[char], start: usize) -> Option<(usize, usize)> {
@@ -548,21 +610,6 @@ fn try_start_rust_raw_string(chars: &[char], start: usize) -> Option<(usize, usi
 
 fn has_closing_hashes(chars: &[char], start: usize, hashes: usize) -> bool {
     (0..hashes).all(|offset| chars.get(start + offset).copied() == Some('#'))
-}
-
-fn skip_sql_single_quoted(chars: &[char], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < chars.len() {
-        if chars[i] == '\'' {
-            if chars.get(i + 1).copied() == Some('\'') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    chars.len()
 }
 
 fn skip_quoted_line(chars: &[char], start: usize, quote: char) -> usize {
@@ -622,7 +669,12 @@ fn extract_symbol_calls(
         };
         let mut token_start: Option<usize> = None;
         for (byte_idx, ch) in line.char_indices() {
-            let is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+            // Preserve raw Rust names as a single token, as the outliner does.
+            let is_ident = ch.is_ascii_alphanumeric()
+                || ch == '_'
+                || (ch == '#'
+                    && language == "rust"
+                    && token_start.is_some_and(|start| line.get(start..byte_idx) == Some("r")));
             if is_ident {
                 if token_start.is_none() {
                     token_start = Some(byte_idx);
@@ -668,7 +720,7 @@ fn record_candidate_ident(
     seen: &mut HashSet<String>,
     calls: &mut Vec<String>,
 ) {
-    if token.len() < 2 {
+    if token.is_empty() {
         return;
     }
     if token.as_bytes().first().is_some_and(u8::is_ascii_digit) {

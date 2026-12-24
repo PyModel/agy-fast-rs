@@ -10,6 +10,9 @@ mod staged;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::Semaphore;
 
 use crate::tools::batch_search::git::non_interactive_git_env;
 use crate::tools::batch_search::{QueryBudgetContext, SearchQuery, clamp_usize_opt};
@@ -27,6 +30,70 @@ use super::{CustomFitFn, RenderedSmartSection, is_inside_dir};
 const DEFAULT_IMPACT_MAX_RESULTS: usize = 20;
 const MAX_IMPACT_RESULTS: usize = 100;
 const MAX_IMPACT_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+static IMPACT_WORKERS: Semaphore = Semaphore::const_new(2);
+const DEADLINE_ERROR: &str = "impact analysis exceeded the call deadline";
+
+struct ImpactBudget {
+    query: QueryBudgetContext,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ImpactBudget {
+    fn new(query: &QueryBudgetContext) -> Self {
+        Self {
+            query: query.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn remaining_ms(&self) -> Result<u64, String> {
+        let remaining = self.query.remaining_ms();
+        if self.cancelled.load(Ordering::Acquire) || remaining == 0 {
+            Err(DEADLINE_ERROR.to_owned())
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.remaining_ms().map(|_| ())
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn run_worker<T: Send + 'static>(
+    workers: &'static Semaphore,
+    budget: ImpactBudget,
+    work: impl FnOnce(&ImpactBudget) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let deadline = budget.query.call_deadline.into();
+    budget.check()?;
+    let permit = tokio::time::timeout_at(deadline, workers.acquire())
+        .await
+        .map_err(|_| DEADLINE_ERROR.to_owned())?
+        .map_err(|err| err.to_string())?;
+    let _cancel = CancelOnDrop(Arc::clone(&budget.cancelled));
+    let worker = tokio::task::spawn_blocking(move || {
+        // A timeout drops the waiter. Keep the slot until blocking work actually stops.
+        let _permit = permit;
+        budget.check()?;
+        let result = work(&budget)?;
+        budget.check()?;
+        Ok(result)
+    });
+    tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| DEADLINE_ERROR.to_owned())?
+        .map_err(|err| format!("Impact analysis task failed: {err}"))?
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffMode {
@@ -78,18 +145,18 @@ pub(crate) async fn run_impact_query(
         MAX_IMPACT_RESULTS,
         DEFAULT_IMPACT_MAX_RESULTS,
     );
-    let timeout_ms = budget.effective_walk_timeout_ms().max(2_000);
+    let budget = ImpactBudget::new(budget);
 
     let mode = diff_mode(raw_pattern);
     let is_staged = mode == Some(DiffMode::Staged);
     let before = if is_staged {
-        Some(staged::manifest(&graph_root, budget).await?)
+        Some(staged::manifest(&graph_root, &budget).await?)
     } else {
         None
     };
     let pre_fetched_diff = if mode.is_some() {
         let diff =
-            fetch_hardened_git_diff(&graph_root, is_staged, path_scope.as_deref(), budget).await?;
+            fetch_hardened_git_diff(&graph_root, is_staged, path_scope.as_deref(), &budget).await?;
         if diff.0.is_empty()
             && let Some(scope) = path_scope.as_deref()
             && !before
@@ -106,22 +173,21 @@ pub(crate) async fn run_impact_query(
         None
     };
     if let Some(files) = &before
-        && staged::manifest(&graph_root, budget).await? != *files
+        && staged::manifest(&graph_root, &budget).await? != *files
     {
         return Err("impact @staged index changed while reading the diff".to_owned());
     }
 
     let pattern_owned = raw_pattern.to_owned();
     let call_stats = crate::utils::telemetry::current_call_stats();
-    let worker_budget = budget.clone();
-    let worker = tokio::task::spawn_blocking(move || {
+    run_worker(&IMPACT_WORKERS, budget, move |worker_budget| {
         crate::utils::telemetry::with_sync_call_stats(call_stats, || {
             // Keep extraction and graph assembly off the async runtime for both snapshots.
             let staged_graph = if let Some(files) = before {
                 Some(tokio::runtime::Handle::current().block_on(staged::load(
                     &graph_root,
                     &files,
-                    &worker_budget,
+                    worker_budget,
                 ))?)
             } else {
                 None
@@ -134,14 +200,11 @@ pub(crate) async fn run_impact_query(
                 pre_fetched_diff,
                 staged_graph,
                 max_items,
-                timeout_ms,
+                worker_budget,
             )
         })
-    });
-    tokio::time::timeout_at(budget.call_deadline.into(), worker)
-        .await
-        .map_err(|_| "impact analysis exceeded the call deadline".to_owned())?
-        .map_err(|err| format!("Impact analysis task failed: {err}"))?
+    })
+    .await
 }
 
 /// Keep the graph rooted at `base_cwd` whenever `search_root` is inside `base_cwd` so
@@ -176,12 +239,13 @@ async fn fetch_hardened_git_diff(
     graph_root: &Path,
     staged: bool,
     path_scope: Option<&str>,
-    budget: &QueryBudgetContext,
+    budget: &ImpactBudget,
 ) -> Result<(String, bool), String> {
     let mut args = vec![
         "diff",
         "--no-ext-diff",
         "--no-textconv",
+        "--text",
         "--no-color",
         "--unified=0",
         "--no-renames",
@@ -204,13 +268,10 @@ async fn run_git(
     staged: bool,
     command: &[&str],
     max_bytes: usize,
-    budget: &QueryBudgetContext,
+    budget: &ImpactBudget,
 ) -> Result<(String, bool), String> {
     let label = if staged { "@staged" } else { "@changed" };
-    let remaining_ms = budget.remaining_ms();
-    if remaining_ms == 0 {
-        return Err(format!("impact {label} git operation timed out"));
-    }
+    let remaining_ms = budget.remaining_ms()?;
     let args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
         .iter()
         .copied()
@@ -225,7 +286,7 @@ async fn run_git(
         timeout_ms: Some(remaining_ms.min(10_000)),
         max_output_bytes: Some(max_bytes),
         env: Some(env),
-        cancel: None,
+        cancel: Some(Arc::clone(&budget.cancelled)),
     };
     let res = exec_binary_async("git", &args, &opts).await;
     if let Some(err) = res.error {
@@ -308,13 +369,20 @@ fn execute_impact_sync(
     pre_fetched_diff: Option<(String, bool)>,
     staged_graph: Option<LoadedCallGraph>,
     max_items: usize,
-    timeout_ms: u64,
+    budget: &ImpactBudget,
 ) -> Result<RenderedSmartSection, String> {
     let staged = staged_graph.is_some();
-    let loaded = match staged_graph {
-        Some(graph) => graph,
-        None => get_or_build(graph_root, timeout_ms)?,
+    let loaded = if let Some(graph) = staged_graph {
+        graph
+    } else {
+        let timeout_ms = budget
+            .query
+            .walk_timeout_ms
+            .max(2_000)
+            .min(budget.remaining_ms()?);
+        get_or_build(graph_root, timeout_ms)?
     };
+    budget.check()?;
     let trunc_note = if loaded.truncated {
         "\n... [call graph incomplete — skipped source files or scan limit reached]"
     } else {
@@ -330,14 +398,11 @@ fn execute_impact_sync(
             path_scope.as_deref(),
             diff_truncated,
             &options,
+            &|| budget.check(),
         )?;
         let full_body = render_changed_human(&report, max_items);
         let full_text = format!("{header}\n{full_body}{trunc_note}");
-        let diff_note = if diff_truncated {
-            " [git diff truncated]"
-        } else {
-            ""
-        };
+        let diff_note = report.notes();
         let minimal = format!(
             "changed: {} file(s), {} symbol(s), {} caller(s), {} test file(s){diff_note}",
             report.files.len(),
@@ -383,4 +448,64 @@ fn execute_impact_sync(
         text: full_text,
         custom_fit: Some(custom_fit),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn budget() -> ImpactBudget {
+        ImpactBudget::new(&QueryBudgetContext {
+            call_deadline: Instant::now() + Duration::from_secs(10),
+            walk_timeout_ms: 1000,
+            walk_max_dirs: 100,
+            dir_cache: None,
+            ignore_cache: None,
+            walk_cache: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn cancelled_impact_worker_retains_slot_until_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let (stopped, wait_stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_worker(&SLOT, budget(), move |budget| {
+            let _ = started.send(());
+            wait_release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|err| err.to_string())?;
+            let _ = stopped.send(budget.check());
+            Ok(())
+        }));
+        wait_started.await?;
+        task.abort();
+        assert!(task.await.is_err_and(|err| err.is_cancelled()));
+        assert!(
+            SLOT.try_acquire().is_err(),
+            "slot released before worker exit"
+        );
+        release.send(())?;
+        assert!(wait_stopped.await?.is_err(), "worker missed cancellation");
+        let _slot = tokio::time::timeout(Duration::from_secs(5), SLOT.acquire()).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_impact_job_does_not_start_work() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let mut expired = budget();
+        expired.query.call_deadline = Instant::now();
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let result = run_worker(&SLOT, expired, move |_| {
+            let _ = started.send(());
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Err(DEADLINE_ERROR.to_owned()));
+        assert!(wait_started.await.is_err());
+    }
 }

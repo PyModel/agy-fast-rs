@@ -1,26 +1,43 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::utils::workspace_cache::call_graph::{WarmCallerSummary, summarize_warm_file_callers};
+use crate::utils::workspace_cache::call_graph::{
+    WarmCallerSummary, get_warm_only, summarize_warm_file_callers,
+};
 
 use super::{TruncateMode, fit_sections_to_byte_budget, truncate_with_byte_notice};
 
 /// Snapshot caller hints from an already-warm call graph before `apply_edits` mutates files.
 /// Never triggers a cold graph build.
-pub(super) fn collect_warm_api_impact(
+pub(super) async fn collect_warm_api_impact(
     plans: &[super::PlannedWrite],
     base_cwd: &Path,
 ) -> HashMap<String, WarmCallerSummary> {
     let mut hints = HashMap::new();
-    for p in plans {
-        if !p.api_impact || p.is_no_op || hints.contains_key(&p.rel_path) {
-            continue;
-        }
-        if let Some(summary) = summarize_warm_file_callers(base_cwd, &p.rel_path) {
-            hints.insert(p.rel_path.clone(), summary);
-        }
+    let targets: Vec<_> = plans
+        .iter()
+        .filter(|p| p.api_impact && !p.is_no_op)
+        .map(|p| p.rel_path.clone())
+        .collect();
+    if targets.is_empty() {
+        return hints;
     }
-    hints
+    let root = base_cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Some(graph) = get_warm_only(&root) else {
+            return hints;
+        };
+        for path in targets {
+            if !hints.contains_key(&path)
+                && let Some(summary) = summarize_warm_file_callers(&graph, &path)
+            {
+                hints.insert(path, summary);
+            }
+        }
+        hints
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(super) fn summarize(

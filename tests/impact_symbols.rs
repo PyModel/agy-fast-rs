@@ -1,0 +1,200 @@
+use std::fs;
+use std::path::Path;
+
+use agy_fast::tools::batch_search::run_batch_search;
+use serde_json::json;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+async fn impact(root: &Path, target: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let args = json!({"queries": [{"type": "impact", "pattern": target}]});
+    let result = run_batch_search(args.as_object().ok_or("invalid fixture")?, root).await;
+    assert!(!result.is_error, "{}", result.text);
+    Ok(result.text)
+}
+
+#[tokio::test]
+async fn rust_multiline_strings_hide_phantom_calls_but_keep_code_after_closing_quote() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        r#"fn target() {}
+fn message() {
+    let _ = "begin
+        \"target()\"
+        target()
+        end";
+}
+fn actual() {
+    let _ = "first
+        last"; target();
+}
+"#,
+    )?;
+    let text = impact(tmp.path(), "target").await?;
+    assert!(
+        text.contains("direct callers (1):") && text.contains("actual (function)"),
+        "{text}"
+    );
+    assert!(!text.contains("message (function)"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sql_multiline_literals_hide_references_and_resume_after_doubled_quotes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("views.sql"),
+        "CREATE TABLE ledger (id INTEGER);\nCREATE VIEW message AS SELECT 'first\n  it''s ledger\n  last' AS label;\nCREATE VIEW actual AS SELECT 'first\n  last' AS label FROM ledger;\n",
+    )?;
+    let text = impact(tmp.path(), "ledger").await?;
+    assert!(
+        text.contains("direct callers (1):") && text.contains("  actual ("),
+        "{text}"
+    );
+    assert!(!text.contains("  message ("), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_keeps_single_character_calls() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        "fn f() {}\nfn caller() { f(); }\n",
+    )?;
+    let text = impact(tmp.path(), "f").await?;
+    assert!(text.contains("caller (function) lib.rs:2 d=1"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_links_rust_test_attributes_without_marking_neighbors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir(tmp.path().join("src"))?;
+    fs::write(
+        tmp.path().join("src/lib.rs"),
+        r#"fn target() {}
+#[test]
+// Comment before another attribute.
+#[ignore = "long test"]
+fn direct() { target(); }
+fn helper() { target(); }
+#[tokio::test(flavor = "current_thread")]
+async fn indirect() { helper(); }
+#[test] fn same_line() { target(); }
+// #[test]
+fn ordinary() { target(); }
+"#,
+    )?;
+    let text = impact(tmp.path(), "target").await?;
+    let linked = text
+        .split_once("linked tests (1):")
+        .ok_or_else(|| text.clone())?
+        .1
+        .split_once("contracts (")
+        .ok_or("missing contracts")?
+        .0;
+    assert!(linked.contains("direct (function) L5 d=1 direct"), "{text}");
+    assert!(
+        linked.contains("indirect (function) L8 d=2 indirect"),
+        "{text}"
+    );
+    assert!(
+        linked.contains("same_line (function) L9 d=1 direct"),
+        "{text}"
+    );
+    assert!(
+        !linked.contains("ordinary") && !linked.contains("helper"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_resolves_type_even_with_multiple_impl_blocks() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        "pub struct Widget;\nimpl Widget {\n fn first() {}\n}\nimpl Widget {\n fn second() {}\n}\n",
+    )?;
+    for target in ["Widget", "lib.rs::Widget"] {
+        let text = impact(tmp.path(), target).await?;
+        assert!(
+            text.contains("impact: Widget (struct) lib.rs:1-1"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn impact_distinguishes_literal_backslashes_from_directories() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir(tmp.path().join("back"))?;
+    for name in [r"back\slash.rs", "back/slash.rs"] {
+        fs::write(tmp.path().join(name), "fn target() {}\n")?;
+    }
+    let text = impact(tmp.path(), r"back\slash.rs::target").await?;
+    assert!(
+        text.contains(r"impact: target (function) back\slash.rs:1-1"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rust_literal_prefixes_and_lifetimes_are_not_single_letter_calls() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("lib.rs"),
+        r#"fn a() {}
+fn b() {}
+fn c() {}
+fn r() {}
+fn bytes() { let _ = b"hi"; }
+fn byte() { let _ = b'x'; }
+fn cstr() { let _ = c"hi"; }
+fn borrow<'a>(value: &'a str) -> &'a str { value }
+fn raw_ident() { let r#type = 0; }
+fn actual() { a(); b(); c(); r(); }
+"#,
+    )?;
+    for target in ["b", "c", "a", "r"] {
+        let text = impact(tmp.path(), target).await?;
+        assert!(
+            text.contains("direct callers (1):") && text.contains("actual (function)"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn python_literal_prefixes_do_not_hide_real_single_letter_calls() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    fs::write(
+        tmp.path().join("calls.py"),
+        r#"def f():
+    return 42
+def fr():
+    return 43
+def b():
+    return 44
+def literals():
+    return f"hello", fr'''world''', b"quoted"
+def actual():
+    return f(), fr(), b()
+"#,
+    )?;
+    for target in ["f", "fr", "b"] {
+        let text = impact(tmp.path(), target).await?;
+        assert!(
+            text.contains("direct callers (1):") && text.contains("actual (function)"),
+            "{text}"
+        );
+    }
+    Ok(())
+}

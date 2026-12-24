@@ -572,7 +572,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         .map_or(4000.0, js_to_f64);
     // Once a guarded commit starts, cancellation may drop the reply but must not drop recovery.
     let operation = async move {
-        let warm_callers = report::collect_warm_api_impact(&plans, &base_cwd);
+        let warm_callers = report::collect_warm_api_impact(&plans, &base_cwd).await;
         let mut receipt = commit::Receipt::default();
         if !dry_run {
             match commit_planned_writes(plans, rollback).await {
