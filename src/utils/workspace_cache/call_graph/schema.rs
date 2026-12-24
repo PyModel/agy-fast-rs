@@ -140,6 +140,22 @@ impl CallGraph {
         )
     }
 
+    /// True when either `a -> b` or `b -> a` exists as a direct edge in the call graph.
+    #[must_use]
+    pub(crate) fn has_edge(&self, a: u32, b: u32) -> bool {
+        let forward = usize::try_from(a)
+            .ok()
+            .and_then(|idx| self.callees(idx))
+            .is_some_and(|targets| targets.binary_search(&b).is_ok());
+        if forward {
+            return true;
+        }
+        usize::try_from(b)
+            .ok()
+            .and_then(|idx| self.callees(idx))
+            .is_some_and(|targets| targets.binary_search(&a).is_ok())
+    }
+
     /// Resolve metadata for zero-based `id`.
     #[must_use]
     pub(crate) fn symbol_meta(&self, id: u32) -> Option<SymbolMeta> {

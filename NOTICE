@@ -1,0 +1,16 @@
+agy-fast-rs
+Copyright (c) Elkaix — PyModel LLC
+
+Licensed under the MIT License (see LICENSE).
+
+This project implements standard published information-retrieval, graph-diffusion,
+and combinatorial optimization algorithms in pure Rust, and incorporates conceptual
+designs inspired by MIT-licensed open-source work:
+
+- Okapi BM25 ranking (Robertson & Zaragoza, 2009) and Reciprocal Rank Fusion
+  (Cormack, Clarke, & Buettcher, 2009) for code-aware lexical search.
+- Heat-kernel PageRank diffusion (`hk-relax`, Chung 2007; Kloster & Gleich 2014)
+  over compressed sparse row (CSR) call graphs for blast-radius impact analysis.
+- Quadratic Unconstrained Binary Optimization (QUBO) local-search packing and
+  near-duplicate Jaccard/entropy search noise suppression inspired by `echo-code`
+  (MIT License).

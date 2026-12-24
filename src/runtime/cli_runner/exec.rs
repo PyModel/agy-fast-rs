@@ -276,6 +276,7 @@ struct CliToolExecution {
 
 fn run_sync_outline_or_slice(
     tool: CliCanonicalTool,
+    invoked_as_pack: bool,
     opts: ParsedCliOptions,
     json_input: Option<Map<String, Value>>,
     effective_cwd: &Path,
@@ -317,7 +318,51 @@ fn run_sync_outline_or_slice(
         CliCanonicalTool::ReadSlices => {
             let mut payload = if let Some(map) = json_input {
                 map
+            } else if invoked_as_pack || opts.pack_query.is_some() {
+                if !opts.outline_files.is_empty() || !opts.symbol_specs.is_empty() {
+                    return Err(
+                        "Error: cannot combine '--pack' with '--outline' or '--symbol'.".to_owned(),
+                    );
+                }
+                if !invoked_as_pack && !opts.positionals.is_empty() {
+                    return Err(
+                        "Error: cannot combine '--pack' with positional lineRanges/symbol arguments."
+                            .to_owned(),
+                    );
+                }
+                if invoked_as_pack && opts.pack_query.is_some() && !opts.positionals.is_empty() {
+                    return Err(
+                        "Error: pass the pack query either positionally (--cli pack \"<query>\") or via --pack \"<query>\", not both."
+                            .to_owned(),
+                    );
+                }
+                let raw_query = opts
+                    .pack_query
+                    .unwrap_or_else(|| opts.positionals.join(" "));
+                if js_trim(&raw_query).is_empty() {
+                    return Err(
+                        "Error: 'pack' requires a non-empty query string (e.g. --cli pack \"invoice tax\" [--path src] [--max-chars 4000])."
+                            .to_owned(),
+                    );
+                }
+                let mut pack_obj = Map::new();
+                pack_obj.insert("query".to_owned(), Value::String(raw_query));
+                if let Some(path) = opts.pack_path {
+                    pack_obj.insert("path".to_owned(), Value::String(path));
+                }
+                if let Some(mc) = opts.max_chars {
+                    pack_obj.insert("maxChars".to_owned(), json!(mc));
+                }
+                let mut map = Map::new();
+                map.insert("pack".to_owned(), Value::Object(pack_obj));
+                map
             } else {
+                if opts.pack_path.is_some() {
+                    return Err(
+                        "Error: '--path' on 'read_slices' requires '--pack <query>' (or '--cli pack')."
+                            .to_owned(),
+                    );
+                }
                 let mut auto_symbols = opts.symbol_specs;
                 let mut line_ranges = Vec::new();
                 for pos in opts.positionals {
@@ -336,7 +381,7 @@ fn run_sync_outline_or_slice(
                     && auto_symbols.is_empty()
                 {
                     return Err(
-                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, or JSON input.".to_owned(),
+                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, --pack <query>, or JSON input.".to_owned(),
                     );
                 }
                 let mut map = Map::new();
@@ -395,11 +440,12 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     }
     let cmd_str = cmd_arg?;
     let rest = args.get(1..).unwrap_or(&[]);
+    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return Some(fail_with_stderr(
             &format!(
-                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, pack, edit, check (or --help)."
             ),
             None,
         ));
@@ -440,7 +486,9 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     }
     let has_shorthand_args = !opts.positionals.is_empty()
         || !opts.outline_files.is_empty()
-        || !opts.symbol_specs.is_empty();
+        || !opts.symbol_specs.is_empty()
+        || opts.pack_query.is_some()
+        || opts.pack_path.is_some();
     let inline_json_sources =
         usize::from(opts.json_raw.is_some()) + usize::from(opts.json_b64_raw.is_some());
     if !has_shorthand_args && inline_json_sources == 0 {
@@ -490,7 +538,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
         .filter(|s| !s.is_empty())
         .map(|c| resolve_path(c, Some(&default_cwd)));
     let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
-    match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
+    match run_sync_outline_or_slice(tool, invoked_as_pack, opts, json_input, &effective_cwd) {
         Ok(exec) => Some(emit_cli_result(
             tool,
             &exec.payload,
@@ -523,11 +571,12 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         return CliRunOutcome::help();
     };
     let rest = args.get(1..).unwrap_or(&[]);
+    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return fail_with_stderr(
             &format!(
-                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, edit, check (or --help)."
+                "Error: unknown --cli command '{cmd_str}'.{hint} Expected one of: search, outline, slice, pack, edit, check (or --help)."
             ),
             None,
         );
@@ -563,6 +612,8 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         || opts.trailing_search_type.is_some()
         || !opts.trailing_search_mods.is_empty()
         || !opts.symbol_specs.is_empty()
+        || opts.pack_query.is_some()
+        || opts.pack_path.is_some()
         || !opts.inline_edits.is_empty();
 
     let explicit_json_sources = usize::from(opts.json_raw.is_some())
@@ -685,7 +736,8 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
         }
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
-            match run_sync_outline_or_slice(tool, opts, json_input, &effective_cwd) {
+            match run_sync_outline_or_slice(tool, invoked_as_pack, opts, json_input, &effective_cwd)
+            {
                 Ok(res) => res,
                 Err(msg) => return fail_with_stderr(&msg, Some(effective_cwd)),
             }

@@ -29,10 +29,10 @@
 
 ## MCP 工具
 
-1. **`batch_search`** — 一次调用执行 1–20 个 `text`、`regex`、`symbol`、`related`、`glob`、`fuzzy` 或只读 `git` 查询（`maxChars` 为 500–9,600）。
+1. **`batch_search`** — 一次调用执行 1–20 个 `text`、`regex`、`symbol`、`related`、`bm25`、`impact`、`glob`、`fuzzy` 或只读 `git` 查询（`maxChars` 为 500–9,600），可选 `dedup` 折叠近似重复命中和 `groupNoisy` 分组。
 2. **`apply_edits`** — 原子地应用 1–50 个多块编辑或新建文件（也可设置 `bestEffort: true`），可选 `dryRun`、`diff` 和内联 `verify`（`verifyTimeoutSec` 最大 150 秒；写入限于 `cwd` 之内）。
 3. **`quick_outline`** — 从最多 40 个文件中提取符号表或精简骨架（`mode: "outline" | "skeleton"`）。
-4. **`read_slices`** — 在 9,600 B 的 UTF-8 上限内读取指定的行范围（`path:start-end`）、符号体（`path::sym`）和大纲。
+4. **`read_slices`** — 在 9,600 B 的 UTF-8 上限内读取指定的行范围（`path:start-end`）、符号体（`path::sym`）、大纲、`delta`/`session` 未变化存根，或基于 QUBO 预算打包的上下文（`pack: { query, path?, maxChars? }`）。
 5. **`run_checks`** — 并发执行 1–12 条命令（`concurrency` 为 1–8），支持精简输出过滤，默认设置 `CI=1`，支持 `failFast` 取消，大日志自动写入磁盘。
 
 ### 结果较多时的输出
@@ -51,11 +51,16 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 
 依赖编辑保护功能之前，请先检查写入端。确认已连接服务器的 `tools/list` 中列出了 `expectedRev` 和 `rollbackOnVerifyFail`。通过 CLI 重放时，请使用由同时支持这两个选项的版本构建的二进制文件。回退或降级之后要重新检查，因为旧版写入端可能会静默忽略这些字段。以 UTF-16 读取的内容是只读的，不带修订标记。
 
-- 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。
-- 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化。
+- 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。传入 `delta: true` 可为同一修订 `[rev:…]` 下已读取的范围输出精简的未变化存根。在 MCP 模式下，服务器会按连接自动跟踪会话；在单次 `--cli` 模式下，需同时传入 `--session <id>` 和 `--delta`（未传 `--session <id>` 时，`--delta` 为空操作）。传入 `pack: { query, path?, maxChars? }` 可结合 BM25、CSR 调用图 `hk-relax` 扩散与重复惩罚，在严格字节预算内打包上下文。
+- 在 `batch_search` 中，传入 `dedup: true` 可折叠近似重复命中（Jaccard >= 0.6），传入 `groupNoisy: true` 可把 `tests / mocks / generated` 命中分组排在源码之后。使用 `type: "bm25"` 进行代码感知的 BM25 词法排序，或使用 `type: "impact"` 搭配 `<symbol>`、`<file>::<symbol>`、`@changed` 或 `@staged` 进行 CSR 调用图影响面分析。
+- 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化，并在调用图已预热时附加外部调用方摘要。
 - 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
 - 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。全局忽略文件取自您自己的 Git 配置中的 `core.excludesFile`，否则为 `$XDG_CONFIG_HOME/git/ignore`（该变量未设置为绝对路径时为 `~/.config/git/ignore`）；`include` 部分和仓库自身的配置不会用于此目的。空值或相对路径表示不使用全局忽略文件。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
 - 在 Unix 上，内置搜索引擎会先检查文件元数据，再根据索引排除路径，并直接扫描候选文件和不受支持的模式。其他平台使用直接扫描，因为仅凭文件时间戳无法发现所有重写。外部对目录和忽略规则的更改最多可能需要五秒才会生效。`apply_edits` 写入时会使受影响的缓存失效。
+
+### 可选语义检索伴生工具
+
+`agy-fast-rs` 有意保持为无 ONNX、无向量模型且无向量数据库依赖的单文件纯 Rust 二进制程序（`batch_search` 提供词法 `bm25` 排序和 CSR 调用图 `impact` 分析，`read_slices` 提供 QUBO `pack` 打包）。如果您还需要基于神经网络嵌入的代码库语义检索，可以按需将 `semantic-rust-mcp` 作为独立的伴生 MCP 服务器与 `agy-fast-mcp` 并行运行。
 
 ### 恢复与传输限制
 
@@ -77,7 +82,11 @@ agy-fast-mcp --cli outline --skeleton src/main.rs
 
 # 批量搜索（batch_search JSON 中查询级的 "cwd" 会覆盖该查询的调用级 cwd）
 agy-fast-mcp --cli search --path src --text "normalize_lexical" --git "status --short"
-agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+"
+agy-fast-mcp --cli search --cwd src --regex "pub fn [a-z_]+" --dedup --group-noisy
+agy-fast-mcp --cli search --bm25 "invoice tax calculation" --impact "@changed"
+
+# 按预算打包上下文或读取增量切片
+agy-fast-mcp --cli pack "invoice tax calculation" --path src --max-chars 4000 --delta --session s1
 
 # 并发检查，输出精简结果
 agy-fast-mcp --cli check --compact "cargo fmt --check" "cargo test"
@@ -140,7 +149,7 @@ agy-fast dashboard --json [--days 7]
 | `GEMINI_HOME` | 覆盖默认的配置/缓存目录 `~/.gemini` |
 | `PLUGIN_ROOT` / `AGY_PLUGIN_ROOT` | 插件目录提示，用于来源发现和 `session-start` 钩子 |
 | `AGY_FAST_CACHE_DIR` | 覆盖私有的缓存与溢出目录（`~/.gemini/cache/agy-fast`） |
-| `AGY_FAST_INDEX_DISK_CACHE` | 在 Unix 上设为 `1`，可在进程之间持久保存搜索数据。默认关闭。要求搜索根目录之外已有一个私有缓存目录。 |
+| `AGY_FAST_INDEX_DISK_CACHE` | 在 Unix 上设为 `1`，可在进程之间持久保存搜索和 CSR 调用图数据（`index-cache/`、`graphs/`）。默认关闭。要求搜索根目录之外已有一个私有缓存目录。 |
 | `AGY_FAST_STABLE_PREFIX_ONLY` | 设为 `1` 可在 `session-start` 中省略 Git。子智能体会自动跳过 Git。 |
 | `AGY_FAST_SPILL` | 设为 `0` / `off` 可禁用截断输出的溢出文件 |
 | `AGY_FAST_SWARM_RULES` | 设为 `on` / `off`，控制是否在工作区 `GEMINI.md` 中注入 Swarm CLI 规则 |

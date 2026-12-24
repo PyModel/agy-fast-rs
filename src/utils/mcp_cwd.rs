@@ -273,10 +273,20 @@ pub fn infer_cwd_from_all_absolute_tool_args(
                 Some(v) => parse_array_or_json_string(v, true)?,
                 None => Vec::new(),
             };
+            let pack_path = args
+                .get("pack")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("path"));
             if outlines.is_empty()
                 && slices.is_empty()
                 && line_ranges.is_empty()
                 && symbols.is_empty()
+                && pack_path.is_none()
+            {
+                return None;
+            }
+            if let Some(pp) = pack_path
+                && !push_target(&mut abs_targets, Some(pp))
             {
                 return None;
             }

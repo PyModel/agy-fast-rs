@@ -160,7 +160,7 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
 pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "read_slices".to_owned(),
-        description: "Batch outlines (max 40), symbol bodies ('path::sym,Cls.m'), and <=120-line slices ('path:s-e', 1-based). For >150 known lines use parallel read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
+        description: "Batch outlines (max 40), symbol bodies ('path::sym,Cls.m'), <=120-line slices ('path:s-e', 1-based), or budgeted QUBO context pack ({pack:{query}}). delta skips seen spans. For >150 known lines use parallel read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -201,6 +201,16 @@ pub(super) fn build_read_slices_tool_definition() -> McpToolDefinition {
                     "type": "array",
                     "maxItems": 30,
                     "items": { "type": "string" }
+                },
+                "pack": {
+                    "type": "object",
+                    "description": "Token-budgeted context pack (BM25 + call graph).",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "path": { "type": "string" },
+                        "maxChars": { "type": "integer", "minimum": 500, "maximum": DEFAULT_INLINE_MAX_BYTES }
+                    },
+                    "required": ["query"]
                 },
                 "delta": { "type": "boolean", "description": "Emit unchanged stubs for ranges already read." },
                 "maxChars": { "type": "integer", "minimum": 1000, "maximum": DEFAULT_INLINE_MAX_BYTES }
