@@ -82,6 +82,32 @@ fn pack_reports_capped_lexical_scan_even_without_matches() -> TestResult {
 }
 
 #[test]
+fn pack_reports_dropped_boilerplate_even_when_all_hits_are_filtered() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("notes.txt"), "billing ".repeat(8))?;
+
+    let filtered = pack(root, "notes.txt", "billing")?;
+    assert!(filtered.contains("1 boilerplate dropped"), "{filtered}");
+    assert!(
+        !filtered.contains("no matching code snippets"),
+        "{filtered}"
+    );
+    let absent = pack(root, "notes.txt", "unrelated")?;
+    assert!(absent.contains("no matching code snippets"), "{absent}");
+    assert!(!absent.contains("boilerplate"), "{absent}");
+
+    fs::write(
+        root.join("service.rs"),
+        "pub fn billing_total(price: usize) -> usize { price + 17 }\n",
+    )?;
+    let mixed = pack(root, ".", "billing")?;
+    assert_eq!(mixed.matches("1 boilerplate dropped").count(), 1, "{mixed}");
+    assert!(mixed.contains("billing_total"), "{mixed}");
+    Ok(())
+}
+
+#[test]
 fn pack_reports_skipped_files_with_and_without_matches() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

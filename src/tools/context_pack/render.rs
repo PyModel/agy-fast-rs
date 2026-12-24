@@ -129,11 +129,25 @@ pub(crate) fn pack_and_render(
     if collection.scan.permission_denied {
         meta_notes.push("permission denied for some files or directories".to_owned());
     }
+    if collection.dropped_boilerplate > 0 {
+        meta_notes.push(format!(
+            "{} boilerplate dropped",
+            collection.dropped_boilerplate
+        ));
+    }
+    if collection.diffusion_visited > 0 {
+        meta_notes.push(format!("{} graph node(s)", collection.diffusion_visited));
+    }
 
     if collection.candidates.is_empty() {
         let note = format_meta_notes(&meta_notes);
+        let reason = if collection.dropped_boilerplate > 0 {
+            "no snippets remain after filtering"
+        } else {
+            "no matching code snippets"
+        };
         let text = format!(
-            "## Context Pack: \"{query_label}\" (0 snippets, 0/{budget}B{note})\n(no matching code snippets)"
+            "## Context Pack: \"{query_label}\" (0 snippets, 0/{budget}B{note})\n({reason})"
         );
         return ReadSlicesResult {
             text,
@@ -212,17 +226,8 @@ pub(crate) fn pack_and_render(
     if duplicate_pairs > 0 {
         meta_notes.push(format!("{duplicate_pairs} clone pair(s) penalized"));
     }
-    if collection.dropped_boilerplate > 0 {
-        meta_notes.push(format!(
-            "{} boilerplate dropped",
-            collection.dropped_boilerplate
-        ));
-    }
     if solution.swaps > 0 {
         meta_notes.push(format!("{} 2-opt swap(s)", solution.swaps));
-    }
-    if collection.diffusion_visited > 0 {
-        meta_notes.push(format!("{} graph node(s)", collection.diffusion_visited));
     }
     let meta_suffix = format_meta_notes(&meta_notes);
 
