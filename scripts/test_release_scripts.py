@@ -623,5 +623,23 @@ class HomebrewFormulaTests(unittest.TestCase):
             self.assertIn("Syntax OK", proc.stdout)
 
 
+class StackedPrConcurrencyTests(unittest.TestCase):
+    def test_pull_request_workflows_do_not_cancel_stacked_prs(self) -> None:
+        wf_dir = release_config.ROOT / ".github/workflows"
+        for name in ("ci.yml", "install-matrix.yml"):
+            text = (wf_dir / name).read_text(encoding="utf-8")
+            self.assertIn(
+                "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.base_ref == 'main' }}",
+                text,
+                f"{name} must not cancel stacked PR runs targeting non-main base branches",
+            )
+        pr_title = (wf_dir / "pr-title.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "cancel-in-progress: false",
+            pr_title,
+            "pr-title.yml must not cancel same-SHA stacked PR duplicates",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
