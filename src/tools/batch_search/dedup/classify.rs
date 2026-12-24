@@ -179,8 +179,45 @@ pub(crate) fn is_low_entropy(text: &str) -> bool {
     false
 }
 
+fn is_preprocessor_or_attr_hash(line: &str) -> bool {
+    if line.starts_with("#[") || line.starts_with("#![") {
+        return true;
+    }
+    let after_hash = line.strip_prefix('#').unwrap_or("").trim_start();
+    let directive = after_hash
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    matches!(
+        directive,
+        "include"
+            | "define"
+            | "ifdef"
+            | "ifndef"
+            | "if"
+            | "elif"
+            | "else"
+            | "endif"
+            | "pragma"
+            | "undef"
+            | "error"
+            | "line"
+            | "warning"
+            | "import"
+    )
+}
+
+fn contains_generated_header_marker(comment_fragment: &str) -> bool {
+    let lower = comment_fragment.to_ascii_lowercase();
+    GENERATED_HEADER_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 /// True when the leading comment header of a source file marks it as machine-generated
 /// (for example `// Code generated`, `@generated`, `DO NOT EDIT`, `auto-generated`).
+/// Stops scanning as soon as non-comment source code begins so body comments are never
+/// misclassified as file-level generated headers.
 #[must_use]
 pub(crate) fn has_generated_header(content: &str) -> bool {
     let mut end = content.len().min(GENERATED_HEADER_SCAN_BYTES);
@@ -188,33 +225,91 @@ pub(crate) fn has_generated_header(content: &str) -> bool {
         end -= 1;
     }
     let prefix = content.get(..end).unwrap_or("");
-    for line in prefix.lines().take(GENERATED_HEADER_SCAN_LINES) {
-        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_comment = trimmed.starts_with("//")
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-            || trimmed.starts_with("--")
-            || trimmed.starts_with("<!--");
-        if !is_comment {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if GENERATED_HEADER_MARKERS
-            .iter()
-            .any(|marker| lower.contains(marker))
-        {
-            return true;
+    let mut in_c_block = false;
+    let mut in_html_block = false;
+
+    for (line_idx, raw_line) in prefix.lines().take(GENERATED_HEADER_SCAN_LINES).enumerate() {
+        let mut rest = if line_idx == 0 {
+            raw_line.trim_start_matches('\u{FEFF}').trim()
+        } else {
+            raw_line.trim()
+        };
+
+        loop {
+            if in_c_block {
+                if let Some(close_idx) = rest.find("*/") {
+                    if contains_generated_header_marker(&rest[..close_idx]) {
+                        return true;
+                    }
+                    in_c_block = false;
+                    rest = rest[close_idx + 2..].trim_start();
+                    continue;
+                }
+                if contains_generated_header_marker(rest) {
+                    return true;
+                }
+                break;
+            }
+            if in_html_block {
+                if let Some(close_idx) = rest.find("-->") {
+                    if contains_generated_header_marker(&rest[..close_idx]) {
+                        return true;
+                    }
+                    in_html_block = false;
+                    rest = rest[close_idx + 3..].trim_start();
+                    continue;
+                }
+                if contains_generated_header_marker(rest) {
+                    return true;
+                }
+                break;
+            }
+
+            if rest.is_empty() {
+                break;
+            }
+            if rest.starts_with("//") || rest.starts_with("--") {
+                if contains_generated_header_marker(rest) {
+                    return true;
+                }
+                break;
+            }
+            if let Some(after) = rest.strip_prefix("/*") {
+                in_c_block = true;
+                rest = after;
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("<!--") {
+                in_html_block = true;
+                rest = after;
+                continue;
+            }
+            if rest.starts_with("<?xml") {
+                if let Some(close_idx) = rest.find("?>") {
+                    rest = rest[close_idx + 2..].trim_start();
+                    continue;
+                }
+                break;
+            }
+            if rest.starts_with('#') {
+                if is_preprocessor_or_attr_hash(rest) {
+                    return false;
+                }
+                if contains_generated_header_marker(rest) {
+                    return true;
+                }
+                break;
+            }
+
+            // First non-comment source token ends leading-header inspection.
+            return false;
         }
     }
     false
 }
 
-fn lower_path_parts(path: &str) -> (Vec<String>, String) {
-    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+fn split_path_parts(path: &str) -> (Vec<String>, String) {
+    let normalized = path.replace('\\', "/");
     let mut parts: Vec<String> = normalized
         .split('/')
         .filter(|part| !part.is_empty())
@@ -222,6 +317,14 @@ fn lower_path_parts(path: &str) -> (Vec<String>, String) {
         .collect();
     let file_name = parts.pop().unwrap_or_default();
     (parts, file_name)
+}
+
+fn lower_path_parts(path: &str) -> (Vec<String>, String) {
+    let (parts, file_name) = split_path_parts(path);
+    (
+        parts.into_iter().map(|p| p.to_ascii_lowercase()).collect(),
+        file_name.to_ascii_lowercase(),
+    )
 }
 
 /// True for generated, vendored, or compiled output paths.
@@ -244,31 +347,47 @@ pub(crate) fn is_generated_path(path: &str) -> bool {
 /// True for test and spec paths (directory or filename conventions).
 #[must_use]
 pub(crate) fn is_test_path(path: &str) -> bool {
-    let (parts, file_name) = lower_path_parts(path);
-    if parts.iter().any(|part| {
+    let (orig_parts, orig_file_name) = split_path_parts(path);
+    if orig_parts.iter().any(|part| {
         matches!(
-            part.as_str(),
+            part.to_ascii_lowercase().as_str(),
             "test" | "tests" | "__tests__" | "spec" | "specs"
         )
     }) {
         return true;
     }
+    let file_name = orig_file_name.to_ascii_lowercase();
     if file_name.starts_with("test_") {
         return true;
     }
     if TEST_MARKERS.iter().any(|marker| file_name.contains(marker)) {
         return true;
     }
-    [
-        "test.java",
-        "tests.java",
-        "test.kt",
-        "tests.kt",
-        "test.cs",
-        "tests.cs",
-    ]
-    .iter()
-    .any(|suffix| file_name.ends_with(suffix))
+    if let Some((orig_stem, orig_ext)) = orig_file_name.rsplit_once('.')
+        && (orig_ext.eq_ignore_ascii_case("java")
+            || orig_ext.eq_ignore_ascii_case("kt")
+            || orig_ext.eq_ignore_ascii_case("cs"))
+    {
+        let stem_lower = orig_stem.to_ascii_lowercase();
+        if matches!(stem_lower.as_str(), "test" | "tests" | "spec")
+            || [
+                "_test", "-test", ".test", "_tests", "-tests", ".tests", "_spec", "-spec", ".spec",
+            ]
+            .iter()
+            .any(|suffix| stem_lower.ends_with(suffix))
+        {
+            return true;
+        }
+        // Preserve basename case for PascalCase suffixes so `OrderTest.java` matches
+        // while ordinary words like `Contest.java`, `Contest.kt`, and `Latest.cs` do not.
+        if orig_stem.ends_with("Test")
+            || orig_stem.ends_with("Tests")
+            || orig_stem.ends_with("Spec")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True for test, mock, fixture, snapshot, and generated paths.
