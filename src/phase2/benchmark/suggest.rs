@@ -139,8 +139,14 @@ pub fn generate_tuning_recommendations_with_telemetry(
             let mitigated_full_checks =
                 diag.code == "run-checks-full-overuse" && host.spill_enabled == Some(true);
             let ctx = host.decision_context(&target_flag);
-            let mitigated_corrupted =
-                diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated();
+            let corrupted_tools = telemetry
+                .map(|t| &t.corrupted_arg_tools)
+                .filter(|tools| !tools.is_empty());
+            let mitigated_corrupted = diag.code == "corrupted-host-args"
+                && corrupted_tools.map_or_else(
+                    || ctx.corrupted_args_already_mitigated(),
+                    |tools| ctx.corrupted_args_mitigated_for_tools(tools),
+                );
             if mitigated_corrupted
                 && telemetry.is_some_and(|t| t.corruption_ended(m.agy_corrupted_arg_last_ms))
             {
@@ -171,23 +177,31 @@ pub fn generate_tuning_recommendations_with_telemetry(
                     format!("agy-fast config --swarm-rules on{target_flag}"),
                     "Enable swarm worker routing guidance so subagents and swarm workers use agy-fast-mcp --cli.".to_owned(),
                 ),
-                "corrupted-host-args" => ctx.corrupted_args_fix(),
+                "corrupted-host-args" => {
+                    if let Some(tools) = corrupted_tools {
+                        let (cmd, rat, _) = ctx.corrupted_args_guidance_for_tools(tools);
+                        (cmd, rat)
+                    } else {
+                        ctx.corrupted_args_fix()
+                    }
+                }
                 _ => (
                     format!("agy-fast doctor{target_flag}"),
                     "Review local routing rules and tool configuration.".to_owned(),
                 ),
             };
-            let evidence = if mitigated_corrupted {
-                diag.message
-                    .split_once("; prefer eager tool loading")
-                    .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
-            } else if mitigated_swarm {
-                diag.message
-                    .split_once("; workers read the workspace")
-                    .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
-            } else {
-                diag.message
-            };
+            let evidence =
+                if diag.code == "corrupted-host-args" && ctx.corrupted_args_already_mitigated() {
+                    diag.message
+                        .split_once("; prefer eager tool loading")
+                        .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
+                } else if mitigated_swarm {
+                    diag.message
+                        .split_once("; workers read the workspace")
+                        .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
+                } else {
+                    diag.message
+                };
             let severity = if mitigated_corrupted || mitigated_swarm || mitigated_full_checks {
                 "info"
             } else {
@@ -322,11 +336,15 @@ pub fn generate_tuning_recommendations_with_telemetry(
     if let Some(summary) = telemetry {
         let ctx = host.decision_context(&target_flag);
         for rec in evaluate_telemetry_decisions_with_context(summary, &ctx) {
-            if !recs.iter().any(|existing| {
-                existing.id == rec.id
-                    || (rec.id == "telemetry-corrupted-host-args"
-                        && existing.id == "corrupted-host-args")
-            }) {
+            if rec.id == "telemetry-corrupted-host-args"
+                && let Some(pos) = recs.iter().position(|e| e.id == "corrupted-host-args")
+            {
+                if rec.severity == "warn" && recs[pos].severity != "warn" {
+                    recs[pos] = rec;
+                }
+                continue;
+            }
+            if !recs.iter().any(|existing| existing.id == rec.id) {
                 recs.push(rec);
             }
         }

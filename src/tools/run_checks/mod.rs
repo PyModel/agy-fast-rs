@@ -445,6 +445,15 @@ async fn parse_run_checks_args(
     })
 }
 
+fn count_failed_check_outcomes(outcomes: &[CheckRunOutcome]) -> usize {
+    outcomes
+        .iter()
+        .filter(|o| {
+            o.result.is_some() && !o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast
+        })
+        .count()
+}
+
 /// Runs 1–12 shell check commands concurrently with tiered compact/full budgeting and spill.
 pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
     let parsed = match parse_run_checks_args(args, default_cwd).await {
@@ -460,11 +469,7 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         safe_budget_ms,
     )
     .await;
-    let failed_checks = batch
-        .outcomes
-        .iter()
-        .filter(|o| !o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast)
-        .count();
+    let failed_checks = count_failed_check_outcomes(&batch.outcomes);
     crate::utils::telemetry::record_checks_failed(u32::try_from(failed_checks).unwrap_or(u32::MAX));
 
     let separator = "\n\n";
@@ -530,5 +535,80 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         )
         .await,
         is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(name: &str) -> NormalizedCommand {
+        NormalizedCommand {
+            index: 0,
+            name: name.to_owned(),
+            command: "echo test".to_owned(),
+            cwd: PathBuf::from("."),
+            timeout_ms: 1000,
+        }
+    }
+
+    fn sample_exec(exit_code: Option<i32>) -> ExecResult {
+        ExecResult {
+            exit_code,
+            duration_ms: 1,
+            ..ExecResult::default()
+        }
+    }
+
+    #[test]
+    fn count_failed_check_outcomes_excludes_not_run_passed_skipped_and_cancelled() {
+        let outcomes = vec![
+            // Passed
+            CheckRunOutcome {
+                spec: sample_spec("pass"),
+                result: Some(sample_exec(Some(0))),
+                duration_us: 10,
+                passed: true,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            },
+            // Genuine failure
+            CheckRunOutcome {
+                spec: sample_spec("fail"),
+                result: Some(sample_exec(Some(1))),
+                duration_us: 10,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            },
+            // Skipped by fail-fast
+            CheckRunOutcome {
+                spec: sample_spec("skipped"),
+                result: None,
+                duration_us: 0,
+                passed: false,
+                skipped_by_fail_fast: true,
+                cancelled_by_fail_fast: false,
+            },
+            // Cancelled by fail-fast
+            CheckRunOutcome {
+                spec: sample_spec("cancelled"),
+                result: Some(sample_exec(None)),
+                duration_us: 5,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: true,
+            },
+            // Not run due to call budget exhaustion (result: None)
+            CheckRunOutcome {
+                spec: sample_spec("not-run"),
+                result: None,
+                duration_us: 0,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            },
+        ];
+        assert_eq!(count_failed_check_outcomes(&outcomes), 1);
     }
 }

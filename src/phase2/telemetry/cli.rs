@@ -132,7 +132,7 @@ pub fn format_summary_markdown(
     if checks_failed_total > 0 {
         let _ = writeln!(
             out,
-            "- **Check Failures:** {checks_failed_total} failed check/verify runs (tool calls succeeded)",
+            "- **Check Failures:** {checks_failed_total} failed check/verify runs",
         );
     }
 

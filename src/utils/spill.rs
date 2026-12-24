@@ -1,7 +1,7 @@
 //! Port of `src/utils/spill.ts`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -172,11 +172,32 @@ pub fn format_spill_byte_size(bytes: usize) -> String {
 
 #[must_use]
 pub fn format_spill_footer(file_path: &Path, byte_length: usize) -> String {
-    format!(
-        "\n... [Full output saved: {} ({}); inspect with read_file(StartLine, EndLine) or batch_search]",
-        file_path.display(),
-        format_spill_byte_size(byte_length)
-    )
+    format_spill_footer_with_cap(file_path, byte_length, byte_length, false)
+}
+
+/// Formats the inline spill footer, explicitly reporting when the spill file hit the per-file
+/// byte cap so callers know omitted content must be read from original source files.
+#[must_use]
+pub fn format_spill_footer_with_cap(
+    file_path: &Path,
+    byte_length: usize,
+    original_bytes: usize,
+    capped: bool,
+) -> String {
+    if capped {
+        format!(
+            "\n... [Output saved (capped at {} of {}): {}; inspect with read_file(StartLine, EndLine) or batch_search, and read omitted ranges from original source files]",
+            format_spill_byte_size(byte_length),
+            format_spill_byte_size(original_bytes),
+            file_path.display(),
+        )
+    } else {
+        format!(
+            "\n... [Full output saved: {} ({}); inspect with read_file(StartLine, EndLine) or batch_search]",
+            file_path.display(),
+            format_spill_byte_size(byte_length)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,29 +285,20 @@ fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
     Some(real_spill)
 }
 
-fn is_spill_filename(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("spill-") else {
-        return false;
-    };
-    let Some(body) = rest.strip_suffix(".txt") else {
-        return false;
-    };
-    let mut parts = body.splitn(2, '-');
-    let Some(ts) = parts.next() else {
-        return false;
-    };
+fn spill_filename_tool(name: &str) -> Option<&str> {
+    let body = name.strip_prefix("spill-")?.strip_suffix(".txt")?;
+    let (ts, tail) = body.split_once('-')?;
     if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Some(tail) = parts.next() else {
-        return false;
-    };
-    let Some((tool, hex_part)) = tail.rsplit_once('-') else {
-        return false;
-    };
-    !tool.is_empty() && !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+    let (tool, hex_part) = tail.rsplit_once('-')?;
+    (!tool.is_empty() && !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(tool)
 }
 
+/// Rotates spill files with TTL cleanup across the directory and per-tool count retention so
+/// high-volume spills from one tool (e.g. `read_slices`/`quick_outline`) cannot evict unread
+/// spill files from another tool (e.g. `batch_search`).
 pub fn rotate_spill_files(
     spill_dir: &Path,
     keep_file_name: &str,
@@ -298,12 +310,12 @@ pub fn rotate_spill_files(
         return;
     };
     let cutoff = now_ms.saturating_sub(ttl_ms);
-    let mut survivors: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut survivors_by_tool: BTreeMap<String, Vec<(String, PathBuf, u64)>> = BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_spill_filename(&name) {
+        let Some(tool) = spill_filename_tool(&name).map(str::to_owned) else {
             continue;
-        }
+        };
         let full = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
@@ -320,24 +332,29 @@ pub fn rotate_spill_files(
             let _ = std::fs::remove_file(&full);
             continue;
         }
-        survivors.push((name, full, mtime_ms));
+        survivors_by_tool
+            .entry(tool)
+            .or_default()
+            .push((name, full, mtime_ms));
     }
     let limit = max_files.max(1);
-    if survivors.len() <= limit {
-        return;
-    }
-    survivors.sort_by(|a, b| {
-        if a.0 == keep_file_name && b.0 != keep_file_name {
-            return std::cmp::Ordering::Less;
+    for mut survivors in survivors_by_tool.into_values() {
+        if survivors.len() <= limit {
+            continue;
         }
-        if b.0 == keep_file_name && a.0 != keep_file_name {
-            return std::cmp::Ordering::Greater;
-        }
-        b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0))
-    });
-    for (name, full, _) in survivors.into_iter().skip(limit) {
-        if name != keep_file_name {
-            let _ = std::fs::remove_file(full);
+        survivors.sort_by(|a, b| {
+            if a.0 == keep_file_name && b.0 != keep_file_name {
+                return std::cmp::Ordering::Less;
+            }
+            if b.0 == keep_file_name && a.0 != keep_file_name {
+                return std::cmp::Ordering::Greater;
+            }
+            b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0))
+        });
+        for (name, full, _) in survivors.into_iter().skip(limit) {
+            if name != keep_file_name {
+                let _ = std::fs::remove_file(full);
+            }
         }
     }
 }
@@ -427,9 +444,11 @@ impl SpillReservation {
             SPILL_MAX_FILES,
             SPILL_TTL_MS,
         );
-        Some(format_spill_footer(
+        Some(format_spill_footer_with_cap(
             &self.paths.spill_dir.join(written_name),
             self.capped.bytes,
+            self.capped.original_bytes,
+            self.capped.capped,
         ))
     }
 }
@@ -444,7 +463,12 @@ pub fn reserve_spill(options: &ReserveSpillOptions<'_>) -> Option<SpillReservati
     let now_ms = options.now_ms.unwrap_or_else(now_epoch_ms);
     let initial_hex = random_hex_12();
     let cand_name = build_spill_filename(options.tool, now_ms, &initial_hex);
-    let cand_footer = format_spill_footer(&paths.spill_dir.join(cand_name), capped.bytes);
+    let cand_footer = format_spill_footer_with_cap(
+        &paths.spill_dir.join(cand_name),
+        capped.bytes,
+        capped.original_bytes,
+        capped.capped,
+    );
     let footer_chars = utf16_len(&cand_footer);
     let footer_bytes = cand_footer.len();
 
@@ -532,7 +556,12 @@ pub fn write_spill_file(
         SPILL_TTL_MS,
     );
     let file_path = paths.spill_dir.join(&written_name);
-    let footer = format_spill_footer(&file_path, capped.bytes);
+    let footer = format_spill_footer_with_cap(
+        &file_path,
+        capped.bytes,
+        capped.original_bytes,
+        capped.capped,
+    );
     Some(WriteSpillResult {
         file_path,
         file_name: written_name,

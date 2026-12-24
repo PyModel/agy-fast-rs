@@ -20,8 +20,15 @@ use agy_fast::phase2::telemetry::{TelemetryFilter, aggregate_events};
 use agy_fast::tools::apply_edits::run_apply_edits;
 use agy_fast::tools::read_slices::run_read_slices;
 use agy_fast::tools::run_checks::run_checks;
+use agy_fast::utils::output_filter::{
+    FenceTracker, clamp_text_to_wire_bytes, json_string_encoded_len,
+};
+use agy_fast::utils::spill::{
+    ReserveSpillOptions, SPILL_MAX_FILE_BYTES, SPILL_MAX_FILES, SpillToolName, reserve_spill,
+    write_spill_file,
+};
 use agy_fast::utils::telemetry::{
-    CallStats, ReadEventsResult, TelemetrySurface, build_event, extract_batch_size,
+    CallStats, ReadEventsResult, TelemetryEvent, TelemetrySurface, build_event, extract_batch_size,
     scope_call_stats,
 };
 
@@ -577,6 +584,10 @@ async fn s9_run_checks_and_apply_edits_record_checks_failed_without_mcp_is_error
         md.contains("Check Failures:** 2 failed check/verify runs"),
         "expected check failure count in summary markdown:\n{md}"
     );
+    assert!(
+        !md.contains("(tool calls succeeded)"),
+        "summary must not falsely claim every counted tool call succeeded:\n{md}"
+    );
     Ok(())
 }
 
@@ -673,5 +684,291 @@ fn s13_test_runner_env_guards_telemetry_and_spill_without_cargo_manifest_dir() -
     let mut map = HashMap::new();
     map.insert("PYTEST_CURRENT_TEST".to_owned(), "test_x".to_owned());
     assert!(agy_fast::utils::env_flags::is_test_runner_env(Some(&map)));
+    Ok(())
+}
+
+#[test]
+fn suggest_merge_preserves_uncovered_tool_corrupted_args_warning() -> TestResult {
+    let mut metrics = analyze_transcript_sessions(&[]);
+    metrics.agy_corrupted_arg_calls = 3;
+    metrics.agy_corrupted_arg_last_ms = Some(2 * 3_600_000);
+
+    let doctor = json!({
+        "toolLoading": { "effective": "lazy", "acpEagerRisk": true },
+        "hostCompat": { "editsFormat": "string" }
+    });
+
+    // Without telemetry or with only string-mode-covered apply_edits corruption, string mode
+    // keeps the benchmark recommendation informational.
+    let info_recs =
+        generate_tuning_recommendations_with_telemetry(Some(&metrics), Some(&doctor), None);
+    let info_corrupted = info_recs
+        .iter()
+        .find(|r| r.id == "corrupted-host-args")
+        .ok_or("expected informational corrupted-host-args")?;
+    assert_eq!(info_corrupted.severity, "info");
+
+    // When telemetry shows corruption on an uncovered tool (`batch_search`), even after a quiet
+    // window, the merged recommendations must retain a `warn` targeting `batch_search`.
+    let make_ev =
+        |tool: &str, hour: u64, err: Option<&str>| -> Result<TelemetryEvent, serde_json::Error> {
+            serde_json::from_value(json!({
+                "v": 1, "ts_ms": hour * 3_600_000, "surface": "mcp", "tool": tool, "ws": "ws:1",
+                "total_us": 1000, "batch_size": 2, "ok": err.is_none(), "error_code": err,
+            }))
+        };
+    let mut events = vec![
+        make_ev("batch_search", 1, Some("corrupted_host_args"))?,
+        make_ev("batch_search", 2, Some("corrupted_host_args"))?,
+    ];
+    for _ in 0..110 {
+        events.push(make_ev("batch_search", 30, None)?);
+    }
+    let summary = aggregate_events(
+        &ReadEventsResult {
+            events,
+            ..ReadEventsResult::default()
+        },
+        &TelemetryFilter::default(),
+    );
+    let warn_recs = generate_tuning_recommendations_with_telemetry(
+        Some(&metrics),
+        Some(&doctor),
+        Some(&summary),
+    );
+    let corrupted = warn_recs
+        .iter()
+        .find(|r| r.id == "corrupted-host-args" || r.id == "telemetry-corrupted-host-args")
+        .ok_or("expected uncovered-tool corrupted-args warning")?;
+    assert_eq!(corrupted.severity, "warn", "{corrupted:?}");
+    assert!(
+        corrupted.command.contains("batch_search") && corrupted.rationale.contains("batch_search"),
+        "expected batch_search guidance: {corrupted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wire_clamp_preserves_spill_footer_for_escape_heavy_read_slices() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws = home.join("ws");
+    let spill_dir = home.join("spills");
+    fs::create_dir_all(&ws)?;
+
+    // Dense quotes and backslashes exceed both raw 9.6 KB (triggering spill) and JSON-encoded
+    // 16 KB wire limit (triggering dispatcher wire clamp).
+    let mut dense = String::new();
+    let escapes = "\\\"".repeat(48);
+    for i in 0..120 {
+        let _ = writeln!(dense, "line_{i:03} = \"{escapes}\";");
+    }
+    fs::write(ws.join("escaped.txt"), &dense)?;
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "audit-escape-wire", "version": "1.0"}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read_slices",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "lineRanges": ["escaped.txt:1-120"]
+                }
+            }
+        }),
+    ];
+    let spill_str = spill_dir.to_string_lossy().into_owned();
+    let resps = mcp_session(
+        &home,
+        &ws,
+        &[("AGY_FAST_SPILL", "1"), ("AGY_FAST_SPILL_DIR", &spill_str)],
+        &requests,
+    )?;
+    let resp = response_by_id(&resps, 2).ok_or("missing read_slices response")?;
+    assert!(
+        resp.to_string().len() <= 16_384,
+        "MCP JSON response exceeded wire limit: {}",
+        resp.to_string().len()
+    );
+    let text = resp
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .ok_or("missing response text")?;
+    assert!(
+        text.contains("[truncated for wire budget]"),
+        "expected dispatcher wire clamp to fire on escape-heavy payload:\n{text}"
+    );
+    assert!(
+        text.contains("Full output saved:") && text.contains("-read_slices-"),
+        "wire clamp must preserve spill footer on escape-heavy output:\n{text}"
+    );
+    assert!(
+        FenceTracker::scan(text).closing_fence().is_none(),
+        "wire clamp must leave fences balanced"
+    );
+
+    // Direct clamp_text_to_wire_bytes check with open fence + capped footer.
+    let fenced_capped = format!(
+        "```json\n{}\n... [Output saved (capped at 2.00 MB of 3.00 MB): /tmp/spill-1-read_slices-abcdef123456.txt; inspect with read_file(StartLine, EndLine) or batch_search, and read omitted ranges from original source files]",
+        "\"\\".repeat(800)
+    );
+    let clamped = clamp_text_to_wire_bytes(&fenced_capped, 1024, 64);
+    assert!(json_string_encoded_len(&clamped) <= 1024 - 64);
+    assert!(clamped.contains("Output saved (capped at 2.00 MB of 3.00 MB):"));
+    assert!(FenceTracker::scan(&clamped).closing_fence().is_none());
+    Ok(())
+}
+
+#[test]
+fn spill_capped_footer_is_honest_and_rotation_isolates_tools() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let spill_dir = home.join("spills");
+    fs::create_dir_all(&spill_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&spill_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let env = HashMap::from([
+        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+        (
+            "USERPROFILE".to_owned(),
+            home.to_string_lossy().into_owned(),
+        ),
+        ("AGY_FAST_SPILL".to_owned(), "1".to_owned()),
+        (
+            "AGY_FAST_SPILL_DIR".to_owned(),
+            spill_dir.to_string_lossy().into_owned(),
+        ),
+    ]);
+
+    // Capped write_spill_file reports capped status instead of "Full output saved".
+    let capped_written = write_spill_file(
+        SpillToolName::ReadSlices,
+        &"a".repeat(8192),
+        Some(&env),
+        Some(2048),
+    )
+    .ok_or("expected capped write_spill_file")?;
+    assert!(capped_written.capped);
+    assert!(!capped_written.footer.contains("Full output saved:"));
+    assert!(
+        capped_written.footer.contains("Output saved (capped at ")
+            && capped_written.footer.contains("original source files"),
+        "unexpected capped footer: {}",
+        capped_written.footer
+    );
+
+    // Capped reserve_spill (> 2 MiB) reserves exact footer width and commits honest capped footer.
+    let huge = "z".repeat(SPILL_MAX_FILE_BYTES + 4096);
+    let mut res = reserve_spill(&ReserveSpillOptions {
+        tool: SpillToolName::ReadSlices,
+        raw_content: &huge,
+        total_max_chars: 9600,
+        total_max_bytes: 9600,
+        available_body_chars: 9000,
+        available_body_bytes: 9000,
+        min_body_chars: None,
+        min_body_bytes: None,
+        max_footer_share: None,
+        env: Some(&env),
+        now_ms: Some(1_800_000_000_000),
+    })
+    .ok_or("expected huge spill reservation")?;
+    let footer = res.commit().ok_or("expected huge spill commit")?;
+    assert!(!footer.contains("Full output saved:"));
+    assert!(footer.contains("Output saved (capped at "));
+    assert_eq!(footer.len(), res.footer_bytes);
+
+    // Telemetry wire_clamped detection recognizes the capped footer.
+    let stats = CallStats::default();
+    let ev = build_event(
+        TelemetrySurface::Mcp,
+        "read_slices",
+        &home,
+        1000,
+        1,
+        100,
+        u64::try_from(footer.len()).unwrap_or(0),
+        &footer,
+        false,
+        &stats,
+    );
+    assert!(ev.wire_clamped);
+
+    // Cross-tool rotation isolation: high-volume read_slices/quick_outline spills must not evict
+    // unexpired batch_search spill files.
+    let isolated_dir = home.join("spills-isolated");
+    fs::create_dir_all(&isolated_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&isolated_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut iso_env = env;
+    iso_env.insert(
+        "AGY_FAST_SPILL_DIR".to_owned(),
+        isolated_dir.to_string_lossy().into_owned(),
+    );
+    let mut batch_files = Vec::new();
+    for i in 0..SPILL_MAX_FILES {
+        let written = write_spill_file(
+            SpillToolName::BatchSearch,
+            &format!("batch search payload {i}"),
+            Some(&iso_env),
+            None,
+        )
+        .ok_or("expected batch_search spill")?;
+        batch_files.push(written.file_path);
+    }
+    for i in 0..(SPILL_MAX_FILES + 5) {
+        let _ = write_spill_file(
+            SpillToolName::ReadSlices,
+            &format!("read_slices payload {i}"),
+            Some(&iso_env),
+            None,
+        )
+        .ok_or("expected read_slices spill")?;
+        let _ = write_spill_file(
+            SpillToolName::QuickOutline,
+            &format!("quick_outline payload {i}"),
+            Some(&iso_env),
+            None,
+        )
+        .ok_or("expected quick_outline spill")?;
+    }
+    for path in &batch_files {
+        assert!(
+            path.is_file(),
+            "batch_search spill must survive read_slices/quick_outline rotation: {}",
+            path.display()
+        );
+    }
+    let count_for = |tool: &str| -> std::io::Result<usize> {
+        Ok(fs::read_dir(&isolated_dir)?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(&format!("-{tool}-"))
+            })
+            .count())
+    };
+    assert_eq!(count_for("batch_search")?, SPILL_MAX_FILES);
+    assert_eq!(count_for("read_slices")?, SPILL_MAX_FILES);
+    assert_eq!(count_for("quick_outline")?, SPILL_MAX_FILES);
     Ok(())
 }

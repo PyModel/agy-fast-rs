@@ -253,7 +253,7 @@ async fn run_session_start_with_payload(
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
-    let updater_notice_fut = async {
+    let updater_prep_fut = async {
         if is_subagent {
             return None;
         }
@@ -268,11 +268,7 @@ async fn run_session_start_with_payload(
             if claim_background_check(&settings, &updater_plugin_dir, &current_version, &env) {
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
-            if stable_prefix_only {
-                None
-            } else {
-                consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
-            }
+            Some((updater_plugin_dir, env, current_version))
         })
         .await
         .ok()
@@ -319,15 +315,30 @@ async fn run_session_start_with_payload(
         }
     };
 
-    let (snapshot_opt, oversized_rule_res, update_notice, compat_notice, ()) = tokio::join!(
+    let (snapshot_opt, oversized_rule_res, updater_prep, compat_notice, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
-        updater_notice_fut,
+        updater_prep_fut,
         compat_notice_fut,
         swarm_fut,
     );
     let oversized_rule_files = oversized_rule_res.unwrap_or_default();
     let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
+
+    // Mutate update-notice state only after concurrent work completes, right before writing the
+    // response, so cancelled/aborted joins never drop a one-shot update notice.
+    let update_notice = if !stable_prefix_only
+        && let Some((updater_plugin_dir, env, current_version)) = updater_prep
+    {
+        tokio::task::spawn_blocking(move || {
+            consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
 
     let plan_notice = plan_mode::plan_notice(payload).map(str::to_owned);
 

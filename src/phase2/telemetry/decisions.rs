@@ -44,6 +44,37 @@ impl TelemetryDecisionContext<'_> {
             && tools.iter().all(|t| tool_mitigated_by_string_mode(t))
     }
 
+    /// Returns `(command, rationale, severity)` for `corrupted_host_args`, accounting for which
+    /// tools actually recorded corruption when known.
+    #[must_use]
+    pub(crate) fn corrupted_args_guidance_for_tools(
+        &self,
+        tools: &BTreeSet<String>,
+    ) -> (String, String, &'static str) {
+        let mitigated_all = self.corrupted_args_mitigated_for_tools(tools);
+        let unmitigated_tools: Vec<&str> = tools
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !tool_mitigated_by_string_mode(t))
+            .collect();
+        let (command, rationale) = if !mitigated_all
+            && self.corrupted_args_already_mitigated()
+            && let Some(&first_tool) = unmitigated_tools.first()
+        {
+            (
+                format!("agy-fast telemetry errors --tool {first_tool}"),
+                format!(
+                    "editsFormat=string mitigates apply_edits/read_slices only; {} still recorded call_mcp_tool argument corruption and needs host-level inspection or built-in fallback.",
+                    unmitigated_tools.join(", ")
+                ),
+            )
+        } else {
+            self.corrupted_args_fix()
+        };
+        let severity = if mitigated_all { "info" } else { "warn" };
+        (command, rationale, severity)
+    }
+
     /// The one config change that addresses collapsed `call_mcp_tool` arguments on this
     /// host, as `(command, rationale)`.
     #[must_use]
@@ -136,27 +167,8 @@ pub fn evaluate_telemetry_decisions_with_context(
     // every affected tool and works cleanly over the quiet window.
     let solved = mitigated_all && summary.corrupted_args_quiet_until.is_some();
     if corrupted_count >= 2 && !solved {
-        let unmitigated_tools: Vec<&str> = summary
-            .corrupted_arg_tools
-            .iter()
-            .map(String::as_str)
-            .filter(|t| !tool_mitigated_by_string_mode(t))
-            .collect();
-        let (command, rationale) = if !mitigated_all
-            && ctx.corrupted_args_already_mitigated()
-            && let Some(&first_tool) = unmitigated_tools.first()
-        {
-            (
-                format!("agy-fast telemetry errors --tool {first_tool}"),
-                format!(
-                    "editsFormat=string mitigates apply_edits/read_slices only; {} still recorded call_mcp_tool argument corruption and needs host-level inspection or built-in fallback.",
-                    unmitigated_tools.join(", ")
-                ),
-            )
-        } else {
-            ctx.corrupted_args_fix()
-        };
-        let severity = if mitigated_all { "info" } else { "warn" };
+        let (command, rationale, severity) =
+            ctx.corrupted_args_guidance_for_tools(&summary.corrupted_arg_tools);
         recs.push(TuningRecommendation {
             id: "telemetry-corrupted-host-args".to_owned(),
             severity: severity.to_owned(),

@@ -534,6 +534,7 @@ pub fn build_event(
         .unwrap_or(output_text.as_bytes());
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
         || memchr::memmem::find(tail_bytes, b"Full output saved:").is_some()
+        || memchr::memmem::find(tail_bytes, b"Output saved (capped at ").is_some()
         || memchr::memmem::find(tail_bytes, b"[truncated:").is_some()
         || memchr::memmem::find(tail_bytes, b"[output truncated").is_some();
     let (error_code, error_summary) = classify_error(
