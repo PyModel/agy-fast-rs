@@ -426,9 +426,26 @@ mod tests {
             hash: "a".repeat(64),
         }];
         let mut g = CallGraph::new(files, symbols, Vec::new(), offsets, names);
-        g.rebuild_edges()?;
+        g.rebuild_edges(&|| Ok(()))?;
         g.validate()?;
         Ok(g)
+    }
+
+    #[test]
+    fn cancelled_assembly_preserves_the_last_complete_edges() -> Result<(), String> {
+        let mut graph = graph_from_specs(&[("target", &[]), ("caller", &["target"])])?;
+        let before = graph.clone();
+        let checks = std::cell::Cell::new(0);
+        let result = graph.rebuild_edges(&|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                return Err("cancelled".to_owned());
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err("cancelled".to_owned()));
+        assert_eq!(graph, before);
+        Ok(())
     }
 
     #[test]

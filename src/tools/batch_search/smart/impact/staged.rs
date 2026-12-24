@@ -33,10 +33,10 @@ pub(super) async fn manifest(root: &Path, budget: &ImpactBudget) -> Result<Strin
         budget,
     )
     .await?;
-    if truncated || files.contains('\u{fffd}') {
+    if truncated {
         return Err("impact @staged could not read the complete index listing".to_owned());
     }
-    Ok(files)
+    String::from_utf8(files).map_err(|_| "impact @staged index paths must be UTF-8".to_owned())
 }
 
 pub(super) fn contains_path(files: &str, scope: &str) -> bool {
@@ -113,14 +113,13 @@ pub(super) async fn load(
     let (blobs, mut truncated) = parse_manifest(files, budget)?;
     let mut extracted = Vec::with_capacity(blobs.len());
     let mut pending = blobs.as_slice();
-    let mut batch_limit = MAX_BLOB_BATCH;
     while !pending.is_empty() {
         // Git prints blob objects verbatim in argument order. Bound both command length
         // and stdout, then verify the framing before assigning bytes to any source path.
         let mut total = 0;
         let mut args = vec!["show", "--no-textconv", "--no-color", "--no-ext-diff"];
         let mut count = 0;
-        for blob in pending.iter().take(batch_limit) {
+        for blob in pending.iter().take(MAX_BLOB_BATCH) {
             if total + blob.size > MAX_BATCH_BYTES {
                 break;
             }
@@ -130,25 +129,12 @@ pub(super) async fn load(
         }
         args.push("--");
         let (out, clipped) = run_git(root, true, &args, total + 1, budget).await?;
-        if count == 0 || clipped {
+        if count == 0 || clipped || out.len() != total {
             return Err("impact @staged incomplete blob data".to_owned());
         }
-        if out.len() != total {
-            // The process API decodes output. Isolate a legacy encoding whose decoded
-            // byte count no longer matches Git's size, preserving the other records.
-            if count > 1 {
-                batch_limit = count / 2;
-            } else {
-                truncated = true;
-                pending = &pending[1..];
-                batch_limit = MAX_BLOB_BATCH;
-            }
-            continue;
-        }
-        batch_limit = MAX_BLOB_BATCH;
         let (batch, rest) = pending.split_at(count);
         pending = rest;
-        let mut bytes = out.as_bytes();
+        let mut bytes = out.as_slice();
         for blob in batch {
             budget.check()?;
             let (body, tail) = bytes.split_at(blob.size);
@@ -159,6 +145,7 @@ pub(super) async fn load(
                 blob.language,
                 content_sha256(body),
                 body,
+                &|| budget.check().is_err(),
             ) else {
                 truncated = true;
                 continue;
@@ -167,7 +154,7 @@ pub(super) async fn load(
         }
     }
     budget.check()?;
-    let graph = assemble_call_graph(extracted.iter())?;
+    let graph = assemble_call_graph(extracted.iter(), &|| budget.check())?;
     Ok(LoadedCallGraph {
         graph: Arc::new(graph),
         truncated,
