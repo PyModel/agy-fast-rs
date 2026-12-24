@@ -17,7 +17,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 
-use crate::tools::batch_search::dedup::is_test_path;
 use crate::utils::workspace_cache::{lock_recover, norm_cache_path};
 
 use self::build::{CachedGraphFile, build_or_refresh_workspace_graph};
@@ -38,11 +37,43 @@ struct WorkspaceGraphEntry {
 
 #[derive(Default)]
 struct GlobalCallGraphCache {
+    generation: u64,
     workspaces: IndexMap<String, WorkspaceGraphEntry>,
     total_bytes: usize,
 }
 
 impl GlobalCallGraphCache {
+    fn invalidate(&mut self, keys: &[String]) {
+        self.generation = self.generation.wrapping_add(1);
+        let mut freed_total = 0usize;
+        for ws in self.workspaces.values_mut() {
+            for key in keys {
+                ws.dirty_files.insert(key.clone());
+                if let Some(removed) = ws.files.shift_remove(key) {
+                    ws.approx_bytes = ws.approx_bytes.saturating_sub(removed.approx_bytes);
+                    freed_total = freed_total.saturating_add(removed.approx_bytes);
+                }
+                if cfg!(target_os = "macos") {
+                    let lower = key.to_lowercase();
+                    let matched: Vec<String> = ws
+                        .files
+                        .keys()
+                        .filter(|k| k.to_lowercase() == lower)
+                        .cloned()
+                        .collect();
+                    for m in matched {
+                        ws.dirty_files.insert(m.clone());
+                        if let Some(removed) = ws.files.shift_remove(&m) {
+                            ws.approx_bytes = ws.approx_bytes.saturating_sub(removed.approx_bytes);
+                            freed_total = freed_total.saturating_add(removed.approx_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(freed_total);
+    }
+
     fn evict_to_budget(&mut self) {
         while self.workspaces.len() > MAX_CACHED_WORKSPACES
             || self.total_bytes > MAX_CALL_GRAPH_CACHE_BYTES
@@ -55,13 +86,17 @@ impl GlobalCallGraphCache {
         }
     }
 
-    fn insert_entry(&mut self, root_key: String, entry: WorkspaceGraphEntry) {
+    fn publish(&mut self, generation: u64, root_key: String, entry: WorkspaceGraphEntry) -> bool {
+        if self.generation != generation {
+            return false;
+        }
         if let Some(old) = self.workspaces.shift_remove(&root_key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(entry.approx_bytes);
         self.workspaces.insert(root_key, entry);
         self.evict_to_budget();
+        true
     }
 }
 
@@ -88,17 +123,28 @@ pub(crate) struct WarmCallerSummary {
 /// # Errors
 /// Returns an error if CSR assembly fails.
 pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGraph, String> {
+    load_graph(&CALL_GRAPH_CACHE, root, timeout_ms)
+}
+
+fn load_graph(
+    store: &Mutex<GlobalCallGraphCache>,
+    root: &Path,
+    timeout_ms: u64,
+) -> Result<LoadedCallGraph, String> {
     let root_key = norm_cache_path(root);
-    let snapshot = {
-        let cache = lock_recover(&CALL_GRAPH_CACHE);
-        cache.workspaces.get(&root_key).map(|entry| {
-            (
-                entry.files.clone(),
-                Arc::clone(&entry.graph),
-                entry.dirty_files.clone(),
-                entry.truncated,
-            )
-        })
+    let (generation, snapshot) = {
+        let cache = lock_recover(store);
+        (
+            cache.generation,
+            cache.workspaces.get(&root_key).map(|entry| {
+                (
+                    entry.files.clone(),
+                    Arc::clone(&entry.graph),
+                    entry.dirty_files.clone(),
+                    entry.truncated,
+                )
+            }),
+        )
     };
 
     let mut loaded_from_disk = false;
@@ -128,11 +174,11 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
                     truncated: false,
                     approx_bytes,
                 };
-                lock_recover(&CALL_GRAPH_CACHE).insert_entry(root_key, entry);
+                lock_recover(store).publish(generation, root_key, entry);
             }
             return Ok(LoadedCallGraph {
                 graph,
-                truncated: prev_truncated,
+                truncated: prev_truncated || generation != lock_recover(store).generation,
             });
         }
         return Ok(LoadedCallGraph {
@@ -144,8 +190,10 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
     let graph_arc = Arc::new(built.graph);
     // A partial scan must never replace a complete snapshot or supply caller hints.
     if built.truncated {
-        let mut cache = lock_recover(&CALL_GRAPH_CACHE);
-        if let Some(old) = cache.workspaces.shift_remove(&root_key) {
+        let mut cache = lock_recover(store);
+        if cache.generation == generation
+            && let Some(old) = cache.workspaces.shift_remove(&root_key)
+        {
             cache.total_bytes = cache.total_bytes.saturating_sub(old.approx_bytes);
         }
         return Ok(LoadedCallGraph {
@@ -153,7 +201,9 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
             truncated: true,
         });
     }
-    save_graph_to_disk(root, &graph_arc, &built.files);
+    if generation == lock_recover(store).generation {
+        save_graph_to_disk(root, &graph_arc, &built.files);
+    }
 
     let entry = WorkspaceGraphEntry {
         files: built.files,
@@ -162,11 +212,12 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
         truncated: built.truncated,
         approx_bytes: built.approx_bytes,
     };
-    lock_recover(&CALL_GRAPH_CACHE).insert_entry(root_key, entry);
+    // A write can invalidate even a cold build before it publishes its first entry.
+    let published = lock_recover(store).publish(generation, root_key, entry);
 
     Ok(LoadedCallGraph {
         graph: graph_arc,
-        truncated: built.truncated,
+        truncated: !published,
     })
 }
 
@@ -174,23 +225,34 @@ pub(crate) fn get_or_build(root: &Path, timeout_ms: u64) -> Result<LoadedCallGra
 /// Returns `None` if any file in the workspace has been invalidated since the last build.
 #[must_use]
 pub(crate) fn get_warm_only(root: &Path) -> Option<Arc<CallGraph>> {
+    warm_snapshot(&CALL_GRAPH_CACHE, root)
+}
+
+fn warm_snapshot(store: &Mutex<GlobalCallGraphCache>, root: &Path) -> Option<Arc<CallGraph>> {
     let root_key = norm_cache_path(root);
-    let cache = lock_recover(&CALL_GRAPH_CACHE);
-    cache
-        .workspaces
-        .get(&root_key)
-        .filter(|entry| entry.dirty_files.is_empty())
-        .map(|entry| Arc::clone(&entry.graph))
+    let graph = {
+        let cache = lock_recover(store);
+        let entry = cache.workspaces.get(&root_key)?;
+        if !entry.dirty_files.is_empty() {
+            return None;
+        }
+        Arc::clone(&entry.graph)
+    };
+    if !build::matches_workspace(root, &graph) {
+        return None;
+    }
+    let cache = lock_recover(store);
+    let current = cache.workspaces.get(&root_key)?;
+    (current.dirty_files.is_empty() && Arc::ptr_eq(&current.graph, &graph)).then_some(graph)
 }
 
 /// Summarize external callers and transitive linked tests of symbols defined in `rel_path`
 /// from an already-warm, clean graph. Never triggers a cold build.
 #[must_use]
 pub(crate) fn summarize_warm_file_callers(
-    root: &Path,
+    graph: &CallGraph,
     rel_path: &str,
 ) -> Option<WarmCallerSummary> {
-    let graph = get_warm_only(root)?;
     let target_rel = normalize_path_filter(rel_path);
     let target_file_id = graph
         .files
@@ -233,7 +295,7 @@ pub(crate) fn summarize_warm_file_callers(
             let caller_file = usize::try_from(caller_sym.file_id)
                 .ok()
                 .and_then(|idx| graph.files.get(idx));
-            let caller_is_test = caller_file.is_some_and(|f| is_test_path(&f.path));
+            let caller_is_test = graph.is_test_symbol(caller_id);
 
             if is_external && next_depth == 1 {
                 caller_ids.insert(caller_id);
@@ -245,7 +307,7 @@ pub(crate) fn summarize_warm_file_callers(
                     }
                 }
             }
-            if is_external && caller_is_test {
+            if caller_is_test {
                 linked_test_ids.insert(caller_id);
             }
             if visited.insert(caller_id) {
@@ -276,39 +338,13 @@ pub(crate) fn invalidate_paths(paths: &[PathBuf]) {
         return;
     }
     let keys: Vec<String> = paths.iter().map(|p| norm_cache_path(p)).collect();
-    let mut cache = lock_recover(&CALL_GRAPH_CACHE);
-    let mut freed_total = 0usize;
-    for ws in cache.workspaces.values_mut() {
-        for key in &keys {
-            ws.dirty_files.insert(key.clone());
-            if let Some(removed) = ws.files.shift_remove(key) {
-                ws.approx_bytes = ws.approx_bytes.saturating_sub(removed.approx_bytes);
-                freed_total = freed_total.saturating_add(removed.approx_bytes);
-            }
-            if cfg!(target_os = "macos") {
-                let lower = key.to_lowercase();
-                let matched: Vec<String> = ws
-                    .files
-                    .keys()
-                    .filter(|k| k.to_lowercase() == lower)
-                    .cloned()
-                    .collect();
-                for m in matched {
-                    ws.dirty_files.insert(m.clone());
-                    if let Some(removed) = ws.files.shift_remove(&m) {
-                        ws.approx_bytes = ws.approx_bytes.saturating_sub(removed.approx_bytes);
-                        freed_total = freed_total.saturating_add(removed.approx_bytes);
-                    }
-                }
-            }
-        }
-    }
-    cache.total_bytes = cache.total_bytes.saturating_sub(freed_total);
+    lock_recover(&CALL_GRAPH_CACHE).invalidate(&keys);
 }
 
 /// Clear all in-memory call-graph caches across workspaces.
 pub(crate) fn clear() {
     let mut cache = lock_recover(&CALL_GRAPH_CACHE);
+    cache.generation = cache.generation.wrapping_add(1);
     cache.workspaces.clear();
     cache.total_bytes = 0;
 }
@@ -367,6 +403,7 @@ mod tests {
                     id,
                     file_id: 0,
                     kind: "function".to_owned(),
+                    is_inline_test: false,
                     name: (*name).to_owned(),
                     signature: format!("pub fn {name}()"),
                     start_line: id + 1,
@@ -441,9 +478,32 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_blocks_an_inflight_cold_publication() {
+        let mut cache = GlobalCallGraphCache::default();
+        let before = cache.generation;
+        cache.invalidate(&["caller.rs".to_owned()]);
+        let entry = WorkspaceGraphEntry {
+            files: IndexMap::new(),
+            graph: Arc::new(CallGraph::default()),
+            dirty_files: HashSet::new(),
+            truncated: false,
+            approx_bytes: 17,
+        };
+        assert!(!cache.publish(before, "root".to_owned(), entry.clone()));
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.workspaces.is_empty());
+        let current = cache.generation;
+        assert!(cache.publish(current, "root".to_owned(), entry.clone()));
+        cache.invalidate(&["caller.rs".to_owned()]);
+        assert!(!cache.publish(current, "root".to_owned(), entry));
+        assert!(cache.workspaces["root"].dirty_files.contains("caller.rs"));
+        assert_eq!(cache.total_bytes, 17);
+    }
+
+    #[test]
     fn invalidate_paths_updates_total_bytes_and_blocks_warm_reads()
     -> Result<(), Box<dyn std::error::Error>> {
-        clear();
+        let store = Mutex::new(GlobalCallGraphCache::default());
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src"))?;
@@ -452,14 +512,14 @@ mod tests {
         std::fs::write(&file_a, "pub fn leaf() -> u32 { 1 }\n")?;
         std::fs::write(&file_b, "pub fn caller() -> u32 { leaf() }\n")?;
 
-        let _ = get_or_build(root, 5_000)?;
-        assert!(get_warm_only(root).is_some());
-        let before_total = lock_recover(&CALL_GRAPH_CACHE).total_bytes;
+        let _ = load_graph(&store, root, 5_000)?;
+        assert!(warm_snapshot(&store, root).is_some());
+        let before_total = lock_recover(&store).total_bytes;
         assert!(before_total > 0);
 
-        invalidate_paths(&[file_a]);
+        lock_recover(&store).invalidate(&[norm_cache_path(&file_a)]);
         let (after_total, ws_bytes) = {
-            let cache = lock_recover(&CALL_GRAPH_CACHE);
+            let cache = lock_recover(&store);
             let sum: usize = cache.workspaces.values().map(|w| w.approx_bytes).sum();
             (cache.total_bytes, sum)
         };
@@ -469,7 +529,7 @@ mod tests {
         );
         assert!(after_total < before_total);
         assert!(
-            get_warm_only(root).is_none(),
+            warm_snapshot(&store, root).is_none(),
             "dirty graph must not be served via get_warm_only"
         );
         Ok(())

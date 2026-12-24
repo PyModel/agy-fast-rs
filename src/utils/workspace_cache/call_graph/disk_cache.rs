@@ -196,6 +196,7 @@ fn reconstruct_cached_files(
         let raw_calls = graph.raw_call_names.get(start..end)?.to_vec();
         symbols_by_file.get_mut(file_idx)?.push(ExtractedSymbol {
             kind: sym.kind.clone(),
+            is_inline_test: sym.is_inline_test,
             name: sym.name.clone(),
             signature: sym.signature.clone(),
             start_line: sym.start_line,
@@ -280,7 +281,7 @@ mod tests {
         fs::create_dir_all(root.path().join("src"))?;
         fs::write(
             root.path().join("src/lib.rs"),
-            "pub fn leaf() -> u32 { 1 }\npub fn caller() -> u32 { leaf() }\n",
+            "pub fn leaf() -> u32 { 1 }\npub fn caller() -> u32 { leaf() }\n#[test]\nfn checks_leaf() { leaf(); }\n",
         )?;
         let built = build_or_refresh_workspace_graph(
             root.path(),
@@ -298,6 +299,16 @@ mod tests {
             .ok_or("expected valid roundtrip load")?;
         assert_eq!(loaded_graph, built.graph);
         assert_eq!(loaded_files.len(), built.files.len());
+        let test_id = loaded_graph.resolve_symbol("checks_leaf", None)?;
+        assert!(loaded_graph.is_test_symbol(test_id));
+        let restored = loaded_files.values().next().ok_or("missing source file")?;
+        assert!(
+            restored
+                .extracted
+                .symbols
+                .iter()
+                .any(|s| s.name == "checks_leaf" && s.is_inline_test)
+        );
 
         // Cold reload into validator returns None when workspace is unchanged, and rebuilds
         // cleanly when a file changes on disk.
@@ -324,8 +335,16 @@ mod tests {
         .ok_or("modified file must trigger incremental refresh")?;
         assert!(refreshed.graph.symbols.iter().any(|s| s.name == "leaf_v2"));
 
-        // Tampered payload rejected.
         let raw = fs::read_to_string(&cache.path)?;
+        let mut previous: PersistedGraphEnvelope = serde_json::from_str(&raw)?;
+        previous.version = 2;
+        fs::write(&cache.path, serde_json::to_vec(&previous)?)?;
+        assert!(
+            cache.load(root.path()).is_none(),
+            "old graphs omit test metadata"
+        );
+
+        // Tampered payload rejected.
         fs::write(&cache.path, raw.replace("leaf", "evil"))?;
         assert!(cache.load(root.path()).is_none());
 

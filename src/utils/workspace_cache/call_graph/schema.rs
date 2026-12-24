@@ -9,11 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::tools::batch_search::dedup::is_test_path;
+use crate::utils::fs_utils::to_posix_path;
 use crate::utils::workspace_cache::bounded_edit_distance;
 
 /// Current serialized schema version for optional disk-cached graphs.
 #[cfg(unix)]
-pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 2;
+pub(crate) const GRAPH_SCHEMA_VERSION: u32 = 3;
 
 /// Cross-file names defined more often than this are treated as ambiguous generic names
 /// (`get`, `new`, `run`, ...) and only linked to candidate files referenced by the source
@@ -48,6 +50,8 @@ pub(crate) struct GraphSymbol {
     pub(crate) kind: String,
     /// Symbol identifier name.
     pub(crate) name: String,
+    /// The declaration has a test attribute, independent of its source path.
+    pub(crate) is_inline_test: bool,
     /// Normalized declaration header line.
     pub(crate) signature: String,
     /// 1-indexed inclusive start line.
@@ -154,6 +158,18 @@ impl CallGraph {
             .ok()
             .and_then(|idx| self.callees(idx))
             .is_some_and(|targets| targets.binary_search(&a).is_ok())
+    }
+
+    #[must_use]
+    pub(crate) fn is_test_symbol(&self, id: u32) -> bool {
+        let Some(symbol) = usize::try_from(id).ok().and_then(|i| self.symbols.get(i)) else {
+            return false;
+        };
+        symbol.is_inline_test
+            || usize::try_from(symbol.file_id)
+                .ok()
+                .and_then(|i| self.files.get(i))
+                .is_some_and(|file| is_test_path(&file.path))
     }
 
     /// Resolve metadata for zero-based `id`.
@@ -466,7 +482,7 @@ impl CallGraph {
         let filter = file_filter.map(normalize_path_filter);
         let mut matches: Vec<(u32, &str, u32)> = Vec::new();
         for (idx, symbol) in self.symbols.iter().enumerate() {
-            if symbol.name != trimmed {
+            if symbol.kind == "impl" || symbol.name != trimmed {
                 continue;
             }
             let Some(file) = self
@@ -626,22 +642,12 @@ pub(crate) fn is_type_declaration(kind: &str) -> bool {
 /// True when `text` contains `needle` as a whole identifier token.
 #[must_use]
 pub(crate) fn contains_identifier(text: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let mut start = None;
-    for (index, ch) in text.char_indices() {
-        if ch.is_alphanumeric() || ch == '_' {
-            if start.is_none() {
-                start = Some(index);
-            }
-        } else if let Some(token_start) = start.take()
-            && text.get(token_start..index) == Some(needle)
-        {
-            return true;
-        }
-    }
-    start.is_some_and(|token_start| text.get(token_start..) == Some(needle))
+    identifiers(text).any(|token| token == needle)
+}
+
+pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|token| !token.is_empty())
 }
 
 fn edge_slice<'a>(
@@ -727,11 +733,9 @@ fn import_identifier_tokens(signature: &str) -> Vec<String> {
 }
 
 pub(crate) fn normalize_path_filter(input: &str) -> String {
-    let mut normalized = input.trim().replace('\\', "/");
-    while let Some(rest) = normalized.strip_prefix("./") {
-        normalized = rest.to_owned();
-    }
-    normalized
+    to_posix_path(std::path::Path::new(input.trim()))
+        .trim_start_matches("./")
+        .to_owned()
 }
 
 pub(crate) fn path_matches_filter(path: &str, filter: &str) -> bool {

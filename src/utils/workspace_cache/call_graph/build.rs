@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 
 use crate::utils::fs_utils::{
-    DecodeTextBufferOptions, FileFingerprint, WalkOptions, decode_text_buffer,
-    fingerprint_from_meta, is_likely_binary, read_regular_file_nofollow_bounded, to_posix_path,
-    walk_files_sync,
+    DecodeTextBufferOptions, FileFingerprint, WalkOptions, WalkResult, decode_text_buffer,
+    fingerprint_from_meta, read_regular_file_nofollow_bounded, to_posix_path, walk_files_sync,
 };
 use crate::utils::workspace_cache::{
     content_sha256, fingerprint_matches, is_racy_mtime, norm_cache_path, now_ms_u128,
@@ -54,6 +53,67 @@ struct ExtractTask {
     racy_cached: Option<([u8; 32], CachedGraphFile)>,
 }
 
+fn walk_sources(root: &Path, timeout_ms: u64) -> WalkResult {
+    walk_files_sync(
+        root,
+        &WalkOptions {
+            max_files: MAX_GRAPH_FILES,
+            max_dirs: Some(MAX_GRAPH_DIRS),
+            respect_gitignore: true,
+            require_git_for_gitignore: true,
+            ignore_boundary_root: Some(root),
+            include_hidden: false,
+            timeout_ms: Some(timeout_ms.min(12_000)),
+            ..WalkOptions::default()
+        },
+    )
+}
+
+/// An edit can race with changes outside the server. Validate the source set and
+/// bytes once per edit batch, without rebuilding the graph or holding its lock.
+pub(super) fn matches_workspace(root: &Path, graph: &CallGraph) -> bool {
+    const BUDGET_MS: u64 = 100;
+    let deadline = Instant::now() + Duration::from_millis(BUDGET_MS);
+    let walked = walk_sources(root, BUDGET_MS);
+    if walked.truncated
+        || walked.timed_out
+        || walked.dirs_truncated
+        || walked.permission_denied_count > 0
+    {
+        return false;
+    }
+    let mut remaining = 8 * 1024 * 1024_u64;
+    let mut files: HashMap<_, _> = graph
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.hash.as_str()))
+        .collect();
+    for rel in &walked.files {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let path = to_posix_path(Path::new(rel));
+        if language_for_path(&path).is_none() {
+            continue;
+        }
+        let Some(expected) = files.remove(path.as_str()) else {
+            return false;
+        };
+        let Ok(bytes) = read_regular_file_nofollow_bounded(
+            &root.join(rel),
+            remaining.min(MAX_INDEX_FILE_BYTES),
+            false,
+        ) else {
+            return false;
+        };
+        if hex::encode(content_sha256(&bytes)) != expected {
+            return false;
+        }
+        remaining = remaining.saturating_sub(bytes.len() as u64);
+    }
+    files.is_empty() && Instant::now() < deadline
+}
+
 /// Incrementally build or refresh a workspace's `CallGraph`.
 ///
 /// Returns `Ok(None)` when `existing` was supplied, `dirty_files` was empty, and every
@@ -68,19 +128,7 @@ pub(crate) fn build_or_refresh_workspace_graph(
     timeout_ms: u64,
 ) -> Result<Option<BuiltWorkspaceGraph>, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(500));
-    let walked = walk_files_sync(
-        root,
-        &WalkOptions {
-            max_files: MAX_GRAPH_FILES,
-            max_dirs: Some(MAX_GRAPH_DIRS),
-            respect_gitignore: true,
-            require_git_for_gitignore: true,
-            ignore_boundary_root: Some(root),
-            include_hidden: false,
-            timeout_ms: Some(timeout_ms.min(12_000)),
-            ..WalkOptions::default()
-        },
-    );
+    let walked = walk_sources(root, timeout_ms);
     let mut truncated = walked.truncated
         || walked.timed_out
         || walked.dirs_truncated
@@ -277,9 +325,6 @@ pub(crate) fn extract_source(
     hash: [u8; 32],
     bytes: &[u8],
 ) -> Option<ExtractedFile> {
-    if is_likely_binary(bytes) {
-        return None;
-    }
     let decoded = decode_text_buffer(
         bytes,
         &DecodeTextBufferOptions {
@@ -335,6 +380,7 @@ pub(crate) fn assemble_call_graph<'a>(
                 id: sym_id,
                 file_id,
                 kind: sym.kind.clone(),
+                is_inline_test: sym.is_inline_test,
                 name: sym.name.clone(),
                 signature: sym.signature.clone(),
                 start_line: sym.start_line,

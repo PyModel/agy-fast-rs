@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::impact::{
-    ContractKind, ImpactContract, ImpactNode, ImpactOptions, ImpactTarget, LinkedTest,
+    ContractScope, ImpactContract, ImpactNode, ImpactOptions, ImpactTarget, LinkedTest,
     LinkedTestSymbol, analyze_impact_id, push_node_section, sort_nodes,
 };
 use super::schema::{CallGraph, is_public_symbol};
@@ -30,6 +30,7 @@ pub(crate) struct ChangedLineRange {
     pub(crate) start_line: u32,
     pub(crate) end_line: u32,
     pub(crate) deletion_anchor: bool,
+    removes_lines: bool,
 }
 
 impl ChangedLineRange {
@@ -48,11 +49,41 @@ impl ChangedLineRange {
 pub(crate) struct ChangedImpactReport {
     pub(crate) staged: bool,
     pub(crate) diff_truncated: bool,
+    pub(crate) diffusion_truncated: bool,
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) symbols: Vec<ImpactTarget>,
     pub(crate) callers: Vec<ImpactNode>,
     pub(crate) contracts: Vec<ImpactContract>,
     pub(crate) linked_tests: Vec<LinkedTest>,
+}
+
+impl ChangedImpactReport {
+    pub(crate) fn notes(&self) -> String {
+        let mut notes = String::new();
+        if self.diff_truncated {
+            notes.push_str("\n... [git diff output truncated at 2 MiB — narrow 'path']");
+        }
+        if self.diffusion_truncated {
+            notes.push_str("\n... [diffusion truncated — some caller scores may be incomplete]");
+        }
+        // Git and the graph reader cannot atomically capture a shared snapshot.
+        if self.staged {
+            notes
+                .push_str("\n[Git diff and graph read separately — concurrent index changes may misidentify symbols.]");
+        } else {
+            notes.push_str(
+                "\n[Git diff and graph read separately — concurrent working tree edits may misidentify symbols.]",
+            );
+        }
+        if self.files.iter().any(|file| {
+            file.ranges.is_empty() || file.ranges.iter().any(|range| range.removes_lines)
+        }) {
+            notes.push_str(
+                "\n[Post-edit graph only — removed symbols and their callers are not assessed.]",
+            );
+        }
+        notes
+    }
 }
 
 /// Parse a multi-file `git diff --unified=0 --no-renames` output into post-edit changed files.
@@ -163,7 +194,7 @@ fn parse_hunk_new_range(line: &str) -> Option<ChangedLineRange> {
         .strip_prefix("@@ ")
         .and_then(|rest| rest.split_once(" @@").map(|(range, _)| range))?;
     let mut sides = header.split_whitespace();
-    let _old = sides.next()?;
+    let removes_lines = !sides.next()?.ends_with(",0");
     let new_side = sides.next()?;
     let value = new_side.strip_prefix('+')?;
     let (start, length) = match value.split_once(',') {
@@ -175,14 +206,53 @@ fn parse_hunk_new_range(line: &str) -> Option<ChangedLineRange> {
             start_line: start,
             end_line: start,
             deletion_anchor: true,
+            removes_lines,
         })
     } else {
         Some(ChangedLineRange {
             start_line: start,
             end_line: start.saturating_add(length - 1),
             deletion_anchor: false,
+            removes_lines,
         })
     }
+}
+
+fn intersecting_symbols(
+    graph: &CallGraph,
+    files: &[ChangedFile],
+    check_budget: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<ImpactTarget>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ranges: BTreeMap<_, _> = files.iter().map(|f| (f.path.as_str(), &f.ranges)).collect();
+    let mut targets = Vec::new();
+    for symbol in &graph.symbols {
+        check_budget()?;
+        let Some(file) = graph.files.get(symbol.file_id as usize) else {
+            continue;
+        };
+        let Some(changes) = ranges.get(file.path.as_str()) else {
+            continue;
+        };
+        if changes
+            .iter()
+            .any(|range| range.intersects_symbol(symbol.start_line, symbol.end_line))
+            && let Some(meta) = graph.symbol_meta(symbol.id)
+        {
+            targets.push(ImpactTarget {
+                public: is_public_symbol(&meta),
+                id: meta.id,
+                name: meta.name,
+                kind: meta.kind,
+                path: meta.path,
+                line: meta.start_line,
+                end_line: meta.end_line,
+            });
+        }
+    }
+    Ok(targets)
 }
 
 /// Analyze pre-fetched git diff text against `graph`, optionally scoped to `path_scope`.
@@ -196,6 +266,7 @@ pub(crate) fn analyze_changed_diff(
     path_scope: Option<&str>,
     diff_truncated: bool,
     options: &ImpactOptions,
+    check_budget: &dyn Fn() -> Result<(), String>,
 ) -> Result<ChangedImpactReport, String> {
     if options.depth == 0 {
         return Err("impact depth must be at least 1".to_owned());
@@ -209,51 +280,24 @@ pub(crate) fn analyze_changed_diff(
         })
         .collect();
 
-    let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
-    for file in &files {
-        let Some(file_id) = graph
-            .files
-            .iter()
-            .position(|entry| entry.path == file.path)
-            .and_then(|idx| u32::try_from(idx).ok())
-        else {
-            continue;
-        };
-        for symbol in graph.symbols.iter().filter(|sym| {
-            sym.file_id == file_id
-                && file
-                    .ranges
-                    .iter()
-                    .any(|range| range.intersects_symbol(sym.start_line, sym.end_line))
-        }) {
-            if let Some(meta) = graph.symbol_meta(symbol.id) {
-                let public = is_public_symbol(&meta);
-                changed_symbols
-                    .entry(meta.id)
-                    .or_insert_with(|| ImpactTarget {
-                        id: meta.id,
-                        name: meta.name,
-                        kind: meta.kind,
-                        path: meta.path,
-                        line: meta.start_line,
-                        end_line: meta.end_line,
-                        public,
-                    });
-            }
-        }
-    }
-
+    check_budget()?;
+    let changed_symbols = intersecting_symbols(graph, &files, check_budget)?;
+    let mut diffusion_truncated = false;
     let mut callers = BTreeMap::<u32, ImpactNode>::new();
-    let mut contracts = BTreeMap::<(ContractKind, String, u32, String), ImpactContract>::new();
+    let mut scope = ContractScope::default();
     let mut tests = BTreeMap::<String, BTreeMap<(u32, String, String), LinkedTestSymbol>>::new();
 
-    for target in changed_symbols.values() {
-        let report = analyze_impact_id(graph, target.id, options)?;
+    for target in &changed_symbols {
+        check_budget()?;
+        let report = analyze_impact_id(graph, target.id, options, &mut scope)?;
+        check_budget()?;
+        diffusion_truncated |= report.diffusion.truncated;
         for node in report
             .direct_callers
             .iter()
             .chain(report.transitive_callers.iter())
         {
+            check_budget()?;
             callers
                 .entry(node.id)
                 .and_modify(|existing| {
@@ -262,23 +306,11 @@ pub(crate) fn analyze_changed_diff(
                 })
                 .or_insert_with(|| node.clone());
         }
-        for contract in report
-            .contracts
-            .into_iter()
-            .filter(|c| c.kind != ContractKind::Import)
-        {
-            contracts
-                .entry((
-                    contract.kind,
-                    contract.path.clone(),
-                    contract.line,
-                    contract.signature.clone(),
-                ))
-                .or_insert(contract);
-        }
         for linked_test in report.linked_tests {
+            check_budget()?;
             let symbols = tests.entry(linked_test.path).or_default();
             for sym in linked_test.symbols {
+                check_budget()?;
                 symbols
                     .entry((sym.line, sym.name.clone(), sym.kind.clone()))
                     .and_modify(|existing| {
@@ -290,6 +322,7 @@ pub(crate) fn analyze_changed_diff(
         }
     }
 
+    check_budget()?;
     let mut callers: Vec<ImpactNode> = callers.into_values().collect();
     sort_nodes(&mut callers);
     let linked_tests = tests
@@ -303,10 +336,11 @@ pub(crate) fn analyze_changed_diff(
     Ok(ChangedImpactReport {
         staged,
         diff_truncated,
+        diffusion_truncated,
         files,
-        symbols: changed_symbols.into_values().collect(),
+        symbols: changed_symbols,
         callers,
-        contracts: contracts.into_values().collect(),
+        contracts: scope.collect(graph, false, check_budget)?,
         linked_tests,
     })
 }
@@ -339,12 +373,6 @@ pub(crate) fn render_changed_human(report: &ChangedImpactReport, limit: usize) -
         }
         out.push('\n');
     }
-    if report.diff_truncated {
-        let _ = writeln!(
-            out,
-            "  ... [git diff output truncated at 2 MiB — narrow 'path']"
-        );
-    }
     let _ = writeln!(out, "touched symbols ({}):", report.symbols.len());
     for target in report.symbols.iter().take(limit) {
         let _ = writeln!(
@@ -372,7 +400,9 @@ pub(crate) fn render_changed_human(report: &ChangedImpactReport, limit: usize) -
             let _ = writeln!(out, "    {} L{}", sym.name, sym.line);
         }
     }
-    out.trim_end().to_owned()
+    out.pop();
+    out.push_str(&report.notes());
+    out
 }
 
 #[cfg(test)]

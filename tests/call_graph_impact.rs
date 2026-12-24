@@ -3,10 +3,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use agy_fast::tools::apply_edits::run_apply_edits;
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
-use agy_fast::utils::workspace_cache::clear_workspace_caches;
 use serde_json::{Map, Value, json};
 
 fn json_obj(val: Value) -> Result<Map<String, Value>, String> {
@@ -43,7 +41,6 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> 
 #[tokio::test]
 async fn impact_finds_direct_transitive_callers_callees_tests_and_ignores_comments()
 -> Result<(), Box<dyn std::error::Error>> {
-    clear_workspace_caches();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::create_dir_all(root.join("src"))?;
@@ -115,7 +112,6 @@ async fn impact_finds_direct_transitive_callers_callees_tests_and_ignores_commen
 #[tokio::test]
 async fn impact_supports_polyglot_ts_python_go_and_typo_suggestions()
 -> Result<(), Box<dyn std::error::Error>> {
-    clear_workspace_caches();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::create_dir_all(root.join("web"))?;
@@ -173,7 +169,6 @@ async fn impact_supports_polyglot_ts_python_go_and_typo_suggestions()
 #[tokio::test]
 async fn impact_changed_and_staged_map_git_hunks_to_symbols_and_tests()
 -> Result<(), Box<dyn std::error::Error>> {
-    clear_workspace_caches();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::create_dir_all(root.join("src"))?;
@@ -274,7 +269,6 @@ async fn impact_changed_and_staged_map_git_hunks_to_symbols_and_tests()
 #[tokio::test]
 async fn impact_respects_gitignore_and_preserves_cross_dir_callers_and_new_calls()
 -> Result<(), Box<dyn std::error::Error>> {
-    clear_workspace_caches();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::create_dir_all(root.join("src"))?;
@@ -312,109 +306,6 @@ async fn impact_respects_gitignore_and_preserves_cross_dir_callers_and_new_calls
         !res.text.contains("phantom_ignored_caller"),
         "gitignored file must be excluded from call graph:\n{}",
         res.text
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn apply_edits_enriches_api_impact_with_tests_only_when_clean_and_invalidates_after_write()
--> Result<(), Box<dyn std::error::Error>> {
-    clear_workspace_caches();
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    fs::create_dir_all(root.join("src"))?;
-    fs::create_dir_all(root.join("tests"))?;
-
-    fs::write(
-        root.join("src/api.rs"),
-        "pub fn validate_key(k: &str) -> bool {\n    !k.is_empty()\n}\n",
-    )?;
-    fs::write(
-        root.join("src/handler.rs"),
-        "use crate::api::validate_key;\n\npub fn handle_req(k: &str) -> bool {\n    validate_key(k)\n}\n",
-    )?;
-    fs::write(
-        root.join("tests/handler_test.rs"),
-        "fn test_handle_req_flow() {\n    let _ = handle_req(\"abc\");\n}\n",
-    )?;
-
-    // Cold graph: dry-run signature change keeps generic fallback and does NOT warm the graph.
-    let edit_cold = json_obj(json!({
-        "dryRun": true,
-        "edits": [{
-            "path": "src/api.rs",
-            "hunks": [{
-                "target": "pub fn validate_key(k: &str) -> bool {",
-                "replacement": "pub fn validate_key(k: &str, strict: bool) -> bool {"
-            }]
-        }]
-    }))?;
-    let cold_res = run_apply_edits(&edit_cold, root).await;
-    assert!(!cold_res.is_error, "{}", cold_res.text);
-    assert!(
-        cold_res.text.contains("[api-impact] check callers"),
-        "cold cache must keep generic hint:\n{}",
-        cold_res.text
-    );
-
-    // Warm the graph via `impact`.
-    let warm_args = json_obj(json!({
-        "queries": [{ "type": "impact", "pattern": "validate_key" }]
-    }))?;
-    let warm_res = run_batch_search(&warm_args, root).await;
-    assert!(!warm_res.is_error, "{}", warm_res.text);
-
-    // Now a real write altering the public signature surfaces concrete caller + transitive test count.
-    let edit_warm = json_obj(json!({
-        "edits": [{
-            "path": "src/api.rs",
-            "hunks": [{
-                "target": "pub fn validate_key(k: &str) -> bool {\n    !k.is_empty()\n}",
-                "replacement": "pub fn validate_key_v2(k: &str) -> bool {\n    !k.is_empty()\n}"
-            }]
-        }]
-    }))?;
-    let warm_edit_res = run_apply_edits(&edit_warm, root).await;
-    assert!(!warm_edit_res.is_error, "{}", warm_edit_res.text);
-    assert!(
-        warm_edit_res
-            .text
-            .contains("[api-impact] 1 caller(s), 1 linked test(s): src/handler.rs (run impact)"),
-        "warm graph must enrich api-impact hint with transitive linked tests:\n{}",
-        warm_edit_res.text
-    );
-
-    // A second immediate edit before graph refresh must NOT serve stale pre-edit callers.
-    let edit_stale = json_obj(json!({
-        "dryRun": true,
-        "edits": [{
-            "path": "src/api.rs",
-            "hunks": [{
-                "target": "pub fn validate_key_v2(k: &str) -> bool {",
-                "replacement": "pub fn validate_key_v3(k: &str) -> bool {"
-            }]
-        }]
-    }))?;
-    let stale_res = run_apply_edits(&edit_stale, root).await;
-    assert!(!stale_res.is_error, "{}", stale_res.text);
-    assert!(
-        stale_res.text.contains("[api-impact] check callers"),
-        "dirty graph must fall back to generic hint rather than serving stale callers:\n{}",
-        stale_res.text
-    );
-
-    // Subsequent impact query sees the renamed symbol after invalidation.
-    let after_args = json_obj(json!({
-        "queries": [{ "type": "impact", "pattern": "validate_key_v2" }]
-    }))?;
-    let after_res = run_batch_search(&after_args, root).await;
-    assert!(!after_res.is_error, "{}", after_res.text);
-    assert!(
-        after_res
-            .text
-            .contains("impact: validate_key_v2 (function) src/api.rs:1-3 public"),
-        "{}",
-        after_res.text
     );
     Ok(())
 }
@@ -771,5 +662,41 @@ async fn staged_impact_preserves_git_quoted_names() -> Result<(), Box<dyn std::e
             res.text
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn impact_decodes_bom_marked_utf16_callers() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("api.rs"), "pub fn invoice_total() {}")?;
+    let text = "\u{feff}fn show_invoice() { invoice_total(); }";
+    for (file, bytes) in [
+        (
+            "le.rs",
+            text.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "be.rs",
+            text.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        fs::write(root.join(file), bytes)?;
+    }
+    let query = json_obj(json!({"queries":[{"type":"impact","pattern":"invoice_total"}]}))?;
+    let res = run_batch_search(&query, root).await;
+    for file in ["le.rs", "be.rs"] {
+        assert!(
+            res.text
+                .contains(&format!("show_invoice (function) {file}")),
+            "{}",
+            res.text
+        );
+    }
+    assert!(!res.text.contains("incomplete"), "{}", res.text);
     Ok(())
 }

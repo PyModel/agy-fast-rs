@@ -1,16 +1,12 @@
 //! Blast-radius, linked-test, and API/schema contract analysis over `CallGraph`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-
-use crate::tools::batch_search::dedup::is_test_path;
 
 use super::hk::{
     self, DEFAULT_DIFFUSION_TIME, DEFAULT_EPSILON, DiffusionConfig, DiffusionDirection,
 };
-use super::schema::{
-    CallGraph, SymbolMeta, contains_identifier, is_public_symbol, is_type_declaration,
-};
+use super::schema::{CallGraph, identifiers, is_public_symbol, is_type_declaration};
 
 /// Default maximum BFS hop depth for impact traversal.
 pub(crate) const DEFAULT_IMPACT_DEPTH: usize = 4;
@@ -139,17 +135,21 @@ pub(crate) fn analyze_impact_named(
         return Err("impact depth must be at least 1".to_owned());
     }
     let target_id = graph.resolve_symbol(symbol, options.file.as_deref())?;
-    analyze_impact_id(graph, target_id, options)
+    let mut scope = ContractScope::default();
+    let mut report = analyze_impact_id(graph, target_id, options, &mut scope)?;
+    report.contracts = scope.collect(graph, true, &|| Ok(()))?;
+    Ok(report)
 }
 
-/// Compute blast radius, diffusion scores, linked tests, and API contracts for `target_id`.
+/// Compute the impact of one target and extend the shared contract search.
 ///
 /// # Errors
 /// Returns an error if `depth == 0`, `target_id` is missing, or diffusion bounds are invalid.
-pub(crate) fn analyze_impact_id(
-    graph: &CallGraph,
+pub(super) fn analyze_impact_id<'a>(
+    graph: &'a CallGraph,
     target_id: u32,
     options: &ImpactOptions,
+    scope: &mut ContractScope<'a>,
 ) -> Result<ImpactReport, String> {
     if options.depth == 0 {
         return Err("impact depth must be at least 1".to_owned());
@@ -193,7 +193,7 @@ pub(crate) fn analyze_impact_id(
 
     let mut test_groups: BTreeMap<String, Vec<LinkedTestSymbol>> = BTreeMap::new();
     for node in direct_callers.iter().chain(indirect_callers.iter()) {
-        if !is_test_path(&node.path) {
+        if !graph.is_test_symbol(node.id) {
             continue;
         }
         test_groups
@@ -222,11 +222,14 @@ pub(crate) fn analyze_impact_id(
         })
         .collect();
 
-    let mut blast_ids: BTreeSet<u32> = BTreeSet::new();
-    blast_ids.insert(target_id);
-    blast_ids.extend(incoming_distances.keys().copied());
-    blast_ids.extend(outgoing_distances.keys().copied());
-    let contracts = collect_contracts(graph, &target_meta, &blast_ids);
+    let symbol = &graph.symbols[usize::try_from(target_id).map_err(|e| e.to_string())?];
+    scope.names.insert(&symbol.name);
+    scope
+        .signature_tokens
+        .extend(identifiers(&symbol.signature));
+    scope.blast_ids.insert(target_id);
+    scope.blast_ids.extend(incoming_distances.keys().copied());
+    scope.blast_ids.extend(outgoing_distances.keys().copied());
 
     Ok(ImpactReport {
         target,
@@ -235,7 +238,7 @@ pub(crate) fn analyze_impact_id(
         callees,
         transitive_callees: downstream_callees,
         linked_tests,
-        contracts,
+        contracts: Vec::new(),
         diffusion: DiffusionStats {
             iterations: diffusion.iterations,
             visited: diffusion.visited,
@@ -409,93 +412,94 @@ fn round_score(score: f64) -> f64 {
     (score * 1_000_000.0).round() / 1_000_000.0
 }
 
-fn collect_contracts(
-    graph: &CallGraph,
-    target: &SymbolMeta,
-    blast_ids: &BTreeSet<u32>,
-) -> Vec<ImpactContract> {
-    let mut contracts: BTreeMap<(ContractKind, String, u32, String), ImpactContract> =
-        BTreeMap::new();
-    for sym in &graph.symbols {
-        let Some(meta) = graph.symbol_meta(sym.id) else {
-            continue;
-        };
-        let public = is_public_symbol(&meta);
-        let type_decl = is_type_declaration(&meta.kind);
-        if !public && !type_decl {
-            continue;
-        }
-        let in_blast = blast_ids.contains(&meta.id) || meta.id == target.id;
-        let refs_target = contains_identifier(&meta.signature, &target.name);
-        let target_refs_type = type_decl && contains_identifier(&target.signature, &meta.name);
-        if !in_blast && !refs_target && !target_refs_type {
-            continue;
-        }
-        let kind = if type_decl {
-            ContractKind::TypeDeclaration
-        } else {
-            ContractKind::PublicApi
-        };
-        let contract = ImpactContract {
-            kind,
-            name: Some(meta.name),
-            path: meta.path,
-            line: meta.start_line,
-            signature: meta.signature,
-        };
-        contracts
-            .entry((
-                contract.kind,
-                contract.path.clone(),
-                contract.line,
-                contract.signature.clone(),
-            ))
-            .or_insert(contract);
-    }
+/// Union the targets before scanning public signatures. A multi-symbol diff
+/// needs the same contract only once, regardless of how many targets touch it.
+#[derive(Default)]
+pub(super) struct ContractScope<'a> {
+    names: HashSet<&'a str>,
+    signature_tokens: HashSet<&'a str>,
+    blast_ids: HashSet<u32>,
+}
 
-    for import in &graph.imports {
-        if !contains_identifier(&import.signature, &target.name) {
-            continue;
+impl ContractScope<'_> {
+    pub(super) fn collect(
+        &self,
+        graph: &CallGraph,
+        include_imports: bool,
+        check_budget: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Vec<ImpactContract>, String> {
+        if self.blast_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        let Some(file) = graph
-            .files
-            .get(usize::try_from(import.file_id).unwrap_or(usize::MAX))
-        else {
-            continue;
-        };
-        let contract = ImpactContract {
-            kind: ContractKind::Import,
-            name: None,
-            path: file.path.clone(),
-            line: import.line,
-            signature: import.signature.clone(),
-        };
-        contracts
-            .entry((
-                contract.kind,
-                contract.path.clone(),
-                contract.line,
-                contract.signature.clone(),
-            ))
-            .or_insert(contract);
-    }
+        let mut contracts: BTreeMap<(ContractKind, String, u32, String), ImpactContract> =
+            BTreeMap::new();
+        for sym in &graph.symbols {
+            check_budget()?;
+            let Some(meta) = graph.symbol_meta(sym.id) else {
+                continue;
+            };
+            let public = is_public_symbol(&meta);
+            let type_decl = is_type_declaration(&meta.kind);
+            if !public && !type_decl {
+                continue;
+            }
+            let in_blast = self.blast_ids.contains(&meta.id);
+            let refs_target = identifiers(&meta.signature).any(|word| self.names.contains(word));
+            let target_refs_type = type_decl && self.signature_tokens.contains(meta.name.as_str());
+            if !in_blast && !refs_target && !target_refs_type {
+                continue;
+            }
+            let kind = if type_decl {
+                ContractKind::TypeDeclaration
+            } else {
+                ContractKind::PublicApi
+            };
+            let contract = ImpactContract {
+                kind,
+                name: Some(meta.name),
+                path: meta.path,
+                line: meta.start_line,
+                signature: meta.signature,
+            };
+            contracts
+                .entry((
+                    contract.kind,
+                    contract.path.clone(),
+                    contract.line,
+                    contract.signature.clone(),
+                ))
+                .or_insert(contract);
+        }
 
-    let mut list: Vec<ImpactContract> = contracts.into_values().collect();
-    list.sort_by(|a, b| {
-        (
-            a.kind,
-            a.path.as_str(),
-            a.line,
-            a.signature.as_str(),
-            a.name.as_deref().unwrap_or(""),
-        )
-            .cmp(&(
-                b.kind,
-                b.path.as_str(),
-                b.line,
-                b.signature.as_str(),
-                b.name.as_deref().unwrap_or(""),
-            ))
-    });
-    list
+        if include_imports {
+            for import in &graph.imports {
+                check_budget()?;
+                if !identifiers(&import.signature).any(|word| self.names.contains(word)) {
+                    continue;
+                }
+                let Some(file) = graph
+                    .files
+                    .get(usize::try_from(import.file_id).unwrap_or(usize::MAX))
+                else {
+                    continue;
+                };
+                let contract = ImpactContract {
+                    kind: ContractKind::Import,
+                    name: None,
+                    path: file.path.clone(),
+                    line: import.line,
+                    signature: import.signature.clone(),
+                };
+                contracts
+                    .entry((
+                        contract.kind,
+                        contract.path.clone(),
+                        contract.line,
+                        contract.signature.clone(),
+                    ))
+                    .or_insert(contract);
+            }
+        }
+        Ok(contracts.into_values().collect())
+    }
 }

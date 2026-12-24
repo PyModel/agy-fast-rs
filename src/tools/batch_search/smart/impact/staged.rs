@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::tools::batch_search::QueryBudgetContext;
 use crate::utils::fs_utils::DEFAULT_IGNORE_DIRS;
 use crate::utils::workspace_cache::call_graph::LoadedCallGraph;
 use crate::utils::workspace_cache::call_graph::build::{
@@ -13,13 +12,13 @@ use crate::utils::workspace_cache::call_graph::build::{
 use crate::utils::workspace_cache::call_graph::extract::language_for_path;
 use crate::utils::workspace_cache::content_sha256;
 
-use super::run_git;
+use super::{ImpactBudget, run_git};
 
 const MAX_BLOB_BATCH: usize = 128;
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) async fn manifest(root: &Path, budget: &QueryBudgetContext) -> Result<String, String> {
+pub(super) async fn manifest(root: &Path, budget: &ImpactBudget) -> Result<String, String> {
     let (files, truncated) = run_git(
         root,
         true,
@@ -55,10 +54,14 @@ struct Blob<'a> {
     size: usize,
 }
 
-fn parse_manifest(files: &str) -> Result<(Vec<Blob<'_>>, bool), String> {
+fn parse_manifest<'a>(
+    files: &'a str,
+    budget: &ImpactBudget,
+) -> Result<(Vec<Blob<'a>>, bool), String> {
     let mut blobs = Vec::new();
     let mut truncated = false;
     for row in files.split_terminator('\0') {
+        budget.check()?;
         let mut fields = row.splitn(5, ' ');
         let (Some(mode), Some(stage), Some(size), Some(oid), Some(path)) = (
             fields.next(),
@@ -105,9 +108,9 @@ fn parse_manifest(files: &str) -> Result<(Vec<Blob<'_>>, bool), String> {
 pub(super) async fn load(
     root: &Path,
     files: &str,
-    budget: &QueryBudgetContext,
+    budget: &ImpactBudget,
 ) -> Result<LoadedCallGraph, String> {
-    let (blobs, mut truncated) = parse_manifest(files)?;
+    let (blobs, mut truncated) = parse_manifest(files, budget)?;
     let mut extracted = Vec::with_capacity(blobs.len());
     let mut pending = blobs.as_slice();
     let mut batch_limit = MAX_BLOB_BATCH;
@@ -147,9 +150,7 @@ pub(super) async fn load(
         pending = rest;
         let mut bytes = out.as_bytes();
         for blob in batch {
-            if budget.remaining_ms() == 0 {
-                return Err("impact @staged exceeded the call deadline".to_owned());
-            }
+            budget.check()?;
             let (body, tail) = bytes.split_at(blob.size);
             bytes = tail;
             let Some(source) = extract_source(
@@ -165,6 +166,7 @@ pub(super) async fn load(
             extracted.push(source);
         }
     }
+    budget.check()?;
     let graph = assemble_call_graph(extracted.iter())?;
     Ok(LoadedCallGraph {
         graph: Arc::new(graph),
