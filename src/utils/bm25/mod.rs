@@ -18,14 +18,9 @@ use crate::outliners::SymbolEntry;
 use crate::tools::batch_search::dedup::{is_low_entropy, is_noisy_path, tokenize_code_snippet};
 pub use crate::utils::code_tokens::tokenize_code_terms;
 
-#[expect(
-    unused_imports,
-    reason = "re-exported for downstream context_pack lexical seeding"
-)]
-pub(crate) use cache::load_or_index_file_chunks_arc;
 pub(crate) use cache::{
-    Bm25LoadOutcome, clear_cache, invalidate_paths, load_or_index_file_chunks_detailed,
-    prune_missing_files,
+    Bm25LoadOutcome, clear_cache, invalidate_paths, load_or_index_file_chunks_arc,
+    load_or_index_file_chunks_detailed, prune_missing_files,
 };
 
 /// Robertson/Zaragoza BM25 term-frequency saturation parameter.
@@ -351,7 +346,6 @@ pub(crate) fn chunk_file_for_bm25(
 
 /// Score chunk slices (avoiding deep per-chunk clones on warm queries) against `query`
 /// using Robertson/Zaragoza BM25.
-#[expect(dead_code, reason = "used by downstream context_pack lexical seeding")]
 #[must_use]
 pub(crate) fn score_bm25_chunk_groups(
     groups: &[Arc<[CachedBm25Chunk]>],

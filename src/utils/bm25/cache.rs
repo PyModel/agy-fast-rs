@@ -196,7 +196,6 @@ fn promote_entry_lru(cache: &mut GlobalBm25Cache, root_key: &str, file_key: &str
 
 /// Extract or reuse cached BM25 chunks (zero-clone `Arc` slice) for `(abs_path, rel_path)`
 /// under `root`. Returns `None` for unreadable, oversized, binary, or non-regular files.
-#[expect(dead_code, reason = "used by downstream context_pack lexical seeding")]
 pub(crate) fn load_or_index_file_chunks_arc(
     root: &Path,
     abs_path: &Path,
