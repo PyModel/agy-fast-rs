@@ -5,6 +5,7 @@ mod classify;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use super::content::{FileMatches, SearchLine};
 
@@ -31,11 +32,13 @@ pub(crate) fn format_noisy_divider(noisy_hits: usize, noisy_files: usize) -> Str
 }
 
 /// One file's prepared match lines plus optional inline per-line dedup notes,
-/// per-line collapsed duplicate counts, and noisy-group divider heading.
+/// per-line collapsed duplicate counts, collapsed match line numbers (used as context
+/// anchors by the renderer), and noisy-group divider heading.
 pub(super) struct PreparedFileMatches {
     pub(super) file: FileMatches,
     pub(super) line_notes: HashMap<usize, String>,
     pub(super) line_similar_counts: HashMap<usize, usize>,
+    pub(super) collapsed_match_lines: BTreeSet<usize>,
     pub(super) group_divider: Option<String>,
 }
 
@@ -43,6 +46,7 @@ pub(super) struct PreparedFileMatches {
 pub(super) struct PreparedMatchSet {
     pub(super) files: Vec<PreparedFileMatches>,
     pub(super) collapsed_duplicates: usize,
+    pub(super) dedup_skipped_budget: bool,
 }
 
 /// Reorders `files` so production source files precede noisy test/mock/generated
@@ -140,26 +144,45 @@ fn format_line_note(low_signal: bool, similar: &[(String, usize)]) -> Option<Str
     Some(note)
 }
 
+/// Check remaining call deadline every N items during dedup work to keep overhead
+/// negligible while preventing dedup from stalling sibling batch queries.
+const DEADLINE_CHECK_STRIDE: usize = 32;
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 /// Applies optional near-duplicate collapsing (`dedup`) and noisy-path grouping
 /// (`group_noisy`) while preserving only context lines attached to surviving matches.
+/// When `deadline` is reached before or during deduplication, falls back cleanly to
+/// un-deduplicated (optionally grouped) output with `dedup_skipped_budget = true`.
 pub(super) fn prepare_match_set(
     files: &[FileMatches],
     dedup: bool,
     group_noisy: bool,
     context_lines: usize,
+    deadline: Option<Instant>,
 ) -> PreparedMatchSet {
     if !dedup {
-        return prepare_grouped_only(files, group_noisy);
+        return prepare_grouped_only(files, group_noisy, false);
+    }
+    if deadline_expired(deadline) {
+        return prepare_grouped_only(files, group_noisy, true);
     }
 
     let mut context_by_file: Vec<HashMap<usize, SearchLine>> = Vec::with_capacity(files.len());
     let mut candidates = Vec::new();
+    let mut inspected = 0usize;
     for (file_idx, file) in files.iter().enumerate() {
         let mut ctx_map = HashMap::new();
         let noisy = is_noisy_file(file);
         let generated = file.is_generated_header || is_generated_path(&file.file);
         for line in &file.lines {
             if line.is_match {
+                if inspected.is_multiple_of(DEADLINE_CHECK_STRIDE) && deadline_expired(deadline) {
+                    return prepare_grouped_only(files, group_noisy, true);
+                }
+                inspected += 1;
                 let low_signal = generated || is_low_entropy(&line.text);
                 let tokens = tokenize_code_snippet(&line.text);
                 candidates.push(DedupCandidate {
@@ -178,14 +201,19 @@ pub(super) fn prepare_match_set(
     }
 
     // Stable sort keeps production, high-signal matches ahead of noisy/boilerplate
-    // matches so source hits win as canonical representatives.
-    candidates.sort_by_key(|c| (group_noisy && c.noisy, c.low_signal));
+    // matches so source hits always win as canonical representatives regardless of
+    // whether `groupNoisy` output grouping is enabled.
+    candidates.sort_by_key(|c| (c.noisy, c.low_signal));
 
     let mut groups: Vec<CollapsedGroup> = Vec::new();
     let mut inverted: HashMap<IndexKey, Vec<usize>> = HashMap::new();
+    let mut collapsed_lines_by_file: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); files.len()];
     let mut collapsed_duplicates = 0usize;
 
-    for candidate in candidates {
+    for (cand_idx, candidate) in candidates.into_iter().enumerate() {
+        if cand_idx.is_multiple_of(DEADLINE_CHECK_STRIDE) && deadline_expired(deadline) {
+            return prepare_grouped_only(files, group_noisy, true);
+        }
         let keys = index_keys(&candidate);
         let mut nearby = BTreeSet::new();
         for key in &keys {
@@ -212,6 +240,9 @@ pub(super) fn prepare_match_set(
 
         if let Some((group_idx, _)) = best {
             if let Some(group) = groups.get_mut(group_idx) {
+                if let Some(collapsed_set) = collapsed_lines_by_file.get_mut(candidate.file_idx) {
+                    collapsed_set.insert(candidate.line.line_number);
+                }
                 group
                     .similar
                     .push((candidate.file_path, candidate.line.line_number));
@@ -232,6 +263,7 @@ pub(super) fn prepare_match_set(
     assemble_prepared_files(
         files,
         &context_by_file,
+        &collapsed_lines_by_file,
         groups,
         group_noisy,
         context_lines,
@@ -239,7 +271,11 @@ pub(super) fn prepare_match_set(
     )
 }
 
-fn prepare_grouped_only(files: &[FileMatches], group_noisy: bool) -> PreparedMatchSet {
+fn prepare_grouped_only(
+    files: &[FileMatches],
+    group_noisy: bool,
+    dedup_skipped_budget: bool,
+) -> PreparedMatchSet {
     if !group_noisy {
         return PreparedMatchSet {
             files: files
@@ -248,10 +284,12 @@ fn prepare_grouped_only(files: &[FileMatches], group_noisy: bool) -> PreparedMat
                     file: file.clone(),
                     line_notes: HashMap::new(),
                     line_similar_counts: HashMap::new(),
+                    collapsed_match_lines: BTreeSet::new(),
                     group_divider: None,
                 })
                 .collect(),
             collapsed_duplicates: 0,
+            dedup_skipped_budget,
         };
     }
 
@@ -268,12 +306,14 @@ fn prepare_grouped_only(files: &[FileMatches], group_noisy: bool) -> PreparedMat
             file,
             line_notes: HashMap::new(),
             line_similar_counts: HashMap::new(),
+            collapsed_match_lines: BTreeSet::new(),
             group_divider,
         });
     }
     PreparedMatchSet {
         files: prepared,
         collapsed_duplicates: 0,
+        dedup_skipped_budget,
     }
 }
 
@@ -287,6 +327,7 @@ struct FileBucket {
 fn assemble_prepared_files(
     original_files: &[FileMatches],
     context_by_file: &[HashMap<usize, SearchLine>],
+    collapsed_lines_by_file: &[BTreeSet<usize>],
     groups: Vec<CollapsedGroup>,
     group_noisy: bool,
     context_lines: usize,
@@ -320,8 +361,9 @@ fn assemble_prepared_files(
         }
     }
 
-    // Order buckets stably: source before noisy, normal-signal files before pure low-signal files.
-    file_buckets.sort_by_key(|b| (b.tier_noisy, b.all_low_signal));
+    // Order buckets: grouped noisy files last (only when `group_noisy` is true), normal-signal
+    // files ahead of pure low-signal files, preserving original file order within each tier.
+    file_buckets.sort_by_key(|b| (b.tier_noisy, b.all_low_signal, b.file_idx));
 
     let mut noisy_hits = 0usize;
     let mut noisy_files = 0usize;
@@ -380,6 +422,11 @@ fn assemble_prepared_files(
             None
         };
 
+        let collapsed_match_lines = collapsed_lines_by_file
+            .get(bucket.file_idx)
+            .cloned()
+            .unwrap_or_default();
+
         prepared.push(PreparedFileMatches {
             file: FileMatches {
                 file: orig.file.clone(),
@@ -390,6 +437,7 @@ fn assemble_prepared_files(
             },
             line_notes,
             line_similar_counts,
+            collapsed_match_lines,
             group_divider,
         });
     }
@@ -397,6 +445,7 @@ fn assemble_prepared_files(
     PreparedMatchSet {
         files: prepared,
         collapsed_duplicates,
+        dedup_skipped_budget: false,
     }
 }
 
@@ -446,12 +495,30 @@ mod tests {
         assert!(!is_low_entropy("let total = compute_total(items, cfg);"));
         assert!(is_generated_path("src/api.pb.go") && !is_generated_path("src/generator.rs"));
         assert!(is_test_path("pkg/auth_test.go") && !is_test_path("src/contest.rs"));
+        assert!(!is_test_path("src/Contest.java"));
+        assert!(!is_test_path("src/Contest.kt"));
+        assert!(!is_test_path("src/Latest.cs"));
+        assert!(!is_test_path("src/CONTEST.java"));
+        assert!(is_test_path("src/OrderTest.java"));
+        assert!(is_test_path("src/OrderTests.kt"));
+        assert!(is_test_path("src/AuthSpec.cs"));
+        assert!(is_test_path("src/Test.java"));
+        assert!(is_test_path("src/order_test.java"));
         assert!(is_noisy_path("src/mocks/client.rs") && !is_noisy_path("src/client.rs"));
         assert!(has_generated_header(
             "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage pb\n"
         ));
+        assert!(has_generated_header(
+            "/*\n * Auto-generated by schema tool\n */\npub struct S;\n"
+        ));
         assert!(has_generated_header("# @generated\ndef build(): pass\n"));
         assert!(!has_generated_header("pub fn generated_by_hand() {}\n"));
+        assert!(!has_generated_header(
+            "pub fn run() {\n    // This value is generated by the server.\n    target();\n}\n"
+        ));
+        assert!(!has_generated_header(
+            "#include <stdio.h>\n// generated by server\nint main() { return 0; }\n"
+        ));
     }
 
     #[test]
@@ -478,7 +545,8 @@ mod tests {
             ),
         ];
 
-        let prepared = prepare_match_set(&files, true, true, 1);
+        let prepared = prepare_match_set(&files, true, true, 1, None);
+        assert!(!prepared.dedup_skipped_budget);
         assert_eq!(prepared.collapsed_duplicates, 3);
         assert_eq!(prepared.files.len(), 1);
         let nums: Vec<usize> = prepared.files[0]
@@ -489,6 +557,35 @@ mod tests {
             .collect();
         assert_eq!(nums, vec![9, 10, 11]);
         assert_eq!(prepared.files[0].line_similar_counts.get(&10), Some(&3));
+        assert!(prepared.files[0].collapsed_match_lines.contains(&50));
+    }
+
+    #[test]
+    fn prefers_production_over_test_when_group_noisy_is_false_and_respects_deadline() {
+        let files = vec![
+            mk_file(
+                "__tests__/a.rs",
+                vec![mk_match(2, "let user = build_auth_user(1);")],
+            ),
+            mk_file(
+                "src/z.rs",
+                vec![mk_match(4, "let user = build_auth_user(2);")],
+            ),
+        ];
+        let prepared = prepare_match_set(&files, true, false, 0, None);
+        assert_eq!(prepared.collapsed_duplicates, 1);
+        assert_eq!(prepared.files.len(), 1);
+        assert_eq!(prepared.files[0].file.file, "src/z.rs");
+        assert!(prepared.files[0].group_divider.is_none());
+
+        // Expired call deadline skips dedup cleanly without dropping any matches.
+        let expired = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let skipped = prepare_match_set(&files, true, false, 0, Some(expired));
+        assert!(skipped.dedup_skipped_budget);
+        assert_eq!(skipped.collapsed_duplicates, 0);
+        assert_eq!(skipped.files.len(), 2);
     }
 
     proptest! {
@@ -536,8 +633,8 @@ mod tests {
                     mk_file(&path, vec![mk_match(i + 1, text)])
                 })
                 .collect();
-            let first = prepare_match_set(&files, true, group_noisy, 0);
-            let second = prepare_match_set(&files, true, group_noisy, 0);
+            let first = prepare_match_set(&files, true, group_noisy, 0, None);
+            let second = prepare_match_set(&files, true, group_noisy, 0, None);
             let surviving: usize = first
                 .files
                 .iter()
