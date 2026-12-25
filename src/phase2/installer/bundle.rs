@@ -15,6 +15,8 @@ use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_p
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
+pub(crate) const PLUGIN_README_SOURCE_REL: &str = "assets/plugin-readme.md";
+const EMBEDDED_PLUGIN_README_MD: &[u8] = include_bytes!("../../../assets/plugin-readme.md");
 pub(crate) const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
 const EXTRA_BUNDLE_ASSETS: &[&str] = &[
     "assets/logo-light.svg",
@@ -40,7 +42,7 @@ const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/logo-dark.svg"),
     ),
     ("LICENSE", include_bytes!("../../../LICENSE")),
-    ("README.md", include_bytes!("../../../README.md")),
+    ("README.md", EMBEDDED_PLUGIN_README_MD),
     (
         "skills/token-dashboard/SKILL.md",
         include_bytes!("../../../skills/token-dashboard/SKILL.md"),
@@ -192,6 +194,15 @@ fn write_asset(dst: &Path, src: Result<&Path, &[u8]>) -> io::Result<()> {
     Ok(())
 }
 
+fn directory_readme(src: &Path) -> io::Result<PathBuf> {
+    let overview = src.join(PLUGIN_README_SOURCE_REL);
+    match fs::symlink_metadata(&overview) {
+        Ok(meta) if meta.is_file() => Ok(overview),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(src.join("README.md")),
+    }
+}
+
 fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()> {
     fs::create_dir_all(dst_root)?;
     match source {
@@ -204,7 +215,12 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
                     .copied()
                     .filter(|o| path_exists(&src.join(o))),
             ) {
-                write_asset(&dst_root.join(rel), Ok(&src.join(rel)))?;
+                let src_path = if rel == "README.md" {
+                    directory_readme(src)?
+                } else {
+                    src.join(rel)
+                };
+                write_asset(&dst_root.join(rel), Ok(&src_path))?;
             }
         }
         PluginSource::Embedded => {
@@ -765,6 +781,87 @@ mod tests {
                 & 0o7777;
             assert_eq!(hooks_mode, 0o644, "wrong mode must be repaired to 0o644");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_plugin_readme_is_clean_markdown_for_antigravity_overview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readme = std::str::from_utf8(EMBEDDED_PLUGIN_README_MD)?;
+        assert!(
+            readme.starts_with("# AGY FAST\n"),
+            "plugin README must start with clean H1 heading"
+        );
+        for forbidden in [
+            "<img",
+            "<picture",
+            "<p ",
+            "<a ",
+            "img.shields.io",
+            "http://",
+            "](assets/",
+            "](docs/",
+            "](site/",
+            "](CONTRIBUTING.md",
+            "](SECURITY.md",
+            "](CHANGELOG.md",
+            "](LICENSE)",
+        ] {
+            assert!(
+                !readme.contains(forbidden),
+                "plugin README must not contain {forbidden:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_runtime_assets_prefers_plugin_readme_with_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+
+        let src = tmp.path().join("src");
+        stage_runtime_assets(&PluginSource::Embedded, &src)?;
+        assert_eq!(fs::read(src.join("README.md"))?, EMBEDDED_PLUGIN_README_MD);
+
+        fs::write(src.join("README.md"), "root README")?;
+        let overview = src.join(PLUGIN_README_SOURCE_REL);
+        let source = PluginSource::Directory(src);
+        let check = |case: &str, expected: &str| -> io::Result<()> {
+            let dst = tmp.path().join(case);
+            stage_runtime_assets(&source, &dst)?;
+            assert_eq!(
+                fs::read_to_string(dst.join("README.md"))?,
+                expected,
+                "{case}"
+            );
+            Ok(())
+        };
+
+        check("absent", "root README")?;
+        fs::write(&overview, "# Clean Plugin Overview\n")?;
+        check("regular", "# Clean Plugin Overview\n")?;
+        fs::remove_file(&overview)?;
+        fs::create_dir(&overview)?;
+        check("directory", "root README")?;
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&overview)?;
+            std::os::unix::fs::symlink("../LICENSE", &overview)?;
+            check("symlink", "root README")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_readme_propagates_lookup_errors() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("assets"), "not a directory")?;
+        assert!(matches!(
+            directory_readme(tmp.path()),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory
+        ));
         Ok(())
     }
 }

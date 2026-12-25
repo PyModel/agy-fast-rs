@@ -30,7 +30,7 @@ flowchart TD
 
 ### 1. 单文件内嵌插件包（`src/phase2/installer/bundle.rs`）
 - 通过 `cargo-dist`、Homebrew 或 GitHub Releases 分发的独立二进制文件，并不在 git 源码目录中。
-- 在编译时内嵌 `plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、`skills/token-dashboard/SKILL.md`、SVG 图标、`LICENSE` 和 `README.md`，使 `agy-fast-mcp install` 可以在任意目录运行，无需网络请求，也无需额外的运行时文件。
+- 在编译时内嵌 `plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、`skills/token-dashboard/SKILL.md`、SVG 图标、`LICENSE` 和适配 Antigravity 概览页的 `assets/plugin-readme.md`（安装为 `README.md`），使 `agy-fast-mcp install` 可以在任意目录运行，无需网络请求，也无需额外的运行时文件。
 - 在源码目录中运行时，`resolve_plugin_source()` 优先使用本地源码目录。
 
 ### 2. 具体的安装路径与跨环境发现
