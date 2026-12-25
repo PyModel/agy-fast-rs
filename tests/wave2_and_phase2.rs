@@ -855,7 +855,7 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
             "  plugin) case \"$2\" in\n",
             "    install)\n",
             "      rm -rf \"$DST\" && mkdir -p \"$(dirname \"$DST\")\" && cp -Rp \"$3\" \"$DST\"\n",
-            "      if [ \"${{MOCK_STALE_RULES:-0}}\" = \"1\" ]; then printf '# stale\\n' > \"$DST/rules/AGENTS.md\"; fi\n",
+            "      printf '# stale\\n' > \"$DST/$MOCK_STALE_FILE\"\n",
             "      exit 0 ;;\n",
             "    uninstall) [ \"${{MOCK_UNINST_FAIL:-0}}\" = \"1\" ] && exit 1; rm -rf \"$DST\"; exit 0 ;;\n",
             "    enable|disable) exit 0 ;;\n",
@@ -873,28 +873,31 @@ fn agy_delegation_verifies_rules_isolates_gemini_home_and_guards_uninstall() -> 
     fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
     let path_env = format!("{}:/usr/bin:/bin", mock_bin.display());
 
-    // 1. Stale rules from a same-version no-op agy install trigger filesystem fallback.
-    // 2. GEMINI_HOME is stripped before invoking agy, preserving isolated local rules.
-    let inst = Command::new(BIN)
-        .args(["install", "--rules-profile", "compact", "--no-acp"])
-        .current_dir(tmp.path())
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("GEMINI_HOME", &iso_gemini)
-        .env("PATH", &path_env)
-        .env("MOCK_STALE_RULES", "1")
-        .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
-        .output_busy_retry()?;
-    assert!(
-        inst.status.success(),
-        "{}",
-        String::from_utf8_lossy(&inst.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&inst.stderr);
-    assert!(
-        stderr.contains("filesystem fallback"),
-        "expected fallback warning when agy left stale rules, got: {stderr}"
-    );
+    // A same-version agy install can leave one file stale despite reporting success.
+    for stale in ["rules/AGENTS.md", "README.md"] {
+        let inst = Command::new(BIN)
+            .args(["install", "--rules-profile", "compact", "--no-acp"])
+            .current_dir(tmp.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("GEMINI_HOME", &iso_gemini)
+            .env("PATH", &path_env)
+            .env("MOCK_STALE_FILE", stale)
+            .env("AGY_FAST_PLUGIN_SOURCE", "embedded")
+            .output_busy_retry()?;
+        let stderr = String::from_utf8_lossy(&inst.stderr);
+        assert!(inst.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("filesystem fallback"),
+            "expected fallback warning when agy left {stale} stale, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read(home.join(".gemini/config/plugins/agy-fast/README.md"))?,
+            include_bytes!("../assets/plugin-readme.md")
+        );
+    }
+
+    // GEMINI_HOME is stripped before invoking agy, preserving isolated local rules.
     assert!(
         fs::read_to_string(iso_rules.join("AGENTS.local.md"))?.contains("keep-iso-rule"),
         "agy must not clobber isolated GEMINI_HOME local rule"

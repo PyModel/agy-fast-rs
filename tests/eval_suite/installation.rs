@@ -137,6 +137,18 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
         fs::read_to_string(&skill_path)?.contains("name: token-dashboard"),
         "installed skill missing frontmatter name"
     );
+    let installed_readme = fs::read_to_string(plugin_dir.join("README.md"))?;
+    assert_eq!(
+        installed_readme,
+        fs::read_to_string(repo.join("assets/plugin-readme.md"))?,
+        "installed plugin README.md must come from assets/plugin-readme.md"
+    );
+    assert!(
+        !installed_readme.contains("<img")
+            && !installed_readme.contains("<picture")
+            && !installed_readme.contains("img.shields.io"),
+        "installed plugin README.md must not include raw HTML or external badge images"
+    );
     let installed_mcp: Value =
         serde_json::from_str(&fs::read_to_string(plugin_dir.join("mcp_config.json"))?)?;
     let installed_cmd = installed_mcp["mcpServers"]["fast"]["command"]

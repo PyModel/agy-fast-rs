@@ -94,28 +94,28 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.10.1"
+      "version": "0.11.0-17-gfa53eef-dirty"
     },
-    "binaryBytes": 10052832,
-    "binaryMb": 9.59,
+    "binaryBytes": 10632096,
+    "binaryMb": 10.14,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,
-        "rawBytes": 139778,
-        "rawEstTokens": 34945,
+        "rawBytes": 144613,
+        "rawEstTokens": 36154,
         "batchedBytes": 9558,
         "batchedEstTokens": 2390,
-        "reductionRatio": 14.62,
-        "tokensSavedPct": 93.2
+        "reductionRatio": 15.13,
+        "tokensSavedPct": 93.4
       },
       "readSlices2Symbols": {
         "fileCount": 2,
-        "rawBytes": 40979,
-        "rawEstTokens": 10245,
+        "rawBytes": 45814,
+        "rawEstTokens": 11454,
         "batchedBytes": 6039,
         "batchedEstTokens": 1510,
-        "reductionRatio": 6.79,
-        "tokensSavedPct": 85.3
+        "reductionRatio": 7.59,
+        "tokensSavedPct": 86.8
       },
       "batchSearchRoundTrips": {
         "queriesInOneCall": 5,
@@ -148,12 +148,12 @@
     },
     "rules": {
       "default": {
-        "bytes": 1468,
-        "estTokens": 367
+        "bytes": 1452,
+        "estTokens": 363
       },
       "compact": {
-        "bytes": 1049,
-        "estTokens": 263
+        "bytes": 1198,
+        "estTokens": 300
       }
     }
   },

@@ -160,6 +160,8 @@ agy-fast update --check
 
 对于以复制方式安装的原生纯 Rust 版本，`agy-fast update`（或 `agy-fast update --prompt`）会下载最新的 GitHub Release 归档，校验 SHA-256（`sha256.sum` 或 `.sha256`），对暂存的二进制文件做冒烟测试，原子地替换当前插件包（保留 `rules/*.local.md` 和已保存的偏好设置），同步受管理的 shim 和隔离的 ACP 配置，并在更新后运行 `doctor`。
 
+旧版更新程序可以安装新的二进制文件，但可能保留旧的 `README.md`。如果 **Plugins > Installed > agy-fast > Overview** 仍显示损坏的图片，请在发行通道上使用新的二进制文件运行一次 `agy-fast update --force`。即使版本号没有变化，此命令也会下载并重新安装最新发行版。重新加载应用，再次检查 Overview。
+
 `SessionStart` 时的后台更新检查默认为 `notify` 模式，不会自动应用更新，除非您用 `agy-fast config --auto-update auto` 主动开启。
 
 对于 `main` 通道更新或链接/源码安装，请通过重新安装经校验的发布版来升级（如果使用自定义 shim 目录，请传入 `--bin-shim-dir <dir>`）：

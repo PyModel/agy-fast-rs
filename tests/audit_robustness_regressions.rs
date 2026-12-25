@@ -888,13 +888,16 @@ fn spill_capped_footer_is_honest_and_rotation_isolates_tools() -> TestResult {
         now_ms: Some(1_800_000_000_000),
     })
     .ok_or("expected huge spill reservation")?;
-    let footer = res.commit().ok_or("expected huge spill commit")?;
+    let stats = Arc::new(CallStats::default());
+    let footer = {
+        let _guard = agy_fast::utils::telemetry::SyncCallStatsGuard::enter(Arc::clone(&stats));
+        res.commit().ok_or("expected huge spill commit")?
+    };
     assert!(!footer.contains("Full output saved:"));
     assert!(footer.contains("Output saved (capped at "));
     assert_eq!(footer.len(), res.footer_bytes);
 
-    // Telemetry wire_clamped detection recognizes the capped footer.
-    let stats = CallStats::default();
+    // Telemetry wire_clamped is recorded by the spill commit itself, not text matching.
     let ev = build_event(
         TelemetrySurface::Mcp,
         "read_slices",

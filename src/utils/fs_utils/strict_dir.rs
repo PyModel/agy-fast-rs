@@ -164,6 +164,11 @@ pub(crate) fn create_strict_dir_0700(
     let mut inside_strict = false;
     for comp in target_norm.components() {
         cur.push(comp.as_os_str());
+        // A canonical Windows drive prefix alone is not a directory. Inspect it
+        // together with its root separator, then check every child as usual.
+        if matches!(comp, std::path::Component::Prefix(_)) && target_norm.has_root() {
+            continue;
+        }
         if strict_set.contains(&cur) || cur == target_norm {
             inside_strict = true;
         }
@@ -228,6 +233,19 @@ pub(crate) fn create_strict_dir_0700(
     std::fs::canonicalize(&target_norm)
         .ok()
         .filter(|p| verify_real_dir_owned(p))
+}
+
+#[test]
+fn strict_directory_accepts_its_own_canonical_path() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("cache");
+    let path = create_strict_dir_0700(&dir, std::slice::from_ref(&dir))
+        .ok_or_else(|| std::io::Error::other("initial directory creation failed"))?;
+    assert_eq!(
+        create_strict_dir_0700(&path, std::slice::from_ref(&path)).as_ref(),
+        Some(&path)
+    );
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

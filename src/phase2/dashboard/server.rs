@@ -83,11 +83,49 @@ struct WindowCacheEntry {
 }
 
 type WindowKey = (Option<i64>, Option<i64>);
-type SnapshotCacheKey = (WindowKey, u64, u64, bool);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotVersions {
+    telemetry: u64,
+    transcript: u64,
+    transcript_ready: bool,
+}
+
+impl SnapshotVersions {
+    fn to_sse_json(self) -> String {
+        format!(
+            "{{\"telemetryVersion\":{},\"transcriptVersion\":{},\"transcriptReady\":{}}}",
+            self.telemetry, self.transcript, self.transcript_ready
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotCacheKey {
+    window: WindowKey,
+    versions: SnapshotVersions,
+}
 
 struct CachedSerializedJson {
     key: SnapshotCacheKey,
     json: String,
+    last_used: AtomicU64,
+}
+
+/// One `active_sse` slot. Dropping it releases the slot on early return or panic.
+struct SseSlot<'a>(&'a SharedDashboardState);
+
+impl<'a> SseSlot<'a> {
+    fn acquire(state: &'a SharedDashboardState) -> Self {
+        state.active_sse.fetch_add(1, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for SseSlot<'_> {
+    fn drop(&mut self) {
+        self.0.active_sse.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// One `active_http` slot. Dropping it releases the slot, so a connection
@@ -120,7 +158,9 @@ struct SharedDashboardState {
     corpus_caches: Mutex<Vec<(WindowKey, WindowCacheEntry)>>,
     window_access_seq: AtomicU64,
     windows: RwLock<Vec<(WindowKey, Arc<CachedWindowSnapshot>)>>,
-    cached_unfiltered_json: RwLock<Option<CachedSerializedJson>>,
+    cached_unfiltered_json: RwLock<Vec<CachedSerializedJson>>,
+    #[cfg(test)]
+    json_cache_hits: AtomicU64,
     initial_window: DashboardTimeWindow,
     transcript_ready: AtomicBool,
     transcript_version: AtomicU64,
@@ -194,18 +234,16 @@ impl SharedDashboardState {
         let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
         let mut evicted = false;
         while caches.len() >= MAX_CACHED_WINDOWS {
-            let oldest = |skip_init: bool| {
-                caches
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (k, _))| *k != keep && (!skip_init || *k != init_key))
-                    .min_by_key(|(_, (_, e))| e.last_used.load(Ordering::Relaxed))
-                    .map(|(i, (k, _))| (i, *k))
-            };
-            let Some((idx, victim_key)) = oldest(true).or_else(|| oldest(false)) else {
+            let Some(idx) = caches
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| *k != keep)
+                .min_by_key(|(_, (k, e))| (*k == init_key, e.last_used.load(Ordering::Relaxed)))
+                .map(|(i, _)| i)
+            else {
                 break;
             };
-            caches.swap_remove(idx);
+            let (victim_key, _) = caches.swap_remove(idx);
             if let Ok(mut list) = self.windows.write() {
                 list.retain(|(k, _)| *k != victim_key);
             }
@@ -266,10 +304,17 @@ impl SharedDashboardState {
         if let Ok(mut list) = self.windows.write() {
             upsert_window(&mut list, key, Arc::clone(&pinned));
         }
-        if key == (self.initial_window.since_ms, self.initial_window.until_ms) {
-            self.transcript_ready.store(true, Ordering::Release);
-        }
-        if changed || evicted {
+        let is_init_key = key == (self.initial_window.since_ms, self.initial_window.until_ms);
+        let was_ready = if is_init_key {
+            self.transcript_ready.swap(true, Ordering::AcqRel)
+        } else {
+            true
+        };
+        // Avoid invalidating other cached windows or broadcasting SSE updates on a pure cold load
+        // of a secondary window that neither changed an already-cached window nor evicted another.
+        let should_bump_version =
+            evicted || (is_init_key && !was_ready) || (existing_pos.is_some() && changed);
+        if should_bump_version {
             self.transcript_version.fetch_add(1, Ordering::AcqRel);
         }
         Some(pinned)
@@ -350,12 +395,12 @@ impl SharedDashboardState {
         )
     }
 
-    fn snapshot_versions(&self) -> (u64, u64, bool) {
-        (
-            self.telemetry_version.load(Ordering::Acquire),
-            self.transcript_version.load(Ordering::Acquire),
-            self.transcript_ready.load(Ordering::Acquire),
-        )
+    fn snapshot_versions(&self) -> SnapshotVersions {
+        SnapshotVersions {
+            telemetry: self.telemetry_version.load(Ordering::Acquire),
+            transcript: self.transcript_version.load(Ordering::Acquire),
+            transcript_ready: self.transcript_ready.load(Ordering::Acquire),
+        }
     }
 
     fn build_snapshot_json(
@@ -378,11 +423,17 @@ impl SharedDashboardState {
                 None
             };
             let versions = self.snapshot_versions();
-            let cache_key = (key, versions.0, versions.1, versions.2);
+            let cache_key = SnapshotCacheKey {
+                window: key,
+                versions,
+            };
             if let Ok(guard) = self.cached_unfiltered_json.read()
-                && let Some(hit) = guard.as_ref()
-                && hit.key == cache_key
+                && let Some(hit) = guard.iter().find(|entry| entry.key == cache_key)
             {
+                hit.last_used
+                    .store(self.next_access_seq(), Ordering::Relaxed);
+                #[cfg(test)]
+                self.json_cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit.json.clone());
             }
             // Re-read after capturing versions so we never pair a stale window with a newer version.
@@ -397,13 +448,27 @@ impl SharedDashboardState {
             let snap = self.build_snapshot_with_window(filter, false, pinned);
             let json = serialize_snapshot_compact(&snap)?;
             if !used_evicted_fallback
-                && (versions.2 || has_window)
+                && (versions.transcript_ready || has_window)
                 && self.snapshot_versions() == versions
                 && let Ok(mut guard) = self.cached_unfiltered_json.write()
             {
-                *guard = Some(CachedSerializedJson {
+                let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
+                guard.retain(|e| e.key.window != key && e.key.versions == versions);
+                while guard.len() >= MAX_CACHED_WINDOWS {
+                    let Some((idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| {
+                        (
+                            e.key.window == init_key,
+                            e.last_used.load(Ordering::Relaxed),
+                        )
+                    }) else {
+                        break;
+                    };
+                    guard.swap_remove(idx);
+                }
+                guard.push(CachedSerializedJson {
                     key: cache_key,
                     json: json.clone(),
+                    last_used: AtomicU64::new(self.next_access_seq()),
                 });
             }
             return Ok(json);
@@ -464,7 +529,9 @@ impl DashboardServer {
             corpus_caches: Mutex::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
             window_access_seq: AtomicU64::new(0),
             windows: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
-            cached_unfiltered_json: RwLock::new(None),
+            cached_unfiltered_json: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
+            #[cfg(test)]
+            json_cache_hits: AtomicU64::new(0),
             initial_window: config.initial_window,
             transcript_ready: AtomicBool::new(false),
             transcript_version: AtomicU64::new(0),
@@ -692,7 +759,7 @@ fn find_window(
         .map(|(_, snap)| Arc::clone(snap))
 }
 
-fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &DashboardQueryFilter) {
+fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState) {
     if state.active_sse.load(Ordering::Relaxed) >= MAX_SSE_CONNS {
         respond_text(
             &mut stream,
@@ -702,22 +769,17 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &Dash
         );
         return;
     }
-    state.active_sse.fetch_add(1, Ordering::Relaxed);
+    let _sse_slot = SseSlot::acquire(state);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     if stream.write_all(SSE_RESPONSE_HEADER).is_err() || stream.flush().is_err() {
-        state.active_sse.fetch_sub(1, Ordering::Relaxed);
         return;
     }
 
     let mut last_seq = state.current_notify_seq();
-    let mut last_telem_ver = state.telemetry_version.load(Ordering::Acquire);
-    let mut last_trans_ver = state.transcript_version.load(Ordering::Acquire);
+    let mut last_versions = state.snapshot_versions();
 
-    if let Ok(json) = state.build_snapshot_json(filter, false)
-        && write_sse_event(&mut stream, "snapshot", &json).is_err()
-    {
-        state.active_sse.fetch_sub(1, Ordering::Relaxed);
+    if write_sse_event(&mut stream, "versions", &last_versions.to_sse_json()).is_err() {
         return;
     }
 
@@ -733,17 +795,8 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &Dash
             continue;
         }
         last_seq = next_seq;
-        let tv = state.telemetry_version.load(Ordering::Acquire);
-        let trv = state.transcript_version.load(Ordering::Acquire);
-        if tv != last_telem_ver || trv != last_trans_ver {
-            last_telem_ver = tv;
-            last_trans_ver = trv;
-            if let Ok(json) = state.build_snapshot_json(filter, false)
-                && write_sse_event(&mut stream, "snapshot", &json).is_err()
-            {
-                break;
-            }
-        } else {
+        let versions = state.snapshot_versions();
+        if versions == last_versions {
             let prog = state
                 .scan_progress
                 .read()
@@ -754,9 +807,13 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState, filter: &Dash
             {
                 break;
             }
+        } else {
+            last_versions = versions;
+            if write_sse_event(&mut stream, "versions", &versions.to_sse_json()).is_err() {
+                break;
+            }
         }
     }
-    state.active_sse.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
@@ -858,17 +915,76 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
             }
         }
         "/api/events" if !head_only => {
-            let (filter, _) = match parse_query_filter(&req.query, state.initial_window) {
-                Ok(parsed) => parsed,
-                Err(msg) => {
-                    write_json_error(&mut stream, &msg, false);
-                    return;
-                }
-            };
-            handle_sse(stream, state, &filter);
+            if let Err(msg) = parse_query_filter(&req.query, state.initial_window) {
+                write_json_error(&mut stream, &msg, false);
+                return;
+            }
+            handle_sse(stream, state);
         }
         _ => {
             respond_text(&mut stream, "404 Not Found", b"Not Found", head_only);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s5_multi_window_json_cache_hits_without_evicting_other_windows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let brain = tempfile::tempdir()?;
+        let mut server = DashboardServer::start(DashboardServerConfig {
+            port: Some(0),
+            initial_window: DashboardTimeWindow {
+                since_ms: Some(1_700_000_000_000),
+                until_ms: None,
+                days: Some(7),
+            },
+            sources: DashboardDataSources {
+                telemetry_sources: Some(Vec::new()),
+                transcript_roots: Some(vec![brain.path().to_path_buf()]),
+                telemetry_enabled: Some(true),
+            },
+            poll_interval_ms: 500,
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.state.transcript_ready.load(Ordering::Acquire) && Instant::now() < deadline {
+            let seq = server.state.current_notify_seq();
+            let _ = server.state.wait_for_change(seq, Duration::from_millis(50));
+        }
+        assert!(server.state.transcript_ready.load(Ordering::Acquire));
+
+        let mk_filter = |since_ms, days| DashboardQueryFilter {
+            window: DashboardTimeWindow {
+                since_ms: Some(since_ms),
+                until_ms: None,
+                days: Some(days),
+            },
+            ..DashboardQueryFilter::default()
+        };
+        let filter_7d = mk_filter(1_700_000_000_000, 7);
+        let filter_1d = mk_filter(1_700_500_000_000, 1);
+
+        let _ = server.state.build_snapshot_json(&filter_7d, true)?;
+        let hits_after_first = server.state.json_cache_hits.load(Ordering::Relaxed);
+        let trv_before = server.state.transcript_version.load(Ordering::Acquire);
+        let _ = server.state.build_snapshot_json(&filter_1d, true)?;
+        assert_eq!(
+            server.state.transcript_version.load(Ordering::Acquire),
+            trv_before,
+            "cold-loading a second window must not invalidate already-cached windows"
+        );
+        let _ = server.state.build_snapshot_json(&filter_7d, true)?;
+        let _ = server.state.build_snapshot_json(&filter_1d, true)?;
+        assert_eq!(
+            server.state.json_cache_hits.load(Ordering::Relaxed),
+            hits_after_first + 2,
+            "both 7d and 1d windows must remain cached without thrashing"
+        );
+        server.shutdown();
+        Ok(())
     }
 }

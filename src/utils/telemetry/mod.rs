@@ -546,15 +546,7 @@ pub fn build_event(
     let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
-    let tail_bytes = output_text
-        .as_bytes()
-        .get(output_text.len().saturating_sub(512)..)
-        .unwrap_or(output_text.as_bytes());
-    let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
-        || memchr::memmem::find(tail_bytes, b"Full output saved:").is_some()
-        || memchr::memmem::find(tail_bytes, b"Output saved (capped at ").is_some()
-        || memchr::memmem::find(tail_bytes, b"[truncated:").is_some()
-        || memchr::memmem::find(tail_bytes, b"[output truncated").is_some();
+    let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed);
     let (error_code, error_summary) = classify_error(
         tool,
         output_text,
