@@ -19,6 +19,7 @@ use crate::utils::utf16::{is_js_whitespace, js_trim};
 mod exec;
 mod flags;
 mod parse;
+mod payload;
 
 pub use exec::run_agy_fast_cli;
 pub(crate) use exec::{run_agy_fast_cli_with_meta, try_run_sync_cli_with_meta};
@@ -213,6 +214,34 @@ pub(crate) fn hook_args_could_skip_execution(
     }
 
     expecting_value || (has_ambiguous_split && has_any_help_token)
+}
+
+/// Returns `true` when the real `--cli` front-door would exit with help or abort during pure
+/// in-memory pre-execution validation (flag/type parse error, invalid inline JSON/Base64,
+/// conflicting input sources, empty `--cwd`, `--stdin` without shell pipe/redirect, or missing
+/// required shorthand arguments) before executing `tool`.
+pub(crate) fn cli_args_abort_before_tool_exec(
+    tool: CliCanonicalTool,
+    invoked_as_pack: bool,
+    args: &[String],
+) -> bool {
+    let Ok(opts) = parse::parse_tool_flags(tool, args) else {
+        return true;
+    };
+    if opts.show_help || opts.cwd.as_deref().is_some_and(|c| js_trim(c).is_empty()) {
+        return true;
+    }
+    let Ok(json_input) = payload::validate_inline_json_input(tool, &opts) else {
+        return true;
+    };
+    if opts.input_file.is_some() {
+        return false;
+    }
+    if opts.explicit_stdin {
+        // Hook mode rejects pipes and input redirections, so `--stdin` cannot receive a payload.
+        return true;
+    }
+    payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err()
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {

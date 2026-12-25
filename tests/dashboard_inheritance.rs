@@ -3,7 +3,8 @@
 use agy_fast::phase2::benchmark::{
     AnalyzedFileOutcome, AnalyzedSession, LoadedSession, SessionBenchAccum, SessionKind,
     SubagentSpawnRecord, TranscriptStep, TurnTokenRecord, analyze_single_session,
-    filter_steps_by_time, load_single_analyzed_file, parse_time_ms,
+    filter_steps_by_time, load_single_analyzed_file, load_transcript_jsonl,
+    load_transcript_jsonl_file, parse_time_ms,
 };
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
@@ -538,5 +539,112 @@ fn canonical_model_benches_preserve_tool_metrics_across_control_char_aliases()
     assert_eq!(filtered.transcripts.metrics.total_tool_calls, 2);
     assert_eq!(filtered.transcripts.totals.input_tokens, 300);
     assert_eq!(filtered.transcripts.totals.output_tokens, 50);
+    Ok(())
+}
+
+#[test]
+fn public_transcript_loaders_preserve_startup_uncertainty_on_malformed_and_invalid_utf8()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let planner_low = json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "model": "model-low",
+        "created_at": "2026-12-20T10:02:00Z",
+        "input_tokens": 100,
+        "output_tokens": 20
+    })
+    .to_string();
+    let planner_high = json!({
+        "step_index": 0,
+        "type": "PLANNER_RESPONSE",
+        "model": "model-high",
+        "created_at": "2026-12-20T10:01:00Z",
+        "input_tokens": 100,
+        "output_tokens": 20
+    })
+    .to_string();
+    let since_ms = parse_time_ms(Some("2026-12-20T10:01:30Z"));
+
+    // String loader: malformed leading line keeps startup_model unset even across time filtering.
+    let malformed_str = format!("{{not valid json\n{planner_low}\n");
+    let loaded_str = load_transcript_jsonl(&malformed_str);
+    assert_eq!(loaded_str.steps.len(), 1);
+    assert_eq!(loaded_str.identity.startup_model, None);
+    assert_eq!(
+        loaded_str
+            .filter_by_time(since_ms, None)
+            .identity
+            .startup_model,
+        None
+    );
+    assert_eq!(
+        analyze_single_session(&loaded_str, "CLI", "str-malformed").startup_model,
+        None
+    );
+
+    // String loader: malformed line AFTER the first PLANNER_RESPONSE preserves startup_model.
+    let trailing_malformed = format!("{planner_high}\n{{not valid json\n{planner_low}\n");
+    let loaded_ok = load_transcript_jsonl(&trailing_malformed);
+    assert_eq!(
+        loaded_ok.identity.startup_model.as_deref(),
+        Some("model-high")
+    );
+    assert_eq!(
+        loaded_ok
+            .filter_by_time(since_ms, None)
+            .identity
+            .startup_model
+            .as_deref(),
+        Some("model-high")
+    );
+
+    // File loader: leading invalid UTF-8 or malformed JSON matches streaming loader (None).
+    let invalid_utf8_path = dir.path().join("invalid-utf8-first.jsonl");
+    let mut raw_bytes = b"\xff\xfeinvalid-utf8\n".to_vec();
+    raw_bytes.extend_from_slice(planner_low.as_bytes());
+    raw_bytes.push(b'\n');
+    std::fs::write(&invalid_utf8_path, raw_bytes)?;
+
+    let malformed_file_path = dir.path().join("malformed-first.jsonl");
+    std::fs::write(&malformed_file_path, &malformed_str)?;
+
+    for path in [&invalid_utf8_path, &malformed_file_path] {
+        let loaded_file = load_transcript_jsonl_file(path)?;
+        assert_eq!(loaded_file.steps.len(), 1);
+        assert_eq!(loaded_file.identity.startup_model, None);
+        let analyzed_file = analyze_single_session(&loaded_file, "CLI", "file-case");
+        let AnalyzedFileOutcome::Session(streamed) =
+            load_single_analyzed_file(&path.to_string_lossy(), None, None)
+        else {
+            return Err("expected streamed session".into());
+        };
+        assert_eq!(analyzed_file.startup_model, None);
+        assert_eq!(streamed.startup_model, None);
+    }
+
+    // File loader: invalid UTF-8 AFTER the first PLANNER_RESPONSE keeps startup_model.
+    let trailing_utf8_path = dir.path().join("trailing-invalid-utf8.jsonl");
+    let mut ok_bytes = planner_high.into_bytes();
+    ok_bytes.extend_from_slice(b"\n\xff\xfeinvalid-utf8\n");
+    ok_bytes.extend_from_slice(planner_low.as_bytes());
+    ok_bytes.push(b'\n');
+    std::fs::write(&trailing_utf8_path, ok_bytes)?;
+
+    let loaded_trailing = load_transcript_jsonl_file(&trailing_utf8_path)?;
+    assert_eq!(
+        loaded_trailing.identity.startup_model.as_deref(),
+        Some("model-high")
+    );
+    let AnalyzedFileOutcome::Session(streamed_trailing) =
+        load_single_analyzed_file(&trailing_utf8_path.to_string_lossy(), None, None)
+    else {
+        return Err("expected streamed trailing session".into());
+    };
+    assert_eq!(
+        streamed_trailing.startup_model.as_deref(),
+        Some("model-high")
+    );
+
     Ok(())
 }

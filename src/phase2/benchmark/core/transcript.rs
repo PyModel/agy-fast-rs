@@ -45,15 +45,48 @@ fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
     }
 }
 
+fn observe_parsed_line(
+    line: &str,
+    scan: &mut IdentityScan,
+    steps: &mut Vec<TranscriptStep>,
+) -> bool {
+    match parse_transcript_jsonl_line(line) {
+        ParsedJsonlLine::Step(step) => {
+            scan.observe(&step);
+            steps.push(*step);
+            true
+        }
+        ParsedJsonlLine::Malformed => {
+            scan.observe_unparsed_line();
+            false
+        }
+        ParsedJsonlLine::Empty => true,
+    }
+}
+
+/// Load a transcript from JSONL text into a [`LoadedSession`], preserving whole-session
+/// [`super::SessionIdentity`] (including `startup_model` uncertainty when malformed lines
+/// precede the first `PLANNER_RESPONSE`).
+#[must_use]
+pub fn load_transcript_jsonl(content: &str) -> LoadedSession {
+    let mut steps = Vec::new();
+    let mut scan = IdentityScan::default();
+    for line in content.lines() {
+        let _ = observe_parsed_line(line, &mut scan, &mut steps);
+    }
+    LoadedSession {
+        steps,
+        identity: scan.finish(),
+    }
+}
+
+/// Parse valid transcript steps from JSONL text, dropping malformed lines.
+///
+/// Prefer [`load_transcript_jsonl`] when constructing a [`LoadedSession`] so malformed lines
+/// before the first `PLANNER_RESPONSE` preserve `startup_model` uncertainty.
 #[must_use]
 pub fn parse_transcript_jsonl(content: &str) -> Vec<TranscriptStep> {
-    let mut steps = Vec::new();
-    for line in content.lines() {
-        if let ParsedJsonlLine::Step(step) = parse_transcript_jsonl_line(line) {
-            steps.push(*step);
-        }
-    }
-    steps
+    load_transcript_jsonl(content).steps
 }
 
 fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
@@ -107,24 +140,25 @@ fn for_each_transcript_line(
     }
 }
 
-pub(super) fn parse_transcript_jsonl_file_detailed(
+pub(super) fn load_transcript_jsonl_file_detailed(
     file_path: &Path,
-) -> io::Result<(Vec<TranscriptStep>, u64)> {
+) -> io::Result<(LoadedSession, u64)> {
     let mut steps = Vec::new();
+    let mut scan = IdentityScan::default();
     let malformed = for_each_transcript_line(file_path, |maybe_line| {
         let Some(line) = maybe_line else {
+            scan.observe_unparsed_line();
             return false;
         };
-        match parse_transcript_jsonl_line(line) {
-            ParsedJsonlLine::Step(step) => {
-                steps.push(*step);
-                true
-            }
-            ParsedJsonlLine::Malformed => false,
-            ParsedJsonlLine::Empty => true,
-        }
+        observe_parsed_line(line, &mut scan, &mut steps)
     })?;
-    Ok((steps, malformed))
+    Ok((
+        LoadedSession {
+            steps,
+            identity: scan.finish(),
+        },
+        malformed,
+    ))
 }
 
 /// The two fields that decide whether a line matters to a bounded window.
@@ -298,9 +332,22 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
     !written_before().unwrap_or(false)
 }
 
+/// Load a transcript JSONL file into a [`LoadedSession`], preserving whole-session
+/// [`super::SessionIdentity`] (including `startup_model` uncertainty when invalid UTF-8,
+/// oversized, or malformed lines precede the first `PLANNER_RESPONSE`).
+pub fn load_transcript_jsonl_file(file_path: &Path) -> io::Result<LoadedSession> {
+    let (session, _) = load_transcript_jsonl_file_detailed(file_path)?;
+    Ok(session)
+}
+
+/// Parse valid transcript steps from a JSONL file, dropping malformed lines.
+///
+/// Prefer [`load_transcript_jsonl_file`] when constructing a [`LoadedSession`] so malformed,
+/// oversized, or invalid UTF-8 lines before the first `PLANNER_RESPONSE` preserve
+/// `startup_model` uncertainty.
 pub fn parse_transcript_jsonl_file(file_path: &Path) -> io::Result<Vec<TranscriptStep>> {
-    let (steps, _) = parse_transcript_jsonl_file_detailed(file_path)?;
-    Ok(steps)
+    let (session, _) = load_transcript_jsonl_file_detailed(file_path)?;
+    Ok(session.steps)
 }
 
 pub(super) fn extract_io_code(err: &io::Error) -> Option<String> {

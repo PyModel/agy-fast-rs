@@ -14,8 +14,8 @@ use std::sync::atomic::Ordering;
 
 use agy_fast::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry;
 use agy_fast::phase2::benchmark::{
-    CompareLabels, LoadedSession, analyze_transcript_sessions, evaluate_benchmark_diagnostics,
-    format_compare_markdown, format_metrics_markdown, parse_transcript_jsonl,
+    CompareLabels, analyze_transcript_sessions, evaluate_benchmark_diagnostics,
+    format_compare_markdown, format_metrics_markdown, load_transcript_jsonl,
 };
 use agy_fast::phase2::telemetry::{
     TelemetryDecisionContext, TelemetryFilter, aggregate_events, evaluate_telemetry_decisions,
@@ -465,7 +465,7 @@ fn f8_and_o2_benchmark_tracks_agy_spills_and_context_aware_corrupted_arg_suggest
     let raw_jsonl = lines.join("\n");
     fs::write(&transcript, &raw_jsonl)?;
 
-    let session = LoadedSession::new(parse_transcript_jsonl(&raw_jsonl));
+    let session = load_transcript_jsonl(&raw_jsonl);
     let metrics = analyze_transcript_sessions(&[session]);
     assert_eq!(metrics.mcp_spill_calls, 0);
     assert_eq!(metrics.agy_spill_calls, 1);

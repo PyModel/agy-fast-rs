@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use agy_fast::phase2::benchmark::{
     AnalyzeOptions, AnalyzedSession, BenchmarkMetrics, LoadedSession, SessionKind,
     UsageSplitMetrics, analyze_paths, analyze_single_session, analyze_transcript_sessions,
-    parse_transcript_jsonl_file,
+    load_transcript_jsonl_file,
 };
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, DashboardTimeWindow, ScanProgress, StageTimings,
@@ -486,8 +486,8 @@ fn slim_generic_step_matches_full_parse_bit_for_bit() -> Result<(), Box<dyn std:
     ];
     fs::write(&file, lines.join("\n"))?;
 
-    let full_steps = parse_transcript_jsonl_file(&file)?;
-    let full_metrics = analyze_transcript_sessions(&[LoadedSession::new(full_steps)]);
+    let full_session = load_transcript_jsonl_file(&file)?;
+    let full_metrics = analyze_transcript_sessions(&[full_session]);
     let mut opts = AnalyzeOptions::default();
     let slim_metrics = analyze_paths(&[dir.path().to_string_lossy().into_owned()], &mut opts)?;
 

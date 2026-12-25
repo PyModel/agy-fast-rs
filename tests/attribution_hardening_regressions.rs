@@ -654,6 +654,28 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         );
     }
 
+    for invalid_cli_cmd in [
+        "agy-fast-mcp --cli search --max-chars nope --text x",
+        "agy-fast-mcp --cli search --max-chars=nope --text x",
+        "agy-fast-mcp --cli search --type regex --text x",
+        "agy-fast-mcp --cli search --path a --path b --text x",
+        "agy-fast-mcp --cli search --json '{bad'",
+        "agy-fast-mcp --cli search --json '{}' --text x",
+        "agy-fast-mcp --cli search",
+        "agy-fast-mcp --cli search --stdin",
+        "agy-fast-mcp --cli outline",
+        "agy-fast-mcp --cli slice --path src src/lib.rs:1-5",
+        "agy-fast-mcp --cli pack --pack q extra",
+        "agy-fast-mcp --cli edit --path a.rs --old x",
+        "agy-fast-mcp --cli check --timeout nope \"echo ok\"",
+    ] {
+        run_hook(invalid_cli_cmd)?;
+        assert!(
+            read_events(&paths).hook_attributions.is_empty(),
+            "{invalid_cli_cmd}"
+        );
+    }
+
     let read_before = read_events(&paths);
     assert_eq!(read_before.hook_attributions.len(), 0);
     assert_eq!(read_before.events.len(), 0);

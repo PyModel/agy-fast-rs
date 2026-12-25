@@ -2,18 +2,19 @@ use serde_json::{Map, Value};
 
 use crate::runtime::cli_runner::{HookArgMeta, hook_args_could_skip_execution};
 
+use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
     AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
     TranscriptToolCall, get_call_args, get_command_string, re_is_match, unwrap_json_string,
 };
 
-struct CliSegmentToken {
-    value: String,
-    starts_quoted: bool,
-    has_unquoted_glob: bool,
-    has_outside_dquote_comma: bool,
-    outside_dquote_eq_count: usize,
-    split_piece_starts_with_dash: bool,
+pub(super) struct CliSegmentToken {
+    pub(super) value: String,
+    pub(super) starts_quoted: bool,
+    pub(super) has_unquoted_glob: bool,
+    pub(super) has_outside_dquote_comma: bool,
+    pub(super) outside_dquote_eq_count: usize,
+    pub(super) split_piece_starts_with_dash: bool,
 }
 
 pub(super) struct AgyFastCliInvocation {
@@ -349,6 +350,7 @@ fn parse_agy_fast_cli_tokens(
     }
     let subcmd = tokens.get(cli_flag_idx + 1)?.value.as_str();
     let tool = crate::runtime::resolve_cli_tool_alias(Some(subcmd))?;
+    let invoked_as_pack = crate::runtime::cli_runner::is_pack_alias(subcmd);
     let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
     let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
     if source == CliSource::Hook {
@@ -373,17 +375,22 @@ fn parse_agy_fast_cli_tokens(
                 split_piece_starts_with_dash: tok.split_piece_starts_with_dash,
             })
             .collect();
-        if hook_args_could_skip_execution(tool, &arg_meta) {
+        if hook_args_could_skip_execution(tool, &arg_meta)
+            || crate::runtime::cli_runner::cli_args_abort_before_tool_exec(
+                tool,
+                invoked_as_pack,
+                &args,
+            )
+        {
             return None;
         }
-    }
-    if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
+    } else if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
         return None;
     }
     Some(AgyFastCliInvocation {
         tool: tool.as_str(),
         args,
-        invoked_as_pack: crate::runtime::cli_runner::is_pack_alias(subcmd),
+        invoked_as_pack,
     })
 }
 
@@ -400,429 +407,6 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
         }
     }
     None
-}
-
-fn hook_quote_starts_cleanly(prefix: &str) -> bool {
-    prefix.is_empty()
-        || prefix.strip_suffix('=').is_some_and(|key| {
-            !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        })
-}
-
-fn hook_quote_ends_cleanly(chars: &[char], idx: usize) -> bool {
-    idx >= chars.len() || matches!(chars.get(idx).copied(), Some(' ' | '\t' | '&'))
-}
-
-fn scan_hook_double_quoted(
-    chars: &[char],
-    i: &mut usize,
-    value: &mut String,
-    has_comma: &mut bool,
-    eq_count: &mut usize,
-    after_delim: &mut bool,
-    split_dash: &mut bool,
-) -> Option<()> {
-    let len = chars.len();
-    *i += 1;
-    let start_len = value.len();
-    let mut closed = false;
-    while *i < len {
-        let ch = chars.get(*i).copied().unwrap_or('\0');
-        if ch == '"' {
-            closed = true;
-            *i += 1;
-            break;
-        }
-        // PowerShell Legacy and Windows-default `.cmd` passing strips `"` from space-free args
-        // (`NeedQuotes` only re-quotes whitespace), so forbid `cmd.exe` operators/grouping inside
-        // `"..."` and allow `^` only immediately before `[A-Za-z0-9_]`.
-        if matches!(ch, '&' | '|' | ';' | '<' | '>' | '(' | ')') {
-            return None;
-        }
-        if ch == '^' {
-            let nxt = chars.get(*i + 1).copied()?;
-            if !nxt.is_ascii_alphanumeric() && nxt != '_' {
-                return None;
-            }
-        } else if ch == '\\' {
-            // Only literal path backslashes before safe chars agree across POSIX, PowerShell,
-            // and cmd.exe inside `"..."`; reject `\"`, `\\`, `\$`, etc.
-            let nxt = chars.get(*i + 1).copied()?;
-            if !nxt.is_ascii_alphanumeric() && !matches!(nxt, '_' | '.' | '-') {
-                return None;
-            }
-        } else if ch == '$' && chars.get(*i + 1).copied() != Some('"') {
-            // Allow trailing `"foo$"` (literal across sh/bash/zsh/PowerShell/cmd.exe); reject
-            // any `$` that can expand a variable or subexpression.
-            return None;
-        }
-        value.push(ch);
-        *i += 1;
-    }
-    // Reject unclosed quotes, empty `""` (dropped under PowerShell Legacy / `.cmd` unquoting),
-    // and any trailing text attached to the closing `"` (PowerShell splits `"foo"--help` into two
-    // arguments and treats `""` as an escaped quote).
-    if !closed || value.len() == start_len || !hook_quote_ends_cleanly(chars, *i) {
-        return None;
-    }
-    let added = value.get(start_len..).unwrap_or("");
-    if *after_delim && added.starts_with('-') {
-        *split_dash = true;
-    }
-    *after_delim = false;
-    // Space-free `"..."` tokens lose their outer `"` in PowerShell `Legacy`/`Windows` -> `.cmd`
-    // dispatch, so any `,` or `=` inside them can split arguments in a `.cmd` shim just like
-    // unquoted delimiters.
-    if !added.bytes().any(|b| matches!(b, b' ' | b'\t')) {
-        let mut inner_after_delim = false;
-        for ch in added.chars() {
-            if ch == ',' {
-                *has_comma = true;
-                inner_after_delim = true;
-            } else if ch == '=' {
-                *eq_count += 1;
-                inner_after_delim = true;
-            } else {
-                if inner_after_delim && ch == '-' {
-                    *split_dash = true;
-                }
-                inner_after_delim = false;
-            }
-        }
-    }
-    Some(())
-}
-
-fn scan_hook_single_quoted(
-    chars: &[char],
-    i: &mut usize,
-    value: &mut String,
-    has_comma: &mut bool,
-    eq_count: &mut usize,
-    after_delim: &mut bool,
-    split_dash: &mut bool,
-) -> Option<()> {
-    let len = chars.len();
-    *i += 1;
-    let start_len = value.len();
-    // Reject single-quoted strings starting with `"` (e.g. `'"--help"'`, `'""--help'`, `'"--text"'`):
-    // PowerShell Legacy argument passing strips outer `'...'` and passes inner `"` to Windows
-    // CommandLineToArgvW, which strips `"` and exposes `--help` / `--text` as a flag.
-    if chars.get(*i).copied() == Some('"') {
-        return None;
-    }
-    let mut closed = false;
-    let mut dquote_count = 0usize;
-    let mut prev_was_dquote = false;
-    let mut piece_start_seen_non_quote = !*after_delim;
-    while *i < len {
-        let ch = chars.get(*i).copied().unwrap_or('\0');
-        if ch == '\'' {
-            closed = true;
-            *i += 1;
-            break;
-        }
-        // Windows cmd.exe does not treat `'` as a quote, so forbid characters that split words,
-        // redirect, escape, or chain commands when unquoted in cmd.exe.
-        if matches!(
-            ch,
-            ' ' | '\t' | '&' | '|' | ';' | '<' | '>' | '(' | ')' | '^' | '\\' | '%'
-        ) {
-            return None;
-        }
-        if ch == '"' {
-            // Reject empty `""` pairs inside `'...'` and leave `piece_start_seen_non_quote`
-            // unchanged because CommandLineToArgvW strips `"` before argv reaches the process.
-            if prev_was_dquote {
-                return None;
-            }
-            prev_was_dquote = true;
-            dquote_count += 1;
-        } else {
-            prev_was_dquote = false;
-            if dquote_count.is_multiple_of(2) && matches!(ch, ',' | '=') {
-                if ch == ',' {
-                    *has_comma = true;
-                } else {
-                    *eq_count += 1;
-                }
-                *after_delim = true;
-                piece_start_seen_non_quote = false;
-            } else if !piece_start_seen_non_quote {
-                if ch == '-' {
-                    *split_dash = true;
-                }
-                piece_start_seen_non_quote = true;
-                *after_delim = false;
-            }
-        }
-        value.push(ch);
-        *i += 1;
-    }
-    // Reject unclosed quotes, empty `''` (dropped under PowerShell Legacy), unbalanced `"` (which
-    // would stay open across `&&` in cmd.exe), and any trailing text attached to the closing `'`
-    // (PowerShell splits `'foo'--help` and treats `''` as an escaped quote).
-    if !closed
-        || value.len() == start_len
-        || !dquote_count.is_multiple_of(2)
-        || !hook_quote_ends_cleanly(chars, *i)
-    {
-        return None;
-    }
-    Some(())
-}
-
-/// Strictly tokenize a printable-ASCII command line into `&&`-separated literal segments whose
-/// word, quote, and operator boundaries cannot bypass execution across POSIX `sh`, `bash`, `zsh`,
-/// PowerShell (`Standard`/`Windows`/`Legacy`), and Windows `cmd.exe`/`.cmd` shims. Returns `None`
-/// on non-ASCII characters, control characters (except `\t`), backticks, `!`, two-or-more `%`,
-/// expansions, redirections, `cmd.exe` operators inside quotes, empty quotes, mid-word quotes
-/// (except `[A-Za-z0-9_-]+="val"`/`'val'`), or ambiguous cross-shell syntax, and tracks `,`/`=`
-/// splits in unquoted, single-quoted, and space-free double-quoted tokens so Hook attribution
-/// fails closed.
-fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToken>>> {
-    let cmd = cmd.trim_matches([' ', '\t']);
-    if cmd.is_empty() || !cmd.contains("--cli") {
-        return None;
-    }
-    // Restrict Hook attribution to printable ASCII (plus `\t`) without `` ` `` or `!`: blocks
-    // control chars, PowerShell Unicode curly quotes/spaces/line separators, backtick escapes and
-    // substitutions, bash/zsh `!` negation/history expansion, and cmd.exe `!VAR!` delayed expansion.
-    if !cmd
-        .bytes()
-        .all(|b| b == b'\t' || ((0x20..=0x7E).contains(&b) && !matches!(b, b'`' | b'!')))
-    {
-        return None;
-    }
-    // Any command line with two or more `%` characters can expand `%VAR%` in Windows cmd.exe
-    // Phase 1 regardless of quoting; at most one `%` (e.g. `--format=%s`) cannot expand.
-    if cmd.bytes().filter(|&b| b == b'%').count() >= 2 {
-        return None;
-    }
-
-    let chars: Vec<char> = cmd.chars().collect();
-    let len = chars.len();
-    let mut segments: Vec<Vec<CliSegmentToken>> = Vec::new();
-    let mut current: Vec<CliSegmentToken> = Vec::new();
-    let mut i = 0usize;
-
-    while i < len {
-        while i < len && matches!(chars.get(i).copied(), Some(' ' | '\t')) {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        if chars.get(i).copied() == Some('#') {
-            // Trailing `#` prose comment: allow only plain prose with no `-` flags or shell
-            // operators so Windows cmd.exe (which ignores `#`) cannot see `--help` or `&&`.
-            if current.is_empty() {
-                return None;
-            }
-            let comment = chars.get(i + 1..)?;
-            if comment.iter().all(|&c| {
-                c.is_ascii_alphanumeric() || matches!(c, ' ' | '\t' | '_' | '.' | ',' | ':')
-            }) {
-                break;
-            }
-            return None;
-        }
-        if chars.get(i).copied() == Some('&') {
-            if chars.get(i + 1).copied() != Some('&') || current.is_empty() {
-                return None;
-            }
-            segments.push(std::mem::take(&mut current));
-            i += 2;
-            while i < len && matches!(chars.get(i).copied(), Some(' ' | '\t')) {
-                i += 1;
-            }
-            if i >= len {
-                return None;
-            }
-            continue;
-        }
-
-        let starts_quoted = matches!(chars.get(i).copied(), Some('\'' | '"'));
-        let mut value = String::new();
-        let mut has_unquoted_glob = false;
-        let mut has_literal_dot = false;
-        let mut starts_with_safe_glob_anchor = false;
-        let mut has_outside_dquote_comma = false;
-        let mut outside_dquote_eq_count = 0usize;
-        let mut after_delim = false;
-        let mut split_piece_starts_with_dash = false;
-
-        while i < len {
-            let ch = chars.get(i).copied().unwrap_or('\0');
-            if matches!(ch, ' ' | '\t' | '&') {
-                break;
-            }
-            if ch == '"' {
-                // Allow quotes only at token start (`"val"`) or immediately after `[A-Za-z0-9_-]+=`
-                // (`--flag="val"`); mid-word quotes such as `."--help"` split into two tokens in
-                // PowerShell (`[".", "--help"]`).
-                if !hook_quote_starts_cleanly(&value) {
-                    return None;
-                }
-                let before_len = value.len();
-                scan_hook_double_quoted(
-                    &chars,
-                    &mut i,
-                    &mut value,
-                    &mut has_outside_dquote_comma,
-                    &mut outside_dquote_eq_count,
-                    &mut after_delim,
-                    &mut split_piece_starts_with_dash,
-                )?;
-                let added = value.get(before_len..).unwrap_or("");
-                if before_len == 0
-                    && !has_unquoted_glob
-                    && added
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/')
-                {
-                    starts_with_safe_glob_anchor = true;
-                }
-                if added.contains('.') {
-                    has_literal_dot = true;
-                }
-                continue;
-            }
-            if ch == '\'' {
-                if !hook_quote_starts_cleanly(&value) {
-                    return None;
-                }
-                let before_len = value.len();
-                scan_hook_single_quoted(
-                    &chars,
-                    &mut i,
-                    &mut value,
-                    &mut has_outside_dquote_comma,
-                    &mut outside_dquote_eq_count,
-                    &mut after_delim,
-                    &mut split_piece_starts_with_dash,
-                )?;
-                let added = value.get(before_len..).unwrap_or("");
-                if before_len == 0
-                    && !has_unquoted_glob
-                    && added
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/')
-                {
-                    starts_with_safe_glob_anchor = true;
-                }
-                if added.contains('.') {
-                    has_literal_dot = true;
-                }
-                continue;
-            }
-            if ch == '\\' {
-                // Allow unquoted `\` only as an interior Windows path separator (e.g. `src\lib.rs`
-                // or `--path=src\lib.rs`), never in a flag name or before quotes/operators/globs.
-                if value.is_empty() || (value.starts_with('-') && !value.contains('=')) {
-                    return None;
-                }
-                let prev_ok = value
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '_' | '.'));
-                let next_ok = chars
-                    .get(i + 1)
-                    .copied()
-                    .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '.'));
-                if !prev_ok || !next_ok {
-                    return None;
-                }
-                after_delim = false;
-                value.push(ch);
-                i += 1;
-                continue;
-            }
-            if matches!(ch, '*' | '?') {
-                has_unquoted_glob = true;
-                after_delim = false;
-                value.push(ch);
-                i += 1;
-                continue;
-            }
-            if ch.is_ascii_alphanumeric()
-                || matches!(ch, '_' | '-' | '.' | '/' | ':' | '=' | ',' | '+' | '@')
-            {
-                if value.is_empty() && !starts_quoted && matches!(ch, '@' | ':') {
-                    return None;
-                }
-                if ch == ',' {
-                    has_outside_dquote_comma = true;
-                    after_delim = true;
-                } else if ch == '=' {
-                    outside_dquote_eq_count += 1;
-                    after_delim = true;
-                } else {
-                    if after_delim && ch == '-' {
-                        split_piece_starts_with_dash = true;
-                    }
-                    after_delim = false;
-                }
-                if ch == '.' {
-                    has_literal_dot = true;
-                }
-                if value.is_empty()
-                    && !has_unquoted_glob
-                    && (ch.is_ascii_alphanumeric() || ch == '/')
-                {
-                    starts_with_safe_glob_anchor = true;
-                }
-                value.push(ch);
-                i += 1;
-                continue;
-            }
-            return None;
-        }
-
-        if has_unquoted_glob && !has_literal_dot && !starts_with_safe_glob_anchor {
-            return None;
-        }
-        current.push(CliSegmentToken {
-            value,
-            starts_quoted,
-            has_unquoted_glob,
-            has_outside_dquote_comma,
-            outside_dquote_eq_count,
-            split_piece_starts_with_dash,
-        });
-    }
-
-    if !current.is_empty() {
-        segments.push(current);
-    }
-    if segments.is_empty() {
-        None
-    } else {
-        Some(segments)
-    }
-}
-
-/// True only for a literal `cd <dir>` directory-change segment that cannot terminate the shell,
-/// modify shell execution/alias/hash state, or skip the following `&&` segment in any shell.
-fn is_safe_hook_cd_segment(tokens: &[CliSegmentToken]) -> bool {
-    let [cmd, dir] = tokens else {
-        return false;
-    };
-    !cmd.starts_quoted
-        && cmd.value == "cd"
-        && !cmd.has_unquoted_glob
-        && !cmd.has_outside_dquote_comma
-        && cmd.outside_dquote_eq_count == 0
-        && !dir.value.is_empty()
-        && !dir.value.starts_with('-')
-        && !dir.has_unquoted_glob
-        && !dir.has_outside_dquote_comma
-        && dir.outside_dquote_eq_count == 0
 }
 
 /// Extract an `agy-fast --cli` tool name ONLY when the command is a printable-ASCII direct

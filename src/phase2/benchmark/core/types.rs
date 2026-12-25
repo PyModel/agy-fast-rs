@@ -77,6 +77,11 @@ pub struct LoadedSession {
 }
 
 impl LoadedSession {
+    /// Build a [`LoadedSession`] from already-parsed steps.
+    ///
+    /// Prefer [`super::load_transcript_jsonl`] or [`super::load_transcript_jsonl_file`] when
+    /// loading raw JSONL so malformed, oversized, or non-UTF-8 lines before the first
+    /// `PLANNER_RESPONSE` keep `startup_model` unestablished.
     #[must_use]
     pub fn new(steps: Vec<TranscriptStep>) -> Self {
         let mut scan = IdentityScan::default();

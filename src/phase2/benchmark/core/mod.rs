@@ -8,6 +8,7 @@
 mod analyze;
 mod analyze_helpers;
 mod cache_misses;
+mod cli_hook;
 mod cli_ops;
 mod cli_parse;
 mod discover;
@@ -40,7 +41,8 @@ pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
 
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,
-    load_single_analyzed_file, parse_transcript_jsonl, parse_transcript_jsonl_file,
+    load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
+    parse_transcript_jsonl, parse_transcript_jsonl_file,
 };
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
@@ -58,7 +60,7 @@ mod tests {
     use super::cli_parse::extract_agy_fast_cli_invocation;
     use super::markdown::format_delta;
     use super::shell::{count_readonly_searches, is_readonly_search_shell};
-    use super::transcript::parse_transcript_jsonl_file_detailed;
+    use super::transcript::load_transcript_jsonl_file_detailed;
     use super::types::{MAX_TRANSCRIPT_LINE_BYTES, value_to_non_neg_f64};
     use super::*;
 
@@ -185,13 +187,14 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let file = dir.path().join("oversized.jsonl");
         let oversized = "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 128);
-        let valid = r#"{"step_index":0,"type":"PLANNER_RESPONSE","input_tokens":10}"#;
+        let valid = r#"{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":10}"#;
         fs::write(&file, format!("{oversized}\n{valid}\n")).map_err(|e| e.to_string())?;
 
-        let (steps, malformed) =
-            parse_transcript_jsonl_file_detailed(&file).map_err(|e| e.to_string())?;
+        let (session, malformed) =
+            load_transcript_jsonl_file_detailed(&file).map_err(|e| e.to_string())?;
         assert_eq!(malformed, 1);
-        assert_eq!(steps.len(), 1);
+        assert_eq!(session.steps.len(), 1);
+        assert_eq!(session.identity.startup_model, None);
         Ok(())
     }
 

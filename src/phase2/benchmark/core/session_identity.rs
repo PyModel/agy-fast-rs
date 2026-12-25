@@ -127,18 +127,32 @@ pub fn session_uses_agy_fast(steps: &[TranscriptStep]) -> bool {
     false
 }
 
+impl LoadedSession {
+    /// Filter steps to the inclusive `[since_ms, until_ms]` window while preserving the
+    /// whole-session [`SessionIdentity`] computed when loading the transcript.
+    #[must_use]
+    pub fn filter_by_time(&self, since_ms: Option<i64>, until_ms: Option<i64>) -> Self {
+        let window = TimeWindow { since_ms, until_ms };
+        let steps = self
+            .steps
+            .iter()
+            .filter(|step| window.contains(step.created_at.as_deref()))
+            .cloned()
+            .collect();
+        Self {
+            steps,
+            identity: self.identity.clone(),
+        }
+    }
+}
+
 #[must_use]
 pub fn filter_steps_by_time(
     steps: &[TranscriptStep],
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> LoadedSession {
-    let mut session = LoadedSession::new(steps.to_vec());
-    let window = TimeWindow { since_ms, until_ms };
-    session
-        .steps
-        .retain(|step| window.contains(step.created_at.as_deref()));
-    session
+    LoadedSession::new(steps.to_vec()).filter_by_time(since_ms, until_ms)
 }
 
 /// Inclusive step filter. An unbounded window also keeps steps without a timestamp.

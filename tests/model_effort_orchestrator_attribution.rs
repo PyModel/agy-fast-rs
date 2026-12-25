@@ -14,8 +14,8 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use agy_fast::phase2::benchmark::{
-    AnalyzedFileOutcome, LoadedSession, analyze_single_session, load_single_analyzed_file,
-    parse_transcript_jsonl_file,
+    AnalyzedFileOutcome, analyze_single_session, load_single_analyzed_file,
+    load_transcript_jsonl_file,
 };
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
@@ -807,9 +807,9 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     let swarm_child_path = make_child(swarm_child_id, "gemini-4-carbon-high", true)?;
 
     // Differential check: streaming load_single_analyzed_file (with SlimGenericStep) MUST match
-    // full parse_transcript_jsonl_file + analyze_single_session identically!
-    let full_steps = parse_transcript_jsonl_file(&parent_path)?;
-    let full_analyzed = analyze_single_session(&LoadedSession::new(full_steps), "CLI", parent_id);
+    // full load_transcript_jsonl_file + analyze_single_session identically!
+    let full_session = load_transcript_jsonl_file(&parent_path)?;
+    let full_analyzed = analyze_single_session(&full_session, "CLI", parent_id);
     let slim_outcome = load_single_analyzed_file(&parent_path.to_string_lossy(), None, None);
     let AnalyzedFileOutcome::Session(slim_parent) = slim_outcome else {
         return Err("expected loaded parent session".into());

@@ -537,6 +537,27 @@ pub(super) struct ParsedCliOptions {
     pub(super) max_verify_chars: Option<i64>,
 }
 
+impl ParsedCliOptions {
+    pub(super) fn has_shorthand_args(&self) -> bool {
+        !self.positionals.is_empty()
+            || !self.search_queries.is_empty()
+            || !self.outline_files.is_empty()
+            || self.trailing_search_type.is_some()
+            || !self.trailing_search_mods.is_empty()
+            || !self.symbol_specs.is_empty()
+            || self.pack_query.is_some()
+            || self.pack_path.is_some()
+            || !self.inline_edits.is_empty()
+    }
+
+    pub(super) fn explicit_json_sources(&self) -> usize {
+        usize::from(self.json_raw.is_some())
+            + usize::from(self.json_b64_raw.is_some())
+            + usize::from(self.input_file.is_some())
+            + usize::from(self.explicit_stdin)
+    }
+}
+
 pub(super) fn flush_pending_hunk(
     pending: &mut Option<PendingHunk>,
     active_hunks: &mut Vec<InlineEditHunkSpec>,
