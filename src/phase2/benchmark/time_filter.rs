@@ -132,23 +132,6 @@ pub const fn is_valid_calendar_date(year: i32, month: u32, day: u32) -> bool {
     day >= 1 && day <= days_in_month(year, month)
 }
 
-/// Returns `true` when `raw` is a clock-dependent expression (`"now"`, `"today"`, `"yesterday"`,
-/// or relative `<N>[mhdw]`) whose parsed epoch timestamp shifts as wall-clock time advances.
-#[must_use]
-pub(crate) fn is_clock_dependent_time_expr(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TIME_FILTER_LENGTH {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(lower.as_str(), "now" | "today" | "yesterday") {
-        return true;
-    }
-    RELATIVE_TIME_RE
-        .as_ref()
-        .is_some_and(|re| re.is_match(trimmed))
-}
-
 pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64> {
     if has_unsafe_control_chars(raw) {
         return None;
@@ -205,6 +188,22 @@ pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64>
         return now_ms.checked_sub(delta);
     }
 
+    parse_iso_timestamp_ms(trimmed, end_of_day)
+}
+
+/// Parse an absolute ISO-8601 date (`YYYY-MM-DD`) or date-time string into Unix epoch
+/// milliseconds without accepting relative clock-dependent expressions (`"now"`, `"today"`,
+/// `"yesterday"`, `"<N>[mhdw]"`).
+#[must_use]
+pub(crate) fn parse_iso_timestamp_ms(raw: &str, end_of_day_if_date_only: bool) -> Option<i64> {
+    if has_unsafe_control_chars(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TIME_FILTER_LENGTH {
+        return None;
+    }
+
     let iso_caps = ISO_DATE_PREFIX_RE.as_ref()?.captures(trimmed)?;
     let year = iso_caps.get(1)?.as_str().parse::<i32>().ok()?;
     let month = iso_caps.get(2)?.as_str().parse::<u32>().ok()?;
@@ -220,7 +219,7 @@ pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64>
     .ok()?;
 
     let Some(time_part) = iso_caps.get(4).map(|m| m.as_str()) else {
-        let dt = if end_of_day {
+        let dt = if end_of_day_if_date_only {
             date.at(23, 59, 59, 999_000_000)
         } else {
             date.at(0, 0, 0, 0)

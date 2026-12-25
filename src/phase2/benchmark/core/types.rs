@@ -617,6 +617,11 @@ pub(super) fn has_network_disconnect_error(error: Option<&Value>, content: Optio
     !target.is_empty() && re_is_match(&NETWORK_DISCONNECT_ERROR_RE, &target)
 }
 
+/// Parse an absolute ISO-8601 / RFC 3339 transcript timestamp to Unix epoch milliseconds.
+///
+/// Relative CLI time-filter expressions (`"now"`, `"today"`, `"yesterday"`, `"1d"`) return
+/// `None` so step timestamps remain invariant across wall-clock ticks; use
+/// [`crate::phase2::benchmark::parse_time_filter`] for user-supplied filter bounds.
 #[must_use]
 pub fn parse_time_ms(iso: Option<&str>) -> Option<i64> {
     let raw = iso?.trim();
@@ -626,27 +631,7 @@ pub fn parse_time_ms(iso: Option<&str>) -> Option<i64> {
     if let Ok(ts) = raw.parse::<Timestamp>() {
         return Some(ts.as_millisecond());
     }
-    crate::phase2::benchmark::parse_time_filter(
-        raw,
-        crate::phase2::benchmark::ParseTimeFilterOptions::default(),
-    )
-}
-
-/// Like [`parse_time_ms`], but returns `None` for clock-dependent relative values
-/// (such as `"now"`, `"today"`, `"yesterday"`, or `"1d"`) whose resolved epoch changes over time.
-#[must_use]
-pub(crate) fn parse_absolute_time_ms(iso: Option<&str>) -> Option<i64> {
-    let raw = iso?.trim();
-    if raw.is_empty() || crate::phase2::benchmark::is_clock_dependent_time_expr(raw) {
-        return None;
-    }
-    if let Ok(ts) = raw.parse::<Timestamp>() {
-        return Some(ts.as_millisecond());
-    }
-    crate::phase2::benchmark::parse_time_filter(
-        raw,
-        crate::phase2::benchmark::ParseTimeFilterOptions::default(),
-    )
+    crate::phase2::benchmark::parse_iso_timestamp_ms(raw, false)
 }
 
 pub(super) fn unescape_truncated_json_inner(input: &str) -> String {

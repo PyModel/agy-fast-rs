@@ -62,28 +62,25 @@ struct ParsedRecord {
     kept_min_ts_ms: Option<i64>,
     covers_whole_file: bool,
     fast_skipped_before_since: bool,
-    clock_dependent: bool,
     settled: bool,
 }
 
 #[derive(Debug, Clone)]
 struct CachedTranscriptEntry {
     file_len: u64,
-    mtime_ns: u128,
+    mtime_ns: Option<i128>,
     file_id: (u64, u64),
     /// True only when the file was read at least `RACY_WINDOW` after its mtime.
     settled: bool,
     /// Epoch of the latest parse that populated this entry, allowing multiple windows in one
     /// watcher tick to share a single parse of an actively written (`!settled`) file.
     last_parsed_epoch: u64,
-    /// True when any step carried a clock-dependent relative timestamp (`"now"`, `"today"`, `"1d"`).
-    clock_dependent: bool,
     /// True when a full-file read proved zero `PLANNER_RESPONSE` steps exist for any window.
     always_empty: bool,
     /// Earliest `since_ms` for which a bounded scan or `may_reach_window` proved this file yields
     /// `Empty` for any window with `req_since >= fast_empty_since_ms`.
     fast_empty_since_ms: Option<i64>,
-    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has a fixed timestamp.
+    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has an absolute timestamp.
     file_span_ms: Option<(i64, i64)>,
     /// Whole-file outcome (zero valid steps dropped). Reusable for any window covering
     /// `file_span_ms`, or for unbounded `(None, None)` when `file_span_ms` is `None`.
@@ -93,14 +90,13 @@ struct CachedTranscriptEntry {
 }
 
 impl CachedTranscriptEntry {
-    fn new(file_len: u64, mtime_ns: u128, file_id: (u64, u64)) -> Self {
+    fn new(file_len: u64, mtime_ns: Option<i128>, file_id: (u64, u64)) -> Self {
         Self {
             file_len,
             mtime_ns,
             file_id,
             settled: false,
             last_parsed_epoch: 0,
-            clock_dependent: false,
             always_empty: false,
             fast_empty_since_ms: None,
             file_span_ms: None,
@@ -109,7 +105,7 @@ impl CachedTranscriptEntry {
         }
     }
 
-    fn matches_meta(&self, file_len: u64, mtime_ns: u128, file_id: (u64, u64)) -> bool {
+    fn matches_meta(&self, file_len: u64, mtime_ns: Option<i128>, file_id: (u64, u64)) -> bool {
         self.file_len == file_len && self.mtime_ns == mtime_ns && self.file_id == file_id
     }
 
@@ -131,9 +127,6 @@ impl CachedTranscriptEntry {
     /// Resolve the cached outcome for `window` ignoring `settled` (used both after `can_trust`
     /// and to check whether re-parsing an unsettled file actually changed its outcome).
     fn resolve_for_window_unchecked(&self, window: DashboardTimeWindow) -> Option<CachedOutcome> {
-        if self.clock_dependent {
-            return None;
-        }
         if self.always_empty {
             return Some(CachedOutcome::Empty);
         }
@@ -198,16 +191,6 @@ impl CachedTranscriptEntry {
         }
         self.settled = parsed.settled;
         self.last_parsed_epoch = epoch;
-        if parsed.clock_dependent {
-            self.clock_dependent = true;
-            self.always_empty = false;
-            self.fast_empty_since_ms = None;
-            self.file_span_ms = None;
-            self.full_outcome = None;
-            self.slices.clear();
-            return;
-        }
-        self.clock_dependent = false;
 
         if parsed.covers_whole_file {
             if matches!(parsed.outcome, CachedOutcome::Empty) {
@@ -280,7 +263,7 @@ enum ParseSlot {
         idx: usize,
         path: PathBuf,
         file_len: u64,
-        mtime_ns: u128,
+        mtime_ns: Option<i128>,
         file_id: (u64, u64),
         parsed: ParsedRecord,
     },
@@ -295,7 +278,7 @@ struct ParseCandidate {
     path: PathBuf,
     file_str: String,
     file_len: u64,
-    mtime_ns: u128,
+    mtime_ns: Option<i128>,
     file_id: (u64, u64),
 }
 
@@ -304,7 +287,7 @@ enum ProbedFile {
         path: PathBuf,
         file_str: String,
         file_len: u64,
-        mtime_ns: u128,
+        mtime_ns: Option<i128>,
         file_id: (u64, u64),
     },
     Unreadable {
@@ -454,9 +437,7 @@ impl TranscriptCorpusCache {
                     file_id,
                     ..
                 } => !self.entries.get(path).is_some_and(|entry| {
-                    entry.matches_meta(*file_len, *mtime_ns, *file_id)
-                        && entry.settled
-                        && !entry.clock_dependent
+                    entry.matches_meta(*file_len, *mtime_ns, *file_id) && entry.settled
                 }),
             });
 
@@ -549,11 +530,7 @@ impl TranscriptCorpusCache {
                 continue;
             }
             let file_len = meta.len();
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let mtime_ns = meta.modified().ok().map(system_time_to_epoch_ns);
             let file_id = file_identity(&meta);
 
             let meta_matches_cached = self
@@ -625,7 +602,7 @@ impl TranscriptCorpusCache {
                         path: path.clone(),
                         file_str: file_str.clone(),
                         file_len: 0,
-                        mtime_ns: 0,
+                        mtime_ns: None,
                         file_id: (0, 0),
                     });
                 }
@@ -853,9 +830,14 @@ fn build_parse_slot(
                     CachedOutcome::Empty
                 }
             };
-            let settled = read_ns
-                .checked_sub(cand.mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
+            let settled = cand.mtime_ns.is_some_and(|mtime_ns| {
+                i128::try_from(read_ns)
+                    .ok()
+                    .and_then(|now| now.checked_sub(mtime_ns))
+                    .is_some_and(|age| {
+                        age >= i128::try_from(RACY_WINDOW.as_nanos()).unwrap_or(i128::MAX)
+                    })
+            });
             ParseSlot::Cached {
                 idx: cand.idx,
                 path: cand.path.clone(),
@@ -868,11 +850,17 @@ fn build_parse_slot(
                     kept_min_ts_ms: analyzed.kept_min_ts_ms,
                     covers_whole_file: analyzed.covers_whole_file,
                     fast_skipped_before_since: analyzed.fast_skipped_before_since,
-                    clock_dependent: analyzed.clock_dependent,
                     settled,
                 },
             }
         }
+    }
+}
+
+fn system_time_to_epoch_ns(t: SystemTime) -> i128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => i128::try_from(err.duration().as_nanos()).map_or(i128::MIN, |n| -n),
     }
 }
 

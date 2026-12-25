@@ -2,12 +2,10 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use memchr::memmem;
 use serde::Deserialize;
-
-use crate::phase2::benchmark::is_clock_dependent_time_expr;
 
 use super::analyze::analyze_single_session;
 use super::cli_parse::extract_agy_fast_tool_name;
@@ -20,12 +18,15 @@ use super::session_identity::{IdentityScan, TimeWindow};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
-    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_absolute_time_ms,
+    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
 };
 
 const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
-const CREATED_AT_KEY: &[u8] = b"\"created_at\":\"";
+const CREATED_AT_KEY: &[u8] = b"\"created_at\"";
+/// Longest possible byte distance from a `\u` escape inside `"created_at"` (10 chars * 6 bytes)
+/// to its closing quote.
+const MAX_ESCAPED_KEY_TAIL_BYTES: usize = 64;
 
 enum ParsedJsonlLine {
     Empty,
@@ -178,11 +179,9 @@ struct WindowedTranscript {
     has_valid_step: bool,
     /// At least one valid step was excluded by the requested time window.
     dropped_any_step: bool,
-    /// Minimum and maximum fixed (non-clock-dependent) `created_at` ms across every valid step
-    /// in the file when all valid steps had fixed timestamps.
+    /// Minimum and maximum `created_at` ms across every valid step in the file when all valid
+    /// steps carried absolute ISO-8601 timestamps.
     file_span_ms: Option<(i64, i64)>,
-    /// At least one step carried a clock-dependent relative timestamp (e.g. `"1d"`, `"today"`).
-    has_clock_dependent_ts: bool,
     malformed: u64,
 }
 
@@ -232,10 +231,9 @@ fn load_windowed_transcript(
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
     let mut dropped_any_step = false;
-    let mut all_steps_fixed_dated = true;
+    let mut all_steps_dated = true;
     let mut file_min_ts_ms: Option<i64> = None;
     let mut file_max_ts_ms: Option<i64> = None;
-    let mut has_clock_dependent_ts = false;
     let mut last_planner_had_agy_fast = false;
     let mut last_planner_had_spawn = false;
     let mut last_planner_had_calls = false;
@@ -243,16 +241,11 @@ fn load_windowed_transcript(
         if !kept {
             dropped_any_step = true;
         }
-        if raw.is_some_and(is_clock_dependent_time_expr) {
-            has_clock_dependent_ts = true;
-            all_steps_fixed_dated = false;
-            return;
-        }
-        if let Some(ms) = parse_absolute_time_ms(raw) {
+        if let Some(ms) = parse_time_ms(raw) {
             file_min_ts_ms = Some(file_min_ts_ms.map_or(ms, |cur| cur.min(ms)));
             file_max_ts_ms = Some(file_max_ts_ms.map_or(ms, |cur| cur.max(ms)));
         } else {
-            all_steps_fixed_dated = false;
+            all_steps_dated = false;
         }
     };
     let malformed = for_each_transcript_line(file_path, |maybe_line| {
@@ -324,7 +317,7 @@ fn load_windowed_transcript(
             ParsedJsonlLine::Empty => true,
         }
     })?;
-    let file_span_ms = if all_steps_fixed_dated {
+    let file_span_ms = if all_steps_dated {
         file_min_ts_ms.zip(file_max_ts_ms)
     } else {
         None
@@ -337,24 +330,93 @@ fn load_windowed_transcript(
         has_valid_step,
         dropped_any_step,
         file_span_ms,
-        has_clock_dependent_ts,
         malformed,
     })
 }
 
+fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(err) => {
+            // Floor pre-epoch sub-millisecond timestamps toward -infinity so `modified < since_ms`
+            // matches `t < since_ms` exactly for every integer millisecond `since_ms`.
+            let secs = err.duration().as_secs();
+            let subsec_nanos = err.duration().subsec_nanos();
+            let millis_ceil = secs
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(subsec_nanos.div_ceil(1_000_000)));
+            i64::try_from(millis_ceil).map_or(i64::MIN, |m| -m)
+        }
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
+    while let Some(&b) = bytes.get(idx) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn has_odd_preceding_backslashes(bytes: &[u8], idx: usize) -> bool {
+    let mut count = 0usize;
+    let mut pos = idx;
+    while pos > 0 && bytes.get(pos - 1) == Some(&b'\\') {
+        count += 1;
+        pos -= 1;
+    }
+    count & 1 == 1
+}
+
+/// Returns `true` if `tail` contains a `\uXXXX` escape inside what looks like a JSON object key
+/// (`"... \uXXXX ...":`), so `may_reach_window` defers conservatively on escaped `"created_at"`
+/// keys (e.g. `"created\u005fat"`) without tripping on `\u` escapes inside string values.
+fn tail_has_escaped_json_key(tail: &[u8]) -> bool {
+    for at in memmem::find_iter(tail, b"\\u") {
+        if has_odd_preceding_backslashes(tail, at) {
+            continue;
+        }
+        let mut i = at + 2;
+        let limit = tail.len().min(i + MAX_ESCAPED_KEY_TAIL_BYTES);
+        while i < limit {
+            match tail.get(i) {
+                Some(&b'\\') => {
+                    i += 2;
+                    if i > tail.len() {
+                        return true;
+                    }
+                }
+                Some(&b'"') => {
+                    let after_quote = skip_json_ws(tail, i + 1);
+                    if tail.get(after_quote).is_none_or(|&b| b == b':') {
+                        return true;
+                    }
+                    break;
+                }
+                Some(&b'\n' | &b'\r') => break,
+                Some(_) => i += 1,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
 /// Whether a transcript can hold steps at or after `since_ms`.
 ///
-/// Transcripts are append-only, so one is skipped only when both independent clocks agree:
-/// the file was last written before the window, and so was every step in its tail. Anything
-/// unreadable or without a timestamp in the tail counts as a possible match.
+/// Transcripts are append-only with absolute ISO-8601 step timestamps, so one is skipped only
+/// when both independent clocks agree: the file was last written before `since_ms`, and every
+/// recognized `"created_at"` timestamp in its tail also precedes `since_ms`. Any unreadable file,
+/// tail with no parsed timestamp, JSON-escaped `"created_at"` key/value, or truncated value
+/// defers to the full JSONL parser.
 fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
     let written_before = || -> io::Result<bool> {
         let mut file = File::open(file_path)?;
         let meta = file.metadata()?;
-        let modified = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let modified = system_time_to_epoch_ms(meta.modified()?);
         if modified >= since_ms {
             return Ok(false);
         }
@@ -364,15 +426,65 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
         file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut tail)?;
         let mut newest = None;
         for at in memmem::find_iter(&tail, CREATED_AT_KEY) {
-            let value = tail.get(at + CREATED_AT_KEY.len()..).unwrap_or_default();
-            let end = memchr::memchr(b'"', value).unwrap_or(0);
-            let stamp = std::str::from_utf8(value.get(..end).unwrap_or_default()).ok();
-            if stamp.is_some_and(is_clock_dependent_time_expr) {
+            if tail_start > 0 && at == 0 {
+                // Match begins right at the arbitrary tail boundary; preceding escape state is
+                // unknown, so defer conservatively to the full parser.
                 return Ok(false);
             }
-            newest = newest.max(parse_absolute_time_ms(stamp));
+            if has_odd_preceding_backslashes(&tail, at) {
+                continue;
+            }
+            let after_key = skip_json_ws(&tail, at + CREATED_AT_KEY.len());
+            let Some(&colon) = tail.get(after_key) else {
+                return Ok(false);
+            };
+            if colon != b':' {
+                continue;
+            }
+            let val_start = skip_json_ws(&tail, after_key + 1);
+            let Some(&first) = tail.get(val_start) else {
+                return Ok(false);
+            };
+            if first == b'n' {
+                if tail
+                    .get(val_start..)
+                    .is_some_and(|s| s.starts_with(b"null"))
+                {
+                    continue;
+                }
+                return Ok(false);
+            }
+            if first != b'"' {
+                return Ok(false);
+            }
+            let Some(raw_val) = tail.get(val_start + 1..) else {
+                return Ok(false);
+            };
+            let mut end = None;
+            for (i, &b) in raw_val.iter().enumerate() {
+                if b == b'\\' {
+                    // Escaped JSON string value (e.g. `\u005a`): defer to full parser.
+                    return Ok(false);
+                }
+                if b == b'"' {
+                    end = Some(i);
+                    break;
+                }
+            }
+            let Some(end_idx) = end else {
+                return Ok(false);
+            };
+            let Ok(stamp) = std::str::from_utf8(raw_val.get(..end_idx).unwrap_or_default()) else {
+                return Ok(false);
+            };
+            if let Some(ms) = parse_time_ms(Some(stamp)) {
+                if ms >= since_ms {
+                    return Ok(false);
+                }
+                newest = newest.max(Some(ms));
+            }
         }
-        Ok(newest.is_some_and(|ms| ms < since_ms))
+        Ok(newest.is_some_and(|ms| ms < since_ms) && !tail_has_escaped_json_key(&tail))
     };
     !written_before().unwrap_or(false)
 }
@@ -466,7 +578,6 @@ struct LoadSpanMeta {
     file_span_ms: Option<(i64, i64)>,
     covers_whole_file: bool,
     fast_skipped_before_since: bool,
-    has_clock_dependent_ts: bool,
 }
 
 enum LoadedOutcome {
@@ -506,7 +617,6 @@ fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome 
         file_span_ms: loaded.file_span_ms,
         covers_whole_file: !loaded.dropped_any_step,
         fast_skipped_before_since: false,
-        has_clock_dependent_ts: loaded.has_clock_dependent_ts,
     };
     if !loaded
         .session
@@ -622,16 +732,14 @@ pub enum AnalyzedFileOutcome {
 #[derive(Debug, Clone)]
 pub(crate) struct AnalyzedFileWithSpan {
     pub outcome: AnalyzedFileOutcome,
-    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has a fixed timestamp.
+    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has an absolute timestamp.
     pub file_span_ms: Option<(i64, i64)>,
-    /// Minimum fixed timestamp across kept steps when bounded and all kept steps have fixed timestamps.
+    /// Minimum timestamp across kept steps when bounded and all kept steps are dated.
     pub kept_min_ts_ms: Option<i64>,
     /// `true` when zero valid steps were filtered out by `[since_ms, until_ms]`.
     pub covers_whole_file: bool,
     /// `true` when `may_reach_window` skipped reading the file because it precedes `since_ms`.
     pub fast_skipped_before_since: bool,
-    /// `true` when any step carried a clock-dependent relative timestamp (`"now"`, `"today"`, `"1d"`).
-    pub clock_dependent: bool,
 }
 
 /// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
@@ -656,13 +764,13 @@ pub(crate) fn load_single_analyzed_file_with_span(
     let window = TimeWindow { since_ms, until_ms };
     match load_single_transcript_file(file, window) {
         LoadedOutcome::Session { session, meta } => {
-            let kept_min_ts_ms = if window.is_unbounded() || meta.has_clock_dependent_ts {
+            let kept_min_ts_ms = if window.is_unbounded() {
                 None
             } else {
                 let mut min_ts: Option<i64> = None;
                 let mut all_dated = true;
                 for step in &session.steps {
-                    if let Some(ms) = parse_absolute_time_ms(step.created_at.as_deref()) {
+                    if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
                         min_ts = Some(min_ts.map_or(ms, |cur| cur.min(ms)));
                     } else {
                         all_dated = false;
@@ -684,7 +792,6 @@ pub(crate) fn load_single_analyzed_file_with_span(
                 kept_min_ts_ms,
                 covers_whole_file: meta.covers_whole_file,
                 fast_skipped_before_since: meta.fast_skipped_before_since,
-                clock_dependent: meta.has_clock_dependent_ts,
             }
         }
         LoadedOutcome::Empty(meta) => AnalyzedFileWithSpan {
@@ -693,7 +800,6 @@ pub(crate) fn load_single_analyzed_file_with_span(
             kept_min_ts_ms: None,
             covers_whole_file: meta.covers_whole_file,
             fast_skipped_before_since: meta.fast_skipped_before_since,
-            clock_dependent: meta.has_clock_dependent_ts,
         },
         LoadedOutcome::Skipped(sk) => AnalyzedFileWithSpan {
             outcome: AnalyzedFileOutcome::Skipped(sk),
@@ -701,7 +807,6 @@ pub(crate) fn load_single_analyzed_file_with_span(
             kept_min_ts_ms: None,
             covers_whole_file: false,
             fast_skipped_before_since: false,
-            clock_dependent: false,
         },
     }
 }

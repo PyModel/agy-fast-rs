@@ -2,7 +2,10 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{CorpusRefreshResult, DashboardTimeWindow, RACY_WINDOW, TranscriptCorpusCache};
+use super::{
+    CorpusRefreshResult, DashboardTimeWindow, RACY_WINDOW, TranscriptCorpusCache,
+    system_time_to_epoch_ns,
+};
 
 /// Fixed file mtime; every scan below states its own clock relative to it.
 const MTIME_SECS: u64 = 1_700_000_000;
@@ -704,7 +707,7 @@ fn refresh_windows_batch_parses_unsettled_file_once_per_tick_and_reparses_next_t
 }
 
 #[test]
-fn clock_dependent_relative_timestamps_are_excluded_from_monotonic_reuse() -> std::io::Result<()> {
+fn relative_time_filter_strings_in_created_at_are_treated_as_undated() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let rel_dir = dir.path().join("sess-relative");
     fs::create_dir_all(&rel_dir)?;
@@ -716,39 +719,75 @@ fn clock_dependent_relative_timestamps_are_excluded_from_monotonic_reuse() -> st
 
     let roots = vec![dir.path().to_path_buf()];
     let settled_clock = u128::from(MTIME_SECS) * 1_000_000_000 + RACY_WINDOW.as_nanos() + 1_000;
-    let now_ms = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis()),
-    )
-    .unwrap_or(i64::MAX);
     let mut cache = TranscriptCorpusCache::new();
 
-    // Two-day window includes "1d" relative step.
+    // Bounded windows exclude non-ISO relative strings (they are CLI filter expressions, not
+    // event timestamps) and reuse settled Empty safely as cutoffs advance.
     let w0 = DashboardTimeWindow {
-        since_ms: Some(now_ms.saturating_sub(2 * 86_400_000)),
+        since_ms: Some(1_700_000_000_000),
         until_ms: None,
         days: Some(2),
     };
     let r0 = cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
     assert_eq!(r0.progress.files_parsed, 1);
-    assert_eq!(r0.sessions.len(), 1);
+    assert_eq!(r0.sessions.len(), 0);
 
-    // Even with identical bounds, clock-dependent entries must reparse instead of serving stale ts_ms.
-    let r_same = cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
-    assert_eq!(r_same.progress.files_cached, 0);
-    assert_eq!(r_same.progress.files_parsed, 1);
-
-    // Advancing cutoff by 1 minute MUST NOT reuse the clock-dependent "1d" entry.
     let w1 = DashboardTimeWindow {
-        since_ms: Some(now_ms.saturating_sub(2 * 86_400_000) + 60_000),
+        since_ms: Some(1_700_000_060_000),
         until_ms: None,
         days: Some(2),
     };
     let r1 = cache.refresh_corpus_with_clock(&roots, w1, None, &|| settled_clock);
-    assert_eq!(r1.progress.files_cached, 0);
+    assert_eq!(r1.progress.files_cached, 1);
+    assert_eq!(r1.progress.files_parsed, 0);
+    assert_eq!(r1.sessions.len(), 0);
+
+    // Unbounded window still includes the session with undated turn timestamp (`None`).
+    let r_all =
+        cache.refresh_corpus_with_clock(&roots, DashboardTimeWindow::default(), None, &|| {
+            settled_clock
+        });
+    assert_eq!(r_all.sessions.len(), 1);
+    assert_eq!(r_all.sessions[0].turns[0].ts_ms, None);
+    Ok(())
+}
+
+#[test]
+fn pre_epoch_mtime_changes_invalidate_cache_entry() -> std::io::Result<()> {
+    let Some(t_minus_2) = UNIX_EPOCH.checked_sub(Duration::from_secs(2)) else {
+        return Ok(());
+    };
+    let Some(t_minus_1) = UNIX_EPOCH.checked_sub(Duration::from_secs(1)) else {
+        return Ok(());
+    };
+    assert_eq!(system_time_to_epoch_ns(t_minus_2), -2_000_000_000_i128);
+    assert_eq!(system_time_to_epoch_ns(t_minus_1), -1_000_000_000_i128);
+
+    let (_dir, path, roots) = one_transcript()?;
+    fs::write(&path, planner_line(100))?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(t_minus_2)?;
+
+    let settled_clock = u128::from(MTIME_SECS) * 1_000_000_000;
+    let mut cache = TranscriptCorpusCache::new();
+    let r0 = cache.refresh_corpus_with_clock(&roots, DashboardTimeWindow::default(), None, &|| {
+        settled_clock
+    });
+    assert_eq!(r0.sessions[0].turns[0].input_tokens, 100);
+
+    // Same-length rewrite moving mtime from UNIX_EPOCH - 2s to UNIX_EPOCH - 1s must invalidate.
+    fs::write(&path, planner_line(200))?;
+    File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(t_minus_1)?;
+    let r1 = cache.refresh_corpus_with_clock(&roots, DashboardTimeWindow::default(), None, &|| {
+        settled_clock
+    });
     assert_eq!(r1.progress.files_parsed, 1);
-    assert_eq!(r1.sessions.len(), 1);
+    assert_eq!(r1.sessions[0].turns[0].input_tokens, 200);
     Ok(())
 }
 

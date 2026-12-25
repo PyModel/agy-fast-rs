@@ -3,9 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::{self, File};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
-use agy_fast::phase2::benchmark::{TurnTokenRecord, intern_model_str};
+use agy_fast::phase2::benchmark::{
+    AnalyzedFileOutcome, ParseTimeFilterOptions, TurnTokenRecord, intern_model_str,
+    load_single_analyzed_file, load_transcript_jsonl_file, parse_time_filter, parse_time_ms,
+};
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, ScanProgress, StageTimings, TranscriptStatus, build_dashboard_snapshot,
 };
@@ -294,5 +299,125 @@ fn d4_telemetry_summary_markdown_renders_attribution_only_when_present() -> Test
         rich_md.contains("`quick_outline` / ``gemini-4`backtick`` (1)"),
         "backtick-bearing model label must use escaped CommonMark code span:\n{rich_md}"
     );
+    Ok(())
+}
+
+#[test]
+fn parse_time_ms_accepts_absolute_iso_and_rejects_relative_filters() {
+    let utc = parse_time_ms(Some("2026-06-15T12:00:00.000Z"));
+    assert!(utc.is_some());
+    assert_eq!(parse_time_ms(Some("2026-06-15T14:00:00+02:00")), utc);
+    assert_eq!(parse_time_ms(Some("2026-06-15 12:00:00Z")), utc);
+    assert_eq!(
+        parse_time_ms(Some("2026-06-15")),
+        parse_time_ms(Some("2026-06-15T00:00:00Z"))
+    );
+
+    for rel in ["now", "today", "yesterday", "1d", "7d", "2h", "30m", "1w"] {
+        assert_eq!(
+            parse_time_ms(Some(rel)),
+            None,
+            "transcript timestamp parser must reject relative filter {rel:?}"
+        );
+        assert!(
+            parse_time_filter(rel, ParseTimeFilterOptions::default()).is_some(),
+            "CLI time-filter parser must still accept {rel:?}"
+        );
+    }
+}
+
+#[test]
+fn may_reach_window_handles_spaced_escaped_and_nested_timestamps_without_false_skip() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    // 2020-01-01T00:00:00Z -> strictly before since_ms = 2026-12-20T00:00:00Z.
+    let old_mtime = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+    let since_ms = parse_time_ms(Some("2026-12-20T00:00:00Z")).ok_or("parse since_ms")?;
+
+    let write_old = |name: &str, body: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let p = dir.path().join(name);
+        fs::write(&p, body)?;
+        File::options()
+            .write(true)
+            .open(&p)?
+            .set_modified(old_mtime)?;
+        Ok(p.to_string_lossy().into_owned())
+    };
+
+    // 1) Spaced `"created_at": "..."` in the tail after an older compact step must NOT be skipped.
+    let spaced = write_old(
+        "spaced.jsonl",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:00:00Z\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}\n\
+         {\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\": \"2026-12-20T12:00:00Z\",\"input_tokens\":50,\"cache_read_tokens\":0,\"output_tokens\":5}\n",
+    )?;
+    match load_single_analyzed_file(&spaced, Some(since_ms), None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 1);
+            assert_eq!(sess.turns[0].input_tokens, 50);
+        }
+        other => return Err(format!("expected spaced timestamp session, got {other:?}").into()),
+    }
+
+    // 2) JSON-escaped `"created_at":"2026-12-20T12:00:00\u005a"` must defer to full parser.
+    let escaped = write_old(
+        "escaped.jsonl",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:00:00Z\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}\n\
+         {\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2026-12-20T12:00:00\\u005a\",\"input_tokens\":75,\"cache_read_tokens\":0,\"output_tokens\":5}\n",
+    )?;
+    match load_single_analyzed_file(&escaped, Some(since_ms), None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 1);
+            assert_eq!(sess.turns[0].input_tokens, 75);
+        }
+        other => return Err(format!("expected escaped timestamp session, got {other:?}").into()),
+    }
+
+    // 3) JSON-escaped key `"created\u005fat"` in the tail must defer to full parser.
+    let escaped_key = write_old(
+        "escaped-key.jsonl",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:00:00Z\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}\n\
+         {\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created\\u005fat\":\"2026-12-20T12:00:00Z\",\"input_tokens\":88,\"cache_read_tokens\":0,\"output_tokens\":5}\n",
+    )?;
+    match load_single_analyzed_file(&escaped_key, Some(since_ms), None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 1);
+            assert_eq!(sess.turns[0].input_tokens, 88);
+        }
+        other => return Err(format!("expected escaped-key session, got {other:?}").into()),
+    }
+
+    // 4) Nested escaped `\"created_at\": \"2026-...\"` inside content on an old step stays Empty.
+    let nested = write_old(
+        "nested.jsonl",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:00:00Z\",\"content\":\"log \\\"created_at\\\": \\\"2026-12-20T12:00:00Z\\\"\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}\n",
+    )?;
+    assert!(matches!(
+        load_single_analyzed_file(&nested, Some(since_ms), None),
+        AnalyzedFileOutcome::Empty
+    ));
+
+    // 4) Earlier-than-64KiB relative `"created_at": "1d"` + old tail matches direct full parse
+    //    (Empty under bounded since_ms, undated Session under unbounded window).
+    let pad = "x".repeat(70 * 1024);
+    let rel_body = format!(
+        "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\": \"1d\",\"input_tokens\":90,\"cache_read_tokens\":0,\"output_tokens\":5}}\n\
+         {{\"step_index\":1,\"type\":\"GENERIC\",\"created_at\":\"2020-01-01T00:00:00Z\",\"content\":\"{pad}\"}}\n\
+         {{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:01:00Z\",\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}}\n"
+    );
+    let rel_path = write_old("relative-before-tail.jsonl", &rel_body)?;
+    assert!(matches!(
+        load_single_analyzed_file(&rel_path, Some(since_ms), None),
+        AnalyzedFileOutcome::Empty
+    ));
+    let full_filtered = load_transcript_jsonl_file(std::path::Path::new(&rel_path))?
+        .filter_by_time(Some(since_ms), None);
+    assert!(full_filtered.steps.is_empty());
+    match load_single_analyzed_file(&rel_path, None, None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 2);
+            assert_eq!(sess.turns[0].ts_ms, None);
+        }
+        other => return Err(format!("expected unbounded session, got {other:?}").into()),
+    }
     Ok(())
 }
