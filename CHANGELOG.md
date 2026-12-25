@@ -15,15 +15,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* **attribution:** track model, effort, orchestrator, and spawn trees ([#92](https://github.com/PyModel/agy-fast-rs/issues/92)) ([e32bf47](https://github.com/PyModel/agy-fast-rs/commit/e32bf4765889eb56a2e9d1086e6b444020b1de03))
-* **dashboard:** add issue reporting from diagnostics errors ([#90](https://github.com/PyModel/agy-fast-rs/issues/90)) ([f42f9a5](https://github.com/PyModel/agy-fast-rs/commit/f42f9a58f1180989ef571835dd9b718a58f00efc))
-* **dashboard:** clear old errors and collapse the sidebar ([#87](https://github.com/PyModel/agy-fast-rs/issues/87)) ([8aead98](https://github.com/PyModel/agy-fast-rs/commit/8aead98207f05661d2ee4d81859d1e9ff060b1ac))
+* **attribution:** track model, effort, orchestrator, and spawn trees ([#92](https://github.com/PyModel/agy-fast-rs/issues/92)) ([e32bf47](https://github.com/PyModel/agy-fast-rs/commit/e32bf4765889eb56a2e9d1086e6b444020b1de03)) by @elkaix
+* **dashboard:** add issue reporting from diagnostics errors ([#90](https://github.com/PyModel/agy-fast-rs/issues/90)) ([f42f9a5](https://github.com/PyModel/agy-fast-rs/commit/f42f9a58f1180989ef571835dd9b718a58f00efc)) by @elkaix
+* **dashboard:** clear old errors and collapse the sidebar ([#87](https://github.com/PyModel/agy-fast-rs/issues/87)) ([8aead98](https://github.com/PyModel/agy-fast-rs/commit/8aead98207f05661d2ee4d81859d1e9ff060b1ac)) by @elkaix
 
 
 ### Bug Fixes
 
-* **installer:** bundle pure-Markdown plugin overview README ([#91](https://github.com/PyModel/agy-fast-rs/issues/91)) ([1ef0af9](https://github.com/PyModel/agy-fast-rs/commit/1ef0af99cb4e43a33fabbe47e45a3459a3686a50))
-* **runtime:** resolve live telemetry, hook, SSE, and shutdown defects ([#88](https://github.com/PyModel/agy-fast-rs/issues/88)) ([93b44e4](https://github.com/PyModel/agy-fast-rs/commit/93b44e49cb059dbd0490993e6cfa0ce3b582301d))
+* **installer:** bundle pure-Markdown plugin overview README ([#91](https://github.com/PyModel/agy-fast-rs/issues/91)) ([1ef0af9](https://github.com/PyModel/agy-fast-rs/commit/1ef0af99cb4e43a33fabbe47e45a3459a3686a50)) by @elkaix
+* **runtime:** resolve live telemetry, hook, SSE, and shutdown defects ([#88](https://github.com/PyModel/agy-fast-rs/issues/88)) ([93b44e4](https://github.com/PyModel/agy-fast-rs/commit/93b44e49cb059dbd0490993e6cfa0ce3b582301d)) by @elkaix
 
 ## [0.11.0](https://github.com/PyModel/agy-fast-rs/compare/v0.10.1...v0.11.0) (2026-12-24)
 
