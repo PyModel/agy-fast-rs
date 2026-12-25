@@ -56,6 +56,7 @@ struct ParseJob {
 
 struct ParseWorkerResult {
     cand: ParseCandidate,
+    read_ns: u128,
     track_for_incremental: bool,
     used_incremental: bool,
     bytes_read: u64,
@@ -394,7 +395,24 @@ impl TranscriptCorpusCache {
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
     ) -> CorpusRefreshResult {
-        self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns)
+        self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns, None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn refresh_corpus_shared(
+        &mut self,
+        roots: &[PathBuf],
+        window: DashboardTimeWindow,
+        progress_cb: Option<&dyn Fn(ScanProgress)>,
+        external_incremental: Option<&mut IncrementalTranscriptCache>,
+    ) -> CorpusRefreshResult {
+        self.refresh_corpus_with_clock(
+            roots,
+            window,
+            progress_cb,
+            &system_now_ns,
+            external_incremental,
+        )
     }
 
     /// `now_ns` reads the wall clock (nanoseconds since the Unix epoch) just
@@ -405,15 +423,30 @@ impl TranscriptCorpusCache {
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
         now_ns: &(dyn Fn() -> u128 + Sync),
+        mut external_incremental: Option<&mut IncrementalTranscriptCache>,
     ) -> CorpusRefreshResult {
         let discovered = self.discovery.discover(roots, now_ns());
-        let (result, discovery_stale) =
-            self.refresh_from_discovered(&discovered, window, progress_cb, true, now_ns);
+        let (result, discovery_stale) = self.refresh_from_discovered_shared(
+            &discovered,
+            window,
+            progress_cb,
+            true,
+            now_ns,
+            external_incremental.as_deref_mut(),
+            None,
+        );
         if discovery_stale {
             self.discovery.invalidate();
             let fresh = self.discovery.discover(roots, now_ns());
-            let (mut retry, _) =
-                self.refresh_from_discovered(&fresh, window, progress_cb, true, now_ns);
+            let (mut retry, _) = self.refresh_from_discovered_shared(
+                &fresh,
+                window,
+                progress_cb,
+                true,
+                now_ns,
+                external_incremental,
+                None,
+            );
             retry.changed |= result.changed;
             return retry;
         }
@@ -426,6 +459,7 @@ impl TranscriptCorpusCache {
     /// empty so idle watcher polls avoid deep-cloning every cached `AnalyzedSession`.
     /// The returned boolean is `true` when a cached listing contained a deleted file and should
     /// be invalidated.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn refresh_from_discovered(
         &mut self,
@@ -544,7 +578,7 @@ impl TranscriptCorpusCache {
                     continue;
                 }
                 if let Some(tc) = tick_cache.as_deref_mut()
-                    && let Some(shared_outcome) = tc.lookup(
+                    && let Some((shared_outcome, read_ns)) = tc.lookup(
                         &TickFileKey {
                             path: path.clone(),
                             file_len,
@@ -558,7 +592,6 @@ impl TranscriptCorpusCache {
                 {
                     inc.record_tick_shared_hit();
                     shared_parsed_count += 1;
-                    let read_ns = now_ns();
                     match shared_outcome {
                         AnalyzedFileOutcome::Skipped(sk) => {
                             if self.entries.remove(&path).is_some() {
@@ -728,6 +761,7 @@ impl TranscriptCorpusCache {
                             };
                             let worker_res = ParseWorkerResult {
                                 cand: job.cand,
+                                read_ns,
                                 track_for_incremental: job.track_for_incremental,
                                 used_incremental: out.used_incremental,
                                 bytes_read: out.bytes_read,
@@ -757,6 +791,7 @@ impl TranscriptCorpusCache {
                                 mtime_ns: res.cand.mtime_ns,
                                 file_id: res.cand.file_id,
                             },
+                            res.read_ns,
                             window.since_ms,
                             window.until_ms,
                             res.state.clone(),

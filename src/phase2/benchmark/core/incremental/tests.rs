@@ -228,13 +228,14 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     let out = load_or_update_transcript_file(&file_str, None, None, None, true, true);
     let state = out.state;
     let mut tick = TickParsedCache::default();
-    tick.insert(key.clone(), None, None, state, out.outcome);
+    tick.insert(key.clone(), 9_999, None, None, state, out.outcome);
 
     // Second window (last 24h) filters the already-parsed state without re-reading disk.
     let since_1d = parse_time_ms(Some("2026-12-24T10:00:00.000Z"));
     let hit_1d = tick.lookup(&key, &file_str, since_1d, None);
     assert!(hit_1d.is_some());
-    if let Some(res) = hit_1d {
+    if let Some((res, read_ns)) = hit_1d {
+        assert_eq!(read_ns, 9_999);
         assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_1d, None));
     }
 
@@ -242,8 +243,70 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
     let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
     assert!(hit_30d.is_some());
-    if let Some(res) = hit_30d {
+    if let Some((res, read_ns)) = hit_30d {
+        assert_eq!(read_ns, 9_999);
         assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_30d, None));
     }
+    Ok(())
+}
+
+#[test]
+fn oversized_nested_tool_call_args_respects_entry_memory_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("heavy-tool-calls.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+
+    // 10 turns × ~500 KiB deeply nested (depth 6) tool-call payload = ~5 MiB > 4 MiB entry cap.
+    let payload = "x".repeat(500 * 1024);
+    let mut body = String::new();
+    for i in 0..10usize {
+        let _ = writeln!(
+            body,
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-25T10:{i:02}:00.000Z\",\"input_tokens\":100,\
+             \"cache_read_tokens\":1000,\"output_tokens\":20,\
+             \"tool_calls\":[{{\"id\":\"tc-{i}\",\"name\":\"apply_edits\",\"args\":{{\"a\":{{\"b\":{{\"c\":{{\"d\":{{\"e\":\"{payload}\"}}}}}}}}}}}}]}}"
+        );
+    }
+    fs::write(&path, &body)?;
+
+    let out = load_or_update_transcript_file(&file_str, None, None, None, true, true);
+    assert!(
+        out.state.is_none(),
+        "transcript with >4 MiB nested tool_calls[].args must not be retained in incremental state"
+    );
+    assert_outcomes_equal(
+        &out.outcome,
+        &load_single_analyzed_file(&file_str, None, None),
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_window_parity_with_timestampless_user_input_before_generic()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("timestampless-boundary.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+    let body = concat!(
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":400,\"cache_read_tokens\":1000,",
+        "\"output_tokens\":20,\"tool_calls\":[{\"id\":\"tc-1\",\"name\":\"call_mcp_tool\",",
+        "\"args\":{\"ServerName\":\"agy-fast_fast\",\"ToolName\":\"batch_search\",\"Arguments\":{\"queries\":[]}}}]}\n",
+        "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"interleaved without timestamp\"}\n",
+        "{\"step_index\":2,\"type\":\"GENERIC\",\"tool_call_id\":\"tc-1\",",
+        "\"created_at\":\"2026-12-25T10:00:01.000Z\",\"content\":\"",
+        "match_line_content_1234567890_abcdefghijklmnopqrstuvwxyz_0123456789\"}\n"
+    );
+    fs::write(&path, body)?;
+
+    let since = parse_time_ms(Some("2026-12-25T09:00:00.000Z"));
+    let mut cache = IncrementalTranscriptCache::new();
+    let (inc_out, _, _) = analyze_via_incremental(&mut cache, &file_str, since, None);
+    let cold_out = load_single_analyzed_file(&file_str, since, None);
+    assert_outcomes_equal(&inc_out, &cold_out);
     Ok(())
 }

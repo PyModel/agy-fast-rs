@@ -39,7 +39,7 @@ use super::transcript::{
 };
 use super::types::{
     LoadedSession, MAX_TRANSCRIPT_LINE_BYTES, SessionIdentity, SkippedTranscriptFile,
-    TranscriptStep, parse_time_ms,
+    TranscriptStep, TranscriptToolCall, parse_time_ms,
 };
 
 const FINGERPRINT_WINDOW_BYTES: u64 = 8 * 1024;
@@ -179,25 +179,42 @@ impl IncrementalFileState {
     }
 
     fn update_planner_tracking(&mut self, step: &TranscriptStep) {
+        let has_ts = parse_time_ms(step.created_at.as_deref()).is_some();
         match step.step_type.as_deref() {
             Some("USER_INPUT") => {
-                self.last_planner_had_agy_fast = false;
-                self.last_planner_had_spawn = false;
-                self.last_planner_had_calls = false;
+                // Bounded time windows skip timestamp-less steps; keep the active planner flags
+                // conservatively set if a timestamp-less boundary sits between a planner call and
+                // its GENERIC result so SlimGenericStep stays strictly parity-preserving.
+                if has_ts {
+                    self.last_planner_had_agy_fast = false;
+                    self.last_planner_had_spawn = false;
+                    self.last_planner_had_calls = false;
+                }
             }
             Some("SYSTEM_MESSAGE") if !self.last_planner_had_calls => {
-                self.last_planner_had_agy_fast = false;
-                self.last_planner_had_spawn = false;
+                if has_ts {
+                    self.last_planner_had_agy_fast = false;
+                    self.last_planner_had_spawn = false;
+                }
             }
             Some("PLANNER_RESPONSE") => {
                 let calls = step.tool_calls.as_deref().unwrap_or(&[]);
-                self.last_planner_had_calls = !calls.is_empty();
-                self.last_planner_had_agy_fast = calls
+                let has_calls = !calls.is_empty();
+                let has_agy_fast = calls
                     .iter()
                     .any(|c| extract_agy_fast_tool_name(c).is_some());
-                self.last_planner_had_spawn = calls
+                let has_spawn = calls
                     .iter()
                     .any(|c| matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm")));
+                if has_ts {
+                    self.last_planner_had_calls = has_calls;
+                    self.last_planner_had_agy_fast = has_agy_fast;
+                    self.last_planner_had_spawn = has_spawn;
+                } else {
+                    self.last_planner_had_calls |= has_calls;
+                    self.last_planner_had_agy_fast |= has_agy_fast;
+                    self.last_planner_had_spawn |= has_spawn;
+                }
             }
             _ => {}
         }
@@ -383,21 +400,30 @@ fn estimate_json_value_bytes_depth(val: Option<&Value>, depth: usize) -> usize {
 }
 
 fn estimate_json_value_bytes(val: Option<&Value>) -> usize {
-    estimate_json_value_bytes_depth(val, 4)
+    estimate_json_value_bytes_depth(val, 8)
+}
+
+fn estimate_tool_call_bytes(call: &TranscriptToolCall) -> usize {
+    std::mem::size_of::<TranscriptToolCall>()
+        .saturating_add(call.name.as_ref().map_or(0, String::len))
+        .saturating_add(estimate_json_value_bytes(call.args.as_ref()))
+        .saturating_add(estimate_json_value_bytes(call.arguments.as_ref()))
 }
 
 fn estimate_step_bytes(step: &TranscriptStep) -> usize {
+    let calls_bytes = step.tool_calls.as_ref().map_or(0, |calls| {
+        calls.iter().fold(0usize, |acc, c| {
+            acc.saturating_add(estimate_tool_call_bytes(c))
+        })
+    });
     std::mem::size_of::<TranscriptStep>()
         .saturating_add(estimate_json_value_bytes(step.content.as_ref()))
         .saturating_add(estimate_json_value_bytes(step.response.as_ref()))
         .saturating_add(estimate_json_value_bytes(step.thinking.as_ref()))
+        .saturating_add(estimate_json_value_bytes(step.error.as_ref()))
         .saturating_add(step.model.as_ref().map_or(0, String::len))
         .saturating_add(step.created_at.as_ref().map_or(0, String::len))
-        .saturating_add(
-            step.tool_calls
-                .as_ref()
-                .map_or(0, |calls| calls.len().saturating_mul(256)),
-        )
+        .saturating_add(calls_bytes)
 }
 
 fn sha256_file_slice(file: &mut File, start: u64, len: usize) -> io::Result<[u8; 32]> {
@@ -801,6 +827,9 @@ pub(crate) struct TickFileKey {
 
 #[derive(Debug)]
 struct TickFileEntry {
+    /// Timestamp captured immediately before reading disk, preserved so later windows in the same
+    /// tick never upgrade an unsettled (`< RACY_WINDOW`) read into a permanently settled entry.
+    read_ns: u128,
     state: Option<Arc<IncrementalFileState>>,
     /// Cached full-session analysis when a window already covered every step of `state`.
     full_outcome: Option<AnalyzedFileOutcome>,
@@ -820,17 +849,18 @@ impl TickParsedCache {
         file_str: &str,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
-    ) -> Option<AnalyzedFileOutcome> {
+    ) -> Option<(AnalyzedFileOutcome, u128)> {
         let entry = self.by_file.get_mut(key)?;
+        let read_ns = entry.read_ns;
         if let Some(exact) = entry.by_window.get(&(since_ms, until_ms)) {
-            return Some(exact.clone());
+            return Some((exact.clone(), read_ns));
         }
         let state = entry.state.as_ref()?;
         if state.window_covers_all_steps(since_ms, until_ms)
             && let Some(full) = &entry.full_outcome
         {
             entry.by_window.insert((since_ms, until_ms), full.clone());
-            return Some(full.clone());
+            return Some((full.clone(), read_ns));
         }
         let computed = state.analyze_for_window(file_str, since_ms, until_ms);
         if state.window_covers_all_steps(since_ms, until_ms) && entry.full_outcome.is_none() {
@@ -839,12 +869,13 @@ impl TickParsedCache {
         entry
             .by_window
             .insert((since_ms, until_ms), computed.clone());
-        Some(computed)
+        Some((computed, read_ns))
     }
 
     pub(crate) fn insert(
         &mut self,
         key: TickFileKey,
+        read_ns: u128,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         state: Option<Arc<IncrementalFileState>>,
@@ -854,10 +885,12 @@ impl TickParsedCache {
             .as_ref()
             .is_some_and(|st| st.window_covers_all_steps(since_ms, until_ms));
         let entry = self.by_file.entry(key).or_insert_with(|| TickFileEntry {
+            read_ns,
             state: None,
             full_outcome: None,
             by_window: HashMap::new(),
         });
+        entry.read_ns = entry.read_ns.min(read_ns);
         if entry.state.is_none()
             && let Some(st) = state
             && self.retained_state_bytes.saturating_add(st.estimated_bytes) <= MAX_TICK_STATE_BYTES

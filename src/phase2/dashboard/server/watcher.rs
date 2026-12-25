@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::phase2::benchmark::{IncrementalTranscriptCache, TickParsedCache};
+use crate::phase2::benchmark::TickParsedCache;
 use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns};
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
@@ -68,7 +68,6 @@ pub(super) fn run_watcher_loop(
 ) {
     let mut sources = state.active_telemetry_sources();
     let mut discovery_cache = CorpusDiscoveryCache::default();
-    let mut incremental_cache = IncrementalTranscriptCache::new();
     let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
     let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
     let mut last_rediscover = Instant::now();
@@ -103,7 +102,8 @@ pub(super) fn run_watcher_loop(
             && state.transcript_ready.load(Ordering::Acquire)
         {
             last_transcript = Instant::now();
-            if let Ok(mut caches) = state.corpus_caches.lock() {
+            if let Ok(mut guard) = state.corpus_caches.lock() {
+                let (caches, incremental_cache) = &mut *guard;
                 let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
                 let mut discovered =
                     discovery_cache.discover(&state.transcript_roots, system_now_ns());
@@ -119,7 +119,7 @@ pub(super) fn run_watcher_loop(
                         None,
                         false,
                         &system_now_ns,
-                        Some(&mut incremental_cache),
+                        Some(incremental_cache),
                         Some(&mut tick_cache),
                     );
                     any_stale |= needs_rescan;
@@ -148,7 +148,7 @@ pub(super) fn run_watcher_loop(
                             None,
                             had_pass1,
                             &system_now_ns,
-                            Some(&mut incremental_cache),
+                            Some(incremental_cache),
                             Some(&mut tick_cache),
                         );
                         if result.changed || had_pass1 {

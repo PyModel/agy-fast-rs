@@ -10,7 +10,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::phase2::benchmark::{AnalyzedSession, SkippedTranscriptFile, discover_local_brain_dirs};
+use crate::phase2::benchmark::{
+    AnalyzedSession, IncrementalTranscriptCache, SkippedTranscriptFile, discover_local_brain_dirs,
+};
 use crate::phase2::telemetry::{
     SourceEvents, TelemetrySource, discover_telemetry_sources, read_all_sources,
 };
@@ -155,7 +157,10 @@ struct SharedDashboardState {
     telemetry_stores: RwLock<Vec<SourceEvents>>,
     telemetry_ms: Mutex<f64>,
     telemetry_version: AtomicU64,
-    corpus_caches: Mutex<Vec<(WindowKey, WindowCacheEntry)>>,
+    corpus_caches: Mutex<(
+        Vec<(WindowKey, WindowCacheEntry)>,
+        IncrementalTranscriptCache,
+    )>,
     window_access_seq: AtomicU64,
     windows: RwLock<Vec<(WindowKey, Arc<CachedWindowSnapshot>)>>,
     cached_unfiltered_json: RwLock<Vec<CachedSerializedJson>>,
@@ -272,9 +277,10 @@ impl SharedDashboardState {
                 .store(self.next_access_seq(), Ordering::Relaxed);
             return Some(pinned);
         }
-        let Ok(mut caches) = self.corpus_caches.lock() else {
+        let Ok(mut guard) = self.corpus_caches.lock() else {
             return None;
         };
+        let (caches, incremental_cache) = &mut *guard;
         // Re-check under lock to avoid duplicate cold scans from concurrent tabs.
         if !force_sync
             && let Some(pinned) = self
@@ -292,13 +298,16 @@ impl SharedDashboardState {
         let evicted = if existing_pos.is_some() {
             false
         } else {
-            self.evict_oldest_window_locked(&mut caches, key)
+            self.evict_oldest_window_locked(caches, key)
         };
         let seq = self.next_access_seq();
-        let entry = cache_entry_for(&mut caches, key, window, seq);
-        let result = entry
-            .cache
-            .refresh_corpus(&self.transcript_roots, window, None);
+        let entry = cache_entry_for(caches, key, window, seq);
+        let result = entry.cache.refresh_corpus_shared(
+            &self.transcript_roots,
+            window,
+            None,
+            Some(incremental_cache),
+        );
         let changed = result.changed;
         let pinned = snap_from_refresh(result, Arc::clone(&entry.last_used));
         if let Ok(mut list) = self.windows.write() {
@@ -526,7 +535,10 @@ impl DashboardServer {
             telemetry_stores: RwLock::new(Vec::new()),
             telemetry_ms: Mutex::new(0.0),
             telemetry_version: AtomicU64::new(1),
-            corpus_caches: Mutex::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
+            corpus_caches: Mutex::new((
+                Vec::with_capacity(MAX_CACHED_WINDOWS),
+                IncrementalTranscriptCache::new(),
+            )),
             window_access_seq: AtomicU64::new(0),
             windows: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
             cached_unfiltered_json: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
@@ -570,14 +582,17 @@ impl DashboardServer {
                     }
                     cb_state.bump_notify();
                 };
-                if let Ok(mut caches) = scan_state.corpus_caches.lock() {
+                if let Ok(mut guard) = scan_state.corpus_caches.lock() {
+                    let (caches, incremental_cache) = &mut *guard;
                     let key = (win.since_ms, win.until_ms);
                     let seq = scan_state.next_access_seq();
-                    let entry = cache_entry_for(&mut caches, key, win, seq);
-                    let result =
-                        entry
-                            .cache
-                            .refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
+                    let entry = cache_entry_for(caches, key, win, seq);
+                    let result = entry.cache.refresh_corpus_shared(
+                        &scan_state.transcript_roots,
+                        win,
+                        Some(&cb),
+                        Some(incremental_cache),
+                    );
                     let progress = result.progress.clone();
                     if let Ok(mut list) = scan_state.windows.write() {
                         upsert_window(
@@ -928,63 +943,4 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn s5_multi_window_json_cache_hits_without_evicting_other_windows()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let brain = tempfile::tempdir()?;
-        let mut server = DashboardServer::start(DashboardServerConfig {
-            port: Some(0),
-            initial_window: DashboardTimeWindow {
-                since_ms: Some(1_700_000_000_000),
-                until_ms: None,
-                days: Some(7),
-            },
-            sources: DashboardDataSources {
-                telemetry_sources: Some(Vec::new()),
-                transcript_roots: Some(vec![brain.path().to_path_buf()]),
-                telemetry_enabled: Some(true),
-            },
-            poll_interval_ms: 500,
-        })?;
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !server.state.transcript_ready.load(Ordering::Acquire) && Instant::now() < deadline {
-            let seq = server.state.current_notify_seq();
-            let _ = server.state.wait_for_change(seq, Duration::from_millis(50));
-        }
-        assert!(server.state.transcript_ready.load(Ordering::Acquire));
-
-        let mk_filter = |since_ms, days| DashboardQueryFilter {
-            window: DashboardTimeWindow {
-                since_ms: Some(since_ms),
-                until_ms: None,
-                days: Some(days),
-            },
-            ..DashboardQueryFilter::default()
-        };
-        let filter_7d = mk_filter(1_700_000_000_000, 7);
-        let filter_1d = mk_filter(1_700_500_000_000, 1);
-
-        let _ = server.state.build_snapshot_json(&filter_7d, true)?;
-        let hits_after_first = server.state.json_cache_hits.load(Ordering::Relaxed);
-        let trv_before = server.state.transcript_version.load(Ordering::Acquire);
-        let _ = server.state.build_snapshot_json(&filter_1d, true)?;
-        assert_eq!(
-            server.state.transcript_version.load(Ordering::Acquire),
-            trv_before,
-            "cold-loading a second window must not invalidate already-cached windows"
-        );
-        let _ = server.state.build_snapshot_json(&filter_7d, true)?;
-        let _ = server.state.build_snapshot_json(&filter_1d, true)?;
-        assert_eq!(
-            server.state.json_cache_hits.load(Ordering::Relaxed),
-            hits_after_first + 2,
-            "both 7d and 1d windows must remain cached without thrashing"
-        );
-        server.shutdown();
-        Ok(())
-    }
-}
+mod tests;

@@ -240,6 +240,86 @@ async fn f3_glob_top_level_prefix_windows_sep_regex_hint_and_schema() -> TestRes
     Ok(())
 }
 
+/// F3 follow-up: `looks_like_regex_glob_pattern` must not false-positive on valid `.*` filename
+/// globs or Windows backslash segments (`\src`, `\docs`, `\web`, `\build`, `.\.env`), while
+/// still hinting on unambiguous regex escapes like `foo\d+\.ts`.
+#[tokio::test]
+async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let web = tmp.path().join("apps/web");
+    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&web)?;
+    fs::write(src.join("index.ts"), "export const i = 1;\n")?;
+    fs::write(src.join("app.tsx"), "export const a = 2;\n")?;
+    fs::write(web.join("page.ts"), "export const p = 3;\n")?;
+    fs::write(web.join("view.tsx"), "export const v = 4;\n")?;
+    fs::write(tmp.path().join(".env"), "KEY=1\n")?;
+    fs::write(tmp.path().join(".gitignore"), "node_modules/\n")?;
+
+    let args = json!({
+        "cwd": tmp.path(),
+        "queries": [
+            { "type": "glob", "path": "src", "pattern": "index.*|app.*" },
+            { "type": "glob", "path": "src", "pattern": "missing.*" },
+            { "type": "glob", "pattern": ".\\src\\*.ts|.\\src\\*.tsx" },
+            { "type": "glob", "pattern": "apps\\web\\*.ts|apps\\web\\*.tsx" },
+            { "type": "glob", "pattern": ".\\.env|.\\.gitignore" },
+            { "type": "glob", "pattern": ".\\.github/workflows/*.yml" },
+            { "type": "glob", "path": "src", "pattern": "foo\\d+\\.ts" }
+        ]
+    });
+    let res = run_batch_search(args.as_object().ok_or("args")?, tmp.path()).await;
+    assert!(!res.is_error, "{}", res.text);
+
+    let sections: Vec<&str> = res.text.split("## Query ").skip(1).collect();
+    assert_eq!(sections.len(), 7, "{}", res.text);
+
+    // 1. `index.*|app.*` expands `|` and matches both files.
+    let q1 = sections.first().copied().unwrap_or("");
+    assert!(
+        q1.contains("src/index.ts") && q1.contains("src/app.tsx"),
+        "{q1}"
+    );
+    assert!(!q1.contains("not regex syntax"), "{q1}");
+
+    // 2. Valid 0-match `missing.*` returns plain `(no files matched)` without regex hint.
+    let q2 = sections.get(1).copied().unwrap_or("");
+    assert!(q2.contains("(no files matched)"), "{q2}");
+    assert!(!q2.contains("not regex syntax"), "{q2}");
+
+    // 3. Windows `.\src\*.ts|.\src\*.tsx` is NOT mistaken for `\s` regex shorthand.
+    let q3 = sections.get(2).copied().unwrap_or("");
+    assert!(
+        q3.contains("src/index.ts") && q3.contains("src/app.tsx"),
+        "{q3}"
+    );
+    assert!(!q3.contains("not regex syntax"), "{q3}");
+
+    // 4. Windows `apps\web\*.ts|apps\web\*.tsx` is NOT mistaken for `\w` regex shorthand.
+    let q4 = sections.get(3).copied().unwrap_or("");
+    assert!(
+        q4.contains("apps/web/page.ts") && q4.contains("apps/web/view.tsx"),
+        "{q4}"
+    );
+    assert!(!q4.contains("not regex syntax"), "{q4}");
+
+    // 5. Windows dotfiles `.\.env|.\.gitignore` is NOT mistaken for regex `\.`.
+    let q5 = sections.get(4).copied().unwrap_or("");
+    assert!(q5.contains(".env") && q5.contains(".gitignore"), "{q5}");
+    assert!(!q5.contains("not regex syntax"), "{q5}");
+
+    // 6. Mixed-separator dotdir glob returns plain `(no files matched)`, not regex hint.
+    let q6 = sections.get(5).copied().unwrap_or("");
+    assert!(q6.contains("(no files matched)"), "{q6}");
+    assert!(!q6.contains("not regex syntax"), "{q6}");
+
+    // 7. Real regex `foo\d+\.ts` still emits the actionable regex hint.
+    let q7 = sections.get(6).copied().unwrap_or("");
+    assert!(q7.contains("not regex syntax"), "{q7}");
+    Ok(())
+}
+
 /// F4: `routing-hook` hashes the tool call's effective target `cwd` (from MCP `Arguments.cwd`,
 /// direct `mcp_agy-fast_*` `args.cwd`, or `--cli` `cd` / `env -C` / `--cwd`) so
 /// `hook-attributions.jsonl` matches `events.jsonl` for cross-workspace calls.

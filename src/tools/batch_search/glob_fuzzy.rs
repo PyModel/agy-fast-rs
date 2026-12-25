@@ -44,16 +44,39 @@ fn is_bare_keyword(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn has_regex_shorthand_escape(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            continue;
+        }
+        if matches!(chars.peek(), Some('d' | 'w' | 's' | 'b')) {
+            let _ = chars.next();
+            // Treat `\d`/`\w`/`\s`/`\b` as regex only when followed by a regex quantifier,
+            // group/class delimiter, anchor, or alternation — never a Windows path segment
+            // like `.\src\*.ts`, `.\docs\*.md`, `apps\web\*.tsx`, or `.\build\*.js`.
+            if matches!(
+                chars.peek(),
+                Some('+' | '*' | '?' | '{' | ')' | ']' | '$' | '|')
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
     if pattern.starts_with('^') || pattern.ends_with('$') {
         return true;
     }
-    if [
-        ".*", ".+", "]+", ")+", "\\+", "\\?", "\\(", "\\)", "\\d", "\\w", "\\s", "\\b",
-    ]
-    .iter()
-    .any(|tok| pattern.contains(tok))
+    if [".+", "]+", ")+", "\\+", "\\?", "\\(", "\\)"]
+        .iter()
+        .any(|tok| pattern.contains(tok))
     {
+        return true;
+    }
+    if has_regex_shorthand_escape(pattern) {
         return true;
     }
     if pattern.contains('(')
@@ -62,11 +85,10 @@ fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
     {
         return true;
     }
-    pattern.contains("\\.")
-        && (pattern.contains('/')
-            || pattern.contains('+')
-            || pattern.contains('|')
-            || pattern.contains('('))
+    // Only treat `\.` as a regex escaped dot when paired with unambiguous regex syntax
+    // (`+` or `(`), avoiding false positives on Windows dotfile paths like `.\.env|.\.gitignore`
+    // or mixed-separator `.\.github/workflows/*.yml`.
+    pattern.contains("\\.") && (pattern.contains('+') || pattern.contains('('))
 }
 
 fn empty_glob_message(pattern: &str, is_negated: bool) -> &'static str {

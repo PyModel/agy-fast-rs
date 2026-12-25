@@ -31,7 +31,13 @@ fn refresh_at(
 ) -> CorpusRefreshResult {
     let mtime_ns = i128::from(MTIME_SECS) * 1_000_000_000;
     let now_ns = u128::try_from(mtime_ns + offset_ns).unwrap_or(0);
-    cache.refresh_corpus_with_clock(roots, DashboardTimeWindow::default(), None, &|| now_ns)
+    cache.refresh_corpus_with_clock(
+        roots,
+        DashboardTimeWindow::default(),
+        None,
+        &|| now_ns,
+        None,
+    )
 }
 
 fn one_transcript() -> std::io::Result<(tempfile::TempDir, PathBuf, Vec<PathBuf>)> {
@@ -571,6 +577,104 @@ fn shared_incremental_and_tick_cache_reuses_single_parse_across_windows() -> std
         incremental.stats().bytes_read_incremental - bytes_before,
         u64::try_from(appended.len()).unwrap_or(0),
         "tick 2 must read only the newly appended tail bytes once across all 3 windows"
+    );
+    Ok(())
+}
+
+#[test]
+fn tick_cache_preserves_unsettled_read_timestamp_across_windows() -> std::io::Result<()> {
+    use crate::phase2::benchmark::{IncrementalTranscriptCache, TickParsedCache, parse_time_ms};
+
+    let tmp = tempfile::tempdir()?;
+    let brain = tmp.path().join("brain");
+    let s1 = brain.join("sess-racy");
+    fs::create_dir_all(&s1)?;
+    let tx = s1.join("transcript.jsonl");
+    let line_a = concat!(
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":1111,",
+        "\"cache_read_tokens\":1000,\"output_tokens\":20}\n"
+    );
+    let line_b = concat!(
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":9999,",
+        "\"cache_read_tokens\":1000,\"output_tokens\":20}\n"
+    );
+    assert_eq!(line_a.len(), line_b.len());
+    fs::write(&tx, line_a)?;
+    let mtime = fs::metadata(&tx)?.modified()?;
+    let mtime_ns = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+
+    let roots = vec![brain];
+    let win1 = DashboardTimeWindow::default();
+    let win2 = DashboardTimeWindow {
+        since_ms: parse_time_ms(Some("2026-12-24T00:00:00.000Z")),
+        until_ms: None,
+        ..DashboardTimeWindow::default()
+    };
+
+    let mut discovery = super::CorpusDiscoveryCache::default();
+    let disc = discovery.discover(&roots, mtime_ns + 1_500_000_000);
+    let mut cache1 = TranscriptCorpusCache::new();
+    let mut cache2 = TranscriptCorpusCache::new();
+    let mut incremental = IncrementalTranscriptCache::new();
+    let mut tick = TickParsedCache::default();
+
+    // Window 1 reads at mtime + 1.5s (inside 2s RACY_WINDOW -> settled = false).
+    let (r1, _) = cache1.refresh_from_discovered_shared(
+        &disc,
+        win1,
+        None,
+        true,
+        &|| mtime_ns + 1_500_000_000,
+        Some(&mut incremental),
+        Some(&mut tick),
+    );
+    assert_eq!(r1.sessions.len(), 1);
+    assert_eq!(
+        r1.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(1111)
+    );
+
+    // Window 2 hits TickParsedCache later in the same tick at mtime + 2.5s (>= 2s).
+    // It MUST inherit Window 1's unsettled read_ns rather than marking settled = true.
+    let (r2, _) = cache2.refresh_from_discovered_shared(
+        &disc,
+        win2,
+        None,
+        true,
+        &|| mtime_ns + 2_500_000_000,
+        Some(&mut incremental),
+        Some(&mut tick),
+    );
+    assert_eq!(r2.sessions.len(), 1);
+    assert_eq!(
+        r2.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(1111)
+    );
+    assert_eq!(incremental.stats().tick_shared_hits, 1);
+
+    // Simulate a same-length, same-mtime flush that finishes right after the racy read.
+    fs::write(&tx, line_b)?;
+    fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(mtime)?;
+
+    // Next tick: Window 2 MUST re-parse (not trust stale cache) because it stayed unsettled.
+    let (r2_next, _) = cache2.refresh_from_discovered_shared(
+        &disc,
+        win2,
+        None,
+        true,
+        &|| mtime_ns + 5_000_000_000,
+        Some(&mut incremental),
+        None,
+    );
+    assert!(r2_next.changed);
+    assert_eq!(
+        r2_next.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(9999)
     );
     Ok(())
 }
