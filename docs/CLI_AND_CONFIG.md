@@ -135,6 +135,8 @@ On wide screens, use the menu button beside the logo to collapse the sidebar to 
 
 In **Diagnostics → Errors**, **Clear old errors** hides errors through the newest listed timestamp across all filters. **Show all errors** restores them. The dashboard remembers the cutoff in this browser for the same address and port. New errors, skipped files and read failures still light the Diagnostics dot (and the menu button while the narrow menu is closed). Counts, telemetry files and exports stay intact. In an offline report, clearing lasts until you reload the page.
 
+Use the bug icon on any error row or **Report issue** in the **Errors** header to draft a GitHub bug report locally. The composer lets you review and edit the title, Markdown body, and optional context before anything leaves `127.0.0.1`, warns if the draft contains path-like, email-like, or credential-like text, links to similar GitHub issues, copies Markdown with offline fallback, and switches to a short prefill URL when a draft exceeds the GitHub URL budget. It stays open during live SSE refreshes and works identically in offline `--export` reports without mutating local telemetry.
+
 Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a running default-window server, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
 
 ```sh

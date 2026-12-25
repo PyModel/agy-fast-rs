@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::telemetry::{
     ReadEventsResult, TelemetryEvent, TelemetrySurface, dropped_event_count,
+    sanitize_diagnostic_summary,
 };
 
 pub use cli::run_telemetry_cli;
@@ -110,6 +111,30 @@ pub struct ToolTelemetryStats {
     pub(crate) mcp_net_p95_us: u64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_default_batch_size(v: &u32) -> bool {
+    *v <= 1
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Compact error sample surfaced by `agy-fast telemetry errors`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +146,16 @@ pub struct ErrorSample {
     pub total_us: u64,
     pub error_code: String,
     pub error_summary: String,
+    #[serde(default, skip_serializing_if = "is_default_batch_size")]
+    pub batch_size: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wire_clamped: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub drift_recovered: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rollback_triggered: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub checks_failed: u32,
 }
 
 /// Compact slow-call sample surfaced by `agy-fast telemetry slow`.
@@ -364,7 +399,16 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 ws: ev.ws.clone(),
                 total_us: ev.total_us,
                 error_code: code,
-                error_summary: ev.error_summary.clone().unwrap_or_default(),
+                error_summary: ev
+                    .error_summary
+                    .as_deref()
+                    .map(sanitize_diagnostic_summary)
+                    .unwrap_or_default(),
+                batch_size: ev.batch_size,
+                wire_clamped: ev.wire_clamped,
+                drift_recovered: ev.drift_recovered,
+                rollback_triggered: ev.rollback_triggered,
+                checks_failed: ev.checks_failed,
             });
         }
 
@@ -562,5 +606,69 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         cli_skeleton_misses,
         skeleton_tools,
         cli_skeleton_tools,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_events_resanitizes_legacy_summaries_and_emits_only_active_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut legacy = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        legacy.tool = "apply_edits".to_owned();
+        legacy.ts_ms = 1_797_700_000_000;
+        legacy.ok = false;
+        legacy.batch_size = 4;
+        legacy.rollback_triggered = true;
+        legacy.wire_clamped = true;
+        legacy.drift_recovered = 2;
+        legacy.checks_failed = 1;
+        legacy.error_code = Some("rollback".to_owned());
+        legacy.error_summary = Some(format!(
+            "Failed at C:/Users/alice/secret.rs with ghp_{}",
+            "a1".repeat(16)
+        ));
+
+        let mut plain = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        plain.tool = "batch_search".to_owned();
+        plain.ts_ms = 1_797_700_001_000;
+        plain.ok = false;
+        plain.batch_size = 1;
+        plain.error_code = Some("timeout".to_owned());
+        plain.error_summary = Some("Timed out".to_owned());
+
+        let read = ReadEventsResult {
+            events: vec![legacy, plain],
+            gap_markers: Vec::new(),
+            corrupt_lines: 0,
+            files_read: 1,
+            read_errors: 0,
+            total_bytes: 256,
+        };
+        let summary = aggregate_events(&read, &TelemetryFilter::default());
+        assert_eq!(summary.recent_errors.len(), 2);
+
+        let plain_json = serde_json::to_value(&summary.recent_errors[0])?;
+        assert_eq!(plain_json["tool"], "batch_search");
+        assert!(plain_json.get("batchSize").is_none());
+        assert!(plain_json.get("wireClamped").is_none());
+        assert!(plain_json.get("rollbackTriggered").is_none());
+        assert!(plain_json.get("driftRecovered").is_none());
+        assert!(plain_json.get("checksFailed").is_none());
+
+        let legacy_sample = &summary.recent_errors[1];
+        assert!(!legacy_sample.error_summary.contains("alice"));
+        assert!(!legacy_sample.error_summary.contains("ghp_"));
+        assert!(legacy_sample.error_summary.contains("<path>"));
+        assert!(legacy_sample.error_summary.contains("[REDACTED]"));
+        let legacy_json = serde_json::to_value(legacy_sample)?;
+        assert_eq!(legacy_json["batchSize"], 4);
+        assert_eq!(legacy_json["wireClamped"], true);
+        assert_eq!(legacy_json["rollbackTriggered"], true);
+        assert_eq!(legacy_json["driftRecovered"], 2);
+        assert_eq!(legacy_json["checksFailed"], 1);
+        Ok(())
     }
 }

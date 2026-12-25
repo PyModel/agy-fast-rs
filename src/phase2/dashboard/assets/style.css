@@ -25,3 +25,60 @@
 .wr{grid-template-columns:minmax(0,1fr)}
 .tl,.seg,.fl,.tr{flex-wrap:wrap}
 #fc{white-space:normal}
+html{scrollbar-gutter:stable}
+html:has(dialog:modal){overflow:hidden}
+td.wrap{overflow-wrap:anywhere}
+.bt-ic{display:inline-flex;align-items:center;justify-content:center;gap:6px;text-decoration:none;white-space:nowrap}
+.bt-ic svg{flex:none;block-size:1.45cap;inline-size:auto}
+.err-tbl :is(th,td):last-child{inline-size:1%;text-align:center}
+.err-bug{inline-size:28px;block-size:28px;border-radius:8px;margin-inline:auto}
+.err-bug svg{inline-size:15px;block-size:15px}
+.sr-copy{position:fixed;inset-inline-start:-9999px;opacity:0;pointer-events:none}
+.idlg{padding:0;margin:auto;border:1px solid var(--b);border-radius:16px;background:var(--s);color:var(--x);inline-size:min(660px,calc(100vw - 24px));max-inline-size:calc(100vw - 24px);max-block-size:min(88dvh,760px);overflow:clip;box-shadow:0 24px 64px oklch(0 0 none / .48);opacity:0;transition:opacity .18s ease-out,translate .18s ease-out,display .18s allow-discrete,overlay .18s allow-discrete}
+.idlg::backdrop{background:oklch(0 0 none / .56);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);opacity:0;transition:opacity .18s ease-out,display .18s allow-discrete,overlay .18s allow-discrete}
+.idlg[open],.idlg[open]::backdrop{opacity:1}
+@starting-style{.idlg[open],.idlg[open]::backdrop{opacity:0}}
+@media (prefers-reduced-motion:no-preference){
+  .idlg{translate:0 .5rem}
+  .idlg[open]{translate:0 0}
+  @starting-style{.idlg[open]{translate:0 .5rem}}
+  .err-bug,#issue-close,#issue-copy,#issue-open,#issue-reset,#report-errors{transition:transform 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out}
+}
+.idlg-box{display:flex;flex-direction:column;max-block-size:min(88dvh,760px)}
+.idlg-hd,.idlg-ft{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding-inline:18px;padding-block:12px}
+.idlg-hd{border-block-end:1px solid var(--b)}
+.idlg-ft{border-block-start:1px solid var(--b);flex-wrap:wrap}
+.idlg-ttl,.idlg-bg,.idlg-opts,.idlg-ft-l,.idlg-ft-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-inline-size:0}
+.idlg-ttl .sh{margin:0}
+.idlg-ic{display:grid;place-items:center;inline-size:28px;block-size:28px;border-radius:8px;background:var(--rb);color:var(--rd);flex:none}
+.idlg-ic svg{inline-size:16px;block-size:16px}
+.idlg-body{flex:1;min-block-size:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-inline:18px;padding-block:14px;display:grid;gap:12px}
+.idlg-note,.idlg-warn{padding-inline:12px;padding-block:9px;border-radius:10px;font-size:.77rem;line-height:1.45}
+.idlg-note{background:var(--i);border:1px solid var(--b);color:var(--m)}
+.idlg-warn{background:var(--ab);color:var(--am);font-weight:600}
+.idlg-f{display:grid;gap:5px;font-size:.76rem;font-weight:600;color:var(--m)}
+.idlg-fl{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.idlg-f :is(input,textarea){inline-size:100%;padding-inline:11px;padding-block:8px;border:1px solid var(--b);border-radius:10px;background:var(--i);color:var(--x);font-size:.81rem}
+.idlg-f textarea{font-family:var(--fm);font-size:.76rem;line-height:1.48;min-block-size:220px;resize:vertical}
+.idlg-ck{display:inline-flex;align-items:center;gap:6px;font-size:.77rem;color:var(--m);cursor:pointer}
+.idlg-ck input{accent-color:var(--br);margin:0}
+.idlg-ck:has(input:disabled){opacity:.55;cursor:not-allowed}
+.idlg-lk{text-decoration:none;padding-inline:0}
+.idlg-open{display:inline-flex;align-items:center;justify-content:center;gap:6px;text-decoration:none;white-space:nowrap}
+.idlg-open svg{flex:none;block-size:1.35cap;inline-size:auto}
+.idlg-over{color:var(--am);font-weight:600}
+#issue-status{font-size:.75rem}
+@media (hover:hover) and (pointer:fine){
+  .err-bug:hover:not(:disabled){border-color:var(--rd);color:var(--rd);background:var(--rb)}
+  #issue-close:hover,#issue-copy:hover,#issue-reset:hover{border-color:var(--br);color:var(--br)}
+  .idlg-lk:hover{color:var(--br)}
+  .idlg-open:hover{opacity:.9}
+}
+.err-bug:active,#issue-close:active,#issue-copy:active,#issue-open:active,#issue-reset:active,#report-errors:active{transform:scale(.97)}
+@media (pointer:coarse){
+  .err-bug{inline-size:34px;block-size:34px}
+}
+@media (max-width:560px){
+  .idlg-hd,.idlg-body,.idlg-ft{padding-inline:14px}
+  .idlg-ft-r{inline-size:100%;justify-content:flex-end}
+}

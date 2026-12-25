@@ -194,7 +194,12 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
 }
 
 static ABS_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r#"(?:/(?:Users|home|Volumes|private|var|tmp|etc|opt)/[^\s:'",;)\]]+|[A-Za-z]:\\[^\s:'",;)\]]+)"#).ok()
+    Regex::new(concat!(
+        r#"(?:/(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
+        r#"|(?-u:\b)[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
+        r#"|\\\\[^\s\\:'",;)\]]+\\[^\s:'",;)\]]+)"#,
+    ))
+    .ok()
 });
 
 /// Scrub known credentials, bearer/basic auth headers, PEM keys, URL userinfo, and
@@ -691,5 +696,31 @@ mod tests {
         let token = format!("ghp_{}", "a1".repeat(18));
         let coloured = format!("\x1b[32m{token}\x1b[m\n\x1b[01;31m\x1b[K{token}\x1b[0m");
         assert_eq!(scrub_command_output(&coloured), "[REDACTED]\n[REDACTED]");
+    }
+
+    #[test]
+    fn sanitize_diagnostic_summary_scrubs_extended_paths_and_is_idempotent() {
+        let samples = [
+            "read C:/Users/alice/repo/src/lib.rs failed",
+            r"read D:\work\secret\file.rs failed",
+            r"open \\fileserver\private\key.txt failed",
+            "failed in /root/.ssh/id_ed25519",
+            "failed in /mnt/c/Users/alice/app.rs",
+            "failed in /srv/prod/config.toml",
+            "failed in /data/data/com.termux/files/home/app.rs",
+        ];
+        for raw in samples {
+            let once = sanitize_diagnostic_summary(raw);
+            assert!(
+                once.contains("<path>"),
+                "path not scrubbed: {raw} -> {once}"
+            );
+            assert!(!once.contains("alice"), "username leaked: {once}");
+            assert!(!once.contains("fileserver"), "UNC host leaked: {once}");
+            assert!(!once.contains("termux"), "Termux path leaked: {once}");
+            assert_eq!(sanitize_diagnostic_summary(&once), once, "not idempotent");
+        }
+        let url_line = "see https://github.com/PyModel/agy-fast-rs for details";
+        assert_eq!(sanitize_diagnostic_summary(url_line), url_line);
     }
 }

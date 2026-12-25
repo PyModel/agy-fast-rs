@@ -23,11 +23,11 @@ use crate::utils::telemetry::sanitize_diagnostic_summary;
 
 pub use super::corpus_cache::{CorpusRefreshResult, TranscriptCorpusCache};
 pub use super::ledger_types::{
-    ActiveFiltersView, AvailableFilters, ConservationCheck, DashboardSnapshot,
-    MeasuredDirectSavings, ModelTokenStats, ModeledTurnEliminationSavings, SavingsByTool,
-    ScanProgress, SessionKindTokenStats, SessionLedgerRow, SourceSummaryView, StageTimings,
-    SurfaceTokenStats, TelemetrySection, TimeBucketStats, TokenSavingsLedger, TokenTotals,
-    TranscriptSection, TranscriptStatus, WindowSummary,
+    ActiveFiltersView, AvailableFilters, ConservationCheck, DashboardRuntimeInfo,
+    DashboardSnapshot, MeasuredDirectSavings, ModelTokenStats, ModeledTurnEliminationSavings,
+    SavingsByTool, ScanProgress, SessionKindTokenStats, SessionLedgerRow, SourceSummaryView,
+    StageTimings, SurfaceTokenStats, TelemetrySection, TimeBucketStats, TokenSavingsLedger,
+    TokenTotals, TranscriptSection, TranscriptStatus, WindowSummary,
 };
 use super::{DashboardQueryFilter, DashboardTimeWindow};
 
@@ -561,10 +561,7 @@ pub fn build_dashboard_snapshot(
         surface: filter.telemetry_surface,
         workspace: None,
     };
-    let mut telem_summary = aggregate_events(&merged_telem, &telem_filter);
-    for err in &mut telem_summary.recent_errors {
-        err.error_summary = sanitize_diagnostic_summary(&err.error_summary);
-    }
+    let telem_summary = aggregate_events(&merged_telem, &telem_filter);
     let sources: Vec<SourceSummaryView> = summarize_sources(telemetry_stores, &telem_filter)
         .into_iter()
         .zip(telemetry_stores.iter())
@@ -903,6 +900,7 @@ pub fn build_dashboard_snapshot(
 
     DashboardSnapshot {
         generated_at_ms: now_epoch_ms_i64(),
+        runtime: Some(DashboardRuntimeInfo::current()),
         window: build_window_summary(filter.window),
         filters: ActiveFiltersView {
             tool: filter.tool.clone(),

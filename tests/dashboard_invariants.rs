@@ -158,6 +158,34 @@ fn read_next_sse_snapshot(
     }
 }
 
+const ALLOWED_ISSUE_ORIGIN: &str = "https://github.com/PyModel/agy-fast-rs/issues";
+
+fn assert_only_allowed_https_urls(body: &str, path: &str, allowed: &[&str]) {
+    let mut found = Vec::new();
+    let mut rest = body;
+    while let Some(idx) = rest.find("https://") {
+        let candidate = &rest[idx..];
+        let url: String = candidate
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | ')' | '`' | ';')
+            })
+            .collect();
+        assert!(
+            allowed.contains(&url.as_str()),
+            "unexpected https:// URL {url:?} in {path}; allowed: {allowed:?}"
+        );
+        found.push(url);
+        rest = &candidate["https://".len()..];
+    }
+    if !allowed.is_empty() {
+        assert!(
+            !found.is_empty(),
+            "expected pinned issue origin in {path}, found none"
+        );
+    }
+}
+
 fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     Ok(hex::encode(Sha256::digest(bytes)))
@@ -335,15 +363,24 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
             !body.contains("http://"),
             "unexpected http:// URL in {path}"
         );
-        assert!(
-            !body.contains("https://"),
-            "unexpected https:// URL in {path}"
-        );
+        if path == "/app.js" {
+            assert_only_allowed_https_urls(&body, path, &[ALLOWED_ISSUE_ORIGIN]);
+        } else {
+            assert_only_allowed_https_urls(&body, path, &[]);
+        }
         assert!(!body.contains(secret_body), "secret leaked in {path}");
         assert!(
             !body.contains("/Users/alice/"),
             "raw user path leaked in {path}"
         );
+        if path == "/api/snapshot?sync=1" {
+            let snap: DashboardSnapshot = serde_json::from_str(&body)?;
+            let rt = snap.runtime.ok_or("missing runtime metadata on snapshot")?;
+            assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(rt.os, std::env::consts::OS);
+            assert_eq!(rt.arch, std::env::consts::ARCH);
+            assert_eq!(rt.repo, "PyModel/agy-fast-rs");
+        }
     }
     for surf_q in [
         "/api/snapshot?sync=1&surface=mcp",
@@ -529,7 +566,11 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("default-src 'none'"));
     assert!(!html.contains("http://"));
-    assert!(!html.contains("https://"));
+    assert_only_allowed_https_urls(&html, "offline export HTML", &[ALLOWED_ISSUE_ORIGIN]);
+    assert!(
+        html.contains(r#"<dialog id="issue-dialog""#),
+        "offline exported HTML must embed the issue report dialog"
+    );
     assert!(!html.contains("ZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
     assert!(
         !html.contains("</script><script>alert(1)"),
@@ -553,6 +594,9 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     let snap: DashboardSnapshot = serde_json::from_str(&html[start..end])?;
     assert!(snap.conservation.ok);
     assert_eq!(snap.telemetry.summary.tokens_saved, 123);
+    let rt = snap.runtime.ok_or("missing offline runtime metadata")?;
+    assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(rt.repo, "PyModel/agy-fast-rs");
     let _ = Value::Null;
     Ok(())
 }
