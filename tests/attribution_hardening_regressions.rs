@@ -353,12 +353,29 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --text \"${VAR:+$=OTHER}\"",
         "agy-fast-mcp --cli search --text \"${VAR:+$^=OTHER}\"",
         "agy-fast-mcp --cli search --text \"${VAR:+$~=OTHER}\"",
+        "agy-fast-mcp --cli search --text \"${A:^B}\"",
+        "agy-fast-mcp --cli search \"a${A:^B}\"",
+        "agy-fast-mcp --cli search --text \"${A:^^B}\"",
         "agy-fast-mcp --cli search --text \"$=VAR\"",
         "agy-fast-mcp --cli search \"$=VAR\"",
         "agy-fast-mcp --cli search --text \"$^=VAR\"",
         "agy-fast-mcp --cli search --text \"$~=VAR\"",
         "agy-fast-mcp --cli search $=VAR",
+        "agy-fast-mcp --cli search --text \"$QUERY\"",
+        "agy-fast-mcp --cli search --text=\"$QUERY\"",
+        "agy-fast-mcp --cli search --text \"${QUERY}\"",
+        "agy-fast-mcp --cli search --text \"${USER:-a@b.com}\"",
+        "agy-fast-mcp --cli search --text \"${PATH_VAR:-$DEFAULT}\"",
+        "echo \"${x:-a}\" && agy-fast-mcp --cli search --text x",
+        "agy-fast-mcp --cli search --text \"$\\\n@\"",
+        "agy-fast-mcp --cli search --text \"$\\\n=VAR\"",
+        "agy-fast-mcp --cli search \"$\\\nFLAG\"",
+        "agy-fast-mcp --cli search --text \"$\\\n(echo x)\"",
+        "echo \"a\\\nexit 0\n\" && agy-fast-mcp --cli search --text x",
+        "echo \"a\\`\"\" # \" && agy-fast-mcp --cli search --text x",
+        "echo \"\\$(exit 0)\" && agy-fast-mcp --cli search --text x",
         "agy-fast-mcp --cli check \"echo $@\"",
+        "agy-fast-mcp --cli check \"echo $HOME\"",
         "agy-fast-mcp --cli search --text -- $'--help'",
         "agy-fast-mcp --cli search --text -- \"$FLAG\"",
         "agy-fast-mcp --cli search --max-results \"$N\" --help",
@@ -370,14 +387,22 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         r"agy-fast-mcp --cli search --h\elp",
         r"agy-fast-mcp --cli outline dir\ --help",
         r"agy-fast-mcp --cli search --text \> -- --help",
+        r"agy-fast-mcp --cli search --text \%FLAG%",
+        r"agy-fast-mcp --cli search \%FLAG%",
         "agy-fast-mcp --cli search ^--help",
         "agy-fast-mcp --cli search --^help",
+        "agy-fast-mcp --cli search ^*.rs",
+        "agy-fast-mcp --cli search *^.",
+        "agy-fast-mcp --cli search --text ^*.rs",
+        "agy-fast-mcp --cli search --regex ^foo",
         "agy-fast-mcp --cli search {--help,x}",
         "agy-fast-mcp --cli search --text {x,--help}",
         "agy-fast-mcp --cli search --*",
         "agy-fast-mcp --cli search -*",
         "agy-fast-mcp --cli search -[h]",
         "agy-fast-mcp --cli search *",
+        "agy-fast-mcp --cli search --text foo* --text --help",
+        "agy-fast-mcp --cli search --text foo* -- --help",
         "agy-fast-mcp --cli search [.-]-help",
         "agy-fast-mcp --cli search [.-]h",
         "agy-fast-mcp --cli search [/-]-help",
@@ -409,6 +434,60 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --text \"%FLAG:y= --help %\"",
         "agy-fast-mcp --cli search \"%FLAG:~+0%\"",
         "agy-fast-mcp --cli search \"%FLAG:~0x0%\"",
+        "agy-fast-mcp --cli search \"%FLAG:~%\"",
+        "agy-fast-mcp --cli search %FLAG:~%",
+        "agy-fast-mcp --cli search %FLAG:x=\"y\"%",
+        "agy-fast-mcp --cli search %FLAG:\"\"=%",
+        "agy-fast-mcp --cli search %FLAG-%",
+        "agy-fast-mcp --cli search %A+B%",
+        "agy-fast-mcp --cli search --text \"%ProgramFiles(x86)%\"",
+        "agy-fast-mcp --cli search --git \"log --format=%H %s\"",
+        "agy-fast-mcp --cli search --git \"log --format=%h:%s\"",
+        "agy-fast-mcp --cli search --text 'LIKE %foo%'",
+        "agy-fast-mcp --cli search --text 'foo --help '",
+        "echo 'a\"' && agy-fast-mcp --cli search --text x && echo '\"b'",
+        "agy-fast-mcp --cli search --text 'a''--help'",
+        "agy-fast-mcp --cli search --text \"a\"\"b\"",
+        "agy-fast-mcp --cli search --text \"foo\"--help",
+        "agy-fast-mcp --cli search --text 'foo'--help",
+        "agy-fast-mcp --cli search --text foo,--help",
+        "agy-fast-mcp --cli search --text foo,\"--help\"",
+        "agy-fast-mcp --cli search --text foo=--help",
+        "agy-fast-mcp --cli search --text 'foo,--help,bar'",
+        "agy-fast-mcp --cli search --text 'foo,\"--help\",bar'",
+        "agy-fast-mcp --cli search --text 'foo=--help=bar'",
+        "agy-fast-mcp --cli search --text a,b --path --help",
+        "agy-fast-mcp --cli outline --skeleton=--help src/lib.rs",
+        "agy-fast-mcp --cli outline --skeleton=\"--help\" src/lib.rs",
+        "agy-fast-mcp --cli search --text=foo,--help",
+        "agy-fast-mcp --cli search --text=foo=--help",
+        "env -u a,--help agy-fast-mcp --cli search --text x",
+        "npx -p pkg,--help agy-fast-mcp --cli search --text x",
+        "npx -p pkg=--help agy-fast-mcp --cli search --text x",
+        "echo=1 agy-fast-mcp --cli search --text x",
+        "true=1 agy-fast-mcp --cli search --text x",
+        "rem+foo && agy-fast-mcp --cli search --text x",
+        "rem:foo && agy-fast-mcp --cli search --text x",
+        r"rem\foo && agy-fast-mcp --cli search --text x",
+        "exit+0 && agy-fast-mcp --cli search --text x",
+        "exit:0 && agy-fast-mcp --cli search --text x",
+        r"exit\b && agy-fast-mcp --cli search --text x",
+        "repeat 1 exit 0 && agy-fast-mcp --cli search --text x",
+        "noglob exit 0 && agy-fast-mcp --cli search --text x",
+        "set -n && agy-fast-mcp --cli search --text x",
+        "time -f fmt exit 0 && agy-fast-mcp --cli search --text x",
+        "agy-fast-mcp --cli search --text x # --help",
+        "agy-fast-mcp --cli search @args",
+        "agy-fast-mcp --cli search --%",
+        "echo a --% && agy-fast-mcp --cli search --text x",
+        "exit=0 true && agy-fast-mcp --cli search --text x",
+        "exit,0 && agy-fast-mcp --cli search --text x",
+        "exit/b 0 && agy-fast-mcp --cli search --text x",
+        "rem. && agy-fast-mcp --cli search --text x",
+        "alias agy-fast-mcp=true && agy-fast-mcp --cli search --text x",
+        ">&2exit 0 && agy-fast-mcp --cli search --text x",
+        ">>&2exit 0 && agy-fast-mcp --cli search --text x",
+        "agy-fast-mcp --cli search >&2--help",
         r#"echo "${x:+"a && agy-fast-mcp --cli search --text x"}" "#,
         r#"echo "${x:-'a'}" && agy-fast-mcp --cli search --text x"#,
         r#"echo "${x" && agy-fast-mcp --cli search --text x"#,
@@ -495,7 +574,7 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     assert_eq!(read_before.hook_attributions.len(), 0);
     assert_eq!(read_before.events.len(), 0);
 
-    // Direct successful && chain and trailing comment MUST emit into hook-attributions.jsonl:
+    // Direct successful literal && chain and trailing prose comment MUST emit into hook-attributions.jsonl:
     run_hook("cd sub && agy-fast-mcp --cli search --text x")?;
     run_hook("env -i FOO=1 agy-fast-mcp --cli search --text x")?;
     run_hook("npx -y agy-fast-mcp --cli search --text x")?;
@@ -522,48 +601,34 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     )?;
     run_hook("agy-fast-mcp --cli search --text \"#foo\" # trailing comment")?;
     run_hook("agy-fast-mcp --cli search -- --help")?;
-    run_hook("agy-fast-mcp --cli search -- \"$QUERY\"")?;
-    run_hook("agy-fast-mcp --cli search -- $'--help'")?;
     run_hook("agy-fast-mcp --cli search --text=--help")?;
     run_hook("agy-fast-mcp --cli search --text '$--help'")?;
-    run_hook("agy-fast-mcp --cli search --text \"$QUERY\"")?;
-    run_hook("agy-fast-mcp --cli search --text=\"$QUERY\"")?;
-    run_hook("agy-fast-mcp --cli search --text \"${QUERY}\"")?;
-    run_hook("agy-fast-mcp --cli search --text \"${USER:-a@b.com}\"")?;
-    run_hook("agy-fast-mcp --cli search --text \"${PATH_VAR:-$DEFAULT}\"")?;
-    run_hook("echo \"${x:-a}\" && agy-fast-mcp --cli search --text x")?;
     run_hook("agy-fast-mcp --cli search --git \"log --format=%s\"")?;
-    run_hook("agy-fast-mcp --cli search --git \"log --format=%H %s\"")?;
-    run_hook("agy-fast-mcp --cli search --git \"log --format=%h:%s\"")?;
     run_hook("agy-fast-mcp --cli search --text \"100% done\"")?;
-    run_hook("agy-fast-mcp --cli search --text 'LIKE %foo%'")?;
-    run_hook("agy-fast-mcp --cli search --regex ^foo")?;
-    run_hook("agy-fast-mcp --cli search --max-results \"$N\" --text \"$Q\"")?;
+    run_hook("agy-fast-mcp --cli search --regex \"^foo\"")?;
     run_hook("agy-fast-mcp --cli search --regex \"foo$\"")?;
-    run_hook(r#"agy-fast-mcp --cli search --text "\$foo""#)?;
-    run_hook("agy-fast-mcp --cli search --text $'foo'")?;
     run_hook(r"agy-fast-mcp --cli outline src\lib.rs")?;
     run_hook(r"agy-fast-mcp --cli search --path=src\lib.rs --text foo")?;
     run_hook("agy-fast-mcp --cli search --glob *.rs --path src")?;
     run_hook("agy-fast-mcp --cli search --glob **/*.rs")?;
     run_hook("agy-fast-mcp --cli outline src/*.rs")?;
     run_hook("agy-fast-mcp --cli outline src/*")?;
-    run_hook("agy-fast-mcp --cli check \"echo $HOME\"")?;
-    run_hook(r"echo $'a\\' && agy-fast-mcp --cli search --text x")?;
     run_hook(
         "agy-fast-mcp --cli search --json '{\"queries\":[{\"type\":\"text\",\"pattern\":\"x\"}]}'",
     )?;
+    run_hook("agy-fast-mcp --cli slice src/lib.rs::foo,bar")?;
+    run_hook("agy-fast-mcp --cli search --text \"foo,--help\"")?;
     run_hook("agy-fast-mcp --cli pack needle")?;
     let read_after = read_events(&paths);
     assert_eq!(read_after.events.len(), 0);
-    assert_eq!(read_after.hook_attributions.len(), 41);
+    assert_eq!(read_after.hook_attributions.len(), 27);
     assert_eq!(
         read_after
             .hook_attributions
             .iter()
             .filter(|ev| ev.observed_tool.as_deref() == Some("read_slices"))
             .count(),
-        1
+        2
     );
     assert!(!paths.telemetry_dir.join(ACTIVE_SEGMENT_NAME).exists());
     assert!(

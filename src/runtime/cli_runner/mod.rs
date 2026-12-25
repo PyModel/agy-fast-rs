@@ -119,35 +119,6 @@ pub(crate) fn is_pack_alias(name: &str) -> bool {
     js_trim(name).eq_ignore_ascii_case("pack")
 }
 
-/// Shell expansion risk classified on one tokenized CLI argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TokenExpansion {
-    /// Completely literal after quote removal.
-    None,
-    /// Shell may rewrite text within one argv word (cannot split or disappear).
-    SingleWord,
-    /// Shell may expand into 0, 1, or multiple argv words or alter quote boundaries.
-    MultiWord,
-}
-
-impl TokenExpansion {
-    pub(crate) fn merge(&mut self, other: Self) {
-        *self = match (*self, other) {
-            (Self::MultiWord, _) | (_, Self::MultiWord) => Self::MultiWord,
-            (Self::SingleWord, _) | (_, Self::SingleWord) => Self::SingleWord,
-            (Self::None, Self::None) => Self::None,
-        };
-    }
-}
-
-/// One tokenized `--cli` tool argument annotated with its shell expansion risk.
-pub(crate) struct HookCliArg<'a> {
-    pub(crate) value: &'a str,
-    pub(crate) expansion: TokenExpansion,
-    /// Byte length of the guaranteed-literal prefix of `value` before any expansion.
-    pub(crate) literal_prefix_len: usize,
-}
-
 pub(crate) fn requests_tool_help(tool: CliCanonicalTool, args: &[String]) -> bool {
     // A help flag can also be query data, for example after `--`.
     args.iter()
@@ -155,59 +126,60 @@ pub(crate) fn requests_tool_help(tool: CliCanonicalTool, args: &[String]) -> boo
         && parse::parse_tool_flags(tool, args).is_ok_and(|opts| opts.show_help)
 }
 
-/// Conservative Hook-mode check: returns `true` if `args` requests help (`-h`/`--help`),
-/// contains an unknown or dangling flag, or has shell expansion in a position that could
-/// introduce a help flag, split words across flag boundaries, or alter option parsing.
+pub(crate) fn is_hook_inline_value_flag(tool: CliCanonicalTool, flag: &str) -> bool {
+    flags::is_tool_inline_long_flag(tool, flag)
+        && flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Value)
+}
+
+/// Conservative Hook-mode check on already-literalized CLI arguments: returns `true` if `args`
+/// requests help (`-h`/`--help`), contains an unknown, invalid-bool-inline, or dangling flag, or
+/// mixes cross-shell argument splitters (globs, outside-`"` `,`/`=`) with any `-h`/`--help`.
 pub(crate) fn hook_args_could_skip_execution(
     tool: CliCanonicalTool,
-    args: &[HookCliArg<'_>],
+    args: &[String],
+    has_ambiguous_split: bool,
 ) -> bool {
+    if has_ambiguous_split
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        return true;
+    }
     let mut after_double_dash = false;
     let mut expecting_value = false;
 
-    for arg in args {
+    for raw in args {
+        let arg = raw.as_str();
         if after_double_dash {
             continue;
         }
         if expecting_value {
             expecting_value = false;
-            if arg.expansion == TokenExpansion::MultiWord {
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if let Some((flag, val)) = arg.split_once('=')
+            && flags::is_tool_inline_long_flag(tool, flag)
+        {
+            if flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Bool)
+                && !matches!(val, "true" | "false")
+            {
                 return true;
             }
             continue;
         }
-        match arg.expansion {
-            TokenExpansion::MultiWord => return true,
-            TokenExpansion::SingleWord => {
-                let prefix = arg.value.get(..arg.literal_prefix_len).unwrap_or("");
-                let safe_positional = !prefix.is_empty() && !prefix.starts_with('-');
-                let safe_inline_flag = prefix
-                    .split_once('=')
-                    .is_some_and(|(flag, _)| flags::is_tool_inline_long_flag(tool, flag));
-                if !safe_positional && !safe_inline_flag {
-                    return true;
-                }
-                continue;
-            }
-            TokenExpansion::None => {}
-        }
-        if arg.value == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if matches!(arg.value, "-h" | "--help") {
-            return true;
-        }
-        if let Some((flag, _)) = arg.value.split_once('=')
-            && flags::is_tool_inline_long_flag(tool, flag)
-        {
-            continue;
-        }
-        match flags::tool_flag_arity(tool, arg.value) {
+        match flags::tool_flag_arity(tool, arg) {
             Some(flags::ToolFlagArity::Value) => {
                 expecting_value = true;
             }
-            None if arg.value.starts_with('-') => {
+            None if arg.starts_with('-') => {
                 return true;
             }
             Some(flags::ToolFlagArity::Bool) | None => {}
