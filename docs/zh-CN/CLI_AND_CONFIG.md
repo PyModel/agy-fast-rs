@@ -135,6 +135,8 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
 
+点击任意错误行末尾的臭虫图标，或点击 **Errors** 标题栏中的 **Report issue**，即可在本地起草 GitHub 问题报告。弹窗会在数据离开 `127.0.0.1` 之前让您审阅并编辑标题、Markdown 正文与可选上下文；若草稿中出现疑似路径、邮箱或凭据片段会发出提示，提供相似问题检索链接与离线可用的复制功能，并在链接超出 GitHub URL 长度预算时自动切换为短链接并提示粘贴。实时 SSE 刷新不会打断正在编辑的弹窗，且在离线 `--export` 报告中同样可用，不会修改任何本地遥测文件。
+
 已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用正在运行的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
 
 ```sh

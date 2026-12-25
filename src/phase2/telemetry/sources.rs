@@ -143,7 +143,9 @@ pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> 
         .map(|src| {
             let selected = || src.read.events.iter().filter(|ev| filter.matches(ev));
             let on = |surface| selected().filter(|ev| ev.surface == surface).count();
-            let session_starts = selected().filter(|ev| ev.tool == "session_start").count();
+            let session_starts = selected()
+                .filter(|ev| ev.tool_name() == "session_start")
+                .count();
             let (mcp_calls, cli_calls) = (on(TelemetrySurface::Mcp), on(TelemetrySurface::Cli));
             SourceSummary {
                 label: src.source.label.clone(),

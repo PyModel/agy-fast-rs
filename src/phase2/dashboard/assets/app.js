@@ -10,7 +10,7 @@
         ? (expanded ? "Close navigation menu" : "Open navigation menu")
         : (expanded ? "Collapse sidebar" : "Expand sidebar");
       sa(toggle, "aria-label", alert ? label + " (diagnostics alert)" : label);
-      toggle.title = alert ? tip + " — diagnostics alert" : tip;
+      toggle.title = alert ? tip + " (diagnostics alert)" : tip;
     },
     bindSidebar = () => {
       const shell = q1(D, ".sh0"), toggle = $("sidebar-toggle");
@@ -25,6 +25,7 @@
         show(!narrowQuery.matches && desktopOpen);
       };
       sync();
+      requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.add("sb-ready")));
       on(narrowQuery, "change", sync);
       on(toggle, "click", () => {
         const open = shell.classList.contains("compact");
@@ -54,11 +55,529 @@
     },
     errorKey = "agy_fast_errors_through",
     errorView = {through: 0},
+    diagOpen = {recs: false, cache: false},
+    diagFold = (key, title, meta, content) => {
+      const open = !!diagOpen[key];
+      const wrap = el("div", "diag-fold" + (open ? " open" : ""));
+      const btn = el("button", "diag-ft");
+      btn.type = "button";
+      btn.id = "diag-toggle-" + key;
+      const panelId = "diag-panel-" + key;
+      sa(btn, "aria-expanded", String(open));
+      sa(btn, "aria-controls", panelId);
+      const chev = sv("svg", {viewBox: "0 0 16 16", class: "diag-chev", "aria-hidden": "true"});
+      A(chev, sv("path", {d: "M4 6l4 4 4-4"}));
+      btn.append(el("span", "diag-fl", title), el("span", "diag-fm mn", meta), chev);
+      const fw = el("div", "diag-fw"), fi0 = el("div", "diag-fi"), fb = el("div", "diag-fb");
+      fw.id = panelId;
+      fw.inert = !open;
+      A(fb, content);
+      A(fi0, fb);
+      A(fw, fi0);
+      on(btn, "click", () => {
+        const next = !diagOpen[key];
+        diagOpen[key] = next;
+        wrap.classList.toggle("open", next);
+        sa(btn, "aria-expanded", String(next));
+        fw.inert = !next;
+      });
+      wrap.append(btn, fw);
+      return wrap;
+    },
+    ISSUE_ORIGIN = "https://github.com/PyModel/agy-fast-rs/issues",
+    ISSUE_NEW_URL = ISSUE_ORIGIN + "/new",
+    ISSUE_URL_LIMIT = 6000,
+    ISSUE_BUNDLE_SOFT_LIMIT = 4800,
+    BUG_ICON_D = "M9.5 4.8 8 3M14.5 4.8 16 3M9 7.5a3 3 0 0 1 6 0M7.5 11.5a4.5 4 0 0 1 9 0v3.5a4.5 4.5 0 0 1-9 0v-3.5ZM12 7.5v12M7.5 10 4.5 8.5M16.5 10l3-1.5M7.5 13H4M16.5 13H20M7.5 16 4.5 18M16.5 16l3 2",
+    TRASH_ICON_D = "M4 6h16M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M18 6l-.8 13a2 2 0 0 1-2 1.8H8.8a2 2 0 0 1-2-1.8L6 6M10 10.5v6M14 10.5v6",
+    EXT_ICON_D = "M14 5h5v5M10 14 19 5M19 14v5H5V5h5",
+    iconSvg = d => {
+      const g = sv("svg", {viewBox: "0 0 24 24", "aria-hidden": "true"});
+      A(g, sv("path", {d}));
+      return g;
+    },
+    cleanInline = x => String(x == null ? "" : x).replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim(),
+    truncChars = (x, max) => {
+      const chars = Array.from(x);
+      return chars.length <= max ? x : chars.slice(0, Math.max(1, max - 1)).join("").trimEnd() + "…";
+    },
+    mdCell = x => cleanInline(x).replace(/\|/g, "\\|").replace(/`/g, "'"),
+    mdFence = x => {
+      let n = 3;
+      for (const m of String(x || "").matchAll(/`+/g)) n = Math.max(n, m[0].length + 1);
+      return "`".repeat(n);
+    },
+    privacyFindings = text => {
+      const s = String(text || ""), hits = [];
+      const noUrls = s.replace(/\b(?!file:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:<path>|\[[^\s"'`,;)\[\]{}<>]*\]|\{[^\s"'`,;)\[\]{}<>]*\}|[^\s"'`,;)\[\]{}<>])+/gi, " ");
+      if (/(?:^|[\s"'`(=:\[,;)\]{}<>])file:\/\/(?!<path>(?:$|[\s"'`,;)>}]|\](?=$|[\s"'`,;)(>}])))((?:<path>|\[[^\s"'`,;)\[\]{}<>]*\]|\{[^\s"'`,;)\[\]{}<>]*\}|[^\s"'`,;)\[\]{}<>])+)/i.test(s)
+        || /(?:^|[\s"'`(=:\[,;)\]{}<>])\/+(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)>}]+/.test(noUrls)
+        || /(?:\\\\+[?.]\\+|\b)[A-Za-z]:(?:\\[^\s"'`)>}]+|\/[^/\s"'`)>}][^\s"'`)>}]*)/.test(noUrls)
+        || /\\\\+[^\s\\"'`)>}]+\\+[^\s"'`)>}]+/.test(noUrls)) hits.push("absolute path");
+      if (/\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|A(?:KIA|SIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/.test(s)
+        || /\b(?:password|passwd|secret|api[_-]?key|token|access[_-]?token)["']?\s*[:=]\s*["']?(?!(?:\[REDACTED(?:_PRIVATE_KEY)?\]|<redacted>)(?:$|[\s"'`,;)\]}]))[^\s"']|\bauthorization\s*:\s*(?:bearer|basic)\s+(?!(?:\[REDACTED(?:_PRIVATE_KEY)?\]|<redacted>)(?:$|[\s"'`,;)\]}]))\S/i.test(s)
+        || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(s)) hits.push("credential");
+      if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(s)) hits.push("email");
+      return hits;
+    },
+    diagAnomalies = s => {
+      const u = s?.telemetry?.summary || {};
+      const driftCount = s?.conservation && !s.conservation.ok ? Math.max(1, N(s.conservation.driftCount)) : 0;
+      const telemetryReadErrors = N(s?.telemetry?.telemetryReadErrors);
+      const corruptLines = N(u.corruptLines);
+      const droppedEvents = N(u.droppedEvents);
+      const skippedFilesCount = N(s?.transcripts?.skippedFilesCount);
+      return {
+        driftCount,
+        telemetryReadErrors,
+        corruptLines,
+        droppedEvents,
+        skippedFilesCount,
+        hasAny: !!(driftCount || telemetryReadErrors || corruptLines || droppedEvents || skippedFilesCount)
+      };
+    },
+    errorFlags = e => {
+      const out = [];
+      if (N(e.batchSize) > 1) out.push("batch=" + fi(e.batchSize));
+      if (e.wireClamped) out.push("wire_clamped");
+      if (e.rollbackTriggered) out.push("rollback_triggered");
+      if (N(e.driftRecovered) > 0) out.push("drift_recovered=" + fi(e.driftRecovered));
+      if (N(e.checksFailed) > 0) out.push("checks_failed=" + fi(e.checksFailed));
+      return out;
+    },
+    buildIssueUrl = (title, body) => {
+      const u = new URL(ISSUE_NEW_URL);
+      u.searchParams.set("labels", "bug");
+      u.searchParams.set("title", truncChars(cleanInline(title) || "bug(diagnostics): issue report", 200));
+      u.searchParams.set("body", body || "");
+      return u.href;
+    },
+    buildSearchUrl = q => {
+      const u = new URL(ISSUE_ORIGIN);
+      u.searchParams.set("q", cleanInline(q) || "is:issue");
+      return u.href;
+    },
+    envLines = (s, opts) => {
+      const rt = s?.runtime || {};
+      const lines = [
+        "## Environment",
+        `- **agy-fast-mcp**: ${rt.version ? "v" + cleanInline(rt.version) : "unknown"}`,
+        `- **Platform**: ${rt.os || rt.arch ? cleanInline((rt.os || "?") + "/" + (rt.arch || "?")) : "unknown"}`,
+        `- **Dashboard mode**: ${S.off ? "offline HTML export" : "live local server"}`,
+        `- **Window**: ${cleanInline(s?.window?.label || "all")}`
+      ];
+      if (errorView.through) lines.push(`- **Error view cutoff**: hidden through ${fz(errorView.through)}`);
+      if (opts.filters) {
+        const active = Object.entries(s.filters || {}).filter(([, v]) => v).map(([k, v]) => `${k}=${cleanInline(v)}`);
+        lines.push(`- **Active filters**: ${active.length ? active.join(", ") : "none"}`);
+      }
+      return lines;
+    },
+    healthLines = s => {
+      const a = diagAnomalies(s), cn = s?.conservation || {};
+      const checks = Array.isArray(cn.checks) ? cn.checks.length : 0;
+      return [
+        "## Diagnostics Health",
+        `- **Conservation**: ${cn.ok !== false ? `ok (0 drift across ${fi(checks)} checks)` : `DRIFT (${fi(a.driftCount)})`}`,
+        `- **Telemetry store**: ${fi(a.telemetryReadErrors)} read errors, ${fi(a.corruptLines)} corrupt lines, ${fi(a.droppedEvents)} dropped events`,
+        `- **Transcripts**: ${fi(a.skippedFilesCount)} skipped files`
+      ];
+    },
+    composeIssueDraft = (ctx, opts) => {
+      const s = ctx.snap, u = s?.telemetry?.summary || {}, rt = s?.runtime || {};
+      const visible = visibleErrors(u);
+      const anomalies = opts.health ? diagAnomalies(s) : {};
+      if (ctx.mode === "single" && ctx.error) {
+        const e = ctx.error;
+        const tool = cleanInline(e.tool || "unknown");
+        const code = cleanInline(e.errorCode || "tool_error");
+        const surface = cleanInline(e.surface || "unknown");
+        const summary = cleanInline(e.errorSummary || "");
+        const headline = summary ? ` — ${summary}` : "";
+        const title = truncChars(`bug(${tool}): ${code} on ${surface}${headline}`, 100);
+        const same = visible.filter(x => x.tool === e.tool && x.errorCode === e.errorCode && x.surface === e.surface);
+        const codeTotal = N(u.errorCounts?.[e.errorCode]);
+        const flags = errorFlags(e);
+        const fence = mdFence(summary);
+        const parts = [
+          "## Summary",
+          `\`${tool}\` failed with \`${code}\` on \`${surface}\` at \`${fz(e.tsMs)}\`.`,
+          ""
+        ];
+        if (summary) parts.push(`${fence}text`, summary, fence, "");
+        parts.push(
+          "## Error Details",
+          "| Field | Value |",
+          "| --- | --- |",
+          `| Timestamp (UTC) | \`${fz(e.tsMs)}\` |`,
+          `| Tool | \`${mdCell(tool)}\` |`,
+          `| Error code | \`${mdCell(code)}\` |`,
+          `| Surface | \`${mdCell(surface)}\` |`,
+          `| Duration | \`${fm(e.totalUs)}\` |`,
+          `| Workspace hash | \`${mdCell(e.ws || "—")}\` |`
+        );
+        if (flags.length) parts.push(`| Flags | \`${mdCell(flags.join(", "))}\` |`);
+        if (opts.counts) {
+          const oldest = same.reduce((m, x) => Math.min(m, N(x.tsMs)), N(e.tsMs));
+          const newest = same.reduce((m, x) => Math.max(m, N(x.tsMs)), N(e.tsMs));
+          const countText = codeTotal > same.length
+            ? `${fi(same.length)} matching in recent list (${fi(codeTotal)} total \`${mdCell(code)}\` in window)`
+            : `${fi(Math.max(1, same.length))} in visible window`;
+          parts.push(`| Occurrences | ${countText} |`);
+          if (same.length > 1) parts.push(`| Matching span | \`${fz(oldest)}\` to \`${fz(newest)}\` |`);
+        }
+        parts.push("");
+        if (opts.health) parts.push(...healthLines(s), "");
+        parts.push(...envLines(s, opts));
+        parts.push(`- **Fingerprint**: \`tool=${tool} code=${code} surface=${surface} version=${rt.version || "unknown"} os=${rt.os || "?"}/${rt.arch || "?"}\``);
+        parts.push("", "## Steps to Reproduce", "1. ", "", "## Expected Behavior", "");
+        return {
+          title,
+          body: parts.join("\n"),
+          searchUrl: buildSearchUrl(`is:issue ${tool} ${code}`),
+          badges: [{text: code, cls: "r"}]
+        };
+      }
+      // Consolidated diagnostics bundle report
+      const groupMap = new Map();
+      for (const e of visible) {
+        const key = `${e.tool}\0${e.errorCode}\0${e.surface}`;
+        const cur = groupMap.get(key);
+        if (!cur) {
+          groupMap.set(key, {
+            tool: cleanInline(e.tool || "unknown"),
+            code: cleanInline(e.errorCode || "tool_error"),
+            surface: cleanInline(e.surface || "unknown"),
+            count: 1,
+            latestTs: N(e.tsMs),
+            summary: cleanInline(e.errorSummary || ""),
+            flags: new Set(errorFlags(e))
+          });
+        } else {
+          cur.count += 1;
+          if (N(e.tsMs) >= cur.latestTs) {
+            cur.latestTs = N(e.tsMs);
+            if (e.errorSummary) cur.summary = cleanInline(e.errorSummary);
+          }
+          for (const f of errorFlags(e)) cur.flags.add(f);
+        }
+      }
+      const groups = [...groupMap.values()].sort((a, b) => b.count - a.count || b.latestTs - a.latestTs);
+      const anomalyLabels = [];
+      if (anomalies.driftCount) anomalyLabels.push(`conservation drift (${fi(anomalies.driftCount)})`);
+      if (anomalies.telemetryReadErrors) anomalyLabels.push(`${fi(anomalies.telemetryReadErrors)} telemetry read errors`);
+      if (anomalies.corruptLines) anomalyLabels.push(`${fi(anomalies.corruptLines)} corrupt lines`);
+      if (anomalies.droppedEvents) anomalyLabels.push(`${fi(anomalies.droppedEvents)} dropped events`);
+      if (anomalies.skippedFilesCount) anomalyLabels.push(`${fi(anomalies.skippedFilesCount)} skipped files`);
+
+      let title;
+      if (groups.length === 1) {
+        const g = groups[0];
+        title = truncChars(`bug(${g.tool}): ${g.code} on ${g.surface} (${fi(g.count)}x in ${cleanInline(s?.window?.label || "window")})`, 100);
+      } else if (groups.length > 1) {
+        const top = groups[0];
+        title = truncChars(`bug(diagnostics): ${fi(visible.length)} errors across ${fi(groups.length)} groups (${top.tool}/${top.code})`, 100);
+      } else if (anomalyLabels.length) {
+        title = truncChars(`bug(diagnostics): ${anomalyLabels.join(", ")}`, 100);
+      } else {
+        title = "bug(diagnostics): dashboard issue report";
+      }
+
+      const intro = ["## Summary"];
+      if (groups.length) {
+        intro.push(`Reporting ${fi(visible.length)} visible error(s) across ${fi(groups.length)} unique group(s) from Diagnostics.`);
+      } else if (anomalyLabels.length) {
+        intro.push(`Reporting diagnostics anomalies: ${anomalyLabels.join(", ")}.`);
+      } else {
+        intro.push("Describe the bug encountered in AGY FAST.");
+      }
+
+      const tail = [];
+      if (opts.health) tail.push("", ...healthLines(s));
+      tail.push("", ...envLines(s, opts), "", "## Steps to Reproduce", "1. ", "", "## Expected Behavior", "");
+
+      let body;
+      if (groups.length) {
+        const header = ["", "## Grouped Errors", "| Count | Code | Tool | Surface | Latest (UTC) | Sample |", "| ---: | --- | --- | --- | --- | --- |"];
+        const included = [];
+        let omitted = 0;
+        for (let i = 0; i < groups.length; i++) {
+          const g = groups[i];
+          const flagNote = g.flags.size ? ` [${[...g.flags].join(", ")}]` : "";
+          const sample = mdCell(truncChars(g.summary + flagNote, 110));
+          const row = `| ${fi(g.count)} | \`${mdCell(g.code)}\` | \`${mdCell(g.tool)}\` | \`${mdCell(g.surface)}\` | \`${fz(g.latestTs)}\` | ${sample ? `\`${sample}\`` : "—"} |`;
+          const left = groups.length - i - 1;
+          const note = left > 0 ? ["", `_… and ${fi(left)} more error group(s) omitted to fit URL budget._`] : [];
+          const candidate = [...intro, ...header, ...included, row, ...note, ...tail].join("\n");
+          if (included.length > 0 && buildIssueUrl(title, candidate).length > ISSUE_BUNDLE_SOFT_LIMIT) {
+            omitted = groups.length - i;
+            break;
+          }
+          included.push(row);
+        }
+        const omitLine = omitted > 0 ? ["", `_… and ${fi(omitted)} more error group(s) omitted to fit URL budget._`] : [];
+        body = [...intro, ...header, ...included, ...omitLine, ...tail].join("\n");
+      } else {
+        body = [...intro, ...tail].join("\n");
+      }
+
+      const searchQuery = groups.length
+        ? `is:issue ${groups[0].tool} ${groups[0].code}`
+        : (anomalies.driftCount ? "is:issue conservation drift" : "is:issue diagnostics");
+      const badges = [];
+      if (groups.length) badges.push({text: `${fi(visible.length)} errors`, cls: "r"});
+      else if (anomalies.driftCount) badges.push({text: "drift", cls: "r"});
+      else if (anomalies.hasAny) badges.push({text: "health alert", cls: "a"});
+      return {title, body, searchUrl: buildSearchUrl(searchQuery), badges};
+    },
+    issueState = {ctx: null, dirty: false, triggerId: "", statusTimer: 0, copyId: 0},
+    clearState = {through: 0, snap: null, confirmed: false},
+    issueModalOpen = () => {
+      const d = $("issue-dialog");
+      return !!(d && d.open);
+    },
+    clearModalOpen = () => {
+      const d = $("clear-dialog");
+      return !!(d && d.open);
+    },
+    anyModalOpen = () => issueModalOpen() || clearModalOpen(),
+    setIssueStatus = (msg, ttl) => {
+      const el0 = $("issue-status");
+      if (!el0) return;
+      if (issueState.statusTimer) { clearTimeout(issueState.statusTimer); issueState.statusTimer = 0; }
+      el0.textContent = msg || "";
+      if (msg && ttl) issueState.statusTimer = setTimeout(() => { issueState.statusTimer = 0; el0.textContent = ""; }, ttl);
+    },
+    resetIssueCopy = () => {
+      issueState.copyId++;
+      setIssueStatus("");
+    },
+    readIssueOpts = () => ({
+      counts: !!$("issue-opt-counts")?.checked,
+      health: !!$("issue-opt-health")?.checked,
+      filters: !!$("issue-opt-filters")?.checked
+    }),
+    syncIssueControls = () => {
+      const titleInput = $("issue-title"), bodyInput = $("issue-body");
+      const openLink = $("issue-open"), budgetEl = $("issue-budget"), warnEl = $("issue-privacy-warn");
+      if (!titleInput || !bodyInput || !openLink) return;
+      const title = titleInput.value, body = bodyInput.value;
+      const exactUrl = buildIssueUrl(title, body);
+      const len = exactUrl.length, over = len > ISSUE_URL_LIMIT;
+      if (over) {
+        openLink.href = buildIssueUrl(
+          title,
+          "<!-- Report exceeded GitHub URL length limit. Click Copy Markdown in the AGY FAST dashboard and paste here. -->\n"
+        );
+        openLink.dataset.overflow = "1";
+        clr(openLink);
+        openLink.append(D.createTextNode("Open blank issue"), iconSvg(EXT_ICON_D));
+        budgetEl.textContent = `Over URL limit (${fi(len)}/${fi(ISSUE_URL_LIMIT)}). Copy Markdown, then paste.`;
+        budgetEl.className = "mn idlg-over";
+      } else {
+        openLink.href = exactUrl;
+        openLink.dataset.overflow = "0";
+        clr(openLink);
+        openLink.append(D.createTextNode("Open on GitHub"), iconSvg(EXT_ICON_D));
+        budgetEl.textContent = `URL ${fi(len)} / ${fi(ISSUE_URL_LIMIT)} chars`;
+        budgetEl.className = "mn mu";
+      }
+      const findings = privacyFindings(title + "\n" + body);
+      warnEl.hidden = !findings.length;
+      warnEl.textContent = findings.length
+        ? `Possible ${findings.join(", ")} detected in draft. Review or redact before posting.`
+        : "";
+      const resetBtn = $("issue-reset");
+      if (resetBtn) resetBtn.hidden = !issueState.dirty;
+      for (const id of ["issue-opt-counts", "issue-opt-health", "issue-opt-filters"]) {
+        const box = $(id);
+        if (box) {
+          box.disabled = issueState.dirty;
+          box.parentElement.title = issueState.dirty ? "Reset draft to toggle generated sections" : "";
+        }
+      }
+    },
+    applyIssueDraft = () => {
+      if (!issueState.ctx) return;
+      const draft = composeIssueDraft(issueState.ctx, readIssueOpts());
+      issueState.dirty = false;
+      const titleEl = $("issue-title"), bodyEl = $("issue-body");
+      titleEl.value = draft.title;
+      bodyEl.value = draft.body;
+      bodyEl.scrollTop = 0;
+      const scrollBody = q1($("issue-dialog"), ".idlg-body");
+      if (scrollBody) scrollBody.scrollTop = 0;
+      $("issue-search").href = draft.searchUrl;
+      const badges = $("issue-badges");
+      clr(badges);
+      for (const b of draft.badges) A(badges, bg(b.text, b.cls));
+      resetIssueCopy();
+      syncIssueControls();
+    },
+    copyIssueMarkdown = () => {
+      const bodyEl = $("issue-body"), dlg = $("issue-dialog");
+      const text = bodyEl ? bodyEl.value : "";
+      const id = ++issueState.copyId;
+      const done = ok => {
+        if (id !== issueState.copyId) return;
+        if (ok) {
+          setIssueStatus("Copied Markdown to clipboard.", 3000);
+          return;
+        }
+        if (bodyEl) { bodyEl.focus(); bodyEl.select(); }
+        setIssueStatus("Copy blocked. Press Cmd/Ctrl+C.", 5000);
+      };
+      const fallback = () => {
+        if (id !== issueState.copyId) return;
+        const ta = el("textarea", "sr-copy");
+        try {
+          ta.value = text;
+          sa(ta, "readonly", "");
+          A(dlg || D.body, ta);
+          ta.focus({preventScroll: true});
+          ta.select();
+          const ok = D.execCommand && D.execCommand("copy");
+          if (ok) $("issue-copy")?.focus({preventScroll: true});
+          done(!!ok);
+        } catch {
+          done(false);
+        } finally {
+          ta.remove();
+        }
+      };
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(() => done(true), fallback);
+      } else {
+        fallback();
+      }
+    },
+    openIssueModal = (ctx, triggerId) => {
+      const dlg = $("issue-dialog");
+      if (!dlg) return;
+      issueState.ctx = ctx;
+      issueState.triggerId = triggerId || "";
+      const hasFilters = Object.values(ctx.snap.filters || {}).some(Boolean);
+      const countsBox = $("issue-opt-counts");
+      if (countsBox) {
+        countsBox.checked = true;
+        countsBox.parentElement.hidden = ctx.mode !== "single";
+      }
+      const healthBox = $("issue-opt-health");
+      if (healthBox) healthBox.checked = ctx.mode === "bundle" || diagAnomalies(ctx.snap).hasAny;
+      const filtersBox = $("issue-opt-filters");
+      if (filtersBox) filtersBox.checked = hasFilters;
+      applyIssueDraft();
+      showDialog(dlg);
+      const bodyEl = $("issue-body"), scrollBody = q1(dlg, ".idlg-body");
+      if (bodyEl) bodyEl.scrollTop = 0;
+      if (scrollBody) scrollBody.scrollTop = 0;
+      $("issue-title")?.focus({preventScroll: true});
+    },
+    showDialog = dlg => {
+      if (dlg.open) return;
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else sa(dlg, "open", "");
+    },
+    bindDismiss = (dlg, restore) => {
+      const close = () => {
+        if (!dlg.open) return;
+        if (typeof dlg.close === "function") dlg.close();
+        else {
+          dlg.removeAttribute("open");
+          restore();
+        }
+      };
+      let backdropDown = false;
+      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
+      on(dlg, "click", e => {
+        const down = backdropDown;
+        backdropDown = false;
+        if (down && e.target === dlg) close();
+      });
+      on(dlg, "keydown", e => { if (e.key === "Escape" && typeof dlg.showModal !== "function") close(); });
+      on(dlg, "close", restore);
+      return close;
+    },
+    focusDiagnostic = target => {
+      target?.focus({preventScroll: true});
+      if (target?.closest(".err-tbl")) target.scrollIntoView({block: "nearest", inline: "nearest"});
+    },
+    restoreIssueFocus = () => {
+      resetIssueCopy();
+      issueState.ctx = null;
+      const id = issueState.triggerId;
+      issueState.triggerId = "";
+      focusDiagnostic((id && $(id)) || $("report-errors") || $("clear-errors") || $("t3"));
+    },
+    bindIssueDialog = () => {
+      const dlg = $("issue-dialog");
+      if (!dlg) return;
+      const ic = $("issue-icon");
+      if (ic && !ic.firstChild) A(ic, iconSvg(BUG_ICON_D));
+      const closeIssueModal = bindDismiss(dlg, restoreIssueFocus);
+      on($("issue-close"), "click", closeIssueModal);
+      for (const id of ["issue-title", "issue-body"]) {
+        on($(id), "input", () => {
+          resetIssueCopy();
+          issueState.dirty = true;
+          syncIssueControls();
+        });
+      }
+      for (const id of ["issue-opt-counts", "issue-opt-health", "issue-opt-filters"]) {
+        on($(id), "change", () => { if (!issueState.dirty) applyIssueDraft(); });
+      }
+      on($("issue-reset"), "click", applyIssueDraft);
+      on($("issue-copy"), "click", copyIssueMarkdown);
+    },
+    openClearModal = (count, through, snap) => {
+      const dlg = $("clear-dialog");
+      if (!dlg) return;
+      clearState.through = through;
+      clearState.snap = snap;
+      clearState.confirmed = false;
+      const desc = $("clear-dialog-desc");
+      if (desc) {
+        const noun = count === 1 ? "visible error" : "visible errors";
+        desc.textContent = `Hide ${fi(count)} ${noun} through ${fz(through)} across all filters.`;
+      }
+      showDialog(dlg);
+      $("clear-cancel")?.focus({preventScroll: true});
+    },
+    restoreClearFocus = () => {
+      const targetId = clearState.confirmed ? "restore-errors" : "clear-errors";
+      clearState.confirmed = false;
+      ($(targetId) || $("report-errors") || $("t3"))?.focus({preventScroll: true});
+    },
+    bindClearDialog = () => {
+      const dlg = $("clear-dialog");
+      if (!dlg) return;
+      const ic = $("clear-icon");
+      if (ic && !ic.firstChild) A(ic, iconSvg(TRASH_ICON_D));
+      const confirmBtn = $("clear-confirm");
+      if (confirmBtn && !confirmBtn.firstChild) {
+        confirmBtn.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
+      }
+      const closeClearModal = bindDismiss(dlg, restoreClearFocus);
+      on($("clear-close"), "click", closeClearModal);
+      on($("clear-cancel"), "click", closeClearModal);
+      on(confirmBtn, "click", () => {
+        const through = clearState.through;
+        const snap = S.snap || clearState.snap;
+        clearState.confirmed = true;
+        closeClearModal();
+        if (through > 0 && snap) {
+          errorView.through = through;
+          if (!S.off) LS(errorKey, String(through));
+          rDiag(snap, "restore-errors");
+          updateDot(snap);
+        }
+      });
+    },
     visibleErrors = u => (u.recentErrors || []).filter(e => !errorView.through || e.tsMs > errorView.through),
     updateDot = s => {
       const u = s.telemetry.summary || {};
       const pending = u.recentErrors?.length ? visibleErrors(u).length : N(u.errors);
-      const alert = !!(pending || N(s.telemetry.telemetryReadErrors) || N(s.transcripts.skippedFilesCount));
+      const alert = !!(pending || N(s.telemetry.telemetryReadErrors) || N(s.transcripts.skippedFilesCount) || (s.conservation && !s.conservation.ok));
       $("nd").hidden = !alert;
       $("sidebar-toggle").toggleAttribute("data-alert", alert);
       syncSidebarLabel();
@@ -73,7 +592,10 @@
         rDiag(s, keepFocus ? (through ? "restore-errors" : "clear-errors") : "");
         updateDot(s);
       };
-      heading.append(H("Errors"), actions);
+      const line = sv("svg", {class: "error-line", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true"});
+      A(line, sv("line", {class: "el-base", x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
+      A(line, sv("line", {class: "el-flow", x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
+      heading.append(H("Errors"), line, actions);
       if (errorView.through) {
         const restore = el("button", "bq", "Show all errors");
         restore.type = "button";
@@ -82,23 +604,73 @@
         actions.append(el("span", "ry", "Hidden through " + fz(errorView.through)), restore);
       }
       if (latest > 0) {
-        const clear = el("button", "bt", "Clear old errors");
+        const clear = el("button", "bt bt-ic");
         clear.type = "button";
         clear.id = "clear-errors";
         clear.title = "Hide errors through the latest row across all filters. Keep telemetry and totals.";
-        on(clear, "click", e => change(latest, p.contains(D.activeElement) || e.detail === 0));
+        clear.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
+        on(clear, "click", () => openClearModal(errors.length, latest, s));
         actions.append(clear);
       }
-      p.append(heading, errors.length ? tbl("UTC|Code|Tool|Surface|Dur#|Summary~",
-        errors.map(e => [fz(e.tsMs), bg(e.errorCode,"r"), e.tool, e.surface, fm(e.totalUs), e.errorSummary]))
-        : el("div", "em", errorView.through ? "No new errors. Telemetry and totals are unchanged." : "No errors."));
+      const reportAll = el("button", "bt bt-ic");
+      reportAll.type = "button";
+      reportAll.id = "report-errors";
+      reportAll.title = "Draft a scrubbed GitHub issue from Diagnostics";
+      reportAll.append(iconSvg(BUG_ICON_D), el("span", "", "Report issue"));
+      on(reportAll, "click", () => openIssueModal({mode: "bundle", snap: s}, "report-errors"));
+      actions.append(reportAll);
+      let bodyNode;
+      if (errors.length) {
+        const seenTs = new Map();
+        bodyNode = tbl("UTC|Code|Tool|Surface|Dur#|Summary~|Report", errors.map(e => {
+          const ts = N(e.tsMs), dup = seenTs.get(ts) || 0;
+          seenTs.set(ts, dup + 1);
+          const btnId = `err-bug-${ts}-${dup}`;
+          const btn = el("button", "ib err-bug");
+          btn.type = "button";
+          btn.id = btnId;
+          btn.title = "Report this error on GitHub";
+          sa(btn, "aria-label", `Report bug for ${cleanInline(e.tool || "tool")} ${cleanInline(e.errorCode || "error")} at ${fz(e.tsMs)}`);
+          A(btn, iconSvg(BUG_ICON_D));
+          on(btn, "click", () => openIssueModal({mode: "single", error: e, snap: s}, btnId));
+          const summaryCell = e.errorSummary ? e.errorSummary : el("span", "mu", "—");
+          return [fz(e.tsMs), bg(e.errorCode, "r"), e.tool, e.surface, fm(e.totalUs), summaryCell, btn];
+        }));
+        bodyNode.classList.add("err-tbl");
+      } else {
+        bodyNode = el("div", "em", errorView.through ? "No new errors. Telemetry and totals are unchanged." : "No errors.");
+      }
+      p.append(heading, bodyNode);
     },
     rDiag=(s, nextFocus)=>{
-      const p=$("p3"), hadFocus = p.contains(D.activeElement), target = nextFocus || (hadFocus ? D.activeElement.id : "");
-      clr(p);const u=s.telemetry.summary||{},rc=s.recommendations||[];p.append(H("Recommendations"));if(!rc.length)A(p,el("div","em","None."));else{const l=el("div","rl");for(const r of rc){const wn=r.severity==="warn",i=el("div","ri"+(wn?" rw":"")),hd=el("div","rt");hd.append(bg(r.severity,wn?"a":"b"),el("span","",r.id+" — "+r.evidence));i.append(hd,el("code","rc",r.command),el("p","ry",r.rationale));A(l,i)}A(p,l)}const a=s.transcripts.metrics&&s.transcripts.metrics.cacheMissAttribution;if(a)p.append(H("Cache misses"),tbl("Cause|Count#","Total:total|Plan:planModeSwitch|Model:modelSwitch|Retry:errorRetry|Slow:activeSlowGap|Idle:idleOrWaitGap|Wake:asyncWakeupFast|Prefix:fastReplicaOrPrefixMiss|Compact:compactionResets|Dilution:contextDilutionTurns".split("|").map(z=>{const[k,f]=z.split(":");return[k,fi(a[f])]})));renderErrors(p,s);p.append(H("Slowest"),tbl("UTC|Tool|Surface|Total#|Verify#|Batch#|Emit#|OK",(u.slowest||[]).map(e=>[fz(e.tsMs),e.tool,e.surface,fm(e.totalUs),fm(e.verifyUs),fi(e.batchSize),fi(e.emittedBytes),bg(e.ok?"yes":"no",e.ok?"g":"r")])));
-      if (nextFocus || hadFocus) ((target && $(target)) || $("t3"))?.focus({preventScroll:true});
+      const modalOpen = anyModalOpen();
+      const p=$("p3"), hadFocus = !modalOpen && p.contains(D.activeElement), target = nextFocus || (hadFocus ? D.activeElement.id : "");
+      clr(p);
+      const u=s.telemetry.summary||{},rc=s.recommendations||[];
+      let recContent;
+      if(!rc.length)recContent=el("div","em","None.");
+      else{
+        recContent=el("div","rl");
+        for(const r of rc){
+          const wn=r.severity==="warn",i=el("div","ri"+(wn?" rw":"")),hd=el("div","rt");
+          hd.append(bg(r.severity,wn?"a":"b"),el("span","",r.id+" — "+r.evidence));
+          i.append(hd,el("code","rc",r.command),el("p","ry",r.rationale));
+          A(recContent,i);
+        }
+      }
+      const warns=rc.filter(r=>r.severity==="warn").length;
+      const recMeta=!rc.length?"None":(rc.length===1?"1 item":`${fi(rc.length)} items`)+(warns?` · ${fi(warns)} warn`:"");
+      A(p,diagFold("recs","Recommendations",recMeta,recContent));
+      const a=s.transcripts.metrics&&s.transcripts.metrics.cacheMissAttribution;
+      if(a){
+        const cacheTbl=tbl("Cause|Count#","Total:total|Plan:planModeSwitch|Model:modelSwitch|Retry:errorRetry|Slow:activeSlowGap|Idle:idleOrWaitGap|Wake:asyncWakeupFast|Prefix:fastReplicaOrPrefixMiss|Compact:compactionResets|Dilution:contextDilutionTurns".split("|").map(z=>{const[k,f]=z.split(":");return[k,fi(a[f])]}));
+        A(p,diagFold("cache","Cache misses",`${fi(a.total)} total`,cacheTbl));
+      }
+      renderErrors(p,s);
+      p.append(H("Slowest"),tbl("UTC|Tool|Surface|Total#|Verify#|Batch#|Emit#|OK",(u.slowest||[]).map(e=>[fz(e.tsMs),e.tool,e.surface,fm(e.totalUs),fm(e.verifyUs),fi(e.batchSize),fi(e.emittedBytes),bg(e.ok?"yes":"no",e.ok?"g":"r")])));
+      if (!modalOpen && (nextFocus || hadFocus)) focusDiagnostic((target && $(target)) || $("t3"));
     },
-    rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};showWindow(s.window);const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal((S.win||S.defaultWin)==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);T("host",S.off?"Offline":location.host||"127.0.0.1");st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},
+    rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};showWindow(s.window);const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal((S.win||S.defaultWin)==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},
     getSnap=async(q,signal)=>{
       const r=await fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store",signal});
       if(!r.ok)throw new Error("HTTP "+r.status);
@@ -199,6 +771,8 @@
       S.snap=null;$("btn-export-json").disabled=1;for(const[id,k]of FS)$(id).value=S.f[k]||"";$("wsel").value=S.win||S.defaultWin;syncDd();feed.start();con();
     },bind=()=>{
       bindSidebar();
+      bindIssueDialog();
+      bindClearDialog();
       if (!$("agy-fast-snapshot")) {
         const saved = Number(LS(errorKey));
         if (Number.isSafeInteger(saved) && saved > 0 && saved <= Date.now()) errorView.through = saved;
