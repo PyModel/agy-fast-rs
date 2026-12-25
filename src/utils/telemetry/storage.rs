@@ -454,10 +454,17 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
                 result.corrupt_lines += 1;
                 continue;
             }
-            match serde_json::from_str::<TelemetryEvent>(trimmed) {
-                Ok(ev) if ev.is_gap_marker() => result.gap_markers.push(ev),
-                Ok(ev) => result.events.push(ev),
-                Err(_) => result.corrupt_lines += 1,
+            let Ok(mut ev) = serde_json::from_str::<TelemetryEvent>(trimmed) else {
+                result.corrupt_lines += 1;
+                continue;
+            };
+            if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
+                tool.clone_into(&mut ev.tool);
+            }
+            if ev.is_gap_marker() {
+                result.gap_markers.push(ev);
+            } else {
+                result.events.push(ev);
             }
         }
     }
@@ -504,6 +511,35 @@ mod tests {
     use std::io::{self, Write};
 
     use super::write_record;
+
+    #[test]
+    fn rejected_cli_names_cannot_mask_calls_as_gap_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::utils::telemetry::{
+            ACTIVE_SEGMENT_NAME, TelemetryEvent, TelemetryPaths, TelemetrySurface, read_events,
+        };
+
+        let root = tempfile::tempdir()?;
+        let paths = TelemetryPaths {
+            cache_dir: root.path().to_owned(),
+            telemetry_dir: root.path().to_owned(),
+            strict_dirs: vec![root.path().to_owned()],
+        };
+        let marker = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 3);
+        let mut rejected = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        rejected.surface = TelemetrySurface::Cli;
+        rejected.ok = false;
+        let line = serde_json::to_string(&rejected)?;
+        let original = format!("{line}\n{}\n", serde_json::to_string(&marker)?);
+        let file = root.path().join(ACTIVE_SEGMENT_NAME);
+        std::fs::write(&file, &original)?;
+        let read = read_events(&paths);
+        assert_eq!(read.events.len(), 1);
+        assert_eq!(read.events[0].tool, "unknown");
+        assert_eq!(read.gap_markers, [marker]);
+        assert_eq!(std::fs::read_to_string(&file)?, original);
+        Ok(())
+    }
 
     /// Accepts `room` bytes, then fails like a full disk.
     struct FullDisk {

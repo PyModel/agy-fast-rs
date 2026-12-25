@@ -194,10 +194,18 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
 }
 
 static ABS_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?:(^|[\s"'`(=:\[,;]|file://)/(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
-        r#"|(?:\\\\+[?.]\\+|(?-u:\b))[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
-        r#"|\\\\+[^\s\\:'",;)\]]+\\+[^\s:'",;)\]]+)"#,
+    // Older versions stopped at the first space, leaving a quoted "<path> Last/..." suffix.
+    // Consume URLs as a whole so their host, path and query cannot match a later alternative.
+    Regex::new(&format!(
+        concat!(
+            r#"(?P<single>'){root}[^']*|(?P<double>"){root}[^"]*|(?P<tick>`){root}[^`]*"#,
+            r#"|(?P<file>(?i:file://))/+[^\s'",;)\]]+"#,
+            r#"|(?P<url>[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'`]+)"#,
+            r#"|(?P<lead>^|[\s"'`(=:\[,;])/+(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
+            r#"|(?:\\\\+[?.]\\+|(?-u:\b))[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
+            r#"|\\\\+[^\s\\:'",;)\]]+\\+[^\s:'",;)\]]+"#,
+        ),
+        root = r"(?:<path>|(?i:file://)?/|[A-Za-z]:[/\\]|\\\\)",
     ))
     .ok()
 });
@@ -340,17 +348,35 @@ fn extract_summary_line(raw: &str) -> Cow<'_, str> {
     Cow::Borrowed(first_line)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DIAGNOSTIC_SCRUBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Scrub secrets and absolute filesystem paths from a short diagnostic line, bounding
 /// the result to [`MAX_ERROR_SUMMARY_BYTES`] UTF-8 bytes with single-line whitespace.
 #[must_use]
 pub fn sanitize_diagnostic_summary(raw: &str) -> String {
+    #[cfg(test)]
+    DIAGNOSTIC_SCRUBS.set(DIAGNOSTIC_SCRUBS.get() + 1);
     let headline = extract_summary_line(raw);
     if headline.is_empty() {
         return String::new();
     }
     let scrubbed = scrub_secrets(&headline);
     let path_free = match ABS_PATH_RE.as_ref() {
-        Some(re) => re.replace_all(&scrubbed, "${1}<path>"),
+        Some(re) => re.replace_all(&scrubbed, |caps: &Captures<'_>| {
+            if let Some(url) = caps.name("url") {
+                return url.as_str().to_owned();
+            }
+            let prefix = caps
+                .iter()
+                .skip(1)
+                .flatten()
+                .next()
+                .map_or("", |m| m.as_str());
+            format!("{prefix}<path>")
+        }),
         None => scrubbed,
     };
     let collapsed: String = path_free.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -696,6 +722,53 @@ mod tests {
         let token = format!("ghp_{}", "a1".repeat(18));
         let coloured = format!("\x1b[32m{token}\x1b[m\n\x1b[01;31m\x1b[K{token}\x1b[0m");
         assert_eq!(scrub_command_output(&coloured), "[REDACTED]\n[REDACTED]");
+    }
+
+    #[test]
+    fn diagnostic_paths_preserve_quotes_and_remove_legacy_suffixes() {
+        for path in [
+            "/home/Example User/client-project/key.txt",
+            "///home/Example User/Documents/private.txt",
+            r"C:\Users\Example User\repo\key.txt",
+            "C:/Users/Example User/repo/key.txt",
+            r"\\?\C:\Users\Example User\repo\key.txt",
+            r"\\file server\private share\key.txt",
+            "<path> User/client-project/key.txt",
+            r"<path> User\repo\key.txt",
+        ] {
+            for quote in ['\'', '"', '`'] {
+                let raw = format!("Cannot access path {quote}{path}{quote}: denied");
+                let expected = format!("Cannot access path {quote}<path>{quote}: denied");
+                assert_eq!(sanitize_diagnostic_summary(&raw), expected);
+                assert_eq!(sanitize_diagnostic_summary(&expected), expected);
+            }
+        }
+        assert_eq!(
+            sanitize_diagnostic_summary(
+                r#"open "/home/Example User/repo" failed in 'src/data/test file'"#
+            ),
+            r#"open "<path>" failed in 'src/data/test file'"#
+        );
+    }
+
+    #[test]
+    fn diagnostic_paths_accept_repeated_slashes_without_matching_urls_or_relative_paths() {
+        for slashes in ["//", "///", "////"] {
+            let raw = format!("Error: cwd does not exist: {slashes}home/example/private-repo");
+            assert_eq!(
+                sanitize_diagnostic_summary(&raw),
+                "Error: cwd does not exist: <path>"
+            );
+        }
+        for preserved in [
+            "see https://home/example/foo",
+            "see 'https://example.com//data/one'",
+            "see https://example.com/path?ref=/home/example",
+            "failed editing src//data/models.rs hunk #2",
+            "failed reading 'crates/srv/root/main file.rs'",
+        ] {
+            assert_eq!(sanitize_diagnostic_summary(preserved), preserved);
+        }
     }
 
     #[test]

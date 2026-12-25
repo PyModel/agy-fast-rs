@@ -104,8 +104,16 @@ impl CliCanonicalTool {
 /// Resolve a `--cli` subcommand name or alias to its canonical tool.
 #[must_use]
 pub fn resolve_cli_tool_alias(name: Option<&str>) -> Option<CliCanonicalTool> {
-    let raw = name?;
-    match js_trim(raw).to_ascii_lowercase().as_str() {
+    let raw = js_trim(name?);
+    // Telemetry also resolves names from older logs. Canonical names need no allocation.
+    let lower;
+    let name = if raw.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        lower = raw.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        raw
+    };
+    match name {
         "search" | "batch_search" => Some(CliCanonicalTool::BatchSearch),
         "outline" | "quick_outline" => Some(CliCanonicalTool::QuickOutline),
         "slice" | "slices" | "read_slices" | "pack" => Some(CliCanonicalTool::ReadSlices),

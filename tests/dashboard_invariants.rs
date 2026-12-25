@@ -165,14 +165,13 @@ fn assert_only_allowed_https_urls(body: &str, path: &str, allowed: &[&str]) {
     let mut rest = body;
     while let Some(idx) = rest.find("https://") {
         let candidate = &rest[idx..];
-        let url: String = candidate
-            .chars()
-            .take_while(|c| {
-                !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | ')' | '`' | ';')
-            })
-            .collect();
+        let delimiter = rest[..idx].chars().next_back();
+        let url = match delimiter {
+            Some(quote @ ('"' | '\'' | '`')) => candidate.split(quote).next().unwrap_or_default(),
+            _ => candidate.split_whitespace().next().unwrap_or_default(),
+        };
         assert!(
-            allowed.contains(&url.as_str()),
+            allowed.contains(&url),
             "unexpected https:// URL {url:?} in {path}; allowed: {allowed:?}"
         );
         found.push(url);
@@ -184,6 +183,13 @@ fn assert_only_allowed_https_urls(body: &str, path: &str, allowed: &[&str]) {
             "expected pinned issue origin in {path}, found none"
         );
     }
+}
+
+#[test]
+#[should_panic(expected = "unexpected https:// URL")]
+fn issue_url_check_rejects_suffix_inside_quotes() {
+    let text = format!(r#"const url = "{ALLOWED_ISSUE_ORIGIN};wrong";"#);
+    assert_only_allowed_https_urls(&text, "fixture", &[ALLOWED_ISSUE_ORIGIN]);
 }
 
 fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {

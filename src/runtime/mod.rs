@@ -162,8 +162,6 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             if !outcome.is_help
                 && let (Some(paths), Some(started), Some(stats)) = (telemetry_paths, started, stats)
             {
-                let tool: &str = cli_runner::resolve_cli_tool_alias(Some(first_cli))
-                    .map_or(first_cli, |t| t.as_str());
                 let input_bytes: u64 = cli_args
                     .iter()
                     .map(|a| u64::try_from(a.len()).unwrap_or(0))
@@ -181,7 +179,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 };
                 let ev = crate::utils::telemetry::build_event(
                     crate::utils::telemetry::TelemetrySurface::Cli,
-                    tool,
+                    first_cli,
                     &cwd,
                     total_us,
                     outcome.batch_size,

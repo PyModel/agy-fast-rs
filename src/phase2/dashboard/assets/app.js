@@ -109,10 +109,11 @@
     },
     privacyFindings = text => {
       const s = String(text || ""), hits = [];
-      if (/(?:^|[\s"'`(=:\[,;]|file:\/\/)\/(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)]+/.test(s)
+      if (/(?:^|[\s"'`(=:\[,;]|file:\/\/)\/+(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)]+/.test(s)
         || /(?:\\\\+[?.]\\+|\b)[A-Za-z]:(?:\\[^\s"'`)]+|\/[^/\s"'`)][^\s"'`)]*)/.test(s)
         || /\\\\+[^\s\\"'`]+\\+[^\s"'`]+/.test(s)) hits.push("absolute path");
       if (/\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|A(?:KIA|SIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/.test(s)
+        || /\b(?:password|passwd|secret|api[_-]?key|token|access[_-]?token)["']?\s*[:=]\s*["']?[^\s"']|\bauthorization\s*:\s*(?:bearer|basic)\s+\S/i.test(s)
         || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(s)) hits.push("credential");
       if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(s)) hits.push("email");
       return hits;
@@ -161,11 +162,11 @@
         `- **agy-fast-mcp**: ${rt.version ? "v" + cleanInline(rt.version) : "unknown"}`,
         `- **Platform**: ${rt.os || rt.arch ? cleanInline((rt.os || "?") + "/" + (rt.arch || "?")) : "unknown"}`,
         `- **Dashboard mode**: ${S.off ? "offline HTML export" : "live local server"}`,
-        `- **Window**: ${cleanInline(s?.window?.label || S.win || "all")}`
+        `- **Window**: ${cleanInline(s?.window?.label || "all")}`
       ];
       if (errorView.through) lines.push(`- **Error view cutoff**: hidden through ${fz(errorView.through)}`);
       if (opts.filters) {
-        const active = Object.entries(S.f).filter(([, v]) => v).map(([k, v]) => `${k}=${cleanInline(v)}`);
+        const active = Object.entries(s.filters || {}).filter(([, v]) => v).map(([k, v]) => `${k}=${cleanInline(v)}`);
         lines.push(`- **Active filters**: ${active.length ? active.join(", ") : "none"}`);
       }
       return lines;
@@ -183,7 +184,7 @@
     composeIssueDraft = (ctx, opts) => {
       const s = ctx.snap, u = s?.telemetry?.summary || {}, rt = s?.runtime || {};
       const visible = visibleErrors(u);
-      const anomalies = diagAnomalies(s);
+      const anomalies = opts.health ? diagAnomalies(s) : {};
       if (ctx.mode === "single" && ctx.error) {
         const e = ctx.error;
         const tool = cleanInline(e.tool || "unknown");
@@ -270,7 +271,7 @@
       let title;
       if (groups.length === 1) {
         const g = groups[0];
-        title = truncChars(`bug(${g.tool}): ${g.code} on ${g.surface} (${fi(g.count)}x in ${cleanInline(s?.window?.label || S.win || "window")})`, 100);
+        title = truncChars(`bug(${g.tool}): ${g.code} on ${g.surface} (${fi(g.count)}x in ${cleanInline(s?.window?.label || "window")})`, 100);
       } else if (groups.length > 1) {
         const top = groups[0];
         title = truncChars(`bug(diagnostics): ${fi(visible.length)} errors across ${fi(groups.length)} groups (${top.tool}/${top.code})`, 100);
@@ -327,7 +328,7 @@
       else if (anomalies.hasAny) badges.push({text: "health alert", cls: "a"});
       return {title, body, searchUrl: buildSearchUrl(searchQuery), badges};
     },
-    issueState = {ctx: null, dirty: false, triggerId: "", statusTimer: 0},
+    issueState = {ctx: null, dirty: false, triggerId: "", statusTimer: 0, copyId: 0},
     clearState = {through: 0, snap: null, confirmed: false},
     issueModalOpen = () => {
       const d = $("issue-dialog");
@@ -344,6 +345,10 @@
       if (issueState.statusTimer) { clearTimeout(issueState.statusTimer); issueState.statusTimer = 0; }
       el0.textContent = msg || "";
       if (msg && ttl) issueState.statusTimer = setTimeout(() => { issueState.statusTimer = 0; el0.textContent = ""; }, ttl);
+    },
+    resetIssueCopy = () => {
+      issueState.copyId++;
+      setIssueStatus("");
     },
     readIssueOpts = () => ({
       counts: !!$("issue-opt-counts")?.checked,
@@ -404,13 +409,15 @@
       const badges = $("issue-badges");
       clr(badges);
       for (const b of draft.badges) A(badges, bg(b.text, b.cls));
-      setIssueStatus("");
+      resetIssueCopy();
       syncIssueControls();
     },
     copyIssueMarkdown = () => {
       const bodyEl = $("issue-body"), dlg = $("issue-dialog");
       const text = bodyEl ? bodyEl.value : "";
+      const id = ++issueState.copyId;
       const done = ok => {
+        if (id !== issueState.copyId) return;
         if (ok) {
           setIssueStatus("Copied Markdown to clipboard.", 3000);
           return;
@@ -419,19 +426,21 @@
         setIssueStatus("Copy blocked. Press Cmd/Ctrl+C.", 5000);
       };
       const fallback = () => {
+        if (id !== issueState.copyId) return;
+        const ta = el("textarea", "sr-copy");
         try {
-          const ta = el("textarea", "sr-copy");
           ta.value = text;
           sa(ta, "readonly", "");
           A(dlg || D.body, ta);
           ta.focus({preventScroll: true});
           ta.select();
           const ok = D.execCommand && D.execCommand("copy");
-          ta.remove();
           if (ok) $("issue-copy")?.focus({preventScroll: true});
           done(!!ok);
         } catch {
           done(false);
+        } finally {
+          ta.remove();
         }
       };
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -445,7 +454,7 @@
       if (!dlg) return;
       issueState.ctx = ctx;
       issueState.triggerId = triggerId || "";
-      const hasFilters = Object.values(S.f).some(Boolean);
+      const hasFilters = Object.values(ctx.snap.filters || {}).some(Boolean);
       const countsBox = $("issue-opt-counts");
       if (countsBox) {
         countsBox.checked = true;
@@ -456,47 +465,58 @@
       const filtersBox = $("issue-opt-filters");
       if (filtersBox) filtersBox.checked = hasFilters;
       applyIssueDraft();
-      if (!dlg.open) {
-        if (typeof dlg.showModal === "function") dlg.showModal();
-        else sa(dlg, "open", "");
-      }
+      showDialog(dlg);
       const bodyEl = $("issue-body"), scrollBody = q1(dlg, ".idlg-body");
       if (bodyEl) bodyEl.scrollTop = 0;
       if (scrollBody) scrollBody.scrollTop = 0;
       $("issue-title")?.focus({preventScroll: true});
     },
-    closeIssueModal = () => {
-      const dlg = $("issue-dialog");
-      if (!dlg || !dlg.open) return;
-      if (typeof dlg.close === "function") dlg.close();
-      else {
-        dlg.removeAttribute("open");
-        restoreIssueFocus();
-      }
+    showDialog = dlg => {
+      if (dlg.open) return;
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else sa(dlg, "open", "");
+    },
+    bindDismiss = (dlg, restore) => {
+      const close = () => {
+        if (!dlg.open) return;
+        if (typeof dlg.close === "function") dlg.close();
+        else {
+          dlg.removeAttribute("open");
+          restore();
+        }
+      };
+      let backdropDown = false;
+      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
+      on(dlg, "click", e => {
+        const down = backdropDown;
+        backdropDown = false;
+        if (down && e.target === dlg) close();
+      });
+      on(dlg, "keydown", e => { if (e.key === "Escape" && typeof dlg.showModal !== "function") close(); });
+      on(dlg, "close", restore);
+      return close;
+    },
+    focusDiagnostic = target => {
+      target?.focus({preventScroll: true});
+      if (target?.closest(".err-tbl")) target.scrollIntoView({block: "nearest", inline: "nearest"});
     },
     restoreIssueFocus = () => {
-      setIssueStatus("");
+      resetIssueCopy();
+      issueState.ctx = null;
       const id = issueState.triggerId;
       issueState.triggerId = "";
-      ((id && $(id)) || $("report-errors") || $("clear-errors") || $("t3"))?.focus({preventScroll: true});
+      focusDiagnostic((id && $(id)) || $("report-errors") || $("clear-errors") || $("t3"));
     },
     bindIssueDialog = () => {
       const dlg = $("issue-dialog");
       if (!dlg) return;
       const ic = $("issue-icon");
       if (ic && !ic.firstChild) A(ic, iconSvg(BUG_ICON_D));
+      const closeIssueModal = bindDismiss(dlg, restoreIssueFocus);
       on($("issue-close"), "click", closeIssueModal);
-      let backdropDown = false;
-      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
-      on(dlg, "click", e => {
-        const down = backdropDown;
-        backdropDown = false;
-        if (down && e.target === dlg) closeIssueModal();
-      });
-      on(dlg, "keydown", e => { if (e.key === "Escape" && dlg.open && typeof dlg.showModal !== "function") closeIssueModal(); });
-      on(dlg, "close", restoreIssueFocus);
       for (const id of ["issue-title", "issue-body"]) {
         on($(id), "input", () => {
+          resetIssueCopy();
           issueState.dirty = true;
           syncIssueControls();
         });
@@ -518,20 +538,8 @@
         const noun = count === 1 ? "visible error" : "visible errors";
         desc.textContent = `Hide ${fi(count)} ${noun} through ${fz(through)} across all filters.`;
       }
-      if (!dlg.open) {
-        if (typeof dlg.showModal === "function") dlg.showModal();
-        else sa(dlg, "open", "");
-      }
+      showDialog(dlg);
       $("clear-cancel")?.focus({preventScroll: true});
-    },
-    closeClearModal = () => {
-      const dlg = $("clear-dialog");
-      if (!dlg || !dlg.open) return;
-      if (typeof dlg.close === "function") dlg.close();
-      else {
-        dlg.removeAttribute("open");
-        restoreClearFocus();
-      }
     },
     restoreClearFocus = () => {
       const targetId = clearState.confirmed ? "restore-errors" : "clear-errors";
@@ -547,17 +555,9 @@
       if (confirmBtn && !confirmBtn.firstChild) {
         confirmBtn.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
       }
+      const closeClearModal = bindDismiss(dlg, restoreClearFocus);
       on($("clear-close"), "click", closeClearModal);
       on($("clear-cancel"), "click", closeClearModal);
-      let backdropDown = false;
-      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
-      on(dlg, "click", e => {
-        const down = backdropDown;
-        backdropDown = false;
-        if (down && e.target === dlg) closeClearModal();
-      });
-      on(dlg, "keydown", e => { if (e.key === "Escape" && dlg.open && typeof dlg.showModal !== "function") closeClearModal(); });
-      on(dlg, "close", restoreClearFocus);
       on(confirmBtn, "click", () => {
         const through = clearState.through;
         const snap = S.snap || clearState.snap;
@@ -666,7 +666,7 @@
       }
       renderErrors(p,s);
       p.append(H("Slowest"),tbl("UTC|Tool|Surface|Total#|Verify#|Batch#|Emit#|OK",(u.slowest||[]).map(e=>[fz(e.tsMs),e.tool,e.surface,fm(e.totalUs),fm(e.verifyUs),fi(e.batchSize),fi(e.emittedBytes),bg(e.ok?"yes":"no",e.ok?"g":"r")])));
-      if (!modalOpen && (nextFocus || hadFocus)) ((target && $(target)) || $("t3"))?.focus({preventScroll:true});
+      if (!modalOpen && (nextFocus || hadFocus)) focusDiagnostic((target && $(target)) || $("t3"));
     },
     rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};if(!S.wh&&s.window){S.wh=1;const w=s.window;S.win=w.days===1?"24h":w.days===7?"7d":w.days===30?"30d":"all"}$("wsel").value=S.win||"all";const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal(S.win==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},fetCal=()=>{if(S.off||S.win==="all")return;const k=qs("all");if(S.calKey===k&&S.cal)return;const sq=++S.cseq;fetch("/api/snapshot?"+k,{cache:"no-store"}).then(r=>r.ok?r.json():null).then(c=>{if(c&&sq===S.cseq){S.cal=c;S.calKey=k;if(S.snap)rCal(c,S.cMap)}}).catch(()=>{})},fet=()=>{const sq=++S.seq,q=qs();fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store"}).then(r=>{if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}).then(s=>{if(sq===S.seq){er("");ren(s);fetCal()}}).catch(e=>{if(sq===S.seq){er(e.message||e+"");st("error","Disconnected")}})},con=()=>{if(S.off||typeof EventSource==="undefined")return;if(S.es)S.es.close();const q=qs(),es=new EventSource("/api/events"+(q?"?"+q:""));S.es=es;on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});on(es,"snapshot",e=>{if(S.es!==es)return;try{S.seq++;er("");ren(JSON.parse(e.data))}catch{}});es.onerror=()=>{if(S.es===es&&!S.off)st("error","Reconnecting…")}},go=()=>{if(S.off)return;S.snap=null;$("btn-export-json").disabled=1;for(const[id,k]of FS)$(id).value=S.f[k]||"";$("wsel").value=S.win||"all";syncDd();fet();con()},bind=()=>{
       bindSidebar();

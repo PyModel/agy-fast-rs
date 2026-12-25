@@ -583,7 +583,7 @@ pub fn build_dashboard_snapshot(
         }
     }
     for ev in &merged_telem.events {
-        insert_unique_str(&mut avail_tools, ev.tool.as_str());
+        insert_unique_str(&mut avail_tools, ev.tool_name());
     }
     let available_filters = AvailableFilters {
         models: avail_models.into_iter().map(str::to_owned).collect(),
@@ -774,7 +774,7 @@ pub fn build_dashboard_snapshot(
             b.telemetry_errors = b.telemetry_errors.saturating_add(1);
         }
         b.telemetry_tokens_saved = b.telemetry_tokens_saved.saturating_add(ev.tokens_saved);
-        add_bucket_kv(&mut b.by_tool_saved, &ev.tool, ev.tokens_saved);
+        add_bucket_kv(&mut b.by_tool_saved, ev.tool_name(), ev.tokens_saved);
         b.telemetry_round_trips_saved = b
             .telemetry_round_trips_saved
             .saturating_add(u64::from(ev.round_trips_saved));
