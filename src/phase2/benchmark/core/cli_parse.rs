@@ -2,438 +2,16 @@ use serde_json::{Map, Value};
 
 use crate::runtime::cli_runner::{HookCliArg, TokenExpansion, hook_args_could_skip_execution};
 
+use super::cli_shell::{CliSegmentToken, split_unquoted_shell_segments, tokenize_cli_segment};
 use super::types::{
     AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
     TranscriptToolCall, get_call_args, get_command_string, re_is_match, unwrap_json_string,
 };
 
-struct CliSegmentToken {
-    value: String,
-    starts_quoted: bool,
-    expansion: TokenExpansion,
-    literal_prefix_len: usize,
-}
-
 pub(super) struct AgyFastCliInvocation {
     pub(super) tool: &'static str,
     pub(super) args: Vec<String>,
     pub(super) invoked_as_pack: bool,
-}
-
-fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars.get(i).copied().unwrap_or('\0');
-        if quote == Some('$') {
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if ch == '\'' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if quote == Some('\'') {
-            if ch == '\'' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if quote == Some('"') {
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 2;
-                continue;
-            }
-            if ch == '"' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '$' && chars.get(i + 1).copied() == Some('\'') {
-            quote = Some('$');
-            i += 2;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if matches!(ch, ';' | '\n' | '|' | '&') {
-            if ch == '&'
-                && (chars.get(i + 1).copied() == Some('>')
-                    || (i > 0 && matches!(chars.get(i - 1).copied(), Some('>' | '<'))))
-            {
-                i += 1;
-                continue;
-            }
-            let seg: String = chars.get(start..i).into_iter().flatten().collect();
-            out.push(seg);
-            if (ch == '|' || ch == '&') && chars.get(i + 1).copied() == Some(ch) {
-                i += 1;
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    let tail: String = chars.get(start..).into_iter().flatten().collect();
-    out.push(tail);
-    out
-}
-
-fn redirect_width(chars: &[char]) -> usize {
-    match chars {
-        ['&', '>', '>', ..] | ['<', '<', '-' | '<', ..] => 3,
-        ['>', '>' | '&', ..] | ['<', '<' | '>' | '&', ..] | ['&', '>', ..] => 2,
-        ['>' | '<', ..] => 1,
-        _ => 0,
-    }
-}
-
-fn is_shell_param_start(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@' | '*' | '?' | '$' | '!' | '-' | '#')
-}
-
-fn classify_double_quoted_braced_param(chars: &[char], brace_idx: usize) -> TokenExpansion {
-    let mut j = brace_idx + 1;
-    let mut close_idx = None;
-    while j < chars.len() {
-        let ch = chars.get(j).copied().unwrap_or('\0');
-        if ch == '\\' && j + 1 < chars.len() {
-            j += 2;
-            continue;
-        }
-        if ch == '"' {
-            break;
-        }
-        if ch == '}' {
-            close_idx = Some(j);
-            break;
-        }
-        j += 1;
-    }
-    let Some(end) = close_idx else {
-        return TokenExpansion::MultiWord;
-    };
-    let inner = chars.get(brace_idx + 1..end).unwrap_or(&[]);
-    let splits_words = matches!(inner.first(), Some('@' | '*'))
-        || (inner.first() == Some(&'!') && matches!(inner.last(), Some('@' | '*')))
-        || inner
-            .windows(3)
-            .any(|w| w == ['[', '@', ']'] || w == ['[', '*', ']']);
-    if splits_words {
-        TokenExpansion::MultiWord
-    } else {
-        TokenExpansion::SingleWord
-    }
-}
-
-fn has_unquoted_brace_expansion(chars: &[char], open_idx: usize) -> bool {
-    let len = chars.len();
-    let mut j = open_idx + 1;
-    let mut depth = 1usize;
-    let mut has_sep = false;
-    while j < len {
-        let ch = chars.get(j).copied().unwrap_or('\0');
-        if matches!(ch, ' ' | '\t' | '\r' | '\n') || redirect_width(&chars[j..]) != 0 {
-            return false;
-        }
-        if ch == '\'' {
-            j += 1;
-            while j < len && chars.get(j).copied() != Some('\'') {
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
-        }
-        if ch == '"' {
-            j += 1;
-            while j < len && chars.get(j).copied() != Some('"') {
-                if chars.get(j).copied() == Some('\\') && j + 1 < len {
-                    j += 2;
-                    continue;
-                }
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
-        }
-        if ch == '\\' && j + 1 < len {
-            j += 2;
-            continue;
-        }
-        if ch == '{' {
-            depth += 1;
-        } else if ch == '}' {
-            depth -= 1;
-            if depth == 0 {
-                return has_sep;
-            }
-        } else if ch == ',' {
-            has_sep = true;
-        } else if ch == '.' && chars.get(j + 1).copied() == Some('.') {
-            has_sep = true;
-            j += 2;
-            continue;
-        }
-        j += 1;
-    }
-    false
-}
-
-fn has_unquoted_cmd_percent_var(chars: &[char], pct_idx: usize) -> bool {
-    let mut j = pct_idx + 1;
-    while let Some(&ch) = chars.get(j) {
-        if ch == '%' {
-            return j > pct_idx + 1;
-        }
-        if !ch.is_ascii_alphanumeric() && ch != '_' {
-            return false;
-        }
-        j += 1;
-    }
-    false
-}
-
-fn scan_double_quoted_segment(
-    chars: &[char],
-    i: &mut usize,
-    value: &mut String,
-    record_expansion: &mut impl FnMut(TokenExpansion, usize),
-) {
-    let len = chars.len();
-    *i += 1;
-    while *i < len && chars.get(*i).copied() != Some('"') {
-        let ch = chars.get(*i).copied().unwrap_or('\0');
-        if ch == '\\'
-            && let Some(&nxt) = chars.get(*i + 1)
-        {
-            if nxt == '"' || nxt == '\\' {
-                value.push(nxt);
-                *i += 2;
-                continue;
-            }
-            if nxt == '$' || nxt == '`' {
-                value.push(ch);
-                value.push(nxt);
-                *i += 2;
-                continue;
-            }
-        }
-        if ch == '`' {
-            record_expansion(TokenExpansion::MultiWord, value.len());
-        } else if ch == '$' {
-            match chars.get(*i + 1).copied() {
-                Some('@' | '*' | '(') => {
-                    record_expansion(TokenExpansion::MultiWord, value.len());
-                }
-                Some('{') => {
-                    let kind = classify_double_quoted_braced_param(chars, *i + 1);
-                    record_expansion(kind, value.len());
-                }
-                Some(nxt) if is_shell_param_start(nxt) => {
-                    record_expansion(TokenExpansion::SingleWord, value.len());
-                }
-                _ => {}
-            }
-        }
-        value.push(ch);
-        *i += 1;
-    }
-    if *i < len && chars.get(*i).copied() == Some('"') {
-        *i += 1;
-    }
-}
-
-fn scan_ansi_c_quoted_segment(
-    chars: &[char],
-    i: &mut usize,
-    value: &mut String,
-    record_expansion: &mut impl FnMut(TokenExpansion, usize),
-) {
-    let len = chars.len();
-    record_expansion(TokenExpansion::SingleWord, value.len());
-    value.push('$');
-    *i += 2;
-    let mut closed = false;
-    while *i < len {
-        let ch = chars.get(*i).copied().unwrap_or('\0');
-        if ch == '\\'
-            && let Some(&nxt) = chars.get(*i + 1)
-        {
-            if nxt == '\'' {
-                record_expansion(TokenExpansion::MultiWord, value.len());
-            }
-            value.push(ch);
-            value.push(nxt);
-            *i += 2;
-            continue;
-        }
-        if ch == '\'' {
-            closed = true;
-            *i += 1;
-            break;
-        }
-        value.push(ch);
-        *i += 1;
-    }
-    if !closed {
-        record_expansion(TokenExpansion::MultiWord, value.len());
-    }
-}
-
-fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
-    let chars: Vec<char> = seg.chars().collect();
-    let len = chars.len();
-    let mut tokens = Vec::new();
-    let mut redirect_target = false;
-    let mut i = 0usize;
-    while i < len {
-        while i < len && matches!(chars.get(i).copied(), Some(' ' | '\t' | '\r' | '\n')) {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        // The shell removes redirects even when attached to a word. Classify them
-        // before unquoting so literal operators in queries stay part of the argument.
-        let width = redirect_width(&chars[i..]);
-        if width != 0 {
-            if redirect_target {
-                return Vec::new();
-            }
-            redirect_target = true;
-            i += width;
-            continue;
-        }
-        let start = i;
-        let starts_quoted = matches!(chars.get(i).copied(), Some('\'' | '"'));
-        let mut value = String::new();
-        let mut expansion = TokenExpansion::None;
-        let mut literal_prefix_len = usize::MAX;
-        let mut first_unquoted_escape_pos: Option<usize> = None;
-        let mut has_unquoted_glob = false;
-        let mut record_expansion = |kind: TokenExpansion, pos: usize| {
-            expansion.merge(kind);
-            if pos < literal_prefix_len {
-                literal_prefix_len = pos;
-            }
-        };
-
-        while i < len {
-            let ch = chars.get(i).copied().unwrap_or('\0');
-            if redirect_width(&chars[i..]) != 0 || matches!(ch, ' ' | '\t' | '\r' | '\n') {
-                break;
-            }
-            if ch == '\'' {
-                i += 1;
-                while i < len && chars.get(i).copied() != Some('\'') {
-                    if let Some(&c) = chars.get(i) {
-                        value.push(c);
-                    }
-                    i += 1;
-                }
-                if i < len && chars.get(i).copied() == Some('\'') {
-                    i += 1;
-                }
-                continue;
-            }
-            if ch == '"' {
-                scan_double_quoted_segment(&chars, &mut i, &mut value, &mut record_expansion);
-                continue;
-            }
-            if ch == '\\' {
-                if let Some(&nxt) = chars.get(i + 1) {
-                    if matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\' | '>' | '<' | '&') {
-                        value.push(nxt);
-                        i += 2;
-                        continue;
-                    }
-                    first_unquoted_escape_pos.get_or_insert(value.len());
-                    value.push(ch);
-                    value.push(nxt);
-                    i += 2;
-                    continue;
-                }
-                first_unquoted_escape_pos.get_or_insert(value.len());
-                value.push(ch);
-                i += 1;
-                continue;
-            }
-            if ch == '$' {
-                match chars.get(i + 1).copied() {
-                    Some('\'') => {
-                        scan_ansi_c_quoted_segment(
-                            &chars,
-                            &mut i,
-                            &mut value,
-                            &mut record_expansion,
-                        );
-                        continue;
-                    }
-                    Some('"') => {
-                        record_expansion(TokenExpansion::SingleWord, value.len());
-                    }
-                    Some(nxt) if matches!(nxt, '{' | '(') || is_shell_param_start(nxt) => {
-                        record_expansion(TokenExpansion::MultiWord, value.len());
-                    }
-                    _ => {}
-                }
-            } else if ch == '^' {
-                first_unquoted_escape_pos.get_or_insert(value.len());
-            } else if (ch == '{' && has_unquoted_brace_expansion(&chars, i))
-                || (ch == '%' && has_unquoted_cmd_percent_var(&chars, i))
-            {
-                record_expansion(TokenExpansion::MultiWord, value.len());
-            } else if matches!(ch, '*' | '?' | '[') {
-                has_unquoted_glob = true;
-            }
-            value.push(ch);
-            i += 1;
-        }
-        if let Some(pos) = first_unquoted_escape_pos
-            && value.trim_start_matches(['\\', '^']).starts_with('-')
-        {
-            record_expansion(TokenExpansion::SingleWord, pos);
-        }
-        if has_unquoted_glob
-            && !value.contains(['/', '\\', '.'])
-            && value.starts_with(['-', '*', '?', '['])
-        {
-            record_expansion(TokenExpansion::MultiWord, 0);
-        }
-        let literal_prefix_len = literal_prefix_len.min(value.len());
-
-        if redirect_target {
-            redirect_target = false;
-        } else if !(matches!(chars.get(i), Some('<' | '>'))
-            && chars[start..i].iter().all(char::is_ascii_digit))
-        {
-            tokens.push(CliSegmentToken {
-                value,
-                starts_quoted,
-                expansion,
-                literal_prefix_len,
-            });
-        }
-    }
-    if redirect_target { Vec::new() } else { tokens }
 }
 
 fn base_name_any_sep(p: &str) -> &str {
@@ -634,6 +212,7 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
     let chars: Vec<char> = cmd.chars().collect();
     let mut segments: Vec<String> = Vec::new();
     let mut quote: Option<char> = None;
+    let mut param_brace_depth = 0usize;
     let mut start = 0usize;
     let mut i = 0usize;
     let mut end = chars.len();
@@ -669,6 +248,24 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
             if ch == '`' || (ch == '$' && chars.get(i + 1).copied() == Some('(')) {
                 return None;
             }
+            if ch == '$' && chars.get(i + 1).copied() == Some('{') {
+                param_brace_depth += 1;
+                i += 2;
+                continue;
+            }
+            if param_brace_depth > 0 {
+                if ch == '{' {
+                    param_brace_depth += 1;
+                } else if ch == '}' {
+                    param_brace_depth -= 1;
+                } else if ch == '"' || ch == '\'' {
+                    // Nested quotes inside `"${...}"` (or an unclosed `${` before `"`) diverge
+                    // from flat quote boundary tracking across POSIX shells.
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
             if ch == '"' {
                 quote = None;
             }
@@ -694,10 +291,32 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            param_brace_depth = 0;
             i += 1;
             continue;
         }
+        if ch == '^' {
+            if chars.get(i + 1).copied() == Some('^') {
+                i += 2;
+                continue;
+            }
+            if matches!(
+                chars.get(i + 1).copied(),
+                Some('"' | '\'' | '&' | '|' | ';' | '(' | ')' | '`' | '<' | '>' | '\n' | '\r')
+            ) {
+                // Windows cmd.exe escapes quotes and shell operators with unquoted `^`,
+                // diverging from POSIX quote/segment boundaries.
+                return None;
+            }
+        }
         if ch == '\\' && i + 1 < chars.len() {
+            if matches!(
+                chars.get(i + 1).copied(),
+                Some('&' | '|' | ';' | '(' | ')' | '`' | '\n' | '\r')
+            ) {
+                // Windows cmd.exe treats `\` literally, so `\&\&` separates commands there.
+                return None;
+            }
             i += 2;
             continue;
         }

@@ -514,7 +514,9 @@ pub(crate) fn should_cli_exit_non_zero(
 
 #[cfg(test)]
 mod tests {
-    use super::flags::{ToolFlagArity, tool_flag_arity, valid_flags_hint};
+    use super::flags::{
+        ToolFlagArity, is_tool_inline_long_flag, tool_flag_arity, valid_flags_hint,
+    };
     use super::parse::parse_tool_flags;
     use super::*;
 
@@ -533,6 +535,43 @@ mod tests {
 
     #[test]
     fn tool_flag_arity_covers_every_valid_flag_hint_consistently() {
+        let extra_aliases = |tool: CliCanonicalTool| -> &'static [&'static str] {
+            match tool {
+                CliCanonicalTool::BatchSearch => &[
+                    "--maxChars",
+                    "--fileType",
+                    "--globFilter",
+                    "--outputMode",
+                    "--sortBy",
+                    "--context-lines",
+                    "--contextLines",
+                    "--maxResults",
+                    "--ignoreCase",
+                    "--groupNoisy",
+                ],
+                CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => &["--maxChars"],
+                CliCanonicalTool::RunChecks => &[
+                    "--maxChars",
+                    "--outputMode",
+                    "--timeout-sec",
+                    "--timeoutSec",
+                    "--failFast",
+                ],
+                CliCanonicalTool::ApplyEdits => &[
+                    "--maxChars",
+                    "--replaceAll",
+                    "--startLine",
+                    "--endLine",
+                    "--bestEffort",
+                    "--dryRun",
+                    "--verify-timeout-sec",
+                    "--verifyTimeout",
+                    "--verifyTimeoutSec",
+                    "--maxVerifyChars",
+                ],
+            }
+        };
+
         for tool in [
             CliCanonicalTool::BatchSearch,
             CliCanonicalTool::QuickOutline,
@@ -540,7 +579,10 @@ mod tests {
             CliCanonicalTool::ApplyEdits,
             CliCanonicalTool::RunChecks,
         ] {
-            for flag in valid_flags_hint(tool).split_whitespace() {
+            let flags = valid_flags_hint(tool)
+                .split_whitespace()
+                .chain(extra_aliases(tool).iter().copied());
+            for flag in flags {
                 let arity = tool_flag_arity(tool, flag);
                 assert!(
                     arity.is_some(),
@@ -563,7 +605,8 @@ mod tests {
                         );
                     }
                     Some(ToolFlagArity::Bool)
-                        if !(tool == CliCanonicalTool::ApplyEdits && flag == "--replace-all") =>
+                        if !(tool == CliCanonicalTool::ApplyEdits
+                            && matches!(flag, "--replace-all" | "--replaceAll")) =>
                     {
                         assert!(
                             parsed.as_ref().is_ok_and(|opts| opts.show_help),
@@ -573,6 +616,21 @@ mod tests {
                         );
                     }
                     Some(ToolFlagArity::Bool) | None => {}
+                }
+                if flag.starts_with("--") {
+                    let inline_args = vec![format!("{flag}=true")];
+                    let inline_parsed = parse_tool_flags(tool, &inline_args);
+                    let parser_rejected_unknown = inline_parsed
+                        .as_ref()
+                        .err()
+                        .is_some_and(|err| err.starts_with("Unknown option '"));
+                    assert_eq!(
+                        is_tool_inline_long_flag(tool, flag),
+                        !parser_rejected_unknown,
+                        "is_tool_inline_long_flag mismatch for {} {flag}: {:?}",
+                        tool.as_str(),
+                        inline_parsed.err()
+                    );
                 }
             }
         }

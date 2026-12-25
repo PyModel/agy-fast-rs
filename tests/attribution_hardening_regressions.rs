@@ -341,6 +341,15 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --text \"$@\"",
         "agy-fast-mcp --cli search --text=\"$@\"",
         "agy-fast-mcp --cli search --text \"${ARR[@]}\"",
+        "agy-fast-mcp --cli search --text \"${!ref}\"",
+        "agy-fast-mcp --cli search --text=\"${!ref}\"",
+        "agy-fast-mcp --cli search --text \"${(@)ARR}\"",
+        "agy-fast-mcp --cli search --text \"${(@s: :)VAR}\"",
+        "agy-fast-mcp --cli search --text \"${=VAR}\"",
+        "agy-fast-mcp --cli search --text \"${^=VAR}\"",
+        "agy-fast-mcp --cli search --text \"${VAR:+$@}\"",
+        "agy-fast-mcp --cli search --text \"${VAR:+$*}\"",
+        "agy-fast-mcp --cli search --text \"${VAR:+${ARR[@]}}\"",
         "agy-fast-mcp --cli check \"echo $@\"",
         "agy-fast-mcp --cli search --text -- $'--help'",
         "agy-fast-mcp --cli search --text -- \"$FLAG\"",
@@ -351,6 +360,7 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         r"agy-fast-mcp --cli search -\-help",
         r"agy-fast-mcp --cli search -\h",
         r"agy-fast-mcp --cli search --h\elp",
+        r"agy-fast-mcp --cli outline dir\ --help",
         "agy-fast-mcp --cli search ^--help",
         "agy-fast-mcp --cli search --^help",
         "agy-fast-mcp --cli search {--help,x}",
@@ -359,8 +369,28 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search -*",
         "agy-fast-mcp --cli search -[h]",
         "agy-fast-mcp --cli search *",
+        "agy-fast-mcp --cli search [.-]-help",
+        "agy-fast-mcp --cli search [.-]h",
+        "agy-fast-mcp --cli search [/-]-help",
+        r"agy-fast-mcp --cli search [\-]-help",
+        "agy-fast-mcp --cli search [.-]*",
+        "agy-fast-mcp --cli search [[:punct:]]-help",
+        "agy-fast-mcp --cli search ''[.-]-help",
+        "agy-fast-mcp --cli search []-]-help",
+        "agy-fast-mcp --cli search **/-help",
+        "agy-fast-mcp --cli search **/*",
         "agy-fast-mcp --cli search %FLAG%",
         "agy-fast-mcp --cli search --text %FLAG%",
+        "agy-fast-mcp --cli search \"%FLAG%\"",
+        "agy-fast-mcp --cli search --text \"%QUERY%\"",
+        "agy-fast-mcp --cli search --text \"%FLAG:~0,6%\"",
+        "agy-fast-mcp --cli search --text \"%FLAG:a=b%\"",
+        r#"echo "${x:+"a && agy-fast-mcp --cli search --text x"}" "#,
+        r#"echo "${x:-'a'}" && agy-fast-mcp --cli search --text x"#,
+        r#"echo "${x" && agy-fast-mcp --cli search --text x"#,
+        r#"echo ^" && exit 0 && echo ^" && agy-fast-mcp --cli search --text x"#,
+        r#"echo ^^^" && exit 0 && echo ^^^" && agy-fast-mcp --cli search --text x"#,
+        r"echo foo\&\& exit 0 && agy-fast-mcp --cli search --text x",
         r"echo $'a\' && agy-fast-mcp --cli search --text x'",
         r"echo $'a\' && exit 0 #' && agy-fast-mcp --cli search --text x",
         "env -u $VAR agy-fast-mcp --cli search --text x",
@@ -469,6 +499,16 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     run_hook("agy-fast-mcp --cli search --text '$--help'")?;
     run_hook("agy-fast-mcp --cli search --text \"$QUERY\"")?;
     run_hook("agy-fast-mcp --cli search --text=\"$QUERY\"")?;
+    run_hook("agy-fast-mcp --cli search --text \"${QUERY}\"")?;
+    run_hook("agy-fast-mcp --cli search --text \"${USER:-a@b.com}\"")?;
+    run_hook("agy-fast-mcp --cli search --text \"${PATH_VAR:-$DEFAULT}\"")?;
+    run_hook("echo \"${x:-a}\" && agy-fast-mcp --cli search --text x")?;
+    run_hook("agy-fast-mcp --cli search --git \"log --format=%s\"")?;
+    run_hook("agy-fast-mcp --cli search --git \"log --format=%H %s\"")?;
+    run_hook("agy-fast-mcp --cli search --git \"log --format=%h:%s\"")?;
+    run_hook("agy-fast-mcp --cli search --text \"100% done\"")?;
+    run_hook("agy-fast-mcp --cli search --text 'LIKE %foo%'")?;
+    run_hook("agy-fast-mcp --cli search --regex ^foo")?;
     run_hook("agy-fast-mcp --cli search --max-results \"$N\" --text \"$Q\"")?;
     run_hook("agy-fast-mcp --cli search --regex \"foo$\"")?;
     run_hook(r#"agy-fast-mcp --cli search --text "\$foo""#)?;
@@ -476,7 +516,9 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     run_hook(r"agy-fast-mcp --cli outline src\lib.rs")?;
     run_hook(r"agy-fast-mcp --cli search --path=src\lib.rs --text foo")?;
     run_hook("agy-fast-mcp --cli search --glob *.rs --path src")?;
+    run_hook("agy-fast-mcp --cli search --glob **/*.rs")?;
     run_hook("agy-fast-mcp --cli outline src/*.rs")?;
+    run_hook("agy-fast-mcp --cli outline src/*")?;
     run_hook("agy-fast-mcp --cli check \"echo $HOME\"")?;
     run_hook(r"echo $'a\\' && agy-fast-mcp --cli search --text x")?;
     run_hook(
@@ -485,7 +527,7 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     run_hook("agy-fast-mcp --cli pack needle")?;
     let read_after = read_events(&paths);
     assert_eq!(read_after.events.len(), 0);
-    assert_eq!(read_after.hook_attributions.len(), 29);
+    assert_eq!(read_after.hook_attributions.len(), 41);
     assert_eq!(
         read_after
             .hook_attributions
@@ -500,6 +542,74 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
             .telemetry_dir
             .join(HOOK_ATTRIBUTION_SEGMENT_NAME)
             .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn routing_hook_keeps_counting_rg_error_field_searches_for_reminders() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let paths = make_paths(dir.path());
+    let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
+    let conv = "conv-rg-error-field-reminder";
+
+    let run_payload =
+        |payload: serde_json::Value| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let mut child = Command::new(bin)
+                .arg("routing-hook")
+                .current_dir(ws.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("GEMINI_HOME", home.path().join(".gemini"))
+                .env("AGY_FAST_CACHE_DIR", &paths.cache_dir)
+                .env("AGY_FAST_AUTO_UPDATE", "off")
+                .env("AGY_FAST_ROUTING_REMINDERS", "on")
+                .env("AGY_FAST_TELEMETRY", "1")
+                .env("AGY_FAST_TELEMETRY_DIR", &paths.telemetry_dir)
+                .env("AGY_FAST_TEST_MODE", "0")
+                .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(payload.to_string().as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            assert!(out.status.success());
+            Ok(serde_json::from_slice(&out.stdout)?)
+        };
+
+    for _ in 0..3 {
+        let resp = run_payload(json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "cwd": ws.path(),
+            "error": "exit status 1",
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "rg needle src" }
+            }
+        }))?;
+        assert_eq!(resp, json!({}));
+    }
+
+    assert_eq!(read_events(&paths).hook_attributions.len(), 0);
+
+    let pre = run_payload(json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": conv,
+        "cwd": ws.path(),
+        "invocationNum": 1
+    }))?;
+    let msg = pre
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .and_then(serde_json::Value::as_str);
+    assert!(
+        msg.is_some_and(|text| text.contains("batch_search") && text.contains("3 shell searches")),
+        "expected routing reminder after 3 rg exit-1 searches, got {pre}"
     );
     Ok(())
 }

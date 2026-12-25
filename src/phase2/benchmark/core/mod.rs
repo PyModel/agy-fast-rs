@@ -10,6 +10,7 @@ mod analyze_helpers;
 mod cache_misses;
 mod cli_ops;
 mod cli_parse;
+mod cli_shell;
 mod discover;
 mod ledger;
 mod markdown;
