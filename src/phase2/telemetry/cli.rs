@@ -176,6 +176,34 @@ pub fn format_summary_markdown(
     out
 }
 
+fn md_code_span(raw: &str) -> String {
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    if cleaned.is_empty() {
+        return "`(empty)`".to_owned();
+    }
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = cleaned.starts_with('`')
+        || cleaned.ends_with('`')
+        || (cleaned.starts_with(' ')
+            && cleaned.ends_with(' ')
+            && cleaned.bytes().any(|b| b != b' '));
+    if needs_pad {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
 fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttributionSummary) {
     if attr.attributed_calls == 0 && attr.hook_attributed_calls == 0 {
         return;
@@ -196,7 +224,7 @@ fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttribut
             .by_model
             .iter()
             .take(8)
-            .map(|m| format!("`{}` ({})", m.model, m.calls))
+            .map(|m| format!("{} ({})", md_code_span(&m.model), m.calls))
             .collect();
         let _ = writeln!(out, "- **By Model:** {}", items.join(", "));
     }
@@ -204,7 +232,7 @@ fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttribut
         let items: Vec<String> = attr
             .by_effort
             .iter()
-            .map(|e| format!("`{}` ({})", e.effort, e.calls))
+            .map(|e| format!("{} ({})", md_code_span(&e.effort), e.calls))
             .collect();
         let _ = writeln!(out, "- **By Effort:** {}", items.join(", "));
     }
@@ -213,7 +241,14 @@ fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttribut
             .by_hook_tool
             .iter()
             .take(8)
-            .map(|h| format!("`{}` / `{}` ({})", h.tool, h.model, h.calls))
+            .map(|h| {
+                format!(
+                    "{} / {} ({})",
+                    md_code_span(&h.tool),
+                    md_code_span(&h.model),
+                    h.calls
+                )
+            })
             .collect();
         let suffix = if items.is_empty() {
             String::new()

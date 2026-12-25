@@ -564,3 +564,52 @@ fn monotonic_since_narrowing_reuses_empty_and_non_straddling_sessions() -> std::
     assert_eq!(r_bounded.progress.files_cached, 0);
     Ok(())
 }
+
+#[test]
+fn clock_dependent_relative_timestamps_are_excluded_from_monotonic_reuse() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rel_dir = dir.path().join("sess-relative");
+    fs::create_dir_all(&rel_dir)?;
+    write_at_fixed_mtime(
+        &rel_dir.join("transcript.jsonl"),
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"1d\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n",
+    )?;
+
+    let roots = vec![dir.path().to_path_buf()];
+    let settled_clock = u128::from(MTIME_SECS) * 1_000_000_000 + RACY_WINDOW.as_nanos() + 1_000;
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(i64::MAX);
+    let mut cache = TranscriptCorpusCache::new();
+
+    // Two-day window includes "1d" relative step.
+    let w0 = DashboardTimeWindow {
+        since_ms: Some(now_ms.saturating_sub(2 * 86_400_000)),
+        until_ms: None,
+        days: Some(2),
+    };
+    let r0 = cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
+    assert_eq!(r0.progress.files_parsed, 1);
+    assert_eq!(r0.sessions.len(), 1);
+
+    // Even with identical bounds, clock-dependent entries must reparse instead of serving stale ts_ms.
+    let r_same = cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
+    assert_eq!(r_same.progress.files_cached, 0);
+    assert_eq!(r_same.progress.files_parsed, 1);
+
+    // Advancing cutoff by 1 minute MUST NOT reuse the clock-dependent "1d" entry.
+    let w1 = DashboardTimeWindow {
+        since_ms: Some(now_ms.saturating_sub(2 * 86_400_000) + 60_000),
+        until_ms: None,
+        days: Some(2),
+    };
+    let r1 = cache.refresh_corpus_with_clock(&roots, w1, None, &|| settled_clock);
+    assert_eq!(r1.progress.files_cached, 0);
+    assert_eq!(r1.progress.files_parsed, 1);
+    assert_eq!(r1.sessions.len(), 1);
+    Ok(())
+}

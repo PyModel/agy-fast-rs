@@ -168,6 +168,22 @@ fn d3_hook_attributions_sanitize_models_canonicalize_case_and_allowlist_tools() 
     assert!(!json.contains(&synthetic_key));
     assert!(!json.contains(&synthetic_bearer));
 
+    // CLI tool alias filter ("search") must match canonicalized "batch_search" consistently.
+    let alias_filtered = aggregate_events(
+        &read,
+        &TelemetryFilter {
+            tool: Some("search".to_owned()),
+            ..TelemetryFilter::default()
+        },
+    );
+    assert_eq!(alias_filtered.attribution.attributed_calls, 2);
+    assert_eq!(alias_filtered.attribution.hook_attributed_calls, 2);
+    assert_eq!(alias_filtered.attribution.by_hook_tool.len(), 1);
+    assert_eq!(
+        alias_filtered.attribution.by_hook_tool[0].tool,
+        "batch_search"
+    );
+
     // Verify full 30-check dashboard conservation holds on the sanitized read.
     let telem = dir.path().join("telemetry");
     let store = SourceEvents {
@@ -253,7 +269,7 @@ fn d4_telemetry_summary_markdown_renders_attribution_only_when_present() -> Test
         ws,
         "quick_outline",
         &EventAttribution {
-            model: Some("gemini-4-hydrogen-high".to_owned()),
+            model: Some("gemini-4`backtick".to_owned()),
             ..EventAttribution::default()
         },
     );
@@ -274,6 +290,9 @@ fn d4_telemetry_summary_markdown_renders_attribution_only_when_present() -> Test
     assert!(rich_md.contains("1 attributed / 0 unattributed (1 traced, 1 session-correlated)"));
     assert!(rich_md.contains("`gemini-4-neon-xhigh` (1)"));
     assert!(rich_md.contains("`xhigh` (1)"));
-    assert!(rich_md.contains("`quick_outline` / `gemini-4-hydrogen-high` (1)"));
+    assert!(
+        rich_md.contains("`quick_outline` / ``gemini-4`backtick`` (1)"),
+        "backtick-bearing model label must use escaped CommonMark code span:\n{rich_md}"
+    );
     Ok(())
 }

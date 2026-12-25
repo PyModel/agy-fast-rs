@@ -632,6 +632,23 @@ pub fn parse_time_ms(iso: Option<&str>) -> Option<i64> {
     )
 }
 
+/// Like [`parse_time_ms`], but returns `None` for clock-dependent relative values
+/// (such as `"now"`, `"today"`, `"yesterday"`, or `"1d"`) whose resolved epoch changes over time.
+#[must_use]
+pub(crate) fn parse_absolute_time_ms(iso: Option<&str>) -> Option<i64> {
+    let raw = iso?.trim();
+    if raw.is_empty() || crate::phase2::benchmark::is_clock_dependent_time_expr(raw) {
+        return None;
+    }
+    if let Ok(ts) = raw.parse::<Timestamp>() {
+        return Some(ts.as_millisecond());
+    }
+    crate::phase2::benchmark::parse_time_filter(
+        raw,
+        crate::phase2::benchmark::ParseTimeFilterOptions::default(),
+    )
+}
+
 pub(super) fn unescape_truncated_json_inner(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());

@@ -9,6 +9,7 @@ Branch: `fix/dashboard-cache-memory-and-attribution` (base: `origin/main` `2a135
 - [x] `D3` `aggregate_events` sanitizes `hook_attributions` models with `sanitize_model_name`, canonicalizes `observed_tool` against canonical `agy-fast` tool aliases (`unknown` fallback), and keys `attr_by_model` and `hook_tool_map` by `canonical_model_label`.
 - [x] `D4` `format_summary_markdown` renders a concise `## Attribution` section when direct or hook attribution counts are non-zero while leaving zero-attribution output unchanged.
 - [x] `V4` Regression tests cover `D1`–`D4`, every maintained `.rs` file stays `<= 1,000` lines, `./scripts/check.sh` and release build pass, and live corpus benchmark verifies cache hit rate and memory reduction.
+- [x] `R-CR1` Address CodeRabbit PR #93 findings: notify SSE waiters on changed shared-slot refreshes (`server.rs`), exclude clock-dependent relative timestamps from monotonic reuse (`transcript.rs` / `corpus_cache.rs`), escape CommonMark code spans in attribution Markdown (`telemetry/cli.rs`), and resolve CLI tool aliases in `TelemetryFilter::matches_tool` (`telemetry/mod.rs`).
 
 ---
 

@@ -7,6 +7,8 @@ use std::time::UNIX_EPOCH;
 use memchr::memmem;
 use serde::Deserialize;
 
+use crate::phase2::benchmark::is_clock_dependent_time_expr;
+
 use super::analyze::analyze_single_session;
 use super::cli_parse::extract_agy_fast_tool_name;
 use super::discover::collect_transcript_files;
@@ -18,7 +20,7 @@ use super::session_identity::{IdentityScan, TimeWindow};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
-    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
+    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_absolute_time_ms,
 };
 
 const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
@@ -174,6 +176,8 @@ struct WindowedTranscript {
     session: LoadedSession,
     /// At least one line was a valid step, inside the window or not.
     has_valid_step: bool,
+    /// At least one step carried a clock-dependent relative timestamp (e.g. `"1d"`, `"today"`).
+    has_clock_dependent_ts: bool,
     malformed: u64,
 }
 
@@ -222,6 +226,7 @@ fn load_windowed_transcript(
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
+    let mut has_clock_dependent_ts = false;
     let mut last_planner_had_agy_fast = false;
     let mut last_planner_had_spawn = false;
     let mut last_planner_had_calls = false;
@@ -236,6 +241,13 @@ fn load_windowed_transcript(
             && !IdentityScan::is_relevant(header.step_type.as_deref())
             && !window.contains(header.created_at.as_deref())
         {
+            if header
+                .created_at
+                .as_deref()
+                .is_some_and(is_clock_dependent_time_expr)
+            {
+                has_clock_dependent_ts = true;
+            }
             return true;
         }
         if has_valid_step
@@ -246,6 +258,13 @@ fn load_windowed_transcript(
             && slim.step_type.as_deref() == Some("GENERIC")
         {
             let step = slim.into_transcript_step();
+            if step
+                .created_at
+                .as_deref()
+                .is_some_and(is_clock_dependent_time_expr)
+            {
+                has_clock_dependent_ts = true;
+            }
             if window.contains(step.created_at.as_deref()) {
                 steps.push(step);
             }
@@ -254,6 +273,13 @@ fn load_windowed_transcript(
         match parse_transcript_jsonl_line(line) {
             ParsedJsonlLine::Step(step) => {
                 has_valid_step = true;
+                if step
+                    .created_at
+                    .as_deref()
+                    .is_some_and(is_clock_dependent_time_expr)
+                {
+                    has_clock_dependent_ts = true;
+                }
                 scan.observe(&step);
                 let in_window = window.contains(step.created_at.as_deref());
                 if in_window {
@@ -296,6 +322,7 @@ fn load_windowed_transcript(
             identity: scan.finish(),
         },
         has_valid_step,
+        has_clock_dependent_ts,
         malformed,
     })
 }
@@ -325,7 +352,10 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
             let value = tail.get(at + CREATED_AT_KEY.len()..).unwrap_or_default();
             let end = memchr::memchr(b'"', value).unwrap_or(0);
             let stamp = std::str::from_utf8(value.get(..end).unwrap_or_default()).ok();
-            newest = newest.max(parse_time_ms(stamp));
+            if stamp.is_some_and(is_clock_dependent_time_expr) {
+                return Ok(false);
+            }
+            newest = newest.max(parse_absolute_time_ms(stamp));
         }
         Ok(newest.is_some_and(|ms| ms < since_ms))
     };
@@ -417,8 +447,13 @@ fn sort_files_by_recent_mtime(
 }
 
 enum LoadedOutcome {
-    Session(LoadedSession),
-    Empty,
+    Session {
+        session: LoadedSession,
+        has_clock_dependent_ts: bool,
+    },
+    Empty {
+        has_clock_dependent_ts: bool,
+    },
     Skipped(SkippedTranscriptFile),
 }
 
@@ -428,7 +463,9 @@ fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome 
         .since_ms
         .is_some_and(|since| !may_reach_window(path, since))
     {
-        return LoadedOutcome::Empty;
+        return LoadedOutcome::Empty {
+            has_clock_dependent_ts: false,
+        };
     }
     let loaded = match load_windowed_transcript(path, window) {
         Ok(res) => res,
@@ -449,9 +486,14 @@ fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome 
         .iter()
         .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
     {
-        return LoadedOutcome::Empty;
+        return LoadedOutcome::Empty {
+            has_clock_dependent_ts: loaded.has_clock_dependent_ts,
+        };
     }
-    LoadedOutcome::Session(loaded.session)
+    LoadedOutcome::Session {
+        session: loaded.session,
+        has_clock_dependent_ts: loaded.has_clock_dependent_ts,
+    }
 }
 
 pub fn load_sessions_from_files(
@@ -472,9 +514,9 @@ pub fn load_sessions_from_files(
                 break;
             }
             match load_single_transcript_file(file, window) {
-                LoadedOutcome::Session(s) => sessions.push(s),
+                LoadedOutcome::Session { session, .. } => sessions.push(session),
                 LoadedOutcome::Skipped(sk) => options.skipped_files.push(sk),
-                LoadedOutcome::Empty => {}
+                LoadedOutcome::Empty { .. } => {}
             }
         }
         return Ok(sessions);
@@ -531,9 +573,9 @@ pub fn load_sessions_from_files(
             }
             let outcome = slot.into_inner().ok().flatten();
             match outcome {
-                Some(LoadedOutcome::Session(s)) => sessions.push(s),
+                Some(LoadedOutcome::Session { session, .. }) => sessions.push(session),
                 Some(LoadedOutcome::Skipped(sk)) => options.skipped_files.push(sk),
-                Some(LoadedOutcome::Empty) | None => {}
+                Some(LoadedOutcome::Empty { .. }) | None => {}
             }
         }
         offset = end;
@@ -560,26 +602,32 @@ pub fn load_single_analyzed_file(
     load_single_analyzed_file_with_min_step_ts(file, since_ms, until_ms).0
 }
 
-/// Like [`load_single_analyzed_file`], also returning the minimum parsed `created_at` timestamp
-/// across every kept step when a bounded window was applied (and `None` if unbounded or if any
-/// kept step lacked a valid timestamp). Used by the corpus cache to prove monotonic `since_ms`
-/// narrowing yields identical steps without re-reading disk.
+/// Like [`load_single_analyzed_file`], also returning monotonic reuse evidence:
+/// `(outcome, min_step_ts_ms, has_clock_dependent_ts)`.
+///
+/// `min_step_ts_ms` is the minimum fixed (non-clock-dependent) `created_at` timestamp across every
+/// kept step when a bounded window was applied and no step used a relative timestamp expression;
+/// otherwise `None`. Used by the corpus cache to prove monotonic `since_ms` narrowing yields
+/// identical steps and timestamps without re-reading disk.
 #[must_use]
 pub(crate) fn load_single_analyzed_file_with_min_step_ts(
     file: &str,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-) -> (AnalyzedFileOutcome, Option<i64>) {
+) -> (AnalyzedFileOutcome, Option<i64>, bool) {
     let window = TimeWindow { since_ms, until_ms };
     match load_single_transcript_file(file, window) {
-        LoadedOutcome::Session(session) => {
-            let min_step_ts_ms = if window.is_unbounded() {
+        LoadedOutcome::Session {
+            session,
+            has_clock_dependent_ts,
+        } => {
+            let min_step_ts_ms = if window.is_unbounded() || has_clock_dependent_ts {
                 None
             } else {
                 let mut min_ts: Option<i64> = None;
                 let mut all_dated = true;
                 for step in &session.steps {
-                    if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
+                    if let Some(ms) = parse_absolute_time_ms(step.created_at.as_deref()) {
                         min_ts = Some(min_ts.map_or(ms, |cur| cur.min(ms)));
                     } else {
                         all_dated = false;
@@ -598,10 +646,13 @@ pub(crate) fn load_single_analyzed_file_with_min_step_ts(
                     &session_id,
                 ))),
                 min_step_ts_ms,
+                has_clock_dependent_ts,
             )
         }
-        LoadedOutcome::Empty => (AnalyzedFileOutcome::Empty, None),
-        LoadedOutcome::Skipped(sk) => (AnalyzedFileOutcome::Skipped(sk), None),
+        LoadedOutcome::Empty {
+            has_clock_dependent_ts,
+        } => (AnalyzedFileOutcome::Empty, None, has_clock_dependent_ts),
+        LoadedOutcome::Skipped(sk) => (AnalyzedFileOutcome::Skipped(sk), None, false),
     }
 }
 

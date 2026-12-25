@@ -31,6 +31,7 @@ pub(crate) use self::core::{
     collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
     load_single_analyzed_file_with_min_step_ts,
 };
+pub(crate) use self::time_filter::is_clock_dependent_time_expr;
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,
     ParseTimeFilterOptions, SurfaceBrainDirsResult, SurfacesZeroSessionHintOptions,

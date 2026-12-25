@@ -274,10 +274,13 @@ impl SharedDashboardState {
         };
         // Avoid invalidating other cached windows or broadcasting SSE updates on a pure cold load
         // of a secondary window or a no-op rolling minute rollover that changed zero sessions.
+        // Release `corpus_caches` before notifying SSE waiters so waiters never contend on scans.
         let should_bump_version =
             evicted || (is_init_key && !was_ready) || (existing_pos.is_some() && changed);
+        drop(caches);
         if should_bump_version {
             self.transcript_version.fetch_add(1, Ordering::AcqRel);
+            self.bump_notify();
         }
         Some(pinned)
     }

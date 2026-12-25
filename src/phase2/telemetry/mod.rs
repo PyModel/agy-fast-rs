@@ -51,10 +51,14 @@ impl TelemetryFilter {
         {
             return false;
         }
-        if let Some(tool) = self.tool.as_deref()
-            && !observed_tool.eq_ignore_ascii_case(tool)
-        {
-            return false;
+        if let Some(tool) = self.tool.as_deref() {
+            let expected: &str = match crate::runtime::resolve_cli_tool_alias(Some(tool)) {
+                Some(canonical) => canonical.as_str(),
+                None => tool,
+            };
+            if !observed_tool.eq_ignore_ascii_case(expected) {
+                return false;
+            }
         }
         if let Some(surface) = self.surface
             && ev.surface != surface

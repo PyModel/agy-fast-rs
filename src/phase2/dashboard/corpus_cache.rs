@@ -63,24 +63,29 @@ struct CachedTranscriptEntry {
     file_id: (u64, u64),
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-    /// Minimum parsed `created_at` ms across every step kept in `outcome` when parsed under a
-    /// bounded window. `None` for unbounded scans, `Empty`, or if any kept step lacked a timestamp.
+    /// Minimum fixed (non-clock-dependent) `created_at` ms across every step kept in `outcome`
+    /// when parsed under a bounded window. `None` for unbounded scans, `Empty`, relative
+    /// timestamps, or if any kept step lacked a valid fixed timestamp.
     min_step_ts_ms: Option<i64>,
+    /// True when any step in the transcript carried a clock-dependent relative timestamp
+    /// (e.g. `"1d"`, `"today"`), which disqualifies monotonic reuse when `since_ms` advances.
+    clock_dependent: bool,
     /// True only when the file was read at least `RACY_WINDOW` after its mtime.
     settled: bool,
     outcome: CachedOutcome,
 }
 
 fn can_reuse_entry_for_window(hit: &CachedTranscriptEntry, window: DashboardTimeWindow) -> bool {
-    if !hit.settled || hit.until_ms != window.until_ms {
+    if !hit.settled || hit.clock_dependent || hit.until_ms != window.until_ms {
         return false;
     }
     if hit.since_ms == window.since_ms {
         return true;
     }
     // Monotonic narrowing: when a bounded window's `since_ms` advances (e.g., rolling `?days=N`
-    // minute rollover) with identical `until_ms`, any `Empty` file stays `Empty` and any `Session`
-    // whose earliest kept step is already `>= new_since` yields bit-for-bit identical analysis.
+    // minute rollover) with identical `until_ms`, any non-clock-dependent `Empty` file stays
+    // `Empty` and any `Session` whose earliest fixed step timestamp is already `>= new_since`
+    // yields bit-for-bit identical analysis.
     if let (Some(old_since), Some(new_since)) = (hit.since_ms, window.since_ms)
         && new_since >= old_since
     {
@@ -581,7 +586,7 @@ impl TranscriptCorpusCache {
                                 break;
                             };
                             let read_ns = now_ns();
-                            let (analyzed, min_step_ts_ms) =
+                            let (analyzed, min_step_ts_ms, clock_dependent) =
                                 load_single_analyzed_file_with_min_step_ts(
                                     &cand.file_str,
                                     window.since_ms,
@@ -611,6 +616,7 @@ impl TranscriptCorpusCache {
                                             since_ms: window.since_ms,
                                             until_ms: window.until_ms,
                                             min_step_ts_ms,
+                                            clock_dependent,
                                             outcome,
                                         },
                                     )

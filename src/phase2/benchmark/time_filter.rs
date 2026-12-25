@@ -132,6 +132,23 @@ pub const fn is_valid_calendar_date(year: i32, month: u32, day: u32) -> bool {
     day >= 1 && day <= days_in_month(year, month)
 }
 
+/// Returns `true` when `raw` is a clock-dependent expression (`"now"`, `"today"`, `"yesterday"`,
+/// or relative `<N>[mhdw]`) whose parsed epoch timestamp shifts as wall-clock time advances.
+#[must_use]
+pub(crate) fn is_clock_dependent_time_expr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TIME_FILTER_LENGTH {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "now" | "today" | "yesterday") {
+        return true;
+    }
+    RELATIVE_TIME_RE
+        .as_ref()
+        .is_some_and(|re| re.is_match(trimmed))
+}
+
 pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64> {
     if has_unsafe_control_chars(raw) {
         return None;

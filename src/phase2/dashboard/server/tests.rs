@@ -140,9 +140,10 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
     );
 
     let trv_before = server.state.transcript_version.load(Ordering::Acquire);
+    let notify_before = server.state.current_notify_seq();
     // Minute rollover (+60s): no session straddles [t0, t0+60s].
     // Must reuse the 7d slot, hit cache for all 3 files, NOT evict sibling windows,
-    // NOT bump transcript_version, and emit the fresh window.sinceMs in JSON.
+    // NOT bump transcript_version or notify SSE waiters, and emit fresh window.sinceMs.
     let f7_min1 = mk_days(t0 + 60_000, 7);
     let json_min1 = server.state.build_snapshot_json(&f7_min1, false)?;
     let snap_min1: DashboardSnapshot = serde_json::from_str(&json_min1)?;
@@ -153,6 +154,11 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
         server.state.transcript_version.load(Ordering::Acquire),
         trv_before,
         "no-op rolling minute rollover must not bump transcript_version or evict sibling slots"
+    );
+    assert_eq!(
+        server.state.current_notify_seq(),
+        notify_before,
+        "no-op rolling minute rollover must keep SSE subscribers silent"
     );
     assert_eq!(
         server.state.corpus_caches.lock().map_or(0, |g| g.len()),
@@ -169,7 +175,7 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
 
     // Minute rollover (+120s): passes sess-straddle's first turn (12:01:30Z).
     // Must reuse cache for sess-old and sess-recent, re-parse ONLY sess-straddle,
-    // update token totals accurately, and keep all 4 distinct windows cached.
+    // update token totals accurately, wake SSE subscribers, and keep all 4 windows cached.
     let f7_min2 = mk_days(t0 + 120_000, 7);
     let json_min2 = server.state.build_snapshot_json(&f7_min2, false)?;
     let snap_min2: DashboardSnapshot = serde_json::from_str(&json_min2)?;
@@ -181,6 +187,10 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
     assert_eq!(
         server.state.transcript_version.load(Ordering::Acquire),
         trv_before + 1
+    );
+    assert!(
+        server.state.current_notify_seq() > notify_before,
+        "changed shared-slot refresh must notify SSE subscribers"
     );
     assert_eq!(
         server.state.corpus_caches.lock().map_or(0, |g| g.len()),
