@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::cli_parse::IdentityScan;
+use super::session_identity::IdentityScan;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,10 +90,13 @@ impl LoadedSession {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub kind: SessionKind,
     pub has_startup_snapshot: bool,
+    /// Canonical model from the transcript's very first `PLANNER_RESPONSE` (before time-window
+    /// filtering), or `None` when unknown or unestablished.
+    pub startup_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

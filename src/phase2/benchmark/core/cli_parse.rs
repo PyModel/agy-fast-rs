@@ -1,17 +1,17 @@
 use serde_json::{Map, Value};
 
+use crate::runtime::cli_runner::{HookCliArg, TokenExpansion, hook_args_could_skip_execution};
+
 use super::types::{
     AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
-    LoadedSession, SUBAGENT_MESSAGE_SENDER_RE, SessionIdentity, SessionKind, TranscriptStep,
-    TranscriptToolCall, get_call_args, get_command_string, parse_time_ms, re_is_match,
-    unwrap_json_string,
+    TranscriptToolCall, get_call_args, get_command_string, re_is_match, unwrap_json_string,
 };
-
-const STARTUP_SNAPSHOT_MARKER: &str = "[agy-fast startup snapshot]";
 
 struct CliSegmentToken {
     value: String,
     starts_quoted: bool,
+    expansion: TokenExpansion,
+    literal_prefix_len: usize,
 }
 
 pub(super) struct AgyFastCliInvocation {
@@ -28,6 +28,17 @@ fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars.get(i).copied().unwrap_or('\0');
+        if quote == Some('$') {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
         if quote == Some('\'') {
             if ch == '\'' {
                 quote = None;
@@ -44,6 +55,11 @@ fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
                 quote = None;
             }
             i += 1;
+            continue;
+        }
+        if ch == '$' && chars.get(i + 1).copied() == Some('\'') {
+            quote = Some('$');
+            i += 2;
             continue;
         }
         if ch == '\'' || ch == '"' {
@@ -86,6 +102,202 @@ fn redirect_width(chars: &[char]) -> usize {
     }
 }
 
+fn is_shell_param_start(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@' | '*' | '?' | '$' | '!' | '-' | '#')
+}
+
+fn classify_double_quoted_braced_param(chars: &[char], brace_idx: usize) -> TokenExpansion {
+    let mut j = brace_idx + 1;
+    let mut close_idx = None;
+    while j < chars.len() {
+        let ch = chars.get(j).copied().unwrap_or('\0');
+        if ch == '\\' && j + 1 < chars.len() {
+            j += 2;
+            continue;
+        }
+        if ch == '"' {
+            break;
+        }
+        if ch == '}' {
+            close_idx = Some(j);
+            break;
+        }
+        j += 1;
+    }
+    let Some(end) = close_idx else {
+        return TokenExpansion::MultiWord;
+    };
+    let inner = chars.get(brace_idx + 1..end).unwrap_or(&[]);
+    let splits_words = matches!(inner.first(), Some('@' | '*'))
+        || (inner.first() == Some(&'!') && matches!(inner.last(), Some('@' | '*')))
+        || inner
+            .windows(3)
+            .any(|w| w == ['[', '@', ']'] || w == ['[', '*', ']']);
+    if splits_words {
+        TokenExpansion::MultiWord
+    } else {
+        TokenExpansion::SingleWord
+    }
+}
+
+fn has_unquoted_brace_expansion(chars: &[char], open_idx: usize) -> bool {
+    let len = chars.len();
+    let mut j = open_idx + 1;
+    let mut depth = 1usize;
+    let mut has_sep = false;
+    while j < len {
+        let ch = chars.get(j).copied().unwrap_or('\0');
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') || redirect_width(&chars[j..]) != 0 {
+            return false;
+        }
+        if ch == '\'' {
+            j += 1;
+            while j < len && chars.get(j).copied() != Some('\'') {
+                j += 1;
+            }
+            if j < len {
+                j += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            j += 1;
+            while j < len && chars.get(j).copied() != Some('"') {
+                if chars.get(j).copied() == Some('\\') && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+            }
+            if j < len {
+                j += 1;
+            }
+            continue;
+        }
+        if ch == '\\' && j + 1 < len {
+            j += 2;
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return has_sep;
+            }
+        } else if ch == ',' {
+            has_sep = true;
+        } else if ch == '.' && chars.get(j + 1).copied() == Some('.') {
+            has_sep = true;
+            j += 2;
+            continue;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn has_unquoted_cmd_percent_var(chars: &[char], pct_idx: usize) -> bool {
+    let mut j = pct_idx + 1;
+    while let Some(&ch) = chars.get(j) {
+        if ch == '%' {
+            return j > pct_idx + 1;
+        }
+        if !ch.is_ascii_alphanumeric() && ch != '_' {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn scan_double_quoted_segment(
+    chars: &[char],
+    i: &mut usize,
+    value: &mut String,
+    record_expansion: &mut impl FnMut(TokenExpansion, usize),
+) {
+    let len = chars.len();
+    *i += 1;
+    while *i < len && chars.get(*i).copied() != Some('"') {
+        let ch = chars.get(*i).copied().unwrap_or('\0');
+        if ch == '\\'
+            && let Some(&nxt) = chars.get(*i + 1)
+        {
+            if nxt == '"' || nxt == '\\' {
+                value.push(nxt);
+                *i += 2;
+                continue;
+            }
+            if nxt == '$' || nxt == '`' {
+                value.push(ch);
+                value.push(nxt);
+                *i += 2;
+                continue;
+            }
+        }
+        if ch == '`' {
+            record_expansion(TokenExpansion::MultiWord, value.len());
+        } else if ch == '$' {
+            match chars.get(*i + 1).copied() {
+                Some('@' | '*' | '(') => {
+                    record_expansion(TokenExpansion::MultiWord, value.len());
+                }
+                Some('{') => {
+                    let kind = classify_double_quoted_braced_param(chars, *i + 1);
+                    record_expansion(kind, value.len());
+                }
+                Some(nxt) if is_shell_param_start(nxt) => {
+                    record_expansion(TokenExpansion::SingleWord, value.len());
+                }
+                _ => {}
+            }
+        }
+        value.push(ch);
+        *i += 1;
+    }
+    if *i < len && chars.get(*i).copied() == Some('"') {
+        *i += 1;
+    }
+}
+
+fn scan_ansi_c_quoted_segment(
+    chars: &[char],
+    i: &mut usize,
+    value: &mut String,
+    record_expansion: &mut impl FnMut(TokenExpansion, usize),
+) {
+    let len = chars.len();
+    record_expansion(TokenExpansion::SingleWord, value.len());
+    value.push('$');
+    *i += 2;
+    let mut closed = false;
+    while *i < len {
+        let ch = chars.get(*i).copied().unwrap_or('\0');
+        if ch == '\\'
+            && let Some(&nxt) = chars.get(*i + 1)
+        {
+            if nxt == '\'' {
+                record_expansion(TokenExpansion::MultiWord, value.len());
+            }
+            value.push(ch);
+            value.push(nxt);
+            *i += 2;
+            continue;
+        }
+        if ch == '\'' {
+            closed = true;
+            *i += 1;
+            break;
+        }
+        value.push(ch);
+        *i += 1;
+    }
+    if !closed {
+        record_expansion(TokenExpansion::MultiWord, value.len());
+    }
+}
+
 fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
     let chars: Vec<char> = seg.chars().collect();
     let len = chars.len();
@@ -113,6 +325,17 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
         let start = i;
         let starts_quoted = matches!(chars.get(i).copied(), Some('\'' | '"'));
         let mut value = String::new();
+        let mut expansion = TokenExpansion::None;
+        let mut literal_prefix_len = usize::MAX;
+        let mut first_unquoted_escape_pos: Option<usize> = None;
+        let mut has_unquoted_glob = false;
+        let mut record_expansion = |kind: TokenExpansion, pos: usize| {
+            expansion.merge(kind);
+            if pos < literal_prefix_len {
+                literal_prefix_len = pos;
+            }
+        };
+
         while i < len {
             let ch = chars.get(i).copied().unwrap_or('\0');
             if redirect_width(&chars[i..]) != 0 || matches!(ch, ' ' | '\t' | '\r' | '\n') {
@@ -132,37 +355,71 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
                 continue;
             }
             if ch == '"' {
-                i += 1;
-                while i < len && chars.get(i).copied() != Some('"') {
-                    if chars.get(i).copied() == Some('\\')
-                        && let Some(&nxt) = chars.get(i + 1)
-                        && (nxt == '"' || nxt == '\\')
-                    {
+                scan_double_quoted_segment(&chars, &mut i, &mut value, &mut record_expansion);
+                continue;
+            }
+            if ch == '\\' {
+                if let Some(&nxt) = chars.get(i + 1) {
+                    if matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\' | '>' | '<' | '&') {
                         value.push(nxt);
                         i += 2;
                         continue;
                     }
-                    if let Some(&c) = chars.get(i) {
-                        value.push(c);
-                    }
-                    i += 1;
+                    first_unquoted_escape_pos.get_or_insert(value.len());
+                    value.push(ch);
+                    value.push(nxt);
+                    i += 2;
+                    continue;
                 }
-                if i < len && chars.get(i).copied() == Some('"') {
-                    i += 1;
-                }
+                first_unquoted_escape_pos.get_or_insert(value.len());
+                value.push(ch);
+                i += 1;
                 continue;
             }
-            if ch == '\\'
-                && let Some(&nxt) = chars.get(i + 1)
-                && matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\' | '>' | '<' | '&')
+            if ch == '$' {
+                match chars.get(i + 1).copied() {
+                    Some('\'') => {
+                        scan_ansi_c_quoted_segment(
+                            &chars,
+                            &mut i,
+                            &mut value,
+                            &mut record_expansion,
+                        );
+                        continue;
+                    }
+                    Some('"') => {
+                        record_expansion(TokenExpansion::SingleWord, value.len());
+                    }
+                    Some(nxt) if matches!(nxt, '{' | '(') || is_shell_param_start(nxt) => {
+                        record_expansion(TokenExpansion::MultiWord, value.len());
+                    }
+                    _ => {}
+                }
+            } else if ch == '^' {
+                first_unquoted_escape_pos.get_or_insert(value.len());
+            } else if (ch == '{' && has_unquoted_brace_expansion(&chars, i))
+                || (ch == '%' && has_unquoted_cmd_percent_var(&chars, i))
             {
-                value.push(nxt);
-                i += 2;
-                continue;
+                record_expansion(TokenExpansion::MultiWord, value.len());
+            } else if matches!(ch, '*' | '?' | '[') {
+                has_unquoted_glob = true;
             }
             value.push(ch);
             i += 1;
         }
+        if let Some(pos) = first_unquoted_escape_pos
+            && value.trim_start_matches(['\\', '^']).starts_with('-')
+        {
+            record_expansion(TokenExpansion::SingleWord, pos);
+        }
+        if has_unquoted_glob
+            && !value.contains(['/', '\\', '.'])
+            && value.starts_with(['-', '*', '?', '['])
+        {
+            record_expansion(TokenExpansion::MultiWord, 0);
+        }
+        let literal_prefix_len = literal_prefix_len.min(value.len());
+
         if redirect_target {
             redirect_target = false;
         } else if !(matches!(chars.get(i), Some('<' | '>'))
@@ -171,6 +428,8 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
             tokens.push(CliSegmentToken {
                 value,
                 starts_quoted,
+                expansion,
+                literal_prefix_len,
             });
         }
     }
@@ -310,11 +569,28 @@ fn parse_agy_fast_cli_tokens(
     }
     let subcmd = tokens.get(cli_flag_idx + 1)?.value.as_str();
     let tool = crate::runtime::resolve_cli_tool_alias(Some(subcmd))?;
-    let args: Vec<_> = tokens
-        .get(cli_flag_idx + 2..)?
-        .iter()
-        .map(|tok| tok.value.clone())
-        .collect();
+    let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
+    if source == CliSource::Hook {
+        if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
+            prefix
+                .iter()
+                .any(|tok| tok.expansion != TokenExpansion::None)
+        }) {
+            return None;
+        }
+        let hook_args: Vec<HookCliArg<'_>> = arg_tokens
+            .iter()
+            .map(|tok| HookCliArg {
+                value: tok.value.as_str(),
+                expansion: tok.expansion,
+                literal_prefix_len: tok.literal_prefix_len,
+            })
+            .collect();
+        if hook_args_could_skip_execution(tool, &hook_args) {
+            return None;
+        }
+    }
+    let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
     if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
         return None;
     }
@@ -363,6 +639,21 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
     let mut end = chars.len();
     while i < chars.len() {
         let ch = chars.get(i).copied().unwrap_or('\0');
+        if quote == Some('$') {
+            if ch == '\\' && i + 1 < chars.len() {
+                // `\'` inside `$'...'` splits quote boundaries differently between bash/zsh and dash.
+                if chars.get(i + 1).copied() == Some('\'') {
+                    return None;
+                }
+                i += 2;
+                continue;
+            }
+            if ch == '\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
         if quote == Some('\'') {
             if ch == '\'' {
                 quote = None;
@@ -395,6 +686,11 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
             // `&& agy-fast-mcp --cli ...` never registers as an executed segment.
             end = i;
             break;
+        }
+        if ch == '$' && chars.get(i + 1).copied() == Some('\'') {
+            quote = Some('$');
+            i += 2;
+            continue;
         }
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
@@ -465,7 +761,9 @@ fn first_command_token(tokens: &[CliSegmentToken]) -> Option<String> {
             .replace('\\', "")
             .trim_start_matches('@')
             .to_ascii_lowercase();
-        if command.contains(['<', '>', '$']) {
+        if tok.expansion != TokenExpansion::None
+            || command.contains(['<', '>', '$', '^', '%', '{', '}'])
+        {
             return None;
         }
         if matches!(command.as_str(), "builtin" | "command" | "time") {
@@ -597,134 +895,4 @@ pub(super) fn maybe_parse_json_value(val: &Value) -> Value {
         cur = parsed;
     }
     cur
-}
-
-/// Accumulates the facts that identify a session, one step at a time.
-#[derive(Debug, Default)]
-pub(super) struct IdentityScan {
-    has_user_request: bool,
-    has_swarm_worker_tool: bool,
-    has_subagent_signal: bool,
-    has_startup_snapshot: bool,
-}
-
-impl IdentityScan {
-    /// Whether steps of this type can change the identity.
-    pub(super) fn is_relevant(step_type: Option<&str>) -> bool {
-        matches!(
-            step_type,
-            Some("USER_INPUT" | "SYSTEM_MESSAGE" | "PLANNER_RESPONSE")
-        )
-    }
-
-    pub(super) fn observe(&mut self, step: &TranscriptStep) {
-        let content = step.content.as_ref().and_then(Value::as_str);
-        match step.step_type.as_deref() {
-            Some("USER_INPUT") => {
-                let text = content.unwrap_or("");
-                let has_media = step.media.as_ref().is_some_and(|m| !m.is_empty());
-                self.has_user_request |= has_media || !text.trim().is_empty();
-                self.has_startup_snapshot |=
-                    text.contains(STARTUP_SNAPSHOT_MARKER) && text.contains("SessionStart");
-            }
-            Some("SYSTEM_MESSAGE") => {
-                let Some(text) = content else { return };
-                self.has_startup_snapshot |= text.contains(STARTUP_SNAPSHOT_MARKER);
-                self.has_subagent_signal |= SUBAGENT_MESSAGE_SENDER_RE
-                    .as_ref()
-                    .and_then(|re| re.captures(text))
-                    .and_then(|caps| caps.get(1))
-                    .is_some_and(|sender| !sender.as_str().contains("/task-"));
-            }
-            Some("PLANNER_RESPONSE") => {
-                for call in step.tool_calls.iter().flatten() {
-                    match call.name.as_deref() {
-                        Some("read_board" | "post_message" | "swarm_wait") => {
-                            self.has_swarm_worker_tool = true;
-                        }
-                        Some("send_message") => self.has_subagent_signal = true,
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn finish(&self) -> SessionIdentity {
-        let kind = if self.has_user_request {
-            SessionKind::Main
-        } else if self.has_swarm_worker_tool {
-            SessionKind::Swarm
-        } else if self.has_subagent_signal {
-            SessionKind::Subagent
-        } else {
-            SessionKind::Main
-        };
-        SessionIdentity {
-            kind,
-            has_startup_snapshot: self.has_startup_snapshot,
-        }
-    }
-}
-
-#[must_use]
-pub fn classify_session_kind(steps: &[TranscriptStep]) -> SessionKind {
-    let mut scan = IdentityScan::default();
-    for step in steps {
-        scan.observe(step);
-    }
-    scan.finish().kind
-}
-
-#[must_use]
-pub fn session_uses_agy_fast(steps: &[TranscriptStep]) -> bool {
-    for step in steps {
-        if step.step_type.as_deref() != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        if let Some(calls) = &step.tool_calls
-            && calls
-                .iter()
-                .any(|c| extract_agy_fast_tool_name(c).is_some())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[must_use]
-pub fn filter_steps_by_time(
-    steps: &[TranscriptStep],
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-) -> LoadedSession {
-    let mut session = LoadedSession::new(steps.to_vec());
-    let window = TimeWindow { since_ms, until_ms };
-    session
-        .steps
-        .retain(|step| window.contains(step.created_at.as_deref()));
-    session
-}
-
-/// Inclusive step filter. An unbounded window also keeps steps without a timestamp.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct TimeWindow {
-    pub(super) since_ms: Option<i64>,
-    pub(super) until_ms: Option<i64>,
-}
-
-impl TimeWindow {
-    pub(super) fn is_unbounded(self) -> bool {
-        self.since_ms.is_none() && self.until_ms.is_none()
-    }
-
-    pub(super) fn contains(self, created_at: Option<&str>) -> bool {
-        self.is_unbounded()
-            || parse_time_ms(created_at).is_some_and(|ms| {
-                self.since_ms.is_none_or(|since| ms >= since)
-                    && self.until_ms.is_none_or(|until| ms <= until)
-            })
-    }
 }

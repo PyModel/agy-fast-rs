@@ -119,11 +119,102 @@ pub(crate) fn is_pack_alias(name: &str) -> bool {
     js_trim(name).eq_ignore_ascii_case("pack")
 }
 
+/// Shell expansion risk classified on one tokenized CLI argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenExpansion {
+    /// Completely literal after quote removal.
+    None,
+    /// Shell may rewrite text within one argv word (cannot split or disappear).
+    SingleWord,
+    /// Shell may expand into 0, 1, or multiple argv words or alter quote boundaries.
+    MultiWord,
+}
+
+impl TokenExpansion {
+    pub(crate) fn merge(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::MultiWord, _) | (_, Self::MultiWord) => Self::MultiWord,
+            (Self::SingleWord, _) | (_, Self::SingleWord) => Self::SingleWord,
+            (Self::None, Self::None) => Self::None,
+        };
+    }
+}
+
+/// One tokenized `--cli` tool argument annotated with its shell expansion risk.
+pub(crate) struct HookCliArg<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) expansion: TokenExpansion,
+    /// Byte length of the guaranteed-literal prefix of `value` before any expansion.
+    pub(crate) literal_prefix_len: usize,
+}
+
 pub(crate) fn requests_tool_help(tool: CliCanonicalTool, args: &[String]) -> bool {
     // A help flag can also be query data, for example after `--`.
     args.iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
         && parse::parse_tool_flags(tool, args).is_ok_and(|opts| opts.show_help)
+}
+
+/// Conservative Hook-mode check: returns `true` if `args` requests help (`-h`/`--help`),
+/// contains an unknown or dangling flag, or has shell expansion in a position that could
+/// introduce a help flag, split words across flag boundaries, or alter option parsing.
+pub(crate) fn hook_args_could_skip_execution(
+    tool: CliCanonicalTool,
+    args: &[HookCliArg<'_>],
+) -> bool {
+    let mut after_double_dash = false;
+    let mut expecting_value = false;
+
+    for arg in args {
+        if after_double_dash {
+            continue;
+        }
+        if expecting_value {
+            expecting_value = false;
+            if arg.expansion == TokenExpansion::MultiWord {
+                return true;
+            }
+            continue;
+        }
+        match arg.expansion {
+            TokenExpansion::MultiWord => return true,
+            TokenExpansion::SingleWord => {
+                let prefix = arg.value.get(..arg.literal_prefix_len).unwrap_or("");
+                let safe_positional = !prefix.is_empty() && !prefix.starts_with('-');
+                let safe_inline_flag = prefix
+                    .split_once('=')
+                    .is_some_and(|(flag, _)| flags::is_tool_inline_long_flag(tool, flag));
+                if !safe_positional && !safe_inline_flag {
+                    return true;
+                }
+                continue;
+            }
+            TokenExpansion::None => {}
+        }
+        if arg.value == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if matches!(arg.value, "-h" | "--help") {
+            return true;
+        }
+        if let Some((flag, _)) = arg.value.split_once('=')
+            && flags::is_tool_inline_long_flag(tool, flag)
+        {
+            continue;
+        }
+        match flags::tool_flag_arity(tool, arg.value) {
+            Some(flags::ToolFlagArity::Value) => {
+                expecting_value = true;
+            }
+            None if arg.value.starts_with('-') => {
+                return true;
+            }
+            Some(flags::ToolFlagArity::Bool) | None => {}
+        }
+    }
+
+    expecting_value
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {
@@ -423,6 +514,7 @@ pub(crate) fn should_cli_exit_non_zero(
 
 #[cfg(test)]
 mod tests {
+    use super::flags::{ToolFlagArity, tool_flag_arity, valid_flags_hint};
     use super::parse::parse_tool_flags;
     use super::*;
 
@@ -437,5 +529,52 @@ mod tests {
             res.is_err(),
             "--type regex --text foo must error, not drop --type"
         );
+    }
+
+    #[test]
+    fn tool_flag_arity_covers_every_valid_flag_hint_consistently() {
+        for tool in [
+            CliCanonicalTool::BatchSearch,
+            CliCanonicalTool::QuickOutline,
+            CliCanonicalTool::ReadSlices,
+            CliCanonicalTool::ApplyEdits,
+            CliCanonicalTool::RunChecks,
+        ] {
+            for flag in valid_flags_hint(tool).split_whitespace() {
+                let arity = tool_flag_arity(tool, flag);
+                assert!(
+                    arity.is_some(),
+                    "missing tool_flag_arity entry for {} {flag}",
+                    tool.as_str()
+                );
+                // Verify Value vs Bool arity directly against parse_tool_flags when followed by `--help`:
+                // a Value flag consumes `--help` as its value (so show_help stays false or errors on type),
+                // while a Bool flag leaves `--help` in flag position (so show_help becomes true, except
+                // ApplyEdits hunk-scoped bool flags that require an active --old hunk).
+                let args = vec![flag.to_owned(), "--help".to_owned()];
+                let parsed = parse_tool_flags(tool, &args);
+                match arity {
+                    Some(ToolFlagArity::Value) => {
+                        assert!(
+                            parsed.as_ref().is_err()
+                                || parsed.as_ref().is_ok_and(|opts| !opts.show_help),
+                            "value flag {} {flag} should consume --help",
+                            tool.as_str()
+                        );
+                    }
+                    Some(ToolFlagArity::Bool)
+                        if !(tool == CliCanonicalTool::ApplyEdits && flag == "--replace-all") =>
+                    {
+                        assert!(
+                            parsed.as_ref().is_ok_and(|opts| opts.show_help),
+                            "bool flag {} {flag} should leave --help in flag position: {:?}",
+                            tool.as_str(),
+                            parsed.err()
+                        );
+                    }
+                    Some(ToolFlagArity::Bool) | None => {}
+                }
+            }
+        }
     }
 }

@@ -13,6 +13,7 @@ mod cli_parse;
 mod discover;
 mod ledger;
 mod markdown;
+mod session_identity;
 mod shell;
 mod transcript;
 mod types;
@@ -20,7 +21,6 @@ mod types;
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
 pub(crate) use cli_parse::extract_guaranteed_agy_fast_cli_tool;
-pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub use ledger::{
@@ -30,6 +30,7 @@ pub use ledger::{
     filter_session_bench_for_model, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
+pub use session_identity::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub(crate) use shell::count_readonly_searches;
 
 #[must_use]

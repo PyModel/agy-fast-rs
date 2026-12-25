@@ -329,6 +329,46 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --help",
         "agy-fast-mcp --cli search --help>usage.txt",
         "agy-fast-mcp --cli pack -h",
+        "agy-fast-mcp --cli search $'--help'",
+        "agy-fast-mcp --cli search -$'h'",
+        "agy-fast-mcp --cli search $\"--help\"",
+        "agy-fast-mcp --cli search $FLAG",
+        "agy-fast-mcp --cli search \"$FLAG\"",
+        "agy-fast-mcp --cli search -\"$H\"",
+        "agy-fast-mcp --cli search --\"$FLAG\"=x",
+        "agy-fast-mcp --cli search --text $QUERY",
+        "agy-fast-mcp --cli search --text=$QUERY",
+        "agy-fast-mcp --cli search --text \"$@\"",
+        "agy-fast-mcp --cli search --text=\"$@\"",
+        "agy-fast-mcp --cli search --text \"${ARR[@]}\"",
+        "agy-fast-mcp --cli check \"echo $@\"",
+        "agy-fast-mcp --cli search --text -- $'--help'",
+        "agy-fast-mcp --cli search --text -- \"$FLAG\"",
+        "agy-fast-mcp --cli search --max-results \"$N\" --help",
+        "agy-fast-mcp --cli search --max-results \"$N\" $'--help'",
+        "agy-fast-mcp --cli search --type \"$T\" --help",
+        r"agy-fast-mcp --cli search \--help",
+        r"agy-fast-mcp --cli search -\-help",
+        r"agy-fast-mcp --cli search -\h",
+        r"agy-fast-mcp --cli search --h\elp",
+        "agy-fast-mcp --cli search ^--help",
+        "agy-fast-mcp --cli search --^help",
+        "agy-fast-mcp --cli search {--help,x}",
+        "agy-fast-mcp --cli search --text {x,--help}",
+        "agy-fast-mcp --cli search --*",
+        "agy-fast-mcp --cli search -*",
+        "agy-fast-mcp --cli search -[h]",
+        "agy-fast-mcp --cli search *",
+        "agy-fast-mcp --cli search %FLAG%",
+        "agy-fast-mcp --cli search --text %FLAG%",
+        r"echo $'a\' && agy-fast-mcp --cli search --text x'",
+        r"echo $'a\' && exit 0 #' && agy-fast-mcp --cli search --text x",
+        "env -u $VAR agy-fast-mcp --cli search --text x",
+        "env FOO=$BAR agy-fast-mcp --cli search --text x",
+        "npx -p $PKG agy-fast-mcp --cli search --text x",
+        "{exit,true} 0 && agy-fast-mcp --cli search --text x",
+        "e^xit 0 && agy-fast-mcp --cli search --text x",
+        "agy-fast-mcp --cli search --text",
         "true || agy-fast-mcp --cli search --text x",
         "agy-fast-mcp --cli search --text x || true",
         "if false; then agy-fast-mcp --cli search --text x; fi",
@@ -380,6 +420,10 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         json!({"toolResponse": {"exitCode": 1}}),
         json!({"toolResult": {"exit_code": "1"}}),
         json!({"toolResponse": {"result": {"exitCode": 1}}}),
+        json!({"error": "exit status 1"}),
+        json!({"toolResponse": {"error": "exit status 1"}}),
+        json!({"toolResult": {"error": {"message": "command failed"}}}),
+        json!({"toolResponse": {"error": true}}),
     ] {
         run_hook_with_outcome("agy-fast-mcp --cli search --text x", outcome.clone())?;
         assert!(
@@ -409,13 +453,39 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --text float-zero",
         json!({"toolResponse": {"exitCode": 0.0}}),
     )?;
+    run_hook_with_outcome(
+        "agy-fast-mcp --cli search --text empty-error",
+        json!({"error": "", "toolResponse": {"error": "   "}}),
+    )?;
+    run_hook_with_outcome(
+        "agy-fast-mcp --cli search --text null-error",
+        json!({"error": null, "toolResponse": {"error": false}}),
+    )?;
     run_hook("agy-fast-mcp --cli search --text \"#foo\" # trailing comment")?;
     run_hook("agy-fast-mcp --cli search -- --help")?;
+    run_hook("agy-fast-mcp --cli search -- \"$QUERY\"")?;
+    run_hook("agy-fast-mcp --cli search -- $'--help'")?;
     run_hook("agy-fast-mcp --cli search --text=--help")?;
+    run_hook("agy-fast-mcp --cli search --text '$--help'")?;
+    run_hook("agy-fast-mcp --cli search --text \"$QUERY\"")?;
+    run_hook("agy-fast-mcp --cli search --text=\"$QUERY\"")?;
+    run_hook("agy-fast-mcp --cli search --max-results \"$N\" --text \"$Q\"")?;
+    run_hook("agy-fast-mcp --cli search --regex \"foo$\"")?;
+    run_hook(r#"agy-fast-mcp --cli search --text "\$foo""#)?;
+    run_hook("agy-fast-mcp --cli search --text $'foo'")?;
+    run_hook(r"agy-fast-mcp --cli outline src\lib.rs")?;
+    run_hook(r"agy-fast-mcp --cli search --path=src\lib.rs --text foo")?;
+    run_hook("agy-fast-mcp --cli search --glob *.rs --path src")?;
+    run_hook("agy-fast-mcp --cli outline src/*.rs")?;
+    run_hook("agy-fast-mcp --cli check \"echo $HOME\"")?;
+    run_hook(r"echo $'a\\' && agy-fast-mcp --cli search --text x")?;
+    run_hook(
+        "agy-fast-mcp --cli search --json '{\"queries\":[{\"type\":\"text\",\"pattern\":\"x\"}]}'",
+    )?;
     run_hook("agy-fast-mcp --cli pack needle")?;
     let read_after = read_events(&paths);
     assert_eq!(read_after.events.len(), 0);
-    assert_eq!(read_after.hook_attributions.len(), 11);
+    assert_eq!(read_after.hook_attributions.len(), 29);
     assert_eq!(
         read_after
             .hook_attributions

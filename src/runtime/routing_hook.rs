@@ -116,6 +116,17 @@ fn post_tool_outcomes(payload: &Value) -> impl Iterator<Item = &Value> {
     )
 }
 
+fn has_error_field(outcome: &Value) -> bool {
+    match outcome.get("error") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Bool(true)) => true,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Number(n)) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+    }
+}
+
 // Attribution claims success. Routing only tracks usage, including searches with no matches
 // (rg and grep exit 1). Inspect the host's outcome wrappers, never the tool arguments.
 fn attribution_failed(payload: &Value) -> bool {
@@ -123,6 +134,7 @@ fn attribution_failed(payload: &Value) -> bool {
         .flat_map(|outer| std::iter::once(outer).chain(outer.get("result")))
         .any(|outcome| {
             is_error_status(outcome)
+                || has_error_field(outcome)
                 || outcome
                     .get("status")
                     .and_then(Value::as_str)

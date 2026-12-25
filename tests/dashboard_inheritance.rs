@@ -1,8 +1,9 @@
 //! Model evidence in dashboard subagent inheritance patterns.
 
 use agy_fast::phase2::benchmark::{
-    AnalyzedSession, LoadedSession, SessionBenchAccum, SessionKind, SubagentSpawnRecord,
-    TurnTokenRecord, analyze_single_session,
+    AnalyzedFileOutcome, AnalyzedSession, LoadedSession, SessionBenchAccum, SessionKind,
+    SubagentSpawnRecord, TranscriptStep, TurnTokenRecord, analyze_single_session,
+    filter_steps_by_time, load_single_analyzed_file, parse_time_ms,
 };
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
@@ -154,6 +155,7 @@ fn direct_analyzed_sessions_merge_case_variants_and_skip_unknown_placeholders() 
         surface: "CLI".to_owned(),
         kind: SessionKind::Main,
         uses_agy_fast: false,
+        startup_model: Some("Gemini-high".to_owned()),
         bench: SessionBenchAccum {
             has_planner: true,
             llm_turns: 1,
@@ -202,6 +204,7 @@ fn direct_analyzed_sessions_merge_case_variants_and_skip_unknown_placeholders() 
         surface: "CLI".to_owned(),
         kind: SessionKind::Subagent,
         uses_agy_fast: false,
+        startup_model: Some("Gemini-High\x00".to_owned()),
         bench: SessionBenchAccum {
             kind: SessionKind::Subagent,
             has_planner: true,
@@ -331,4 +334,209 @@ fn direct_analyzed_sessions_merge_case_variants_and_skip_unknown_placeholders() 
             "metrics.llm_turns under model filter {filter_model}"
         );
     }
+}
+
+#[test]
+fn bounded_window_preserves_child_startup_model_across_dropped_first_turn()
+-> Result<(), Box<dyn std::error::Error>> {
+    let since_ms = parse_time_ms(Some("2026-12-20T10:00:00Z"));
+    assert!(since_ms.is_some());
+    let dir = tempfile::tempdir()?;
+    let child_id = "dddddddd-4444-4444-8444-dddddddddddd";
+    let parent_steps: Vec<TranscriptStep> = vec![
+        serde_json::from_value(json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "model-high",
+            "created_at": "2026-12-20T10:01:00Z",
+            "tool_calls": [{"name": "invoke_subagent", "args": {"TypeName": "\"child\""}}]
+        }))?,
+        serde_json::from_value(json!({
+            "step_index": 1,
+            "type": "GENERIC",
+            "created_at": "2026-12-20T10:01:01Z",
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_id}\"}}")
+        }))?,
+    ];
+    let parent_analyzed = analyze_single_session(
+        &filter_steps_by_time(&parent_steps, since_ms, None),
+        "CLI",
+        "parent-windowed",
+    );
+
+    // Case 1: Child starts on model-high (untimestamped OR pre-window), then has in-window model-low.
+    for first_turn in [
+        json!({"step_index": 0, "type": "PLANNER_RESPONSE", "model": "model-high"}),
+        json!({"step_index": 0, "type": "PLANNER_RESPONSE", "model": "model-high", "created_at": "2026-12-19T00:00:00Z"}),
+    ] {
+        let second_turn = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "model": "model-low",
+            "created_at": "2026-12-20T10:02:00Z"
+        });
+        let child_steps: Vec<TranscriptStep> = vec![
+            serde_json::from_value(first_turn.clone())?,
+            serde_json::from_value(second_turn.clone())?,
+        ];
+
+        // Path A: in-memory filter_steps_by_time
+        let mem_child = analyze_single_session(
+            &filter_steps_by_time(&child_steps, since_ms, None),
+            "CLI",
+            child_id,
+        );
+        assert_eq!(mem_child.turns.len(), 1);
+        assert_eq!(mem_child.turns[0].model, "model-low");
+        assert_eq!(mem_child.startup_model.as_deref(), Some("model-high"));
+
+        // Path B: streaming load_single_analyzed_file from JSONL on disk
+        let child_dir = dir
+            .path()
+            .join("brain")
+            .join(child_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&child_dir)?;
+        let tx_path = child_dir.join("transcript.jsonl");
+        std::fs::write(&tx_path, format!("{first_turn}\n{second_turn}\n"))?;
+        let AnalyzedFileOutcome::Session(file_child) =
+            load_single_analyzed_file(&tx_path.to_string_lossy(), since_ms, None)
+        else {
+            return Err("expected windowed file child".into());
+        };
+        assert_eq!(file_child.turns.len(), 1);
+        assert_eq!(file_child.turns[0].model, "model-low");
+        assert_eq!(file_child.startup_model.as_deref(), Some("model-high"));
+
+        for child in [mem_child, *file_child] {
+            let sessions = [parent_analyzed.clone(), child];
+            let snap = build_dashboard_snapshot(
+                &[],
+                true,
+                "test",
+                &sessions,
+                &[],
+                &DashboardQueryFilter::default(),
+                StageTimings::default(),
+                TranscriptStatus::Ready,
+                ScanProgress::default(),
+            );
+            assert!(snap.conservation.ok && snap.conservation.drift_count == 0);
+            let si = &snap.transcripts.subagent_inheritance;
+            assert_eq!(si.linked_spawns, 1);
+            assert_eq!(si.effort_downgraded_spawns, 0);
+            assert_eq!(si.patterns[0].child_primary_model, "model-low");
+            assert_eq!(
+                si.patterns[0].child_start_model.as_deref(),
+                Some("model-high")
+            );
+            assert_eq!(si.patterns[0].effort_downgraded, Some(false));
+        }
+    }
+
+    // Case 2: Dropped first turn had unknown/missing model OR a malformed line preceded the first
+    // parsed turn -> startup cannot be established and must stay None (never inferred from model-low).
+    let unknown_tx = dir
+        .path()
+        .join("unknown-first")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if let Some(p) = unknown_tx.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let unknown_steps_jsonl = format!(
+        "{}\n{}\n",
+        json!({"step_index": 0, "type": "PLANNER_RESPONSE", "model": "(unknown)"}),
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "model-low", "created_at": "2026-12-20T10:02:00Z"}),
+    );
+    let malformed_first_jsonl = format!(
+        "{{not valid json\n{}\n",
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "model": "model-low", "created_at": "2026-12-20T10:02:00Z"}),
+    );
+    for raw_jsonl in [unknown_steps_jsonl, malformed_first_jsonl] {
+        std::fs::write(&unknown_tx, raw_jsonl)?;
+        let AnalyzedFileOutcome::Session(mut child) =
+            load_single_analyzed_file(&unknown_tx.to_string_lossy(), since_ms, None)
+        else {
+            return Err("expected child session".into());
+        };
+        child.session_id = child_id.to_owned();
+        assert_eq!(child.startup_model, None);
+        let sessions = [parent_analyzed.clone(), *child];
+        let snap = build_dashboard_snapshot(
+            &[],
+            true,
+            "test",
+            &sessions,
+            &[],
+            &DashboardQueryFilter::default(),
+            StageTimings::default(),
+            TranscriptStatus::Ready,
+            ScanProgress::default(),
+        );
+        let si = &snap.transcripts.subagent_inheritance;
+        assert_eq!(si.effort_downgraded_spawns, 0);
+        assert_eq!(si.patterns[0].child_start_model, None);
+        assert_eq!(si.patterns[0].effort_downgraded, None);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn canonical_model_benches_preserve_tool_metrics_across_control_char_aliases()
+-> serde_json::Result<()> {
+    let loaded = LoadedSession::new(vec![
+        serde_json::from_value(json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-high",
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "tool_calls": [{"name": "read_file", "args": {"Path": "a.rs"}}]
+        }))?,
+        serde_json::from_value(json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-high\u{0000}",
+            "input_tokens": 200,
+            "output_tokens": 30,
+            "tool_calls": [{"name": "read_file", "args": {"Path": "b.rs"}}]
+        }))?,
+        serde_json::from_value(json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "model": "claude-low",
+            "input_tokens": 300,
+            "output_tokens": 40,
+            "tool_calls": [{"name": "read_file", "args": {"Path": "c.rs"}}]
+        }))?,
+    ]);
+    let analyzed = analyze_single_session(&loaded, "CLI", "alias-bench-session");
+    assert_eq!(analyzed.model_benches.len(), 2);
+
+    let sessions = [analyzed];
+    let filtered = build_dashboard_snapshot(
+        &[],
+        true,
+        "test",
+        &sessions,
+        &[],
+        &DashboardQueryFilter {
+            model: Some("gemini-high".to_owned()),
+            ..DashboardQueryFilter::default()
+        },
+        StageTimings::default(),
+        TranscriptStatus::Ready,
+        ScanProgress::default(),
+    );
+    assert!(filtered.conservation.ok && filtered.conservation.drift_count == 0);
+    assert_eq!(filtered.transcripts.metrics.llm_turns, 2);
+    assert_eq!(filtered.transcripts.metrics.tool_turns, 2);
+    assert_eq!(filtered.transcripts.metrics.total_tool_calls, 2);
+    assert_eq!(filtered.transcripts.totals.input_tokens, 300);
+    assert_eq!(filtered.transcripts.totals.output_tokens, 50);
+    Ok(())
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::utils::telemetry::parse_model_id;
+use crate::utils::telemetry::{canonical_model_label, parse_model_id};
 
 use super::analyze_helpers::{
     PendingSpawn, SpawnPairingContext, evaluate_turn_results_and_timing, extract_pending_spawn,
@@ -41,6 +41,7 @@ pub fn analyze_single_session(
             surface: surface.to_owned(),
             kind: session_kind,
             uses_agy_fast: false,
+            startup_model: session.identity.startup_model.clone(),
             first_ts_ms: None,
             last_ts_ms: None,
             bench: SessionBenchAccum {
@@ -58,10 +59,7 @@ pub fn analyze_single_session(
     let primary = analyze_session_inner(session, session_id, None);
     let mut distinct_models: Vec<String> = Vec::new();
     for t in &primary.turns {
-        if !distinct_models
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&t.model))
-        {
+        if !distinct_models.iter().any(|m| m == &t.model) {
             distinct_models.push(t.model.clone());
         }
     }
@@ -83,6 +81,7 @@ pub fn analyze_single_session(
         surface: surface.to_owned(),
         kind: session_kind,
         uses_agy_fast,
+        startup_model: session.identity.startup_model.clone(),
         first_ts_ms: primary.first_ts_ms,
         last_ts_ms: primary.last_ts_ms,
         bench: primary.bench,
@@ -208,16 +207,8 @@ fn analyze_session_inner(
         let safe_in_tok = value_to_non_neg_f64(step.input_tokens.as_ref());
         let safe_cache_tok = value_to_non_neg_f64(step.cache_read_tokens.as_ref());
         let ctx_tok = safe_in_tok + safe_cache_tok;
-        let cur_model = step
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.eq_ignore_ascii_case("unknown")
-                    && !s.eq_ignore_ascii_case("(unknown)")
-            })
-            .map(str::to_ascii_lowercase);
+        let cur_model_canon = canonical_model_label(step.model.as_deref().unwrap_or(""));
+        let cur_model = (cur_model_canon != "(unknown)").then(|| cur_model_canon.into_owned());
         let calls: &[TranscriptToolCall] = step.tool_calls.as_deref().unwrap_or(&[]);
         let has_blocking_tool = calls.iter().any(|c| {
             c.name
@@ -271,7 +262,7 @@ fn analyze_session_inner(
             prev_turn_model = Some(cm.clone());
             saw_user_since_model = false;
         }
-        if model_filter.is_some_and(|want| !cur_model_label.eq_ignore_ascii_case(want)) {
+        if model_filter.is_some_and(|want| cur_model_label != canonical_model_label(want)) {
             prev_turn_had_user_input_between = false;
             if t_planner.is_some() {
                 prev_planner_ms = t_planner;

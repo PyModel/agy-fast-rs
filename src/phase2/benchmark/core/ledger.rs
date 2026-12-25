@@ -256,6 +256,9 @@ pub struct AnalyzedSession {
     pub surface: String,
     pub kind: SessionKind,
     pub uses_agy_fast: bool,
+    /// Canonical model from the session's very first `PLANNER_RESPONSE` across the whole
+    /// transcript (before time-window filtering), or `None` if unknown or unestablished.
+    pub startup_model: Option<String>,
     pub first_ts_ms: Option<i64>,
     pub last_ts_ms: Option<i64>,
     pub bench: SessionBenchAccum,

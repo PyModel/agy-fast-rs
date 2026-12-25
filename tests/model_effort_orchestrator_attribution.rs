@@ -13,10 +13,9 @@ use std::time::Duration;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
-use agy_fast::phase2::benchmark::core::SessionIdentity;
 use agy_fast::phase2::benchmark::{
-    AnalyzedFileOutcome, LoadedSession, SessionKind, analyze_single_session,
-    load_single_analyzed_file, parse_transcript_jsonl_file,
+    AnalyzedFileOutcome, LoadedSession, analyze_single_session, load_single_analyzed_file,
+    parse_transcript_jsonl_file,
 };
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
@@ -810,22 +809,13 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     // Differential check: streaming load_single_analyzed_file (with SlimGenericStep) MUST match
     // full parse_transcript_jsonl_file + analyze_single_session identically!
     let full_steps = parse_transcript_jsonl_file(&parent_path)?;
-    let full_analyzed = analyze_single_session(
-        &LoadedSession {
-            steps: full_steps,
-            identity: SessionIdentity {
-                kind: SessionKind::Main,
-                has_startup_snapshot: false,
-            },
-        },
-        "CLI",
-        parent_id,
-    );
+    let full_analyzed = analyze_single_session(&LoadedSession::new(full_steps), "CLI", parent_id);
     let slim_outcome = load_single_analyzed_file(&parent_path.to_string_lossy(), None, None);
     let AnalyzedFileOutcome::Session(slim_parent) = slim_outcome else {
         return Err("expected loaded parent session".into());
     };
     let slim_parent = *slim_parent;
+    assert_eq!(slim_parent.startup_model, full_analyzed.startup_model);
     assert_eq!(
         slim_parent.spawns, full_analyzed.spawns,
         "SlimGenericStep must preserve exact spawn extraction"

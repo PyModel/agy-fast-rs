@@ -358,11 +358,11 @@ pub(super) fn build_subagent_inheritance_summary(
                 executor_step_inherited_spawns = executor_step_inherited_spawns.saturating_add(1);
             }
 
-            // Later switches can change a child's primary model, never its startup effort.
+            // Later switches or time-window truncation can change retained turns, never startup.
             let child_start_canon = child
-                .turns
-                .first()
-                .map(|turn| canonical_model_label(&turn.model))
+                .startup_model
+                .as_deref()
+                .map(canonical_model_label)
                 .filter(|model| model != "(unknown)");
             let parent_rank = if sp.from_mid_turn_handoff {
                 active_effort.rank().max(sp.parent_max_effort_rank_at_spawn)

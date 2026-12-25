@@ -8,12 +8,13 @@ use memchr::memmem;
 use serde::Deserialize;
 
 use super::analyze::analyze_single_session;
-use super::cli_parse::{IdentityScan, TimeWindow, extract_agy_fast_tool_name};
+use super::cli_parse::extract_agy_fast_tool_name;
 use super::discover::collect_transcript_files;
 use super::ledger::{
     AnalyzedSession, SessionBenchAccum, build_usage_split_from_analyzed,
     classify_transcript_surface, merge_session_bench, redact_session_id,
 };
+use super::session_identity::{IdentityScan, TimeWindow};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
@@ -73,11 +74,11 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
     }
 }
 
-/// Calls `on_line` for every line within the size cap and returns the malformed-line count:
-/// lines that are oversized, not UTF-8, or rejected by `on_line`.
+/// Calls `on_line` for every line (`Some(line)` when readable UTF-8 within the size cap, or
+/// `None` for oversized/non-UTF-8 lines) and returns the malformed-line count.
 fn for_each_transcript_line(
     file_path: &Path,
-    mut on_line: impl FnMut(&str) -> bool,
+    mut on_line: impl FnMut(Option<&str>) -> bool,
 ) -> io::Result<u64> {
     let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
     let mut malformed = 0u64;
@@ -91,10 +92,16 @@ fn for_each_transcript_line(
         }
         if buf.len() > MAX_TRANSCRIPT_LINE_BYTES && !buf.ends_with(b"\n") {
             drain_until_newline(&mut reader)?;
+            let _ = on_line(None);
             malformed += 1;
             continue;
         }
-        if !std::str::from_utf8(&buf).is_ok_and(&mut on_line) {
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            if !on_line(Some(line)) {
+                malformed += 1;
+            }
+        } else {
+            let _ = on_line(None);
             malformed += 1;
         }
     }
@@ -104,15 +111,19 @@ pub(super) fn parse_transcript_jsonl_file_detailed(
     file_path: &Path,
 ) -> io::Result<(Vec<TranscriptStep>, u64)> {
     let mut steps = Vec::new();
-    let malformed =
-        for_each_transcript_line(file_path, |line| match parse_transcript_jsonl_line(line) {
+    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+        let Some(line) = maybe_line else {
+            return false;
+        };
+        match parse_transcript_jsonl_line(line) {
             ParsedJsonlLine::Step(step) => {
                 steps.push(*step);
                 true
             }
             ParsedJsonlLine::Malformed => false,
             ParsedJsonlLine::Empty => true,
-        })?;
+        }
+    })?;
     Ok((steps, malformed))
 }
 
@@ -180,7 +191,11 @@ fn load_windowed_transcript(
     let mut last_planner_had_agy_fast = false;
     let mut last_planner_had_spawn = false;
     let mut last_planner_had_calls = false;
-    let malformed = for_each_transcript_line(file_path, |line| {
+    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+        let Some(line) = maybe_line else {
+            scan.observe_unparsed_line();
+            return false;
+        };
         if has_valid_step
             && !window.is_unbounded()
             && let Ok(header) = serde_json::from_str::<StepHeader<'_>>(line)
@@ -234,7 +249,10 @@ fn load_windowed_transcript(
                 }
                 true
             }
-            ParsedJsonlLine::Malformed => false,
+            ParsedJsonlLine::Malformed => {
+                scan.observe_unparsed_line();
+                false
+            }
             ParsedJsonlLine::Empty => true,
         }
     })?;
