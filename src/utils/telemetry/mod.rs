@@ -5,6 +5,7 @@
 //! with strict `0o700` local-only storage, secret redaction, bounded disk rotation, and
 //! strictly fail-open execution.
 
+pub mod attribution;
 pub mod redact;
 pub mod storage;
 pub mod writer;
@@ -23,6 +24,10 @@ use serde_json::{Map, Value};
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 use crate::utils::saved_settings::main_home_setting;
 
+pub use attribution::{
+    EventAttribution, ParsedModelId, ReasoningEffort, TraceContext, hash_session_key,
+    parse_model_id, parse_traceparent, sanitize_model_name,
+};
 pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
 pub(crate) use redact::{key_follows, scrub_command_output, scrub_secrets};
 pub use storage::{
@@ -153,11 +158,33 @@ pub struct TelemetryEvent {
     /// directory, failed append). Carried by the next event that lands, so readers can sum it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped: u64,
+    /// Model identifier reported directly by a hook payload or explicit SEP-414 / `BAGGAGE` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Canonical reasoning effort parsed from `model` (`low`, `medium`, `high`, `xhigh`, `max`, `implicit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Non-reversible 16-hex-char SHA-256 session correlation key (never a raw conversation UUID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Non-reversible 16-hex-char SHA-256 root conversation key linking subagents to their parent tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_key: Option<String>,
+    /// Validated 32-hex-char W3C trace ID from MCP SEP-414 `params._meta.traceparent` or `TRACEPARENT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    /// Observed canonical `agy-fast` tool name on `PostToolUse` hook attribution markers (`tool == "hook_attribution"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_tool: Option<String>,
 }
 
 /// Tool name of a gap marker: written once at shutdown by a server that lost events after its
 /// last recorded one, so the loss still reaches the store. Readers keep markers out of call stats.
 pub const GAP_MARKER_TOOL: &str = "telemetry_gap";
+
+/// Tool name of a `PostToolUse` live model/effort attribution record for an `agy-fast` tool call.
+/// Readers keep these out of `calls` and latency stats so MCP/CLI calls are never double-counted.
+pub const HOOK_ATTRIBUTION_TOOL: &str = "hook_attribution";
 
 impl TelemetryEvent {
     #[must_use]
@@ -194,12 +221,89 @@ impl TelemetryEvent {
             error_code: None,
             error_summary: None,
             dropped,
+            model: None,
+            effort: None,
+            session_key: None,
+            root_session_key: None,
+            trace_id: None,
+            observed_tool: None,
+        }
+    }
+
+    /// Build a live `PostToolUse` model/effort attribution record for an observed `agy-fast` call.
+    #[must_use]
+    pub fn hook_attribution(cwd: &Path, observed_tool: &str, attr: &EventAttribution) -> Self {
+        let mut ev = Self {
+            v: TELEMETRY_SCHEMA_VERSION,
+            ts_ms: storage::now_epoch_ms(),
+            surface: TelemetrySurface::Hook,
+            tool: HOOK_ATTRIBUTION_TOOL.to_owned(),
+            ws: hash_workspace(cwd),
+            total_us: 0,
+            verify_us: 0,
+            batch_size: 1,
+            round_trips_saved: 0,
+            input_bytes: 0,
+            raw_bytes: 0,
+            emitted_bytes: 0,
+            spilled_bytes: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_saved: 0,
+            file_index_hits: 0,
+            file_index_misses: 0,
+            trigram_hits: 0,
+            trigram_misses: 0,
+            skeleton_hits: 0,
+            skeleton_misses: 0,
+            concurrency_saved_us: 0,
+            wire_clamped: false,
+            drift_recovered: 0,
+            rollback_triggered: false,
+            checks_failed: 0,
+            ok: true,
+            error_code: None,
+            error_summary: None,
+            dropped: 0,
+            model: None,
+            effort: None,
+            session_key: None,
+            root_session_key: None,
+            trace_id: None,
+            observed_tool: Some(observed_tool.to_owned()),
+        };
+        ev.apply_attribution(attr);
+        ev
+    }
+
+    /// Attach directly observed structural attribution without fabricating missing values.
+    pub fn apply_attribution(&mut self, attr: &EventAttribution) {
+        if let Some(raw_model) = attr.model.as_deref()
+            && let Some(clean) = sanitize_model_name(raw_model)
+        {
+            let parsed = parse_model_id(&clean);
+            self.effort = Some(parsed.effort.as_str().to_owned());
+            self.model = Some(clean);
+        }
+        if let Some(ref key) = attr.session_key {
+            self.session_key = Some(key.clone());
+        }
+        if let Some(ref root) = attr.root_session_key {
+            self.root_session_key = Some(root.clone());
+        }
+        if let Some(ref trace) = attr.trace_id {
+            self.trace_id = Some(trace.clone());
         }
     }
 
     #[must_use]
     pub fn is_gap_marker(&self) -> bool {
         self.tool == GAP_MARKER_TOOL
+    }
+
+    #[must_use]
+    pub fn is_hook_attribution(&self) -> bool {
+        self.tool == HOOK_ATTRIBUTION_TOOL
     }
 }
 
@@ -577,6 +681,12 @@ pub fn build_event(
         error_code,
         error_summary,
         dropped: 0,
+        model: None,
+        effort: None,
+        session_key: None,
+        root_session_key: None,
+        trace_id: None,
+        observed_tool: None,
     }
 }
 

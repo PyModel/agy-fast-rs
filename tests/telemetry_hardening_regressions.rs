@@ -79,6 +79,12 @@ fn sample_apply_edits_event(total_us: u64, verify_us: u64) -> TelemetryEvent {
         error_code: None,
         error_summary: None,
         dropped: 0,
+        model: None,
+        effort: None,
+        session_key: None,
+        root_session_key: None,
+        trace_id: None,
+        observed_tool: None,
     }
 }
 

@@ -1,8 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
-use super::analyze_helpers::evaluate_turn_results_and_timing;
+use crate::utils::telemetry::parse_model_id;
+
+use super::analyze_helpers::{
+    PendingSpawn, evaluate_turn_results_and_timing, extract_pending_spawn,
+    extract_spawn_result_children, get_tool_call_id_from_step,
+};
 use super::cli_ops::{
     RunChecksFullModeKind, count_cli_logical_ops, count_mcp_logical_ops, get_canonical_tool_name,
     has_corrupted_agy_fast_args, inspect_cli_run_checks, inspect_mcp_run_checks,
@@ -12,7 +17,8 @@ use super::cli_parse::{
     extract_agy_fast_tool_name_with_args,
 };
 use super::ledger::{
-    AnalyzedSession, SessionBenchAccum, TurnTokenRecord, agy_fast_tool_index, merge_session_bench,
+    AnalyzedSession, ModelTransitionRecord, SessionBenchAccum, SubagentSpawnRecord,
+    TurnTokenRecord, agy_fast_tool_index, merge_session_bench,
 };
 use super::shell::is_readonly_search_shell;
 use super::types::{
@@ -45,12 +51,14 @@ pub fn analyze_single_session(
             },
             model_benches: Vec::new(),
             turns: Vec::new(),
+            spawns: Vec::new(),
+            model_transitions: Vec::new(),
         };
     }
 
-    let (acc, turns, first_ts_ms, last_ts_ms) = analyze_session_inner(session, None);
+    let primary = analyze_session_inner(session, session_id, None);
     let mut distinct_models: Vec<String> = Vec::new();
-    for t in &turns {
+    for t in &primary.turns {
         if !distinct_models
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&t.model))
@@ -62,38 +70,45 @@ pub fn analyze_single_session(
         distinct_models
             .into_iter()
             .map(|m| {
-                let (b, ..) = analyze_session_inner(session, Some(&m));
-                (m, b)
+                let pass = analyze_session_inner(session, session_id, Some(&m));
+                (m, pass.bench)
             })
             .collect()
     } else {
         Vec::new()
     };
 
-    let uses_agy_fast = acc.session_fast_calls > 0;
+    let uses_agy_fast = primary.bench.session_fast_calls > 0;
     AnalyzedSession {
         session_id: session_id.to_owned(),
         surface: surface.to_owned(),
         kind: session_kind,
         uses_agy_fast,
-        first_ts_ms,
-        last_ts_ms,
-        bench: acc,
+        first_ts_ms: primary.first_ts_ms,
+        last_ts_ms: primary.last_ts_ms,
+        bench: primary.bench,
         model_benches,
-        turns,
+        turns: primary.turns,
+        spawns: primary.spawns,
+        model_transitions: primary.model_transitions,
     }
+}
+
+struct SessionAnalysisPass {
+    bench: SessionBenchAccum,
+    turns: Vec<TurnTokenRecord>,
+    first_ts_ms: Option<i64>,
+    last_ts_ms: Option<i64>,
+    spawns: Vec<SubagentSpawnRecord>,
+    model_transitions: Vec<ModelTransitionRecord>,
 }
 
 #[inline(never)]
 fn analyze_session_inner(
     session: &LoadedSession,
+    session_id: &str,
     model_filter: Option<&str>,
-) -> (
-    SessionBenchAccum,
-    Vec<TurnTokenRecord>,
-    Option<i64>,
-    Option<i64>,
-) {
+) -> SessionAnalysisPass {
     let steps = &session.steps;
     let session_kind = session.identity.kind;
     let mut acc = SessionBenchAccum {
@@ -114,6 +129,11 @@ fn analyze_session_inner(
     let mut prev_planner_ms: Option<i64> = None;
     let mut prev_turn_had_user_input_between = false;
     let mut prev_turn_had_calls = false;
+    let mut prev_turn_model: Option<String> = None;
+    let mut saw_user_since_model = false;
+    let mut pending_spawns: VecDeque<PendingSpawn> = VecDeque::new();
+    let mut spawns: Vec<SubagentSpawnRecord> = Vec::new();
+    let mut transition_counts: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
 
     let mut prev_cache_ctx_tok: Option<f64> = None;
     let mut prev_cache_planner_ms: Option<i64> = None;
@@ -153,6 +173,56 @@ fn analyze_session_inner(
             prev_turn_had_user_input_between = true;
             prev_turn_had_calls = false;
             between_cache_user_input = true;
+            saw_user_since_model = true;
+            pending_spawns.clear();
+            continue;
+        }
+        if st == "GENERIC" {
+            if model_filter.is_none() && !pending_spawns.is_empty() {
+                let step_call_id = get_tool_call_id_from_step(step);
+                let any_pending_has_id = pending_spawns.iter().any(|p| p.call_id.is_some());
+                if let Some(cid) = step_call_id.as_deref()
+                    && any_pending_has_id
+                {
+                    let Some(idx) = pending_spawns
+                        .iter()
+                        .position(|p| p.call_id.as_deref() == Some(cid))
+                    else {
+                        continue;
+                    };
+                    if let Some(pending) = pending_spawns.remove(idx)
+                        && let Some((_, child_ids)) = extract_spawn_result_children(
+                            step.content.as_ref(),
+                            session_id,
+                            Some(pending.tool),
+                        )
+                    {
+                        for child_session_id in child_ids {
+                            spawns.push(SubagentSpawnRecord {
+                                tool: pending.tool.to_owned(),
+                                target: pending.target.clone(),
+                                requested_model: pending.requested_model.clone(),
+                                parent_active_model: pending.parent_active_model.clone(),
+                                child_session_id,
+                            });
+                        }
+                    }
+                } else if let Some((preferred_tool, child_ids)) =
+                    extract_spawn_result_children(step.content.as_ref(), session_id, None)
+                    && let Some(idx) = pending_spawns.iter().position(|p| p.tool == preferred_tool)
+                    && let Some(pending) = pending_spawns.remove(idx)
+                {
+                    for child_session_id in child_ids {
+                        spawns.push(SubagentSpawnRecord {
+                            tool: pending.tool.to_owned(),
+                            target: pending.target.clone(),
+                            requested_model: pending.requested_model.clone(),
+                            parent_active_model: pending.parent_active_model.clone(),
+                            child_session_id,
+                        });
+                    }
+                }
+            }
             continue;
         }
         if st == "SYSTEM_MESSAGE" {
@@ -205,6 +275,27 @@ fn analyze_session_inner(
         });
 
         let cur_model_label = cur_model.as_deref().unwrap_or("(unknown)");
+        let (
+            turn_model_switched,
+            turn_mid_turn_switch,
+            turn_cross_family_switch,
+            prev_model_for_transition,
+        ) = if let (Some(pm), Some(cm)) = (&prev_turn_model, &cur_model)
+            && pm != cm
+        {
+            let mid_turn = !saw_user_since_model;
+            let cross_family = parse_model_id(pm).family != parse_model_id(cm).family;
+            (true, mid_turn, cross_family, Some(pm.clone()))
+        } else {
+            (false, false, false, None)
+        };
+        if let Some(cm) = &cur_model {
+            prev_turn_model = Some(cm.clone());
+            saw_user_since_model = false;
+        }
+        if model_filter.is_none() {
+            pending_spawns.clear();
+        }
         if model_filter.is_some_and(|want| !cur_model_label.eq_ignore_ascii_case(want)) {
             prev_turn_had_user_input_between = false;
             if t_planner.is_some() {
@@ -244,6 +335,28 @@ fn analyze_session_inner(
 
         acc.has_planner = true;
         acc.llm_turns += 1;
+        if turn_model_switched {
+            if turn_mid_turn_switch {
+                acc.mid_turn_model_switches = acc.mid_turn_model_switches.saturating_add(1);
+                if turn_cross_family_switch {
+                    acc.cross_family_mid_turn_switches =
+                        acc.cross_family_mid_turn_switches.saturating_add(1);
+                }
+            }
+            if model_filter.is_none()
+                && let (Some(from_model), Some(to_model)) =
+                    (prev_model_for_transition, cur_model.as_ref())
+            {
+                let entry = transition_counts
+                    .entry((from_model, to_model.clone()))
+                    .or_insert((0, 0));
+                if turn_mid_turn_switch {
+                    entry.0 = entry.0.saturating_add(1);
+                } else {
+                    entry.1 = entry.1.saturating_add(1);
+                }
+            }
+        }
 
         if let Some(ms) = t_planner {
             first_ts_ms = Some(first_ts_ms.map_or(ms, |cur| cur.min(ms)));
@@ -369,12 +482,22 @@ fn analyze_session_inner(
                             }
                             _ => None,
                         };
-                        if prev_cache_had_plan_switch || between_cache_plan_notice {
-                            acc.cache_miss.plan_mode_switch += 1;
-                        } else if let (Some(pm), Some(cm)) = (&prev_cache_model, &cur_model)
+                        // A model change invalidates the KV cache regardless of Plan Mode:
+                        // Antigravity Orchestrator performs Planner<->Executor handoffs via
+                        // `enter_plan_mode`/`exit_plan_mode`, so cross-model switches must be
+                        // attributed to `model_switch` (and `orchestrator_handoff` when mid-turn)
+                        // while same-model plan transitions remain `plan_mode_switch`.
+                        if let (Some(pm), Some(cm)) = (&prev_cache_model, &cur_model)
                             && pm != cm
                         {
                             acc.cache_miss.model_switch += 1;
+                            if between_cache_user_input {
+                                acc.cache_miss.manual_model_switch += 1;
+                            } else {
+                                acc.cache_miss.orchestrator_handoff += 1;
+                            }
+                        } else if prev_cache_had_plan_switch || between_cache_plan_notice {
+                            acc.cache_miss.plan_mode_switch += 1;
                         } else if between_cache_error {
                             acc.cache_miss.error_retry += 1;
                         } else if valid_gap_sec.is_some_and(|g| g >= 60.0) {
@@ -442,6 +565,7 @@ fn analyze_session_inner(
         let mut agy_calls_this_turn: Vec<(usize, &TranscriptToolCall, &'static str)> = Vec::new();
         let mut turn_corrupted_agy_calls = 0u64;
         let mut turn_fast_calls = 0u64;
+        let mut turn_tool_calls = [0u32; 5];
         let mut turn_fast_ops = 0u64;
         let mut turn_total_ops = 0u64;
 
@@ -475,6 +599,12 @@ fn analyze_session_inner(
             for (call_idx, call) in calls.iter().enumerate() {
                 let name = call.name.as_deref().unwrap_or("");
                 let call_args = get_call_args(call);
+                if model_filter.is_none()
+                    && let Some(pending) =
+                        extract_pending_spawn(call, call_args.as_ref(), cur_model_label)
+                {
+                    pending_spawns.push_back(pending);
+                }
                 if name == "edit_file" {
                     acc.edit_file_calls += 1;
                     turn_total_ops += 1;
@@ -492,6 +622,7 @@ fn analyze_session_inner(
                         && let Some(tool_idx) = agy_fast_tool_index(cli_inv.tool)
                     {
                         acc.agy_fast_tool_calls[tool_idx] += 1;
+                        turn_tool_calls[tool_idx] = turn_tool_calls[tool_idx].saturating_add(1);
                         acc.agy_cli_calls += 1;
                         acc.session_fast_calls += 1;
                         turn_fast_calls += 1;
@@ -533,6 +664,7 @@ fn analyze_session_inner(
                     && let Some(tool_idx) = agy_fast_tool_index(fast_tool)
                 {
                     acc.agy_fast_tool_calls[tool_idx] += 1;
+                    turn_tool_calls[tool_idx] = turn_tool_calls[tool_idx].saturating_add(1);
                     if name == "call_mcp_tool" {
                         acc.agy_lazy_calls += 1;
                     } else {
@@ -644,6 +776,8 @@ fn analyze_session_inner(
             agy_fast_logical_ops: u32::try_from(turn_fast_ops).unwrap_or(u32::MAX),
             total_logical_ops: u32::try_from(turn_total_ops).unwrap_or(u32::MAX),
             cache_miss: turn_cache_miss,
+            agy_fast_tool_calls: turn_tool_calls,
+            mid_turn_model_switch: turn_mid_turn_switch,
         });
     }
 
@@ -654,7 +788,29 @@ fn analyze_session_inner(
         acc.tool_media_count = session_tool_media_count;
     }
 
-    (acc, turns, first_ts_ms, last_ts_ms)
+    let model_transitions: Vec<ModelTransitionRecord> = transition_counts
+        .into_iter()
+        .map(|((from_model, to_model), (mid_turn_count, manual_count))| {
+            let cross_family =
+                parse_model_id(&from_model).family != parse_model_id(&to_model).family;
+            ModelTransitionRecord {
+                from_model,
+                to_model,
+                mid_turn_count,
+                manual_count,
+                cross_family,
+            }
+        })
+        .collect();
+
+    SessionAnalysisPass {
+        bench: acc,
+        turns,
+        first_ts_ms,
+        last_ts_ms,
+        spawns,
+        model_transitions,
+    }
 }
 
 pub fn analyze_transcript_sessions(sessions: &[LoadedSession]) -> BenchmarkMetrics {

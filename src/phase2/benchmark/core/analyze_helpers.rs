@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
-use serde_json::Value;
+use regex::Regex;
+use serde_json::{Map, Value};
 
 use super::types::{
     AGY_BUDGET_TRUNCATED_RE, AGY_ERROR_HEAD_RE, AGY_MAX_RESULTS_CAPPED_RE, AGY_SPILL_FOOTER_RE,
@@ -37,7 +39,7 @@ fn get_tool_call_id_from_call(call: &TranscriptToolCall) -> Option<String> {
     None
 }
 
-fn get_tool_call_id_from_step(step: &TranscriptStep) -> Option<String> {
+pub(super) fn get_tool_call_id_from_step(step: &TranscriptStep) -> Option<String> {
     for val in [&step.tool_call_id, &step.call_id, &step.id] {
         if let Some(s) = value_as_non_empty_str(val.as_ref()) {
             return Some(s.to_string());
@@ -522,4 +524,164 @@ pub fn format_diagnostics_markdown(diagnostics: &[BenchmarkDiagnostic]) -> Strin
         lines.push(format!("- [{}] {}", d.severity, d.message));
     }
     lines.join("\n")
+}
+
+pub(super) struct PendingSpawn {
+    pub call_id: Option<String>,
+    pub tool: &'static str,
+    pub target: String,
+    pub requested_model: Option<String>,
+    pub parent_active_model: String,
+}
+
+static SUBAGENT_CONVERSATION_ID_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#""(conversationId|conversation_id)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._-]{3,63})""#)
+        .ok()
+});
+
+fn unwrap_transcript_arg_str(val: Option<&Value>) -> Option<String> {
+    let raw = val?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() >= 2
+        && raw.starts_with('"')
+        && raw.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(raw)
+    {
+        let trimmed = inner.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    Some(raw.to_owned())
+}
+
+fn obj_get_either<'a>(obj: &'a Map<String, Value>, a: &str, b: &str) -> Option<&'a Value> {
+    obj.get(a).or_else(|| obj.get(b))
+}
+
+pub(super) fn extract_pending_spawn(
+    call: &TranscriptToolCall,
+    call_args: Option<&Map<String, Value>>,
+    active_model: &str,
+) -> Option<PendingSpawn> {
+    match call.name.as_deref()? {
+        "invoke_subagent" => {
+            let target = call_args
+                .and_then(|o| {
+                    unwrap_transcript_arg_str(obj_get_either(o, "TypeName", "type_name"))
+                        .or_else(|| unwrap_transcript_arg_str(obj_get_either(o, "Role", "role")))
+                })
+                .unwrap_or_else(|| "subagent".to_owned());
+            let requested_model = call_args
+                .and_then(|o| unwrap_transcript_arg_str(obj_get_either(o, "Model", "model")));
+            Some(PendingSpawn {
+                call_id: get_tool_call_id_from_call(call),
+                tool: "invoke_subagent",
+                target,
+                requested_model,
+                parent_active_model: active_model.to_owned(),
+            })
+        }
+        "swarm" => {
+            let obj = call_args?;
+            let action = unwrap_transcript_arg_str(obj_get_either(obj, "action", "Action"))?;
+            if !action.eq_ignore_ascii_case("add") {
+                return None;
+            }
+            let target = unwrap_transcript_arg_str(obj_get_either(obj, "name", "Name"))
+                .unwrap_or_else(|| "worker".to_owned());
+            let requested_model = unwrap_transcript_arg_str(obj_get_either(obj, "model", "Model"));
+            Some(PendingSpawn {
+                call_id: get_tool_call_id_from_call(call),
+                tool: "swarm",
+                target,
+                requested_model,
+                parent_active_model: active_model.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn collect_conversation_ids_from_json(
+    value: &Value,
+    parent_session_id: &str,
+    out: &mut Vec<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            for key in ["conversation_id", "conversationId"] {
+                if let Some(child_id) = map.get(key).and_then(Value::as_str).map(str::trim)
+                    && !child_id.is_empty()
+                    && child_id != parent_session_id
+                    && !out.iter().any(|x| x == child_id)
+                {
+                    out.push(child_id.to_owned());
+                }
+            }
+            for v in map.values() {
+                collect_conversation_ids_from_json(v, parent_session_id, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_conversation_ids_from_json(item, parent_session_id, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn extract_spawn_result_children(
+    content: Option<&Value>,
+    parent_session_id: &str,
+    expected_tool: Option<&'static str>,
+) -> Option<(&'static str, Vec<String>)> {
+    let allow_subagent = expected_tool.is_none_or(|t| t == "invoke_subagent");
+    let allow_swarm = expected_tool.is_none_or(|t| t == "swarm");
+
+    match content? {
+        Value::String(s) => {
+            let stripped = strip_host_metadata_prefix(s);
+            let body = stripped.trim();
+            if allow_subagent && body.starts_with("Created the following subagent:") {
+                let re = SUBAGENT_CONVERSATION_ID_RE.as_ref()?;
+                let mut ids = Vec::new();
+                for caps in re.captures_iter(body) {
+                    let Some(id_m) = caps.get(2) else {
+                        continue;
+                    };
+                    let child_id = id_m.as_str();
+                    if child_id == parent_session_id || ids.iter().any(|x| x == child_id) {
+                        continue;
+                    }
+                    ids.push(child_id.to_owned());
+                }
+                return (!ids.is_empty()).then_some(("invoke_subagent", ids));
+            }
+            if allow_swarm
+                && body.starts_with('{')
+                && let Ok(parsed) = serde_json::from_str::<Value>(body)
+                && parsed
+                    .as_object()
+                    .and_then(|o| o.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("added")
+            {
+                let mut ids = Vec::new();
+                collect_conversation_ids_from_json(&parsed, parent_session_id, &mut ids);
+                return (!ids.is_empty()).then_some(("swarm", ids));
+            }
+            None
+        }
+        other @ Value::Object(map) => {
+            if allow_swarm && map.get("status").and_then(Value::as_str) == Some("added") {
+                let mut ids = Vec::new();
+                collect_conversation_ids_from_json(other, parent_session_id, &mut ids);
+                return (!ids.is_empty()).then_some(("swarm", ids));
+            }
+            None
+        }
+        _ => None,
+    }
 }

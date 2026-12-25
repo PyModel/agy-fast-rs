@@ -124,6 +124,9 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
         merged
             .gap_markers
             .extend(src.read.gap_markers.iter().cloned());
+        merged
+            .hook_attributions
+            .extend(src.read.hook_attributions.iter().cloned());
         merged.corrupt_lines += src.read.corrupt_lines;
         merged.files_read += src.read.files_read;
         merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
@@ -131,6 +134,7 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
     }
     if sources.len() > 1 {
         merged.events.sort_by_key(|ev| ev.ts_ms);
+        merged.hook_attributions.sort_by_key(|ev| ev.ts_ms);
     }
     merged
 }

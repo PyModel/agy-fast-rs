@@ -57,6 +57,9 @@ pub struct ReadEventsResult {
     pub events: Vec<TelemetryEvent>,
     /// `telemetry_gap` records: not calls, only carriers of [`TelemetryEvent::dropped`].
     pub gap_markers: Vec<TelemetryEvent>,
+    /// `hook_attribution` records emitted by `PostToolUse` for live `agy-fast` model/effort
+    /// visibility without double-counting calls in `events`.
+    pub hook_attributions: Vec<TelemetryEvent>,
     pub corrupt_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
@@ -456,6 +459,7 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
             }
             match serde_json::from_str::<TelemetryEvent>(trimmed) {
                 Ok(ev) if ev.is_gap_marker() => result.gap_markers.push(ev),
+                Ok(ev) if ev.is_hook_attribution() => result.hook_attributions.push(ev),
                 Ok(ev) => result.events.push(ev),
                 Err(_) => result.corrupt_lines += 1,
             }

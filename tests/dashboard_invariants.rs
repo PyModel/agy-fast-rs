@@ -72,6 +72,12 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
         error_code: (!ok).then(|| "tool_error".to_owned()),
         error_summary: summary.map(sanitize_diagnostic_summary),
         dropped: 0,
+        model: None,
+        effort: None,
+        session_key: None,
+        root_session_key: None,
+        trace_id: None,
+        observed_tool: None,
     }
 }
 

@@ -552,6 +552,8 @@ where
             let input_bytes = telemetry_paths.as_ref().map_or(0, |_| {
                 crate::utils::telemetry::estimate_json_map_bytes(&args)
             });
+            let trace_attr = crate::protocol::mcp::current_request_trace_context()
+                .map(|ctx| crate::utils::telemetry::EventAttribution::from_trace_context(&ctx));
             match resolver.resolve(tool_name, args) {
                 Ok((resolved_args, effective_cwd)) => {
                     if let (Some(paths), Some(started)) = (telemetry_paths, started) {
@@ -564,7 +566,7 @@ where
                         let total_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
-                        let ev = crate::utils::telemetry::build_event(
+                        let mut ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),
                             &effective_cwd,
@@ -576,6 +578,9 @@ where
                             res.is_error,
                             &stats,
                         );
+                        if let Some(ref attr) = trace_attr {
+                            ev.apply_attribution(attr);
+                        }
                         crate::utils::telemetry::enqueue_mcp_event(ev, paths);
                         Ok(res)
                     } else {
@@ -589,7 +594,7 @@ where
                         let emitted = u64::try_from(error.len()).unwrap_or(u64::MAX);
                         let fallback_cwd = (resolver.process_cwd)();
                         let stats = crate::utils::telemetry::CallStats::default();
-                        let ev = crate::utils::telemetry::build_event(
+                        let mut ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),
                             &fallback_cwd,
@@ -601,6 +606,9 @@ where
                             true,
                             &stats,
                         );
+                        if let Some(ref attr) = trace_attr {
+                            ev.apply_attribution(attr);
+                        }
                         crate::utils::telemetry::enqueue_mcp_event(ev, paths);
                     }
                     Ok(McpToolResult {

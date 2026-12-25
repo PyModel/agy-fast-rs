@@ -37,7 +37,14 @@ pub(super) fn format_cache_miss_rows(a: &CacheMissAttribution) -> Vec<String> {
     if a.total > 0 || a.compaction_resets > 0 || a.context_dilution_turns > 0 {
         let mut extras = Vec::new();
         if a.model_switch > 0 {
-            extras.push(format!("model:{}", a.model_switch));
+            if a.orchestrator_handoff > 0 || a.manual_model_switch > 0 {
+                extras.push(format!(
+                    "model:{} (orch:{}, manual:{})",
+                    a.model_switch, a.orchestrator_handoff, a.manual_model_switch
+                ));
+            } else {
+                extras.push(format!("model:{}", a.model_switch));
+            }
         }
         if a.compaction_resets > 0 {
             extras.push(format!("compact:{}", a.compaction_resets));

@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
+use crate::utils::telemetry::TraceContext;
 use crate::utils::utf16::js_trim;
 
 /// Maximum permitted `NDJSON` line or `Content-Length` payload size in bytes (64 MiB).
@@ -161,11 +162,23 @@ struct PendingRoots {
 type Delivery = Box<dyn FnOnce() + Send>;
 tokio::task_local! {
     static ON_DELIVERY: std::cell::Cell<Option<Delivery>>;
+    static REQUEST_TRACE_CONTEXT: TraceContext;
 }
 
 /// A tool may defer state changes until its entire result survives framing and flush.
 pub(crate) fn on_delivery(callback: impl FnOnce() + Send + 'static) {
     let _ = ON_DELIVERY.try_with(|slot| slot.set(Some(Box::new(callback))));
+}
+
+/// Request-scoped SEP-414 `_meta` trace context for the currently executing MCP `tools/call`.
+///
+/// Strictly isolated per JSON-RPC request; never leaks across interleaved calls on one stdio pipe.
+#[must_use]
+pub(crate) fn current_request_trace_context() -> Option<TraceContext> {
+    REQUEST_TRACE_CONTEXT
+        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
+        .ok()
+        .flatten()
 }
 
 struct OutgoingFrame {
@@ -242,6 +255,7 @@ struct PendingToolCall {
     args: Map<String, Value>,
     wait_roots_seq: Option<u64>,
     progress_token: Option<Value>,
+    trace_context: TraceContext,
     use_content_length: bool,
     _pending_permit: OwnedSemaphorePermit,
 }
@@ -301,7 +315,7 @@ fn request_id_key(id: &Value) -> Option<String> {
 
 enum PreparedDispatch {
     Ready(Option<Value>),
-    Pending(PendingToolCall),
+    Pending(Box<PendingToolCall>),
 }
 
 /// Async MCP stdio `JSON-RPC` 2.0 server.
@@ -424,7 +438,7 @@ impl McpStdioServer {
         match prepared {
             PreparedDispatch::Ready(resp) => resp,
             PreparedDispatch::Pending(call) => {
-                let frame = execute_tool_call(&self.inner, call, None).await;
+                let frame = execute_tool_call(&self.inner, *call, None).await;
                 for deliver in frame.deliveries {
                     deliver();
                 }
@@ -762,7 +776,7 @@ async fn dispatch_raw_json(
                 PreparedDispatch::Pending(call) => {
                     slots.push(None);
                     let call_id = call.id.clone();
-                    let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
+                    let guard = spawn_tracked_tool_call(inner, *call, out_tx.clone());
                     pending_tasks.push((idx, call_id, guard));
                 }
             }
@@ -813,7 +827,7 @@ async fn dispatch_raw_json(
                 let _ = out_tx.send(frame).await;
             }
             let call_id = call.id.clone();
-            let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
+            let guard = spawn_tracked_tool_call(inner, *call, out_tx.clone());
             let tx_clone = out_tx.clone();
             join_set.spawn(async move {
                 match guard.join().await {

@@ -143,6 +143,10 @@ pub struct TokenTotals {
 #[serde(rename_all = "camelCase")]
 pub struct ModelTokenStats {
     pub model: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub effort: String,
     pub sessions: u64,
     pub llm_turns: u64,
     pub input_tokens: u64,
@@ -152,6 +156,78 @@ pub struct ModelTokenStats {
     pub estimated_thinking_tokens: u64,
     pub cache_hit_rate: f64,
     pub agy_fast_calls: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agy_fast_by_tool: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffortTokenStats {
+    pub effort: String,
+    pub sessions: u64,
+    pub llm_turns: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_thinking_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub agy_fast_calls: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agy_fast_by_tool: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTransitionRow {
+    pub from_model: String,
+    pub to_model: String,
+    pub mid_turn_count: u64,
+    pub manual_count: u64,
+    pub cross_family: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestratorSummary {
+    pub sessions: u64,
+    pub cross_family_sessions: u64,
+    pub mid_turn_switches: u64,
+    pub cross_family_switches: u64,
+    pub handoff_cache_misses: u64,
+    pub manual_switch_cache_misses: u64,
+    pub agy_fast_turns: u64,
+    pub agy_fast_calls: u64,
+    pub total_tokens: u64,
+    pub top_transitions: Vec<ModelTransitionRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InheritancePatternRow {
+    pub tool: String,
+    pub requested_mode: String,
+    pub parent_active_model: String,
+    pub child_primary_model: String,
+    pub count: u64,
+    pub exact_match: bool,
+    pub effort_downgraded: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentInheritanceSummary {
+    pub total_spawns: u64,
+    pub linked_spawns: u64,
+    pub unlinked_spawns: u64,
+    pub inherit_spawns: u64,
+    pub tier_alias_spawns: u64,
+    pub explicit_override_spawns: u64,
+    pub orchestrator_parent_spawns: u64,
+    pub executor_step_inherited_spawns: u64,
+    pub effort_downgraded_spawns: u64,
+    pub child_orchestrator_spawns: u64,
+    pub patterns: Vec<InheritancePatternRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +271,12 @@ pub struct SessionLedgerRow {
     pub first_ts_ms: Option<i64>,
     pub last_ts_ms: Option<i64>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub is_orchestrator: bool,
+    #[serde(default)]
+    pub mid_turn_model_switches: u64,
     pub llm_turns: u64,
     pub total_logical_ops: u64,
     pub agy_fast_calls: u64,
@@ -216,8 +298,14 @@ pub struct TranscriptSection {
     pub metrics: BenchmarkMetrics,
     pub usage_split: UsageSplitMetrics,
     pub by_model: Vec<ModelTokenStats>,
+    #[serde(default)]
+    pub by_effort: Vec<EffortTokenStats>,
     pub by_surface: Vec<SurfaceTokenStats>,
     pub by_session_kind: Vec<SessionKindTokenStats>,
+    #[serde(default)]
+    pub orchestrator: OrchestratorSummary,
+    #[serde(default)]
+    pub subagent_inheritance: SubagentInheritanceSummary,
     pub sessions: Vec<SessionLedgerRow>,
     pub skipped_files: Vec<SkippedTranscriptFile>,
     pub skipped_files_count: usize,

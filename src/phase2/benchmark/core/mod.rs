@@ -23,7 +23,8 @@ pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_ag
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub use ledger::{
-    AnalyzedSession, SessionBenchAccum, TurnTokenRecord, build_usage_split_from_analyzed,
+    AGY_FAST_TOOL_ORDER, AnalyzedSession, ModelTransitionRecord, SessionBenchAccum,
+    SubagentSpawnRecord, TurnTokenRecord, build_usage_split_from_analyzed,
     build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,
     filter_session_bench_for_model, merge_session_bench, redact_session_id,
 };
@@ -33,6 +34,11 @@ pub(crate) use shell::count_readonly_searches;
 #[must_use]
 pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
     cli_parse::extract_agy_fast_cli_invocation(cmd).is_some()
+}
+
+#[must_use]
+pub(crate) fn extract_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+    cli_parse::extract_agy_fast_cli_invocation(cmd).map(|inv| inv.tool)
 }
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,

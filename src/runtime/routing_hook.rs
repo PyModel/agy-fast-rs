@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::phase2::benchmark::core::{count_readonly_searches, is_agy_fast_cli_command};
+use crate::phase2::benchmark::core::{
+    count_readonly_searches, extract_agy_fast_cli_tool, is_agy_fast_cli_command,
+};
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
@@ -113,6 +115,25 @@ fn post_tool_failed(payload: &Value) -> bool {
         || payload.get("toolResult").is_some_and(is_error_status)
 }
 
+fn is_agy_fast_mcp_call_args(args: &serde_json::Map<String, Value>) -> bool {
+    let server_matches = [
+        "ServerName",
+        "serverName",
+        "server_name",
+        "server",
+        "mcpServer",
+        "mcp_server",
+    ]
+    .into_iter()
+    .filter_map(|k| args.get(k).and_then(Value::as_str))
+    .any(|s| mentions_agy_fast(s) || s == "fast");
+    let tool_matches = ["ToolName", "toolName", "tool_name"]
+        .into_iter()
+        .filter_map(|k| args.get(k).and_then(Value::as_str))
+        .any(|s| s.starts_with("mcp_agy-fast_"));
+    server_matches || tool_matches
+}
+
 fn observe(tool_call: &Value) -> Observed {
     if is_error_status(tool_call) {
         return Observed::Other;
@@ -138,25 +159,10 @@ fn observe(tool_call: &Value) -> Observed {
         // explicit server/tool name keys only so arbitrary arguments (e.g. searching for "agy-fast"
         // or "fast" on another MCP server) never reset search tracking or mark MCP as available.
         Some("mcp_tool" | "call_mcp_tool") => {
-            let calls_agy_fast = args.and_then(Value::as_object).is_some_and(|a| {
-                let server_matches = [
-                    "ServerName",
-                    "serverName",
-                    "server_name",
-                    "server",
-                    "mcpServer",
-                    "mcp_server",
-                ]
-                .into_iter()
-                .filter_map(|k| a.get(k).and_then(Value::as_str))
-                .any(|s| mentions_agy_fast(s) || s == "fast");
-                let tool_matches = ["ToolName", "toolName", "tool_name"]
-                    .into_iter()
-                    .filter_map(|k| a.get(k).and_then(Value::as_str))
-                    .any(|s| s.starts_with("mcp_agy-fast_"));
-                server_matches || tool_matches
-            });
-            if calls_agy_fast {
+            if args
+                .and_then(Value::as_object)
+                .is_some_and(is_agy_fast_mcp_call_args)
+            {
                 Observed::AgyFastMcp
             } else {
                 Observed::Other
@@ -304,6 +310,74 @@ fn workspace_of(payload: &Value) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn canonical_agy_fast_tool(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("mcp_agy-fast_fast_")
+        .or_else(|| trimmed.strip_prefix("mcp_agy-fast_"))
+        .unwrap_or(trimmed);
+    match stripped {
+        "batch_search" => Some("batch_search"),
+        "apply_edits" => Some("apply_edits"),
+        "read_slices" => Some("read_slices"),
+        "quick_outline" => Some("quick_outline"),
+        "run_checks" => Some("run_checks"),
+        _ => None,
+    }
+}
+
+fn observed_agy_fast_tool(tool_call: &Value) -> Option<&'static str> {
+    let args = tool_call.get("args");
+    match tool_call.get("name").and_then(Value::as_str) {
+        Some("run_command") => {
+            let cmd = args
+                .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
+                .and_then(Value::as_str)?;
+            extract_agy_fast_cli_tool(cmd)
+        }
+        Some("mcp_tool" | "call_mcp_tool") => {
+            let obj = args.and_then(Value::as_object)?;
+            if !is_agy_fast_mcp_call_args(obj) {
+                return None;
+            }
+            let mut saw_explicit_key = false;
+            for key in ["ToolName", "toolName", "tool_name"] {
+                if let Some(name) = obj.get(key).and_then(Value::as_str) {
+                    saw_explicit_key = true;
+                    if let Some(tool) = canonical_agy_fast_tool(name) {
+                        return Some(tool);
+                    }
+                }
+            }
+            if !saw_explicit_key && let Some(name) = obj.get("name").and_then(Value::as_str) {
+                return canonical_agy_fast_tool(name);
+            }
+            None
+        }
+        Some(name) if name.starts_with("mcp_agy-fast_") => canonical_agy_fast_tool(name),
+        _ => None,
+    }
+}
+
+fn emit_hook_tool_attribution(payload: &Value, observed_tool: &str) {
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return;
+    }
+    let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
+    if attr.model.is_none() && attr.trace_id.is_none() {
+        return;
+    }
+    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+        return;
+    };
+    let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
+        &workspace_of(payload),
+        observed_tool,
+        &attr,
+    );
+    crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
 fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitted: usize) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
@@ -312,7 +386,7 @@ fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitte
         return;
     };
     let stats = crate::utils::telemetry::CallStats::default();
-    let ev = crate::utils::telemetry::build_event(
+    let mut ev = crate::utils::telemetry::build_event(
         crate::utils::telemetry::TelemetrySurface::Hook,
         tool,
         &workspace_of(payload),
@@ -324,6 +398,8 @@ fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitte
         false,
         &stats,
     );
+    let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
+    ev.apply_attribution(&attr);
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
@@ -440,6 +516,9 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
         Some("PostToolUse") => {
             if post_tool_failed(payload) {
                 return EMPTY.into();
+            }
+            if let Some(observed_tool) = payload.get("toolCall").and_then(observed_agy_fast_tool) {
+                emit_hook_tool_attribution(payload, observed_tool);
             }
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
                 Observed::Search => Some(SEARCH),

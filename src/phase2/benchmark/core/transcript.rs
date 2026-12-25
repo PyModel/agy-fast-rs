@@ -178,6 +178,7 @@ fn load_windowed_transcript(
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
     let mut last_planner_had_agy_fast = false;
+    let mut last_planner_had_spawn = false;
     let mut last_planner_had_calls = false;
     let malformed = for_each_transcript_line(file_path, |line| {
         if has_valid_step
@@ -190,6 +191,7 @@ fn load_windowed_transcript(
         }
         if has_valid_step
             && !last_planner_had_agy_fast
+            && !last_planner_had_spawn
             && memmem::find(line.as_bytes(), b"\"GENERIC\"").is_some()
             && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(line)
             && slim.step_type.as_deref() == Some("GENERIC")
@@ -209,10 +211,12 @@ fn load_windowed_transcript(
                     match step.step_type.as_deref() {
                         Some("USER_INPUT") => {
                             last_planner_had_agy_fast = false;
+                            last_planner_had_spawn = false;
                             last_planner_had_calls = false;
                         }
                         Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
                             last_planner_had_agy_fast = false;
+                            last_planner_had_spawn = false;
                         }
                         Some("PLANNER_RESPONSE") => {
                             let calls = step.tool_calls.as_deref().unwrap_or(&[]);
@@ -220,6 +224,9 @@ fn load_windowed_transcript(
                             last_planner_had_agy_fast = calls
                                 .iter()
                                 .any(|c| extract_agy_fast_tool_name(c).is_some());
+                            last_planner_had_spawn = calls.iter().any(|c| {
+                                matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm"))
+                            });
                         }
                         _ => {}
                     }

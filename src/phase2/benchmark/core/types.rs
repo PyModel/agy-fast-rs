@@ -110,6 +110,13 @@ pub struct CacheMissAttribution {
     pub total: u64,
     pub plan_mode_switch: u64,
     pub model_switch: u64,
+    /// Subset of `model_switch` where the model changed mid-turn without an intervening `USER_INPUT`
+    /// (Orchestrator Planner↔Executor handoffs or automatic mid-turn switches).
+    #[serde(default)]
+    pub orchestrator_handoff: u64,
+    /// Subset of `model_switch` where the model changed across a `USER_INPUT` turn boundary.
+    #[serde(default)]
+    pub manual_model_switch: u64,
     pub error_retry: u64,
     pub active_slow_gap: u64,
     pub idle_or_wait_gap: u64,
