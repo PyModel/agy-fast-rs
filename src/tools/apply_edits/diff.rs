@@ -537,13 +537,16 @@ pub(super) fn build_compact_diff_for_create(
 }
 
 pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: usize) -> String {
-    if diff_blocks.is_empty() || max_bytes < 140 {
+    if diff_blocks.is_empty() {
         return String::new();
     }
-    let joined = diff_blocks.join("\n");
-    if joined.len() <= max_bytes {
-        return joined;
+    if max_bytes >= 140 {
+        let joined = diff_blocks.join("\n");
+        if joined.len() <= max_bytes {
+            return joined;
+        }
     }
+    crate::utils::telemetry::record_wire_clamped();
 
     let footer = "\n... [diff truncated to fit 9600B budget; line stats above remain complete]";
     if max_bytes < footer.len() + 80 {

@@ -53,7 +53,7 @@ flowchart TD
 | 内存安全 | 整个 crate 启用 `unsafe_code = "forbid"`；纯 Rust TLS（`rustls`），无 OpenSSL，无 Node.js |
 | 文件读取与符号链接 | 使用 `O_NOFOLLOW` 对常规文件做有上限的读取（`read_regular_file_nofollow_bounded`），在 Unix 上验证所有者 UID，对破坏性操作的目标明确拒绝符号链接 |
 | 写入限制 | `apply_edits` 按词法解析路径（`normalize_lexical`），默认拒绝写入 `cwd` 之外；多块/多文件编辑失败时原子回滚，除非设置 `bestEffort: true` |
-| 子进程管理 | RAII 进程组清理（`terminate_active_children`），有上限的管道读取（不会因超过 64 KiB 而死锁），所有 `agy` CLI 和 `doctor` 探测都有超时上限 |
+| 子进程管理 | RAII 进程组清理（`shutdown_children`），有上限的管道读取（不会因超过 64 KiB 而死锁），所有 `agy` CLI 和 `doctor` 探测都有超时上限 |
 | 供应链与安装器 | `scripts/install.sh` 和 `scripts/install.ps1` 在解压前强制校验 SHA-256，失败即中止；发布产物附带 GitHub SLSA 证明；`updater.rs` 只允许通过 HTTPS 访问白名单中的 GitHub 主机，并检测标签劫持 |
 | 命令 shim | `shims.rs` 拒绝覆盖不受管理的现有可执行文件或无关的符号链接，只删除经验证属于被卸载插件的 shim |
 | 钩子失败模式 | `SessionStart` 钩子捕获 panic（`catch_unwind`），限制 stdin 等待时间，失败时输出 `{}` 放行，因此绝不会阻塞 Antigravity 会话 |

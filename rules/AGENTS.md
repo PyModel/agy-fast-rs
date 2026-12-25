@@ -4,7 +4,7 @@ Read only needed lines. Each MCP, edit or shell call costs a turn, so batch one 
 
 - 2-20 searches/git reads: `batch_search {queries: [{type: text|regex|glob|fuzzy|symbol|related|bm25|impact|git, pattern, path?, glob?, dedup?, groupNoisy?, enclosing?}]}`
 - 1-2 small files: parallel `read_file`. 3+/large: `quick_outline {paths, mode: "skeleton"}`, ranged `read_file`; bodies/ranges/pack: `read_slices {symbols: ["path::name"], lineRanges: ["path:s-e"], delta?}` or `{pack: {query}}` (`slices`: JSON string).
-- 2+ hunks/files: `apply_edits {edits: "[{\"path\",\"hunks\":[{\"target\",\"replacement\"}]}]", verify?}` (JSON array string; or `create`). Copy unique `target`.
+- 2+ hunks/files: `apply_edits {edits: "[{\"path\",\"hunks\":[{\"target\",\"replacement\"}]},{\"path\",\"create\"}]", verify?}` (JSON array string). Copy unique `target`.
 - 2-12 checks: `run_checks {commands: [{command}]}`. Each `<=45s`, no servers.
 
 Call `mcp_agy-fast_fast_<tool>`, or `call_mcp_tool` with `ServerName: "agy-fast_fast"` and an absolute `cwd`. Never open its schema files.

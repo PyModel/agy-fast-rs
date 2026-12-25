@@ -53,7 +53,7 @@ flowchart TD
 | Memory safety | `unsafe_code = "forbid"` crate-wide; pure-Rust TLS (`rustls`), no OpenSSL, no Node.js |
 | File reads & symlinks | `O_NOFOLLOW` bounded regular-file reads (`read_regular_file_nofollow_bounded`), owner UID verification on Unix, explicit symlink refusal on destructive targets |
 | Write containment | `apply_edits` resolves paths lexically (`normalize_lexical`) and refuses writes outside `cwd` by default; atomic rollback on multi-hunk/multi-file failure unless `bestEffort: true` |
-| Subprocess hygiene | RAII process-group cleanup (`terminate_active_children`), bounded pipe readers (no >64 KiB deadlock), bounded timeouts on all `agy` CLI and `doctor` probes |
+| Subprocess hygiene | RAII process-group cleanup (`shutdown_children`), bounded pipe readers (no >64 KiB deadlock), bounded timeouts on all `agy` CLI and `doctor` probes |
 | Supply chain & installers | `scripts/install.sh` and `scripts/install.ps1` enforce fail-closed SHA-256 verification before extraction; release artifacts include GitHub SLSA attestations; `updater.rs` enforces HTTPS-only allowlisted GitHub hosts and tag-hijack detection |
 | Bin shims | `shims.rs` refuses to overwrite existing unmanaged executables or unrelated symlinks, and only removes shims verified to belong to the uninstalled plugin |
 | Hook failure mode | `SessionStart` hook catches panics (`catch_unwind`), enforces bounded stdin timeout, and fails open with `{}` so it never blocks an Antigravity session |

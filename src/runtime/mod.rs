@@ -15,7 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::utils::exec_utils::terminate_active_children;
+use crate::tools::apply_edits::{drain_active_edits, refuse_new_edits};
+use crate::utils::exec_utils::shutdown_children;
 
 pub use cli_runner::{
     CliCanonicalTool, format_cli_usage, resolve_cli_tool_alias, run_agy_fast_cli,
@@ -29,6 +30,8 @@ pub use mcp_server_core::{
 pub use session_start::run_session_start;
 
 const CLI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound for file writes and rollbacks that have already started. An idle server does not wait.
+const EDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOOK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 /// `PreInvocation` runs before every model call, so the payload read stays short.
 const ROUTING_STDIN_TIMEOUT_MS: u64 = 1000;
@@ -317,9 +320,14 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                     () = server.listen(tokio::io::stdin(), tokio::io::stdout()) => ServerExit::StdinClosed,
                     () = wait_for_shutdown_signal() => ServerExit::Signal,
                 };
-                let _ = std::io::stdout().flush();
-                terminate_active_children();
-                crate::tools::apply_edits::wait_for_pending_edit_commit(CLI_SHUTDOWN_TIMEOUT).await;
+                // Do not flush stdout here. `listen` flushes each reply, and a flush blocks for as long
+                // as the host does not read.
+                //
+                // The order matters. First no new write, then no new command, so that an edit still
+                // waiting for its verify rolls back. Then only file writes and rollbacks remain.
+                refuse_new_edits();
+                shutdown_children();
+                drain_active_edits(EDIT_DRAIN_TIMEOUT).await;
                 exit
             });
             crate::utils::telemetry::flush_on_shutdown();

@@ -12,6 +12,9 @@ Branch: `fix/live-telemetry-and-reliability` (base: `origin/main` `d3f3c75`).
 - [x] `S6` MCP server tracks shutdown-signal exit (`SIGTERM` / `Ctrl-C`) and uses a `5 ms` runtime shutdown timeout after cleanup so it exits immediately instead of hanging `2 s` on `tokio::io::stdin()` and triggering host `SIGKILL`.
 - [x] `S7` `bundle::sync_staged_dir_in_place_atomically` skips replacing regular files whose bytes and permissions already match the staged copy, avoiding redundant watcher churn on unchanged `mcp_config.json` / `hooks.json`.
 - [x] `S8` `telemetry::build_event` and `cli_runner::exec` rely strictly on explicit `stats.wire_clamped` recorded at every real truncation/spill boundary instead of grepping arbitrary output text tails.
+- [x] `S6b` After a stop signal the server refuses new edit commits and new child processes, then waits only for writes and rollbacks that already started. A guarded edit (`rollbackOnVerifyFail`) whose verify did not pass is rolled back, and shutdown does not wait for the verify command.
+- [x] `S8b` `wire_clamped` is also recorded for a cut `diff`, omitted applied-file lines, errors formatted inside blocking edit workers, and the final 16 KiB MCP reply limit.
+- [x] `F6` A non-string `create` is rejected with what `create` must hold and an example that uses it; the default and compact rules show `create` inside an edit object.
 - [x] `V3` Fail-before-fix regression tests pass for `S1`–`S8` (8/8 verified failing on `origin/main` and passing on candidate), all maintained source files stay `<= 1,000` lines, and full `./scripts/check.sh` + release build pass.
 
 ---

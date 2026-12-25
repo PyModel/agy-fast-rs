@@ -161,6 +161,8 @@ struct PendingRoots {
 type Delivery = Box<dyn FnOnce() + Send>;
 tokio::task_local! {
     static ON_DELIVERY: std::cell::Cell<Option<Delivery>>;
+    /// ID of the request that the running tool answers. It uses part of the reply limit.
+    static REPLY_ID: Value;
 }
 
 /// A tool may defer state changes until its entire result survives framing and flush.
@@ -840,4 +842,5 @@ mod framing;
 mod tests;
 use framing::{FrameBuffer, FramingState, drain_buffer, send_frame, starts_with_ignore_ascii_case};
 mod dispatch;
+pub(crate) use dispatch::reply_will_be_cut;
 use dispatch::{execute_tool_call, prepare_message};

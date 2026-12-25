@@ -530,6 +530,14 @@ impl CwdResolver {
     }
 }
 
+fn record_final_cut(stats: &crate::utils::telemetry::CallStats, text: &str, is_error: bool) {
+    if crate::protocol::mcp::reply_will_be_cut(text, is_error) {
+        stats
+            .wire_clamped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn make_tool_handler<F, Fut>(
     resolver: Arc<CwdResolver>,
     tool_name: AgyFastToolName,
@@ -561,6 +569,7 @@ where
                             invoke(resolved_args, effective_cwd.clone()),
                         )
                         .await;
+                        record_final_cut(&stats, &res.text, res.is_error);
                         let total_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
@@ -589,6 +598,7 @@ where
                         let emitted = u64::try_from(error.len()).unwrap_or(u64::MAX);
                         let fallback_cwd = (resolver.process_cwd)();
                         let stats = crate::utils::telemetry::CallStats::default();
+                        record_final_cut(&stats, &error, true);
                         let ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),

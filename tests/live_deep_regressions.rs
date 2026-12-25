@@ -94,6 +94,10 @@ async fn s1_default_and_compact_rules_specify_json_string_edits_and_slices() -> 
             text.contains("lineRanges") && text.contains("slices"),
             "{label} rules must guide safe read_slices arguments: {text}"
         );
+        assert!(
+            text.contains(r#"{\"path\",\"create\"}"#),
+            "{label} rules must show that `create` belongs inside an edit object: {text}"
+        );
     }
 
     // Verify apply_edits accepts the documented JSON array string format cleanly.
@@ -418,6 +422,321 @@ fn s6_mcp_server_exits_promptly_on_sigterm_with_open_stdin() -> TestResult {
         elapsed < Duration::from_millis(500),
         "MCP server hung {elapsed:?} on SIGTERM with open stdin (expected < 500 ms)"
     );
+    Ok(())
+}
+
+/// A host can stop reading replies before it stops the server. The full pipe must not block the exit.
+#[cfg(unix)]
+#[test]
+fn s6_sigterm_exits_while_the_host_does_not_read_replies() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut child = agy_cmd(tmp.path())
+        .env("AGY_FAST_TELEMETRY", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut stdout = child.stdout.take().ok_or("missing stdout")?;
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "stalled-host", "version": "1.0"}
+        }})
+    )?;
+    for id in 2..200 {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"})
+        )?;
+    }
+    stdin.flush()?;
+    // One byte shows that replies flow. The rest is far more than a pipe holds.
+    std::io::Read::read_exact(&mut stdout, &mut [0_u8; 1])?;
+    std::thread::sleep(Duration::from_millis(500));
+
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    assert!(status.success(), "kill -TERM failed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exit = loop {
+        if let Some(exit) = child.try_wait()? {
+            break Some(exit);
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        exit.is_some_and(|exit| exit.success()),
+        "SIGTERM must stop a server whose replies nobody reads: {exit:?}"
+    );
+    Ok(())
+}
+
+/// Starts a guarded edit of `files` files, sends SIGTERM once `reached(workspace)` is true, and
+/// checks that the server stops soon, restores every file and never lets verify finish.
+#[cfg(unix)]
+fn assert_guarded_edit_is_undone_on_sigterm(
+    files: usize,
+    verify: &str,
+    reached: impl Fn(&Path) -> bool,
+) -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws)?;
+    let old = "old\n".repeat(50_000);
+    let mut edits = Vec::new();
+    for i in 0..files {
+        fs::write(ws.join(format!("f{i}.txt")), &old)?;
+        edits.push(json!({
+            "path": format!("f{i}.txt"),
+            "hunks": [{"target": "old\n", "replacement": "new\n", "replaceAll": true}]
+        }));
+    }
+
+    let mut child = agy_cmd(&tmp.path().join("home"))
+        .env("AGY_FAST_TELEMETRY", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut reader = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "guarded-edit", "version": "1.0"}
+        }})
+    )?;
+    let mut reply = String::new();
+    reader.read_line(&mut reply)?;
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "apply_edits",
+            "arguments": {
+                "cwd": ws, "edits": edits, "rollbackOnVerifyFail": true, "verify": verify
+            }
+        }})
+    )?;
+    stdin.flush()?;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !reached(&ws) {
+        assert!(Instant::now() < deadline, "the edit never got that far");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let started = Instant::now();
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    assert!(status.success(), "kill -TERM failed");
+    let status = child.wait()?;
+    let elapsed = started.elapsed();
+    drop(stdin);
+
+    assert!(status.success(), "expected exit 0 on SIGTERM: {status:?}");
+    let changed: Vec<usize> = (0..files)
+        .filter(|i| {
+            fs::read_to_string(ws.join(format!("f{i}.txt")))
+                .ok()
+                .as_ref()
+                != Some(&old)
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "an unverified guarded edit must be rolled back; still changed: {changed:?}"
+    );
+    assert!(
+        !ws.join("verify-finished").exists(),
+        "verify must not run to its end"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "shutdown must not wait for the verify command: {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn s6_sigterm_while_a_guarded_edit_writes_restores_every_file() -> TestResult {
+    assert_guarded_edit_is_undone_on_sigterm(50, "sleep 4 && touch verify-finished", |ws| {
+        fs::read(ws.join("f0.txt")).is_ok_and(|text| text.starts_with(b"new"))
+    })
+}
+
+/// A command can catch the stop signal and still exit 0. That is not a passed check.
+#[cfg(unix)]
+#[test]
+fn s6_sigterm_during_verify_restores_files_even_if_verify_then_exits_zero() -> TestResult {
+    assert_guarded_edit_is_undone_on_sigterm(
+        2,
+        "trap 'exit 0' TERM; touch verify-started; sleep 4 & wait; touch verify-finished",
+        |ws| ws.join("verify-started").exists(),
+    )
+}
+
+#[tokio::test]
+async fn s8_apply_edits_records_dropped_diff_and_file_lines() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path();
+    let run = async |args: Value| -> Result<(String, bool), Box<dyn std::error::Error>> {
+        let stats = Arc::new(CallStats::default());
+        let args = args.as_object().ok_or("args must be an object")?.clone();
+        let res = scope_call_stats(Arc::clone(&stats), run_apply_edits(&args, ws)).await;
+        let clamped = stats
+            .wire_clamped
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Ok((res.text, clamped))
+    };
+    let replace_all = |path: &str| json!({"path": path, "hunks": [{"target": "old", "replacement": "new", "replaceAll": true}]});
+
+    fs::write(ws.join("small.txt"), "old\n")?;
+    let (text, clamped) = run(json!({"diff": true, "edits": [replace_all("small.txt")]})).await?;
+    assert!(text.contains("+new") && !clamped, "{clamped}: {text}");
+
+    let lines: Vec<String> = (0..600)
+        .map(|i| format!("old line {i} {}", "x".repeat(40)))
+        .collect();
+    fs::write(ws.join("large.txt"), lines.join("\n"))?;
+    let (text, clamped) = run(json!({"diff": true, "edits": [replace_all("large.txt")]})).await?;
+    assert!(text.contains("[diff truncated"), "{text}");
+    assert!(clamped, "a cut diff must set wire_clamped");
+
+    // Long paths make the applied-file list larger than one reply.
+    let dir = format!("{}/{}", "d".repeat(180), "e".repeat(180));
+    fs::create_dir_all(ws.join(&dir))?;
+    let mut edits = Vec::new();
+    for i in 0..45 {
+        let path = format!("{dir}/f{i}.txt");
+        fs::write(ws.join(&path), "old\n")?;
+        edits.push(replace_all(&path));
+    }
+    let (text, clamped) = run(json!({"edits": edits.clone(), "verify": "exit 0"})).await?;
+    assert!(text.contains("more applied file(s) omitted"), "{text}");
+    assert!(clamped, "omitted file lines must set wire_clamped");
+
+    let missing = json!({"path": "small.txt", "hunks": [{"target": "absent", "replacement": "x"}]});
+    for i in 0..45 {
+        fs::write(ws.join(format!("{dir}/f{i}.txt")), "old\n")?;
+    }
+    edits.push(missing);
+    let (text, clamped) = run(json!({"edits": edits, "bestEffort": true})).await?;
+    assert!(text.contains("more applied file(s) omitted"), "{text}");
+    assert!(clamped, "a cut partial result must set wire_clamped");
+    Ok(())
+}
+
+/// The last limit counts JSON escapes, so a reply below the text limit can still be cut there.
+#[test]
+fn s8_final_wire_limit_records_the_cut() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&ws)?;
+    let quotes = "\"".repeat(160);
+    let body: Vec<String> = (0..52).map(|i| format!("hit {quotes} {i}")).collect();
+    fs::write(ws.join("dense.txt"), body.join("\n"))?;
+    fs::write(ws.join("plain.txt"), "plain hit\n")?;
+
+    let mut child = agy_cmd(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut reader = BufReader::new(child.stdout.take().ok_or("missing stdout")?);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "wire-limit", "version": "1.0"}
+        }})
+    )?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut replies = Vec::new();
+    for (id, file) in [(2, "dense.txt"), (3, "plain.txt")] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "read_slices", "arguments": {"cwd": ws, "lineRanges": [format!("{file}:1-60")]}
+            }})
+        )?;
+        line.clear();
+        reader.read_line(&mut line)?;
+        replies.push(line.clone());
+    }
+    // Under load the exit can be faster than the telemetry writer, so wait for both events first.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while read_telemetry_events(&home).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(stdin);
+    child.wait()?;
+
+    assert!(
+        replies[0].contains("[truncated for wire budget]")
+            && !replies[0].contains("Full output saved"),
+        "{}",
+        replies[0]
+    );
+    let flags: Vec<bool> = read_telemetry_events(&home)
+        .iter()
+        .map(|e| e["wire_clamped"] == json!(true))
+        .collect();
+    assert_eq!(flags, [true, false], "only the cut reply is clamped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn f6_create_type_error_shows_a_create_example() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    // A client that fills every field sends `hunks: null` with `create`.
+    let args = json!({"edits": [{"path": "new.css", "create": true, "hunks": null}]});
+    let res = run_apply_edits(args.as_object().ok_or("object")?, tmp.path()).await;
+    assert!(res.text.contains("whole file text"), "{}", res.text);
+
+    let args = json!({"edits": [
+        {"path": "new.css", "create": true, "replacement": "body {}"},
+        {"path": "other.css", "create": "a {}"}
+    ]});
+    let res = run_apply_edits(args.as_object().ok_or("object")?, tmp.path()).await;
+    assert!(res.is_error);
+    assert!(res.text.contains("0 files modified"), "{}", res.text);
+    assert!(
+        res.text.contains("whole file text") && res.text.contains("boolean"),
+        "the error must say what `create` holds and what arrived: {}",
+        res.text
+    );
+    let example = res.text.rsplit("Example: ").next().ok_or("no example")?;
+    let example: Value = serde_json::from_str(example)?;
+    assert!(
+        example["edits"]
+            .as_array()
+            .is_some_and(|edits| edits.iter().any(|e| e["create"].is_string())),
+        "the example must show a string `create`: {example}"
+    );
+    // The example itself must be a valid call.
+    fs::create_dir_all(tmp.path().join("src"))?;
+    fs::write(tmp.path().join("src/app.ts"), "old\n")?;
+    let res = run_apply_edits(example.as_object().ok_or("object")?, tmp.path()).await;
+    assert!(!res.is_error, "{}", res.text);
     Ok(())
 }
 

@@ -7,12 +7,10 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use crate::protocol::mcp::McpToolResult;
 use crate::utils::arg_validation::{
@@ -54,8 +52,6 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const OVERWRITE_HEADER_PEEK_BYTES: usize = 8192;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MCP_CALL_BUDGET_SEC: u64 = 150;
-
-static PENDING_EDIT_COMMIT: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 struct PlannedWrite {
     api_impact: bool,
@@ -199,11 +195,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         };
         let normalized_create = entry_obj.get("create").filter(|v| !v.is_null());
         let mut entry_errors: Vec<String> = Vec::new();
-        if let Some(raw_create) = normalized_create
-            && !raw_create.is_string()
-        {
-            entry_errors.push("'create' must be a string".to_string());
-        }
+        entry_errors.extend(normalized_create.and_then(create_type_error));
         let normalized_overwrite = match entry_obj.get("overwrite").filter(|v| !v.is_null()) {
             None => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -213,8 +205,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
         };
         let raw_hunks = entry_obj.get("hunks");
-        let ignore_strict_null_hunks = raw_hunks.is_some_and(Value::is_null)
-            && normalized_create.is_some_and(Value::is_string);
+        let ignore_strict_null_hunks =
+            raw_hunks.is_some_and(Value::is_null) && normalized_create.is_some();
 
         let mut normalized_hunks: Option<Vec<NormalizedHunk>> = None;
         let mut hunk_alias_errors: Vec<(usize, String)> = Vec::new();
@@ -523,14 +515,15 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
 
     if is_validation_err {
-        let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
+        let example = example_for(&errors);
+        let example_suffix = format!("\nExample: {example}");
         let formatted = format_error_bullets_within_bytes(
             "Validation failed (0 files modified):",
             &errors,
             DEFAULT_INLINE_MAX_BYTES.saturating_sub(example_suffix.len()),
         );
         return McpToolResult {
-            text: with_validation_example(&formatted, EXAMPLE_APPLY_EDITS),
+            text: with_validation_example(&formatted, example),
             is_error: true,
         };
     }
@@ -703,6 +696,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
 
             let status = if res.timed_out {
                 "TIMEOUT".to_string()
+            } else if res.aborted {
+                "ABORTED".to_string()
             } else if res.error.is_some() {
                 "ERROR".to_string()
             } else if res.exit_code == Some(0) {
@@ -964,22 +959,24 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
     if rollback && !dry_run {
         let call_stats = crate::utils::telemetry::current_call_stats();
-        let handle = commit::spawn_tracked_atomic_edit(
-            crate::utils::telemetry::scope_optional_call_stats(call_stats, operation),
-        );
-        commit::join_tracked_atomic_edit(handle).await
+        gate::EDITS
+            .run_guarded(crate::utils::telemetry::scope_optional_call_stats(
+                call_stats, operation,
+            ))
+            .await
     } else {
         operation.await
     }
 }
 
 mod commit;
-pub(crate) use commit::wait_for_pending_edit_commit;
 use commit::{
     canonicalize_target_path, commit_planned_writes, is_outside_cwd_write_allowed, metadata_mode,
     read_overwrite_original,
 };
 pub use commit::{is_git_internal_path, is_path_within_dir};
+mod gate;
+pub(crate) use gate::{drain_active_edits, refuse_new_edits};
 mod report;
 use report::{
     compact_summary_lines_to_bytes, format_applied_summary_compact,
@@ -989,6 +986,6 @@ mod planning;
 use planning::plan_edits;
 
 mod arguments;
-use arguments::{corrupted_edits_error, parse_optional_f64};
+use arguments::{corrupted_edits_error, create_type_error, example_for, parse_optional_f64};
 mod normalize;
 use normalize::normalize_edit_hunk;

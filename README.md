@@ -61,7 +61,7 @@ Head-to-head release benchmarks against upstream [INK-Q/agy-fast](https://github
 | Context saved vs raw file reads (`quick_outline` 6 files) | `48,322 tok` raw | `2,107 tok` skeleton | **22.9x fewer tokens (-95.6%)** |
 | Context saved vs raw file reads (`read_slices` 2 symbols) | `16,943 tok` raw | `2,107 tok` slices | **8.0x fewer tokens (-87.6%)** |
 
-The table records the v0.6.0 comparison. The default rules have since shrunk to `367 tok` (`1,468 B`), and the startup snapshot has a limit of `210 tok` (840 bytes). `--swarm-rules on` adds `70 tok` to `GEMINI.md`. A notice about the host, an update or an oversized rule file appears only when it applies, and adds at most `165 tok`.
+The table records the v0.6.0 comparison. The default rules have since shrunk to `363 tok` (`1,449 B`), and the startup snapshot has a limit of `210 tok` (840 bytes). `--swarm-rules on` adds `70 tok` to `GEMINI.md`. A notice about the host, an update or an oversized rule file appears only when it applies, and adds at most `165 tok`.
 
 Reproduce both the JSON dataset and SVG charts locally:
 

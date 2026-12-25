@@ -213,6 +213,7 @@ pub(super) fn compact_summary_lines_to_bytes(
     if full.len() <= max_bytes {
         return full;
     }
+    crate::utils::telemetry::record_wire_clamped();
     let count_summary = format_applied_summary_compact(summary_lines.len(), no_op_count, false);
     let total_phrase = format_applied_count_phrase(summary_lines.len(), no_op_count, false);
     let minimal =
@@ -250,7 +251,6 @@ pub(super) fn compact_summary_lines_to_bytes(
     if minimal.len() <= max_bytes {
         minimal
     } else {
-        crate::utils::telemetry::record_wire_clamped();
         truncate_with_byte_notice(&minimal, max_bytes)
     }
 }
@@ -294,6 +294,7 @@ pub(super) fn format_best_effort_partial_result(
     if full_text.len() <= max_bytes {
         return full_text;
     }
+    crate::utils::telemetry::record_wire_clamped();
 
     let count_summary = format_applied_summary_compact(summary_lines.len(), no_op_count, dry_run);
     let total_phrase = format_applied_count_phrase(summary_lines.len(), no_op_count, dry_run);
@@ -386,7 +387,6 @@ pub(super) fn format_best_effort_partial_result(
     if assembled.len() <= max_bytes {
         assembled
     } else {
-        crate::utils::telemetry::record_wire_clamped();
         truncate_with_byte_notice(&assembled, max_bytes)
     }
 }

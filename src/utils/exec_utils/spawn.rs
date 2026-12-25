@@ -1,5 +1,5 @@
 //! Child-process spawning, bounded pipe draining, environment helpers, POSIX shell
-//! resolution, ripgrep discovery, and active-child process-tree termination.
+//! resolution, and ripgrep discovery.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::utils::exec_utils::busy_retry::retry_busy_async;
+#[cfg(unix)]
+use crate::utils::exec_utils::children::send_unix_signal;
+#[cfg(windows)]
+use crate::utils::exec_utils::children::spawn_windows_taskkill;
+use crate::utils::exec_utils::children::{ChildTreeGuard, spawns_refused};
 use crate::utils::exec_utils::decode::decode_process_output;
 use crate::utils::exec_utils::{DEFAULT_MAX_OUTPUT_BYTES, ExecOptions, ExecResult};
 use crate::utils::fs_utils::{home_dir, normalize_lexical, resolve_path};
@@ -21,8 +26,6 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 #[cfg(unix)]
 const SIGKILL_GRACE_MS: u64 = 400;
-#[cfg(unix)]
-const SHUTDOWN_SIGKILL_GRACE_MS: u64 = 200;
 const SETTLE_FALLBACK_MS: u64 = 1500;
 const CANCEL_POLL_MIN_MS: u64 = 2;
 const CANCEL_POLL_MAX_MS: u64 = 10;
@@ -35,9 +38,6 @@ static ANDROID_PREFIX_RE: LazyLock<Option<Regex>> =
 static NON_POSIX_SHELL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|/)(?:fish|nu|nushell|csh|tcsh|pwsh)$").ok());
 
-static ACTIVE_CHILD_TREES: LazyLock<Mutex<HashMap<u32, bool>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 static ENRICHED_PATH_CACHE: LazyLock<Mutex<Option<(String, String)>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -47,168 +47,6 @@ fn cached_current_exe() -> Option<&'static Path> {
     CURRENT_EXE
         .get_or_init(|| std::env::current_exe().ok())
         .as_deref()
-}
-
-#[cfg(unix)]
-pub(crate) fn send_unix_signal(pid: u32, detached: bool, sig: rustix::process::Signal) {
-    let Ok(raw) = i32::try_from(pid) else {
-        return;
-    };
-    if raw <= 0 {
-        return;
-    }
-    let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
-        return;
-    };
-    if detached {
-        // Guard against `Pid::INIT` (1), where `kill(-1, sig)` signals every permitted process.
-        if raw > 1 {
-            let _ = rustix::process::kill_process_group(rpid, sig);
-        }
-    } else {
-        let _ = rustix::process::kill_process(rpid, sig);
-    }
-}
-
-#[cfg(windows)]
-fn spawn_windows_taskkill(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let (taskkill_bin, cwd) =
-        crate::utils::exec_utils::decode::get_windows_system32_binary("taskkill.exe");
-    std::process::Command::new(taskkill_bin)
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .current_dir(cwd)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
-struct ChildTreeGuard {
-    pid: Option<u32>,
-    detached: bool,
-    armed: bool,
-    stdout_abort: Option<tokio::task::AbortHandle>,
-    stderr_abort: Option<tokio::task::AbortHandle>,
-}
-
-impl ChildTreeGuard {
-    fn new(pid: Option<u32>, detached: bool) -> Self {
-        Self {
-            pid,
-            detached,
-            armed: true,
-            stdout_abort: None,
-            stderr_abort: None,
-        }
-    }
-
-    fn remove_from_active(&self) {
-        if let Some(p) = self.pid
-            && let Ok(mut guard) = ACTIVE_CHILD_TREES.lock()
-        {
-            guard.remove(&p);
-        }
-    }
-
-    fn kill_tree_force(&self) {
-        if let Some(p) = self.pid {
-            #[cfg(unix)]
-            {
-                send_unix_signal(p, self.detached, rustix::process::Signal::KILL);
-            }
-            #[cfg(windows)]
-            {
-                let _ = self.detached;
-                let _ = spawn_windows_taskkill(p);
-            }
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ChildTreeGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.remove_from_active();
-        self.kill_tree_force();
-        if let Some(ref handle) = self.stdout_abort {
-            handle.abort();
-        }
-        if let Some(ref handle) = self.stderr_abort {
-            handle.abort();
-        }
-    }
-}
-
-/// Drains the global active-child PID map and terminates every tracked child tree
-/// (`SIGTERM`, escalating to `SIGKILL` after a short grace period on Unix;
-/// `taskkill /T /F` on Windows).
-pub fn terminate_active_children() {
-    let entries: Vec<(u32, bool)> = ACTIVE_CHILD_TREES
-        .lock()
-        .map(|mut guard| guard.drain().collect())
-        .unwrap_or_default();
-    if entries.is_empty() {
-        return;
-    }
-
-    for &(pid, detached) in &entries {
-        #[cfg(windows)]
-        {
-            let _ = detached;
-            let _ = spawn_windows_taskkill(pid);
-        }
-        #[cfg(unix)]
-        {
-            send_unix_signal(pid, detached, rustix::process::Signal::TERM);
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        let is_alive = |pid: u32, detached: bool| -> bool {
-            let Ok(raw) = i32::try_from(pid) else {
-                return false;
-            };
-            if raw <= 0 {
-                return false;
-            }
-            let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
-                return false;
-            };
-            if detached && raw > 1 {
-                rustix::process::test_kill_process_group(rpid).is_ok()
-            } else {
-                rustix::process::test_kill_process(rpid).is_ok()
-            }
-        };
-
-        let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_SIGKILL_GRACE_MS);
-        while Instant::now() < deadline {
-            if !entries
-                .iter()
-                .any(|&(pid, detached)| is_alive(pid, detached))
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        for &(pid, detached) in &entries {
-            if is_alive(pid, detached) {
-                send_unix_signal(pid, detached, rustix::process::Signal::KILL);
-            }
-        }
-    }
 }
 
 const TAIL_RING_CAPACITY: usize = 16 * 1024;
@@ -480,10 +318,11 @@ async fn spawn_and_collect_with_env(
     spawn_env: Arc<HashMap<String, String>>,
     raw_stdout: Option<&mut Vec<u8>>,
 ) -> ExecResult {
-    if opts
-        .cancel
-        .as_ref()
-        .is_some_and(|c| c.load(Ordering::Acquire))
+    if spawns_refused()
+        || opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
     {
         return aborted_result();
     }
@@ -568,12 +407,9 @@ async fn spawn_and_collect_with_env(
     };
 
     let pid = child.id();
-    if let Some(p) = pid
-        && let Ok(mut guard) = ACTIVE_CHILD_TREES.lock()
-    {
-        guard.insert(p, detached);
-    }
-    let mut tree_guard = ChildTreeGuard::new(pid, detached);
+    let Some(mut tree_guard) = ChildTreeGuard::track(pid, detached) else {
+        return aborted_result();
+    };
 
     let stdout_pipe = child
         .stdout
@@ -720,7 +556,7 @@ async fn spawn_and_collect_with_env(
         }
     }
 
-    tree_guard.remove_from_active();
+    was_aborted |= tree_guard.remove_from_active();
     tree_guard.disarm();
 
     ExecResult {

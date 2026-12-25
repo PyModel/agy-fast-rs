@@ -1,4 +1,25 @@
-use super::{McpToolResult, OwnedCorruptedItem, Value, format_owned_corrupted, js_trim};
+use super::{
+    EXAMPLE_APPLY_EDITS, McpToolResult, OwnedCorruptedItem, Value, format_owned_corrupted, js_trim,
+};
+use crate::utils::arg_validation::{EXAMPLE_APPLY_EDITS_CREATE, describe_value_type};
+
+pub(super) fn create_type_error(create: &Value) -> Option<String> {
+    (!create.is_string()).then(|| {
+        format!(
+            "'create' must be a string that holds the whole file text; received {}",
+            describe_value_type(Some(create))
+        )
+    })
+}
+
+/// Picks the example that shows `create` when an error is about that field.
+pub(super) fn example_for(errors: &[String]) -> &'static str {
+    if errors.iter().any(|error| error.contains("'create'")) {
+        EXAMPLE_APPLY_EDITS_CREATE
+    } else {
+        EXAMPLE_APPLY_EDITS
+    }
+}
 
 pub(super) fn corrupted_edits_error(items: &[OwnedCorruptedItem]) -> McpToolResult {
     McpToolResult {

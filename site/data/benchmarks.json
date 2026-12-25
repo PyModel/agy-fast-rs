@@ -94,9 +94,9 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.11.0-5-geff923c"
+      "version": "0.11.0-6-gb87045c-dirty"
     },
-    "binaryBytes": 10632624,
+    "binaryBytes": 10632736,
     "binaryMb": 10.14,
     "contextCompression": {
       "quickOutline6RustFiles": {
@@ -148,12 +148,12 @@
     },
     "rules": {
       "default": {
-        "bytes": 1440,
-        "estTokens": 360
+        "bytes": 1449,
+        "estTokens": 363
       },
       "compact": {
-        "bytes": 1100,
-        "estTokens": 275
+        "bytes": 1109,
+        "estTokens": 278
       }
     }
   },

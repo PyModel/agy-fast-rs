@@ -45,7 +45,7 @@ pub fn render_compact_plugin_rules() -> String {
         "",
         "- 2+ searches: `batch_search {queries: [{type: text|regex|glob|fuzzy|symbol|related|bm25|impact|git, pattern, path?}]}`",
         "- 3+ or large files: `quick_outline {paths, mode: \"skeleton\"}`, ranged `read_file`; bodies/ranges/pack: `read_slices {symbols, lineRanges, delta?}` or `{pack: {query}}` (`slices`: JSON string)",
-        "- 2+ hunks: `apply_edits {edits: \"[{\\\"path\\\",\\\"hunks\\\":[{\\\"target\\\",\\\"replacement\\\"}]}]\"}` (JSON array string; or `create`). If `edits` arrives as `[]` or `null`, use `edit_file`.",
+        "- 2+ hunks: `apply_edits {edits: \"[{\\\"path\\\",\\\"hunks\\\":[{\\\"target\\\",\\\"replacement\\\"}]},{\\\"path\\\",\\\"create\\\"}]\"}` (JSON array string). If `edits` arrives as `[]` or `null`, use `edit_file`.",
         "- 2+ checks: `run_checks {commands: [{command}]}`",
         "",
         "Tools missing: `agy-fast-mcp --cli search --text foo --git \"status --short\"`, `agy-fast-mcp --cli pack \"q\"`, `outline a b`, `check \"c1\" \"c2\"`. Never write in Plan Mode.",
