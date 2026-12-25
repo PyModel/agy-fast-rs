@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the refresh code of the dashboard's app.js under Node with a fake clock, fetch and EventSource."""
+"""Runs the refresh code of the dashboard's app.js under Node with a fake clock, server and page."""
 
 from __future__ import annotations
 
@@ -12,34 +12,38 @@ from pathlib import Path
 
 APP_JS = Path(__file__).resolve().parent.parent / "src/phase2/dashboard/assets/app.js"
 
+# The fake server counts data versions. `shown` is the version on the page.
 HARNESS = r"""
-let now = 0, timers = [], nextId = 1, latency = 20, failing = false, running = 0, stream = null, visible = null;
-let calendarLatency = 20;
-const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: 0, calendarShown: 0};
+let now = 0, timers = [], nextId = 1, latency = 20, calendarLatency = 20, failing = false;
+let version = 1, shown = 0, running = 0, stream = null, visibility = null, filter = 'a', calendar = null;
+const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0};
 const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + (ms || 0), f}), nextId++);
 const clearTimeout = id => { timers = timers.filter(t => t.id !== id); };
-const Date = {now: () => now};
-const D = {hidden: false};
-const on = (e, t, f) => { if (e === D && t === "visibilitychange") visible = f; else e.listeners[t] = f; };
-const node = {}, $ = () => node, FS = [], qs = w => w ? "days=all" : "days=7", syncDd = () => {}, er = () => {}, st = () => {},
-  pg = () => {}, rCal = () => { log.calendarShown++; }, ren = s => { S.snap = s; log.rendered++; };
+const D = {hidden: false}, node = {}, $ = () => node, FS = [], qs = w => `days=${w || S.win}&tool=${filter}`;
+const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; };
+const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.errors++; };
+const rCal = c => { calendar = c; }, ren = s => { S.snap = s; shown = s.version; log.rendered++; };
 const AbortSignal = {timeout: ms => ms};
-const calendar = () => new Promise(resolve => {
-  log.calendars++;
-  setTimeout(() => resolve({ok: true, json: () => ({})}), calendarLatency);
-});
-const fetch = (url, {signal} = {}) => url.includes("days=all") ? calendar() : new Promise((resolve, reject) => {
+const reply = data => ({ok: true, json: async () => data});
+const fetch = (url, {signal = Infinity} = {}) => new Promise((resolve, reject) => {
+  if (url.includes("days=all") && S.win !== "all") {
+    const data = {version, filter};
+    log.calendars.push(now);
+    log.calendarOverlap = Math.max(log.calendarOverlap, ++log.calendarsRunning);
+    setTimeout(() => { log.calendarsRunning--; if (failing) reject(new Error("no reply")); else resolve(reply(data)); }, calendarLatency);
+    return;
+  }
   log.starts.push(now);
   log.overlap = Math.max(log.overlap, ++running);
-  const fails = failing;
+  const fails = failing || latency > signal, data = {version};
   setTimeout(() => {
     running--;
     log.ends.push(now);
-    fails || latency > signal ? reject(new Error("offline")) : resolve({ok: true, json: () => ({transcriptStatus: "ready"})});
-  }, Math.min(latency, signal ?? Infinity));
+    if (fails) reject(new Error("no reply")); else resolve(reply(data));
+  }, Math.min(latency, signal));
 });
 class EventSource { constructor() { this.listeners = {}; stream = this; } close() {} }
-const settle = async () => { for (let i = 0; i < 8; i++) await null; };
+const settle = async () => { for (let i = 0; i < 20; i++) await null; };
 const advance = async ms => {
   const end = now + ms;
   for (;;) {
@@ -53,51 +57,66 @@ const advance = async ms => {
   now = end;
   await settle();
 };
-const version = v => stream.listeners.versions({data: String(v)});
-const start = async () => { go(); stream.onopen(); version(1); await advance(2000); log.starts = []; log.ends = []; log.overlap = 0; };
+const connect = () => { stream.onopen(); stream.listeners.versions({data: ""}); };
+const change = () => { version++; stream.listeners.versions({data: ""}); };
+const hide = hidden => { D.hidden = hidden; visibility(); };
+const current = () => shown === version;
+const calendarCurrent = () => S.cal === calendar && calendar.version === version && calendar.filter === filter;
+const idle = async () => { const before = log.starts.length; await advance(120000); return log.starts.length === before && !timers.length; };
+const waits = () => log.starts.slice(1).map((t, i) => t - log.ends[i]);
+const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = 0; };
 """
 
 SCENARIOS = {
-    # An event every 100 ms never leaves the 150 ms that the debounce waits for.
-    "busy": "await start(); for (let v = 2; v < 42; v++) { version(v); await advance(100); }"
-    " const during = log.starts.length; await advance(2000); return {during, first: log.starts[0] - 2000, current: S.av === S.lv};",
-    "slow": "await start(); latency = 1000; const before = log.rendered;"
-    " for (let v = 2; v < 27; v++) { version(v); await advance(200); } const rendered = log.rendered - before; const last = now;"
-    " await advance(5000); return {rendered, overlap: log.overlap, current: S.av === S.lv, idle: S.av === S.lv && log.starts.at(-1) >= last - 200};",
-    "quiet": "await start(); version(2); await advance(30000); return {starts: log.starts};",
-    # A restarted server counts from the same values, so its first event looks like the last one.
-    "reconnect": "await start(); stream.onerror(); stream.onopen(); version(1); await advance(5000); return {fetches: log.starts.length};",
-    "reconnect_during_fetch": "await start(); latency = 1000; version(2); await advance(300); stream.onerror(); stream.onopen();"
-    " version(2); await advance(5000); return {fetches: log.starts.length, overlap: log.overlap};",
-    "hidden": "await start(); D.hidden = true; for (let v = 2; v < 9; v++) { version(v); await advance(300); }"
-    " stream.onerror(); stream.onopen(); await advance(3000); const hidden = log.starts.length;"
-    " D.hidden = false; visible(); await advance(3000); return {hidden, shown: log.starts.length, current: S.av === S.lv};",
-    "shown_during_fetch": "await start(); latency = 1000; version(2); await advance(300); D.hidden = true; version(3); await advance(100);"
-    " D.hidden = false; visible(); await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: S.av === S.lv};",
-    "backoff": "await start(); failing = true; version(2); await advance(40000);"
-    " return {waits: log.starts.slice(1).map((t, i) => t - log.ends[i])};",
-    # The host still sends events while the snapshot fails.
-    "backoff_with_events": "await start(); failing = true; for (let v = 2; v < 82; v++) { version(v); await advance(500); }"
-    " return {waits: log.starts.slice(1).map((t, i) => t - log.ends[i])};",
-    "reconnect_ends_backoff": "await start(); failing = true; version(2); await advance(20000); failing = false; const before = log.starts.length;"
-    " stream.onerror(); stream.onopen(); await advance(200); return {fetches: log.starts.length - before, backoff: S.bo};",
-    "hung": "await start(); latency = 1e9; version(2); await advance(1000); latency = 20; version(3); await advance(300000);"
-    " return {current: S.av === S.lv, idle: timers.length};",
-    "calendar": "calendarLatency = 3000; go(); stream.onopen(); for (let v = 1; v < 11; v++) { version(v); await advance(500); }"
-    " return {calendars: log.calendars, shown: log.calendarShown};",
-    "recovers": "await start(); failing = true; version(2); await advance(9000); failing = false; await advance(12000);"
-    " return {current: S.av === S.lv, backoff: S.bo};",
-    "new_filters": "await start(); latency = 1000; version(2); await advance(300); const before = log.rendered; go(); stream.onopen();"
-    " await advance(900); const stale = log.rendered - before; version(2); await advance(5000); return {stale, current: S.av === S.lv, more: timers.length};",
-    "new_filters_after_event": "await start(); latency = 1000; version(2); await advance(50); go(); await advance(900); return {overlap: log.overlap};",
-    "old_failure": "await start(); latency = 1000; failing = true; version(2); await advance(300); failing = false; go(); await advance(950);"
-    " return {backoff: S.bo, retry: S.rt, running: S.fl};",
-    "hidden_before_timer": "await start(); version(2); await advance(50); D.hidden = true; await advance(3000); const hidden = log.starts.length;"
-    " D.hidden = false; visible(); await advance(3000); const shown = log.starts.length; D.hidden = true; D.hidden = false; visible(); await advance(3000);"
-    " return {hidden, shown, again: log.starts.length};",
-    "hidden_during_fetch": "await start(); latency = 1000; version(2); await advance(300); D.hidden = true; visible(); D.hidden = false; visible();"
-    " await advance(5000); return {fetches: log.starts.length};",
-    "offline": "await start(); S.off = 1; version(2); stream.onopen(); visible(); await advance(5000); return {fetches: log.starts.length};",
+    "quiet": "await start(); change(); await advance(30000); return {starts: log.starts, current: current()};",
+    "busy": "await start(); for (let i = 0; i < 40; i++) { change(); await advance(100); } const during = log.rendered;"
+    " await advance(2000); return {first: log.starts[0], during, current: current(), idle: await idle()};",
+    "slow": "await start(); latency = 1000; for (let i = 0; i < 25; i++) { change(); await advance(200); } const during = log.rendered;"
+    " await advance(5000); return {during, overlap: log.overlap, current: current(), idle: await idle()};",
+    # The new server process can report the version numbers of the old one, so only the reconnect tells.
+    "reconnect": "await start(); stream.onerror(); version = 'other data'; connect(); await advance(5000);"
+    " return {fetches: log.starts.length, current: current()};",
+    "reconnect_during_fetch": "await start(); latency = 1000; change(); await advance(300); stream.onerror(); version = 'other data'; connect();"
+    " await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
+    "hidden": "await start(); hide(true); for (let i = 0; i < 7; i++) { change(); await advance(300); } connect(); await advance(3000);"
+    " const hidden = log.starts.length; hide(false); await advance(3000); const shown = log.starts.length, fresh = current();"
+    " hide(true); hide(false); await advance(3000); return {hidden, shown, fresh, again: log.starts.length};",
+    "hidden_before_timer": "await start(); change(); await advance(50); hide(true); await advance(3000); const hidden = log.starts.length;"
+    " hide(false); await advance(3000); return {hidden, shown: log.starts.length, current: current()};",
+    "hidden_during_fetch": "await start(); latency = 1000; change(); await advance(300); hide(true); hide(false); await advance(5000);"
+    " return {fetches: log.starts.length, current: current()};",
+    "changed_while_hidden_during_fetch": "await start(); latency = 1000; change(); await advance(300); hide(true); change(); await advance(100);"
+    " hide(false); await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
+    "backoff": "await start(); failing = true; change(); await advance(40000); return {waits: waits()};",
+    # The server still sends events while the snapshot fails.
+    "backoff_with_events": "await start(); failing = true; for (let i = 0; i < 80; i++) { change(); await advance(500); } return {waits: waits()};",
+    "recovers": "await start(); failing = true; change(); await advance(9000); failing = false; await advance(12000); const fresh = current();"
+    " failing = true; change(); await advance(1000); return {fresh, wait: waits().at(-1)};",
+    "reconnect_ends_backoff": "await start(); failing = true; change(); await advance(20000); failing = false; const before = log.starts.length;"
+    " stream.onerror(); connect(); await advance(200); return {fetches: log.starts.length - before, current: current()};",
+    "hung": "await start(); latency = 1e9; change(); await advance(1000); latency = 20; change(); await advance(300000);"
+    " return {current: current(), idle: await idle()};",
+    "new_filters": "await start(); latency = 1000; change(); await advance(300); go(); connect(); await advance(900); const stale = log.rendered;"
+    " await advance(5000); return {stale, current: current(), idle: await idle()};",
+    "new_filters_after_event": "await start(); latency = 1000; change(); await advance(50); go(); await advance(900); return {overlap: log.overlap};",
+    "old_failure": "await start(); latency = 1000; failing = true; change(); await advance(300); failing = false; go(); await advance(3000);"
+    " return {errors: log.errors, fetches: log.starts.length, current: current()};",
+    # The data changes for five minutes, and also while the first calendar request runs.
+    "calendar": "calendarLatency = 3000; go(); connect(); for (let i = 0; i < 600; i++) { change(); await advance(500); }"
+    " const during = log.calendars.length; await advance(70000);"
+    " return {during, overlap: log.calendarOverlap, current: calendarCurrent(), idle: await idle()};",
+    "calendar_quiet": "await start(); await advance(70000); const before = log.calendars.length; await advance(600000);"
+    " return {more: log.calendars.length - before};",
+    "calendar_of_old_filters": "await start(); const before = calendarCurrent(); calendarLatency = 1000; filter = 'b'; go(); await advance(500);"
+    " const during = !!S.cal; filter = 'c'; go(); await advance(900); const old = !!S.cal; await advance(2000);"
+    " return {before, during, old, after: calendarCurrent()};",
+    "calendar_of_other_window": "await start(); const before = log.calendars.length; S.win = '30d'; go(); await advance(1000); const kept = !!S.cal;"
+    " const same = log.calendars.length - before; S.win = 'all'; go(); await advance(70000); const all = log.calendars.length - before;"
+    " S.win = '7d'; go(); await advance(1000); return {kept, same, all, again: log.calendars.length - before, current: calendarCurrent()};",
+    "calendar_retries_when_shown": "await start(); change(); await advance(1000); failing = true; await advance(59500); hide(true); await advance(1000);"
+    " failing = false; const before = log.calendars.length; await advance(100000); const hidden = log.calendars.length - before;"
+    " hide(false); await advance(61000); return {hidden, current: calendarCurrent()};",
+    "offline": "S.off = 1; go(); hide(true); hide(false); await advance(5000); return {fetches: log.starts.length};",
 }
 
 
@@ -107,61 +126,62 @@ class DashboardRefreshTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         source = APP_JS.read_text(encoding="utf-8")
         state = re.search(r"\bS=\{snap:null.*?\bf:\{\}.*?\}", source)
-        refresh = re.search(r"\bfetCal=\(\)=>\{.*?(?=,\s*bind=\(\)=>\{)", source, re.S)
-        shown = re.search(r'on\(D,"visibilitychange".*?\}\);', source)
-        assert state and refresh and shown, "app.js no longer has the refresh code in the expected form"
-        cls.code = f"{HARNESS}\nconst {state[0]},{refresh[0]};\n{shown[0]}\n"
+        refresh = re.search(r"\bgetSnap=async.*?(?=,\s*bind=\(\)=>\{)", source, re.S)
+        visibility = re.search(r'on\(D,"visibilitychange".*\);', source)
+        assert state and refresh and visibility, "app.js no longer has the refresh code in the expected form"
+        cls.code = f"{HARNESS}\nconst {state[0]},{refresh[0]};\n{visibility[0]}\n"
 
-    def run_scenario(self, name: str) -> dict:
+    def check(self, name: str, **expected: object) -> None:
         script = f"(async()=>{{{self.code}\nconst r=await(async()=>{{{SCENARIOS[name]}}})();console.log(JSON.stringify(r))}})()"
         done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout)
+        self.assertEqual(json.loads(done.stdout), expected, name)
 
-    def test_steady_events_cannot_postpone_the_refresh(self) -> None:
-        result = self.run_scenario("busy")
-        self.assertLessEqual(result["first"], 1000)
-        self.assertGreaterEqual(result["during"], 3)
-        self.assertTrue(result["current"])
+    def test_one_change_causes_one_fetch(self) -> None:
+        self.check("quiet", starts=[2150], current=True)
+
+    def test_steady_changes_do_not_postpone_the_refresh(self) -> None:
+        self.check("busy", first=2150, during=20, current=True, idle=True)
 
     def test_slow_replies_are_shown_and_never_overlap(self) -> None:
-        result = self.run_scenario("slow")
-        self.assertEqual(result["overlap"], 1)
-        self.assertGreaterEqual(result["rendered"], 3)
-        self.assertTrue(result["idle"], "one more fetch must follow the last event")
+        self.check("slow", during=4, overlap=1, current=True, idle=True)
 
-    def test_one_event_causes_one_fetch_after_the_debounce(self) -> None:
-        self.assertEqual(self.run_scenario("quiet"), {"starts": [2150]})
-
-    def test_a_reconnect_fetches_even_if_the_version_looks_the_same(self) -> None:
-        self.assertEqual(self.run_scenario("reconnect"), {"fetches": 1})
-        self.assertEqual(self.run_scenario("reconnect_during_fetch"), {"fetches": 2, "overlap": 1})
+    def test_each_reconnect_refreshes(self) -> None:
+        self.check("reconnect", fetches=1, current=True)
+        self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
 
     def test_a_hidden_page_waits_until_it_is_shown(self) -> None:
-        self.assertEqual(self.run_scenario("hidden"), {"hidden": 0, "shown": 1, "current": True})
-        self.assertEqual(self.run_scenario("shown_during_fetch"), {"fetches": 2, "overlap": 1, "current": True})
-        self.assertEqual(self.run_scenario("hidden_before_timer"), {"hidden": 0, "shown": 1, "again": 1})
-        self.assertEqual(self.run_scenario("hidden_during_fetch"), {"fetches": 1})
+        self.check("hidden", hidden=0, shown=1, fresh=True, again=1)
+        self.check("hidden_before_timer", hidden=0, shown=1, current=True)
+        self.check("hidden_during_fetch", fetches=1, current=True)
+        self.check("changed_while_hidden_during_fetch", fetches=2, overlap=1, current=True)
 
     def test_failures_back_off_and_recover(self) -> None:
-        self.assertEqual(self.run_scenario("backoff")["waits"], [500, 1000, 2000, 4000, 8000, 10000, 10000])
-        self.assertEqual(self.run_scenario("recovers"), {"current": True, "backoff": 500})
-        self.assertEqual(self.run_scenario("backoff_with_events")["waits"], [500, 1000, 2000, 4000, 8000, 10000, 10000])
-        self.assertEqual(self.run_scenario("reconnect_ends_backoff"), {"fetches": 1, "backoff": 500})
+        steps = [500, 1000, 2000, 4000, 8000, 10000, 10000]
+        self.check("backoff", waits=steps)
+        self.check("backoff_with_events", waits=steps)
+        self.check("recovers", fresh=True, wait=500)
+        self.check("reconnect_ends_backoff", fetches=1, current=True)
 
     def test_a_reply_that_never_comes_does_not_stop_the_refresh(self) -> None:
-        self.assertEqual(self.run_scenario("hung"), {"current": True, "idle": 0})
-
-    def test_the_calendar_loads_once_while_events_arrive(self) -> None:
-        self.assertEqual(self.run_scenario("calendar"), {"calendars": 1, "shown": 1})
+        self.check("hung", current=True, idle=True)
 
     def test_new_filters_replace_the_running_fetch(self) -> None:
-        self.assertEqual(self.run_scenario("new_filters"), {"stale": 0, "current": True, "more": 0})
-        self.assertEqual(self.run_scenario("new_filters_after_event"), {"overlap": 1})
-        self.assertEqual(self.run_scenario("old_failure"), {"backoff": 500, "retry": 0, "running": 1})
+        self.check("new_filters", stale=0, current=True, idle=True)
+        self.check("new_filters_after_event", overlap=1)
+        self.check("old_failure", errors=0, fetches=2, current=True)
+
+    def test_the_calendar_follows_the_data_at_most_once_a_minute(self) -> None:
+        self.check("calendar", during=5, overlap=1, current=True, idle=True)
+        self.check("calendar_quiet", more=0)
+        self.check("calendar_retries_when_shown", hidden=0, current=True)
+
+    def test_the_calendar_belongs_to_the_selected_filters(self) -> None:
+        self.check("calendar_of_old_filters", before=True, during=False, old=False, after=True)
+        self.check("calendar_of_other_window", kept=True, same=0, all=0, again=1, current=True)
 
     def test_an_offline_page_never_fetches(self) -> None:
-        self.assertEqual(self.run_scenario("offline"), {"fetches": 0})
+        self.check("offline", fetches=0)
 
 
 if __name__ == "__main__":

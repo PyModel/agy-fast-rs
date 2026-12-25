@@ -4,41 +4,29 @@
 //! first and then waits for the writes and rollbacks that already passed it.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::sync::{Mutex, MutexGuard, RwLock};
 
 use crate::protocol::mcp::McpToolResult;
 
 pub(super) static EDITS: EditGate = EditGate::new();
 
-// `closed` and `guarded` need one total order: a guarded edit that `drain` did not count must see
-// `closed` before it writes. `SeqCst` on both gives that.
+/// `close` comes before `drain`, and an edit reads `closed` only after it holds `write_turn`. So each
+/// write either holds a lock that `drain` waits for, or sees that the gate is closed.
 pub(super) struct EditGate {
     closed: AtomicBool,
-    /// Edits that must still be able to roll back after their write.
-    guarded: AtomicUsize,
-    guarded_done: Notify,
+    /// Read-locked by each edit that can still roll back after its write.
+    guarded: RwLock<()>,
     write_turn: Mutex<()>,
-}
-
-struct GuardedEdit<'a>(&'a EditGate);
-
-impl Drop for GuardedEdit<'_> {
-    fn drop(&mut self) {
-        if self.0.guarded.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.guarded_done.notify_waiters();
-        }
-    }
 }
 
 impl EditGate {
     const fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
-            guarded: AtomicUsize::new(0),
-            guarded_done: Notify::const_new(),
+            guarded: RwLock::const_new(()),
             write_turn: Mutex::const_new(()),
         }
     }
@@ -46,7 +34,7 @@ impl EditGate {
     /// Waits for the turn to write a new edit. Returns `None` when shutdown has started.
     pub(super) async fn admit_commit(&self) -> Option<MutexGuard<'_, ()>> {
         let turn = self.write_turn.lock().await;
-        (!self.closed.load(Ordering::SeqCst)).then_some(turn)
+        (!self.closed.load(Ordering::Acquire)).then_some(turn)
     }
 
     /// Waits for the turn to undo a written edit. Shutdown does not refuse this.
@@ -59,10 +47,8 @@ impl EditGate {
     where
         F: Future<Output = McpToolResult> + Send + 'static,
     {
-        self.guarded.fetch_add(1, Ordering::SeqCst);
-        let guard = GuardedEdit(self);
         let task = tokio::spawn(async move {
-            let _guard = guard;
+            let _guard = self.guarded.read().await;
             edit.await
         });
         async move {
@@ -74,21 +60,13 @@ impl EditGate {
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Waits until no write or rollback is active, at most `timeout`. Call `close` first.
     async fn drain(&self, timeout: Duration) {
         let idle = async {
-            loop {
-                let done = self.guarded_done.notified();
-                tokio::pin!(done);
-                done.as_mut().enable();
-                if self.guarded.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
-                done.await;
-            }
+            drop(self.guarded.write().await);
             drop(self.write_turn.lock().await);
         };
         let _ = tokio::time::timeout(timeout, idle).await;
