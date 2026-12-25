@@ -109,11 +109,13 @@
     },
     privacyFindings = text => {
       const s = String(text || ""), hits = [];
-      if (/(?:^|[\s"'`(=:\[,;]|file:\/\/)\/+(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)]+/.test(s)
-        || /(?:\\\\+[?.]\\+|\b)[A-Za-z]:(?:\\[^\s"'`)]+|\/[^/\s"'`)][^\s"'`)]*)/.test(s)
-        || /\\\\+[^\s\\"'`]+\\+[^\s"'`]+/.test(s)) hits.push("absolute path");
+      const noUrls = s.replace(/\b(?!file:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:<path>|\[[^\s"'`,;)\[\]{}<>]*\]|\{[^\s"'`,;)\[\]{}<>]*\}|[^\s"'`,;)\[\]{}<>])+/gi, " ");
+      if (/(?:^|[\s"'`(=:\[,;)\]{}<>])file:\/\/(?!<path>(?:$|[\s"'`,;)>}]|\](?=$|[\s"'`,;)(>}])))((?:<path>|\[[^\s"'`,;)\[\]{}<>]*\]|\{[^\s"'`,;)\[\]{}<>]*\}|[^\s"'`,;)\[\]{}<>])+)/i.test(s)
+        || /(?:^|[\s"'`(=:\[,;)\]{}<>])\/+(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)>}]+/.test(noUrls)
+        || /(?:\\\\+[?.]\\+|\b)[A-Za-z]:(?:\\[^\s"'`)>}]+|\/[^/\s"'`)>}][^\s"'`)>}]*)/.test(noUrls)
+        || /\\\\+[^\s\\"'`)>}]+\\+[^\s"'`)>}]+/.test(noUrls)) hits.push("absolute path");
       if (/\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|A(?:KIA|SIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/.test(s)
-        || /\b(?:password|passwd|secret|api[_-]?key|token|access[_-]?token)["']?\s*[:=]\s*["']?[^\s"']|\bauthorization\s*:\s*(?:bearer|basic)\s+\S/i.test(s)
+        || /\b(?:password|passwd|secret|api[_-]?key|token|access[_-]?token)["']?\s*[:=]\s*["']?(?!(?:\[REDACTED(?:_PRIVATE_KEY)?\]|<redacted>)(?:$|[\s"'`,;)\]}]))[^\s"']|\bauthorization\s*:\s*(?:bearer|basic)\s+(?!(?:\[REDACTED(?:_PRIVATE_KEY)?\]|<redacted>)(?:$|[\s"'`,;)\]}]))\S/i.test(s)
         || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(s)) hits.push("credential");
       if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(s)) hits.push("email");
       return hits;

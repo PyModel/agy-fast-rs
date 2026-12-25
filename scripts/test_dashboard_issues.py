@@ -58,11 +58,29 @@ assert.doesNotMatch(draft.title + draft.body + decodeURIComponent(draft.searchUr
     def test_edit_warnings(self):
         self.run_js(r"""
 for (const text of ["password=example", "api_key: example", "secret = typed",
-                    "Authorization: Bearer example", "authorization: basic example", "token='typed'"])
+                    "Authorization: Bearer example", "authorization: basic example", "token='typed'",
+                    "password=[REDACTED]real", "Authorization: Bearer [REDACTED]extra"])
   assert.ok(privacyFindings(text).includes("credential"), text);
-assert.ok(privacyFindings("//" + "home/example/project").includes("absolute path"));
-for (const text of ["src/data/example", "https://example.org/home/project", "token count: 3"])
-  assert.deepEqual(privacyFindings(text), []);
+for (const text of ["//" + "home/example/project", "file://localhost/Users/example/secret.txt",
+                    "file://C:/Users/example/secret.txt", "(https://example.org)/home/example/repo",
+                    "[https://example.org]/home/example/repo", "{https://example.org}/home/example/repo",
+                    "<https://example.org>/home/example/repo",
+                    "<file://localhost/Users/example/secret.txt>", "<file://fileserver/share/key.txt>",
+                    "<https://example.org>file://localhost/Users/example/secret.txt",
+                    ">file://fileserver/share/key.txt",
+                    "file://<path>]@localhost/Users/example/secret.txt"])
+  assert.ok(privacyFindings(text).includes("absolute path"), text);
+for (const text of ["src/data/example", "https://example.org/home/project",
+                    "https://home/example/foo", "https://data/v1/items",
+                    "https://api.example.org/users/{id}/home/profile",
+                    "http://[::1]/home/example/foo", "http://[::1]/data/v1/items",
+                    "https://[REDACTED]@example.org/path?ref=/home/example",
+                    "file://<path>", "<file://<path>>", "[file://<path>]", "{file://<path>}",
+                    "password=[REDACTED]", "password=<redacted>", "api_key: [REDACTED]",
+                    "Authorization: Bearer [REDACTED]", "Authorization: Bearer <redacted>",
+                    "secret: [REDACTED_PRIVATE_KEY]", "token: [REDACTED_PRIVATE_KEY]",
+                    "token count: 3"])
+  assert.deepEqual(privacyFindings(text), [], text);
 """)
 
     def test_dragging_out_of_either_dialog_does_not_dismiss_it(self):

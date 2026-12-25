@@ -195,17 +195,25 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
 
 static ABS_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     // Older versions stopped at the first space, leaving a quoted "<path> Last/..." suffix.
-    // Consume URLs as a whole so their host, path and query cannot match a later alternative.
+    // Match all `file://` URIs before general URLs (allowing balanced `[...]` / `{...}` segments
+    // like `[REDACTED]`, IPv6 `[::1]`, and URI templates `{id}` inside URIs while stopping at
+    // unmatched closing/punctuation delimiters), require an opening delimiter (plus optional
+    // outer quote) before quoted paths so closing quotes like `'fn()'/sub` or `"arr[0]"/"b"`
+    // stay intact, and stop general URLs before punctuation delimiters so adjacent paths still
+    // scrub.
     Regex::new(&format!(
         concat!(
-            r#"(?P<single>'){root}[^']*|(?P<double>"){root}[^"]*|(?P<tick>`){root}[^`]*"#,
-            r#"|(?P<file>(?i:file://))/+[^\s'",;)\]]+"#,
-            r#"|(?P<url>[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'`]+)"#,
-            r#"|(?P<lead>^|[\s"'`(=:\[,;])/+(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
-            r#"|(?:\\\\+[?.]\\+|(?-u:\b))[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
-            r#"|\\\\+[^\s\\:'",;)\]]+\\+[^\s:'",;)\]]+"#,
+            r#"(?P<single>(?:^|[\s(=:\[,;{{<])["`]?'){root}[^']*"#,
+            r#"|(?P<double>(?:^|[\s(=:\[,;{{<])['`]?"){root}[^"]*"#,
+            r#"|(?P<tick>(?:^|[\s(=:\[,;{{<])['"]?`){root}[^`]*"#,
+            r#"|(?P<file>(?i:file://)){uri_body}"#,
+            r#"|(?P<url>[a-zA-Z][a-zA-Z0-9+.-]*://{uri_body})"#,
+            r#"|(?P<lead>^|[\s"'`(=:\[,;)\]{{}}<>])/+(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]>}}]+"#,
+            r#"|(?:\\\\+[?.]\\+|(?-u:\b))[A-Za-z]:(?:\\[^\s:'",;)\]>}}]+|/[^/\s:'",;)\]>}}][^\s:'",;)\]>}}]*)"#,
+            r#"|\\\\+[^\s\\:'",;)\]>}}]+\\+[^\s:'",;)\]>}}]+"#,
         ),
-        root = r"(?:<path>|(?i:file://)?/|[A-Za-z]:[/\\]|\\\\)",
+        root = r"(?:<path>|(?i:file://)|/|[A-Za-z]:[/\\]|\\\\)",
+        uri_body = r#"(?:<path>|\[[^\s"'`,;)\[\]{}<>]*\]|\{[^\s"'`,;)\[\]{}<>]*\}|[^\s"'`,;)\[\]{}<>])+"#,
     ))
     .ok()
 });
@@ -766,8 +774,125 @@ mod tests {
             "see https://example.com/path?ref=/home/example",
             "failed editing src//data/models.rs hunk #2",
             "failed reading 'crates/srv/root/main file.rs'",
+            "Error: 'dir'/subdir failed because 'missing'",
+            r#"Error: expected "a"/"b" in config"#,
+            "Error: 'fn()'/subdir failed because 'missing'",
+            r#"Error: expected "arr[0]"/"b" in config"#,
+            r#"Error: expected "'a'"/b or "c""#,
+            "see http://[::1]/home/example/foo",
+            "see https://api.example.com/users/{id}/home/profile",
         ] {
             assert_eq!(sanitize_diagnostic_summary(preserved), preserved);
+        }
+        for (raw, expected) in [
+            (
+                "read file://C:/Users/alice/repo/src/lib.rs failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://localhost/Users/alice/repo/src/lib.rs failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://fileserver/private-share/key.txt failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://user:secretpass@localhost/Users/alice/secret.txt failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://user:secretpass@fileserver/private-share/key.txt failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://[::1]/private-share/key.txt failed",
+                "read file://<path> failed",
+            ),
+            (
+                "read file://[::1]/Users/alice/secret.txt failed",
+                "read file://<path> failed",
+            ),
+            (
+                "see <file://localhost/Users/alice/secret.txt>",
+                "see <file://<path>>",
+            ),
+            (
+                "{file://localhost/Users/alice/secret.txt}",
+                "{file://<path>}",
+            ),
+            (
+                "{https://example.com}file://localhost/Users/alice/secret.txt",
+                "{https://example.com}file://<path>",
+            ),
+            (
+                "<https://example.com>file://localhost/Users/alice/secret.txt",
+                "<https://example.com>file://<path>",
+            ),
+            (
+                "{https://example.com}/home/alice/private-repo",
+                "{https://example.com}<path>",
+            ),
+            (
+                "see https://user:secretpass@example.com/path?ref=/home/example",
+                "see https://[REDACTED]@example.com/path?ref=/home/example",
+            ),
+            (
+                r#"open "file://C:/Users/alice/My Repo/secret.txt" failed"#,
+                r#"open "<path>" failed"#,
+            ),
+            (
+                r#"open "file://localhost/Users/alice/My Repo/secret.txt" failed"#,
+                r#"open "<path>" failed"#,
+            ),
+            (
+                r#"open "file://fileserver/private share/key.txt" failed"#,
+                r#"open "<path>" failed"#,
+            ),
+            (
+                r#"{"file://C:/Users/alice/My Repo/secret.txt": 1}"#,
+                r#"{"<path>": 1}"#,
+            ),
+            (
+                r#"{"/Users/alice/My Repo/secret.txt": 1}"#,
+                r#"{"<path>": 1}"#,
+            ),
+            (
+                r#"open `"file://C:/Users/alice/My Repo/secret.txt"` failed"#,
+                r#"open `"<path>"` failed"#,
+            ),
+            (
+                r#"open `"/Users/alice/My Repo/secret.txt"` failed"#,
+                r#"open `"<path>"` failed"#,
+            ),
+            (
+                "(https://example.com)/home/alice/private-repo",
+                "(https://example.com)<path>",
+            ),
+            (
+                "[https://example.com]/home/alice/private-repo",
+                "[https://example.com]<path>",
+            ),
+            (
+                "<https://example.com>/home/alice/private-repo",
+                "<https://example.com><path>",
+            ),
+            (
+                "origin=https://example.com,/home/alice/private-repo",
+                "origin=https://example.com,<path>",
+            ),
+            (
+                "https://example.com;cwd=/home/alice/private-repo",
+                "https://example.com;cwd=<path>",
+            ),
+        ] {
+            let scrubbed = sanitize_diagnostic_summary(raw);
+            assert_eq!(scrubbed, expected, "raw={raw}");
+            assert_eq!(
+                sanitize_diagnostic_summary(&scrubbed),
+                expected,
+                "not idempotent: {scrubbed}"
+            );
         }
     }
 
