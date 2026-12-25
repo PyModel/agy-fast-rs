@@ -15,6 +15,8 @@ Branch: `fix/live-telemetry-and-reliability` (base: `origin/main` `d3f3c75`).
 - [x] `S6b` After a stop signal the server refuses new edit commits and new child processes, then waits only for writes and rollbacks that already started. A guarded edit (`rollbackOnVerifyFail`) whose verify did not pass is rolled back, and shutdown does not wait for the verify command.
 - [x] `S8b` `wire_clamped` is also recorded for a cut `diff`, omitted applied-file lines, errors formatted inside blocking edit workers, and the final 16 KiB MCP reply limit.
 - [x] `F6` A non-string `create` is rejected with what `create` must hold and an example that uses it; the default and compact rules show `create` inside an edit object.
+- [x] `S2b` The sweep budget covers the directory listing, there is no sort, and an interrupted sweep keeps its position for the next one.
+- [x] `S5b` The dashboard runs one snapshot fetch at a time with one follow-up, starts a refresh at most 1 s after the first of steady events, and refreshes after each reconnect.
 - [x] `V3` Fail-before-fix regression tests pass for `S1`–`S8` (8/8 verified failing on `origin/main` and passing on candidate), all maintained source files stay `<= 1,000` lines, and full `./scripts/check.sh` + release build pass.
 
 ---
