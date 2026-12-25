@@ -33,6 +33,7 @@ fn agy_cmd(home: &Path) -> Command {
         .env("AGY_FAST_TELEMETRY", "1")
         .env("AGY_FAST_TELEMETRY_DIR", home.join("telemetry"))
         .env_remove("AGY_FAST_CACHE_DIR")
+        .env_remove("AGY_FAST_ROUTING_REMINDERS")
         .env_remove("AGY_FAST_SPILL")
         .env_remove("AGY_FAST_SPILL_DIR");
     cmd
@@ -518,6 +519,71 @@ async fn s8_wire_clamped_ignores_output_text_literals_and_tracks_real_clamps() -
         Some(true),
         "real over-budget truncation with spill disabled must record wire_clamped=true: {:?}",
         clamped_events[0]
+    );
+
+    // 4. Oversized apply_edits validation error list records wire_clamped == true,
+    //    while a small validation error leaves wire_clamped == false.
+    let small_err_stats = Arc::new(CallStats::default());
+    let mut small_err_args = Map::new();
+    small_err_args.insert(
+        "edits".to_owned(),
+        json!([{"path": "a.rs", "create": true}]),
+    );
+    let small_err = scope_call_stats(
+        Arc::clone(&small_err_stats),
+        run_apply_edits(&small_err_args, &ws),
+    )
+    .await;
+    assert!(small_err.is_error);
+    let small_ev = build_event(
+        TelemetrySurface::Mcp,
+        "apply_edits",
+        &ws,
+        500,
+        1,
+        64,
+        u64::try_from(small_err.text.len()).unwrap_or(0),
+        &small_err.text,
+        small_err.is_error,
+        &small_err_stats,
+    );
+    assert!(
+        !small_ev.wire_clamped,
+        "small apply_edits validation error must not set wire_clamped: {small_ev:?}"
+    );
+
+    let big_err_stats = Arc::new(CallStats::default());
+    let bad_edits: Vec<Value> = (0..50u32)
+        .map(|i| {
+            json!({
+                "path": format!("{}/file_{i:02}.rs", "d".repeat(200)),
+                "create": true
+            })
+        })
+        .collect();
+    let mut big_err_args = Map::new();
+    big_err_args.insert("edits".to_owned(), Value::Array(bad_edits));
+    let big_err = scope_call_stats(
+        Arc::clone(&big_err_stats),
+        run_apply_edits(&big_err_args, &ws),
+    )
+    .await;
+    assert!(big_err.is_error);
+    let big_ev = build_event(
+        TelemetrySurface::Mcp,
+        "apply_edits",
+        &ws,
+        500,
+        50,
+        2048,
+        u64::try_from(big_err.text.len()).unwrap_or(0),
+        &big_err.text,
+        big_err.is_error,
+        &big_err_stats,
+    );
+    assert!(
+        big_ev.wire_clamped,
+        "truncated apply_edits validation error must set wire_clamped=true: {big_ev:?}"
     );
     Ok(())
 }

@@ -319,6 +319,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 };
                 let _ = std::io::stdout().flush();
                 terminate_active_children();
+                crate::tools::apply_edits::wait_for_pending_edit_commit(CLI_SHUTDOWN_TIMEOUT).await;
                 exit
             });
             crate::utils::telemetry::flush_on_shutdown();

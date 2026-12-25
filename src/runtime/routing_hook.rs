@@ -45,9 +45,12 @@ const MAX_REMINDERS: usize = 3;
 /// One byte per marker, so this bounds a conversation at 64 Ki tool calls.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 const STATE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Marker file recording the Unix epoch seconds of the last completed stale-file sweep.
+/// Marker file recording the state of stale-file pruning (`done`, short `in_progress` lease,
+/// or lexicographic `resume` cursor when a sweep hits its wall-clock budget).
 const PRUNE_STAMP_FILE: &str = ".prune-stamp";
 const PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
+/// Short lease preventing concurrent session stampedes without blocking recovery after a crash.
+const PRUNE_IN_PROGRESS_LEASE_SECS: u64 = 5;
 /// Only gate subsequent sweeps behind `.prune-stamp` once at least this many entries survive;
 /// smaller directories scan in microseconds and preserve immediate pruning on each new session.
 const PRUNE_STAMP_MIN_ENTRIES: usize = 64;
@@ -223,19 +226,30 @@ fn append_marker(path: &Path, marker: u8) -> bool {
         .is_ok()
 }
 
-fn prune_stamp_is_fresh(dir: &Path, now_secs: u64) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PruneStamp {
+    Done(u64),
+    InProgress(u64),
+    Resume { cursor: String },
+}
+
+fn read_prune_stamp(dir: &Path) -> Option<PruneStamp> {
     let stamp_path = dir.join(PRUNE_STAMP_FILE);
-    let Ok(bytes) = read_regular_file_nofollow_bounded(&stamp_path, 64, true) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    let Ok(stamp_secs) = text.trim().parse::<u64>() else {
-        return false;
-    };
-    // Treat future timestamps (clock jumped backwards) as expired so pruning cannot stall.
-    stamp_secs <= now_secs && now_secs.saturating_sub(stamp_secs) < PRUNE_INTERVAL_SECS
+    let bytes = read_regular_file_nofollow_bounded(&stamp_path, 512, true).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    if let Some(rest) = text.strip_prefix("in_progress:") {
+        return rest.trim().parse::<u64>().ok().map(PruneStamp::InProgress);
+    }
+    if let Some(rest) = text.strip_prefix("resume:") {
+        let (_, cursor) = rest.split_once(':')?;
+        if !cursor.is_empty() {
+            return Some(PruneStamp::Resume {
+                cursor: cursor.to_owned(),
+            });
+        }
+        return None;
+    }
+    text.parse::<u64>().ok().map(PruneStamp::Done)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,8 +258,9 @@ enum PruneOutcome {
     Swept,
 }
 
-/// Removes state files untouched for a week. Gated once per day via `.prune-stamp` and bounded by
-/// `budget` so every directory entry is eventually visited regardless of filesystem order.
+/// Removes state files untouched for a week. Uses a short `in_progress` lease to avoid concurrent
+/// stampedes, persists a lexicographic `resume` cursor when `budget` expires so every entry is
+/// reached across retries, and gates completed large-directory sweeps behind a daily stamp.
 fn prune_stale_with_budget(
     dir: &Path,
     keep: &Path,
@@ -257,32 +272,60 @@ fn prune_stale_with_budget(
         .ok()
         .map_or(0, |d| d.as_secs());
     let stamp_path = dir.join(PRUNE_STAMP_FILE);
-    let had_stamp = std::fs::symlink_metadata(&stamp_path).is_ok();
-    if had_stamp && prune_stamp_is_fresh(dir, now_secs) {
-        return PruneOutcome::SkippedFreshStamp;
-    }
-    // If an expired stamp already marks a large directory, claim the sweep up front so concurrent
-    // session starts do not stampede-scan.
+    let stamp = read_prune_stamp(dir);
+    let had_stamp = stamp.is_some() || std::fs::symlink_metadata(&stamp_path).is_ok();
+    let resume_cursor = match stamp {
+        Some(PruneStamp::Done(ts))
+            if ts <= now_secs && now_secs.saturating_sub(ts) < PRUNE_INTERVAL_SECS =>
+        {
+            return PruneOutcome::SkippedFreshStamp;
+        }
+        Some(PruneStamp::InProgress(ts))
+            if ts <= now_secs && now_secs.saturating_sub(ts) < PRUNE_IN_PROGRESS_LEASE_SECS =>
+        {
+            return PruneOutcome::SkippedFreshStamp;
+        }
+        Some(PruneStamp::Resume { cursor }) => Some(cursor),
+        _ => None,
+    };
+    // Claim a short in-progress lease when a prior stamp already marks a large directory so
+    // concurrent sessions do not stampede-scan, while an interrupted hook recovers in seconds.
     if had_stamp {
-        let _ =
-            write_private_file_atomic(dir, PRUNE_STAMP_FILE, format!("{now_secs}\n").as_bytes());
+        let _ = write_private_file_atomic(
+            dir,
+            PRUNE_STAMP_FILE,
+            format!("in_progress:{now_secs}\n").as_bytes(),
+        );
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return PruneOutcome::SkippedFreshStamp;
     };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            if name == OsStr::new(PRUNE_STAMP_FILE) {
+                return None;
+            }
+            name.into_string().ok()
+        })
+        .collect();
+    names.sort_unstable();
+
+    let start_idx = resume_cursor.as_deref().map_or(0, |cursor| {
+        names.partition_point(|name| name.as_str() <= cursor)
+    });
     let deadline = Instant::now() + budget;
-    let mut removed = 0usize;
-    let mut surviving = 0usize;
+    let mut surviving = start_idx;
+    let mut last_checked: Option<&str> = None;
     let mut budget_hit = false;
-    for entry in entries.flatten() {
+    for name in names.get(start_idx..).unwrap_or(&[]) {
         if Instant::now() >= deadline {
             budget_hit = true;
             break;
         }
-        if entry.file_name() == OsStr::new(PRUNE_STAMP_FILE) {
-            continue;
-        }
-        let path = entry.path();
+        last_checked = Some(name.as_str());
+        let path = dir.join(name);
         if path == keep {
             surviving += 1;
             continue;
@@ -295,24 +338,24 @@ fn prune_stale_with_budget(
             .ok()
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age > STATE_TTL);
-        if meta.is_file() && stale && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        } else {
+        if !(meta.is_file() && stale && std::fs::remove_file(&path).is_ok()) {
             surviving += 1;
         }
     }
-    // Drain large stale backlogs across subsequent sessions instead of waiting 24 h; only throttle
-    // behind `.prune-stamp` when enough surviving entries remain to make per-session scans costly.
-    if budget_hit && removed > 0 {
-        let _ = std::fs::remove_file(&stamp_path);
-    } else if budget_hit || surviving >= PRUNE_STAMP_MIN_ENTRIES {
-        if !had_stamp {
+
+    if budget_hit {
+        if let Some(cursor) = last_checked.or(resume_cursor.as_deref()) {
             let _ = write_private_file_atomic(
                 dir,
                 PRUNE_STAMP_FILE,
-                format!("{now_secs}\n").as_bytes(),
+                format!("resume:{now_secs}:{cursor}\n").as_bytes(),
             );
+        } else if had_stamp {
+            let _ = std::fs::remove_file(&stamp_path);
         }
+    } else if surviving >= PRUNE_STAMP_MIN_ENTRIES {
+        let _ =
+            write_private_file_atomic(dir, PRUNE_STAMP_FILE, format!("{now_secs}\n").as_bytes());
     } else if had_stamp {
         let _ = std::fs::remove_file(&stamp_path);
     }
@@ -838,6 +881,67 @@ mod tests {
             !later_stale.exists(),
             "stale file must be pruned after 24 h"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn s2_prune_resume_cursor_and_in_progress_lease_recover_progress()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let now_secs = now.duration_since(UNIX_EPOCH)?.as_secs();
+        let stale_mtime = now
+            .checked_sub(STATE_TTL + Duration::from_secs(3600))
+            .ok_or("failed to compute stale mtime")?;
+
+        for i in 0..80u32 {
+            std::fs::write(dir.join(format!("a_fresh_{i:03}")), b"s")?;
+        }
+        let tail_stale = dir.join("z_stale_tail");
+        {
+            let f = std::fs::File::create(&tail_stale)?;
+            f.set_times(std::fs::FileTimes::new().set_modified(stale_mtime))?;
+        }
+        let keep_path = dir.join("a_fresh_000");
+
+        // An active in_progress lease blocks concurrent scans only briefly (< 5 s).
+        std::fs::write(
+            dir.join(PRUNE_STAMP_FILE),
+            format!("in_progress:{now_secs}\n"),
+        )?;
+        assert_eq!(
+            prune_stale_with_budget(dir, &keep_path, now, Duration::from_secs(2)),
+            PruneOutcome::SkippedFreshStamp
+        );
+        assert!(tail_stale.exists());
+
+        // An expired in_progress lease (interrupted hook) recovers after 5 s; a 0-ns budget
+        // must not mark the incomplete sweep as Done.
+        let lease_expired = now + Duration::from_secs(PRUNE_IN_PROGRESS_LEASE_SECS + 1);
+        assert_eq!(
+            prune_stale_with_budget(dir, &keep_path, lease_expired, Duration::ZERO),
+            PruneOutcome::Swept
+        );
+        assert!(
+            !matches!(read_prune_stamp(dir), Some(PruneStamp::Done(_))),
+            "incomplete budget-capped sweep must not write Done stamp"
+        );
+
+        // A saved resume cursor skips the checked fresh prefix and prunes stale tail entries.
+        std::fs::write(
+            dir.join(PRUNE_STAMP_FILE),
+            format!("resume:{now_secs}:a_fresh_079\n"),
+        )?;
+        assert_eq!(
+            prune_stale_with_budget(dir, &keep_path, lease_expired, Duration::from_secs(2)),
+            PruneOutcome::Swept
+        );
+        assert!(
+            !tail_stale.exists(),
+            "resumed sweep must prune stale entries past the saved cursor"
+        );
+        assert!(matches!(read_prune_stamp(dir), Some(PruneStamp::Done(_))));
         Ok(())
     }
 }

@@ -392,7 +392,7 @@ fn regular_file_matches(src: &Path, dst: &Path, dst_meta: &fs::Metadata) -> io::
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if (dst_meta.permissions().mode() & 0o777) != EXPECTED_BUNDLE_FILE_MODE {
+        if (dst_meta.permissions().mode() & 0o7777) != EXPECTED_BUNDLE_FILE_MODE {
             return Ok(false);
         }
     }
@@ -751,11 +751,12 @@ mod tests {
             use std::os::unix::fs::MetadataExt;
             (mcp_meta_before.dev(), mcp_meta_before.ino())
         };
-        // Break permissions on hooks.json on Unix to prove mode mismatch still rewrites it.
+        // Break permissions on hooks.json on Unix (including special bits like setgid 0o2644)
+        // to prove any permission mismatch still rewrites and repairs it to 0o644.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dst.join("hooks.json"), fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(dst.join("hooks.json"), fs::Permissions::from_mode(0o2644))?;
         }
 
         // Update only binary and plugin.json; keep mcp_config.json and hooks.json byte-identical.
@@ -784,7 +785,7 @@ mod tests {
             let hooks_mode = fs::symlink_metadata(dst.join("hooks.json"))?
                 .permissions()
                 .mode()
-                & 0o777;
+                & 0o7777;
             assert_eq!(hooks_mode, 0o644, "wrong mode must be repaired to 0o644");
         }
         Ok(())

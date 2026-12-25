@@ -964,20 +964,17 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
     if rollback && !dry_run {
         let call_stats = crate::utils::telemetry::current_call_stats();
-        tokio::spawn(crate::utils::telemetry::scope_optional_call_stats(
-            call_stats, operation,
-        ))
-        .await
-        .unwrap_or_else(|err| McpToolResult {
-            text: format!("Edit interrupted; inspect files before retrying: {err}"),
-            is_error: true,
-        })
+        let handle = commit::spawn_tracked_atomic_edit(
+            crate::utils::telemetry::scope_optional_call_stats(call_stats, operation),
+        );
+        commit::join_tracked_atomic_edit(handle).await
     } else {
         operation.await
     }
 }
 
 mod commit;
+pub(crate) use commit::wait_for_pending_edit_commit;
 use commit::{
     canonicalize_target_path, commit_planned_writes, is_outside_cwd_write_allowed, metadata_mode,
     read_overwrite_original,

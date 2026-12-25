@@ -1,3 +1,12 @@
+use std::future::Future;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
+use crate::protocol::mcp::McpToolResult;
+
 use super::{
     DEFAULT_INLINE_MAX_BYTES, DEFAULT_MAX_FILE_BYTES, Digest, ErrorKind, File, HASH_CHUNK_BYTES,
     HashSet, OVERWRITE_HEADER_PEEK_BYTES, PENDING_EDIT_COMMIT, Path, PathBuf, PlannedWrite, Read,
@@ -5,6 +14,65 @@ use super::{
     invalidate_caches_after_write, is_likely_binary, read_regular_file_nofollow_bounded,
     relative_path, resolve_path,
 };
+
+static ACTIVE_ATOMIC_EDITS: AtomicUsize = AtomicUsize::new(0);
+static ATOMIC_EDIT_DONE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+struct ActiveAtomicEditGuard;
+
+impl ActiveAtomicEditGuard {
+    fn enter() -> Self {
+        ACTIVE_ATOMIC_EDITS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveAtomicEditGuard {
+    fn drop(&mut self) {
+        if ACTIVE_ATOMIC_EDITS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ATOMIC_EDIT_DONE.notify_waiters();
+        }
+    }
+}
+
+pub(super) fn spawn_tracked_atomic_edit<F>(fut: F) -> tokio::task::JoinHandle<McpToolResult>
+where
+    F: Future<Output = McpToolResult> + Send + 'static,
+{
+    let guard = ActiveAtomicEditGuard::enter();
+    tokio::spawn(async move {
+        let _guard = guard;
+        fut.await
+    })
+}
+
+pub(super) async fn join_tracked_atomic_edit(
+    handle: tokio::task::JoinHandle<McpToolResult>,
+) -> McpToolResult {
+    handle.await.unwrap_or_else(|err| McpToolResult {
+        text: format!("Edit interrupted; inspect files before retrying: {err}"),
+        is_error: true,
+    })
+}
+
+/// Waits up to `timeout` for any in-flight atomic `apply_edits` commit, rollback, or
+/// `PENDING_EDIT_COMMIT` blocking worker to finish before process shutdown.
+/// Returns immediately when no edit write or rollback is active.
+pub(crate) async fn wait_for_pending_edit_commit(timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while ACTIVE_ATOMIC_EDITS.load(Ordering::Acquire) > 0 {
+        let notified = ATOMIC_EDIT_DONE.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if ACTIVE_ATOMIC_EDITS.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return;
+        }
+    }
+    let _ = tokio::time::timeout_at(deadline, PENDING_EDIT_COMMIT.lock()).await;
+}
 
 fn open_regular_file_nofollow(path: &Path) -> Result<File, std::io::Error> {
     #[cfg(unix)]
@@ -732,5 +800,33 @@ fn invalidate_plans(plans: &[PlannedWrite]) {
     }
     if !affected_paths.is_empty() {
         invalidate_caches_after_write(&affected_paths);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_for_pending_edit_commit_blocks_while_commit_lock_held() {
+        let idle_start = tokio::time::Instant::now();
+        wait_for_pending_edit_commit(Duration::from_millis(500)).await;
+        assert!(
+            idle_start.elapsed() < Duration::from_millis(100),
+            "idle wait must return promptly"
+        );
+
+        let guard = PENDING_EDIT_COMMIT.lock().await;
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            std::thread::sleep(Duration::from_millis(80));
+        });
+        let held_start = tokio::time::Instant::now();
+        wait_for_pending_edit_commit(Duration::from_secs(2)).await;
+        assert!(
+            held_start.elapsed() >= Duration::from_millis(60),
+            "shutdown wait must let active commit worker finish"
+        );
+        let _ = holder.await;
     }
 }
