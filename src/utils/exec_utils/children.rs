@@ -1,72 +1,100 @@
 //! Registry of live child process trees and their termination at process shutdown.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::io;
 #[cfg(windows)]
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
+
+use tokio::process::Child;
+
+use super::busy_retry::retry_busy_async;
 
 #[cfg(unix)]
 const SHUTDOWN_SIGKILL_GRACE_MS: u64 = 200;
 
-/// `closed` shares the lock with `trees`, so the shutdown sweep either sees a child or refuses it.
 #[derive(Default)]
-struct ChildRegistry {
-    /// PID to whether the child leads its own process group.
-    trees: HashMap<u32, bool>,
+struct RegistryState {
+    trees: HashSet<u32>,
     closed: bool,
 }
 
-impl ChildRegistry {
-    /// Returns `false`, and tracks nothing, once the registry is closed.
-    fn insert(&mut self, pid: u32, detached: bool) -> bool {
-        if !self.closed {
-            self.trees.insert(pid, detached);
-        }
-        !self.closed
-    }
-
+impl RegistryState {
     /// Returns whether the child had been handed to the shutdown sweep.
     fn remove(&mut self, pid: u32) -> bool {
-        self.trees.remove(&pid).is_none() && self.closed
+        !self.trees.remove(&pid) && self.closed
     }
 
-    fn close(&mut self) -> Vec<(u32, bool)> {
-        self.closed = true;
+    fn drain(&mut self) -> Vec<u32> {
         self.trees.drain().collect()
     }
+
+    fn close(&mut self) -> Vec<u32> {
+        self.closed = true;
+        self.drain()
+    }
 }
 
-static REGISTRY: LazyLock<Mutex<ChildRegistry>> = LazyLock::new(Mutex::default);
+pub(super) static REGISTRY: LazyLock<ChildRegistry> = LazyLock::new(ChildRegistry::default);
 
-fn registry() -> MutexGuard<'static, ChildRegistry> {
-    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
-}
+#[derive(Default)]
+pub(super) struct ChildRegistry(Mutex<RegistryState>);
 
-/// Whether [`shutdown_children`] has run.
-pub(super) fn spawns_refused() -> bool {
-    registry().closed
+impl ChildRegistry {
+    fn state(&self) -> MutexGuard<'_, RegistryState> {
+        self.0.lock().unwrap_or_else(|err| {
+            // Refuse further starts but retain the PIDs for cleanup.
+            let mut state = err.into_inner();
+            state.closed = true;
+            state
+        })
+    }
+
+    /// Hold the lock from admission through registration, never during a retry delay.
+    /// Shutdown either sees the new tree or prevents the command from running at all.
+    pub(super) async fn spawn(
+        &self,
+        mut start: impl FnMut() -> io::Result<Child>,
+    ) -> io::Result<Option<(Child, ChildTreeGuard<'_>)>> {
+        retry_busy_async(|| {
+            let mut state = self.state();
+            if state.closed {
+                return Ok(None);
+            }
+            let child = start()?;
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("missing child PID"))?;
+            state.trees.insert(pid);
+            let guard = ChildTreeGuard {
+                registry: self,
+                pid,
+                armed: true,
+                stdout_abort: None,
+                stderr_abort: None,
+            };
+            Ok(Some((child, guard)))
+        })
+        .await
+    }
 }
 
 #[cfg(unix)]
-pub(super) fn send_unix_signal(pid: u32, detached: bool, sig: rustix::process::Signal) {
-    let Ok(raw) = i32::try_from(pid) else {
-        return;
-    };
-    if raw <= 0 {
-        return;
+fn child_group(pid: u32) -> Option<rustix::process::Pid> {
+    let raw = i32::try_from(pid).ok()?;
+    // kill(-1, sig) would signal every permitted process.
+    if raw <= 1 {
+        return None;
     }
-    let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
-        return;
-    };
-    if detached {
-        // Guard against `Pid::INIT` (1), where `kill(-1, sig)` signals every permitted process.
-        if raw > 1 {
-            let _ = rustix::process::kill_process_group(rpid, sig);
-        }
-    } else {
-        let _ = rustix::process::kill_process(rpid, sig);
+    rustix::process::Pid::from_raw(raw)
+}
+
+#[cfg(unix)]
+pub(super) fn send_unix_signal(pid: u32, sig: rustix::process::Signal) {
+    if let Some(group) = child_group(pid) {
+        let _ = rustix::process::kill_process_group(group, sig);
     }
 }
 
@@ -89,47 +117,27 @@ pub(super) fn spawn_windows_taskkill(pid: u32) -> bool {
 }
 
 /// Kills its process tree on drop unless disarmed.
-pub(super) struct ChildTreeGuard {
-    pid: Option<u32>,
-    detached: bool,
+pub(super) struct ChildTreeGuard<'a> {
+    registry: &'a ChildRegistry,
+    pub(super) pid: u32,
     armed: bool,
     pub(super) stdout_abort: Option<tokio::task::AbortHandle>,
     pub(super) stderr_abort: Option<tokio::task::AbortHandle>,
 }
 
-impl ChildTreeGuard {
-    /// Registers a started child. After [`shutdown_children`] it kills the child and returns `None`.
-    pub(super) fn track(pid: Option<u32>, detached: bool) -> Option<Self> {
-        let guard = Self {
-            pid,
-            detached,
-            armed: true,
-            stdout_abort: None,
-            stderr_abort: None,
-        };
-        match pid {
-            Some(p) if !registry().insert(p, detached) => None,
-            _ => Some(guard),
-        }
-    }
-
+impl ChildTreeGuard<'_> {
     /// Stops tracking the child. Returns whether [`shutdown_children`] stopped it, because a child
     /// can catch that signal and still exit with status 0.
     pub(super) fn remove_from_active(&self) -> bool {
-        self.pid.is_some_and(|pid| registry().remove(pid))
+        self.registry.state().remove(self.pid)
     }
 
     pub(super) fn kill_tree_force(&self) {
-        if let Some(p) = self.pid {
-            #[cfg(unix)]
-            {
-                send_unix_signal(p, self.detached, rustix::process::Signal::KILL);
-            }
-            #[cfg(windows)]
-            {
-                let _ = self.detached;
-                let _ = spawn_windows_taskkill(p);
-            }
+        #[cfg(unix)]
+        send_unix_signal(self.pid, rustix::process::Signal::KILL);
+        #[cfg(windows)]
+        {
+            let _ = spawn_windows_taskkill(self.pid);
         }
     }
 
@@ -138,7 +146,7 @@ impl ChildTreeGuard {
     }
 }
 
-impl Drop for ChildTreeGuard {
+impl Drop for ChildTreeGuard<'_> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -154,59 +162,49 @@ impl Drop for ChildTreeGuard {
     }
 }
 
-/// Refuses new children for the rest of the process and terminates every tracked child tree
-/// (`SIGTERM`, escalating to `SIGKILL` after a short grace period on Unix;
-/// `taskkill /T /F` on Windows).
+/// Terminates the currently tracked trees without refusing future children.
+pub fn terminate_active_children() {
+    let entries = REGISTRY.state().drain();
+    terminate_trees(&entries);
+}
+
+/// Refuses new children for the rest of the process and terminates every tracked child tree.
 pub(crate) fn shutdown_children() {
-    let entries = registry().close();
+    let entries = REGISTRY.state().close();
+    terminate_trees(&entries);
+}
+
+fn terminate_trees(entries: &[u32]) {
     if entries.is_empty() {
         return;
     }
 
-    for &(pid, detached) in &entries {
+    for &pid in entries {
         #[cfg(windows)]
         {
-            let _ = detached;
             let _ = spawn_windows_taskkill(pid);
         }
         #[cfg(unix)]
-        {
-            send_unix_signal(pid, detached, rustix::process::Signal::TERM);
-        }
+        send_unix_signal(pid, rustix::process::Signal::TERM);
     }
 
     #[cfg(unix)]
     {
-        let is_alive = |pid: u32, detached: bool| -> bool {
-            let Ok(raw) = i32::try_from(pid) else {
-                return false;
-            };
-            if raw <= 0 {
-                return false;
-            }
-            let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
-                return false;
-            };
-            if detached && raw > 1 {
-                rustix::process::test_kill_process_group(rpid).is_ok()
-            } else {
-                rustix::process::test_kill_process(rpid).is_ok()
-            }
+        let is_alive = |pid| {
+            child_group(pid)
+                .is_some_and(|group| rustix::process::test_kill_process_group(group).is_ok())
         };
 
         let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_SIGKILL_GRACE_MS);
         while Instant::now() < deadline {
-            if !entries
-                .iter()
-                .any(|&(pid, detached)| is_alive(pid, detached))
-            {
+            if !entries.iter().any(|&pid| is_alive(pid)) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        for &(pid, detached) in &entries {
-            if is_alive(pid, detached) {
-                send_unix_signal(pid, detached, rustix::process::Signal::KILL);
+        for &pid in entries {
+            if is_alive(pid) {
+                send_unix_signal(pid, rustix::process::Signal::KILL);
             }
         }
     }
@@ -217,16 +215,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closed_registry_returns_live_children_once_and_refuses_later_ones() {
-        let mut registry = ChildRegistry::default();
-        assert!(registry.insert(10, true) && registry.insert(11, true));
-        assert!(!registry.remove(10), "a child that ended by itself");
-        assert_eq!(registry.close(), [(11, true)]);
-        assert!(registry.remove(11), "a child that the sweep stopped");
-        assert!(!registry.insert(12, true), "a late child must be refused");
-        assert!(
-            registry.close().is_empty(),
-            "a refused child is not tracked"
-        );
+    fn only_shutdown_closes_the_registry() {
+        let mut state = RegistryState::default();
+        state.trees.insert(9);
+        assert_eq!(state.drain(), [9]);
+        assert!(!state.closed);
+        state.trees.extend([10, 11]);
+        assert!(!state.remove(10), "a child that ended by itself");
+        assert_eq!(state.close(), [11]);
+        assert!(state.remove(11), "a child that the sweep stopped");
+        assert_eq!(state.close(), Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_busy_retry_prevents_another_start() {
+        let registry = ChildRegistry::default();
+        let mut attempts = 0;
+        let start = registry.spawn(|| {
+            assert!(
+                registry.0.try_lock().is_err(),
+                "shutdown must wait for this attempt"
+            );
+            attempts += 1;
+            Err(io::ErrorKind::ExecutableFileBusy.into())
+        });
+        // Poll the first attempt through its busy error, then close during the delay.
+        let (result, ()) = tokio::join!(biased; start, async {
+            assert!(registry.0.try_lock().is_ok(), "retry must release the lock");
+            assert_eq!(registry.state().close(), Vec::<u32>::new());
+        });
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(attempts, 1);
     }
 }

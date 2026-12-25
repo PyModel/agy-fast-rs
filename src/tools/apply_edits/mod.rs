@@ -68,7 +68,7 @@ struct PlannedWrite {
     created: bool,
     is_no_op: bool,
     shifted_hunks: Vec<String>,
-    diff_text: Option<String>,
+    diff_text: Option<diff::Preview>,
 }
 
 fn rel_display_path(base_cwd: &Path, abs_path: &Path) -> String {
@@ -179,6 +179,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     }
 
     let mut corrupted_items: Vec<OwnedCorruptedItem> = Vec::new();
+    let mut example = EXAMPLE_APPLY_EDITS;
     let mut normalized_edits: Vec<NormalizedFileEdit> = Vec::new();
 
     for (i, raw_entry) in raw_edits.iter().enumerate() {
@@ -195,7 +196,10 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         };
         let normalized_create = entry_obj.get("create").filter(|v| !v.is_null());
         let mut entry_errors: Vec<String> = Vec::new();
-        entry_errors.extend(normalized_create.and_then(create_type_error));
+        if let Some(error) = normalized_create.and_then(create_type_error) {
+            example = arguments::EXAMPLE_APPLY_EDITS_CREATE;
+            entry_errors.push(error);
+        }
         let normalized_overwrite = match entry_obj.get("overwrite").filter(|v| !v.is_null()) {
             None => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -515,7 +519,6 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
 
     if is_validation_err {
-        let example = example_for(&errors);
         let example_suffix = format!("\nExample: {example}");
         let formatted = format_error_bullets_within_bytes(
             "Validation failed (0 files modified):",
@@ -907,17 +910,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
 
             if include_diff && status == "PASS" && applied_section == applied_full {
-                let diff_blocks: Vec<&str> = plans
-                    .iter()
-                    .filter_map(|p| p.diff_text.as_deref())
-                    .collect();
-                if !diff_blocks.is_empty() {
-                    let remaining = DEFAULT_INLINE_MAX_BYTES
-                        .saturating_sub(final_text.len() + spill_footer.len() + 2);
-                    let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
-                    if !packed_diff.is_empty() {
-                        final_text = format!("{final_text}\n\n{packed_diff}");
-                    }
+                let remaining = DEFAULT_INLINE_MAX_BYTES
+                    .saturating_sub(final_text.len() + spill_footer.len() + 2);
+                let packed_diff = pack_compact_diffs_within_budget(&plans, remaining);
+                if !packed_diff.is_empty() {
+                    final_text = format!("{final_text}\n\n{packed_diff}");
                 }
             }
 
@@ -932,20 +929,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             };
         }
 
-        if include_diff {
-            let diff_blocks: Vec<&str> = plans
-                .iter()
-                .filter_map(|p| p.diff_text.as_deref())
-                .collect();
-            if !diff_blocks.is_empty() && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
-                let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
-                let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
-                if !packed_diff.is_empty() {
-                    return McpToolResult {
-                        text: format!("{applied_full}\n\n{packed_diff}"),
-                        is_error: false,
-                    };
-                }
+        if include_diff && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
+            let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
+            let packed_diff = pack_compact_diffs_within_budget(&plans, remaining);
+            if !packed_diff.is_empty() {
+                return McpToolResult {
+                    text: format!("{applied_full}\n\n{packed_diff}"),
+                    is_error: false,
+                };
             }
         }
 
@@ -986,6 +977,6 @@ mod planning;
 use planning::plan_edits;
 
 mod arguments;
-use arguments::{corrupted_edits_error, create_type_error, example_for, parse_optional_f64};
+use arguments::{corrupted_edits_error, create_type_error, parse_optional_f64};
 mod normalize;
 use normalize::normalize_edit_hunk;

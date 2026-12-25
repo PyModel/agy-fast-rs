@@ -45,7 +45,7 @@ const MAX_REMINDERS: usize = 3;
 /// One byte per marker, so this bounds a conversation at 64 Ki tool calls.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 const STATE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Holds the [`SweepPlan`] of a large directory.
+const PRUNE_LOCK_FILE: &str = ".prune-lock";
 const PRUNE_STAMP_FILE: &str = ".prune-stamp";
 const PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
 /// How long a running sweep keeps other hooks out. Short, so that a killed sweep blocks no one.
@@ -225,8 +225,8 @@ fn append_marker(path: &Path, marker: u8) -> bool {
 }
 
 /// When the next sweep may start, and how many files at the start of the directory listing it skips
-/// because an unfinished sweep has checked and kept them. The listing order of files does not change
-/// when others come and go. So the count stays right, or a few files wait for a later sweep.
+/// because an unfinished sweep has checked and kept them. This is a hint: changes to listing
+/// order can defer an entry until the next full pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SweepPlan {
     not_before: u64,
@@ -267,30 +267,62 @@ fn is_stale_state_file(path: &Path, now: SystemTime) -> bool {
 
 /// Removes state files untouched for a week. `has_time` is asked before each listed file, so it also
 /// limits the listing. A sweep that it ends, or that is killed, goes on in a later hook.
-fn prune_stale_while(dir: &Path, keep: &Path, now: SystemTime, mut has_time: impl FnMut() -> bool) {
+fn prune_stale_while(
+    dir: &Path,
+    keep: &Path,
+    now: SystemTime,
+    has_time: impl FnMut() -> bool,
+) -> Option<SweepPlan> {
     let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let plan = SweepPlan::read(dir);
     if plan.is_some_and(|plan| !plan.is_due(now_secs)) {
-        return;
+        return None;
     }
     let skip = plan.map_or(0, |plan| plan.skip);
     if plan.is_some() {
-        let not_before = now_secs + PRUNE_LEASE_SECS;
-        SweepPlan { not_before, skip }.write(dir);
+        SweepPlan {
+            not_before: now_secs + PRUNE_LEASE_SECS,
+            skip,
+        }
+        .write(dir);
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
+    sweep_entries(dir, keep, now, skip, has_time)
+}
+
+fn sweep_entries(
+    dir: &Path,
+    keep: &Path,
+    now: SystemTime,
+    skip: usize,
+    mut has_time: impl FnMut() -> bool,
+) -> Option<SweepPlan> {
+    let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut entries = std::fs::read_dir(dir).ok()?;
     let mut kept = 0;
     let mut progress = false;
-    for entry in entries.flatten() {
+    loop {
         if !has_time() {
-            // Without progress the skipped files used all the time. Start over, or it stays so.
-            let skip = if progress { kept } else { 0 };
-            let not_before = now_secs;
-            return SweepPlan { not_before, skip }.write(dir);
+            if !progress {
+                // Replaying the prefix used the whole budget. Another short hook would
+                // starve the tail forever, so hand this pass to a single background reader.
+                let lease = SweepPlan {
+                    not_before: now_secs + PRUNE_LEASE_SECS,
+                    skip,
+                };
+                lease.write(dir);
+                return Some(lease);
+            }
+            SweepPlan {
+                not_before: now_secs,
+                skip: kept,
+            }
+            .write(dir);
+            return None;
         }
-        if entry.file_name() == OsStr::new(PRUNE_STAMP_FILE) {
+        let Some(entry) = entries.next() else { break };
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if name == OsStr::new(PRUNE_STAMP_FILE) || name == OsStr::new(PRUNE_LOCK_FILE) {
             continue;
         }
         if kept >= skip {
@@ -315,15 +347,45 @@ fn prune_stale_while(dir: &Path, keep: &Path, now: SystemTime, mut has_time: imp
         }
         .write(dir);
     }
+    None
 }
 
-/// Runs only when a conversation starts its file.
+/// The worker gets no path argument. It can finish only an outstanding sweep in the
+/// normal routing cache. A killed worker leaves a short lease for the next hook.
+pub(super) fn finish_sweep(lease: &str) {
+    if let Some(dir) = state_dir(false)
+        && let Ok(Some(_lock)) = crate::phase2::updater::acquire_lock(&dir.join(PRUNE_LOCK_FILE))
+        && let Some(plan) = SweepPlan::read(&dir)
+        && Some(plan.not_before) == lease.parse().ok()
+    {
+        sweep_entries(&dir, &dir, SystemTime::now(), 0, || true);
+    }
+}
+
 fn prune_stale(dir: &Path, keep: &Path) {
-    // The clock starts at the first listed file: writing the plan can take long on a busy disk.
-    let mut started = None;
-    prune_stale_while(dir, keep, SystemTime::now(), || {
-        started.get_or_insert_with(Instant::now).elapsed() < PRUNE_TIME_BUDGET
-    });
+    use std::process::{Command, Stdio};
+    let started = Instant::now();
+    let Some(lease) = prune_stale_while(dir, keep, SystemTime::now(), || {
+        started.elapsed() < PRUNE_TIME_BUDGET
+    }) else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut worker = Command::new(exe);
+    worker
+        .args(["routing-hook", "--finish-sweep"])
+        .arg(lease.not_before.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        worker.creation_flags(0x0800_0000 | 0x0000_0008);
+    }
+    let _ = worker.spawn();
 }
 
 /// Adds a marker and says whether it was written.
@@ -417,10 +479,13 @@ fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitte
 /// Records non-empty stdin read failures (truncation, timeout, malformed JSON) so `routing-hook`
 /// never silently goes blind without leaving a diagnostic event.
 pub(crate) fn emit_stdin_failure_telemetry(read: &StdinPayloadRead, started: Instant) {
-    if matches!(read, StdinPayloadRead::Ok(_) | StdinPayloadRead::Empty) {
+    if matches!(
+        read,
+        StdinPayloadRead::Ok(_) | StdinPayloadRead::Empty { .. }
+    ) {
         return;
     }
-    let Some(failure) = read.failure_diagnostic() else {
+    let Err(failure) = read.payload() else {
         return;
     };
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
@@ -898,7 +963,8 @@ mod tests {
         }
         assert_eq!(count_state_files(dir)?, 150);
 
-        // 20 listed files never reach file 70, so the next sweep begins with the first file.
+        // The prefix alone exceeds the budget. Preserve the cursor and request a
+        // full pass outside the latency-sensitive hook instead of looping at zero.
         write_state_files(dir, 100, true, now)?;
         let not_before = first.not_before;
         SweepPlan {
@@ -906,13 +972,16 @@ mod tests {
             skip: 70,
         }
         .write(dir);
-        assert_eq!(
-            sweep(dir, now, 20),
-            Some(SweepPlan {
-                not_before,
-                skip: 0
-            })
-        );
+        let mut left = 20;
+        let deferred = prune_stale_while(dir, &dir.join("keep"), now, || {
+            left -= 1;
+            left >= 0
+        })
+        .ok_or("missing deferred pass")?;
+        assert_eq!(deferred.skip, 70);
+        assert_eq!(SweepPlan::read(dir), Some(deferred));
+        assert!(sweep_entries(dir, dir, now, 0, || true).is_none());
+        assert_eq!(count_state_files(dir)?, 150);
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ use super::{
     NATIVE_BIN_NAME, RUNTIME_FILES, config, escape_posix_single_quoted, has_control_chars,
     is_native_mcp_command, native_binary_path, path_exists, to_compare_path, write_file_atomically,
 };
-use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
+use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
@@ -379,13 +379,9 @@ fn read_full_or_eof(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn regular_file_matches(src: &Path, dst: &Path, dst_meta: &fs::Metadata) -> io::Result<bool> {
-    let Ok(src_meta) = fs::symlink_metadata(src) else {
-        return Ok(false);
-    };
-    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-        return Ok(false);
-    }
+fn regular_file_matches(src: &Path, dst: &Path) -> io::Result<bool> {
+    let (mut src_file, src_meta) = open_regular_file_sync(src, true)?;
+    let (mut dst_file, dst_meta) = open_regular_file_sync(dst, true)?;
     if src_meta.len() != dst_meta.len() {
         return Ok(false);
     }
@@ -396,25 +392,6 @@ fn regular_file_matches(src: &Path, dst: &Path, dst_meta: &fs::Metadata) -> io::
             return Ok(false);
         }
     }
-    let mut src_file = fs::File::open(src)?;
-    #[cfg(unix)]
-    let mut dst_file = {
-        use rustix::fs::{Mode, OFlags};
-        let fd = rustix::fs::open(
-            dst,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io::Error::from)?;
-        let file = fs::File::from(fd);
-        if !file.metadata()?.is_file() {
-            return Ok(false);
-        }
-        file
-    };
-    #[cfg(not(unix))]
-    let mut dst_file = fs::File::open(dst)?;
-
     let mut src_buf = [0u8; 8192];
     let mut dst_buf = [0u8; 8192];
     loop {
@@ -491,7 +468,7 @@ pub fn sync_staged_dir_in_place_atomically(
             let (src, dst) = (stage_root.join(rel), dst_root.join(rel));
             match fs::symlink_metadata(&dst) {
                 Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
-                    if regular_file_matches(&src, &dst, &m)? {
+                    if regular_file_matches(&src, &dst)? {
                         continue;
                     }
                     let b = bak_root.join(rel);

@@ -29,7 +29,7 @@ use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rule
 use crate::utils::utf16::js_trim;
 
 /// Cap for hook JSON payloads read from stdin (4 MiB accommodates large Turn-0 prompts).
-pub(crate) const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
 const STDIN_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Limit for the whole message, notices included.
 const MAX_MESSAGE_BYTES: usize = 1500;
@@ -52,38 +52,31 @@ pub(crate) struct HookFailure {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StdinPayloadRead {
     Ok(Value),
-    Empty,
+    Empty { bytes: usize },
     TimedOut { bytes: usize },
     Truncated { bytes: usize },
     InvalidJson { bytes: usize },
 }
 
 impl StdinPayloadRead {
-    pub(crate) fn as_value(&self) -> Option<&Value> {
+    pub(crate) fn payload(&self) -> Result<&Value, HookFailure> {
         match self {
-            Self::Ok(val) => Some(val),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn failure_diagnostic(&self) -> Option<HookFailure> {
-        match self {
-            Self::Ok(_) => None,
-            Self::Empty => Some(HookFailure {
+            Self::Ok(val) => Ok(val),
+            Self::Empty { bytes } => Err(HookFailure {
                 code: "no_payload",
-                summary: "stdin empty (0 bytes)".to_owned(),
+                summary: format!("stdin empty ({bytes} bytes)"),
             }),
-            Self::TimedOut { bytes } => Some(HookFailure {
+            Self::TimedOut { bytes } => Err(HookFailure {
                 code: "stdin_timeout",
                 summary: format!("stdin timed out after {bytes} bytes"),
             }),
-            Self::Truncated { bytes } => Some(HookFailure {
+            Self::Truncated { bytes } => Err(HookFailure {
                 code: "stdin_truncated",
                 summary: format!(
                     "stdin exceeded {MAX_STDIN_BYTES} byte limit ({bytes} bytes read)"
                 ),
             }),
-            Self::InvalidJson { bytes } => Some(HookFailure {
+            Self::InvalidJson { bytes } => Err(HookFailure {
                 code: "invalid_json",
                 summary: format!("stdin payload was not valid JSON ({bytes} bytes)"),
             }),
@@ -102,8 +95,8 @@ fn ends_with_close_brace(buf: &[u8]) -> bool {
 }
 
 fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(buf);
-    let trimmed = js_trim(&text);
+    let text = std::str::from_utf8(buf).ok()?;
+    let trimmed = js_trim(text);
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return None;
     }
@@ -113,7 +106,7 @@ fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
     }
 }
 
-pub(crate) async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
+async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
     mut reader: R,
     timeout_ms: u64,
     max_bytes: usize,
@@ -173,15 +166,21 @@ pub(crate) async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
         };
     }
 
-    let raw_full = String::from_utf8_lossy(&collected);
-    let raw = js_trim(&raw_full);
+    let Ok(raw_full) = std::str::from_utf8(&collected) else {
+        return StdinPayloadRead::InvalidJson {
+            bytes: collected.len(),
+        };
+    };
+    let raw = js_trim(raw_full);
     if raw.is_empty() {
         return if timed_out {
             StdinPayloadRead::TimedOut {
                 bytes: collected.len(),
             }
         } else {
-            StdinPayloadRead::Empty
+            StdinPayloadRead::Empty {
+                bytes: collected.len(),
+            }
         };
     }
     match serde_json::from_str::<Value>(raw) {
@@ -264,9 +263,7 @@ fn emit_session_start_telemetry(
     if let Some(failure) = failure {
         ev.ok = false;
         ev.error_code = Some(failure.code.to_owned());
-        if !failure.summary.is_empty() {
-            ev.error_summary = Some(failure.summary.clone());
-        }
+        ev.error_summary = Some(failure.summary.clone());
     }
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
@@ -314,14 +311,13 @@ async fn run_session_start_with_read(
     payload_read: &StdinPayloadRead,
     started: std::time::Instant,
 ) -> u8 {
-    let Some(payload) = payload_read.as_value() else {
-        write_payload("{}\n");
-        let failure = payload_read.failure_diagnostic().unwrap_or(HookFailure {
-            code: "no_payload",
-            summary: String::new(),
-        });
-        emit_session_start_skip(started, &failure);
-        return 0;
+    let payload = match payload_read.payload() {
+        Ok(payload) => payload,
+        Err(failure) => {
+            write_payload("{}\n");
+            emit_session_start_skip(started, &failure);
+            return 0;
+        }
     };
 
     let plugin_dir = default_plugin_root();
@@ -482,16 +478,27 @@ mod tests {
     async fn s4_read_stdin_payload_handles_large_payloads_and_typed_errors() {
         assert_eq!(
             read_stdin_payload_from(std::io::Cursor::new(b""), 100, MAX_STDIN_BYTES).await,
-            StdinPayloadRead::Empty
+            StdinPayloadRead::Empty { bytes: 0 }
         );
 
+        let malformed = b"{\"key\":\"\xff\"}";
+        let invalid = read_stdin_payload_from(&malformed[..], 100, MAX_STDIN_BYTES).await;
+        assert_eq!(
+            invalid,
+            StdinPayloadRead::InvalidJson {
+                bytes: malformed.len()
+            }
+        );
+        let blank = read_stdin_payload_from(&b"  "[..], 100, MAX_STDIN_BYTES).await;
+        assert!(
+            blank
+                .payload()
+                .is_err_and(|failure| failure.summary.contains("2 bytes"))
+        );
         let bad =
             read_stdin_payload_from(std::io::Cursor::new(b"{bad"), 100, MAX_STDIN_BYTES).await;
         assert_eq!(bad, StdinPayloadRead::InvalidJson { bytes: 4 });
-        assert_eq!(
-            bad.failure_diagnostic().map(|f| f.code),
-            Some("invalid_json")
-        );
+        assert_eq!(bad.payload().err().map(|f| f.code), Some("invalid_json"));
 
         // 350 KiB JSON payload exceeds the old 256 KiB cap and must parse cleanly now.
         let large_prompt = "x".repeat(350 * 1024);
@@ -510,7 +517,7 @@ mod tests {
             read_stdin_payload_from(std::io::Cursor::new(b"{\"a\":\"123456\"}"), 100, 8).await;
         assert_eq!(over, StdinPayloadRead::Truncated { bytes: 9 });
         assert_eq!(
-            over.failure_diagnostic().map(|f| f.code),
+            over.payload().err().map(|f| f.code),
             Some("stdin_truncated")
         );
 
@@ -523,9 +530,6 @@ mod tests {
         let (_writer, reader) = tokio::io::duplex(64);
         let timed = read_stdin_payload_from(reader, 25, MAX_STDIN_BYTES).await;
         assert_eq!(timed, StdinPayloadRead::TimedOut { bytes: 0 });
-        assert_eq!(
-            timed.failure_diagnostic().map(|f| f.code),
-            Some("stdin_timeout")
-        );
+        assert_eq!(timed.payload().err().map(|f| f.code), Some("stdin_timeout"));
     }
 }

@@ -16,7 +16,8 @@ pub(crate) use children::shutdown_children;
 pub use decode::parse_windows_code_page;
 pub use spawn::{
     build_non_interactive_check_env, build_spawn_env, exec_binary_async, find_binary_in_path_sync,
-    resolve_posix_shell_option, run_shell_command_async, with_non_interactive_git_env,
+    resolve_posix_shell_option, run_shell_command_async, terminate_active_children,
+    with_non_interactive_git_env,
 };
 pub use windows::{
     MAX_PS_ENCODED_COMMAND_CHARS, WATCH_MODE_TIMEOUT_HINT, WINDOWS_CMD_SINGLE_QUOTE_HINT,

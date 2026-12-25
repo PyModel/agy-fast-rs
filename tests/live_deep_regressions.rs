@@ -4,7 +4,8 @@
 
 use std::fs::{self, FileTimes};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+#[path = "support/sse.rs"]
+mod sse;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -82,38 +83,49 @@ async fn s1_default_and_compact_rules_specify_json_string_edits_and_slices() -> 
     let compact_rules = render_compact_plugin_rules();
 
     for (label, text) in [("default", &default_rules), ("compact", &compact_rules)] {
+        let example = text
+            .split_once("apply_edits ")
+            .ok_or("missing example")?
+            .1
+            .split_once('`')
+            .ok_or("unterminated example")?
+            .0;
+        let args: Value = serde_json::from_str(example)?;
+        let edits = args["edits"]
+            .as_array()
+            .ok_or("default schema requires an array")?;
         assert!(
-            !text.contains("apply_edits {edits: [{"),
-            "{label} rules must not instruct native array edits: {text}"
+            edits.iter().any(|e| e["create"].is_string()),
+            "{label}: {example}"
         );
         assert!(
-            text.contains("JSON array string"),
-            "{label} rules must instruct JSON array string for edits: {text}"
+            text.contains("JSON array string")
+                && text.contains("lineRanges")
+                && text.contains("slices"),
+            "{label}: {text}"
         );
-        assert!(
-            text.contains("lineRanges") && text.contains("slices"),
-            "{label} rules must guide safe read_slices arguments: {text}"
-        );
-        assert!(
-            text.contains(r#"{\"path\",\"create\"}"#),
-            "{label} rules must show that `create` belongs inside an edit object: {text}"
-        );
+        let encoded: String = serde_json::from_str(
+            text.split_once("e.g. `")
+                .ok_or("string example")?
+                .1
+                .split_once('`')
+                .ok_or("closing quote")?
+                .0,
+        )?;
+        for payload in [args, json!({"edits": encoded})] {
+            let expected = if payload["edits"].is_array() {
+                "new"
+            } else {
+                "old"
+            };
+            let tmp = tempfile::tempdir()?;
+            fs::write(tmp.path().join("a"), "old")?;
+            let res = run_apply_edits(payload.as_object().ok_or("object")?, tmp.path()).await;
+            assert!(!res.is_error, "{label}: {}", res.text);
+            assert_eq!(fs::read_to_string(tmp.path().join("a"))?, expected);
+            assert_eq!(fs::read_to_string(tmp.path().join("b"))?, "text");
+        }
     }
-
-    // Verify apply_edits accepts the documented JSON array string format cleanly.
-    let tmp = tempfile::tempdir()?;
-    fs::write(tmp.path().join("a.txt"), "hello world\n")?;
-    let mut args = Map::new();
-    args.insert(
-        "edits".to_owned(),
-        Value::String(
-            json!([{"path": "a.txt", "hunks": [{"target": "hello", "replacement": "hi"}]}])
-                .to_string(),
-        ),
-    );
-    let res = run_apply_edits(&args, tmp.path()).await;
-    assert!(!res.is_error, "{}", res.text);
-    assert_eq!(fs::read_to_string(tmp.path().join("a.txt"))?, "hi world\n");
     Ok(())
 }
 
@@ -293,76 +305,42 @@ fn s5_dashboard_sse_emits_compact_versions_and_client_subscribes() -> TestResult
         poll_interval_ms: 20,
     })?;
 
-    let mut stream = TcpStream::connect(server.addr())?;
-    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
-    let req = format!(
-        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
-        server.addr().port()
-    );
-    stream.write_all(req.as_bytes())?;
-    let mut reader = BufReader::new(stream);
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-
-    // Read initial versions event, then wait for ready + transcript tick without ever seeing event: snapshot.
-    let mut saw_versions = 0usize;
-    let mut saw_ready = false;
-    let mut last_trv = 0u64;
-    let mut cur_event = String::new();
-    let mut appended = false;
+    let mut reader = sse::connect(server.addr())?;
+    let mut initial = None;
     let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some(ev) = trimmed.strip_prefix("event: ") {
-            assert_ne!(ev, "snapshot", "SSE must not push full snapshot bodies");
-            cur_event = ev.to_owned();
-        } else if let Some(data) = trimmed.strip_prefix("data: ")
-            && cur_event == "versions"
-        {
-            assert!(
-                data.len() < 256,
-                "versions tick too large: {} B",
-                data.len()
-            );
-            let parsed: Value = serde_json::from_str(data)?;
-            saw_versions += 1;
-            let trv = parsed["transcriptVersion"].as_u64().unwrap_or(0);
-            if parsed["transcriptReady"].as_bool() == Some(true) {
-                saw_ready = true;
-                if !appended {
-                    appended = true;
-                    last_trv = trv;
-                    let mut f = fs::OpenOptions::new().append(true).open(&tx_path)?;
-                    writeln!(
-                        f,
-                        "{}",
-                        json!({
-                            "step_index": 1,
-                            "type": "PLANNER_RESPONSE",
-                            "model": "gemini-pro",
-                            "created_at": "2026-12-24T12:01:00Z",
-                            "input_tokens": 600,
-                            "cache_read_tokens": 200,
-                            "output_tokens": 60
-                        })
-                    )?;
-                } else if trv > last_trv {
-                    break;
-                }
-            }
+    loop {
+        assert!(Instant::now() < deadline, "missing transcript update");
+        let (tick, size) = sse::read_next_sse_versions(&mut reader)?;
+        assert!(size < 256, "versions tick too large: {size}");
+        assert!(
+            tick.telemetry_version > 0,
+            "missing initial telemetry version"
+        );
+        if !tick.transcript_ready {
+            continue;
         }
+        if let Some(version) = initial {
+            if tick.transcript_version > version {
+                break;
+            }
+            continue;
+        }
+        initial = Some(tick.transcript_version);
+        let mut f = fs::OpenOptions::new().append(true).open(&tx_path)?;
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-pro",
+                "created_at": "2026-12-24T12:01:00Z",
+                "input_tokens": 600,
+                "cache_read_tokens": 200,
+                "output_tokens": 60
+            })
+        )?;
     }
-    assert!(
-        saw_versions >= 2 && saw_ready,
-        "expected ready + transcript update versions ticks"
-    );
     server.shutdown();
     Ok(())
 }
@@ -386,6 +364,21 @@ async fn s8_apply_edits_records_dropped_diff_and_file_lines() -> TestResult {
     let (text, clamped) = run(json!({"diff": true, "edits": [replace_all("small.txt")]})).await?;
     assert!(text.contains("+new") && !clamped, "{clamped}: {text}");
 
+    for count in [40, 41] {
+        let (text, clamped) = run(json!({"dryRun": true, "diff": true,
+            "edits":[{"path":"new.txt","create":"x\n".repeat(count)}]}))
+        .await?;
+        assert_eq!(clamped, count > 40, "{text}");
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", ws.join("link"))?;
+        let (text, clamped) = run(json!({"dryRun":true, "diff":true,
+            "edits":[{"path":"link","create":"x\n".repeat(41),"overwrite":true}]}))
+        .await?;
+        assert!(text.contains("more created line") && clamped, "{text}");
+    }
     let lines: Vec<String> = (0..600)
         .map(|i| format!("old line {i} {}", "x".repeat(40)))
         .collect();
@@ -757,6 +750,17 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
         routing_dir.join("a-fresh-000").exists() && routing_dir.join("a-fresh-259").exists(),
         "fresh routing state entries must be preserved"
     );
+
+    let tail = routing_dir.join("deferred");
+    fs::File::create(&tail)?.set_modified(old_mtime)?;
+    fs::write(routing_dir.join(".prune-stamp"), "123 260\n")?;
+    for (lease, retained) in [("122", true), ("123", false)] {
+        let output = agy_cmd(&home)
+            .args(["routing-hook", "--finish-sweep", lease])
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(tail.exists(), retained, "lease {lease}");
+    }
     Ok(())
 }
 

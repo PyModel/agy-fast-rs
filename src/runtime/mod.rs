@@ -221,6 +221,12 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             ExitCode::from(code)
         }
         Some("routing-hook") => {
+            if let [_, flag, lease] = rest_args.as_slice()
+                && flag == "--finish-sweep"
+            {
+                routing_hook::finish_sweep(lease);
+                return ExitCode::SUCCESS;
+            }
             let started = std::time::Instant::now();
             let line = catch_unwind(AssertUnwindSafe(|| {
                 let read = build_current_thread_runtime().ok().map(|rt| {
@@ -233,9 +239,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 if let Some(ref read) = read {
                     routing_hook::emit_stdin_failure_telemetry(read, started);
                 }
-                let payload = read
-                    .as_ref()
-                    .and_then(session_start::StdinPayloadRead::as_value);
+                let payload = read.as_ref().and_then(|read| read.payload().ok());
                 routing_hook::routing_hook_response(payload, started)
             }))
             .unwrap_or_else(|_| "{}\n".to_owned());

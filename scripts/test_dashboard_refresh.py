@@ -15,34 +15,48 @@ APP_JS = Path(__file__).resolve().parent.parent / "src/phase2/dashboard/assets/a
 # The fake server counts data versions. `shown` is the version on the page.
 HARNESS = r"""
 let now = 0, timers = [], nextId = 1, latency = 20, calendarLatency = 20, failing = false;
-let version = 1, shown = 0, running = 0, stream = null, visibility = null, filter = 'a', calendar = null;
+let version = 1, shown = 0, running = 0, stream = null, visibility = null, calendar = null, embedded = null;
 const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0};
 const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + Math.max(ms || 0, 0), f}), nextId++);
 const clearTimeout = id => { timers = timers.filter(t => t.id !== id); };
-const performance = {now: () => now}, D = {hidden: false}, node = {}, $ = () => node, FS = [], qs = w => `days=${w || S.win}&tool=${filter}`;
+const performance = {now: () => now}, D = {hidden: false}, node = {options: []}, FS = [], urls = [], events = [];
+const $ = id => id === "agy-fast-snapshot" ? embedded : node;
+const LS = () => null, synT = () => {}, bind = () => {};
+class Option { constructor(text, value) { this.text = text; this.value = value; } }
+const A = (node, option) => node.options.push(option);
 const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; };
 const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.errors++; };
-const rCal = c => { calendar = c; }, ren = s => { S.snap = s; shown = s.version; log.rendered++; };
-const AbortSignal = {timeout: ms => ms};
-const reply = data => ({ok: true, json: async () => data});
-const fetch = (url, {signal = Infinity} = {}) => new Promise((resolve, reject) => {
-  if (url.includes("days=all") && S.win !== "all") {
-    const data = {version, filter};
+const rCal = c => { calendar = c; };
+let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
+const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ };
+const fetch = async (url, {signal}) => {
+  urls.push(url);
+  const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
+  const isCal = days === "all" && S.win !== "all";
+  const window = days ? {days: days === "all" ? null : Number(days)} : defaultWindow;
+  const data = {version, filter: params.get("tool"), window}, fails = failing;
+  if (isCal) {
     log.calendars.push(now);
     log.calendarOverlap = Math.max(log.calendarOverlap, ++log.calendarsRunning);
-    setTimeout(() => { log.calendarsRunning--; if (failing) reject(new Error("no reply")); else resolve(reply(data)); }, calendarLatency);
-    return;
+  } else {
+    log.starts.push(now);
+    log.overlap = Math.max(log.overlap, ++running);
   }
-  log.starts.push(now);
-  log.overlap = Math.max(log.overlap, ++running);
-  const fails = failing || latency > signal, data = {version};
-  setTimeout(() => {
-    running--;
-    log.ends.push(now);
-    if (fails) reject(new Error("no reply")); else resolve(reply(data));
-  }, Math.min(latency, signal));
-});
-class EventSource { constructor() { this.listeners = {}; stream = this; } close() {} }
+  // Aborting a request takes time. Count it until its promise settles, including body reads.
+  const wait = ms => new Promise((resolve, reject) => {
+    const done = () => {
+      if (isCal) log.calendarsRunning--;
+      else { running--; log.ends.push(now); }
+      if (signal.aborted || (isCal ? failing : fails)) reject(new Error("no reply")); else resolve(data);
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", () => { clearTimeout(timer); setTimeout(done, 10); }, {once: true});
+  });
+  if (bodyLatency) return {ok: true, json: () => wait(bodyLatency)};
+  const result = await wait(isCal ? calendarLatency : latency);
+  return {ok: true, json: async () => result};
+};
+class EventSource { constructor(url) { events.push(url); this.listeners = {}; stream = this; } close() {} }
 const settle = async () => { for (let i = 0; i < 20; i++) await null; };
 const advance = async ms => {
   const end = now + ms;
@@ -60,8 +74,8 @@ const advance = async ms => {
 const connect = () => { stream.onopen(); stream.listeners.versions({data: ""}); };
 const change = () => { version++; stream.listeners.versions({data: ""}); };
 const hide = hidden => { D.hidden = hidden; visibility(); };
-const current = () => shown === version;
-const calendarCurrent = () => S.cal === calendar && calendar.version === version && calendar.filter === filter;
+const current = () => shown === version && S.snap?.filter === (S.f.tool || null) && (!S.win || S.snap.window.days === ({"7d": 7, "30d": 30, all: null})[S.win]);
+const calendarCurrent = () => S.cal === calendar && calendar?.version === version && calendar.filter === (S.f.tool || null);
 const idle = async () => { const before = log.starts.length; await advance(120000); return log.starts.length === before && !timers.length; };
 const waits = () => log.starts.slice(1).map((t, i) => t - log.ends[i]);
 const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = 0; };
@@ -78,6 +92,11 @@ SCENARIOS = {
     " return {fetches: log.starts.length, current: current()};",
     "reconnect_during_fetch": "await start(); latency = 1000; change(); await advance(300); stream.onerror(); version = 'other data'; connect();"
     " await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
+    "legacy_reconnect": "await start(); stream.onerror(); version++; stream.onopen(); stream.listeners.snapshot?.({data: '{}'});"
+    " await advance(500); const fresh = current(); version++; stream.listeners.snapshot?.({data: '{}'}); await advance(500);"
+    " return {fresh, current: current(), fetches: log.starts.length};",
+    "hidden_initial": "hide(true); go(); connect(); await advance(1000); const pages = log.starts.length, calendars = log.calendars.length;"
+    " hide(false); await advance(1000); return {pages, calendars, shown: log.starts.length, current: current(), calendar: calendarCurrent()};",
     "hidden": "await start(); hide(true); for (let i = 0; i < 7; i++) { change(); await advance(300); } connect(); await advance(3000);"
     " const hidden = log.starts.length; hide(false); await advance(3000); const shown = log.starts.length, fresh = current();"
     " hide(true); hide(false); await advance(3000); return {hidden, shown, fresh, again: log.starts.length};",
@@ -100,6 +119,16 @@ SCENARIOS = {
     " go(); await advance(4000); return {waits: waits()};",
     "hung": "await start(); latency = 1e9; change(); await advance(1000); latency = 20; change(); await advance(300000);"
     " return {current: current(), idle: await idle()};",
+    "replace_busy_page": "await start(); latency = 1e9; change(); await advance(300); S.f.tool = 'b'; go();"
+    " S.win = '30d'; go(); S.f.tool = 'c'; latency = 20; go(); await advance(500);"
+    " return {overlap: log.overlap, fetches: log.starts.length, current: current(), errors: log.errors};",
+    "replace_busy_calendar": "await start(); calendarLatency = 1e9; S.f.tool = 'b'; go(); await advance(100);"
+    " S.f.tool = 'c'; calendarLatency = 20; go(); await advance(500); return {overlap: log.calendarOverlap, current: calendarCurrent()};",
+    "obsolete_calendar_retry": "await start(); failing = true; await advance(59000); S.f.tool = 'b'; go(); const stale = !!S.cal;"
+    " const calendars = log.calendars.length; await advance(10000); return {stale, extra: log.calendars.length - calendars};",
+    "default_all": "defaultWindow = {days: null, sinceMs: null, untilMs: null}; await start(); await advance(70000); return {calendars: log.calendars.length};",
+    "hung_body": "await start(); bodyLatency = 1e9; change(); await advance(1000); bodyLatency = 0; change(); await advance(122000);"
+    " return {overlap: log.overlap, wait: waits()[0], current: current(), idle: await idle()};",
     "new_filters": "await start(); latency = 1000; change(); await advance(300); go(); connect(); await advance(900); const stale = log.rendered;"
     " await advance(5000); return {stale, current: current(), idle: await idle()};",
     "new_filters_after_event": "await start(); latency = 1000; change(); await advance(50); go(); await advance(900); return {overlap: log.overlap};",
@@ -111,8 +140,8 @@ SCENARIOS = {
     " return {during, overlap: log.calendarOverlap, current: calendarCurrent(), idle: await idle()};",
     "calendar_quiet": "await start(); await advance(70000); const before = log.calendars.length; await advance(600000);"
     " return {more: log.calendars.length - before};",
-    "calendar_of_old_filters": "await start(); const before = calendarCurrent(); calendarLatency = 1000; filter = 'b'; go(); await advance(500);"
-    " const during = !!S.cal; filter = 'c'; go(); await advance(900); const old = !!S.cal; await advance(2000);"
+    "calendar_of_old_filters": "await start(); const before = calendarCurrent(); calendarLatency = 1000; S.f.tool = 'b'; go(); await advance(500);"
+    " const during = !!S.cal; S.f.tool = 'c'; go(); await advance(900); const old = !!S.cal; await advance(2000);"
     " return {before, during, old, after: calendarCurrent()};",
     "calendar_of_other_window": "await start(); const before = log.calendars.length; S.win = '30d'; go(); await advance(1000); const kept = !!S.cal;"
     " const same = log.calendars.length - before; S.win = 'all'; go(); await advance(70000); const all = log.calendars.length - before;"
@@ -121,12 +150,17 @@ SCENARIOS = {
     "calendar_with_tab_switches": "await start(); let behind = 0; for (let i = 0; i < 20; i++) { change(); await advance(50000);"
     " hide(true); await advance(10000); hide(false); await advance(100); behind = Math.max(behind, version - calendar.version); }"
     " return {followed: behind <= 2};",
-    "calendar_retry_with_tab_switch": "failing = true; go(); connect(); failing = false; await advance(2000); filter = 'b'; calendarLatency = 1000;"
+    "calendar_retry_with_tab_switch": "failing = true; go(); connect(); failing = false; await advance(2000); S.f.tool = 'b'; calendarLatency = 1000;"
     " go(); await advance(500); failing = true; await advance(600); failing = false; hide(true); hide(false); await advance(10000);"
     " return {current: calendarCurrent()};",
     "calendar_retries_when_shown": "await start(); change(); await advance(1000); failing = true; await advance(59500); hide(true); await advance(1000);"
     " failing = false; const before = log.calendars.length; await advance(100000); const hidden = log.calendars.length - before;"
     " hide(false); await advance(61000); return {hidden, current: calendarCurrent()};",
+    "custom_window": "defaultWindow = WINDOW; boot(); connect(); await advance(2000); const selection = node.value;"
+    " S.f.tool = 'b'; go(); await advance(500); change(); await advance(500); S.win = '30d'; go(); await advance(500);"
+    " return {urls, events, selection, selected: node.value};",
+    "empty_export": "embedded = {textContent: ''}; boot(); hide(true); hide(false); await advance(5000);"
+    " return {urls, events, errors: log.errors};",
     "offline": "S.off = 1; go(); hide(true); hide(false); await advance(5000); return {fetches: log.starts.length};",
 }
 
@@ -139,11 +173,15 @@ class DashboardRefreshTests(unittest.TestCase):
         state = re.search(r"\bS=\{snap:null.*?\bf:\{\}.*?\}", source)
         refresh = re.search(r"\bgetSnap=async.*?(?=,\s*bind=\(\)=>\{)", source, re.S)
         visibility = re.search(r'on\(D,"visibilitychange".*\);', source)
-        assert state and refresh and visibility, "app.js no longer has the refresh code in the expected form"
-        cls.code = f"{HARNESS}\nconst {state[0]},{refresh[0]};\n{visibility[0]}\n"
+        query = re.search(r"\bqs=w0=>.*?(?=,isDk=)", source)
+        window = re.search(r"av=s\.availableFilters\|\|\{\};(.*?);const cf=", source)
+        boot = re.search(r"\bboot=\(\)=>\{.*?(?=;D.readyState)", source)
+        assert state and refresh and visibility and query and window and boot, "app.js refresh code moved"
+        harness = HARNESS.replace("/* render window */", window[1] + ";")
+        cls.code = f"{harness}\nconst {state[0]},{query[0]},{refresh[0]},{boot[0]};\n{visibility[0]}\n"
 
-    def check(self, name: str, **expected: object) -> None:
-        script = f"(async()=>{{{self.code}\nconst r=await(async()=>{{{SCENARIOS[name]}}})();console.log(JSON.stringify(r))}})()"
+    def check(self, name: str, *, scenario: str | None = None, **expected: object) -> None:
+        script = f"(async()=>{{{self.code}\nconst r=await(async()=>{{{scenario or SCENARIOS[name]}}})();console.log(JSON.stringify(r))}})()"
         done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), expected, name)
@@ -160,6 +198,12 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_each_reconnect_refreshes(self) -> None:
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
+
+    def test_legacy_server_snapshot_events_request_refresh(self) -> None:
+        self.check("legacy_reconnect", fresh=True, current=True, fetches=2)
+
+    def test_an_initially_hidden_page_defers_both_requests(self) -> None:
+        self.check("hidden_initial", pages=0, calendars=0, shown=1, current=True, calendar=True)
 
     def test_a_hidden_page_waits_until_it_is_shown(self) -> None:
         self.check("hidden", hidden=0, shown=1, fresh=True, again=1)
@@ -179,6 +223,21 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_a_reply_that_never_comes_does_not_stop_the_refresh(self) -> None:
         self.check("hung", current=True, idle=True)
 
+    def test_a_hung_response_body_times_out_and_retries(self) -> None:
+        self.check("hung_body", overlap=1, wait=500, current=True, idle=True)
+
+    def test_rapid_window_and_filter_changes_cancel_and_coalesce(self) -> None:
+        self.check("replace_busy_page", overlap=1, fetches=2, current=True, errors=0)
+
+    def test_new_filters_supersede_a_hung_calendar(self) -> None:
+        self.check("replace_busy_calendar", overlap=1, current=True)
+
+    def test_old_calendar_retries_stop_before_the_new_page_arrives(self) -> None:
+        self.check("obsolete_calendar_retry", stale=False, extra=0)
+
+    def test_initial_all_time_window_needs_no_second_calendar(self) -> None:
+        self.check("default_all", calendars=0)
+
     def test_new_filters_replace_the_running_fetch(self) -> None:
         self.check("new_filters", stale=0, current=True, idle=True)
         self.check("new_filters_after_event", overlap=1)
@@ -194,6 +253,21 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_the_calendar_belongs_to_the_selected_filters(self) -> None:
         self.check("calendar_of_old_filters", before=True, during=False, old=False, after=True)
         self.check("calendar_of_other_window", kept=True, same=0, all=0, again=1, current=True)
+
+    def test_only_an_explicit_selection_overrides_the_server_window(self) -> None:
+        for window in [{"days": 14}, {"sinceMs": 1, "untilMs": 5}, {"days": 7, "untilMs": 5}]:
+            with self.subTest(window=window):
+                scenario = SCENARIOS["custom_window"].replace("WINDOW", json.dumps(window))
+                self.check(
+                    "custom_window", scenario=scenario, selection="", selected="30d",
+                    urls=["/api/snapshot", "/api/snapshot?days=all", "/api/snapshot",
+                          "/api/snapshot?tool=b", "/api/snapshot?days=all&tool=b", "/api/snapshot?tool=b",
+                          "/api/snapshot?days=30&tool=b"],
+                    events=["/api/events", "/api/events?tool=b", "/api/events?days=30&tool=b"],
+                )
+
+    def test_empty_export_stays_offline(self) -> None:
+        self.check("empty_export", urls=[], events=[], errors=1)
 
     def test_an_offline_page_never_fetches(self) -> None:
         self.check("offline", fetches=0)

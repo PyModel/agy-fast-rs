@@ -112,7 +112,6 @@ pub const EXAMPLE_BATCH_SEARCH: &str =
     r#"{"queries":[{"type":"text","pattern":"foo","path":"src"}]}"#;
 pub const EXAMPLE_APPLY_EDITS: &str =
     r#"{"edits":[{"path":"src/app.ts","hunks":[{"target":"old","replacement":"new"}]}]}"#;
-pub const EXAMPLE_APPLY_EDITS_CREATE: &str = r#"{"edits":[{"path":"src/app.ts","hunks":[{"target":"old","replacement":"new"}]},{"path":"src/new.ts","create":"whole file text"}]}"#;
 pub const EXAMPLE_READ_SLICES: &str =
     r#"{"outlines":["src/app.ts"],"lineRanges":["src/app.ts:1-60"]}"#;
 pub const EXAMPLE_READ_SLICES_LINE_RANGE: &str = r#"{"lineRanges":["src/app.ts:1-60"]}"#;

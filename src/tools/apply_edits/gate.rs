@@ -119,9 +119,11 @@ mod tests {
         static GATE: EditGate = EditGate::new();
         GATE.drain(Duration::ZERO).await;
 
+        let (entered, active) = tokio::sync::oneshot::channel();
         let (finish, wait) = tokio::sync::oneshot::channel::<()>();
         let edit = tokio::spawn(GATE.run_guarded(async move {
             // Holds no write turn here, like an edit whose verify command has just ended.
+            let _ = entered.send(());
             let _ = wait.await;
             drop(GATE.rollback_turn().await);
             McpToolResult {
@@ -129,7 +131,7 @@ mod tests {
                 is_error: false,
             }
         }));
-        tokio::task::yield_now().await;
+        assert!(active.await.is_ok());
         GATE.close();
 
         let drain = tokio::spawn(GATE.drain(LONG));

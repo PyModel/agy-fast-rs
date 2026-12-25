@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
@@ -137,34 +137,9 @@ fn http_request(
     Ok((status, head.to_owned(), body.to_owned()))
 }
 
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SseVersions {
-    telemetry_version: u64,
-    transcript_version: u64,
-    transcript_ready: bool,
-}
-
-fn read_next_sse_versions(
-    reader: &mut BufReader<TcpStream>,
-) -> Result<(SseVersions, usize), Box<dyn std::error::Error>> {
-    let mut cur_event = String::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err("SSE stream closed before versions event".into());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some(ev) = trimmed.strip_prefix("event: ") {
-            cur_event = ev.to_owned();
-        } else if let Some(data) = trimmed.strip_prefix("data: ")
-            && cur_event == "versions"
-        {
-            return Ok((serde_json::from_str::<SseVersions>(data)?, data.len()));
-        }
-    }
-}
+#[path = "support/sse.rs"]
+mod sse;
+use sse::read_next_sse_versions;
 
 fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
@@ -190,21 +165,7 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
     })?;
     assert!(server.addr().ip().is_loopback());
 
-    let mut stream = TcpStream::connect(server.addr())?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let req = format!(
-        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
-        server.addr().port()
-    );
-    stream.write_all(req.as_bytes())?;
-    let mut reader = BufReader::new(stream);
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
+    let mut reader = sse::connect(server.addr())?;
 
     let (initial_ver, initial_bytes) = read_next_sse_versions(&mut reader)?;
     assert!(

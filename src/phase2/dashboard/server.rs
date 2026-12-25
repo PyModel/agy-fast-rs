@@ -234,18 +234,16 @@ impl SharedDashboardState {
         let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
         let mut evicted = false;
         while caches.len() >= MAX_CACHED_WINDOWS {
-            let oldest = |skip_init: bool| {
-                caches
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (k, _))| *k != keep && (!skip_init || *k != init_key))
-                    .min_by_key(|(_, (_, e))| e.last_used.load(Ordering::Relaxed))
-                    .map(|(i, (k, _))| (i, *k))
-            };
-            let Some((idx, victim_key)) = oldest(true).or_else(|| oldest(false)) else {
+            let Some(idx) = caches
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| *k != keep)
+                .min_by_key(|(_, (k, e))| (*k == init_key, e.last_used.load(Ordering::Relaxed)))
+                .map(|(i, _)| i)
+            else {
                 break;
             };
-            caches.swap_remove(idx);
+            let (victim_key, _) = caches.swap_remove(idx);
             if let Ok(mut list) = self.windows.write() {
                 list.retain(|(k, _)| *k != victim_key);
             }
@@ -457,15 +455,12 @@ impl SharedDashboardState {
                 let init_key = (self.initial_window.since_ms, self.initial_window.until_ms);
                 guard.retain(|e| e.key.window != key && e.key.versions == versions);
                 while guard.len() >= MAX_CACHED_WINDOWS {
-                    let oldest = |skip_init: bool| {
-                        guard
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| !skip_init || e.key.window != init_key)
-                            .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
-                            .map(|(i, _)| i)
-                    };
-                    let Some(idx) = oldest(true).or_else(|| oldest(false)) else {
+                    let Some((idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| {
+                        (
+                            e.key.window == init_key,
+                            e.last_used.load(Ordering::Relaxed),
+                        )
+                    }) else {
                         break;
                     };
                     guard.swap_remove(idx);

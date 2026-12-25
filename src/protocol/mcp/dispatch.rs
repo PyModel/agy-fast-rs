@@ -500,11 +500,12 @@ fn tool_envelope(id: &Value, is_error: bool) -> (Value, usize) {
 
 /// Whether [`tool_response`] will cut `text` in the reply to the request that is now running.
 /// Tool telemetry is final before the reply is built, so it has to ask.
-pub(crate) fn reply_will_be_cut(text: &str, is_error: bool) -> bool {
+pub(crate) fn reply_will_be_cut(result: &super::McpToolResult) -> bool {
     super::REPLY_ID
         .try_with(|id| {
-            let (_, overhead) = tool_envelope(id, is_error);
-            crate::utils::output_filter::json_string_encoded_len(text) + overhead > TOOL_WIRE_LIMIT
+            let (_, overhead) = tool_envelope(id, result.is_error);
+            crate::utils::output_filter::json_string_encoded_len(&result.text) + overhead
+                > TOOL_WIRE_LIMIT
         })
         .unwrap_or(false)
 }
@@ -520,7 +521,13 @@ fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
 
 #[tokio::test]
 async fn reply_cut_prediction_matches_the_reply() {
-    assert!(!reply_will_be_cut(&"x".repeat(20_000), false), "no request");
+    assert!(
+        !reply_will_be_cut(&super::McpToolResult {
+            text: "x".repeat(20_000),
+            is_error: false
+        }),
+        "no request"
+    );
     for id in [json!(7), json!("\"\\\n".repeat(300))] {
         for is_error in [true, false] {
             let (_, overhead) = tool_envelope(&id, is_error);
@@ -530,7 +537,9 @@ async fn reply_cut_prediction_matches_the_reply() {
                 let reply = tool_response(&id, &text, is_error);
                 let was_cut = reply["result"]["content"][0]["text"] != json!(text);
                 let predicted = super::REPLY_ID
-                    .scope(id.clone(), async { reply_will_be_cut(&text, is_error) })
+                    .scope(id.clone(), async {
+                        reply_will_be_cut(&super::McpToolResult { text, is_error })
+                    })
                     .await;
                 assert_eq!((predicted, was_cut), (len > fits, len > fits), "{len}");
             }

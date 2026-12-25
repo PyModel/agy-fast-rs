@@ -12,12 +12,12 @@ use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::utils::exec_utils::busy_retry::retry_busy_async;
+use crate::utils::exec_utils::children::REGISTRY;
 #[cfg(unix)]
 use crate::utils::exec_utils::children::send_unix_signal;
 #[cfg(windows)]
 use crate::utils::exec_utils::children::spawn_windows_taskkill;
-use crate::utils::exec_utils::children::{ChildTreeGuard, spawns_refused};
+pub use crate::utils::exec_utils::children::terminate_active_children;
 use crate::utils::exec_utils::decode::decode_process_output;
 use crate::utils::exec_utils::{DEFAULT_MAX_OUTPUT_BYTES, ExecOptions, ExecResult};
 use crate::utils::fs_utils::{home_dir, normalize_lexical, resolve_path};
@@ -318,11 +318,10 @@ async fn spawn_and_collect_with_env(
     spawn_env: Arc<HashMap<String, String>>,
     raw_stdout: Option<&mut Vec<u8>>,
 ) -> ExecResult {
-    if spawns_refused()
-        || opts
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Acquire))
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire))
     {
         return aborted_result();
     }
@@ -333,7 +332,6 @@ async fn spawn_and_collect_with_env(
         .timeout_ms
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .max(MIN_TIMEOUT_MS);
-    let detached = !cfg!(windows);
 
     let mut looked_up = false;
     let mut cmd = match shell_mode {
@@ -372,9 +370,7 @@ async fn spawn_and_collect_with_env(
             .envs(spawn_env.as_ref());
 
         #[cfg(unix)]
-        if detached {
-            cmd.process_group(0);
-        }
+        cmd.process_group(0);
 
         #[cfg(windows)]
         {
@@ -384,19 +380,20 @@ async fn spawn_and_collect_with_env(
     };
     configure(&mut cmd);
 
-    let spawned = match retry_busy_async(|| cmd.spawn()).await {
+    let spawned = match REGISTRY.spawn(|| cmd.spawn()).await {
         // `execvp` tries later `PATH` entries when a program cannot start, and runs a script
         // without `#!` with `sh`. Only the program name, as before, gets that behavior.
         Err(err) if looked_up && environment::execvp_would_go_on(&err) => {
             let mut by_name = Command::new(command_or_bin);
             by_name.args(args);
             configure(&mut by_name);
-            retry_busy_async(|| by_name.spawn()).await
+            REGISTRY.spawn(|| by_name.spawn()).await
         }
         spawned => spawned,
     };
-    let mut child = match spawned {
-        Ok(c) => c,
+    let (mut child, mut tree_guard) = match spawned {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return aborted_result(),
         Err(err) => {
             return ExecResult {
                 duration_ms: elapsed_ms(start),
@@ -404,11 +401,6 @@ async fn spawn_and_collect_with_env(
                 ..ExecResult::default()
             };
         }
-    };
-
-    let pid = child.id();
-    let Some(mut tree_guard) = ChildTreeGuard::track(pid, detached) else {
-        return aborted_result();
     };
 
     let stdout_pipe = child
@@ -459,33 +451,21 @@ async fn spawn_and_collect_with_env(
         let deadline = tokio::time::Instant::now() + Duration::from_millis(SETTLE_FALLBACK_MS);
         #[cfg(unix)]
         {
-            if let Some(p) = pid {
-                send_unix_signal(p, detached, rustix::process::Signal::TERM);
-            }
+            send_unix_signal(tree_guard.pid, rustix::process::Signal::TERM);
             match tokio::time::timeout(Duration::from_millis(SIGKILL_GRACE_MS), child.wait()).await
             {
                 Ok(Ok(status)) => {
                     let (c, s) = extract_status(status);
                     exit_code = c;
                     signal = s;
-                    if let Some(p) = pid
-                        && detached
-                    {
-                        send_unix_signal(p, true, rustix::process::Signal::KILL);
-                    }
+                    tree_guard.kill_tree_force();
                 }
                 Ok(Err(err)) => {
                     error = Some(err.to_string());
-                    if let Some(p) = pid
-                        && detached
-                    {
-                        send_unix_signal(p, true, rustix::process::Signal::KILL);
-                    }
+                    tree_guard.kill_tree_force();
                 }
                 Err(_) => {
-                    if let Some(p) = pid {
-                        send_unix_signal(p, detached, rustix::process::Signal::KILL);
-                    }
+                    tree_guard.kill_tree_force();
                     match tokio::time::timeout_at(deadline, child.wait()).await {
                         Ok(Ok(status)) => {
                             let (c, s) = extract_status(status);
@@ -506,9 +486,7 @@ async fn spawn_and_collect_with_env(
         }
         #[cfg(windows)]
         {
-            if let Some(p) = pid
-                && !spawn_windows_taskkill(p)
-            {
+            if !spawn_windows_taskkill(tree_guard.pid) {
                 let _ = child.start_kill();
             }
             match tokio::time::timeout_at(deadline, child.wait()).await {
@@ -549,9 +527,7 @@ async fn spawn_and_collect_with_env(
         #[cfg(unix)]
         tree_guard.kill_tree_force();
         #[cfg(windows)]
-        if let Some(p) = pid
-            && !spawn_windows_taskkill(p)
-        {
+        if !spawn_windows_taskkill(tree_guard.pid) {
             let _ = child.start_kill();
         }
     }

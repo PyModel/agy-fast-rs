@@ -450,16 +450,34 @@ pub(super) fn build_compact_diff_for_hunk_plans(
     )
 }
 
+pub(super) enum Preview {
+    Full(String),
+    Shortened(String),
+}
+
+impl Preview {
+    fn text(&self) -> &str {
+        match self {
+            Self::Full(text) => text,
+            Self::Shortened(text) => {
+                crate::utils::telemetry::record_wire_clamped();
+                text
+            }
+        }
+    }
+}
+
 pub(super) fn build_compact_diff_for_create(
     rel_path: &str,
     original_buffer: Option<&[u8]>,
     create_body_normalized: &str,
-    existed: bool,
-) -> String {
+) -> Option<Preview> {
     let (new_lines, new_trailing_nl) = split_diff_lines(create_body_normalized);
-    if !existed || original_buffer.is_none() {
+    let Some(orig_buf) = original_buffer else {
         if new_lines.is_empty() {
-            return format!("--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n (empty file)");
+            return Some(Preview::Full(format!(
+                "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +0,0 @@\n (empty file)"
+            )));
         }
         let shown = new_lines
             .get(..CREATED_DIFF_MAX_LINES.min(new_lines.len()))
@@ -470,18 +488,17 @@ pub(super) fn build_compact_diff_for_create(
             .map(|l| format!("+{l}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let suffix = if omitted > 0 {
-            format!("\n... (+{omitted} more created line(s))")
-        } else {
-            String::new()
-        };
-        return format!(
-            "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n{body}{suffix}",
+        let text = format!(
+            "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{} @@\n{body}",
             new_lines.len()
         );
-    }
+        return Some(if omitted > 0 {
+            Preview::Shortened(format!("{text}\n... (+{omitted} more created line(s))"))
+        } else {
+            Preview::Full(text)
+        });
+    };
 
-    let orig_buf = original_buffer.unwrap_or(&[]);
     let mut legacy_encoding: Option<TextFileEncoding> = None;
     let raw_old = if let Ok(decoded) = decode_text_buffer(
         orig_buf,
@@ -514,13 +531,13 @@ pub(super) fn build_compact_diff_for_create(
                 let byte_identical = orig_buf == utf8_bytes
                     || (has_utf8_bom(orig_buf) && orig_buf.get(3..) == Some(utf8_bytes));
                 if !byte_identical {
-                    return format!(
+                    return Some(Preview::Full(format!(
                         "--- a/{rel_path}\n+++ b/{rel_path}\n@@ encoding conversion @@\n- encoding: {}\n+ encoding: utf-8",
                         encoding.as_str()
-                    );
+                    )));
                 }
             }
-            return String::new();
+            return None;
         }
         let note = if old_trailing_nl {
             "trailing newline removed"
@@ -533,10 +550,20 @@ pub(super) fn build_compact_diff_for_create(
             new_lines.len()
         ));
     }
-    format!("--- a/{rel_path}\n+++ b/{rel_path}\n{}", hunks.join("\n"))
+    Some(Preview::Full(format!(
+        "--- a/{rel_path}\n+++ b/{rel_path}\n{}",
+        hunks.join("\n")
+    )))
 }
 
-pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: usize) -> String {
+pub(super) fn pack_compact_diffs_within_budget(
+    plans: &[super::PlannedWrite],
+    max_bytes: usize,
+) -> String {
+    let diff_blocks: Vec<&str> = plans
+        .iter()
+        .filter_map(|plan| plan.diff_text.as_ref().map(Preview::text))
+        .collect();
     if diff_blocks.is_empty() {
         return String::new();
     }
@@ -558,7 +585,7 @@ pub(super) fn pack_compact_diffs_within_budget(diff_blocks: &[&str], max_bytes: 
     let mut used_bytes = 0usize;
     let mut truncated = false;
 
-    for &block in diff_blocks {
+    for &block in &diff_blocks {
         let sep_before_block = usize::from(!kept.is_empty());
         let block_bytes = sep_before_block + block.len();
         if used_bytes + block_bytes <= content_budget {
