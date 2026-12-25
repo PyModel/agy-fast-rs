@@ -1,3 +1,17 @@
+# Live v0.12.0 Dashboard Cache, Memory & Attribution Fixes
+
+Branch: `fix/dashboard-cache-memory-and-attribution` (base: `origin/main` `2a135c4`).
+
+## Acceptance Criteria
+
+- [x] `D1` Dashboard caches relative `?days=N` windows by typed `WindowCacheKey` (`RelativeDays { days, until_ms }` vs `FixedBounds { since_ms, until_ms }`), updates rolling `since_ms` in place without evicting slots or bumping `transcript_version` when nothing changed, includes `since_ms`/`until_ms` in `SnapshotCacheKey`, and reuses settled `TranscriptCorpusCache` entries monotonically when `since_ms` advances (`Empty` entries and `Session` entries whose minimum kept step timestamp is `>= new_since_ms`).
+- [x] `D2` `TranscriptCorpusCache`, `CorpusRefreshResult`, and `CachedWindowSnapshot` share `Arc<AnalyzedSession>` instead of deep-cloning every session on refresh; `build_dashboard_snapshot_shared` accepts `&[Arc<AnalyzedSession>]` while preserving `build_dashboard_snapshot`'s public signature; `TurnTokenRecord.model` uses bounded interned `Arc<str>` with wire-identical JSON serialization.
+- [x] `D3` `aggregate_events` sanitizes `hook_attributions` models with `sanitize_model_name`, canonicalizes `observed_tool` against canonical `agy-fast` tool aliases (`unknown` fallback), and keys `attr_by_model` and `hook_tool_map` by `canonical_model_label`.
+- [x] `D4` `format_summary_markdown` renders a concise `## Attribution` section when direct or hook attribution counts are non-zero while leaving zero-attribution output unchanged.
+- [x] `V4` Regression tests cover `D1`–`D4`, every maintained `.rs` file stays `<= 1,000` lines, `./scripts/check.sh` and release build pass, and live corpus benchmark verifies cache hit rate and memory reduction.
+
+---
+
 # Live Telemetry & Reliability Fixes (`B-live-deep-20261224-1855`)
 
 Branch: `fix/live-telemetry-and-reliability` (base: `origin/main` `d3f3c75`).

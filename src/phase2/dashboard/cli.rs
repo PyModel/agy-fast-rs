@@ -16,7 +16,7 @@ use crate::utils::telemetry::is_telemetry_enabled;
 use super::export::write_offline_export_file;
 use super::ledger::{
     DashboardSnapshot, StageTimings, TranscriptCorpusCache, TranscriptStatus,
-    build_dashboard_snapshot, serialize_snapshot_compact,
+    build_dashboard_snapshot_shared, serialize_snapshot_compact,
 };
 use super::server::{DashboardServer, DashboardServerConfig};
 use super::{DashboardDataSources, DashboardQueryFilter, DashboardTimeWindow};
@@ -160,13 +160,14 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
 
 fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, String> {
     let now_ms = now_epoch_ms_i64();
+    let bucketed_now_ms = now_ms - now_ms.rem_euclid(60_000);
     let (days, since_ms) = if parsed.has_days {
         let d = parsed.days.unwrap_or(7);
         let delta = i64::try_from(d)
             .ok()
             .and_then(|v| v.checked_mul(86_400_000))
             .ok_or_else(|| "window overflow".to_owned())?;
-        (Some(d), Some(now_ms.saturating_sub(delta)))
+        (Some(d), Some(bucketed_now_ms.saturating_sub(delta)))
     } else if parsed.has_since {
         (None, parsed.since_ms)
     } else {
@@ -202,7 +203,7 @@ fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
         ..DashboardQueryFilter::default()
     };
 
-    build_dashboard_snapshot(
+    build_dashboard_snapshot_shared(
         &stores,
         enabled,
         &telemetry_dir_display,

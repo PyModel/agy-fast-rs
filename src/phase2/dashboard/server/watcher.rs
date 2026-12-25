@@ -11,9 +11,9 @@ use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
 
+use super::cache::{CachedWindowSnapshot, WindowCacheKey, snap_from_refresh, upsert_window};
 use super::{
-    CachedWindowSnapshot, REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState,
-    TRANSCRIPT_POLL_EVERY_TICKS, WindowKey, snap_from_refresh, upsert_window,
+    REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,12 +102,12 @@ pub(super) fn run_watcher_loop(
         {
             last_transcript = Instant::now();
             if let Ok(mut caches) = state.corpus_caches.lock() {
-                let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
+                let init_key = WindowCacheKey::from_window(state.initial_window);
                 let mut discovered =
                     discovery_cache.discover(&state.transcript_roots, system_now_ns());
-                let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
+                let mut updates: Vec<(WindowCacheKey, Arc<CachedWindowSnapshot>)> = Vec::new();
                 let mut init_progress: Option<ScanProgress> = None;
-                let mut pass1_changed: Vec<WindowKey> = Vec::new();
+                let mut pass1_changed: Vec<WindowCacheKey> = Vec::new();
                 let mut any_stale = false;
                 for (key, entry) in caches.iter_mut() {
                     let (result, needs_rescan) = entry.cache.refresh_from_discovered(
@@ -125,7 +125,7 @@ pub(super) fn run_watcher_loop(
                         }
                         updates.push((
                             *key,
-                            snap_from_refresh(result, Arc::clone(&entry.last_used)),
+                            snap_from_refresh(entry.window, result, Arc::clone(&entry.last_used)),
                         ));
                     }
                 }
@@ -149,7 +149,11 @@ pub(super) fn run_watcher_loop(
                             }
                             updates.push((
                                 *key,
-                                snap_from_refresh(result, Arc::clone(&entry.last_used)),
+                                snap_from_refresh(
+                                    entry.window,
+                                    result,
+                                    Arc::clone(&entry.last_used),
+                                ),
                             ));
                         }
                     }

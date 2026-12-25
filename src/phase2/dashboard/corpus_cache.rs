@@ -7,14 +7,14 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
     AnalyzedFileOutcome, AnalyzedSession, SkippedTranscriptFile,
     collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
-    load_single_analyzed_file,
+    load_single_analyzed_file_with_min_step_ts,
 };
 use crate::utils::fs_utils::resolve_path;
 
@@ -39,7 +39,7 @@ const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 enum CachedOutcome {
-    Session(Box<AnalyzedSession>),
+    Session(Arc<AnalyzedSession>),
     Empty,
 }
 
@@ -63,9 +63,33 @@ struct CachedTranscriptEntry {
     file_id: (u64, u64),
     since_ms: Option<i64>,
     until_ms: Option<i64>,
+    /// Minimum parsed `created_at` ms across every step kept in `outcome` when parsed under a
+    /// bounded window. `None` for unbounded scans, `Empty`, or if any kept step lacked a timestamp.
+    min_step_ts_ms: Option<i64>,
     /// True only when the file was read at least `RACY_WINDOW` after its mtime.
     settled: bool,
     outcome: CachedOutcome,
+}
+
+fn can_reuse_entry_for_window(hit: &CachedTranscriptEntry, window: DashboardTimeWindow) -> bool {
+    if !hit.settled || hit.until_ms != window.until_ms {
+        return false;
+    }
+    if hit.since_ms == window.since_ms {
+        return true;
+    }
+    // Monotonic narrowing: when a bounded window's `since_ms` advances (e.g., rolling `?days=N`
+    // minute rollover) with identical `until_ms`, any `Empty` file stays `Empty` and any `Session`
+    // whose earliest kept step is already `>= new_since` yields bit-for-bit identical analysis.
+    if let (Some(old_since), Some(new_since)) = (hit.since_ms, window.since_ms)
+        && new_since >= old_since
+    {
+        return match &hit.outcome {
+            CachedOutcome::Empty => true,
+            CachedOutcome::Session(_) => hit.min_step_ts_ms.is_some_and(|m| m >= new_since),
+        };
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -86,7 +110,7 @@ fn matches_expected_canonical(path: &Path, expected_real: &Path) -> bool {
 /// Result returned from an incremental corpus scan/refresh pass.
 #[derive(Debug, Clone)]
 pub struct CorpusRefreshResult {
-    pub sessions: Vec<AnalyzedSession>,
+    pub sessions: Vec<Arc<AnalyzedSession>>,
     pub skipped_files: Vec<SkippedTranscriptFile>,
     pub progress: ScanProgress,
     pub walk_ms: f64,
@@ -480,12 +504,10 @@ impl TranscriptCorpusCache {
             }
 
             if let Some(hit) = self.entries.get(&path)
-                && hit.settled
                 && hit.file_len == file_len
                 && hit.mtime_ns == mtime_ns
                 && hit.file_id == file_id
-                && hit.since_ms == window.since_ms
-                && hit.until_ms == window.until_ms
+                && can_reuse_entry_for_window(hit, window)
             {
                 files_cached += 1;
             } else {
@@ -559,18 +581,20 @@ impl TranscriptCorpusCache {
                                 break;
                             };
                             let read_ns = now_ns();
-                            let slot_val = match load_single_analyzed_file(
-                                &cand.file_str,
-                                window.since_ms,
-                                window.until_ms,
-                            ) {
+                            let (analyzed, min_step_ts_ms) =
+                                load_single_analyzed_file_with_min_step_ts(
+                                    &cand.file_str,
+                                    window.since_ms,
+                                    window.until_ms,
+                                );
+                            let slot_val = match analyzed {
                                 AnalyzedFileOutcome::Skipped(sk) => {
                                     ParseSlot::Skipped(cand.path.clone(), sk)
                                 }
                                 other => {
                                     let outcome = match other {
                                         AnalyzedFileOutcome::Session(s) => {
-                                            CachedOutcome::Session(s)
+                                            CachedOutcome::Session(Arc::from(s))
                                         }
                                         AnalyzedFileOutcome::Empty
                                         | AnalyzedFileOutcome::Skipped(_) => CachedOutcome::Empty,
@@ -586,6 +610,7 @@ impl TranscriptCorpusCache {
                                                 .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
                                             since_ms: window.since_ms,
                                             until_ms: window.until_ms,
+                                            min_step_ts_ms,
                                             outcome,
                                         },
                                     )
@@ -658,7 +683,7 @@ impl TranscriptCorpusCache {
                 if let Some(entry) = self.entries.get(std::path::Path::new(file))
                     && let CachedOutcome::Session(s) = &entry.outcome
                 {
-                    sessions.push((**s).clone());
+                    sessions.push(Arc::clone(s));
                 }
             }
         }

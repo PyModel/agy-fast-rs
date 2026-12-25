@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::telemetry::{
-    ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, default_batch_size,
-    dropped_event_count, is_false, is_zero_u32, parse_model_id, sanitize_diagnostic_summary,
-    sanitize_model_name,
+    ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, canonical_model_label,
+    default_batch_size, dropped_event_count, is_false, is_zero_u32, parse_model_id,
+    sanitize_diagnostic_summary, sanitize_model_name,
 };
 
 pub use cli::run_telemetry_cli;
@@ -407,7 +407,8 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         }
         if let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) {
             attributed_calls += 1;
-            let parsed = parse_model_id(&clean_model);
+            let canonical_model = canonical_model_label(&clean_model).into_owned();
+            let parsed = parse_model_id(&canonical_model);
             let effort_key = ev
                 .effort
                 .as_deref()
@@ -415,7 +416,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
                 .unwrap_or(parsed.effort)
                 .as_str()
                 .to_owned();
-            let m_entry = attr_by_model.entry(parsed.raw).or_insert((0, 0));
+            let m_entry = attr_by_model.entry(canonical_model).or_insert((0, 0));
             m_entry.0 += 1;
             if !ev.ok {
                 m_entry.1 += 1;
@@ -649,18 +650,18 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         let observed_tool = ev
             .observed_tool
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("unknown");
+            .and_then(|raw| crate::runtime::resolve_cli_tool_alias(Some(raw)))
+            .map_or("unknown", crate::runtime::CliCanonicalTool::as_str);
         if !filter.matches_tool(ev, observed_tool) {
             continue;
         }
-        let Some(raw_model) = ev.model.as_deref().filter(|s| !s.trim().is_empty()) else {
+        let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) else {
             continue;
         };
-        let parsed = parse_model_id(raw_model);
+        let canonical_model = canonical_model_label(&clean_model).into_owned();
         hook_attributed_calls += 1;
         *hook_tool_map
-            .entry((observed_tool.to_owned(), parsed.raw))
+            .entry((observed_tool.to_owned(), canonical_model))
             .or_insert(0) += 1;
     }
 

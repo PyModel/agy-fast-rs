@@ -22,11 +22,15 @@ pub use self::core::{
     classify_session_kind, classify_transcript_surface, collect_transcript_files,
     evaluate_benchmark_diagnostics, filter_session_bench_for_model, filter_steps_by_time,
     format_compare_markdown, format_diagnostics_markdown, format_metrics_markdown,
-    format_usage_split_markdown, load_sessions_from_files, load_single_analyzed_file,
-    load_transcript_jsonl, load_transcript_jsonl_file, merge_session_bench, parse_time_ms,
-    parse_transcript_jsonl, parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
+    format_usage_split_markdown, intern_model_str, load_sessions_from_files,
+    load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
+    merge_session_bench, parse_time_ms, parse_transcript_jsonl, parse_transcript_jsonl_file,
+    redact_session_id, session_uses_agy_fast,
 };
-pub(crate) use self::core::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
+pub(crate) use self::core::{
+    collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
+    load_single_analyzed_file_with_min_step_ts,
+};
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,
     ParseTimeFilterOptions, SurfaceBrainDirsResult, SurfacesZeroSessionHintOptions,

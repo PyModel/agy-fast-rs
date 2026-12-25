@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -34,12 +36,65 @@ pub(super) fn agy_fast_tool_index(name: &str) -> Option<usize> {
     }
 }
 
+const MAX_INTERNED_MODELS: usize = 512;
+const MAX_INTERNED_MODEL_BYTES: usize = 256;
+
+/// Return a shared interned `Arc<str>` for a model label so hundreds of thousands of turns
+/// share one allocation per distinct model ID. Falls back to an uninterned `Arc<str>` once
+/// the bounded table is full or the string exceeds `MAX_INTERNED_MODEL_BYTES` so untrusted
+/// inputs cannot grow static memory without bound.
+#[must_use]
+pub fn intern_model_str(raw: &str) -> Arc<str> {
+    static MODELS: OnceLock<RwLock<HashSet<Arc<str>>>> = OnceLock::new();
+    if raw.len() > MAX_INTERNED_MODEL_BYTES {
+        return Arc::from(raw);
+    }
+    let table = MODELS.get_or_init(|| RwLock::new(HashSet::with_capacity(64)));
+    {
+        let guard = table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(raw) {
+            return Arc::clone(existing);
+        }
+    }
+    let mut guard = table
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.get(raw) {
+        return Arc::clone(existing);
+    }
+    let arc: Arc<str> = Arc::from(raw);
+    if guard.len() < MAX_INTERNED_MODELS {
+        guard.insert(Arc::clone(&arc));
+    }
+    arc
+}
+
+mod interned_model_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::intern_model_str;
+
+    pub fn serialize<S: Serializer>(val: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(intern_model_str(&raw))
+    }
+}
+
 /// Canonical per-turn token and efficiency record retained after dropping raw transcript steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnTokenRecord {
     pub ts_ms: Option<i64>,
-    pub model: String,
+    #[serde(with = "interned_model_serde")]
+    pub model: Arc<str>,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
@@ -783,7 +838,7 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
     let mut prev_turn_model: Option<&str> = None;
     for t in &session.turns {
         let prev = prev_turn_model;
-        prev_turn_model = Some(t.model.as_str());
+        prev_turn_model = Some(t.model.as_ref());
         if !model_matches_filter(&t.model, model) {
             continue;
         }

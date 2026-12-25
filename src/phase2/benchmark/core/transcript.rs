@@ -557,20 +557,51 @@ pub fn load_single_analyzed_file(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> AnalyzedFileOutcome {
+    load_single_analyzed_file_with_min_step_ts(file, since_ms, until_ms).0
+}
+
+/// Like [`load_single_analyzed_file`], also returning the minimum parsed `created_at` timestamp
+/// across every kept step when a bounded window was applied (and `None` if unbounded or if any
+/// kept step lacked a valid timestamp). Used by the corpus cache to prove monotonic `since_ms`
+/// narrowing yields identical steps without re-reading disk.
+#[must_use]
+pub(crate) fn load_single_analyzed_file_with_min_step_ts(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> (AnalyzedFileOutcome, Option<i64>) {
     let window = TimeWindow { since_ms, until_ms };
     match load_single_transcript_file(file, window) {
         LoadedOutcome::Session(session) => {
+            let min_step_ts_ms = if window.is_unbounded() {
+                None
+            } else {
+                let mut min_ts: Option<i64> = None;
+                let mut all_dated = true;
+                for step in &session.steps {
+                    if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
+                        min_ts = Some(min_ts.map_or(ms, |cur| cur.min(ms)));
+                    } else {
+                        all_dated = false;
+                        break;
+                    }
+                }
+                if all_dated { min_ts } else { None }
+            };
             let path = Path::new(file);
             let surface = classify_transcript_surface(path);
             let session_id = redact_session_id(path);
-            AnalyzedFileOutcome::Session(Box::new(analyze_single_session(
-                &session,
-                &surface,
-                &session_id,
-            )))
+            (
+                AnalyzedFileOutcome::Session(Box::new(analyze_single_session(
+                    &session,
+                    &surface,
+                    &session_id,
+                ))),
+                min_step_ts_ms,
+            )
         }
-        LoadedOutcome::Empty => AnalyzedFileOutcome::Empty,
-        LoadedOutcome::Skipped(sk) => AnalyzedFileOutcome::Skipped(sk),
+        LoadedOutcome::Empty => (AnalyzedFileOutcome::Empty, None),
+        LoadedOutcome::Skipped(sk) => (AnalyzedFileOutcome::Skipped(sk), None),
     }
 }
 

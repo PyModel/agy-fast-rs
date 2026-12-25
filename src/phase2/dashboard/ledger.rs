@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
@@ -25,9 +26,8 @@ use crate::utils::telemetry::{
 };
 
 use super::attribution::{
-    AttributionConservationInputs, append_attribution_conservation_checks,
-    build_model_and_effort_breakdowns, build_orchestrator_summary,
-    build_subagent_inheritance_summary, insert_unique_cow,
+    ConservationInputs, build_model_and_effort_breakdowns, build_orchestrator_summary,
+    build_subagent_inheritance_summary, insert_unique_cow, verify_conservation,
 };
 pub use super::corpus_cache::{CorpusRefreshResult, TranscriptCorpusCache};
 pub use super::ledger_types::{
@@ -395,36 +395,6 @@ fn build_savings_ledger(
     }
 }
 
-struct ConservationInputs<'a> {
-    totals: &'a TokenTotals,
-    metrics: &'a BenchmarkMetrics,
-    telem: &'a TelemetrySummary,
-    by_model: &'a [ModelTokenStats],
-    by_effort: &'a [EffortTokenStats],
-    by_surface: &'a [SurfaceTokenStats],
-    by_kind: &'a [SessionKindTokenStats],
-    subagent_inheritance: &'a SubagentInheritanceSummary,
-    sessions: &'a [SessionLedgerRow],
-    series: &'a [TimeBucketStats],
-    savings: &'a TokenSavingsLedger,
-}
-
-#[inline(never)]
-pub(super) fn push_check(
-    checks: &mut Vec<String>,
-    drift_count: &mut usize,
-    name: &str,
-    lhs: u64,
-    rhs: u64,
-) {
-    if lhs == rhs {
-        checks.push(format!("ok:{name}"));
-    } else {
-        *drift_count += 1;
-        checks.push(format!("DRIFT:{name}:{lhs}!={rhs}"));
-    }
-}
-
 fn empty_bucket(label: String, ts_ms: Option<i64>, granularity: &str) -> TimeBucketStats {
     TimeBucketStats {
         bucket: label,
@@ -457,110 +427,8 @@ fn add_bucket_kv(map: &mut BTreeMap<String, u64>, key: &str, delta: u64) {
     }
 }
 
-fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
-    let totals = inp.totals;
-    let telem = inp.telem;
-    let mut drift_count = 0usize;
-    let mut checks = Vec::with_capacity(30);
-
-    let (mut m_tok, mut m_turns) = (0u64, 0u64);
-    for m in inp.by_model {
-        m_tok = m_tok.saturating_add(m.total_tokens);
-        m_turns = m_turns.saturating_add(m.llm_turns);
-    }
-    let (mut sf_sess, mut sf_tok) = (0u64, 0u64);
-    for s in inp.by_surface {
-        sf_sess = sf_sess.saturating_add(s.sessions);
-        sf_tok = sf_tok.saturating_add(s.total_tokens);
-    }
-    let (mut k_sess, mut k_tok) = (0u64, 0u64);
-    for k in inp.by_kind {
-        k_sess = k_sess.saturating_add(k.sessions);
-        k_tok = k_tok.saturating_add(k.total_tokens);
-    }
-    let (mut row_tok, mut row_turns) = (0u64, 0u64);
-    for s in inp.sessions {
-        row_tok = row_tok.saturating_add(s.total_tokens);
-        row_turns = row_turns.saturating_add(s.llm_turns);
-    }
-    let (mut ts_tok, mut ts_calls, mut ts_saved, mut ts_rt, mut ts_surf, mut ts_tool) =
-        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    for b in inp.series {
-        ts_tok = ts_tok.saturating_add(b.total_tokens);
-        ts_calls = ts_calls.saturating_add(b.telemetry_calls);
-        ts_saved = ts_saved.saturating_add(b.telemetry_tokens_saved);
-        ts_rt = ts_rt.saturating_add(b.telemetry_round_trips_saved);
-        for &v in b.by_surface.values() {
-            ts_surf = ts_surf.saturating_add(v);
-        }
-        for &v in b.by_tool_saved.values() {
-            ts_tool = ts_tool.saturating_add(v);
-        }
-    }
-
-    let pairs = [
-        (
-            "totals.total_tokens",
-            totals.total_tokens,
-            totals
-                .input_tokens
-                .saturating_add(totals.cache_read_tokens)
-                .saturating_add(totals.output_tokens),
-        ),
-        (
-            "measured_direct.tokens_saved",
-            inp.savings.measured_direct.tokens_saved,
-            telem.tokens_saved,
-        ),
-        ("by_model.total_tokens", m_tok, totals.total_tokens),
-        ("by_model.llm_turns", m_turns, totals.llm_turns),
-        ("by_surface.sessions", sf_sess, totals.sessions),
-        ("by_surface.total_tokens", sf_tok, totals.total_tokens),
-        ("by_kind.sessions", k_sess, totals.sessions),
-        ("by_kind.total_tokens", k_tok, totals.total_tokens),
-        ("sessions.total_tokens", row_tok, totals.total_tokens),
-        ("sessions.llm_turns", row_turns, totals.llm_turns),
-        ("time_series.total_tokens", ts_tok, totals.total_tokens),
-        ("time_series.telemetry_calls", ts_calls, telem.calls),
-        (
-            "time_series.telemetry_tokens_saved",
-            ts_saved,
-            telem.tokens_saved,
-        ),
-        (
-            "time_series.telemetry_round_trips_saved",
-            ts_rt,
-            telem.round_trips_saved,
-        ),
-        ("time_series.by_surface", ts_surf, totals.total_tokens),
-        ("time_series.by_tool_saved", ts_tool, telem.tokens_saved),
-    ];
-    for (name, lhs, rhs) in pairs {
-        push_check(&mut checks, &mut drift_count, name, lhs, rhs);
-    }
-    append_attribution_conservation_checks(
-        &mut checks,
-        &mut drift_count,
-        &AttributionConservationInputs {
-            totals,
-            metrics: inp.metrics,
-            telem,
-            by_model: inp.by_model,
-            by_effort: inp.by_effort,
-            subagent_inheritance: inp.subagent_inheritance,
-        },
-    );
-
-    ConservationCheck {
-        ok: drift_count == 0,
-        drift_count,
-        checks,
-    }
-}
-
 /// Assemble a complete, self-checked [`DashboardSnapshot`] from telemetry stores and analyzed sessions.
 #[must_use]
-#[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "single snapshot builder keeps live, CLI --json, and --export paths identical"
@@ -570,6 +438,64 @@ pub fn build_dashboard_snapshot(
     telemetry_enabled: bool,
     telemetry_dir_display: &str,
     sessions: &[AnalyzedSession],
+    skipped_files: &[SkippedTranscriptFile],
+    filter: &DashboardQueryFilter,
+    timings: StageTimings,
+    transcript_status: TranscriptStatus,
+    scan_progress: ScanProgress,
+) -> DashboardSnapshot {
+    build_dashboard_snapshot_impl(
+        telemetry_stores,
+        telemetry_enabled,
+        telemetry_dir_display,
+        sessions,
+        skipped_files,
+        filter,
+        timings,
+        transcript_status,
+        scan_progress,
+    )
+}
+
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Arc-backed entrypoint mirrors build_dashboard_snapshot without cloning"
+)]
+pub(crate) fn build_dashboard_snapshot_shared(
+    telemetry_stores: &[SourceEvents],
+    telemetry_enabled: bool,
+    telemetry_dir_display: &str,
+    sessions: &[Arc<AnalyzedSession>],
+    skipped_files: &[SkippedTranscriptFile],
+    filter: &DashboardQueryFilter,
+    timings: StageTimings,
+    transcript_status: TranscriptStatus,
+    scan_progress: ScanProgress,
+) -> DashboardSnapshot {
+    build_dashboard_snapshot_impl(
+        telemetry_stores,
+        telemetry_enabled,
+        telemetry_dir_display,
+        sessions,
+        skipped_files,
+        filter,
+        timings,
+        transcript_status,
+        scan_progress,
+    )
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single snapshot builder keeps live, CLI --json, and --export paths identical"
+)]
+fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
+    telemetry_stores: &[SourceEvents],
+    telemetry_enabled: bool,
+    telemetry_dir_display: &str,
+    sessions: &[S],
     skipped_files: &[SkippedTranscriptFile],
     filter: &DashboardQueryFilter,
     mut timings: StageTimings,
@@ -606,10 +532,11 @@ pub fn build_dashboard_snapshot(
     let mut avail_models: Vec<Cow<'_, str>> = Vec::new();
     let mut avail_host_surfaces: Vec<&str> = Vec::new();
     let mut avail_tools: Vec<&str> = Vec::new();
-    for s in sessions {
+    for raw in sessions {
+        let s = raw.borrow();
         insert_unique_str(&mut avail_host_surfaces, s.surface.as_str());
         for t in &s.turns {
-            insert_unique_cow(&mut avail_models, canonical_model_label(t.model.as_str()));
+            insert_unique_cow(&mut avail_models, canonical_model_label(&t.model));
         }
     }
     for ev in &merged_telem.events {
@@ -629,7 +556,8 @@ pub fn build_dashboard_snapshot(
     let kind_filter = filter.session_kind;
 
     let mut filtered_sessions: Vec<&AnalyzedSession> = Vec::new();
-    for s in sessions {
+    for raw in sessions {
+        let s = raw.borrow();
         if host_filter.is_some_and(|h| !s.surface.eq_ignore_ascii_case(h)) {
             continue;
         }
@@ -686,7 +614,7 @@ pub fn build_dashboard_snapshot(
             if t.cache_miss {
                 s_misses = s_misses.saturating_add(1);
             }
-            insert_unique_cow(&mut s_models, canonical_model_label(t.model.as_str()));
+            insert_unique_cow(&mut s_models, canonical_model_label(&t.model));
             insert_unique_str(&mut s_efforts, parse_model_id(&t.model).effort.as_str());
             upsert_acc(&mut by_surface_acc, s.surface.as_str()).add_turn(t);
             upsert_acc(&mut by_kind_acc, kind_label).add_turn(t);

@@ -138,7 +138,7 @@ fn startup_effort_is_independent_of_the_childs_later_model() -> serde_json::Resu
 fn direct_analyzed_sessions_merge_case_variants_and_skip_unknown_placeholders() {
     let make_turn = |model: &str| TurnTokenRecord {
         ts_ms: Some(1_700_000_000_000),
-        model: model.to_owned(),
+        model: std::sync::Arc::from(model),
         input_tokens: 100,
         cache_read_tokens: 0,
         output_tokens: 20,
@@ -388,7 +388,7 @@ fn bounded_window_preserves_child_startup_model_across_dropped_first_turn()
             child_id,
         );
         assert_eq!(mem_child.turns.len(), 1);
-        assert_eq!(mem_child.turns[0].model, "model-low");
+        assert_eq!(mem_child.turns[0].model.as_ref(), "model-low");
         assert_eq!(mem_child.startup_model.as_deref(), Some("model-high"));
 
         // Path B: streaming load_single_analyzed_file from JSONL on disk
@@ -407,7 +407,7 @@ fn bounded_window_preserves_child_startup_model_across_dropped_first_turn()
             return Err("expected windowed file child".into());
         };
         assert_eq!(file_child.turns.len(), 1);
-        assert_eq!(file_child.turns[0].model, "model-low");
+        assert_eq!(file_child.turns[0].model.as_ref(), "model-low");
         assert_eq!(file_child.startup_model.as_deref(), Some("model-high"));
 
         for child in [mem_child, *file_child] {

@@ -454,3 +454,113 @@ fn cached_discovery_rejects_out_of_root_symlink_redirect_even_with_same_len_and_
     );
     Ok(())
 }
+
+#[test]
+fn monotonic_since_narrowing_reuses_empty_and_non_straddling_sessions() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let make_sess = |name: &str, body: &str| -> std::io::Result<()> {
+        let sdir = dir.path().join(name);
+        fs::create_dir_all(&sdir)?;
+        write_at_fixed_mtime(&sdir.join("transcript.jsonl"), body)
+    };
+
+    // t0 = 2026-12-19T12:00:00Z (1_797_681_600_000 ms)
+    // t1 = 2026-12-19T12:01:00Z (+60s)
+    // t2 = 2026-12-19T12:05:00Z (+5m)
+    let t0 = 1_797_681_600_000_i64;
+    let t1 = t0 + 60_000;
+
+    // 1) Old session strictly before t0 -> Empty at t0 and still Empty at t1.
+    make_sess(
+        "sess-old",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-19T11:00:00Z\",\"input_tokens\":50,\"cache_read_tokens\":0,\"output_tokens\":5}\n",
+    )?;
+    // 2) Recent session whose earliest step (including USER_INPUT) is at t2 >= t1.
+    make_sess(
+        "sess-new",
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"hi\",\"created_at\":\"2026-12-19T12:05:00Z\"}\n\
+         {\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-19T12:05:02Z\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n",
+    )?;
+    // 3) Straddling session: USER_INPUT at t0+10s (< t1), PLANNER_RESPONSE at t2 (>= t1).
+    //    Narrowing to t1 drops that USER_INPUT, so it MUST re-parse instead of hitting cache.
+    make_sess(
+        "sess-straddle",
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"early\",\"created_at\":\"2026-12-19T12:00:10Z\"}\n\
+         {\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-high\",\
+         \"created_at\":\"2026-12-19T12:05:10Z\",\"input_tokens\":200,\"cache_read_tokens\":0,\"output_tokens\":20}\n",
+    )?;
+
+    let roots = vec![dir.path().to_path_buf()];
+    let settled_clock = u128::from(MTIME_SECS) * 1_000_000_000 + RACY_WINDOW.as_nanos() + 1_000;
+    let mut cache = TranscriptCorpusCache::new();
+
+    let w0 = DashboardTimeWindow {
+        since_ms: Some(t0),
+        until_ms: None,
+        days: Some(7),
+    };
+    let r0 = cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
+    assert_eq!(r0.progress.files_parsed, 3);
+    assert_eq!(r0.progress.files_cached, 0);
+    assert_eq!(r0.sessions.len(), 2);
+    let new_arc_before = r0
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sess-new")
+        .cloned();
+    assert!(new_arc_before.is_some());
+
+    // Advance since_ms by 1 minute (t0 -> t1): sess-old (Empty) and sess-new (min_step >= t1)
+    // must hit cache without disk reads; only sess-straddle re-parses.
+    let w1 = DashboardTimeWindow {
+        since_ms: Some(t1),
+        until_ms: None,
+        days: Some(7),
+    };
+    let r1 = cache.refresh_corpus_with_clock(&roots, w1, None, &|| settled_clock);
+    assert_eq!(r1.progress.files_cached, 2);
+    assert_eq!(r1.progress.files_parsed, 1);
+    assert_eq!(r1.sessions.len(), 2);
+    let new_arc_after = r1
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sess-new")
+        .cloned();
+    assert!(
+        new_arc_before
+            .as_ref()
+            .zip(new_arc_after.as_ref())
+            .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b)),
+        "unchanged session must share the exact same Arc without deep-cloning"
+    );
+
+    // Differential check against a brand-new cold cache at w1.
+    let cold_w1 =
+        TranscriptCorpusCache::new().refresh_corpus_with_clock(&roots, w1, None, &|| settled_clock);
+    assert_eq!(r1.sessions, cold_w1.sessions);
+
+    // Widening backward (t0 - 60s) must safely re-parse all 3 files.
+    let w_back = DashboardTimeWindow {
+        since_ms: Some(t0 - 60_000),
+        until_ms: None,
+        days: Some(7),
+    };
+    let r_back = cache.refresh_corpus_with_clock(&roots, w_back, None, &|| settled_clock);
+    assert_eq!(r_back.progress.files_parsed, 3);
+    assert_eq!(r_back.progress.files_cached, 0);
+
+    // Unbounded -> bounded transition must NOT assume monotonic reuse (undated steps differ).
+    let mut unbounded_cache = TranscriptCorpusCache::new();
+    let _ = unbounded_cache.refresh_corpus_with_clock(
+        &roots,
+        DashboardTimeWindow::default(),
+        None,
+        &|| settled_clock,
+    );
+    let r_bounded = unbounded_cache.refresh_corpus_with_clock(&roots, w0, None, &|| settled_clock);
+    assert_eq!(r_bounded.progress.files_parsed, 3);
+    assert_eq!(r_bounded.progress.files_cached, 0);
+    Ok(())
+}
