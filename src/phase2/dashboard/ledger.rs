@@ -6,7 +6,7 @@
 use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -38,7 +38,7 @@ pub use super::ledger_types::{
     StageTimings, SubagentInheritanceSummary, SurfaceTokenStats, TelemetrySection, TimeBucketStats,
     TokenSavingsLedger, TokenTotals, TranscriptSection, TranscriptStatus, WindowSummary,
 };
-use super::{DashboardQueryFilter, DashboardTimeWindow};
+use super::{DashboardQueryFilter, DashboardTimeWindow, now_epoch_ms_i64};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
@@ -51,14 +51,6 @@ const MEASURED_FORMULA: &str =
 fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
     (raw * 10.0).round() / 10.0
-}
-
-fn now_epoch_ms_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 #[must_use]

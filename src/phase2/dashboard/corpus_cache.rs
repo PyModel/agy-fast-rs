@@ -24,7 +24,7 @@ use super::DashboardTimeWindow;
 use super::ledger_types::ScanProgress;
 
 mod discovery;
-pub(crate) use discovery::{CorpusDiscoveryCache, DiscoveredCorpus};
+use discovery::{CorpusDiscoveryCache, DiscoveredCorpus};
 
 const PARSE_BATCH_SIZE: usize = 256;
 /// Cap cold-scan parse workers so multi-dozen-MB transcripts do not fragment heap arenas.
@@ -75,14 +75,13 @@ struct CachedTranscriptEntry {
     /// Epoch of the latest parse that populated this entry, allowing multiple windows in one
     /// watcher tick to share a single parse of an actively written (`!settled`) file.
     last_parsed_epoch: u64,
-    /// True when a full-file read proved zero `PLANNER_RESPONSE` steps exist for any window.
-    always_empty: bool,
     /// Earliest `since_ms` for which a bounded scan or `may_reach_window` proved this file yields
     /// `Empty` for any window with `req_since >= fast_empty_since_ms`.
     fast_empty_since_ms: Option<i64>,
     /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has an absolute timestamp.
     file_span_ms: Option<(i64, i64)>,
-    /// Whole-file outcome (zero valid steps dropped). Reusable for any window covering
+    /// Whole-file outcome (zero valid steps dropped). `Some(Empty)` means zero `PLANNER_RESPONSE`
+    /// steps exist for any window; `Some(Session)` is reusable for any window covering
     /// `file_span_ms`, or for unbounded `(None, None)` when `file_span_ms` is `None`.
     full_outcome: Option<CachedOutcome>,
     /// Window-specific slices for straddling or undated-step transcripts (empty for >99% of files).
@@ -97,7 +96,6 @@ impl CachedTranscriptEntry {
             file_id,
             settled: false,
             last_parsed_epoch: 0,
-            always_empty: false,
             fast_empty_since_ms: None,
             file_span_ms: None,
             full_outcome: None,
@@ -127,7 +125,7 @@ impl CachedTranscriptEntry {
     /// Resolve the cached outcome for `window` ignoring `settled` (used both after `can_trust`
     /// and to check whether re-parsing an unsettled file actually changed its outcome).
     fn resolve_for_window_unchecked(&self, window: DashboardTimeWindow) -> Option<CachedOutcome> {
-        if self.always_empty {
+        if matches!(self.full_outcome, Some(CachedOutcome::Empty)) {
             return Some(CachedOutcome::Empty);
         }
         if let Some(empty_since) = self.fast_empty_since_ms
@@ -183,7 +181,6 @@ impl CachedTranscriptEntry {
     fn record_parse(&mut self, window: DashboardTimeWindow, parsed: ParsedRecord, epoch: u64) {
         if parsed.settled && !self.settled {
             // A settled read supersedes any state learned from an earlier unsettled read.
-            self.always_empty = false;
             self.fast_empty_since_ms = None;
             self.file_span_ms = None;
             self.full_outcome = None;
@@ -193,15 +190,13 @@ impl CachedTranscriptEntry {
         self.last_parsed_epoch = epoch;
 
         if parsed.covers_whole_file {
+            self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
             if matches!(parsed.outcome, CachedOutcome::Empty) {
-                self.always_empty = true;
                 self.fast_empty_since_ms = None;
-                self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
-                self.full_outcome = None;
+                self.full_outcome = Some(CachedOutcome::Empty);
                 self.slices.clear();
                 return;
             }
-            self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
             self.full_outcome = Some(parsed.outcome);
             // Drop any previously cached slices that are now redundant under `file_span_ms`.
             if let Some((min_ts, max_ts)) = self.file_span_ms {
@@ -373,6 +368,39 @@ impl TranscriptCorpusCache {
         self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns)
     }
 
+    /// Discover and stat all files once, invalidating and re-probing before any parse if a
+    /// cached `brain/` listing turned stale (deleted, replaced, or redirected).
+    fn discover_and_probe(&mut self, roots: &[PathBuf], now_ns: u128) -> ProbedCorpus {
+        let discovered = self.discovery.discover(roots, now_ns);
+        let probed = self.probe_discovered(&discovered);
+        if probed.discovery_stale {
+            self.discovery.invalidate();
+            let fresh = self.discovery.discover(roots, now_ns);
+            let mut retry = self.probe_discovered(&fresh);
+            retry.evicted |= probed.evicted;
+            return retry;
+        }
+        probed
+    }
+
+    fn has_dirty_files(&self, probed: &ProbedCorpus) -> bool {
+        probed.evicted
+            || self.had_parse_skipped
+            || probed.walk_skipped != self.last_walk_skipped
+            || probed.files.iter().any(|pf| match pf {
+                ProbedFile::Unreadable { .. } => true,
+                ProbedFile::Ready {
+                    path,
+                    file_len,
+                    mtime_ns,
+                    file_id,
+                    ..
+                } => !self.entries.get(path).is_some_and(|entry| {
+                    entry.matches_meta(*file_len, *mtime_ns, *file_id) && entry.settled
+                }),
+            })
+    }
+
     /// `now_ns` reads the wall clock (nanoseconds since the Unix epoch) just
     /// before each file is parsed; tests pass a fixed clock.
     fn refresh_corpus_with_clock(
@@ -382,17 +410,10 @@ impl TranscriptCorpusCache {
         progress_cb: Option<&dyn Fn(ScanProgress)>,
         now_ns: &(dyn Fn() -> u128 + Sync),
     ) -> CorpusRefreshResult {
-        let discovered = self.discovery.discover(roots, now_ns());
-        let (result, discovery_stale) =
-            self.refresh_from_discovered(&discovered, window, progress_cb, true, now_ns);
-        if discovery_stale {
-            self.discovery.invalidate();
-            let fresh = self.discovery.discover(roots, now_ns());
-            let (mut retry, _) =
-                self.refresh_from_discovered(&fresh, window, progress_cb, true, now_ns);
-            retry.changed |= result.changed;
-            return retry;
-        }
+        let probed = self.discover_and_probe(roots, now_ns());
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let result = self.materialize_window(&probed, window, None, progress_cb, true, now_ns);
+        self.had_parse_skipped = result.skipped_files.len() > probed.walk_skipped.len();
         result
     }
 
@@ -415,31 +436,8 @@ impl TranscriptCorpusCache {
         if windows.is_empty() {
             return Vec::new();
         }
-        let discovered = self.discovery.discover(roots, now_ns());
-        let mut probed = self.probe_discovered(&discovered);
-        if probed.discovery_stale {
-            self.discovery.invalidate();
-            let fresh = self.discovery.discover(roots, now_ns());
-            let mut retry = self.probe_discovered(&fresh);
-            retry.evicted |= probed.evicted;
-            probed = retry;
-        }
-
-        let any_file_dirty = probed.evicted
-            || self.had_parse_skipped
-            || probed.walk_skipped != self.last_walk_skipped
-            || probed.files.iter().any(|pf| match pf {
-                ProbedFile::Unreadable { .. } => true,
-                ProbedFile::Ready {
-                    path,
-                    file_len,
-                    mtime_ns,
-                    file_id,
-                    ..
-                } => !self.entries.get(path).is_some_and(|entry| {
-                    entry.matches_meta(*file_len, *mtime_ns, *file_id) && entry.settled
-                }),
-            });
+        let probed = self.discover_and_probe(roots, now_ns());
+        let any_file_dirty = self.has_dirty_files(&probed);
 
         if !any_file_dirty
             && windows
@@ -470,14 +468,8 @@ impl TranscriptCorpusCache {
         out
     }
 
-    /// Refresh one window from a pre-discovered file listing.
-    ///
-    /// When `build_sessions_if_unchanged` is `false` and nothing changed, `sessions` is returned
-    /// empty so idle callers avoid cloning `Arc<AnalyzedSession>` vectors.
-    /// The returned boolean is `true` when a cached listing contained a deleted or redirected file
-    /// and should be invalidated.
-    #[inline(never)]
-    pub(crate) fn refresh_from_discovered(
+    #[cfg(test)]
+    fn refresh_from_discovered(
         &mut self,
         discovered: &DiscoveredCorpus,
         window: DashboardTimeWindow,
@@ -830,14 +822,7 @@ fn build_parse_slot(
                     CachedOutcome::Empty
                 }
             };
-            let settled = cand.mtime_ns.is_some_and(|mtime_ns| {
-                i128::try_from(read_ns)
-                    .ok()
-                    .and_then(|now| now.checked_sub(mtime_ns))
-                    .is_some_and(|age| {
-                        age >= i128::try_from(RACY_WINDOW.as_nanos()).unwrap_or(i128::MAX)
-                    })
-            });
+            let settled = age_at_least_ns(read_ns, cand.mtime_ns, RACY_WINDOW);
             ParseSlot::Cached {
                 idx: cand.idx,
                 path: cand.path.clone(),
@@ -857,11 +842,31 @@ fn build_parse_slot(
     }
 }
 
-fn system_time_to_epoch_ns(t: SystemTime) -> i128 {
+pub(crate) fn system_time_to_epoch_ns(t: SystemTime) -> i128 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
         Err(err) => i128::try_from(err.duration().as_nanos()).map_or(i128::MIN, |n| -n),
     }
+}
+
+/// Returns `true` only when `mtime_ns` is present and at least `min_age` earlier than `now_ns`.
+pub(super) fn age_at_least_ns(now_ns: u128, mtime_ns: Option<i128>, min_age: Duration) -> bool {
+    mtime_ns.is_some_and(|mtime| {
+        i128::try_from(now_ns)
+            .ok()
+            .and_then(|now| now.checked_sub(mtime))
+            .is_some_and(|age| age >= i128::try_from(min_age.as_nanos()).unwrap_or(i128::MAX))
+    })
+}
+
+/// Returns `true` when `mtime_ns` is missing, in the future, or within `max_age` of `now_ns`.
+pub(super) fn age_within_ns(now_ns: u128, mtime_ns: Option<i128>, max_age: Duration) -> bool {
+    mtime_ns.is_none_or(|mtime| {
+        i128::try_from(now_ns)
+            .ok()
+            .and_then(|now| now.checked_sub(mtime))
+            .is_none_or(|age| age <= i128::try_from(max_age.as_nanos()).unwrap_or(i128::MAX))
+    })
 }
 
 pub(crate) fn system_now_ns() -> u128 {

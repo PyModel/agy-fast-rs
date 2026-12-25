@@ -396,9 +396,52 @@ fn may_reach_window_handles_spaced_escaped_and_nested_timestamps_without_false_s
         AnalyzedFileOutcome::Empty
     ));
 
-    // 4) Earlier-than-64KiB relative `"created_at": "1d"` + old tail matches direct full parse
-    //    (Empty under bounded since_ms, undated Session under unbounded window).
+    // 5) Nested JSON object `content: {"created_at": "2026-..."}` on an old step stays Empty.
+    let nested_obj_old = write_old(
+        "nested-obj-old.jsonl",
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2020-01-01T00:00:00Z\",\"content\":{\"created_at\":\"2026-12-20T12:00:00Z\"},\"input_tokens\":10,\"cache_read_tokens\":0,\"output_tokens\":1}\n",
+    )?;
+    assert!(matches!(
+        load_single_analyzed_file(&nested_obj_old, Some(since_ms), None),
+        AnalyzedFileOutcome::Empty
+    ));
+
+    // 6) Large (>64 KiB) file with recent top-level steps and nested old object in content must NOT skip.
     let pad = "x".repeat(70 * 1024);
+    let nested_obj_recent_body = format!(
+        "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2026-12-20T12:00:00Z\",\"input_tokens\":40,\"cache_read_tokens\":0,\"output_tokens\":4}}\n\
+         {{\"step_index\":1,\"type\":\"GENERIC\",\"created_at\":\"2026-12-20T12:01:00Z\",\"content\":{{\"created_at\":\"2020-01-01T00:00:00Z\",\"pad\":\"{pad}\"}}}}\n\
+         {{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2026-12-20T12:05:00Z\",\"input_tokens\":60,\"cache_read_tokens\":0,\"output_tokens\":6}}\n"
+    );
+    let nested_obj_recent = write_old("nested-obj-recent.jsonl", &nested_obj_recent_body)?;
+    match load_single_analyzed_file(&nested_obj_recent, Some(since_ms), None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 2);
+            assert_eq!(sess.turns[0].input_tokens, 40);
+            assert_eq!(sess.turns[1].input_tokens, 60);
+        }
+        other => {
+            return Err(format!("expected nested-obj-recent session, got {other:?}").into());
+        }
+    }
+
+    // 7) Large (>64 KiB) file with a malformed final tail line defers conservatively to full parser.
+    let malformed_tail_body = format!(
+        "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\":\"2026-12-20T12:00:00Z\",\"input_tokens\":42,\"cache_read_tokens\":0,\"output_tokens\":4}}\n\
+         {{\"step_index\":1,\"type\":\"GENERIC\",\"created_at\":\"2020-01-01T00:00:00Z\",\"content\":\"{pad}\"}}\n\
+         {{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2020-01-01T00:01:00Z\"\n"
+    );
+    let malformed_tail = write_old("malformed-tail.jsonl", &malformed_tail_body)?;
+    match load_single_analyzed_file(&malformed_tail, Some(since_ms), None) {
+        AnalyzedFileOutcome::Session(sess) => {
+            assert_eq!(sess.turns.len(), 1);
+            assert_eq!(sess.turns[0].input_tokens, 42);
+        }
+        other => return Err(format!("expected malformed-tail session, got {other:?}").into()),
+    }
+
+    // 8) Earlier-than-64KiB relative `"created_at": "1d"` + old tail matches direct full parse
+    //    (Empty under bounded since_ms, undated Session under unbounded window).
     let rel_body = format!(
         "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\"created_at\": \"1d\",\"input_tokens\":90,\"cache_read_tokens\":0,\"output_tokens\":5}}\n\
          {{\"step_index\":1,\"type\":\"GENERIC\",\"created_at\":\"2020-01-01T00:00:00Z\",\"content\":\"{pad}\"}}\n\

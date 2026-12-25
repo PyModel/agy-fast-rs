@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::phase2::benchmark::{
     ParseTimeFilterOptions, SessionKind, parse_positive_int, parse_time_filter,
@@ -194,12 +194,7 @@ fn resolve_relative_days_window(
     until_ms: Option<i64>,
     default_window: DashboardTimeWindow,
 ) -> DashboardTimeWindow {
-    let now = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|dur| i64::try_from(dur.as_millis()).ok())
-        .unwrap_or(0);
-    let resolved = DashboardTimeWindow::rolling_days_at(days, now, until_ms);
+    let resolved = DashboardTimeWindow::rolling_days_now(days, until_ms);
     if until_ms.is_none()
         && default_window.days == Some(days)
         && default_window.until_ms.is_none()

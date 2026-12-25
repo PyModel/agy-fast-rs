@@ -4,29 +4,28 @@
 use std::fs;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use crate::phase2::dashboard::corpus_cache::system_now_ns;
+use crate::phase2::dashboard::corpus_cache::{system_now_ns, system_time_to_epoch_ns};
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
 
 use super::cache::{snap_from_refresh, window_snapshot_unchanged};
 use super::{
     REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS,
-    WindowCacheKey,
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TelemetryFingerprint {
     file_count: usize,
     total_bytes: u64,
-    max_mtime_ns: u128,
+    max_mtime_ns: Option<i128>,
 }
 
 pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> TelemetryFingerprint {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut max_mtime_ns = 0u128;
+    let mut max_mtime_ns: Option<i128> = None;
     for src in sources {
         let dir = &src.paths.telemetry_dir;
         let Ok(entries) = fs::read_dir(dir) else {
@@ -45,11 +44,7 @@ pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Tele
             }
             file_count += 1;
             total_bytes = total_bytes.saturating_add(meta.len());
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let mtime = meta.modified().ok().map(system_time_to_epoch_ns);
             max_mtime_ns = max_mtime_ns.max(mtime);
         }
     }
@@ -128,7 +123,7 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
         corpus.refresh_windows_batch(&state.transcript_roots, &query_windows, &system_now_ns)
     };
 
-    let init_key = WindowCacheKey::from_window(state.initial_window);
+    let init_key = state.init_key;
     let mut updates = Vec::new();
     for ((key, prev_snap), maybe_result) in active.into_iter().zip(batch) {
         let Some((result, win_gen)) = maybe_result else {
@@ -171,8 +166,7 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
         {
             *g = prog;
         }
-        state.transcript_version.fetch_add(1, Ordering::AcqRel);
-        state.bump_notify();
+        state.publish_transcript_version();
     }
 }
 

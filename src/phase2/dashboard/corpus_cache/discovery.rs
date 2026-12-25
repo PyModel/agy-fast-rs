@@ -10,14 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::phase2::benchmark::{
     SkippedTranscriptFile, collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
 };
 use crate::utils::fs_utils::resolve_path;
 
-use super::{RACY_WINDOW, duration_ms};
+use super::{RACY_WINDOW, age_at_least_ns, age_within_ns, duration_ms, system_time_to_epoch_ns};
 
 /// Periodic safety resync for cached `brain/` root listings.
 const BRAIN_FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
@@ -26,7 +26,7 @@ const PENDING_SESSION_WINDOW: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 struct CachedBrainRoot {
-    dir_mtime_ns: u128,
+    dir_mtime_ns: Option<i128>,
     settled: bool,
     root_canon: Option<PathBuf>,
     files: Vec<(String, PathBuf)>,
@@ -131,15 +131,11 @@ impl CorpusDiscoveryCache {
             return (found, skipped, false);
         }
 
-        let dir_mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
+        let dir_mtime_ns = meta.modified().ok().map(system_time_to_epoch_ns);
 
         if let Some(cached) = self.brain_roots.get_mut(&resolved_root)
             && cached.settled
-            && dir_mtime_ns > 0
+            && dir_mtime_ns.is_some()
             && cached.dir_mtime_ns == dir_mtime_ns
             && cached.last_full_walk.elapsed() < BRAIN_FULL_WALK_INTERVAL
         {
@@ -231,10 +227,7 @@ impl CorpusDiscoveryCache {
         let root_files = collect_transcript_files_with_real_paths(&[root_str], &mut root_skipped);
         let pending_session_dirs =
             collect_pending_session_dirs(&resolved_root, &root_files, now_ns);
-        let settled = dir_mtime_ns > 0
-            && now_ns
-                .checked_sub(dir_mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
+        let settled = age_at_least_ns(now_ns, dir_mtime_ns, RACY_WINDOW);
         self.brain_roots.insert(
             resolved_root.clone(),
             CachedBrainRoot {
@@ -259,14 +252,8 @@ fn is_recent_dir(dir: &Path, now_ns: u128) -> bool {
     if !meta.is_dir() {
         return false;
     }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    now_ns
-        .checked_sub(mtime_ns)
-        .is_none_or(|age| age <= PENDING_SESSION_WINDOW.as_nanos())
+    let mtime_ns = meta.modified().ok().map(system_time_to_epoch_ns);
+    age_within_ns(now_ns, mtime_ns, PENDING_SESSION_WINDOW)
 }
 
 fn collect_pending_session_dirs(

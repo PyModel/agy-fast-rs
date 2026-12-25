@@ -121,6 +121,7 @@ struct SharedDashboardState {
     #[cfg(test)]
     json_cache_hits: AtomicU64,
     initial_window: DashboardTimeWindow,
+    init_key: WindowCacheKey,
     transcript_ready: AtomicBool,
     transcript_version: AtomicU64,
     scan_progress: RwLock<ScanProgress>,
@@ -137,6 +138,11 @@ impl SharedDashboardState {
             *seq = seq.saturating_add(1);
             self.notify_cv.notify_all();
         }
+    }
+
+    pub(super) fn publish_transcript_version(&self) {
+        self.transcript_version.fetch_add(1, Ordering::AcqRel);
+        self.bump_notify();
     }
 
     fn current_notify_seq(&self) -> u64 {
@@ -222,12 +228,12 @@ impl SharedDashboardState {
         let view_changed = prev_snap.as_deref().is_some_and(|prev| {
             !window_snapshot_unchanged(prev, &result.sessions, &result.skipped_files)
         });
-        let init_key = WindowCacheKey::from_window(self.initial_window);
         let pinned = snap_from_refresh(window, result, corpus_gen, self.next_access_seq());
-        let evicted = self.windows.write().is_ok_and(|mut store| {
-            store.upsert(key, Arc::clone(&pinned), init_key, MAX_CACHED_WINDOWS)
-        });
-        let is_init_key = key == init_key;
+        let evicted = self
+            .windows
+            .write()
+            .is_ok_and(|mut store| store.upsert(key, Arc::clone(&pinned)));
+        let is_init_key = key == self.init_key;
         let was_ready = if is_init_key {
             self.transcript_ready.swap(true, Ordering::AcqRel)
         } else {
@@ -239,8 +245,7 @@ impl SharedDashboardState {
         let should_bump_version = evicted || (is_init_key && !was_ready) || view_changed;
         drop(corpus);
         if should_bump_version {
-            self.transcript_version.fetch_add(1, Ordering::AcqRel);
-            self.bump_notify();
+            self.publish_transcript_version();
         }
         Some(pinned)
     }
@@ -263,9 +268,8 @@ impl SharedDashboardState {
         let key = WindowCacheKey::from_window(filter.window);
         let mut cached_win =
             pinned.or_else(|| self.windows.read().ok().and_then(|store| store.get(key)));
-        let init_key = WindowCacheKey::from_window(self.initial_window);
         let needs_refresh = match cached_win.as_deref() {
-            None => wait_for_transcripts || key != init_key,
+            None => wait_for_transcripts || key != self.init_key,
             Some(cw) => cw.window != filter.window,
         };
         if needs_refresh {
@@ -330,7 +334,7 @@ impl SharedDashboardState {
         &self,
         filter: &DashboardQueryFilter,
         wait_for_transcripts: bool,
-    ) -> Result<String, String> {
+    ) -> Result<Arc<str>, String> {
         let is_unfiltered = filter.tool.is_none()
             && filter.telemetry_surface.is_none()
             && filter.host_surface.is_none()
@@ -338,8 +342,7 @@ impl SharedDashboardState {
             && filter.session_kind.is_none();
         let key = WindowCacheKey::from_window(filter.window);
         if is_unfiltered {
-            let init_key = WindowCacheKey::from_window(self.initial_window);
-            let needs_ensure = if wait_for_transcripts || key != init_key {
+            let needs_ensure = if wait_for_transcripts || key != self.init_key {
                 true
             } else {
                 self.windows
@@ -378,24 +381,18 @@ impl SharedDashboardState {
             let pinned = fresh_win.or(ensured);
             let has_window = pinned.is_some();
             let snap = self.build_snapshot_with_window(filter, false, pinned);
-            let json = serialize_snapshot_compact(&snap)?;
+            let json: Arc<str> = Arc::from(serialize_snapshot_compact(&snap)?);
             if !used_evicted_fallback
                 && (versions.transcript_ready || has_window)
                 && self.snapshot_versions() == versions
                 && let Ok(mut guard) = self.cached_unfiltered_json.write()
             {
-                guard.insert(
-                    cache_key,
-                    json.clone(),
-                    init_key,
-                    MAX_CACHED_WINDOWS,
-                    self.next_access_seq(),
-                );
+                guard.insert(cache_key, Arc::clone(&json), self.next_access_seq());
             }
             return Ok(json);
         }
         let snap = self.build_snapshot(filter, wait_for_transcripts);
-        serialize_snapshot_compact(&snap)
+        serialize_snapshot_compact(&snap).map(Arc::from)
     }
 }
 
@@ -438,6 +435,7 @@ impl DashboardServer {
             .first()
             .map_or_else(String::new, |s| s.paths.telemetry_dir.display().to_string());
 
+        let init_key = WindowCacheKey::from_window(config.initial_window);
         let state = Arc::new(SharedDashboardState {
             port: addr.port(),
             sources_cfg: config.sources,
@@ -449,13 +447,15 @@ impl DashboardServer {
             telemetry_version: AtomicU64::new(1),
             corpus: Mutex::new(TranscriptCorpusCache::new()),
             window_access_seq: AtomicU64::new(0),
-            windows: RwLock::new(WindowViewStore::with_capacity(MAX_CACHED_WINDOWS)),
-            cached_unfiltered_json: RwLock::new(SnapshotJsonCache::with_capacity(
+            windows: RwLock::new(WindowViewStore::new(init_key, MAX_CACHED_WINDOWS)),
+            cached_unfiltered_json: RwLock::new(SnapshotJsonCache::new(
+                init_key,
                 MAX_CACHED_WINDOWS,
             )),
             #[cfg(test)]
             json_cache_hits: AtomicU64::new(0),
             initial_window: config.initial_window,
+            init_key,
             transcript_ready: AtomicBool::new(false),
             transcript_version: AtomicU64::new(0),
             scan_progress: RwLock::new(ScanProgress {
@@ -493,8 +493,9 @@ impl DashboardServer {
                     }
                     cb_state.bump_notify();
                 };
+                let mut should_publish = false;
                 if let Ok(mut corpus) = scan_state.corpus.lock() {
-                    let key = WindowCacheKey::from_window(win);
+                    let key = scan_state.init_key;
                     let already_loaded = scan_state
                         .windows
                         .read()
@@ -508,21 +509,20 @@ impl DashboardServer {
                         let progress = result.progress.clone();
                         let seq = scan_state.next_access_seq();
                         if let Ok(mut store) = scan_state.windows.write() {
-                            store.upsert(
-                                key,
-                                snap_from_refresh(win, result, corpus_gen, seq),
-                                key,
-                                MAX_CACHED_WINDOWS,
-                            );
+                            store.upsert(key, snap_from_refresh(win, result, corpus_gen, seq));
                         }
                         if let Ok(mut g) = scan_state.scan_progress.write() {
                             *g = progress;
                         }
                     }
+                    let was_ready = scan_state.transcript_ready.swap(true, Ordering::AcqRel);
+                    should_publish = !already_loaded || !was_ready;
+                } else if !scan_state.transcript_ready.swap(true, Ordering::AcqRel) {
+                    should_publish = true;
                 }
-                scan_state.transcript_ready.store(true, Ordering::Release);
-                scan_state.transcript_version.fetch_add(1, Ordering::AcqRel);
-                scan_state.bump_notify();
+                if should_publish {
+                    scan_state.publish_transcript_version();
+                }
             })
             .map_err(|err| format!("Failed to start transcript scan thread: {err}"))?;
 

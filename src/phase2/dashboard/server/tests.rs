@@ -38,17 +38,21 @@ fn s5_multi_window_json_cache_hits_without_evicting_other_windows()
     let filter_7d = mk_filter(1_700_000_000_000, 7);
     let filter_1d = mk_filter(1_700_500_000_000, 1);
 
-    let _ = server.state.build_snapshot_json(&filter_7d, true)?;
+    let j7_a = server.state.build_snapshot_json(&filter_7d, true)?;
     let hits_after_first = server.state.json_cache_hits.load(Ordering::Relaxed);
     let trv_before = server.state.transcript_version.load(Ordering::Acquire);
-    let _ = server.state.build_snapshot_json(&filter_1d, true)?;
+    let j1_a = server.state.build_snapshot_json(&filter_1d, true)?;
     assert_eq!(
         server.state.transcript_version.load(Ordering::Acquire),
         trv_before,
         "cold-loading a second window must not invalidate already-cached windows"
     );
-    let _ = server.state.build_snapshot_json(&filter_7d, true)?;
-    let _ = server.state.build_snapshot_json(&filter_1d, true)?;
+    let j7_b = server.state.build_snapshot_json(&filter_7d, true)?;
+    let j1_b = server.state.build_snapshot_json(&filter_1d, true)?;
+    assert!(
+        Arc::ptr_eq(&j7_a, &j7_b) && Arc::ptr_eq(&j1_a, &j1_b),
+        "cached JSON hits must return zero-copy Arc<str> clones"
+    );
     assert_eq!(
         server.state.json_cache_hits.load(Ordering::Relaxed),
         hits_after_first + 2,
@@ -258,10 +262,10 @@ fn window_view_store_replace_if_current_rejects_stale_watcher_overwrite() {
     let snap_b_watcher = mk_snap(2.0, "b.jsonl");
     let snap_c_concurrent = mk_snap(3.0, "c.jsonl");
 
-    let mut store = WindowViewStore::with_capacity(4);
-    let _ = store.upsert(key, Arc::clone(&snap_a), key, 4);
+    let mut store = WindowViewStore::new(key, 4);
+    let _ = store.upsert(key, Arc::clone(&snap_a));
     // Simulate concurrent eviction/reload replacing snap_a with newer snap_c under same window.
-    let _ = store.upsert(key, Arc::clone(&snap_c_concurrent), key, 4);
+    let _ = store.upsert(key, Arc::clone(&snap_c_concurrent));
 
     assert!(
         !store.replace_if_current(key, &snap_a, snap_b_watcher),
@@ -274,4 +278,42 @@ fn window_view_store_replace_if_current_rejects_stale_watcher_overwrite() {
             .is_some_and(|s| Arc::ptr_eq(s, &snap_c_concurrent)),
         "newer concurrent snapshot must remain intact"
     );
+}
+
+#[test]
+fn startup_sync_request_does_not_double_bump_transcript_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let brain = tempfile::tempdir()?;
+    let init_window = DashboardTimeWindow {
+        since_ms: Some(1_700_000_000_000),
+        until_ms: None,
+        days: Some(7),
+    };
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: init_window,
+        sources: DashboardDataSources {
+            telemetry_sources: Some(Vec::new()),
+            transcript_roots: Some(vec![brain.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 1_000,
+    })?;
+
+    let init_filter = DashboardQueryFilter {
+        window: init_window,
+        ..DashboardQueryFilter::default()
+    };
+    let _ = server.state.build_snapshot_json(&init_filter, true)?;
+    if let Some(h) = server.scan_handle.take() {
+        let _ = h.join();
+    }
+    assert!(server.state.transcript_ready.load(Ordering::Acquire));
+    assert_eq!(
+        server.state.transcript_version.load(Ordering::Acquire),
+        1,
+        "racing sync initial load against startup scan must publish transcript_version exactly once"
+    );
+    server.shutdown();
+    Ok(())
 }

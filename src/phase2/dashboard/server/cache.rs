@@ -90,18 +90,23 @@ pub(super) fn window_snapshot_unchanged(
 
 /// Bounded LRU store of active materialized dashboard window views (`Arc<CachedWindowSnapshot>`).
 ///
-/// All views share `Arc<AnalyzedSession>` instances backed by the server's single
+/// Owns its capacity limit and pinned `initial_key` so callers cannot pass inconsistent eviction
+/// bounds. All views share `Arc<AnalyzedSession>` instances backed by the server's single
 /// [`super::super::ledger::TranscriptCorpusCache`], so evicting a view drops only its pointer list
 /// while preserving parsed file entries in the shared corpus cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct WindowViewStore {
+    initial_key: WindowCacheKey,
+    max_windows: usize,
     views: Vec<(WindowCacheKey, Arc<CachedWindowSnapshot>)>,
 }
 
 impl WindowViewStore {
-    pub(super) fn with_capacity(cap: usize) -> Self {
+    pub(super) fn new(initial_key: WindowCacheKey, max_windows: usize) -> Self {
         Self {
-            views: Vec::with_capacity(cap),
+            initial_key,
+            max_windows,
+            views: Vec::with_capacity(max_windows),
         }
     }
 
@@ -126,25 +131,21 @@ impl WindowViewStore {
 
     /// Insert or replace `key`, evicting the least-recently-used non-initial view when full.
     /// Returns `true` if another window view was evicted.
-    pub(super) fn upsert(
-        &mut self,
-        key: WindowCacheKey,
-        snap: Arc<CachedWindowSnapshot>,
-        initial_key: WindowCacheKey,
-        max_windows: usize,
-    ) -> bool {
+    pub(super) fn upsert(&mut self, key: WindowCacheKey, snap: Arc<CachedWindowSnapshot>) -> bool {
         if let Some((_, existing)) = self.views.iter_mut().find(|(k, _)| *k == key) {
             *existing = snap;
             return false;
         }
         let mut evicted = false;
-        while self.views.len() >= max_windows {
+        while self.views.len() >= self.max_windows {
             let Some(idx) = self
                 .views
                 .iter()
                 .enumerate()
                 .filter(|(_, (k, _))| *k != key)
-                .min_by_key(|(_, (k, s))| (*k == initial_key, s.last_used.load(Ordering::Relaxed)))
+                .min_by_key(|(_, (k, s))| {
+                    (*k == self.initial_key, s.last_used.load(Ordering::Relaxed))
+                })
                 .map(|(i, _)| i)
             else {
                 break;
@@ -203,43 +204,39 @@ pub(super) struct SnapshotCacheKey {
 
 struct CachedSerializedJson {
     key: SnapshotCacheKey,
-    json: String,
+    json: Arc<str>,
     last_used: AtomicU64,
 }
 
-/// Bounded LRU cache of serialized unfiltered `/api/snapshot` JSON payloads.
-#[derive(Default)]
+/// Bounded LRU cache of zero-copy (`Arc<str>`) serialized unfiltered `/api/snapshot` JSON payloads.
 pub(super) struct SnapshotJsonCache {
+    initial_key: WindowCacheKey,
+    max_windows: usize,
     entries: Vec<CachedSerializedJson>,
 }
 
 impl SnapshotJsonCache {
-    pub(super) fn with_capacity(cap: usize) -> Self {
+    pub(super) fn new(initial_key: WindowCacheKey, max_windows: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(cap),
+            initial_key,
+            max_windows,
+            entries: Vec::with_capacity(max_windows),
         }
     }
 
-    pub(super) fn get(&self, key: SnapshotCacheKey, access_seq: u64) -> Option<String> {
+    pub(super) fn get(&self, key: SnapshotCacheKey, access_seq: u64) -> Option<Arc<str>> {
         let hit = self.entries.iter().find(|entry| entry.key == key)?;
         hit.last_used.store(access_seq, Ordering::Relaxed);
-        Some(hit.json.clone())
+        Some(Arc::clone(&hit.json))
     }
 
-    pub(super) fn insert(
-        &mut self,
-        key: SnapshotCacheKey,
-        json: String,
-        initial_key: WindowCacheKey,
-        max_windows: usize,
-        access_seq: u64,
-    ) {
+    pub(super) fn insert(&mut self, key: SnapshotCacheKey, json: Arc<str>, access_seq: u64) {
         self.entries
             .retain(|e| e.key.window_key != key.window_key && e.key.versions == key.versions);
-        while self.entries.len() >= max_windows {
+        while self.entries.len() >= self.max_windows {
             let Some((idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| {
                 (
-                    e.key.window_key == initial_key,
+                    e.key.window_key == self.initial_key,
                     e.last_used.load(Ordering::Relaxed),
                 )
             }) else {

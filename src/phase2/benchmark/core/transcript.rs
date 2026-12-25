@@ -23,10 +23,6 @@ use super::types::{
 
 const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
-const CREATED_AT_KEY: &[u8] = b"\"created_at\"";
-/// Longest possible byte distance from a `\u` escape inside `"created_at"` (10 chars * 6 bytes)
-/// to its closing quote.
-const MAX_ESCAPED_KEY_TAIL_BYTES: usize = 64;
 
 enum ParsedJsonlLine {
     Empty,
@@ -350,68 +346,15 @@ fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
     }
 }
 
-fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
-    while let Some(&b) = bytes.get(idx) {
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    idx
-}
-
-fn has_odd_preceding_backslashes(bytes: &[u8], idx: usize) -> bool {
-    let mut count = 0usize;
-    let mut pos = idx;
-    while pos > 0 && bytes.get(pos - 1) == Some(&b'\\') {
-        count += 1;
-        pos -= 1;
-    }
-    count & 1 == 1
-}
-
-/// Returns `true` if `tail` contains a `\uXXXX` escape inside what looks like a JSON object key
-/// (`"... \uXXXX ...":`), so `may_reach_window` defers conservatively on escaped `"created_at"`
-/// keys (e.g. `"created\u005fat"`) without tripping on `\u` escapes inside string values.
-fn tail_has_escaped_json_key(tail: &[u8]) -> bool {
-    for at in memmem::find_iter(tail, b"\\u") {
-        if has_odd_preceding_backslashes(tail, at) {
-            continue;
-        }
-        let mut i = at + 2;
-        let limit = tail.len().min(i + MAX_ESCAPED_KEY_TAIL_BYTES);
-        while i < limit {
-            match tail.get(i) {
-                Some(&b'\\') => {
-                    i += 2;
-                    if i > tail.len() {
-                        return true;
-                    }
-                }
-                Some(&b'"') => {
-                    let after_quote = skip_json_ws(tail, i + 1);
-                    if tail.get(after_quote).is_none_or(|&b| b == b':') {
-                        return true;
-                    }
-                    break;
-                }
-                Some(&b'\n' | &b'\r') => break,
-                Some(_) => i += 1,
-                None => return true,
-            }
-        }
-    }
-    false
-}
-
 /// Whether a transcript can hold steps at or after `since_ms`.
 ///
 /// Transcripts are append-only with absolute ISO-8601 step timestamps, so one is skipped only
 /// when both independent clocks agree: the file was last written before `since_ms`, and every
-/// recognized `"created_at"` timestamp in its tail also precedes `since_ms`. Any unreadable file,
-/// tail with no parsed timestamp, JSON-escaped `"created_at"` key/value, or truncated value
-/// defers to the full JSONL parser.
+/// complete JSONL step in its tail also precedes `since_ms`. Reuses [`StepHeader`] via
+/// `serde_json` so whitespace, Unicode escapes in keys/values, and nested `content` objects
+/// follow full RFC 8259 semantics without heap-allocating skipped fields. Any unreadable file,
+/// malformed tail line, oversized final line, or tail with no dated step defers to the full
+/// streaming parser.
 fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
     let written_before = || -> io::Result<bool> {
         let mut file = File::open(file_path)?;
@@ -424,67 +367,31 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
         file.seek(SeekFrom::Start(tail_start))?;
         let mut tail = Vec::new();
         file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut tail)?;
+        let complete_tail = if tail_start > 0 {
+            let Some(first_nl) = memchr::memchr(b'\n', &tail) else {
+                return Ok(false);
+            };
+            tail.get(first_nl + 1..).unwrap_or_default()
+        } else {
+            tail.as_slice()
+        };
         let mut newest = None;
-        for at in memmem::find_iter(&tail, CREATED_AT_KEY) {
-            if tail_start > 0 && at == 0 {
-                // Match begins right at the arbitrary tail boundary; preceding escape state is
-                // unknown, so defer conservatively to the full parser.
-                return Ok(false);
-            }
-            if has_odd_preceding_backslashes(&tail, at) {
+        for raw_line in complete_tail.split(|&b| b == b'\n') {
+            let line = raw_line.trim_ascii();
+            if line.is_empty() {
                 continue;
             }
-            let after_key = skip_json_ws(&tail, at + CREATED_AT_KEY.len());
-            let Some(&colon) = tail.get(after_key) else {
+            let Ok(header) = serde_json::from_slice::<StepHeader<'_>>(line) else {
                 return Ok(false);
             };
-            if colon != b':' {
-                continue;
-            }
-            let val_start = skip_json_ws(&tail, after_key + 1);
-            let Some(&first) = tail.get(val_start) else {
-                return Ok(false);
-            };
-            if first == b'n' {
-                if tail
-                    .get(val_start..)
-                    .is_some_and(|s| s.starts_with(b"null"))
-                {
-                    continue;
-                }
-                return Ok(false);
-            }
-            if first != b'"' {
-                return Ok(false);
-            }
-            let Some(raw_val) = tail.get(val_start + 1..) else {
-                return Ok(false);
-            };
-            let mut end = None;
-            for (i, &b) in raw_val.iter().enumerate() {
-                if b == b'\\' {
-                    // Escaped JSON string value (e.g. `\u005a`): defer to full parser.
-                    return Ok(false);
-                }
-                if b == b'"' {
-                    end = Some(i);
-                    break;
-                }
-            }
-            let Some(end_idx) = end else {
-                return Ok(false);
-            };
-            let Ok(stamp) = std::str::from_utf8(raw_val.get(..end_idx).unwrap_or_default()) else {
-                return Ok(false);
-            };
-            if let Some(ms) = parse_time_ms(Some(stamp)) {
+            if let Some(ms) = parse_time_ms(header.created_at.as_deref()) {
                 if ms >= since_ms {
                     return Ok(false);
                 }
                 newest = newest.max(Some(ms));
             }
         }
-        Ok(newest.is_some_and(|ms| ms < since_ms) && !tail_has_escaped_json_key(&tail))
+        Ok(newest.is_some_and(|ms| ms < since_ms))
     };
     !written_before().unwrap_or(false)
 }
