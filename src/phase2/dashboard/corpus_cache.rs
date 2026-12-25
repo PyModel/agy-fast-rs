@@ -626,7 +626,7 @@ impl TranscriptCorpusCache {
                     rejected_escaped |= self.entries.remove(&path).is_some();
                     continue;
                 }
-                if let Some(tc) = tick_cache.as_deref_mut()
+                if let Some(tc) = tick_cache.as_deref()
                     && let Some(shared_hit) = tc.lookup(
                         &TickFileKey {
                             path: path.clone(),
@@ -799,10 +799,7 @@ impl TranscriptCorpusCache {
                                 },
                                 res.read_ns,
                                 res.settled,
-                                window.since_ms,
-                                window.until_ms,
                                 Arc::clone(st),
-                                &res.outcome,
                             );
                         }
                         if !tc.has_state_budget() {

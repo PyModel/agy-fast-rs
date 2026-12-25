@@ -97,7 +97,9 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
     };
 
     let ws_nested_posix = ws_nested.to_string_lossy().replace('\\', "/");
+    let ws_target_posix = ws_target.to_string_lossy().replace('\\', "/");
     let cdpath_root = home.join("cdpath_root").to_string_lossy().into_owned();
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
     // 1. `--file` without `--cwd` after `cd`: file may override `cwd`, so stay on session workspace.
     post_hook_with_env(
@@ -120,7 +122,28 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         &[],
     )?;
 
-    // 3. Bare relative `cd` under non-empty `CDPATH` stays on session workspace.
+    // 3. `--from-file` without `--cwd` after `cd` also falls back to session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b2b",
+            "cd target_repo && agy-fast-mcp --cli edit --from-file req.json".to_owned(),
+        ),
+        &[],
+    )?;
+
+    // 4. `--from-file` WITH explicit `--cwd`: `--cwd` takes precedence over file `"cwd"`.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b2c",
+            "cd target_repo && agy-fast-mcp --cli edit --cwd nested_pkg --from-file req.json"
+                .to_owned(),
+        ),
+        &[],
+    )?;
+
+    // 5. Bare relative `cd` under non-empty `CDPATH` stays on session workspace.
     post_hook_with_env(
         &home,
         &base_payload(
@@ -130,7 +153,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         &[("CDPATH", &cdpath_root)],
     )?;
 
-    // 4. Bare relative `cd` under `CDPATH` + relative `--cwd` stays on session workspace.
+    // 6. Bare relative `cd` under `CDPATH` + relative `--cwd` stays on session workspace.
     post_hook_with_env(
         &home,
         &base_payload(
@@ -140,7 +163,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         &[("CDPATH", &cdpath_root)],
     )?;
 
-    // 5. Bare relative `cd` under `CDPATH` + explicit absolute `--cwd` re-anchors cleanly.
+    // 7. Bare relative `cd` under `CDPATH` + explicit absolute `--cwd` re-anchors cleanly.
     post_hook_with_env(
         &home,
         &base_payload(
@@ -152,7 +175,31 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         &[("CDPATH", &cdpath_root)],
     )?;
 
-    // 6. Dot-prefixed `cd ./target_repo` bypasses POSIX `CDPATH` and resolves cleanly.
+    // 8. Bare relative `cd` under `CDPATH` + `~/nested_pkg` with absolute `HOME`/`USERPROFILE` re-anchors.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b5b",
+            format!(
+                "cd target_repo && env {home_var}=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~/nested_pkg\" --text foo"
+            ),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 9. Bare relative `cd` under `CDPATH` + `~/nested_pkg` with relative `HOME`/`USERPROFILE` stays on session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b5c",
+            format!(
+                "cd target_repo && env {home_var}=rel_home agy-fast-mcp --cli search --cwd \"~/nested_pkg\" --text foo"
+            ),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 10. Dot-prefixed `cd ./target_repo` bypasses POSIX `CDPATH` and resolves cleanly.
     post_hook_with_env(
         &home,
         &base_payload(
@@ -162,7 +209,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         &[("CDPATH", &cdpath_root)],
     )?;
 
-    // 7. `cd` to a directory absent under `payload.cwd` (e.g. shell-startup `CDPATH` redirect)
+    // 11. `cd` to a directory absent under `payload.cwd` (e.g. shell-startup `CDPATH` redirect)
     // falls back to session workspace.
     post_hook_with_env(
         &home,
@@ -185,18 +232,22 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    assert_eq!(events.len(), 7, "expected 7 events: {raw}");
+    assert_eq!(events.len(), 11, "expected 11 events: {raw}");
 
     let ws_session_hash = hash_workspace(&ws_session);
     let ws_target_hash = hash_workspace(&ws_target);
     let ws_nested_hash = hash_workspace(&ws_nested);
 
-    let expected: [&str; 7] = [
+    let expected: [&str; 11] = [
+        &ws_session_hash,
+        &ws_nested_hash,
         &ws_session_hash,
         &ws_nested_hash,
         &ws_session_hash,
         &ws_session_hash,
         &ws_nested_hash,
+        &ws_nested_hash,
+        &ws_session_hash,
         &ws_target_hash,
         &ws_session_hash,
     ];
@@ -207,6 +258,19 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
 
     #[cfg(unix)]
     {
+        // On Unix `\` is a literal filename character, so `cd ".\sub"` consults `CDPATH` and must
+        // fall back to `ws_session` even when `<ws_session>/.\sub` exists locally.
+        let literal_backslash_dir = ws_session.join(r".\sub");
+        fs::create_dir_all(&literal_backslash_dir)?;
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b7b",
+                r#"cd ".\sub" && agy-fast-mcp --cli search --text foo"#.to_owned(),
+            ),
+            &[("CDPATH", &cdpath_root)],
+        )?;
+
         // Symlink-valued `PWD` boundary: if `payload.cwd` is a symlink `/ws/holder/deep/to_target`
         // pointing to `/ws/target_repo`, `cd ..` diverges between logical `PWD` (`holder/deep`)
         // and physical `PWD` (`ws_session`), so attribution falls back safely to `ws_target`
@@ -229,7 +293,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
             })
         };
 
-        // 8. Ambiguous `cd ..` + relative `--cwd ../target_repo` falls back to physical base (`ws_target`).
+        // 13. Ambiguous `cd ..` + relative `--cwd ../target_repo` falls back to physical base (`ws_target`).
         post_hook_with_env(
             &home,
             &symlink_payload(
@@ -239,7 +303,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
             &[],
         )?;
 
-        // 9. Non-diverging `cd nested_pkg` from symlink base agrees under both logical and physical PWD.
+        // 14. Non-diverging `cd nested_pkg` from symlink base agrees under both logical and physical PWD.
         post_hook_with_env(
             &home,
             &symlink_payload(
@@ -249,7 +313,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
             &[],
         )?;
 
-        // 10. Ambiguous `cd ..` re-anchored by explicit absolute `--cwd` resolves to `ws_nested`.
+        // 15. Ambiguous `cd ..` re-anchored by explicit absolute `--cwd` resolves to `ws_nested`.
         post_hook_with_env(
             &home,
             &symlink_payload(
@@ -267,14 +331,19 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
-        assert_eq!(all_events.len(), 10, "expected 10 total events: {updated}");
-        let expected_unix: [&str; 3] = [&ws_target_hash, &ws_nested_hash, &ws_nested_hash];
-        for (offset, (ev, exp_ws)) in all_events.iter().skip(7).zip(expected_unix).enumerate() {
+        assert_eq!(all_events.len(), 15, "expected 15 total events: {updated}");
+        let expected_unix: [&str; 4] = [
+            &ws_session_hash,
+            &ws_target_hash,
+            &ws_nested_hash,
+            &ws_nested_hash,
+        ];
+        for (offset, (ev, exp_ws)) in all_events.iter().skip(11).zip(expected_unix).enumerate() {
             assert_eq!(
                 ev.ws,
                 exp_ws,
-                "symlink case {} hashed wrong workspace",
-                offset + 8
+                "unix case {} hashed wrong workspace",
+                offset + 12
             );
         }
     }

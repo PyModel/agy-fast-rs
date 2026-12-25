@@ -213,11 +213,9 @@ struct TickFileEntry {
     /// tick never upgrade an unsettled (`< RACY_WINDOW`) read into a permanently settled entry.
     read_ns: u128,
     settled: bool,
+    /// Parsed transcript state shared across windows in this tick without cloning per-window
+    /// [`AnalyzedFileOutcome`] copies into tick-wide memory.
     state: Arc<IncrementalFileState>,
-    /// Cached full-session analysis when a window already covered every step of `state`.
-    full_outcome: Option<AnalyzedFileOutcome>,
-    /// Exact window-keyed analysis results `(since_ms, until_ms) -> outcome` for partial windows.
-    by_window: HashMap<(Option<i64>, Option<i64>), AnalyzedFileOutcome>,
 }
 
 impl TickParsedCache {
@@ -231,62 +229,33 @@ impl TickParsedCache {
     }
 
     pub(crate) fn lookup(
-        &mut self,
+        &self,
         key: &TickFileKey,
         file_str: &str,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
     ) -> Option<TickLookupHit> {
-        let entry = self.by_file.get_mut(key)?;
-        let read_ns = entry.read_ns;
-        let settled = entry.settled;
-        let covers_all = entry.state.window_covers_all_steps(since_ms, until_ms);
-        if covers_all && let Some(full) = &entry.full_outcome {
-            return Some(TickLookupHit {
-                outcome: full.clone(),
-                read_ns,
-                settled,
-            });
-        }
-        if let Some(exact) = entry.by_window.get(&(since_ms, until_ms)) {
-            return Some(TickLookupHit {
-                outcome: exact.clone(),
-                read_ns,
-                settled,
-            });
-        }
-        let computed = entry.state.analyze_for_window(file_str, since_ms, until_ms);
-        if covers_all {
-            entry.full_outcome = Some(computed.clone());
-        } else {
-            entry
-                .by_window
-                .insert((since_ms, until_ms), computed.clone());
-        }
+        let entry = self.by_file.get(key)?;
         Some(TickLookupHit {
-            outcome: computed,
-            read_ns,
-            settled,
+            outcome: entry.state.analyze_for_window(file_str, since_ms, until_ms),
+            read_ns: entry.read_ns,
+            settled: entry.settled,
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "per-tick cache entry records key, read metadata, window bounds, state, and outcome"
-    )]
     pub(crate) fn insert(
         &mut self,
         key: TickFileKey,
         read_ns: u128,
         settled: bool,
-        since_ms: Option<i64>,
-        until_ms: Option<i64>,
         state: Arc<IncrementalFileState>,
-        outcome: &AnalyzedFileOutcome,
     ) {
-        let covers_all = state.window_covers_all_steps(since_ms, until_ms);
-        let entry = match self.by_file.entry(key) {
-            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        match self.by_file.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let entry = o.get_mut();
+                entry.read_ns = entry.read_ns.min(read_ns);
+                entry.settled &= settled;
+            }
             std::collections::hash_map::Entry::Vacant(v) => {
                 let st_bytes = state.effective_estimated_bytes();
                 if self.retained_state_bytes.saturating_add(st_bytes) > MAX_TICK_STATE_BYTES {
@@ -297,22 +266,8 @@ impl TickParsedCache {
                     read_ns,
                     settled,
                     state,
-                    full_outcome: None,
-                    by_window: HashMap::new(),
-                })
+                });
             }
-        };
-        entry.read_ns = entry.read_ns.min(read_ns);
-        entry.settled &= settled;
-        if covers_all {
-            if entry.full_outcome.is_none() {
-                entry.full_outcome = Some(outcome.clone());
-            }
-        } else {
-            entry
-                .by_window
-                .entry((since_ms, until_ms))
-                .or_insert_with(|| outcome.clone());
         }
     }
 }

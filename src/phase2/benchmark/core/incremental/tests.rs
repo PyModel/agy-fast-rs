@@ -238,17 +238,10 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     let out = load_or_update_transcript_file(&file_str, None, default_load_opts());
     let state = out.state.ok_or("expected retained incremental state")?;
     let mut tick = TickParsedCache::default();
-    tick.insert(
-        key.clone(),
-        9_999,
-        out.settled,
-        None,
-        None,
-        state,
-        &out.outcome,
-    );
+    tick.insert(key.clone(), 9_999, out.settled, state);
 
-    // Second window (last 24h) filters the already-parsed state without re-reading disk.
+    // Second window (last 24h) filters the already-parsed state without re-reading disk or
+    // retaining cloned per-window outcomes in tick memory.
     let since_1d = parse_time_ms(Some("2026-12-24T10:00:00.000Z"));
     let hit_1d = tick.lookup(&key, &file_str, since_1d, None);
     assert!(hit_1d.is_some());
@@ -261,15 +254,11 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         );
     }
 
-    // Third window (30d) covers all steps -> reuses full_outcome directly without duplicating in by_window.
+    // Third window (30d) analyzes the same shared state cleanly without growing tick entries.
     let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
     let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
     assert!(hit_30d.is_some());
-    assert_eq!(
-        tick.by_file.get(&key).map(|e| e.by_window.len()),
-        Some(1),
-        "covers-all 30d lookup must reuse full_outcome without duplicating into by_window"
-    );
+    assert_eq!(tick.by_file.len(), 1);
     if let Some(hit) = hit_30d {
         assert_eq!(hit.read_ns, 9_999);
         assert!(hit.settled);
@@ -279,25 +268,17 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         );
     }
 
-    // Entries whose state exceeds remaining MAX_TICK_STATE_BYTES must not retain dead outcomes.
+    // Entries whose state exceeds remaining MAX_TICK_STATE_BYTES must be rejected cleanly.
     let mut full_tick = TickParsedCache {
         by_file: HashMap::new(),
         retained_state_bytes: MAX_TICK_STATE_BYTES,
     };
     let out2 = load_or_update_transcript_file(&file_str, None, default_load_opts());
     let state2 = out2.state.ok_or("expected retained incremental state")?;
-    full_tick.insert(
-        key.clone(),
-        9_999,
-        out2.settled,
-        None,
-        None,
-        state2,
-        &out2.outcome,
-    );
+    full_tick.insert(key.clone(), 9_999, out2.settled, state2);
     assert!(
         full_tick.lookup(&key, &file_str, None, None).is_none(),
-        "over-budget tick insert must not retain an un-reusable outcome copy"
+        "over-budget tick insert must not retain an entry"
     );
 
     // Even zero-step / malformed-only states charge struct overhead so they cannot bypass
@@ -316,15 +297,7 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         mtime_ns: 1_000,
         file_id: (0, 0),
     };
-    full_tick.insert(
-        empty_key.clone(),
-        9_999,
-        empty_out.settled,
-        None,
-        None,
-        empty_state,
-        &empty_out.outcome,
-    );
+    full_tick.insert(empty_key.clone(), 9_999, empty_out.settled, empty_state);
     assert!(
         full_tick
             .lookup(&empty_key, &empty_str, None, None)

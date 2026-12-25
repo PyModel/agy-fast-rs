@@ -262,11 +262,12 @@ pub(super) fn drain_until_newline_counted<R: BufRead>(reader: &mut R) -> io::Res
 
 /// Calls `on_line` for every line (`Some(line)` when readable UTF-8 within the size cap, or
 /// `None` for oversized/non-UTF-8 lines) and returns `(malformed_count, bytes_read)`.
-fn for_each_transcript_line(
-    file_path: &Path,
+fn for_each_transcript_line_from_file(
+    mut file: File,
     mut on_line: impl FnMut(Option<&str>) -> bool,
 ) -> io::Result<(u64, u64)> {
-    let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, file);
     let mut malformed = 0u64;
     let mut total_read = 0u64;
     let mut buf = Vec::new();
@@ -294,6 +295,13 @@ fn for_each_transcript_line(
             malformed += 1;
         }
     }
+}
+
+fn for_each_transcript_line(
+    file_path: &Path,
+    on_line: impl FnMut(Option<&str>) -> bool,
+) -> io::Result<(u64, u64)> {
+    for_each_transcript_line_from_file(File::open(file_path)?, on_line)
 }
 
 pub(super) fn load_transcript_jsonl_file_detailed(
@@ -367,20 +375,20 @@ impl SlimGenericStep {
     }
 }
 
-/// Loads the steps inside `window`.
+/// Loads the steps inside `window` from an already-opened [`File`].
 ///
 /// Most bytes are tool results, so a line outside the window is decoded in full only when
 /// it can affect the session identity, and `GENERIC` replies to non-`agy-fast` turns drop
 /// their body strings immediately.
-fn load_windowed_transcript(
-    file_path: &Path,
+fn load_windowed_transcript_from_file(
+    file: File,
     window: TimeWindow,
 ) -> io::Result<WindowedTranscript> {
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
     let mut tracker = PlannerSlimTracker::for_single_window();
-    let (malformed, bytes_read) = for_each_transcript_line(file_path, |maybe_line| {
+    let (malformed, bytes_read) = for_each_transcript_line_from_file(file, |maybe_line| {
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
             return false;
@@ -427,15 +435,13 @@ fn load_windowed_transcript(
     })
 }
 
-/// Whether a transcript can hold steps at or after `since_ms`.
+/// Whether an already-opened transcript can hold steps at or after `since_ms`.
 ///
 /// Transcripts are append-only, so one is skipped only when both independent clocks agree:
 /// the file was last written before the window, and so was every step in its tail. Anything
 /// unreadable or without a timestamp in the tail counts as a possible match.
-pub(super) fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
-    let written_before = || -> io::Result<bool> {
-        let mut file = File::open(file_path)?;
-        let meta = file.metadata()?;
+pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, since_ms: i64) -> bool {
+    let mut written_before = || -> io::Result<bool> {
         let modified = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
@@ -446,7 +452,9 @@ pub(super) fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
         let tail_start = meta.len().saturating_sub(TRANSCRIPT_TAIL_BYTES);
         file.seek(SeekFrom::Start(tail_start))?;
         let mut tail = Vec::new();
-        file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut tail)?;
+        file.by_ref()
+            .take(TRANSCRIPT_TAIL_BYTES)
+            .read_to_end(&mut tail)?;
         let mut newest = None;
         for at in memmem::find_iter(&tail, CREATED_AT_KEY) {
             let value = tail.get(at + CREATED_AT_KEY.len()..).unwrap_or_default();
@@ -457,6 +465,16 @@ pub(super) fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
         Ok(newest.is_some_and(|ms| ms < since_ms))
     };
     !written_before().unwrap_or(false)
+}
+
+fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
+    let Ok(mut file) = File::open(file_path) else {
+        return true;
+    };
+    let Ok(meta) = file.metadata() else {
+        return true;
+    };
+    may_reach_window_handle(&mut file, &meta, since_ms)
 }
 
 /// Load a transcript JSONL file into a [`LoadedSession`], preserving whole-session
@@ -549,15 +567,11 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (LoadedOutcome, u64) {
-    let path = Path::new(file);
-    if window
-        .since_ms
-        .is_some_and(|since| !may_reach_window(path, since))
-    {
-        return (LoadedOutcome::Empty, 0);
-    }
-    let loaded = match load_windowed_transcript(path, window) {
+fn finalize_windowed_transcript(
+    file: &str,
+    loaded: io::Result<WindowedTranscript>,
+) -> (LoadedOutcome, u64) {
+    let loaded = match loaded {
         Ok(res) => res,
         Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
     };
@@ -585,6 +599,33 @@ fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (Loade
         return (LoadedOutcome::Empty, bytes_read);
     }
     (LoadedOutcome::Session(loaded.session), bytes_read)
+}
+
+fn load_single_transcript_file_from_handle(
+    mut handle: File,
+    meta: &fs::Metadata,
+    file: &str,
+    window: TimeWindow,
+) -> (LoadedOutcome, u64) {
+    if window
+        .since_ms
+        .is_some_and(|since| !may_reach_window_handle(&mut handle, meta, since))
+    {
+        return (LoadedOutcome::Empty, 0);
+    }
+    finalize_windowed_transcript(file, load_windowed_transcript_from_file(handle, window))
+}
+
+fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (LoadedOutcome, u64) {
+    let path = Path::new(file);
+    if window
+        .since_ms
+        .is_some_and(|since| !may_reach_window(path, since))
+    {
+        return (LoadedOutcome::Empty, 0);
+    }
+    let loaded = File::open(path).and_then(|f| load_windowed_transcript_from_file(f, window));
+    finalize_windowed_transcript(file, loaded)
 }
 
 fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
@@ -686,16 +727,8 @@ pub enum AnalyzedFileOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-/// Load a single transcript file within `[since_ms, until_ms]`, returning both the analyzed
-/// outcome and exact byte count read from disk without retaining raw steps past analysis.
-pub(super) fn load_single_analyzed_file_counted(
-    file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-) -> (AnalyzedFileOutcome, u64) {
-    let window = TimeWindow { since_ms, until_ms };
-    let (loaded, bytes_read) = load_single_transcript_file_counted(file, window);
-    let outcome = match loaded {
+fn into_analyzed_outcome(file: &str, loaded: LoadedOutcome) -> AnalyzedFileOutcome {
+    match loaded {
         LoadedOutcome::Session(session) => {
             let path = Path::new(file);
             let surface = classify_transcript_surface(path);
@@ -708,8 +741,21 @@ pub(super) fn load_single_analyzed_file_counted(
         }
         LoadedOutcome::Empty => AnalyzedFileOutcome::Empty,
         LoadedOutcome::Skipped(sk) => AnalyzedFileOutcome::Skipped(sk),
-    };
-    (outcome, bytes_read)
+    }
+}
+
+/// Load a single already-opened transcript file within `[since_ms, until_ms]`, returning both the
+/// analyzed outcome and exact byte count read without reopening the path or retaining raw steps.
+pub(super) fn load_single_analyzed_file_from_handle(
+    handle: File,
+    meta: &fs::Metadata,
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> (AnalyzedFileOutcome, u64) {
+    let window = TimeWindow { since_ms, until_ms };
+    let (loaded, bytes_read) = load_single_transcript_file_from_handle(handle, meta, file, window);
+    (into_analyzed_outcome(file, loaded), bytes_read)
 }
 
 /// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
@@ -720,7 +766,9 @@ pub fn load_single_analyzed_file(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> AnalyzedFileOutcome {
-    load_single_analyzed_file_counted(file, since_ms, until_ms).0
+    let window = TimeWindow { since_ms, until_ms };
+    let (loaded, _) = load_single_transcript_file_counted(file, window);
+    into_analyzed_outcome(file, loaded)
 }
 
 fn load_analyzed_sessions(

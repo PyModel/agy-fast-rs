@@ -136,66 +136,62 @@ fn glob_walk_max_depth(effective_pattern: &str, is_negated: bool, match_basename
     normalized.matches('/').count().min(default_depth)
 }
 
-pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
-    if !pattern.contains('{') && pattern.contains('|') && !looks_like_regex_glob_pattern(pattern) {
-        let count = pattern
-            .split('|')
-            .filter(|p| !js_trim(p).is_empty())
-            .count();
-        if count >= 2 {
-            return true;
-        }
+fn pipe_alternation_terms(pattern: &str) -> Option<Vec<&str>> {
+    if pattern.contains('{') || !pattern.contains('|') || looks_like_regex_glob_pattern(pattern) {
+        return None;
     }
-    is_bare_keyword(pattern)
+    let terms: Vec<&str> = pattern
+        .split('|')
+        .map(js_trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    (terms.len() >= 2).then_some(terms)
+}
+
+pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
+    pipe_alternation_terms(pattern).is_some() || is_bare_keyword(pattern)
 }
 
 fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
     // Case 1: Simple alternation (`a|b|c`) accidentally passed to a glob query (skip full regex
     // patterns such as `^[^/]+\.(ts|tsx)$` so they get the direct glob-syntax hint instead).
-    if !pattern.contains('{') && pattern.contains('|') && !looks_like_regex_glob_pattern(pattern) {
-        let terms: Vec<String> = pattern
-            .split('|')
-            .map(js_trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect();
-        if terms.len() >= 2 {
-            let mut matchers: Vec<GlobMatcher> = Vec::new();
-            for term in &terms {
-                if (has_glob_meta(term) || term.contains(['/', '\\']))
-                    && let Ok(re) = glob_to_regex(term)
-                {
-                    let match_base = !term.contains(['/', '\\']);
-                    matchers.push(Arc::new(move |full_rel: &str, rel_posix: &str| {
-                        glob_matches_candidate(&re, match_base, full_rel, rel_posix)
-                    }));
-                    continue;
-                }
-                let needle = term.to_lowercase();
-                matchers.push(Arc::new(move |_full_rel: &str, rel_posix: &str| {
-                    rel_posix.to_lowercase().contains(&needle)
+    if let Some(raw_terms) = pipe_alternation_terms(pattern) {
+        let terms: Vec<String> = raw_terms.into_iter().map(str::to_string).collect();
+        let mut matchers: Vec<GlobMatcher> = Vec::new();
+        for term in &terms {
+            if (has_glob_meta(term) || term.contains(['/', '\\']))
+                && let Ok(re) = glob_to_regex(term)
+            {
+                let match_base = !term.contains(['/', '\\']);
+                matchers.push(Arc::new(move |full_rel: &str, rel_posix: &str| {
+                    glob_matches_candidate(&re, match_base, full_rel, rel_posix)
                 }));
+                continue;
             }
-            let all_bare = terms
-                .iter()
-                .all(|t| !has_glob_meta(t) && !t.contains(['/', '\\']));
-            let joined = terms.join(",");
-            let label = if all_bare {
-                format!("**/*{{{joined}}}*")
-            } else {
-                format!("{{{joined}}}")
-            };
-            return Some(GlobFallbackPlan {
-                match_fn: Arc::new(move |full_rel: &str, rel_posix: &str| {
-                    matchers.iter().any(|fn_ref| fn_ref(full_rel, rel_posix))
-                }),
-                matched_note: format!(
-                    "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
-                ),
-                empty_message: "(no files matched; hint: glob uses * and {a,b}, not regex |)"
-                    .to_string(),
-            });
+            let needle = term.to_lowercase();
+            matchers.push(Arc::new(move |_full_rel: &str, rel_posix: &str| {
+                rel_posix.to_lowercase().contains(&needle)
+            }));
         }
+        let all_bare = terms
+            .iter()
+            .all(|t| !has_glob_meta(t) && !t.contains(['/', '\\']));
+        let joined = terms.join(",");
+        let label = if all_bare {
+            format!("**/*{{{joined}}}*")
+        } else {
+            format!("{{{joined}}}")
+        };
+        return Some(GlobFallbackPlan {
+            match_fn: Arc::new(move |full_rel: &str, rel_posix: &str| {
+                matchers.iter().any(|fn_ref| fn_ref(full_rel, rel_posix))
+            }),
+            matched_note: format!(
+                "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
+            ),
+            empty_message: "(no files matched; hint: glob uses * and {a,b}, not regex |)"
+                .to_string(),
+        });
     }
 
     // Case 2: Bare keyword without glob wildcards, slashes, or extension dot (e.g. "proxy")

@@ -1,13 +1,15 @@
 //! Effective workspace resolution for `PostToolUse` `hook-attributions.jsonl` records.
 //!
-//! Derives the executed workspace only from self-contained, deterministic inputs present in the
-//! `PostToolUse` payload (`payload.cwd`, `run_command` `Cwd`, literal `cd`, `env -C`, `--cwd`,
-//! inline `--json`/`--json-b64` `"cwd"`, and explicit absolute/`~` MCP `Arguments.cwd`).
+//! Derives the executed workspace through one [`EffectiveWorkspace`] state machine using only
+//! self-contained, deterministic inputs present in the `PostToolUse` payload (`payload.cwd`,
+//! `run_command` `Cwd`, literal `cd`, `env -C`, `--cwd`, inline `--json`/`--json-b64` `"cwd"`,
+//! and explicit absolute/`~` MCP `cwd` arguments from `Arguments.cwd` or direct `args.cwd`).
 //! Whenever a transition depends on host- or shell-private state invisible to `PostToolUse`
-//! (MCP `roots/list`, external `--file`/`--from-file` contents without `--cwd`, shell `CDPATH`,
-//! a missing local `cd` target, or symlink-valued `PWD` divergence on `cd ..`), resolution
-//! transitions to [`DirState::Uncertain`] and falls back to the physical session workspace
-//! unless a later absolute or `~` override re-anchors the directory unambiguously.
+//! (relative MCP `cwd` against `roots/list`, external `--file`/`--from-file` contents without
+//! `--cwd`, shell `CDPATH`, a missing local `cd` target, Windows drive-relative/root-relative
+//! directory operands, or symlink-valued `PWD` divergence on `cd ..`), resolution transitions to
+//! [`DirState::Uncertain`] and falls back to the physical session workspace unless a later
+//! full-absolute or absolute-`HOME` `~` override re-anchors the directory unambiguously.
 
 use std::path::{Path, PathBuf};
 
@@ -40,65 +42,56 @@ pub(super) fn workspace_of(payload: &Value) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn canonicalize_stripped(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|p| strip_verbatim_prefix_path(&p))
+}
+
+fn canonicalize_or_lexical(path: &Path) -> PathBuf {
+    canonicalize_stripped(path).unwrap_or_else(|| normalize_lexical(path))
+}
+
 fn canonical_or_lexical_abs(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).map_or_else(
-        |_| resolve_path(&path.to_string_lossy(), None),
-        |p| strip_verbatim_prefix_path(&p),
-    )
+    canonicalize_stripped(path).unwrap_or_else(|| resolve_path(&path.to_string_lossy(), None))
 }
 
 fn canonical_if_same_physical(candidate: &Path, physical: &Path) -> PathBuf {
     let lex = normalize_lexical(candidate);
-    let same_phys = std::fs::canonicalize(&lex)
-        .ok()
-        .map(|p| strip_verbatim_prefix_path(&p))
-        .as_deref()
-        == Some(physical);
-    if same_phys {
+    if canonicalize_stripped(&lex).as_deref() == Some(physical) {
         lex
     } else {
         physical.to_path_buf()
     }
 }
 
-/// Resolves an OS `chdir` target (`run_command` `Cwd` or `env -C`) against a physical `base`
-/// directory, canonicalizing the joined path before lexical normalization so `symlink/..`
-/// resolves against the symlink's physical parent (matching kernel `chdir` and `current_dir()`).
-fn resolve_physical_chdir(raw: &str, base: &Path, expand_tilde: bool) -> PathBuf {
-    let target = if expand_tilde {
-        expand_home(raw)
-    } else {
-        PathBuf::from(raw)
-    };
-    let joined = if target.is_absolute() {
-        target
-    } else {
-        base.join(target)
-    };
-    std::fs::canonicalize(&joined).map_or_else(
-        |_| normalize_lexical(&joined),
-        |p| strip_verbatim_prefix_path(&p),
-    )
+fn is_windows_partial_root(raw: &str, target: &Path) -> bool {
+    cfg!(windows) && (target.has_root() || raw.as_bytes().get(1) == Some(&b':'))
 }
 
 /// True when POSIX `cd <raw>` consults `CDPATH`: non-absolute operand whose first path component
-/// is neither `.` nor `..`.
+/// is neither `.` nor `..`. On Unix `\` is a literal filename character (not a path separator),
+/// so `.\sub`, `..\sub`, and `\sub` consult `CDPATH` on Unix and are excluded only on Windows.
 fn is_cdpath_candidate(raw: &str) -> bool {
     if raw.is_empty()
         || raw == "."
         || raw == ".."
         || raw.starts_with('/')
-        || raw.starts_with('\\')
         || raw.starts_with("./")
         || raw.starts_with("../")
-        || raw.starts_with(".\\")
-        || raw.starts_with("..\\")
         || is_full_absolute_path(raw)
     {
         return false;
     }
-    // Windows drive-relative paths (`C:foo`) do not consult POSIX CDPATH either.
-    !(cfg!(windows) && raw.as_bytes().get(1) == Some(&b':'))
+    if cfg!(windows)
+        && (raw.starts_with('\\')
+            || raw.starts_with(".\\")
+            || raw.starts_with("..\\")
+            || raw.as_bytes().get(1) == Some(&b':'))
+    {
+        return false;
+    }
+    true
 }
 
 fn has_non_empty_cdpath() -> bool {
@@ -178,6 +171,15 @@ impl EffectiveWorkspace {
         }
     }
 
+    fn set_known_same(&mut self, dir: PathBuf) {
+        self.state = DirState::Known {
+            logical: dir.clone(),
+            physical: dir,
+        };
+    }
+
+    /// Applies `run_command`'s `Cwd` parameter (expanding `~` and tracking validated logical
+    /// path alongside physical OS `chdir` resolution for a subsequent shell `cd`).
     fn apply_host_cwd(&mut self, dir: &str) {
         let DirState::Known { physical, .. } = &self.state else {
             return;
@@ -188,10 +190,7 @@ impl EffectiveWorkspace {
         } else {
             physical.join(target)
         };
-        let next_phys = std::fs::canonicalize(&joined).map_or_else(
-            |_| normalize_lexical(&joined),
-            |p| strip_verbatim_prefix_path(&p),
-        );
+        let next_phys = canonicalize_or_lexical(&joined);
         let next_logical = canonical_if_same_physical(&joined, &next_phys);
         self.state = DirState::Known {
             physical: next_phys,
@@ -199,6 +198,9 @@ impl EffectiveWorkspace {
         };
     }
 
+    /// Applies a literal shell `cd <raw>` operand (no tilde expansion; logical `..` resolution;
+    /// falls back to [`DirState::Uncertain`] on `CDPATH`, missing local targets, Windows
+    /// drive/root-relative paths, or symlink-`PWD` divergence).
     fn apply_shell_cd(&mut self, raw: &str, cdpath_active: bool) {
         if cdpath_active && is_cdpath_candidate(raw) {
             self.state = DirState::Uncertain;
@@ -211,15 +213,10 @@ impl EffectiveWorkspace {
                 self.state = DirState::Uncertain;
                 return;
             }
-            let canon = std::fs::canonicalize(&lex)
-                .map_or_else(|_| lex, |p| strip_verbatim_prefix_path(&p));
-            self.state = DirState::Known {
-                physical: canon.clone(),
-                logical: canon,
-            };
+            self.set_known_same(canonicalize_or_lexical(&lex));
             return;
         }
-        if cfg!(windows) && (target.has_root() || raw.as_bytes().get(1) == Some(&b':')) {
+        if is_windows_partial_root(raw, &target) {
             self.state = DirState::Uncertain;
             return;
         }
@@ -231,42 +228,38 @@ impl EffectiveWorkspace {
             self.state = DirState::Uncertain;
             return;
         }
-        let canon_from_phys = std::fs::canonicalize(&lex_from_phys)
-            .map_or_else(|_| lex_from_phys, |p| strip_verbatim_prefix_path(&p));
+        let canon_from_phys = canonicalize_or_lexical(&lex_from_phys);
         if logical != physical {
             let lex_from_logical = normalize_lexical(&logical.join(&target));
-            let canon_from_logical = lex_from_logical.is_dir().then(|| {
-                std::fs::canonicalize(&lex_from_logical)
-                    .map_or_else(|_| lex_from_logical, |p| strip_verbatim_prefix_path(&p))
-            });
+            let canon_from_logical = lex_from_logical
+                .is_dir()
+                .then(|| canonicalize_or_lexical(&lex_from_logical));
             if canon_from_logical.as_ref() != Some(&canon_from_phys) {
                 self.state = DirState::Uncertain;
                 return;
             }
         }
-        self.state = DirState::Known {
-            physical: canon_from_phys.clone(),
-            logical: canon_from_phys,
-        };
+        self.set_known_same(canon_from_phys);
     }
 
+    /// Applies an `env -C <raw>` operand using physical OS `chdir` semantics (literal operand
+    /// without tilde expansion; canonicalizes before lexical normalization so `symlink/..`
+    /// resolves against the symlink's physical parent, matching kernel `chdir`).
     fn apply_env_chdir(&mut self, raw: &str) {
+        let target = PathBuf::from(raw);
         if is_full_absolute_path(raw) {
-            let phys = resolve_physical_chdir(raw, Path::new(""), false);
-            self.state = DirState::Known {
-                physical: phys.clone(),
-                logical: phys,
-            };
+            self.set_known_same(canonicalize_or_lexical(&target));
+            return;
+        }
+        if is_windows_partial_root(raw, &target) {
+            self.state = DirState::Uncertain;
             return;
         }
         let DirState::Known { physical, .. } = &self.state else {
             return;
         };
-        let phys = resolve_physical_chdir(raw, physical, false);
-        self.state = DirState::Known {
-            physical: phys.clone(),
-            logical: phys,
-        };
+        let joined = physical.join(target);
+        self.set_known_same(canonicalize_or_lexical(&joined));
     }
 
     fn apply_cli_cwd_source(&mut self, source: &HookCliCwdSource, env_home: &EnvHomeOverride) {
@@ -288,53 +281,60 @@ impl EffectiveWorkspace {
                     };
                     match resolve_env_home_for_child(env_home) {
                         ChildHome::Absolute(home) => {
-                            let p = suffix
-                                .map_or(home.clone(), |rest| normalize_lexical(&home.join(rest)));
-                            self.state = DirState::Known {
-                                physical: p.clone(),
-                                logical: p,
+                            let p = match suffix {
+                                None => home,
+                                Some(rest) => normalize_lexical(&home.join(rest)),
                             };
+                            self.set_known_same(p);
                         }
                         ChildHome::Relative(rel_home) => {
                             if let DirState::Known { physical, .. } = &self.state {
                                 let home = normalize_lexical(&physical.join(rel_home));
-                                let p = suffix.map_or(home.clone(), |rest| {
-                                    normalize_lexical(&home.join(rest))
-                                });
-                                self.state = DirState::Known {
-                                    physical: p.clone(),
-                                    logical: p,
+                                let p = match suffix {
+                                    None => home,
+                                    Some(rest) => normalize_lexical(&home.join(rest)),
                                 };
+                                self.set_known_same(p);
                             }
                         }
                         ChildHome::None => {
                             if let DirState::Known { physical, .. } = &self.state {
                                 let p = normalize_lexical(&physical.join(trimmed));
-                                self.state = DirState::Known {
-                                    physical: p.clone(),
-                                    logical: p,
-                                };
+                                self.set_known_same(p);
                             }
                         }
                     }
                     return;
                 }
                 if is_full_absolute_path(trimmed) {
-                    let p = resolve_path(trimmed, None);
-                    self.state = DirState::Known {
-                        physical: p.clone(),
-                        logical: p,
-                    };
+                    self.set_known_same(resolve_path(trimmed, None));
                     return;
                 }
                 if let DirState::Known { physical, .. } = &self.state {
-                    let p = resolve_path(trimmed, Some(physical));
-                    self.state = DirState::Known {
-                        physical: p.clone(),
-                        logical: p,
-                    };
+                    self.set_known_same(resolve_path(trimmed, Some(physical)));
                 }
             }
+        }
+    }
+
+    /// Applies an MCP tool's `cwd` argument. Only explicit absolute or `~` values override the
+    /// session workspace; relative MCP `cwd` values are resolved by the MCP server against its
+    /// `roots/list` directory (invisible to `PostToolUse`), so they transition to
+    /// [`DirState::Uncertain`] and fall back to the physical session workspace.
+    fn apply_mcp_cwd(&mut self, raw_cwd: Option<&str>) {
+        let Some(raw) = raw_cwd else {
+            return;
+        };
+        let trimmed = js_trim(raw);
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_explicit_absolute_or_home_path(trimmed)
+            && let Some(resolved) = resolve_tilde_path(raw, None, None)
+        {
+            self.set_known_same(resolved);
+        } else {
+            self.state = DirState::Uncertain;
         }
     }
 
@@ -388,17 +388,13 @@ fn workspace_from_mcp_args(
     args_map: Option<&serde_json::Map<String, Value>>,
     base_workspace: &Path,
 ) -> PathBuf {
-    let physical_base = canonical_or_lexical_abs(base_workspace);
-    // Only override with an explicit absolute or `~` MCP `cwd`. Relative MCP `cwd` values are
-    // resolved by the MCP server against its `roots/list` directory (which `PostToolUse` does not
-    // receive), so applying a relative `cwd` to `payload.cwd` could attribute to a third unrelated
-    // workspace when those bases differ.
-    args_map
-        .and_then(|map| map.get("cwd"))
-        .and_then(Value::as_str)
-        .filter(|raw| is_explicit_absolute_or_home_path(js_trim(raw)))
-        .and_then(|raw| resolve_tilde_path(raw, None, None))
-        .unwrap_or(physical_base)
+    let mut ws = EffectiveWorkspace::new(base_workspace);
+    ws.apply_mcp_cwd(
+        args_map
+            .and_then(|map| map.get("cwd"))
+            .and_then(Value::as_str),
+    );
+    ws.finish()
 }
 
 pub(super) fn observed_agy_fast_call(
@@ -484,25 +480,28 @@ mod tests {
         assert!(!is_cdpath_candidate(".."));
         assert!(!is_cdpath_candidate("./sub"));
         assert!(!is_cdpath_candidate("../sub"));
-        assert!(!is_cdpath_candidate(".\\sub"));
-        assert!(!is_cdpath_candidate("..\\sub"));
         assert!(!is_cdpath_candidate("/abs/dir"));
-        assert!(!is_cdpath_candidate("\\root-rel"));
+        // On Unix `\` is a literal filename character and consults CDPATH; on Windows it is a separator.
+        assert_eq!(is_cdpath_candidate(".\\sub"), !cfg!(windows));
+        assert_eq!(is_cdpath_candidate("..\\sub"), !cfg!(windows));
+        assert_eq!(is_cdpath_candidate("\\root-rel"), !cfg!(windows));
     }
 
     #[test]
-    fn uncertain_cdpath_falls_back_until_reanchored_by_absolute_override()
+    fn uncertain_cdpath_falls_back_until_reanchored_by_absolute_or_home_override()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let session = tmp.path().join("session");
         let target = session.join("target");
         let other = tmp.path().join("other");
+        let home_nested = other.join("nested");
         std::fs::create_dir_all(&target)?;
-        std::fs::create_dir_all(&other)?;
+        std::fs::create_dir_all(&home_nested)?;
 
         let session_phys = canonical_or_lexical_abs(&session);
         let target_phys = canonical_or_lexical_abs(&target);
         let other_phys = canonical_or_lexical_abs(&other);
+        let home_nested_phys = canonical_or_lexical_abs(&home_nested);
 
         // Bare relative `cd` with active CDPATH -> Uncertain -> falls back to session_phys.
         let mut ws = EffectiveWorkspace::new(&session);
@@ -526,6 +525,44 @@ mod tests {
             &EnvHomeOverride::default(),
         );
         assert_eq!(ws.finish(), other_phys);
+
+        // `~/nested` with absolute child HOME re-anchors after an Uncertain `cd`.
+        let abs_home = EnvHomeOverride {
+            home: EnvVarState::Set(other_phys.to_string_lossy().into_owned()),
+            userprofile: EnvVarState::Set(other_phys.to_string_lossy().into_owned()),
+        };
+        let mut ws = EffectiveWorkspace::new(&session);
+        ws.apply_shell_cd("target", true);
+        ws.apply_cli_cwd_source(
+            &HookCliCwdSource::Explicit("~/nested".to_owned()),
+            &abs_home,
+        );
+        assert_eq!(ws.finish(), home_nested_phys);
+
+        // `~/nested` with relative or empty child HOME stays Uncertain -> falls back to session_phys.
+        let rel_home = EnvHomeOverride {
+            home: EnvVarState::Set("rel_home".to_owned()),
+            userprofile: EnvVarState::Set("rel_home".to_owned()),
+        };
+        let mut ws = EffectiveWorkspace::new(&session);
+        ws.apply_shell_cd("target", true);
+        ws.apply_cli_cwd_source(
+            &HookCliCwdSource::Explicit("~/nested".to_owned()),
+            &rel_home,
+        );
+        assert_eq!(ws.finish(), session_phys);
+
+        let empty_home = EnvHomeOverride {
+            home: EnvVarState::Set(String::new()),
+            userprofile: EnvVarState::Set(String::new()),
+        };
+        let mut ws = EffectiveWorkspace::new(&session);
+        ws.apply_shell_cd("target", true);
+        ws.apply_cli_cwd_source(
+            &HookCliCwdSource::Explicit("~/nested".to_owned()),
+            &empty_home,
+        );
+        assert_eq!(ws.finish(), session_phys);
 
         // InputFile without `--cwd` resets to Uncertain -> falls back to session_phys.
         let mut ws = EffectiveWorkspace::new(&session);

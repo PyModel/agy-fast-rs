@@ -16,12 +16,13 @@ use super::super::ledger::{classify_transcript_surface, redact_session_id};
 use super::super::session_identity::{IdentityScan, TimeWindow};
 use super::super::transcript::{
     AnalyzedFileOutcome, ParsedStepLine, PlannerSlimTracker, StepHeader,
-    TRANSCRIPT_READ_BUFFER_BYTES, drain_until_newline_counted, load_single_analyzed_file_counted,
-    make_skipped_entry, may_reach_window, parse_transcript_line_with_slim,
+    TRANSCRIPT_READ_BUFFER_BYTES, drain_until_newline_counted,
+    load_single_analyzed_file_from_handle, make_skipped_entry, may_reach_window_handle,
+    parse_transcript_line_with_slim,
 };
 use super::super::types::{
     MAX_TRANSCRIPT_LINE_BYTES, SessionIdentity, SkippedTranscriptFile, TranscriptMedia,
-    TranscriptStep, TranscriptToolCall, parse_time_ms,
+    TranscriptStep, TranscriptToolCall,
 };
 use super::{FINGERPRINT_WINDOW_BYTES, MAX_ENTRY_ESTIMATED_BYTES, RACY_WINDOW, file_identity};
 
@@ -31,8 +32,6 @@ struct TrailingLineState {
     valid_step: bool,
     malformed: u64,
     identity: SessionIdentity,
-    ts_ms: Option<i64>,
-    has_step_without_ts: bool,
     estimated_bytes: usize,
 }
 
@@ -53,9 +52,6 @@ pub(crate) struct IncrementalFileState {
     has_valid_step: bool,
     malformed: u64,
     tracker: PlannerSlimTracker,
-    min_step_ts_ms: Option<i64>,
-    max_step_ts_ms: Option<i64>,
-    all_steps_have_ts: bool,
     trailing: Option<TrailingLineState>,
     estimated_bytes: usize,
     budget_exceeded: bool,
@@ -84,9 +80,6 @@ impl IncrementalFileState {
             has_valid_step: false,
             malformed: 0,
             tracker: PlannerSlimTracker::for_multi_window(),
-            min_step_ts_ms: None,
-            max_step_ts_ms: None,
-            all_steps_have_ts: true,
             trailing: None,
             estimated_bytes: 0,
             budget_exceeded: false,
@@ -114,50 +107,6 @@ impl IncrementalFileState {
         match &self.trailing {
             Some(t) => t.identity.clone(),
             None => self.scan.finish(),
-        }
-    }
-
-    fn effective_all_steps_have_ts(&self) -> bool {
-        self.all_steps_have_ts
-            && !self
-                .trailing
-                .as_ref()
-                .is_some_and(|t| t.has_step_without_ts)
-    }
-
-    fn effective_ts_bounds(&self) -> (Option<i64>, Option<i64>) {
-        let mut min_ts = self.min_step_ts_ms;
-        let mut max_ts = self.max_step_ts_ms;
-        if let Some(t_ms) = self.trailing.as_ref().and_then(|t| t.ts_ms) {
-            min_ts = Some(min_ts.map_or(t_ms, |m| m.min(t_ms)));
-            max_ts = Some(max_ts.map_or(t_ms, |m| m.max(t_ms)));
-        }
-        (min_ts, max_ts)
-    }
-
-    pub(crate) fn window_covers_all_steps(
-        &self,
-        since_ms: Option<i64>,
-        until_ms: Option<i64>,
-    ) -> bool {
-        if since_ms.is_none() && until_ms.is_none() {
-            return true;
-        }
-        if !self.effective_all_steps_have_ts() {
-            return false;
-        }
-        let (min_ts, max_ts) = self.effective_ts_bounds();
-        let after_since = since_ms.is_none_or(|s| min_ts.is_none_or(|m| m >= s));
-        let before_until = until_ms.is_none_or(|u| max_ts.is_none_or(|m| m <= u));
-        after_since && before_until
-    }
-
-    fn observe_step_timestamp(&mut self, step: &TranscriptStep) {
-        if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
-            self.min_step_ts_ms = Some(self.min_step_ts_ms.map_or(ms, |m| m.min(ms)));
-            self.max_step_ts_ms = Some(self.max_step_ts_ms.map_or(ms, |m| m.max(ms)));
-        } else {
-            self.all_steps_have_ts = false;
         }
     }
 
@@ -193,14 +142,12 @@ impl IncrementalFileState {
         }
         match parse_transcript_line_with_slim(line, self.has_valid_step, &mut self.tracker) {
             ParsedStepLine::SlimGeneric(step) => {
-                self.observe_step_timestamp(&step);
                 self.push_committed_step(*step, window);
             }
             ParsedStepLine::Full(step) => {
                 self.has_valid_step = true;
                 self.scan.observe(&step);
                 self.tracker.observe(&step);
-                self.observe_step_timestamp(&step);
                 self.push_committed_step(*step, window);
             }
             ParsedStepLine::Malformed => {
@@ -215,14 +162,14 @@ impl IncrementalFileState {
         let mut scan = self.scan.clone();
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
+            let identity = scan.finish();
+            let id_bytes = identity.startup_model.as_ref().map_or(0, String::len);
             self.trailing = Some(TrailingLineState {
                 step: None,
                 valid_step: false,
                 malformed: 1,
-                identity: scan.finish(),
-                ts_ms: None,
-                has_step_without_ts: false,
-                estimated_bytes: 0,
+                identity,
+                estimated_bytes: id_bytes,
             });
             return;
         };
@@ -237,14 +184,14 @@ impl IncrementalFileState {
             }
             ParsedStepLine::Malformed => {
                 scan.observe_unparsed_line();
+                let identity = scan.finish();
+                let id_bytes = identity.startup_model.as_ref().map_or(0, String::len);
                 self.trailing = Some(TrailingLineState {
                     step: None,
                     valid_step: false,
                     malformed: 1,
-                    identity: scan.finish(),
-                    ts_ms: None,
-                    has_step_without_ts: false,
-                    estimated_bytes: 0,
+                    identity,
+                    estimated_bytes: id_bytes,
                 });
             }
             ParsedStepLine::Empty => {
@@ -259,24 +206,23 @@ impl IncrementalFileState {
         scan: &IdentityScan,
         window: TimeWindow,
     ) {
-        let ts_ms = parse_time_ms(step.created_at.as_deref());
-        let step_bytes = estimate_step_bytes(&step);
+        let identity = scan.finish();
+        let id_bytes = identity.startup_model.as_ref().map_or(0, String::len);
+        let trailing_bytes = estimate_step_bytes(&step).saturating_add(id_bytes);
         let projected_bytes = std::mem::size_of::<Self>()
             .saturating_add(self.scan.estimated_bytes())
             .saturating_add(self.estimated_bytes)
-            .saturating_add(step_bytes);
+            .saturating_add(trailing_bytes);
         if projected_bytes > MAX_ENTRY_ESTIMATED_BYTES {
             self.budget_exceeded = true;
         }
         let keep_step = !self.budget_exceeded || window.contains(step.created_at.as_deref());
         self.trailing = Some(TrailingLineState {
-            has_step_without_ts: ts_ms.is_none(),
-            ts_ms,
             step: keep_step.then_some(step),
             valid_step: true,
             malformed: 0,
-            identity: scan.finish(),
-            estimated_bytes: step_bytes,
+            identity,
+            estimated_bytes: trailing_bytes,
         });
     }
 
@@ -676,12 +622,17 @@ pub(crate) fn load_or_update_transcript_file(
         };
     }
 
-    // Cold non-retained files bypass IncrementalFileState entirely so bounded windows skip
-    // out-of-window payloads and avoid computing header/tail SHA-256 hashes.
+    // Cold non-retained files reuse the verified handle directly in the bounded windowed reader
+    // so historical scans neither reopen the path (avoiding TOCTOU) nor retain out-of-window
+    // payloads or compute header/tail SHA-256 hashes.
     if !opts.keep_state_if_parsed {
-        drop(handle);
-        let (outcome, bytes_read) =
-            load_single_analyzed_file_counted(file, opts.since_ms, opts.until_ms);
+        let (outcome, bytes_read) = load_single_analyzed_file_from_handle(
+            handle,
+            &meta,
+            file,
+            opts.since_ms,
+            opts.until_ms,
+        );
         return IncrementalLoadOutput {
             state: None,
             outcome,
@@ -695,7 +646,7 @@ pub(crate) fn load_or_update_transcript_file(
     if !opts.track_for_incremental
         && opts
             .since_ms
-            .is_some_and(|since| !may_reach_window(path, since))
+            .is_some_and(|since| !may_reach_window_handle(&mut handle, &meta, since))
     {
         return IncrementalLoadOutput {
             state: None,
