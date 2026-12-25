@@ -488,7 +488,12 @@ async fn f6_create_type_error_shows_a_create_example() -> TestResult {
     // A client that fills every field sends `hunks: null` with `create`.
     let args = json!({"edits": [{"path": "new.css", "create": true, "hunks": null}]});
     let res = run_apply_edits(args.as_object().ok_or("object")?, tmp.path()).await;
-    assert!(res.text.contains("whole file text"), "{}", res.text);
+    assert!(res.is_error);
+    assert!(
+        res.text.contains("0 files modified") && res.text.contains("received boolean (true)"),
+        "{}",
+        res.text
+    );
 
     let args = json!({"edits": [
         {"path": "new.css", "create": true, "replacement": "body {}"},

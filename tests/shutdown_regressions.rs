@@ -19,6 +19,14 @@ struct Server {
     stdout: BufReader<ChildStdout>,
 }
 
+/// A failed assertion must not leave a server behind.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Server {
     /// Starts a server in an isolated home and completes the `initialize` handshake.
     fn start(home: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -59,8 +67,7 @@ impl Server {
         self.stdin.flush()
     }
 
-    /// Sends `SIGTERM` with both pipes still open. Kills a server that is still alive after 10 s, so
-    /// that a hang fails the test and leaves no process.
+    /// Sends `SIGTERM` with both pipes still open and waits for the exit, at most 10 s.
     fn terminate(mut self) -> Result<(ExitStatus, Duration), Box<dyn std::error::Error>> {
         let started = Instant::now();
         let sent = Command::new("kill")
@@ -72,8 +79,6 @@ impl Server {
                 return Ok((status, started.elapsed()));
             }
             if started.elapsed() > Duration::from_secs(10) {
-                self.child.kill()?;
-                self.child.wait()?;
                 return Err("the server did not stop within 10 s of SIGTERM".into());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -111,8 +116,21 @@ fn server_exits_while_the_host_does_not_read_replies() -> TestResult {
     Ok(())
 }
 
+/// Whether the verify command, or a process that it started, is still alive.
+fn verify_is_running(ws: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let Ok(pid) = fs::read_to_string(ws.join("verify-pid")) else {
+        return Ok(false);
+    };
+    // The shell leads its own process group.
+    let probe = Command::new("kill")
+        .args(["-0", "--", &format!("-{}", pid.trim())])
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(probe.success())
+}
+
 /// Starts a guarded edit of `files` files, sends `SIGTERM` once `reached(workspace)` is true, and
-/// checks that the server stops soon, restores every file and never lets verify finish.
+/// checks that the server stops soon, restores every file and leaves no verify process behind.
 fn assert_guarded_edit_is_undone(
     files: usize,
     verify: &str,
@@ -136,7 +154,8 @@ fn assert_guarded_edit_is_undone(
         2,
         "tools/call",
         &json!({"name": "apply_edits", "arguments": {
-            "cwd": ws, "edits": edits, "rollbackOnVerifyFail": true, "verify": verify
+            "cwd": ws, "edits": edits, "rollbackOnVerifyFail": true,
+            "verify": format!("echo $$ > verify-pid; {verify}")
         }}),
     )?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -159,10 +178,11 @@ fn assert_guarded_edit_is_undone(
         changed.is_empty(),
         "an unverified guarded edit must be rolled back; still changed: {changed:?}"
     );
-    assert!(
-        !ws.join("verify-finished").exists(),
-        "verify must not run to its end"
-    );
+    let gone_by = Instant::now() + Duration::from_secs(2);
+    while verify_is_running(&ws)? {
+        assert!(Instant::now() < gone_by, "verify outlived the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         elapsed < Duration::from_secs(3),
         "shutdown must not wait for the verify command: {elapsed:?}"
@@ -172,7 +192,7 @@ fn assert_guarded_edit_is_undone(
 
 #[test]
 fn guarded_edit_that_is_still_writing_is_undone() -> TestResult {
-    assert_guarded_edit_is_undone(50, "sleep 4 && touch verify-finished", |ws| {
+    assert_guarded_edit_is_undone(50, "sleep 30", |ws| {
         fs::read(ws.join("f0.txt")).is_ok_and(|text| text.starts_with(b"new"))
     })
 }
@@ -182,7 +202,7 @@ fn guarded_edit_that_is_still_writing_is_undone() -> TestResult {
 fn guarded_edit_is_undone_even_if_the_stopped_verify_exits_zero() -> TestResult {
     assert_guarded_edit_is_undone(
         2,
-        "trap 'exit 0' TERM; touch verify-started; sleep 4 & wait; touch verify-finished",
+        "trap 'exit 0' TERM; touch verify-started; sleep 30 & wait",
         |ws| ws.join("verify-started").exists(),
     )
 }
