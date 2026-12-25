@@ -307,6 +307,7 @@ fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> boo
             "mcp_config.json",
             "hooks.json",
             "rules/AGENTS.md",
+            "README.md",
         ]
         .iter()
         .all(|r| same_file_bytes(&stage.join(r), &dst.join(r)))

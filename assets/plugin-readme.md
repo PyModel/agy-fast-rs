@@ -22,7 +22,7 @@ Batches searches, edits, outlines, slices, and verification checks into single c
 
 ### Routing Rules & Lifecycle Hooks
 
-- **Routing rules** (`rules/AGENTS.md`): Compact always-on tool routing guidance (`367 tok`, `1,468 B`).
+- **Routing rules** (`rules/AGENTS.md`): Always-on guidance for choosing the right tool.
 - **Session snapshot hook** (`session-start`): Injects a bounded workspace snapshot (max `210 tok` / `840 B`) at session start and fails open with `{}` on timeout or error.
 - **Routing reminder hook** (`routing-hook`): Tracks repeated shell searches on long sessions with a bounded 2s timeout and fails open.
 
@@ -43,7 +43,7 @@ agy-fast telemetry errors --days 7
 
 # Update to the latest verified release or inspect configuration
 agy-fast update
-agy-fast config --show
+agy-fast config
 ```
 
 ## Measured Performance

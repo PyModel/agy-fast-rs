@@ -194,6 +194,15 @@ fn write_asset(dst: &Path, src: Result<&Path, &[u8]>) -> io::Result<()> {
     Ok(())
 }
 
+fn directory_readme(src: &Path) -> io::Result<PathBuf> {
+    let overview = src.join(PLUGIN_README_SOURCE_REL);
+    match fs::symlink_metadata(&overview) {
+        Ok(meta) if meta.is_file() => Ok(overview),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(src.join("README.md")),
+    }
+}
+
 fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()> {
     fs::create_dir_all(dst_root)?;
     match source {
@@ -207,12 +216,7 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
                     .filter(|o| path_exists(&src.join(o))),
             ) {
                 let src_path = if rel == "README.md" {
-                    let plugin_readme = src.join(PLUGIN_README_SOURCE_REL);
-                    if fs::symlink_metadata(&plugin_readme).is_ok_and(|m| m.file_type().is_file()) {
-                        plugin_readme
-                    } else {
-                        src.join(rel)
-                    }
+                    directory_readme(src)?
                 } else {
                     src.join(rel)
                 };
@@ -691,52 +695,48 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
 
-        // 1. Embedded source installs assets/plugin-readme.md as README.md.
-        let dst_embedded = tmp.path().join("dst-embedded");
-        stage_runtime_assets(&PluginSource::Embedded, &dst_embedded)?;
-        assert_eq!(
-            fs::read(dst_embedded.join("README.md"))?,
-            EMBEDDED_PLUGIN_README_MD
-        );
+        let src = tmp.path().join("src");
+        stage_runtime_assets(&PluginSource::Embedded, &src)?;
+        assert_eq!(fs::read(src.join("README.md"))?, EMBEDDED_PLUGIN_README_MD);
 
-        // 2. Directory source with assets/plugin-readme.md prefers it over root README.md.
-        let src_full = tmp.path().join("src-full");
-        for rel in RUNTIME_FILES {
-            let p = src_full.join(rel);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(p, format!("root:{rel}"))?;
-        }
-        fs::create_dir_all(src_full.join("assets"))?;
-        fs::write(
-            src_full.join(PLUGIN_README_SOURCE_REL),
-            "# Clean Plugin Overview\n",
-        )?;
-        let dst_full = tmp.path().join("dst-full");
-        stage_runtime_assets(&PluginSource::Directory(src_full), &dst_full)?;
-        assert_eq!(
-            fs::read_to_string(dst_full.join("README.md"))?,
-            "# Clean Plugin Overview\n"
-        );
+        fs::write(src.join("README.md"), "root README")?;
+        let overview = src.join(PLUGIN_README_SOURCE_REL);
+        let source = PluginSource::Directory(src);
+        let check = |case: &str, expected: &str| -> io::Result<()> {
+            let dst = tmp.path().join(case);
+            stage_runtime_assets(&source, &dst)?;
+            assert_eq!(
+                fs::read_to_string(dst.join("README.md"))?,
+                expected,
+                "{case}"
+            );
+            Ok(())
+        };
 
-        // 3. Minimal directory source without assets/plugin-readme.md falls back to root README.md.
-        let src_min = tmp.path().join("src-min");
-        for rel in RUNTIME_FILES {
-            let p = src_min.join(rel);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(p, format!("min:{rel}"))?;
+        check("absent", "root README")?;
+        fs::write(&overview, "# Clean Plugin Overview\n")?;
+        check("regular", "# Clean Plugin Overview\n")?;
+        fs::remove_file(&overview)?;
+        fs::create_dir(&overview)?;
+        check("directory", "root README")?;
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&overview)?;
+            std::os::unix::fs::symlink("../LICENSE", &overview)?;
+            check("symlink", "root README")?;
         }
-        // A directory at assets/plugin-readme.md must also fall back safely.
-        fs::create_dir_all(src_min.join(PLUGIN_README_SOURCE_REL))?;
-        let dst_min = tmp.path().join("dst-min");
-        stage_runtime_assets(&PluginSource::Directory(src_min), &dst_min)?;
-        assert_eq!(
-            fs::read_to_string(dst_min.join("README.md"))?,
-            "min:README.md"
-        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_readme_propagates_lookup_errors() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("assets"), "not a directory")?;
+        assert!(matches!(
+            directory_readme(tmp.path()),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory
+        ));
         Ok(())
     }
 }
