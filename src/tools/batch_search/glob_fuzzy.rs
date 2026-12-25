@@ -52,15 +52,48 @@ fn has_regex_shorthand_escape(pattern: &str) -> bool {
         }
         if matches!(chars.peek(), Some('d' | 'w' | 's' | 'b')) {
             let _ = chars.next();
-            // Treat `\d`/`\w`/`\s`/`\b` as regex only when followed by a regex quantifier,
-            // group/class delimiter, anchor, or alternation — never a Windows path segment
-            // like `.\src\*.ts`, `.\docs\*.md`, `apps\web\*.tsx`, or `.\build\*.js`.
-            if matches!(
-                chars.peek(),
-                Some('+' | '*' | '?' | '{' | ')' | ']' | '$' | '|')
-            ) {
-                return true;
+            // Treat `\d`/`\w`/`\s`/`\b` as regex only when followed by unambiguous regex syntax:
+            // `+`, `)`, `]`, `$`, or a numeric `{n}`/`{n,m}` quantifier — never valid Windows path
+            // segments or globs such as `.\src\*.ts`, `.\s*.ts`, `src\d?.rs`, or `src\s{a,b}.ts`.
+            match chars.peek().copied() {
+                Some('+' | ')' | ']' | '$') => return true,
+                Some('{') => {
+                    let _ = chars.next();
+                    if chars.peek().is_some_and(char::is_ascii_digit) {
+                        return true;
+                    }
+                }
+                _ => {}
             }
+        }
+    }
+    false
+}
+
+/// True when `|` appears inside balanced parentheses (e.g. `*.(ts|tsx)` or `^[^/]+\.(ts|tsx)$`),
+/// while allowing literal parenthesized path segments separated by top-level `|` (e.g. Next.js
+/// route groups `app/(auth)/*.tsx|app/(public)/*.tsx`).
+fn has_parenthesized_alternation(pattern: &str) -> bool {
+    let mut depth = 0usize;
+    let mut saw_pipe_at_depth: Vec<bool> = Vec::new();
+    for ch in pattern.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                saw_pipe_at_depth.push(false);
+            }
+            '|' if depth > 0 => {
+                if let Some(last) = saw_pipe_at_depth.last_mut() {
+                    *last = true;
+                }
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if saw_pipe_at_depth.pop().unwrap_or(false) {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -70,25 +103,13 @@ fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
     if pattern.starts_with('^') || pattern.ends_with('$') {
         return true;
     }
-    if [".+", "]+", ")+", "\\+", "\\?", "\\(", "\\)"]
+    if [".+", ".*\\.", "]+", ")+", "\\+", "\\?", "\\(", "\\)"]
         .iter()
         .any(|tok| pattern.contains(tok))
     {
         return true;
     }
-    if has_regex_shorthand_escape(pattern) {
-        return true;
-    }
-    if pattern.contains('(')
-        && pattern.contains(')')
-        && (pattern.contains('|') || pattern.contains("\\."))
-    {
-        return true;
-    }
-    // Only treat `\.` as a regex escaped dot when paired with unambiguous regex syntax
-    // (`+` or `(`), avoiding false positives on Windows dotfile paths like `.\.env|.\.gitignore`
-    // or mixed-separator `.\.github/workflows/*.yml`.
-    pattern.contains("\\.") && (pattern.contains('+') || pattern.contains('('))
+    has_regex_shorthand_escape(pattern) || has_parenthesized_alternation(pattern)
 }
 
 fn empty_glob_message(pattern: &str, is_negated: bool) -> &'static str {
@@ -139,7 +160,7 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
         if terms.len() >= 2 {
             let mut matchers: Vec<GlobMatcher> = Vec::new();
             for term in &terms {
-                if has_glob_meta(term)
+                if (has_glob_meta(term) || term.contains(['/', '\\']))
                     && let Ok(re) = glob_to_regex(term)
                 {
                     let match_base = !term.contains(['/', '\\']);

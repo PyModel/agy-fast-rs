@@ -2,7 +2,7 @@ use std::io::Write as _;
 
 use super::*;
 use crate::phase2::benchmark::core::types::MAX_TRANSCRIPT_LINE_BYTES;
-use crate::phase2::benchmark::load_single_analyzed_file;
+use crate::phase2::benchmark::{load_single_analyzed_file, parse_time_ms};
 
 fn planner(idx: usize, ts: &str, model: &str, input: u64) -> String {
     format!(
@@ -286,27 +286,132 @@ fn oversized_nested_tool_call_args_respects_entry_memory_cap()
 }
 
 #[test]
-fn bounded_window_parity_with_timestampless_user_input_before_generic()
+fn bounded_window_parity_with_timestampless_or_out_of_order_user_input_before_generic()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("timestampless-boundary.jsonl");
-    let file_str = path.to_string_lossy().into_owned();
-    let body = concat!(
-        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
-        "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":400,\"cache_read_tokens\":1000,",
-        "\"output_tokens\":20,\"tool_calls\":[{\"id\":\"tc-1\",\"name\":\"call_mcp_tool\",",
-        "\"args\":{\"ServerName\":\"agy-fast_fast\",\"ToolName\":\"batch_search\",\"Arguments\":{\"queries\":[]}}}]}\n",
-        "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"interleaved without timestamp\"}\n",
-        "{\"step_index\":2,\"type\":\"GENERIC\",\"tool_call_id\":\"tc-1\",",
-        "\"created_at\":\"2026-12-25T10:00:01.000Z\",\"content\":\"",
-        "match_line_content_1234567890_abcdefghijklmnopqrstuvwxyz_0123456789\"}\n"
+    let truncated_body = "ok\\n... [truncated: maxChars reached]";
+
+    // Case 1: Timestamp-less USER_INPUT between agy-fast PLANNER_RESPONSE and GENERIC result.
+    let path1 = dir.path().join("timestampless-boundary.jsonl");
+    let file1 = path1.to_string_lossy().into_owned();
+    let body1 = format!(
+        concat!(
+            "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+            "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":400,\"cache_read_tokens\":1000,",
+            "\"output_tokens\":20,\"tool_calls\":[{{\"id\":\"tc-1\",\"name\":\"call_mcp_tool\",",
+            "\"args\":{{\"ServerName\":\"agy-fast_fast\",\"ToolName\":\"batch_search\",\"Arguments\":{{\"queries\":[]}}}}}}]}}\n",
+            "{{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"interleaved without timestamp\"}}\n",
+            "{{\"step_index\":2,\"type\":\"GENERIC\",\"tool_call_id\":\"tc-1\",",
+            "\"created_at\":\"2026-12-25T10:00:01.000Z\",\"content\":\"{}\"}}\n"
+        ),
+        truncated_body
     );
-    fs::write(&path, body)?;
+    fs::write(&path1, body1)?;
 
     let since = parse_time_ms(Some("2026-12-25T09:00:00.000Z"));
     let mut cache = IncrementalTranscriptCache::new();
-    let (inc_out, _, _) = analyze_via_incremental(&mut cache, &file_str, since, None);
-    let cold_out = load_single_analyzed_file(&file_str, since, None);
-    assert_outcomes_equal(&inc_out, &cold_out);
+    let (inc1, _, _) = analyze_via_incremental(&mut cache, &file1, since, None);
+    let cold1 = load_single_analyzed_file(&file1, since, None);
+    assert_outcomes_equal(&inc1, &cold1);
+    match &inc1 {
+        AnalyzedFileOutcome::Session(s) => assert_eq!(
+            s.bench.agy_truncated_calls, 1,
+            "body-dependent agy_truncated_calls must survive timestamp-less USER_INPUT on bounded window"
+        ),
+        other => return Err(format!("expected Session, got {other:?}").into()),
+    }
+
+    // Case 2: Out-of-order earlier-timestamped USER_INPUT excluded by bounded `since_ms`.
+    let path2 = dir.path().join("out-of-order-boundary.jsonl");
+    let file2 = path2.to_string_lossy().into_owned();
+    let body2 = format!(
+        concat!(
+            "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+            "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":400,\"cache_read_tokens\":1000,",
+            "\"output_tokens\":20,\"tool_calls\":[{{\"id\":\"tc-1\",\"name\":\"call_mcp_tool\",",
+            "\"args\":{{\"ServerName\":\"agy-fast_fast\",\"ToolName\":\"batch_search\",\"Arguments\":{{\"queries\":[]}}}}}}]}}\n",
+            "{{\"step_index\":1,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-20T10:00:00.000Z\",",
+            "\"content\":\"earlier timestamp\"}}\n",
+            "{{\"step_index\":2,\"type\":\"GENERIC\",\"tool_call_id\":\"tc-1\",",
+            "\"created_at\":\"2026-12-25T10:00:01.000Z\",\"content\":\"{}\"}}\n"
+        ),
+        truncated_body
+    );
+    fs::write(&path2, body2)?;
+
+    let (inc2, _, _) = analyze_via_incremental(&mut cache, &file2, since, None);
+    let cold2 = load_single_analyzed_file(&file2, since, None);
+    assert_outcomes_equal(&inc2, &cold2);
+    match &inc2 {
+        AnalyzedFileOutcome::Session(s) => assert_eq!(
+            s.bench.agy_truncated_calls, 1,
+            "out-of-order USER_INPUT excluded by window must not drop GENERIC content"
+        ),
+        other => return Err(format!("expected Session, got {other:?}").into()),
+    }
+    // Unbounded window still includes the USER_INPUT separator -> agy_truncated_calls == 0.
+    let (inc2_all, _, _) = analyze_via_incremental(&mut cache, &file2, None, None);
+    let cold2_all = load_single_analyzed_file(&file2, None, None);
+    assert_outcomes_equal(&inc2_all, &cold2_all);
+    Ok(())
+}
+
+#[test]
+fn oversized_media_and_trailing_step_respect_entry_memory_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir()?;
+
+    // 1. Committed steps with large inline `media[].uri` (> 4 MiB total) must not be retained.
+    let media_path = dir.path().join("heavy-media.jsonl");
+    let media_str = media_path.to_string_lossy().into_owned();
+    let blob = "A".repeat(600 * 1024);
+    let mut body = String::new();
+    for i in 0..8usize {
+        let _ = writeln!(
+            body,
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-25T10:{i:02}:00.000Z\",\"input_tokens\":100,\
+             \"cache_read_tokens\":1000,\"output_tokens\":20,\
+             \"media\":[{{\"mime_type\":\"image/png\",\"uri\":\"data:image/png;base64,{blob}\"}}]}}"
+        );
+    }
+    fs::write(&media_path, &body)?;
+    let out_media = load_or_update_transcript_file(&media_str, None, None, None, true, true);
+    assert!(
+        out_media.state.is_none(),
+        "transcript with >4 MiB media[].uri must not be retained in incremental state"
+    );
+    assert_outcomes_equal(
+        &out_media.outcome,
+        &load_single_analyzed_file(&media_str, None, None),
+    );
+
+    // 2. Uncommitted trailing line pushing total past 4 MiB must also block retention.
+    let trailing_path = dir.path().join("heavy-trailing.jsonl");
+    let trailing_str = trailing_path.to_string_lossy().into_owned();
+    let chunk = "B".repeat(1_500 * 1024);
+    let trailing_body = format!(
+        "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":100,\"cache_read_tokens\":1000,\
+         \"output_tokens\":20,\"response\":\"{chunk}\"}}\n\
+         {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-25T10:01:00.000Z\",\"input_tokens\":100,\"cache_read_tokens\":1000,\
+         \"output_tokens\":20,\"response\":\"{chunk}\"}}\n\
+         {{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-25T10:02:00.000Z\",\"input_tokens\":100,\"cache_read_tokens\":1000,\
+         \"output_tokens\":20,\"response\":\"{chunk}\"}}"
+    );
+    fs::write(&trailing_path, &trailing_body)?;
+    let out_trailing = load_or_update_transcript_file(&trailing_str, None, None, None, true, true);
+    assert!(
+        out_trailing.state.is_none(),
+        "committed + uncommitted trailing step >4 MiB must not be retained in incremental state"
+    );
+    assert_outcomes_equal(
+        &out_trailing.outcome,
+        &load_single_analyzed_file(&trailing_str, None, None),
+    );
     Ok(())
 }

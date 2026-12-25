@@ -22,16 +22,66 @@ pub(super) struct AgyFastCliInvocation {
     pub(super) args: Vec<String>,
     pub(super) invoked_as_pack: bool,
     pub(super) env_chdirs: Vec<String>,
+    pub(super) env_home: EnvHomeOverride,
     pub(super) cwd_arg: Option<String>,
 }
 
+/// Effective `HOME` / `USERPROFILE` state produced by leading `env` wrapper options and assignments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum EnvVarState {
+    #[default]
+    Inherited,
+    Unset,
+    Set(String),
+}
+
+/// Tracks whether leading `env` wrappers modified the child process's home directory variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvHomeOverride {
+    pub(crate) home: EnvVarState,
+    pub(crate) userprofile: EnvVarState,
+}
+
+impl EnvHomeOverride {
+    fn clear_all(&mut self) {
+        self.home = EnvVarState::Unset;
+        self.userprofile = EnvVarState::Unset;
+    }
+
+    fn unset_key(&mut self, key: &str) {
+        match key {
+            "HOME" => self.home = EnvVarState::Unset,
+            "USERPROFILE" => self.userprofile = EnvVarState::Unset,
+            _ => {}
+        }
+    }
+
+    fn assign_token(&mut self, token: &str) {
+        let Some((key, val)) = token.split_once('=') else {
+            return;
+        };
+        let state = if val.is_empty() {
+            EnvVarState::Unset
+        } else {
+            EnvVarState::Set(val.to_owned())
+        };
+        match key {
+            "HOME" => self.home = state,
+            "USERPROFILE" => self.userprofile = state,
+            _ => {}
+        }
+    }
+}
+
 /// Verified literal `agy-fast --cli` invocation parsed for `routing-hook` attribution,
-/// including any directory changes (`cd <dir> &&`, `env -C/--chdir <dir>`, `--cwd` / JSON `"cwd"`).
+/// including any directory changes (`cd <dir> &&`, `env -C/--chdir <dir>`, `--cwd` / JSON `"cwd"`)
+/// and `env` wrapper `HOME` / `USERPROFILE` overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuaranteedCliInvocation {
     pub(crate) tool: &'static str,
     pub(crate) cd_dir: Option<String>,
     pub(crate) env_chdirs: Vec<String>,
+    pub(crate) env_home: EnvHomeOverride,
     pub(crate) cwd_arg: Option<String>,
 }
 
@@ -231,17 +281,20 @@ fn parse_agy_fast_cli_tokens(
     let mut idx = 0usize;
     let mut saw_env_wrapper = false;
     let mut env_chdirs = Vec::new();
+    let mut env_home = EnvHomeOverride::default();
     while let Some(t) = tokens.get(idx) {
         if !t.starts_quoted
             && (source == CliSource::Transcript || saw_env_wrapper)
             && re_is_match(&ENV_ASSIGN_TOKEN_RE, &t.value)
         {
-            if source == CliSource::Hook
-                && (t.has_outside_dquote_comma
+            if source == CliSource::Hook {
+                if t.has_outside_dquote_comma
                     || t.outside_dquote_eq_count != 1
-                    || t.split_piece_starts_with_dash)
-            {
-                return None;
+                    || t.split_piece_starts_with_dash
+                {
+                    return None;
+                }
+                env_home.assign_token(&t.value);
             }
             idx += 1;
             continue;
@@ -249,6 +302,7 @@ fn parse_agy_fast_cli_tokens(
         if !t.starts_quoted && t.value == "env" {
             saw_env_wrapper = true;
             idx += 1;
+            let mut wrapper_chdir: Option<String> = None;
             while let Some(f) = tokens.get(idx)
                 && !f.starts_quoted
                 && f.value.starts_with('-')
@@ -268,10 +322,14 @@ fn parse_agy_fast_cli_tokens(
                     {
                         return None;
                     }
-                    if matches!(f.value.as_str(), "-C" | "--chdir")
-                        && let Some(dir_tok) = tokens.get(idx + 1)
-                    {
-                        env_chdirs.push(dir_tok.value.clone());
+                    if let Some(arg_tok) = tokens.get(idx + 1) {
+                        if matches!(f.value.as_str(), "-C" | "--chdir") {
+                            // One `env` wrapper applies only its last `-C`/`--chdir` flag; nested
+                            // `env` wrappers compose their directory changes in order.
+                            wrapper_chdir = Some(arg_tok.value.clone());
+                        } else if source == CliSource::Hook {
+                            env_home.unset_key(&arg_tok.value);
+                        }
                     }
                     idx += 2;
                 } else if wrapper_exits(&f.value)
@@ -281,8 +339,16 @@ fn parse_agy_fast_cli_tokens(
                     // A wrapper may exit successfully without running its operand (e.g. --help).
                     return None;
                 } else {
+                    if source == CliSource::Hook
+                        && matches!(f.value.as_str(), "-" | "-i" | "--ignore-environment")
+                    {
+                        env_home.clear_all();
+                    }
                     idx += 1;
                 }
+            }
+            if let Some(dir) = wrapper_chdir {
+                env_chdirs.push(dir);
             }
             continue;
         }
@@ -411,6 +477,7 @@ fn parse_agy_fast_cli_tokens(
         args,
         invoked_as_pack,
         env_chdirs,
+        env_home,
         cwd_arg,
     })
 }
@@ -453,6 +520,7 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
         tool: inv.tool,
         cd_dir,
         env_chdirs: inv.env_chdirs,
+        env_home: inv.env_home,
         cwd_arg: inv.cwd_arg,
     })
 }

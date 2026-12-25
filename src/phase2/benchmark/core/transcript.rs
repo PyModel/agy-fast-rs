@@ -25,13 +25,164 @@ pub(super) const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
 const CREATED_AT_KEY: &[u8] = b"\"created_at\":\"";
 
-pub(super) enum ParsedJsonlLine {
+pub(super) enum ParsedStepLine {
+    Empty,
+    Full(Box<TranscriptStep>),
+    SlimGeneric(Box<TranscriptStep>),
+    Malformed,
+}
+
+/// Tracks whether the most recent `PLANNER_RESPONSE` invoked `agy-fast` or spawned a subagent,
+/// deciding when subsequent `GENERIC` tool-result lines can take the low-allocation slim parser.
+///
+/// When constructed via [`Self::for_multi_window`] (for incremental states reused across arbitrary
+/// future `[since_ms, until_ms]` windows), clearing active flags on a `USER_INPUT` or subsequent
+/// `PLANNER_RESPONSE` is permitted only while timestamps stay monotonic (`t_planner <= t_sep <= t_generic`).
+/// Because time windows are convex intervals, monotonic timestamps guarantee every window containing
+/// both a planner call and a following `GENERIC` step also contains any timestamped boundary between
+/// them. Any missing boundary timestamp or out-of-order timestamp fails closed to full parsing.
+#[derive(Debug, Clone)]
+pub(super) struct PlannerSlimTracker {
+    multi_window: bool,
+    last_planner_had_agy_fast: bool,
+    last_planner_had_spawn: bool,
+    last_planner_had_calls: bool,
+    ever_had_special_planner: bool,
+    max_seen_ts_ms: Option<i64>,
+    monotonic_timestamps: bool,
+}
+
+impl PlannerSlimTracker {
+    pub(super) const fn for_single_window() -> Self {
+        Self {
+            multi_window: false,
+            last_planner_had_agy_fast: false,
+            last_planner_had_spawn: false,
+            last_planner_had_calls: false,
+            ever_had_special_planner: false,
+            max_seen_ts_ms: None,
+            monotonic_timestamps: true,
+        }
+    }
+
+    pub(super) const fn for_multi_window() -> Self {
+        Self {
+            multi_window: true,
+            last_planner_had_agy_fast: false,
+            last_planner_had_spawn: false,
+            last_planner_had_calls: false,
+            ever_had_special_planner: false,
+            max_seen_ts_ms: None,
+            monotonic_timestamps: true,
+        }
+    }
+
+    pub(super) const fn can_attempt_slim_generic(&self) -> bool {
+        if self.last_planner_had_agy_fast || self.last_planner_had_spawn {
+            return false;
+        }
+        if self.multi_window && self.ever_had_special_planner && !self.monotonic_timestamps {
+            return false;
+        }
+        true
+    }
+
+    fn record_timestamp(&mut self, ts: Option<i64>) -> bool {
+        if let Some(t) = ts {
+            if self.max_seen_ts_ms.is_some_and(|max_t| t < max_t) {
+                self.monotonic_timestamps = false;
+                return false;
+            }
+            self.max_seen_ts_ms = Some(self.max_seen_ts_ms.map_or(t, |m| m.max(t)));
+        }
+        true
+    }
+
+    fn accept_slim_generic(&mut self, slim: &SlimGenericStep) -> bool {
+        if !self.multi_window {
+            return true;
+        }
+        let ts = parse_time_ms(slim.created_at.as_deref());
+        let ordered = self.record_timestamp(ts);
+        ordered || !self.ever_had_special_planner
+    }
+
+    /// Update tracker state for a parsed step.
+    pub(super) fn observe(&mut self, step: &TranscriptStep) {
+        let ts = parse_time_ms(step.created_at.as_deref());
+        if self.multi_window {
+            let _ = self.record_timestamp(ts);
+        }
+        let can_clear = !self.multi_window || (ts.is_some() && self.monotonic_timestamps);
+        match step.step_type.as_deref() {
+            Some("USER_INPUT") => {
+                if can_clear {
+                    self.last_planner_had_agy_fast = false;
+                    self.last_planner_had_spawn = false;
+                    self.last_planner_had_calls = false;
+                }
+            }
+            Some("SYSTEM_MESSAGE") if !self.last_planner_had_calls => {
+                if can_clear {
+                    self.last_planner_had_agy_fast = false;
+                    self.last_planner_had_spawn = false;
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                let calls = step.tool_calls.as_deref().unwrap_or(&[]);
+                let has_calls = !calls.is_empty();
+                let has_agy_fast = calls
+                    .iter()
+                    .any(|c| extract_agy_fast_tool_name(c).is_some());
+                let has_spawn = calls
+                    .iter()
+                    .any(|c| matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm")));
+                if has_agy_fast || has_spawn {
+                    self.ever_had_special_planner = true;
+                }
+                if can_clear {
+                    self.last_planner_had_calls = has_calls;
+                    self.last_planner_had_agy_fast = has_agy_fast;
+                    self.last_planner_had_spawn = has_spawn;
+                } else {
+                    self.last_planner_had_calls |= has_calls;
+                    self.last_planner_had_agy_fast |= has_agy_fast;
+                    self.last_planner_had_spawn |= has_spawn;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn parse_transcript_line_with_slim(
+    raw_line: &str,
+    has_valid_step: bool,
+    tracker: &mut PlannerSlimTracker,
+) -> ParsedStepLine {
+    if has_valid_step
+        && tracker.can_attempt_slim_generic()
+        && memmem::find(raw_line.as_bytes(), b"\"GENERIC\"").is_some()
+        && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(raw_line)
+        && slim.step_type.as_deref() == Some("GENERIC")
+        && tracker.accept_slim_generic(&slim)
+    {
+        return ParsedStepLine::SlimGeneric(Box::new(slim.into_transcript_step()));
+    }
+    match parse_transcript_jsonl_line(raw_line) {
+        ParsedJsonlLine::Empty => ParsedStepLine::Empty,
+        ParsedJsonlLine::Step(step) => ParsedStepLine::Full(step),
+        ParsedJsonlLine::Malformed => ParsedStepLine::Malformed,
+    }
+}
+
+enum ParsedJsonlLine {
     Empty,
     Step(Box<TranscriptStep>),
     Malformed,
 }
 
-pub(super) fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
+fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
         return ParsedJsonlLine::Empty;
@@ -89,10 +240,11 @@ pub fn parse_transcript_jsonl(content: &str) -> Vec<TranscriptStep> {
     load_transcript_jsonl(content).steps
 }
 
-fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+pub(super) fn drain_until_newline_counted<R: BufRead>(reader: &mut R) -> io::Result<(u64, bool)> {
+    let mut drained = 0u64;
     loop {
         let (consume_len, found) = match reader.fill_buf() {
-            Ok([]) => return Ok(()),
+            Ok([]) => return Ok((drained, false)),
             Ok(available) => available
                 .iter()
                 .position(|&b| b == b'\n')
@@ -101,30 +253,34 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
             Err(err) => return Err(err),
         };
         reader.consume(consume_len);
+        drained = drained.saturating_add(u64::try_from(consume_len).unwrap_or(u64::MAX));
         if found {
-            return Ok(());
+            return Ok((drained, true));
         }
     }
 }
 
 /// Calls `on_line` for every line (`Some(line)` when readable UTF-8 within the size cap, or
-/// `None` for oversized/non-UTF-8 lines) and returns the malformed-line count.
+/// `None` for oversized/non-UTF-8 lines) and returns `(malformed_count, bytes_read)`.
 fn for_each_transcript_line(
     file_path: &Path,
     mut on_line: impl FnMut(Option<&str>) -> bool,
-) -> io::Result<u64> {
+) -> io::Result<(u64, u64)> {
     let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
     let mut malformed = 0u64;
+    let mut total_read = 0u64;
     let mut buf = Vec::new();
     let max_read = u64::try_from(MAX_TRANSCRIPT_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     loop {
         buf.clear();
         let bytes_read = reader.by_ref().take(max_read).read_until(b'\n', &mut buf)?;
         if bytes_read == 0 {
-            return Ok(malformed);
+            return Ok((malformed, total_read));
         }
+        total_read = total_read.saturating_add(u64::try_from(bytes_read).unwrap_or(u64::MAX));
         if buf.len() > MAX_TRANSCRIPT_LINE_BYTES && !buf.ends_with(b"\n") {
-            drain_until_newline(&mut reader)?;
+            let (drained, _) = drain_until_newline_counted(&mut reader)?;
+            total_read = total_read.saturating_add(drained);
             let _ = on_line(None);
             malformed += 1;
             continue;
@@ -145,7 +301,7 @@ pub(super) fn load_transcript_jsonl_file_detailed(
 ) -> io::Result<(LoadedSession, u64)> {
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
-    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+    let (malformed, _) = for_each_transcript_line(file_path, |maybe_line| {
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
             return false;
@@ -163,11 +319,11 @@ pub(super) fn load_transcript_jsonl_file_detailed(
 
 /// The two fields that decide whether a line matters to a bounded window.
 #[derive(Deserialize)]
-struct StepHeader<'a> {
+pub(super) struct StepHeader<'a> {
     #[serde(rename = "type", borrow, default)]
-    step_type: Option<Cow<'a, str>>,
+    pub(super) step_type: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
-    created_at: Option<Cow<'a, str>>,
+    pub(super) created_at: Option<Cow<'a, str>>,
 }
 
 struct WindowedTranscript {
@@ -175,6 +331,7 @@ struct WindowedTranscript {
     /// At least one line was a valid step, inside the window or not.
     has_valid_step: bool,
     malformed: u64,
+    bytes_read: u64,
 }
 
 /// Minimal fields needed for non-`agy-fast` `GENERIC` steps so `serde_json` skips large tool
@@ -182,20 +339,20 @@ struct WindowedTranscript {
 #[derive(Deserialize)]
 #[serde(default)]
 #[derive(Default)]
-pub(super) struct SlimGenericStep {
+struct SlimGenericStep {
     step_index: Option<serde_json::Value>,
     id: Option<serde_json::Value>,
     call_id: Option<serde_json::Value>,
     tool_call_id: Option<serde_json::Value>,
     #[serde(rename = "type")]
-    pub(super) step_type: Option<String>,
+    step_type: Option<String>,
     status: Option<String>,
     created_at: Option<String>,
     media: Option<Vec<TranscriptMedia>>,
 }
 
 impl SlimGenericStep {
-    pub(super) fn into_transcript_step(self) -> TranscriptStep {
+    fn into_transcript_step(self) -> TranscriptStep {
         TranscriptStep {
             step_index: self.step_index,
             id: self.id,
@@ -222,10 +379,8 @@ fn load_windowed_transcript(
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
-    let mut last_planner_had_agy_fast = false;
-    let mut last_planner_had_spawn = false;
-    let mut last_planner_had_calls = false;
-    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+    let mut tracker = PlannerSlimTracker::for_single_window();
+    let (malformed, bytes_read) = for_each_transcript_line(file_path, |maybe_line| {
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
             return false;
@@ -238,56 +393,27 @@ fn load_windowed_transcript(
         {
             return true;
         }
-        if has_valid_step
-            && !last_planner_had_agy_fast
-            && !last_planner_had_spawn
-            && memmem::find(line.as_bytes(), b"\"GENERIC\"").is_some()
-            && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(line)
-            && slim.step_type.as_deref() == Some("GENERIC")
-        {
-            let step = slim.into_transcript_step();
-            if window.contains(step.created_at.as_deref()) {
-                steps.push(step);
-            }
-            return true;
-        }
-        match parse_transcript_jsonl_line(line) {
-            ParsedJsonlLine::Step(step) => {
-                has_valid_step = true;
-                scan.observe(&step);
-                let in_window = window.contains(step.created_at.as_deref());
-                if in_window {
-                    match step.step_type.as_deref() {
-                        Some("USER_INPUT") => {
-                            last_planner_had_agy_fast = false;
-                            last_planner_had_spawn = false;
-                            last_planner_had_calls = false;
-                        }
-                        Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
-                            last_planner_had_agy_fast = false;
-                            last_planner_had_spawn = false;
-                        }
-                        Some("PLANNER_RESPONSE") => {
-                            let calls = step.tool_calls.as_deref().unwrap_or(&[]);
-                            last_planner_had_calls = !calls.is_empty();
-                            last_planner_had_agy_fast = calls
-                                .iter()
-                                .any(|c| extract_agy_fast_tool_name(c).is_some());
-                            last_planner_had_spawn = calls.iter().any(|c| {
-                                matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm"))
-                            });
-                        }
-                        _ => {}
-                    }
+        match parse_transcript_line_with_slim(line, has_valid_step, &mut tracker) {
+            ParsedStepLine::SlimGeneric(step) => {
+                if window.contains(step.created_at.as_deref()) {
                     steps.push(*step);
                 }
                 true
             }
-            ParsedJsonlLine::Malformed => {
+            ParsedStepLine::Full(step) => {
+                has_valid_step = true;
+                scan.observe(&step);
+                if window.contains(step.created_at.as_deref()) {
+                    tracker.observe(&step);
+                    steps.push(*step);
+                }
+                true
+            }
+            ParsedStepLine::Malformed => {
                 scan.observe_unparsed_line();
                 false
             }
-            ParsedJsonlLine::Empty => true,
+            ParsedStepLine::Empty => true,
         }
     })?;
     Ok(WindowedTranscript {
@@ -297,6 +423,7 @@ fn load_windowed_transcript(
         },
         has_valid_step,
         malformed,
+        bytes_read,
     })
 }
 
@@ -422,26 +549,32 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
+fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (LoadedOutcome, u64) {
     let path = Path::new(file);
     if window
         .since_ms
         .is_some_and(|since| !may_reach_window(path, since))
     {
-        return LoadedOutcome::Empty;
+        return (LoadedOutcome::Empty, 0);
     }
     let loaded = match load_windowed_transcript(path, window) {
         Ok(res) => res,
-        Err(err) => return LoadedOutcome::Skipped(make_skipped_entry(file, &err)),
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
     };
+    let bytes_read = loaded.bytes_read;
     if !loaded.has_valid_step && loaded.malformed > 0 {
         let malformed = loaded.malformed;
         let suffix = if malformed == 1 { "" } else { "s" };
-        return LoadedOutcome::Skipped(SkippedTranscriptFile {
-            path: file.to_string(),
-            reason: format!("corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"),
-            code: None,
-        });
+        return (
+            LoadedOutcome::Skipped(SkippedTranscriptFile {
+                path: file.to_string(),
+                reason: format!(
+                    "corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"
+                ),
+                code: None,
+            }),
+            bytes_read,
+        );
     }
     if !loaded
         .session
@@ -449,9 +582,13 @@ fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome 
         .iter()
         .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
     {
-        return LoadedOutcome::Empty;
+        return (LoadedOutcome::Empty, bytes_read);
     }
-    LoadedOutcome::Session(loaded.session)
+    (LoadedOutcome::Session(loaded.session), bytes_read)
+}
+
+fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
+    load_single_transcript_file_counted(file, window).0
 }
 
 pub fn load_sessions_from_files(
@@ -549,16 +686,16 @@ pub enum AnalyzedFileOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-/// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
-/// drop the raw [`LoadedSession`] before returning.
-#[must_use]
-pub fn load_single_analyzed_file(
+/// Load a single transcript file within `[since_ms, until_ms]`, returning both the analyzed
+/// outcome and exact byte count read from disk without retaining raw steps past analysis.
+pub(super) fn load_single_analyzed_file_counted(
     file: &str,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-) -> AnalyzedFileOutcome {
+) -> (AnalyzedFileOutcome, u64) {
     let window = TimeWindow { since_ms, until_ms };
-    match load_single_transcript_file(file, window) {
+    let (loaded, bytes_read) = load_single_transcript_file_counted(file, window);
+    let outcome = match loaded {
         LoadedOutcome::Session(session) => {
             let path = Path::new(file);
             let surface = classify_transcript_surface(path);
@@ -571,7 +708,19 @@ pub fn load_single_analyzed_file(
         }
         LoadedOutcome::Empty => AnalyzedFileOutcome::Empty,
         LoadedOutcome::Skipped(sk) => AnalyzedFileOutcome::Skipped(sk),
-    }
+    };
+    (outcome, bytes_read)
+}
+
+/// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
+/// drop the raw [`LoadedSession`] before returning.
+#[must_use]
+pub fn load_single_analyzed_file(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> AnalyzedFileOutcome {
+    load_single_analyzed_file_counted(file, since_ms, until_ms).0
 }
 
 fn load_analyzed_sessions(

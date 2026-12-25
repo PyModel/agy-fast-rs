@@ -8,13 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::phase2::benchmark::TickParsedCache;
-use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns};
+use crate::phase2::dashboard::corpus_cache::{
+    CorpusDiscoveryCache, SharedRefreshCaches, system_now_ns,
+};
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
 
 use super::{
-    CachedWindowSnapshot, REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState,
-    TRANSCRIPT_POLL_EVERY_TICKS, WindowKey, snap_from_refresh, upsert_window,
+    CachedWindowSnapshot, CorpusCachePool, REDISCOVER_EVERY_TICKS, ScanProgress,
+    SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS, WindowKey, snap_from_refresh, upsert_window,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,8 +104,11 @@ pub(super) fn run_watcher_loop(
             && state.transcript_ready.load(Ordering::Acquire)
         {
             last_transcript = Instant::now();
-            if let Ok(mut guard) = state.corpus_caches.lock() {
-                let (caches, incremental_cache) = &mut *guard;
+            if let Ok(mut pool) = state.corpus_caches.lock() {
+                let CorpusCachePool {
+                    windows: caches,
+                    incremental: incremental_cache,
+                } = &mut *pool;
                 let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
                 let mut discovered =
                     discovery_cache.discover(&state.transcript_roots, system_now_ns());
@@ -119,8 +124,10 @@ pub(super) fn run_watcher_loop(
                         None,
                         false,
                         &system_now_ns,
-                        Some(incremental_cache),
-                        Some(&mut tick_cache),
+                        Some(SharedRefreshCaches {
+                            incremental: incremental_cache,
+                            tick: Some(&mut tick_cache),
+                        }),
                     );
                     any_stale |= needs_rescan;
                     if result.changed {
@@ -148,8 +155,10 @@ pub(super) fn run_watcher_loop(
                             None,
                             had_pass1,
                             &system_now_ns,
-                            Some(incremental_cache),
-                            Some(&mut tick_cache),
+                            Some(SharedRefreshCaches {
+                                incremental: incremental_cache,
+                                tick: Some(&mut tick_cache),
+                            }),
                         );
                         if result.changed || had_pass1 {
                             if *key == init_key {

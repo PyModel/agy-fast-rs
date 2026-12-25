@@ -84,6 +84,12 @@ struct WindowCacheEntry {
     last_used: Arc<AtomicU64>,
 }
 
+/// Shared pool holding per-window corpus caches alongside one authoritative incremental parse cache.
+struct CorpusCachePool {
+    windows: Vec<(WindowKey, WindowCacheEntry)>,
+    incremental: IncrementalTranscriptCache,
+}
+
 type WindowKey = (Option<i64>, Option<i64>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,10 +163,7 @@ struct SharedDashboardState {
     telemetry_stores: RwLock<Vec<SourceEvents>>,
     telemetry_ms: Mutex<f64>,
     telemetry_version: AtomicU64,
-    corpus_caches: Mutex<(
-        Vec<(WindowKey, WindowCacheEntry)>,
-        IncrementalTranscriptCache,
-    )>,
+    corpus_caches: Mutex<CorpusCachePool>,
     window_access_seq: AtomicU64,
     windows: RwLock<Vec<(WindowKey, Arc<CachedWindowSnapshot>)>>,
     cached_unfiltered_json: RwLock<Vec<CachedSerializedJson>>,
@@ -277,10 +280,13 @@ impl SharedDashboardState {
                 .store(self.next_access_seq(), Ordering::Relaxed);
             return Some(pinned);
         }
-        let Ok(mut guard) = self.corpus_caches.lock() else {
+        let Ok(mut pool) = self.corpus_caches.lock() else {
             return None;
         };
-        let (caches, incremental_cache) = &mut *guard;
+        let CorpusCachePool {
+            windows: caches,
+            incremental: incremental_cache,
+        } = &mut *pool;
         // Re-check under lock to avoid duplicate cold scans from concurrent tabs.
         if !force_sync
             && let Some(pinned) = self
@@ -535,10 +541,10 @@ impl DashboardServer {
             telemetry_stores: RwLock::new(Vec::new()),
             telemetry_ms: Mutex::new(0.0),
             telemetry_version: AtomicU64::new(1),
-            corpus_caches: Mutex::new((
-                Vec::with_capacity(MAX_CACHED_WINDOWS),
-                IncrementalTranscriptCache::new(),
-            )),
+            corpus_caches: Mutex::new(CorpusCachePool {
+                windows: Vec::with_capacity(MAX_CACHED_WINDOWS),
+                incremental: IncrementalTranscriptCache::new(),
+            }),
             window_access_seq: AtomicU64::new(0),
             windows: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
             cached_unfiltered_json: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
@@ -582,8 +588,11 @@ impl DashboardServer {
                     }
                     cb_state.bump_notify();
                 };
-                if let Ok(mut guard) = scan_state.corpus_caches.lock() {
-                    let (caches, incremental_cache) = &mut *guard;
+                if let Ok(mut pool) = scan_state.corpus_caches.lock() {
+                    let CorpusCachePool {
+                        windows: caches,
+                        incremental: incremental_cache,
+                    } = &mut *pool;
                     let key = (win.since_ms, win.until_ms);
                     let seq = scan_state.next_access_seq();
                     let entry = cache_entry_for(caches, key, win, seq);

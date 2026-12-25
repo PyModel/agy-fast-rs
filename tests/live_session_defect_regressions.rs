@@ -240,20 +240,29 @@ async fn f3_glob_top_level_prefix_windows_sep_regex_hint_and_schema() -> TestRes
     Ok(())
 }
 
-/// F3 follow-up: `looks_like_regex_glob_pattern` must not false-positive on valid `.*` filename
-/// globs or Windows backslash segments (`\src`, `\docs`, `\web`, `\build`, `.\.env`), while
-/// still hinting on unambiguous regex escapes like `foo\d+\.ts`.
+/// F3 follow-up: `looks_like_regex_glob_pattern` and `build_glob_fallback_plan` must not
+/// false-positive on valid `.*` filename globs, Windows backslash segments (`\src`, `\web`,
+/// `.\.env`, `.\s*.ts`, `src\s{a,b}.ts`), or Next.js route-group parentheses (`app/(auth)`),
+/// while still hinting on unambiguous regex patterns (`foo\d+\.ts`, `src/.*\.rs`, `*.(ts|tsx)`).
 #[tokio::test]
 async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let src = tmp.path().join("src");
     let web = tmp.path().join("apps/web");
+    let auth_group = tmp.path().join("app/(auth)");
+    let public_group = tmp.path().join("app/(public)");
     fs::create_dir_all(&src)?;
     fs::create_dir_all(&web)?;
+    fs::create_dir_all(&auth_group)?;
+    fs::create_dir_all(&public_group)?;
     fs::write(src.join("index.ts"), "export const i = 1;\n")?;
     fs::write(src.join("app.tsx"), "export const a = 2;\n")?;
     fs::write(web.join("page.ts"), "export const p = 3;\n")?;
     fs::write(web.join("view.tsx"), "export const v = 4;\n")?;
+    fs::write(auth_group.join("login.tsx"), "export const l = 5;\n")?;
+    fs::write(public_group.join("home.tsx"), "export const h = 6;\n")?;
+    fs::write(tmp.path().join("s_root.ts"), "export const s = 7;\n")?;
+    fs::write(tmp.path().join("w_root.ts"), "export const w = 8;\n")?;
     fs::write(tmp.path().join(".env"), "KEY=1\n")?;
     fs::write(tmp.path().join(".gitignore"), "node_modules/\n")?;
 
@@ -266,17 +275,29 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
             { "type": "glob", "pattern": "apps\\web\\*.ts|apps\\web\\*.tsx" },
             { "type": "glob", "pattern": ".\\.env|.\\.gitignore" },
             { "type": "glob", "pattern": ".\\.github/workflows/*.yml" },
-            { "type": "glob", "path": "src", "pattern": "foo\\d+\\.ts" }
+            { "type": "glob", "path": "src", "pattern": "foo\\d+\\.ts" },
+            { "type": "glob", "pattern": ".\\s*.ts|.\\w*.ts" },
+            { "type": "glob", "pattern": "src\\s{a,b}.ts" },
+            { "type": "glob", "pattern": "app/(auth)/*.tsx|app/(public)/*.tsx" },
+            { "type": "glob", "pattern": "src/.*\\.rs" },
+            { "type": "glob", "path": "src", "pattern": "*.(ts|tsx)" }
         ]
     });
     let res = run_batch_search(args.as_object().ok_or("args")?, tmp.path()).await;
     assert!(!res.is_error, "{}", res.text);
 
     let sections: Vec<&str> = res.text.split("## Query ").skip(1).collect();
-    assert_eq!(sections.len(), 7, "{}", res.text);
+    assert_eq!(sections.len(), 12, "{}", res.text);
+    let body_of = |idx: usize| -> &str {
+        sections
+            .get(idx)
+            .copied()
+            .and_then(|s| s.split_once('\n').map(|(_, b)| b))
+            .unwrap_or("")
+    };
 
     // 1. `index.*|app.*` expands `|` and matches both files.
-    let q1 = sections.first().copied().unwrap_or("");
+    let q1 = body_of(0);
     assert!(
         q1.contains("src/index.ts") && q1.contains("src/app.tsx"),
         "{q1}"
@@ -284,12 +305,12 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
     assert!(!q1.contains("not regex syntax"), "{q1}");
 
     // 2. Valid 0-match `missing.*` returns plain `(no files matched)` without regex hint.
-    let q2 = sections.get(1).copied().unwrap_or("");
+    let q2 = body_of(1);
     assert!(q2.contains("(no files matched)"), "{q2}");
     assert!(!q2.contains("not regex syntax"), "{q2}");
 
     // 3. Windows `.\src\*.ts|.\src\*.tsx` is NOT mistaken for `\s` regex shorthand.
-    let q3 = sections.get(2).copied().unwrap_or("");
+    let q3 = body_of(2);
     assert!(
         q3.contains("src/index.ts") && q3.contains("src/app.tsx"),
         "{q3}"
@@ -297,26 +318,56 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
     assert!(!q3.contains("not regex syntax"), "{q3}");
 
     // 4. Windows `apps\web\*.ts|apps\web\*.tsx` is NOT mistaken for `\w` regex shorthand.
-    let q4 = sections.get(3).copied().unwrap_or("");
+    let q4 = body_of(3);
     assert!(
         q4.contains("apps/web/page.ts") && q4.contains("apps/web/view.tsx"),
         "{q4}"
     );
     assert!(!q4.contains("not regex syntax"), "{q4}");
 
-    // 5. Windows dotfiles `.\.env|.\.gitignore` is NOT mistaken for regex `\.`.
-    let q5 = sections.get(4).copied().unwrap_or("");
-    assert!(q5.contains(".env") && q5.contains(".gitignore"), "{q5}");
-    assert!(!q5.contains("not regex syntax"), "{q5}");
+    // 5. Windows dotfiles `.\.env|.\.gitignore` must actually match `.env` and `.gitignore`
+    //    in the result body (not merely echo them in the query header).
+    let q5 = body_of(4);
+    assert!(q5.contains("auto-expanded regex '|'"), "{q5}");
+    assert!(q5.lines().any(|l| l == ".env"), "{q5}");
+    assert!(q5.lines().any(|l| l == ".gitignore"), "{q5}");
+    assert!(!q5.contains("(no files matched"), "{q5}");
 
     // 6. Mixed-separator dotdir glob returns plain `(no files matched)`, not regex hint.
-    let q6 = sections.get(5).copied().unwrap_or("");
+    let q6 = body_of(5);
     assert!(q6.contains("(no files matched)"), "{q6}");
     assert!(!q6.contains("not regex syntax"), "{q6}");
 
     // 7. Real regex `foo\d+\.ts` still emits the actionable regex hint.
-    let q7 = sections.get(6).copied().unwrap_or("");
+    let q7 = body_of(6);
     assert!(q7.contains("not regex syntax"), "{q7}");
+
+    // 8. 1-letter Windows glob prefix `.\s*.ts|.\w*.ts` expands `|` and matches both files.
+    let q8 = body_of(7);
+    assert!(q8.contains("auto-expanded regex '|'"), "{q8}");
+    assert!(q8.lines().any(|l| l == "s_root.ts"), "{q8}");
+    assert!(q8.lines().any(|l| l == "w_root.ts"), "{q8}");
+    assert!(!q8.contains("not regex syntax"), "{q8}");
+
+    // 9. Valid 0-match Windows brace glob `src\s{a,b}.ts` returns plain `(no files matched)`.
+    let q9 = body_of(8);
+    assert!(q9.contains("(no files matched)"), "{q9}");
+    assert!(!q9.contains("not regex syntax"), "{q9}");
+
+    // 10. Next.js route-group parentheses `app/(auth)/*.tsx|app/(public)/*.tsx` expand `|`.
+    let q10 = body_of(9);
+    assert!(q10.contains("auto-expanded regex '|'"), "{q10}");
+    assert!(q10.lines().any(|l| l == "app/(auth)/login.tsx"), "{q10}");
+    assert!(q10.lines().any(|l| l == "app/(public)/home.tsx"), "{q10}");
+    assert!(!q10.contains("not regex syntax"), "{q10}");
+
+    // 11. Bare regex `src/.*\.rs` emits the actionable regex hint.
+    let q11 = body_of(10);
+    assert!(q11.contains("not regex syntax"), "{q11}");
+
+    // 12. Parenthesized regex alternation `*.(ts|tsx)` emits the actionable regex hint.
+    let q12 = body_of(11);
+    assert!(q12.contains("not regex syntax"), "{q12}");
     Ok(())
 }
 
@@ -441,6 +492,48 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         })),
     )?;
 
+    // 8. Single `env` wrapper with multiple `-C` flags applies only its last `-C` (matches GNU env).
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c8",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "env -C target_repo -C . agy-fast-mcp --cli search --text foo"
+            }
+        })),
+    )?;
+
+    // 9. Nested `env -C` wrappers compose their directory changes in order.
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c9",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "env -C target_repo env -C nested_pkg agy-fast-mcp --cli search --text foo"
+            }
+        })),
+    )?;
+
+    // 10. `env HOME=<alt>` resolves `--cwd "~"` against the child's HOME, not the hook's HOME.
+    // Use POSIX slashes inside double quotes so Windows runners with `RUNNER~1` or spaces in TEMP
+    // pass the strict cross-shell hook tokenizer.
+    let ws_target_posix = ws_target.to_string_lossy().replace('\\', "/");
+    let alt_home_cmd = format!(
+        "env HOME=\"{ws_target_posix}\" USERPROFILE=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~\" --text foo"
+    );
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c10",
+            "name": "run_command",
+            "args": {
+                "CommandLine": alt_home_cmd
+            }
+        })),
+    )?;
+
     let attr_file = home
         .join(".gemini")
         .join("cache")
@@ -453,7 +546,11 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         .filter(|l| !l.trim().is_empty())
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    assert_eq!(events.len(), 7, "expected 7 hook attribution events: {raw}");
+    assert_eq!(
+        events.len(),
+        10,
+        "expected 10 hook attribution events: {raw}"
+    );
 
     let ws_session_hash = hash_workspace(&ws_session);
     let ws_target_hash = hash_workspace(&ws_target);
@@ -461,7 +558,7 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
     assert_ne!(ws_session_hash, ws_target_hash);
     assert_ne!(ws_target_hash, ws_nested_hash);
 
-    let expected: [(&str, &str); 7] = [
+    let expected: [(&str, &str); 10] = [
         ("batch_search", &ws_target_hash),
         ("quick_outline", &ws_target_hash),
         ("read_slices", &ws_target_hash),
@@ -469,6 +566,9 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         ("batch_search", &ws_nested_hash),
         ("quick_outline", &ws_target_hash),
         ("batch_search", &ws_nested_hash),
+        ("batch_search", &ws_session_hash),
+        ("batch_search", &ws_nested_hash),
+        ("batch_search", &ws_target_hash),
     ];
     for (idx, (ev, (exp_tool, exp_ws))) in events.iter().zip(expected).enumerate() {
         assert_eq!(ev.tool, HOOK_ATTRIBUTION_TOOL, "event {idx}");
@@ -480,6 +580,36 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         assert_eq!(
             ev.ws, exp_ws,
             "event {idx} ({exp_tool}) hashed wrong workspace (session={ws_session_hash})"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        // 11. `cd` across a symlink resolves `--cwd ..` from the physical target directory,
+        // matching `std::env::current_dir()` inside the spawned CLI process.
+        let nested_holder = ws_session.join("holder/deep");
+        fs::create_dir_all(&nested_holder)?;
+        let link_path = nested_holder.join("to_target");
+        std::os::unix::fs::symlink(&ws_target, &link_path)?;
+        post_hook(
+            &home,
+            &base_payload(json!({
+                "id": "c11",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "cd holder/deep/to_target && agy-fast-mcp --cli search --cwd .. --text foo"
+                }
+            })),
+        )?;
+        let updated = fs::read_to_string(&attr_file)?;
+        let last_line = updated
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .ok_or("missing symlink attribution event")?;
+        let last: TelemetryEvent = serde_json::from_str(last_line)?;
+        assert_eq!(
+            last.ws, ws_session_hash,
+            "cd across symlink followed by --cwd .. must resolve against physical target parent"
         );
     }
     Ok(())

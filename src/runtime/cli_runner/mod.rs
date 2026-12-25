@@ -231,6 +231,14 @@ pub(crate) enum HookCliExecCheck {
     Runs { cwd_override: Option<String> },
 }
 
+pub(super) fn trimmed_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(js_trim).filter(|s| !s.is_empty())
+}
+
+pub(super) fn extract_json_cwd(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    trimmed_non_empty(map.get("cwd").and_then(Value::as_str))
+}
+
 /// Validates guaranteed-hook CLI arguments (returning [`HookCliExecCheck::Aborts`] if the real
 /// `--cli` front-door would exit with help or abort during pure in-memory pre-execution
 /// validation) and returns any explicit `cwd` override (`--cwd`, else inline `--json`/`--json-b64`
@@ -249,18 +257,10 @@ pub(crate) fn check_guaranteed_cli_exec(
     let Ok(json_input) = payload::validate_inline_json_input(tool, &opts) else {
         return HookCliExecCheck::Aborts;
     };
-    let cli_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let cli_cwd = trimmed_non_empty(opts.cwd.as_deref()).map(str::to_owned);
     let json_cwd = json_input
         .as_ref()
-        .and_then(|m| m.get("cwd"))
-        .and_then(Value::as_str)
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
+        .and_then(extract_json_cwd)
         .map(str::to_owned);
     if opts.input_file.is_some() {
         return HookCliExecCheck::Runs {

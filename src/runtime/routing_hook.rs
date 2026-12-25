@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::phase2::benchmark::core::{
-    count_readonly_searches, extract_guaranteed_agy_fast_cli_invocation, is_agy_fast_cli_command,
+    EnvHomeOverride, EnvVarState, count_readonly_searches,
+    extract_guaranteed_agy_fast_cli_invocation, is_agy_fast_cli_command,
 };
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
@@ -31,7 +32,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
-use crate::utils::session_workspace::{is_subagent_session, resolve_home_from_env};
+use crate::utils::session_workspace::{is_subagent_session, resolve_tilde_path};
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
 use crate::utils::utf16::js_trim;
 
@@ -373,28 +374,77 @@ fn extract_mcp_arguments_map(
     }
 }
 
-/// Resolves an MCP tool's explicit `cwd` argument using the same tilde + relative resolution
-/// rules as `mcp_server_core::CwdResolver::resolve`, so `hook-attributions.jsonl` hashes the
-/// exact workspace directory recorded in `events.jsonl`.
-fn resolve_mcp_cwd(raw: &str, base_workspace: &Path) -> Option<PathBuf> {
-    let trimmed = js_trim(raw);
-    if trimmed.is_empty() {
-        return None;
+fn canonical_or_lexical(path: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn resolve_env_home_for_child(env_home: &EnvHomeOverride, base: &Path) -> Option<PathBuf> {
+    let order: [(&EnvVarState, &str); 2] = if cfg!(windows) {
+        [
+            (&env_home.userprofile, "USERPROFILE"),
+            (&env_home.home, "HOME"),
+        ]
+    } else {
+        [
+            (&env_home.home, "HOME"),
+            (&env_home.userprofile, "USERPROFILE"),
+        ]
+    };
+    for (state, key) in order {
+        match state {
+            EnvVarState::Set(val) => {
+                let p = PathBuf::from(val);
+                return Some(if p.is_absolute() {
+                    normalize_lexical(&p)
+                } else {
+                    normalize_lexical(&base.join(p))
+                });
+            }
+            EnvVarState::Inherited => {
+                if let Some(val) = std::env::var_os(key)
+                    && !val.is_empty()
+                {
+                    let p = PathBuf::from(val);
+                    return Some(if p.is_absolute() {
+                        normalize_lexical(&p)
+                    } else {
+                        normalize_lexical(&base.join(p))
+                    });
+                }
+            }
+            EnvVarState::Unset => {}
+        }
     }
+    None
+}
+
+fn resolve_cli_cwd_arg(raw: &str, base: &Path, env_home: &EnvHomeOverride) -> PathBuf {
+    let trimmed = js_trim(raw);
     if trimmed == "~" {
-        return Some(
-            resolve_home_from_env(None)
-                .unwrap_or_else(|| resolve_path(trimmed, Some(base_workspace))),
-        );
+        return resolve_env_home_for_child(env_home, base)
+            .unwrap_or_else(|| normalize_lexical(&base.join(trimmed)));
     }
     if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = resolve_home_from_env(None)
     {
-        return Some(normalize_lexical(&home.join(rest)));
+        return match resolve_env_home_for_child(env_home, base) {
+            Some(home) => normalize_lexical(&home.join(rest)),
+            None => normalize_lexical(&base.join(trimmed)),
+        };
     }
-    Some(resolve_path(trimmed, Some(base_workspace)))
+    resolve_path(trimmed, Some(base))
+}
+
+fn workspace_from_mcp_args(
+    args_map: Option<&serde_json::Map<String, Value>>,
+    base_workspace: &Path,
+) -> PathBuf {
+    args_map
+        .and_then(|map| map.get("cwd"))
+        .and_then(Value::as_str)
+        .and_then(|raw| resolve_tilde_path(raw, Some(base_workspace), None))
+        .unwrap_or_else(|| base_workspace.to_path_buf())
 }
 
 fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<ObservedAgyFastCall> {
@@ -412,16 +462,16 @@ fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<Ob
                 .filter(|s| !s.is_empty())
                 .map_or_else(
                     || base_workspace.to_path_buf(),
-                    |dir| resolve_path(dir, Some(base_workspace)),
+                    |dir| canonical_or_lexical(resolve_path(dir, Some(base_workspace))),
                 );
             if let Some(ref dir) = inv.cd_dir {
-                effective = resolve_path(dir, Some(&effective));
+                effective = canonical_or_lexical(resolve_path(dir, Some(&effective)));
             }
             for dir in &inv.env_chdirs {
-                effective = resolve_path(dir, Some(&effective));
+                effective = canonical_or_lexical(resolve_path(dir, Some(&effective)));
             }
             if let Some(ref dir) = inv.cwd_arg {
-                effective = resolve_path(dir, Some(&effective));
+                effective = resolve_cli_cwd_arg(dir, &effective, &inv.env_home);
             }
             Some(ObservedAgyFastCall {
                 tool: inv.tool,
@@ -451,24 +501,14 @@ fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<Ob
                 matched_tool = canonical_agy_fast_tool(name);
             }
             let tool = matched_tool?;
-            let workspace = extract_mcp_arguments_map(obj)
-                .and_then(|inner| {
-                    inner
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .and_then(|raw| resolve_mcp_cwd(raw, base_workspace))
-                })
-                .unwrap_or_else(|| base_workspace.to_path_buf());
+            let inner = extract_mcp_arguments_map(obj);
+            let workspace = workspace_from_mcp_args(inner.as_ref(), base_workspace);
             Some(ObservedAgyFastCall { tool, workspace })
         }
         Some(name) if name.starts_with("mcp_agy-fast_") => {
             let tool = canonical_agy_fast_tool(name)?;
-            let workspace = args
-                .and_then(Value::as_object)
-                .and_then(|obj| obj.get("cwd"))
-                .and_then(Value::as_str)
-                .and_then(|raw| resolve_mcp_cwd(raw, base_workspace))
-                .unwrap_or_else(|| base_workspace.to_path_buf());
+            let workspace =
+                workspace_from_mcp_args(args.and_then(Value::as_object), base_workspace);
             Some(ObservedAgyFastCall { tool, workspace })
         }
         _ => None,

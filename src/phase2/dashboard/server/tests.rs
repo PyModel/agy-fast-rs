@@ -107,10 +107,14 @@ fn startup_scan_and_secondary_window_share_single_incremental_cache()
     };
     let _ = server.state.build_snapshot_json(&secondary, true)?;
 
-    if let Ok(guard) = server.state.corpus_caches.lock() {
-        let (caches, shared_inc) = &*guard;
-        assert_eq!(caches.len(), 2);
-        for (_, entry) in caches {
+    {
+        let pool = server
+            .state
+            .corpus_caches
+            .lock()
+            .map_err(|_| "corpus_caches mutex poisoned")?;
+        assert_eq!(pool.windows.len(), 2);
+        for (_, entry) in &pool.windows {
             assert_eq!(
                 entry.cache.incremental_stats(),
                 crate::phase2::benchmark::IncrementalParseStats::default(),
@@ -118,9 +122,10 @@ fn startup_scan_and_secondary_window_share_single_incremental_cache()
             );
         }
         assert!(
-            shared_inc.stats().full_parses == 1 && shared_inc.stats().incremental_hits >= 1,
+            pool.incremental.stats().full_parses == 1
+                && pool.incremental.stats().incremental_hits >= 1,
             "startup scan must seed shared incremental cache and secondary window must hit it: {:?}",
-            shared_inc.stats()
+            pool.incremental.stats()
         );
     }
     server.shutdown();

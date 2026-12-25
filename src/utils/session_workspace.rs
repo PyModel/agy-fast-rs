@@ -218,6 +218,32 @@ fn expand_leading_tilde(raw: &str, env: Option<&HashMap<String, String>>) -> Str
     raw.to_string()
 }
 
+/// Trims `raw` and resolves `~`, `~/...`, or `~\...` against `resolve_home_from_env(env)`,
+/// falling back to `resolve_path(trimmed, base)` for ordinary absolute or relative paths.
+/// Returns `None` when `raw` is empty or whitespace-only.
+#[must_use]
+pub(crate) fn resolve_tilde_path(
+    raw: &str,
+    base: Option<&Path>,
+    env: Option<&HashMap<String, String>>,
+) -> Option<PathBuf> {
+    let trimmed = crate::utils::utf16::js_trim(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(resolve_home_from_env(env).unwrap_or_else(|| resolve_path(trimmed, base)));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = resolve_home_from_env(env)
+    {
+        return Some(normalize_lexical(&home.join(rest)));
+    }
+    Some(resolve_path(trimmed, base))
+}
+
 #[expect(
     clippy::implicit_hasher,
     reason = "callers pass Option::None without hasher turbofish"

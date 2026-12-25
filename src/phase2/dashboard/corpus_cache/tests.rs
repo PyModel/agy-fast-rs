@@ -527,8 +527,10 @@ fn shared_incremental_and_tick_cache_reuses_single_parse_across_windows() -> std
             None,
             true,
             &|| now_tick1,
-            Some(&mut incremental),
-            Some(&mut tick1),
+            Some(super::SharedRefreshCaches {
+                incremental: &mut incremental,
+                tick: Some(&mut tick1),
+            }),
         );
         assert!(!stale);
         let cold = TranscriptCorpusCache::new().refresh_corpus(&roots, win, None);
@@ -562,8 +564,10 @@ fn shared_incremental_and_tick_cache_reuses_single_parse_across_windows() -> std
             None,
             true,
             &|| now_tick2,
-            Some(&mut incremental),
-            Some(&mut tick2),
+            Some(super::SharedRefreshCaches {
+                incremental: &mut incremental,
+                tick: Some(&mut tick2),
+            }),
         );
         assert!(!stale);
         assert!(res.changed);
@@ -627,8 +631,10 @@ fn tick_cache_preserves_unsettled_read_timestamp_across_windows() -> std::io::Re
         None,
         true,
         &|| mtime_ns + 1_500_000_000,
-        Some(&mut incremental),
-        Some(&mut tick),
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick),
+        }),
     );
     assert_eq!(r1.sessions.len(), 1);
     assert_eq!(
@@ -644,8 +650,10 @@ fn tick_cache_preserves_unsettled_read_timestamp_across_windows() -> std::io::Re
         None,
         true,
         &|| mtime_ns + 2_500_000_000,
-        Some(&mut incremental),
-        Some(&mut tick),
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick),
+        }),
     );
     assert_eq!(r2.sessions.len(), 1);
     assert_eq!(
@@ -668,8 +676,10 @@ fn tick_cache_preserves_unsettled_read_timestamp_across_windows() -> std::io::Re
         None,
         true,
         &|| mtime_ns + 5_000_000_000,
-        Some(&mut incremental),
-        None,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: None,
+        }),
     );
     assert!(r2_next.changed);
     assert_eq!(
