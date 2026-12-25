@@ -131,9 +131,28 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
     let _ = server.state.build_snapshot_json(&mk_days(t0, 30), false)?;
     let _ = server.state.build_snapshot_json(&filter_all, false)?;
     assert_eq!(
-        server.state.corpus_caches.lock().map_or(0, |g| g.len()),
+        server.state.windows.read().map_or(0, |g| g.len()),
         MAX_CACHED_WINDOWS
     );
+    // All 4 active window views must share the exact same Arc<AnalyzedSession> for sess-recent.
+    {
+        let store = server.state.windows.read().ok();
+        let active = store.map(|s| s.active_views()).unwrap_or_default();
+        let recent_arcs: Vec<_> = active
+            .iter()
+            .filter_map(|(_, snap)| {
+                snap.sessions
+                    .iter()
+                    .find(|s| s.session_id == "sess-recent")
+                    .cloned()
+            })
+            .collect();
+        assert_eq!(recent_arcs.len(), MAX_CACHED_WINDOWS);
+        assert!(
+            recent_arcs.iter().all(|a| Arc::ptr_eq(&recent_arcs[0], a)),
+            "all active window views must share the same Arc<AnalyzedSession> from the unified corpus"
+        );
+    }
 
     let trv_before = server.state.transcript_version.load(Ordering::Acquire);
     let notify_before = server.state.current_notify_seq();
@@ -157,7 +176,7 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
         "no-op rolling minute rollover must keep SSE subscribers silent"
     );
     assert_eq!(
-        server.state.corpus_caches.lock().map_or(0, |g| g.len()),
+        server.state.windows.read().map_or(0, |g| g.len()),
         MAX_CACHED_WINDOWS
     );
 
@@ -189,10 +208,70 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
         "changed shared-slot refresh must notify SSE subscribers"
     );
     assert_eq!(
-        server.state.corpus_caches.lock().map_or(0, |g| g.len()),
+        server.state.windows.read().map_or(0, |g| g.len()),
         MAX_CACHED_WINDOWS
     );
 
+    // Loading a 5th window evicts the oldest non-initial view, yet re-opening the evicted window
+    // still hits the shared TranscriptCorpusCache with 0 disk parses.
+    let f_14d = mk_days(t0, 14);
+    let _ = server.state.build_snapshot_json(&f_14d, false)?;
+    assert_eq!(
+        server.state.windows.read().map_or(0, |g| g.len()),
+        MAX_CACHED_WINDOWS
+    );
+    let reopened_1d_json = server.state.build_snapshot_json(&mk_days(t0, 1), false)?;
+    let reopened_1d: DashboardSnapshot = serde_json::from_str(&reopened_1d_json)?;
+    assert_eq!(reopened_1d.scan_progress.files_parsed, 0);
+    assert_eq!(reopened_1d.scan_progress.files_cached, 3);
+
     server.shutdown();
     Ok(())
+}
+
+#[test]
+fn window_view_store_replace_if_current_rejects_stale_watcher_overwrite() {
+    let win = DashboardTimeWindow {
+        since_ms: Some(1_700_000_000_000),
+        until_ms: None,
+        days: Some(7),
+    };
+    let key = WindowCacheKey::from_window(win);
+    let mk_snap = |walk_ms: f64, skipped_path: &str| {
+        Arc::new(CachedWindowSnapshot {
+            window: win,
+            sessions: Vec::new(),
+            skipped_files: vec![crate::phase2::benchmark::SkippedTranscriptFile {
+                path: skipped_path.to_owned(),
+                reason: "err".to_owned(),
+                code: None,
+            }],
+            progress: ScanProgress::default(),
+            walk_ms,
+            parse_ms: 0.0,
+            corpus_gen: AtomicU64::new(1),
+            last_used: AtomicU64::new(1),
+        })
+    };
+
+    let snap_a = mk_snap(1.0, "a.jsonl");
+    let snap_b_watcher = mk_snap(2.0, "b.jsonl");
+    let snap_c_concurrent = mk_snap(3.0, "c.jsonl");
+
+    let mut store = WindowViewStore::with_capacity(4);
+    let _ = store.upsert(key, Arc::clone(&snap_a), key, 4);
+    // Simulate concurrent eviction/reload replacing snap_a with newer snap_c under same window.
+    let _ = store.upsert(key, Arc::clone(&snap_c_concurrent), key, 4);
+
+    assert!(
+        !store.replace_if_current(key, &snap_a, snap_b_watcher),
+        "watcher scan based on snap_a must not overwrite newer snap_c"
+    );
+    let current = store.get(key);
+    assert!(
+        current
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, &snap_c_concurrent)),
+        "newer concurrent snapshot must remain intact"
+    );
 }

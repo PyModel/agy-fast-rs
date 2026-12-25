@@ -39,12 +39,12 @@ pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
     cli_parse::extract_agy_fast_cli_invocation(cmd).is_some()
 }
 
-pub(crate) use transcript::load_single_analyzed_file_with_min_step_ts;
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,
     load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
     parse_transcript_jsonl, parse_transcript_jsonl_file,
 };
+pub(crate) use transcript::{AnalyzedFileWithSpan, load_single_analyzed_file_with_span};
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
     LoadedSession, SessionIdentity, SessionKind, SkippedTranscriptFile, TranscriptMedia,

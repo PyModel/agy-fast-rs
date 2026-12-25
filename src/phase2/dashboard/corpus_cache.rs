@@ -1,9 +1,13 @@
-//! Incremental mtime/size transcript corpus cache for fast warm dashboard refreshes.
+//! Unified span-aware transcript corpus cache for fast multi-window dashboard refreshes.
+//!
+//! Stores each transcript file once keyed by path + `(len, mtime_ns, dev/ino)` and records its
+//! whole-file fixed timestamp span `[min_ts, max_ts]` plus bounded straddling slices. Any query
+//! window covering or disjoint from a settled file's span reuses its `Arc<AnalyzedSession>` or
+//! `Empty` outcome directly across `1d`, `7d`, `30d`, `all`, custom ranges, and minute rollovers.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -12,22 +16,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
-    AnalyzedFileOutcome, AnalyzedSession, SkippedTranscriptFile,
-    collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
-    load_single_analyzed_file_with_min_step_ts,
+    AnalyzedFileOutcome, AnalyzedFileWithSpan, AnalyzedSession, SkippedTranscriptFile,
+    load_single_analyzed_file_with_span,
 };
-use crate::utils::fs_utils::resolve_path;
 
 use super::DashboardTimeWindow;
 use super::ledger_types::ScanProgress;
 
+mod discovery;
+pub(crate) use discovery::{CorpusDiscoveryCache, DiscoveredCorpus};
+
 const PARSE_BATCH_SIZE: usize = 256;
 /// Cap cold-scan parse workers so multi-dozen-MB transcripts do not fragment heap arenas.
 const MAX_PARSE_WORKERS: usize = 6;
-/// Periodic safety resync for cached `brain/` root listings.
-const BRAIN_FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
-/// Newly created session subdirectories without a transcript yet are probed until this age.
-const PENDING_SESSION_WINDOW: Duration = Duration::from_secs(300);
+/// Bounded per-file cache of window-specific slices for straddling or undated-step transcripts.
+const MAX_ENTRY_SLICES: usize = 4;
 
 /// A file read less than this long after its mtime may have been read while a
 /// writer was still filling it, yet carry the length and mtime of the finished
@@ -35,7 +38,7 @@ const PENDING_SESSION_WINDOW: Duration = Duration::from_secs(300);
 /// next refresh, until a read happens this long after the mtime. An mtime later
 /// than the read is never trusted. 2 s also covers the coarsest common mtime
 /// granularity (FAT).
-const RACY_WINDOW: Duration = Duration::from_secs(2);
+pub(super) const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 enum CachedOutcome {
@@ -43,17 +46,24 @@ enum CachedOutcome {
     Empty,
 }
 
-enum ParseSlot {
-    Cached(PathBuf, CachedTranscriptEntry),
-    Skipped(PathBuf, SkippedTranscriptFile),
+#[derive(Debug, Clone)]
+struct WindowSliceEntry {
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    /// Minimum fixed timestamp across kept steps when bounded and all kept steps are fixed-dated.
+    kept_min_ts_ms: Option<i64>,
+    outcome: CachedOutcome,
 }
 
-struct ParseCandidate {
-    path: PathBuf,
-    file_str: String,
-    file_len: u64,
-    mtime_ns: u128,
-    file_id: (u64, u64),
+#[derive(Debug, Clone)]
+struct ParsedRecord {
+    outcome: CachedOutcome,
+    file_span_ms: Option<(i64, i64)>,
+    kept_min_ts_ms: Option<i64>,
+    covers_whole_file: bool,
+    fast_skipped_before_since: bool,
+    clock_dependent: bool,
+    settled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,40 +71,247 @@ struct CachedTranscriptEntry {
     file_len: u64,
     mtime_ns: u128,
     file_id: (u64, u64),
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-    /// Minimum fixed (non-clock-dependent) `created_at` ms across every step kept in `outcome`
-    /// when parsed under a bounded window. `None` for unbounded scans, `Empty`, relative
-    /// timestamps, or if any kept step lacked a valid fixed timestamp.
-    min_step_ts_ms: Option<i64>,
-    /// True when any step in the transcript carried a clock-dependent relative timestamp
-    /// (e.g. `"1d"`, `"today"`), which disqualifies monotonic reuse when `since_ms` advances.
-    clock_dependent: bool,
     /// True only when the file was read at least `RACY_WINDOW` after its mtime.
     settled: bool,
-    outcome: CachedOutcome,
+    /// Epoch of the latest parse that populated this entry, allowing multiple windows in one
+    /// watcher tick to share a single parse of an actively written (`!settled`) file.
+    last_parsed_epoch: u64,
+    /// True when any step carried a clock-dependent relative timestamp (`"now"`, `"today"`, `"1d"`).
+    clock_dependent: bool,
+    /// True when a full-file read proved zero `PLANNER_RESPONSE` steps exist for any window.
+    always_empty: bool,
+    /// Earliest `since_ms` for which a bounded scan or `may_reach_window` proved this file yields
+    /// `Empty` for any window with `req_since >= fast_empty_since_ms`.
+    fast_empty_since_ms: Option<i64>,
+    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has a fixed timestamp.
+    file_span_ms: Option<(i64, i64)>,
+    /// Whole-file outcome (zero valid steps dropped). Reusable for any window covering
+    /// `file_span_ms`, or for unbounded `(None, None)` when `file_span_ms` is `None`.
+    full_outcome: Option<CachedOutcome>,
+    /// Window-specific slices for straddling or undated-step transcripts (empty for >99% of files).
+    slices: Vec<WindowSliceEntry>,
 }
 
-fn can_reuse_entry_for_window(hit: &CachedTranscriptEntry, window: DashboardTimeWindow) -> bool {
-    if !hit.settled || hit.clock_dependent || hit.until_ms != window.until_ms {
-        return false;
+impl CachedTranscriptEntry {
+    fn new(file_len: u64, mtime_ns: u128, file_id: (u64, u64)) -> Self {
+        Self {
+            file_len,
+            mtime_ns,
+            file_id,
+            settled: false,
+            last_parsed_epoch: 0,
+            clock_dependent: false,
+            always_empty: false,
+            fast_empty_since_ms: None,
+            file_span_ms: None,
+            full_outcome: None,
+            slices: Vec::new(),
+        }
     }
-    if hit.since_ms == window.since_ms {
-        return true;
+
+    fn matches_meta(&self, file_len: u64, mtime_ns: u128, file_id: (u64, u64)) -> bool {
+        self.file_len == file_len && self.mtime_ns == mtime_ns && self.file_id == file_id
     }
-    // Monotonic narrowing: when a bounded window's `since_ms` advances (e.g., rolling `?days=N`
-    // minute rollover) with identical `until_ms`, any non-clock-dependent `Empty` file stays
-    // `Empty` and any `Session` whose earliest fixed step timestamp is already `>= new_since`
-    // yields bit-for-bit identical analysis.
-    if let (Some(old_since), Some(new_since)) = (hit.since_ms, window.since_ms)
-        && new_since >= old_since
-    {
-        return match &hit.outcome {
-            CachedOutcome::Empty => true,
-            CachedOutcome::Session(_) => hit.min_step_ts_ms.is_some_and(|m| m >= new_since),
-        };
+
+    fn can_trust(&self, reuse_epoch: Option<u64>) -> bool {
+        self.settled || reuse_epoch.is_some_and(|epoch| epoch == self.last_parsed_epoch)
     }
-    false
+
+    fn resolve_for_window(
+        &self,
+        window: DashboardTimeWindow,
+        reuse_epoch: Option<u64>,
+    ) -> Option<CachedOutcome> {
+        if !self.can_trust(reuse_epoch) {
+            return None;
+        }
+        self.resolve_for_window_unchecked(window)
+    }
+
+    /// Resolve the cached outcome for `window` ignoring `settled` (used both after `can_trust`
+    /// and to check whether re-parsing an unsettled file actually changed its outcome).
+    fn resolve_for_window_unchecked(&self, window: DashboardTimeWindow) -> Option<CachedOutcome> {
+        if self.clock_dependent {
+            return None;
+        }
+        if self.always_empty {
+            return Some(CachedOutcome::Empty);
+        }
+        if let Some(empty_since) = self.fast_empty_since_ms
+            && window.since_ms.is_some_and(|s| s >= empty_since)
+        {
+            return Some(CachedOutcome::Empty);
+        }
+        if let Some((min_ts, max_ts)) = self.file_span_ms {
+            if window.since_ms.is_some_and(|s| s > max_ts)
+                || window.until_ms.is_some_and(|u| u < min_ts)
+            {
+                return Some(CachedOutcome::Empty);
+            }
+            if window.since_ms.is_none_or(|s| s <= min_ts)
+                && window.until_ms.is_none_or(|u| max_ts <= u)
+                && let Some(full) = &self.full_outcome
+            {
+                return Some(full.clone());
+            }
+        } else if window.since_ms.is_none()
+            && window.until_ms.is_none()
+            && let Some(full) = &self.full_outcome
+        {
+            return Some(full.clone());
+        }
+
+        for slice in &self.slices {
+            if slice.since_ms == window.since_ms && slice.until_ms == window.until_ms {
+                return Some(slice.outcome.clone());
+            }
+        }
+        for slice in &self.slices {
+            if slice.until_ms != window.until_ms {
+                continue;
+            }
+            if let (Some(old_since), Some(new_since)) = (slice.since_ms, window.since_ms)
+                && new_since >= old_since
+            {
+                match &slice.outcome {
+                    CachedOutcome::Empty => return Some(CachedOutcome::Empty),
+                    CachedOutcome::Session(_)
+                        if slice.kept_min_ts_ms.is_some_and(|m| m >= new_since) =>
+                    {
+                        return Some(slice.outcome.clone());
+                    }
+                    CachedOutcome::Session(_) => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn record_parse(&mut self, window: DashboardTimeWindow, parsed: ParsedRecord, epoch: u64) {
+        self.settled = parsed.settled;
+        self.last_parsed_epoch = epoch;
+        if parsed.clock_dependent {
+            self.clock_dependent = true;
+            self.always_empty = false;
+            self.fast_empty_since_ms = None;
+            self.file_span_ms = None;
+            self.full_outcome = None;
+            self.slices.clear();
+            return;
+        }
+        self.clock_dependent = false;
+
+        if parsed.covers_whole_file {
+            if matches!(parsed.outcome, CachedOutcome::Empty) {
+                self.always_empty = true;
+                self.fast_empty_since_ms = None;
+                self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
+                self.full_outcome = None;
+                self.slices.clear();
+                return;
+            }
+            self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
+            self.full_outcome = Some(parsed.outcome);
+            // Drop any previously cached slices that are now redundant under `file_span_ms`.
+            if let Some((min_ts, max_ts)) = self.file_span_ms {
+                self.slices.retain(|s| {
+                    let disjoint = s.since_ms.is_some_and(|lo| lo > max_ts)
+                        || s.until_ms.is_some_and(|hi| hi < min_ts);
+                    let covering = s.since_ms.is_none_or(|lo| lo <= min_ts)
+                        && s.until_ms.is_none_or(|hi| max_ts <= hi);
+                    !disjoint && !covering
+                });
+            }
+            return;
+        }
+
+        if parsed.fast_skipped_before_since {
+            if let Some(since) = window.since_ms {
+                self.fast_empty_since_ms =
+                    Some(self.fast_empty_since_ms.map_or(since, |cur| cur.min(since)));
+            }
+            return;
+        }
+
+        self.file_span_ms = parsed.file_span_ms.or(self.file_span_ms);
+        if matches!(parsed.outcome, CachedOutcome::Empty)
+            && window.until_ms.is_none()
+            && let Some(since) = window.since_ms
+        {
+            self.fast_empty_since_ms =
+                Some(self.fast_empty_since_ms.map_or(since, |cur| cur.min(since)));
+        }
+        if self.resolve_for_window_unchecked(window).as_ref() != Some(&parsed.outcome) {
+            self.upsert_slice(WindowSliceEntry {
+                since_ms: window.since_ms,
+                until_ms: window.until_ms,
+                kept_min_ts_ms: parsed.kept_min_ts_ms,
+                outcome: parsed.outcome,
+            });
+        }
+    }
+
+    fn upsert_slice(&mut self, slice: WindowSliceEntry) {
+        if let Some(existing) = self
+            .slices
+            .iter_mut()
+            .find(|s| s.since_ms == slice.since_ms && s.until_ms == slice.until_ms)
+        {
+            *existing = slice;
+            return;
+        }
+        if self.slices.len() >= MAX_ENTRY_SLICES {
+            self.slices.remove(0);
+        }
+        self.slices.push(slice);
+    }
+}
+
+enum ParseSlot {
+    Cached {
+        idx: usize,
+        path: PathBuf,
+        file_len: u64,
+        mtime_ns: u128,
+        file_id: (u64, u64),
+        parsed: ParsedRecord,
+    },
+    Skipped {
+        path: PathBuf,
+        skipped: SkippedTranscriptFile,
+    },
+}
+
+struct ParseCandidate {
+    idx: usize,
+    path: PathBuf,
+    file_str: String,
+    file_len: u64,
+    mtime_ns: u128,
+    file_id: (u64, u64),
+}
+
+enum ProbedFile {
+    Ready {
+        path: PathBuf,
+        file_str: String,
+        file_len: u64,
+        mtime_ns: u128,
+        file_id: (u64, u64),
+    },
+    Unreadable {
+        path: PathBuf,
+        file_str: String,
+    },
+}
+
+struct ProbedCorpus {
+    files: Vec<ProbedFile>,
+    total_files: usize,
+    walk_skipped: Vec<SkippedTranscriptFile>,
+    walk_ms: f64,
+    discovery_stale: bool,
+    evicted: bool,
 }
 
 #[cfg(unix)]
@@ -123,286 +340,36 @@ pub struct CorpusRefreshResult {
     pub changed: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedBrainRoot {
-    dir_mtime_ns: u128,
-    settled: bool,
-    files: Vec<(String, PathBuf)>,
-    walk_skipped: Vec<SkippedTranscriptFile>,
-    probe_skipped: HashMap<PathBuf, Vec<SkippedTranscriptFile>>,
-    pending_session_dirs: Vec<PathBuf>,
-    last_full_walk: Instant,
-}
-
-/// Result of discovering transcript files across configured roots.
-#[derive(Debug, Clone)]
-pub(crate) struct DiscoveredCorpus {
-    pub files: Vec<String>,
-    pub expected_real: Vec<PathBuf>,
-    pub skipped: Vec<SkippedTranscriptFile>,
-    pub walk_ms: f64,
-    pub used_cache: bool,
-}
-
-/// Caches `brain/` directory listings keyed by root directory mtime so live refreshes avoid
-/// walking thousands of unchanged session folders every few seconds.
-#[derive(Debug, Default)]
-pub(crate) struct CorpusDiscoveryCache {
-    brain_roots: HashMap<PathBuf, CachedBrainRoot>,
-}
-
-impl CorpusDiscoveryCache {
-    pub(crate) fn invalidate(&mut self) {
-        self.brain_roots.clear();
-    }
-
-    pub(crate) fn discover(&mut self, roots: &[PathBuf], now_ns: u128) -> DiscoveredCorpus {
-        let walk_start = Instant::now();
-        if roots.is_empty() {
-            return DiscoveredCorpus {
-                files: Vec::new(),
-                expected_real: Vec::new(),
-                skipped: Vec::new(),
-                walk_ms: duration_ms(walk_start),
-                used_cache: false,
-            };
-        }
-
-        let mut seen_real_files: HashSet<PathBuf> = HashSet::new();
-        let mut seen_skipped: HashSet<(String, Option<String>, String)> = HashSet::new();
-        let mut file_pairs: Vec<(String, PathBuf)> = Vec::new();
-        let mut skipped: Vec<SkippedTranscriptFile> = Vec::new();
-        let mut used_cache = false;
-
-        for root in roots {
-            let (root_files, root_skipped, hit) = if root.file_name() == Some(OsStr::new("brain")) {
-                self.discover_brain_root(root, now_ns)
-            } else {
-                let mut root_skipped = Vec::new();
-                let root_str = root.to_string_lossy().into_owned();
-                let found =
-                    collect_transcript_files_with_real_paths(&[root_str], &mut root_skipped);
-                (found, root_skipped, false)
-            };
-            used_cache |= hit;
-            for (file, real_path) in root_files {
-                if seen_real_files.insert(real_path.clone()) {
-                    file_pairs.push((file, real_path));
-                }
-            }
-            for sk in root_skipped {
-                if seen_skipped.insert((sk.path.clone(), sk.code.clone(), sk.reason.clone())) {
-                    skipped.push(sk);
-                }
-            }
-        }
-
-        file_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let (files, expected_real): (Vec<String>, Vec<PathBuf>) = file_pairs.into_iter().unzip();
-        DiscoveredCorpus {
-            files,
-            expected_real,
-            skipped,
-            walk_ms: duration_ms(walk_start),
-            used_cache,
-        }
-    }
-
-    fn discover_brain_root(
-        &mut self,
-        root: &Path,
-        now_ns: u128,
-    ) -> (Vec<(String, PathBuf)>, Vec<SkippedTranscriptFile>, bool) {
-        let resolved_root = resolve_path(&root.to_string_lossy(), None);
-        let Ok(meta) = fs::metadata(&resolved_root) else {
-            self.brain_roots.remove(&resolved_root);
-            let mut skipped = Vec::new();
-            let root_str = resolved_root.to_string_lossy().into_owned();
-            let found = collect_transcript_files_with_real_paths(&[root_str], &mut skipped);
-            return (found, skipped, false);
-        };
-        if !meta.is_dir() {
-            self.brain_roots.remove(&resolved_root);
-            let mut skipped = Vec::new();
-            let root_str = resolved_root.to_string_lossy().into_owned();
-            let found = collect_transcript_files_with_real_paths(&[root_str], &mut skipped);
-            return (found, skipped, false);
-        }
-
-        let dir_mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-
-        if let Some(cached) = self.brain_roots.get_mut(&resolved_root)
-            && cached.settled
-            && dir_mtime_ns > 0
-            && cached.dir_mtime_ns == dir_mtime_ns
-            && cached.last_full_walk.elapsed() < BRAIN_FULL_WALK_INTERVAL
-        {
-            if !cached.pending_session_dirs.is_empty() {
-                let mut seen_real: HashSet<PathBuf> =
-                    cached.files.iter().map(|(_, rp)| rp.clone()).collect();
-                let mut still_pending = Vec::new();
-                let mut added_any = false;
-                for pdir in cached.pending_session_dirs.drain(..) {
-                    let pdir_str = pdir.to_string_lossy().into_owned();
-                    let mut probe_skipped = Vec::new();
-                    let found =
-                        collect_transcript_files_with_real_paths(&[pdir_str], &mut probe_skipped);
-                    // Replace any prior full-walk errors under `pdir` with this probe's current errors.
-                    cached
-                        .walk_skipped
-                        .retain(|sk| !Path::new(&sk.path).starts_with(&pdir));
-                    let had_probe_error = !probe_skipped.is_empty();
-                    if had_probe_error {
-                        cached.probe_skipped.insert(pdir.clone(), probe_skipped);
-                    } else {
-                        cached.probe_skipped.remove(&pdir);
-                    }
-                    for (file, real_path) in &found {
-                        if seen_real.insert(real_path.clone()) {
-                            cached.files.push((file.clone(), real_path.clone()));
-                            added_any = true;
-                        }
-                    }
-                    if (found.is_empty() || had_probe_error) && is_recent_dir(&pdir, now_ns) {
-                        still_pending.push(pdir);
-                    }
-                }
-                if added_any {
-                    cached.files.sort_by(|a, b| a.0.cmp(&b.0));
-                }
-                cached.pending_session_dirs = still_pending;
-            }
-            let mut combined_skipped = cached.walk_skipped.clone();
-            for list in cached.probe_skipped.values() {
-                for sk in list {
-                    if !combined_skipped.contains(sk) {
-                        combined_skipped.push(sk.clone());
-                    }
-                }
-            }
-            return (cached.files.clone(), combined_skipped, true);
-        }
-
-        let mut root_skipped = Vec::new();
-        let root_str = resolved_root.to_string_lossy().into_owned();
-        let root_files = collect_transcript_files_with_real_paths(&[root_str], &mut root_skipped);
-        let pending_session_dirs =
-            collect_pending_session_dirs(&resolved_root, &root_files, now_ns);
-        let settled = dir_mtime_ns > 0
-            && now_ns
-                .checked_sub(dir_mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
-        self.brain_roots.insert(
-            resolved_root,
-            CachedBrainRoot {
-                dir_mtime_ns,
-                settled,
-                files: root_files.clone(),
-                walk_skipped: root_skipped.clone(),
-                probe_skipped: HashMap::new(),
-                pending_session_dirs,
-                last_full_walk: Instant::now(),
-            },
-        );
-        (root_files, root_skipped, false)
-    }
-}
-
-fn is_recent_dir(dir: &Path, now_ns: u128) -> bool {
-    let Ok(meta) = fs::metadata(dir) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return false;
-    }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    now_ns
-        .checked_sub(mtime_ns)
-        .is_none_or(|age| age <= PENDING_SESSION_WINDOW.as_nanos())
-}
-
-fn collect_pending_session_dirs(
-    root: &Path,
-    found_files: &[(String, PathBuf)],
-    now_ns: u128,
-) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let represented: HashSet<std::ffi::OsString> = found_files
-        .iter()
-        .filter_map(|(f, _)| {
-            Path::new(f)
-                .strip_prefix(root)
-                .ok()
-                .and_then(|rel| rel.components().next())
-                .map(|c| c.as_os_str().to_os_string())
-        })
-        .collect();
-    let root_canon = fs::canonicalize(root).ok();
-    let mut dir_entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-    let mut has_system_generated_child = false;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let os_name = entry.file_name();
-        let path = entry.path();
-        if ft.is_dir() {
-            if os_name == OsStr::new(".system_generated") {
-                has_system_generated_child = true;
-            }
-            dir_entries.push((os_name, path));
-        } else if ft.is_symlink()
-            && os_name == OsStr::new(".system_generated")
-            && let Some(ref rc) = root_canon
-            && fs::canonicalize(&path).is_ok_and(|real| {
-                real.starts_with(rc) && fs::metadata(&real).is_ok_and(|m| m.is_dir())
-            })
-        {
-            has_system_generated_child = true;
-            dir_entries.push((os_name, path));
-        }
-    }
-    let mut pending = Vec::new();
-    for (os_name, path) in dir_entries {
-        let name = os_name.to_string_lossy();
-        if is_brain_child_dir_skipped(&name)
-            || (has_system_generated_child && name != ".system_generated")
-            || represented.contains(&os_name)
-        {
-            continue;
-        }
-        if is_recent_dir(&path, now_ns) {
-            pending.push(path);
-        }
-    }
-    pending
-}
-
-/// Stateful mtime + size cache avoiding re-parsing unchanged Antigravity transcripts.
+/// Stateful mtime + size + span cache avoiding re-parsing unchanged Antigravity transcripts
+/// across all active dashboard windows.
 ///
-/// Files read less than `RACY_WINDOW` after their mtime are parsed again on the next refresh.
+/// Files read less than `RACY_WINDOW` after their mtime are parsed again on the next refresh
+/// (while sharing one parse across sibling windows within the same watcher batch).
 /// Transient read failures (`Skipped`) are never cached so subsequent refreshes retry them.
 #[derive(Debug, Default)]
 pub struct TranscriptCorpusCache {
     entries: HashMap<PathBuf, CachedTranscriptEntry>,
     last_skipped: Vec<SkippedTranscriptFile>,
+    last_walk_skipped: Vec<SkippedTranscriptFile>,
+    had_parse_skipped: bool,
     discovery: CorpusDiscoveryCache,
+    refresh_epoch: u64,
+    corpus_generation: u64,
 }
 
 impl TranscriptCorpusCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.corpus_generation
+    }
+
+    fn next_refresh_epoch(&mut self) -> u64 {
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1).max(1);
+        self.refresh_epoch
     }
 
     #[inline(never)]
@@ -438,12 +405,86 @@ impl TranscriptCorpusCache {
         result
     }
 
-    /// Refresh this window from a pre-discovered file listing.
+    /// Refresh a batch of active dashboard windows in one shared pass:
+    /// - ONE directory discovery (with automatic `discovery_stale` invalidation and retry)
+    /// - ONE `fs::metadata` stat pass across all discovered files
+    /// - ONE parse per modified or unsettled file, shared across all windows via a batch epoch
+    ///
+    /// Returns a `Vec<Option<CorpusRefreshResult>>` parallel to `windows`. Entries are `None`
+    /// when no file metadata/state changed and the window already matches `self.generation()`.
+    #[inline(never)]
+    pub(crate) fn refresh_windows_batch(
+        &mut self,
+        roots: &[PathBuf],
+        windows: &[(DashboardTimeWindow, u64)],
+        now_ns: &(dyn Fn() -> u128 + Sync),
+    ) -> Vec<Option<CorpusRefreshResult>> {
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let discovered = self.discovery.discover(roots, now_ns());
+        let mut probed = self.probe_discovered(&discovered);
+        if probed.discovery_stale {
+            self.discovery.invalidate();
+            let fresh = self.discovery.discover(roots, now_ns());
+            let mut retry = self.probe_discovered(&fresh);
+            retry.evicted |= probed.evicted;
+            probed = retry;
+        }
+
+        let any_file_dirty = probed.evicted
+            || self.had_parse_skipped
+            || probed.walk_skipped != self.last_walk_skipped
+            || probed.files.iter().any(|pf| match pf {
+                ProbedFile::Unreadable { .. } => true,
+                ProbedFile::Ready {
+                    path,
+                    file_len,
+                    mtime_ns,
+                    file_id,
+                    ..
+                } => !self.entries.get(path).is_some_and(|entry| {
+                    entry.matches_meta(*file_len, *mtime_ns, *file_id)
+                        && entry.settled
+                        && !entry.clock_dependent
+                }),
+            });
+
+        if !any_file_dirty
+            && windows
+                .iter()
+                .all(|(_, win_gen)| *win_gen == self.corpus_generation)
+        {
+            return vec![None; windows.len()];
+        }
+
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let epoch = self.next_refresh_epoch();
+        let mut any_parse_skipped = false;
+        let mut materialized_any = false;
+        let mut out = Vec::with_capacity(windows.len());
+        for &(window, win_gen) in windows {
+            if !any_file_dirty && win_gen == self.corpus_generation {
+                out.push(None);
+                continue;
+            }
+            let result = self.materialize_window(&probed, window, Some(epoch), None, true, now_ns);
+            materialized_any = true;
+            any_parse_skipped |= result.skipped_files.len() > probed.walk_skipped.len();
+            out.push(Some(result));
+        }
+        if materialized_any {
+            self.had_parse_skipped = any_parse_skipped;
+        }
+        out
+    }
+
+    /// Refresh one window from a pre-discovered file listing.
     ///
     /// When `build_sessions_if_unchanged` is `false` and nothing changed, `sessions` is returned
-    /// empty so idle watcher polls avoid deep-cloning every cached `AnalyzedSession`.
-    /// The returned boolean is `true` when a cached listing contained a deleted file and should
-    /// be invalidated.
+    /// empty so idle callers avoid cloning `Arc<AnalyzedSession>` vectors.
+    /// The returned boolean is `true` when a cached listing contained a deleted or redirected file
+    /// and should be invalidated.
     #[inline(never)]
     pub(crate) fn refresh_from_discovered(
         &mut self,
@@ -453,13 +494,24 @@ impl TranscriptCorpusCache {
         build_sessions_if_unchanged: bool,
         now_ns: &(dyn Fn() -> u128 + Sync),
     ) -> (CorpusRefreshResult, bool) {
-        let walk_ms = discovered.walk_ms;
-        let files = &discovered.files;
-        let walk_skipped = discovered.skipped.clone();
+        let probed = self.probe_discovered(discovered);
+        let discovery_stale = probed.discovery_stale;
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let result = self.materialize_window(
+            &probed,
+            window,
+            None,
+            progress_cb,
+            build_sessions_if_unchanged,
+            now_ns,
+        );
+        self.had_parse_skipped |= result.skipped_files.len() > probed.walk_skipped.len();
+        (result, discovery_stale)
+    }
 
-        let total_files = files.len();
-        let mut to_parse: Vec<ParseCandidate> = Vec::new();
-        let mut files_cached = 0usize;
+    fn probe_discovered(&mut self, discovered: &DiscoveredCorpus) -> ProbedCorpus {
+        let files = &discovered.files;
+        let mut probed_files = Vec::with_capacity(files.len());
         let mut discovery_stale = false;
         let mut rejected_escaped = false;
 
@@ -473,12 +525,9 @@ impl TranscriptCorpusCache {
                         discovery_stale = true;
                         continue;
                     }
-                    to_parse.push(ParseCandidate {
+                    probed_files.push(ProbedFile::Unreadable {
                         path,
                         file_str: file.clone(),
-                        file_len: 0,
-                        mtime_ns: 0,
-                        file_id: (0, 0),
                     });
                     continue;
                 }
@@ -497,10 +546,16 @@ impl TranscriptCorpusCache {
                 .map_or(0, |d| d.as_nanos());
             let file_id = file_identity(&meta);
 
+            let meta_matches_cached = self
+                .entries
+                .get(&path)
+                .is_some_and(|hit| hit.matches_meta(file_len, mtime_ns, file_id));
+
             // On non-Unix platforms without `(dev, ino)` identity, verify the cached canonical
             // target even when length and mtime match so a redirected link cannot escape or alias.
-            if cfg!(not(unix))
-                && discovered.used_cache
+            // On Unix, verify whenever metadata/inode changed or the path is not yet cached.
+            if discovered.used_cache
+                && (cfg!(not(unix)) || !meta_matches_cached)
                 && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
             {
                 discovery_stale = true;
@@ -508,29 +563,13 @@ impl TranscriptCorpusCache {
                 continue;
             }
 
-            if let Some(hit) = self.entries.get(&path)
-                && hit.file_len == file_len
-                && hit.mtime_ns == mtime_ns
-                && hit.file_id == file_id
-                && can_reuse_entry_for_window(hit, window)
-            {
-                files_cached += 1;
-            } else {
-                if discovered.used_cache
-                    && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
-                {
-                    discovery_stale = true;
-                    rejected_escaped |= self.entries.remove(&path).is_some();
-                    continue;
-                }
-                to_parse.push(ParseCandidate {
-                    path,
-                    file_str: file.clone(),
-                    file_len,
-                    mtime_ns,
-                    file_id,
-                });
-            }
+            probed_files.push(ProbedFile::Ready {
+                path,
+                file_str: file.clone(),
+                file_len,
+                mtime_ns,
+                file_id,
+            });
         }
 
         let prev_len = self.entries.len();
@@ -539,6 +578,74 @@ impl TranscriptCorpusCache {
                 .is_some_and(|s| files.binary_search_by(|f| f.as_str().cmp(s)).is_ok())
         });
         let evicted = rejected_escaped || self.entries.len() != prev_len;
+        if evicted {
+            self.corpus_generation = self.corpus_generation.saturating_add(1);
+        }
+
+        ProbedCorpus {
+            files: probed_files,
+            total_files: files.len(),
+            walk_skipped: discovered.skipped.clone(),
+            walk_ms: discovered.walk_ms,
+            discovery_stale,
+            evicted,
+        }
+    }
+
+    #[inline(never)]
+    fn materialize_window(
+        &mut self,
+        probed: &ProbedCorpus,
+        window: DashboardTimeWindow,
+        reuse_epoch: Option<u64>,
+        progress_cb: Option<&dyn Fn(ScanProgress)>,
+        build_sessions_if_unchanged: bool,
+        now_ns: &(dyn Fn() -> u128 + Sync),
+    ) -> CorpusRefreshResult {
+        let total_files = probed.total_files;
+        let mut resolved: Vec<Option<CachedOutcome>> = vec![None; probed.files.len()];
+        let mut to_parse: Vec<ParseCandidate> = Vec::new();
+        let mut files_cached = 0usize;
+
+        for (idx, pf) in probed.files.iter().enumerate() {
+            match pf {
+                ProbedFile::Unreadable { path, file_str } => {
+                    to_parse.push(ParseCandidate {
+                        idx,
+                        path: path.clone(),
+                        file_str: file_str.clone(),
+                        file_len: 0,
+                        mtime_ns: 0,
+                        file_id: (0, 0),
+                    });
+                }
+                ProbedFile::Ready {
+                    path,
+                    file_str,
+                    file_len,
+                    mtime_ns,
+                    file_id,
+                } => {
+                    if let Some(hit) = self.entries.get(path)
+                        && hit.matches_meta(*file_len, *mtime_ns, *file_id)
+                        && let Some(outcome) = hit.resolve_for_window(window, reuse_epoch)
+                    {
+                        files_cached += 1;
+                        resolved[idx] = Some(outcome);
+                    } else {
+                        to_parse.push(ParseCandidate {
+                            idx,
+                            path: path.clone(),
+                            file_str: file_str.clone(),
+                            file_len: *file_len,
+                            mtime_ns: *mtime_ns,
+                            file_id: *file_id,
+                        });
+                    }
+                }
+            }
+        }
+
         let files_parsed = to_parse.len();
         let (mut large, small): (Vec<_>, Vec<_>) =
             to_parse.into_iter().partition(|c| c.file_len >= 262_144);
@@ -570,6 +677,7 @@ impl TranscriptCorpusCache {
         let workers =
             std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, MAX_PARSE_WORKERS));
         let mut parsed_so_far = 0usize;
+        let write_epoch = reuse_epoch.unwrap_or(0);
 
         for chunk in to_parse.chunks(PARSE_BATCH_SIZE) {
             let chunk_bytes: u64 = chunk.iter().map(|c| c.file_len).sum();
@@ -586,42 +694,12 @@ impl TranscriptCorpusCache {
                                 break;
                             };
                             let read_ns = now_ns();
-                            let (analyzed, min_step_ts_ms, clock_dependent) =
-                                load_single_analyzed_file_with_min_step_ts(
-                                    &cand.file_str,
-                                    window.since_ms,
-                                    window.until_ms,
-                                );
-                            let slot_val = match analyzed {
-                                AnalyzedFileOutcome::Skipped(sk) => {
-                                    ParseSlot::Skipped(cand.path.clone(), sk)
-                                }
-                                other => {
-                                    let outcome = match other {
-                                        AnalyzedFileOutcome::Session(s) => {
-                                            CachedOutcome::Session(Arc::from(s))
-                                        }
-                                        AnalyzedFileOutcome::Empty
-                                        | AnalyzedFileOutcome::Skipped(_) => CachedOutcome::Empty,
-                                    };
-                                    ParseSlot::Cached(
-                                        cand.path.clone(),
-                                        CachedTranscriptEntry {
-                                            file_len: cand.file_len,
-                                            mtime_ns: cand.mtime_ns,
-                                            file_id: cand.file_id,
-                                            settled: read_ns
-                                                .checked_sub(cand.mtime_ns)
-                                                .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
-                                            since_ms: window.since_ms,
-                                            until_ms: window.until_ms,
-                                            min_step_ts_ms,
-                                            clock_dependent,
-                                            outcome,
-                                        },
-                                    )
-                                }
-                            };
+                            let analyzed = load_single_analyzed_file_with_span(
+                                &cand.file_str,
+                                window.since_ms,
+                                window.until_ms,
+                            );
+                            let slot_val = build_parse_slot(cand, analyzed, read_ns);
                             if let Ok(mut guard) = results.lock() {
                                 guard.push(slot_val);
                             }
@@ -633,19 +711,51 @@ impl TranscriptCorpusCache {
             if let Ok(slots) = results.into_inner() {
                 for slot in slots {
                     match slot {
-                        ParseSlot::Cached(path, entry) => {
-                            let same = self
+                        ParseSlot::Cached {
+                            idx,
+                            path,
+                            file_len,
+                            mtime_ns,
+                            file_id,
+                            parsed,
+                        } => {
+                            let prev_outcome = self
                                 .entries
                                 .get(&path)
-                                .is_some_and(|old| old.outcome == entry.outcome);
+                                .and_then(|old| old.resolve_for_window_unchecked(window));
+                            let same = prev_outcome.as_ref() == Some(&parsed.outcome);
+                            // Only preserve previously learned span/slices when physical metadata
+                            // matches AND the previous read was trustworthy (settled or same batch
+                            // epoch), so a torn read on an unsettled file is always discarded cleanly.
+                            let can_merge = self.entries.get(&path).is_some_and(|old| {
+                                old.matches_meta(file_len, mtime_ns, file_id)
+                                    && old.can_trust(reuse_epoch)
+                            });
                             any_cached_update |= !same;
-                            self.entries.insert(path, entry);
+                            // Bump corpus_generation whenever either this window's outcome changed
+                            // OR the entry was replaced due to new file metadata / unsettled re-read,
+                            // so sibling active windows re-check on the next watcher batch even if
+                            // this window saw an identical outcome.
+                            if !same || !can_merge {
+                                self.corpus_generation = self.corpus_generation.saturating_add(1);
+                            }
+                            resolved[idx] = Some(parsed.outcome.clone());
+
+                            if can_merge && let Some(existing) = self.entries.get_mut(&path) {
+                                existing.record_parse(window, parsed, write_epoch);
+                            } else {
+                                let mut fresh =
+                                    CachedTranscriptEntry::new(file_len, mtime_ns, file_id);
+                                fresh.record_parse(window, parsed, write_epoch);
+                                self.entries.insert(path, fresh);
+                            }
                         }
-                        ParseSlot::Skipped(path, sk) => {
+                        ParseSlot::Skipped { path, skipped } => {
                             if self.entries.remove(&path).is_some() {
                                 any_cached_update = true;
+                                self.corpus_generation = self.corpus_generation.saturating_add(1);
                             }
-                            fresh_skipped.push(sk);
+                            fresh_skipped.push(skipped);
                         }
                     }
                 }
@@ -672,7 +782,7 @@ impl TranscriptCorpusCache {
         }
 
         let parse_ms = duration_ms(parse_start);
-        let mut skipped_files = walk_skipped;
+        let mut skipped_files = probed.walk_skipped.clone();
         skipped_files.extend(fresh_skipped);
         skipped_files.sort_unstable_by(|a, b| {
             a.path
@@ -680,16 +790,18 @@ impl TranscriptCorpusCache {
                 .then_with(|| a.code.cmp(&b.code))
                 .then_with(|| a.reason.cmp(&b.reason))
         });
-        let changed = evicted || any_cached_update || skipped_files != self.last_skipped;
-        self.last_skipped.clone_from(&skipped_files);
+        let skipped_changed = skipped_files != self.last_skipped;
+        if skipped_changed {
+            self.last_skipped.clone_from(&skipped_files);
+            self.corpus_generation = self.corpus_generation.saturating_add(1);
+        }
+        let changed = probed.evicted || any_cached_update || skipped_changed;
 
         let mut sessions = Vec::new();
         if changed || build_sessions_if_unchanged {
-            for file in files {
-                if let Some(entry) = self.entries.get(std::path::Path::new(file))
-                    && let CachedOutcome::Session(s) = &entry.outcome
-                {
-                    sessions.push(Arc::clone(s));
+            for item in resolved {
+                if let Some(CachedOutcome::Session(s)) = item {
+                    sessions.push(s);
                 }
             }
         }
@@ -703,17 +815,54 @@ impl TranscriptCorpusCache {
             bytes_parsed,
             done: true,
         };
-        (
-            CorpusRefreshResult {
-                sessions,
-                skipped_files,
-                progress,
-                walk_ms,
-                parse_ms,
-                changed,
-            },
-            discovery_stale,
-        )
+        CorpusRefreshResult {
+            sessions,
+            skipped_files,
+            progress,
+            walk_ms: probed.walk_ms,
+            parse_ms,
+            changed,
+        }
+    }
+}
+
+fn build_parse_slot(
+    cand: &ParseCandidate,
+    analyzed: AnalyzedFileWithSpan,
+    read_ns: u128,
+) -> ParseSlot {
+    match analyzed.outcome {
+        AnalyzedFileOutcome::Skipped(skipped) => ParseSlot::Skipped {
+            path: cand.path.clone(),
+            skipped,
+        },
+        other => {
+            let outcome = match other {
+                AnalyzedFileOutcome::Session(s) => CachedOutcome::Session(Arc::from(s)),
+                AnalyzedFileOutcome::Empty | AnalyzedFileOutcome::Skipped(_) => {
+                    CachedOutcome::Empty
+                }
+            };
+            let settled = read_ns
+                .checked_sub(cand.mtime_ns)
+                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
+            ParseSlot::Cached {
+                idx: cand.idx,
+                path: cand.path.clone(),
+                file_len: cand.file_len,
+                mtime_ns: cand.mtime_ns,
+                file_id: cand.file_id,
+                parsed: ParsedRecord {
+                    outcome,
+                    file_span_ms: analyzed.file_span_ms,
+                    kept_min_ts_ms: analyzed.kept_min_ts_ms,
+                    covers_whole_file: analyzed.covers_whole_file,
+                    fast_skipped_before_since: analyzed.fast_skipped_before_since,
+                    clock_dependent: analyzed.clock_dependent,
+                    settled,
+                },
+            }
+        }
     }
 }
 
@@ -723,7 +872,7 @@ pub(crate) fn system_now_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-fn duration_ms(start: Instant) -> f64 {
+pub(super) fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
     (raw * 10.0).round() / 10.0
 }

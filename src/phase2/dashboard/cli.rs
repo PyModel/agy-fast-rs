@@ -159,30 +159,32 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
 }
 
 fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, String> {
-    let now_ms = now_epoch_ms_i64();
-    let bucketed_now_ms = now_ms - now_ms.rem_euclid(60_000);
-    let (days, since_ms) = if parsed.has_days {
+    let window = if parsed.has_days {
         let d = parsed.days.unwrap_or(7);
-        let delta = i64::try_from(d)
+        i64::try_from(d)
             .ok()
             .and_then(|v| v.checked_mul(86_400_000))
             .ok_or_else(|| "window overflow".to_owned())?;
-        (Some(d), Some(bucketed_now_ms.saturating_sub(delta)))
+        DashboardTimeWindow::rolling_days_at(d, now_epoch_ms_i64(), parsed.until_ms)
     } else if parsed.has_since {
-        (None, parsed.since_ms)
+        DashboardTimeWindow {
+            since_ms: parsed.since_ms,
+            until_ms: parsed.until_ms,
+            days: None,
+        }
     } else {
-        (None, None)
+        DashboardTimeWindow {
+            since_ms: None,
+            until_ms: parsed.until_ms,
+            days: None,
+        }
     };
-    if let (Some(s), Some(u)) = (since_ms, parsed.until_ms)
+    if let (Some(s), Some(u)) = (window.since_ms, window.until_ms)
         && s > u
     {
         return Err("--since must be earlier than or equal to --until".to_owned());
     }
-    Ok(DashboardTimeWindow {
-        since_ms,
-        until_ms: parsed.until_ms,
-        days,
-    })
+    Ok(window)
 }
 
 fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
@@ -312,12 +314,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
 
     let server_window =
         if window.days.is_none() && window.since_ms.is_none() && window.until_ms.is_none() {
-            let now_ms = now_epoch_ms_i64();
-            DashboardTimeWindow {
-                since_ms: Some(now_ms.saturating_sub(7 * 86_400_000)),
-                until_ms: None,
-                days: Some(7),
-            }
+            DashboardTimeWindow::rolling_days_at(7, now_epoch_ms_i64(), None)
         } else {
             window
         };

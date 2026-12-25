@@ -22,7 +22,7 @@ use super::http::{
     write_simple_response, write_sse_event,
 };
 use super::ledger::{
-    DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
+    DashboardSnapshot, ScanProgress, StageTimings, TranscriptCorpusCache, TranscriptStatus,
     build_dashboard_snapshot_shared, serialize_snapshot_compact,
 };
 use super::{
@@ -33,9 +33,8 @@ use super::{
 mod cache;
 mod watcher;
 use cache::{
-    CachedSerializedJson, CachedWindowSnapshot, SnapshotCacheKey, SnapshotVersions,
-    WindowCacheEntry, WindowCacheKey, cache_entry_for, find_window, snap_from_refresh,
-    upsert_window,
+    CachedWindowSnapshot, SnapshotCacheKey, SnapshotJsonCache, SnapshotVersions, WindowCacheKey,
+    WindowViewStore, snap_from_refresh, window_snapshot_unchanged,
 };
 use watcher::{compute_telemetry_fingerprint, run_watcher_loop};
 
@@ -115,10 +114,10 @@ struct SharedDashboardState {
     telemetry_stores: RwLock<Vec<SourceEvents>>,
     telemetry_ms: Mutex<f64>,
     telemetry_version: AtomicU64,
-    corpus_caches: Mutex<Vec<(WindowCacheKey, WindowCacheEntry)>>,
+    corpus: Mutex<TranscriptCorpusCache>,
     window_access_seq: AtomicU64,
-    windows: RwLock<Vec<(WindowCacheKey, Arc<CachedWindowSnapshot>)>>,
-    cached_unfiltered_json: RwLock<Vec<CachedSerializedJson>>,
+    windows: RwLock<WindowViewStore>,
+    cached_unfiltered_json: RwLock<SnapshotJsonCache>,
     #[cfg(test)]
     json_cache_hits: AtomicU64,
     initial_window: DashboardTimeWindow,
@@ -186,32 +185,6 @@ impl SharedDashboardState {
             .saturating_add(1)
     }
 
-    fn evict_oldest_window_locked(
-        &self,
-        caches: &mut Vec<(WindowCacheKey, WindowCacheEntry)>,
-        keep: WindowCacheKey,
-    ) -> bool {
-        let init_key = WindowCacheKey::from_window(self.initial_window);
-        let mut evicted = false;
-        while caches.len() >= MAX_CACHED_WINDOWS {
-            let Some(idx) = caches
-                .iter()
-                .enumerate()
-                .filter(|(_, (k, _))| *k != keep)
-                .min_by_key(|(_, (k, e))| (*k == init_key, e.last_used.load(Ordering::Relaxed)))
-                .map(|(i, _)| i)
-            else {
-                break;
-            };
-            let (victim_key, _) = caches.swap_remove(idx);
-            if let Ok(mut list) = self.windows.write() {
-                list.retain(|(k, _)| *k != victim_key);
-            }
-            evicted = true;
-        }
-        evicted
-    }
-
     #[inline(never)]
     fn ensure_window_loaded(
         &self,
@@ -219,11 +192,7 @@ impl SharedDashboardState {
         force_sync: bool,
     ) -> Option<Arc<CachedWindowSnapshot>> {
         let key = WindowCacheKey::from_window(window);
-        let already = self
-            .windows
-            .read()
-            .ok()
-            .and_then(|list| find_window(&list, key));
+        let already = self.windows.read().ok().and_then(|store| store.get(key));
         if let Some(pinned) = already
             && !force_sync
             && pinned.window == window
@@ -233,40 +202,32 @@ impl SharedDashboardState {
                 .store(self.next_access_seq(), Ordering::Relaxed);
             return Some(pinned);
         }
-        let Ok(mut caches) = self.corpus_caches.lock() else {
+        let Ok(mut corpus) = self.corpus.lock() else {
             return None;
         };
-        // Re-check under lock to avoid duplicate cold scans from concurrent tabs.
+        // Re-check under lock to avoid duplicate scans from concurrent tabs.
+        let prev_snap = self.windows.read().ok().and_then(|store| store.get(key));
         if !force_sync
-            && let Some(pinned) = self
-                .windows
-                .read()
-                .ok()
-                .and_then(|list| find_window(&list, key))
+            && let Some(pinned) = prev_snap.as_ref()
             && pinned.window == window
         {
             pinned
                 .last_used
                 .store(self.next_access_seq(), Ordering::Relaxed);
-            return Some(pinned);
+            return Some(Arc::clone(pinned));
         }
-        let existing_pos = caches.iter().position(|(k, _)| *k == key);
-        let evicted = if existing_pos.is_some() {
-            false
-        } else {
-            self.evict_oldest_window_locked(&mut caches, key)
-        };
-        let seq = self.next_access_seq();
-        let entry = cache_entry_for(&mut caches, key, window, seq);
-        let result = entry
-            .cache
-            .refresh_corpus(&self.transcript_roots, window, None);
-        let changed = result.changed;
-        let pinned = snap_from_refresh(window, result, Arc::clone(&entry.last_used));
-        if let Ok(mut list) = self.windows.write() {
-            upsert_window(&mut list, key, Arc::clone(&pinned));
-        }
-        let is_init_key = key == WindowCacheKey::from_window(self.initial_window);
+
+        let result = corpus.refresh_corpus(&self.transcript_roots, window, None);
+        let corpus_gen = corpus.generation();
+        let view_changed = prev_snap.as_deref().is_some_and(|prev| {
+            !window_snapshot_unchanged(prev, &result.sessions, &result.skipped_files)
+        });
+        let init_key = WindowCacheKey::from_window(self.initial_window);
+        let pinned = snap_from_refresh(window, result, corpus_gen, self.next_access_seq());
+        let evicted = self.windows.write().is_ok_and(|mut store| {
+            store.upsert(key, Arc::clone(&pinned), init_key, MAX_CACHED_WINDOWS)
+        });
+        let is_init_key = key == init_key;
         let was_ready = if is_init_key {
             self.transcript_ready.swap(true, Ordering::AcqRel)
         } else {
@@ -274,10 +235,9 @@ impl SharedDashboardState {
         };
         // Avoid invalidating other cached windows or broadcasting SSE updates on a pure cold load
         // of a secondary window or a no-op rolling minute rollover that changed zero sessions.
-        // Release `corpus_caches` before notifying SSE waiters so waiters never contend on scans.
-        let should_bump_version =
-            evicted || (is_init_key && !was_ready) || (existing_pos.is_some() && changed);
-        drop(caches);
+        // Release `corpus` before notifying SSE waiters so waiters never contend on scans.
+        let should_bump_version = evicted || (is_init_key && !was_ready) || view_changed;
+        drop(corpus);
         if should_bump_version {
             self.transcript_version.fetch_add(1, Ordering::AcqRel);
             self.bump_notify();
@@ -301,12 +261,8 @@ impl SharedDashboardState {
         pinned: Option<Arc<CachedWindowSnapshot>>,
     ) -> DashboardSnapshot {
         let key = WindowCacheKey::from_window(filter.window);
-        let mut cached_win = pinned.or_else(|| {
-            self.windows
-                .read()
-                .ok()
-                .and_then(|list| find_window(&list, key))
-        });
+        let mut cached_win =
+            pinned.or_else(|| self.windows.read().ok().and_then(|store| store.get(key)));
         let init_key = WindowCacheKey::from_window(self.initial_window);
         let needs_refresh = match cached_win.as_deref() {
             None => wait_for_transcripts || key != init_key,
@@ -389,7 +345,7 @@ impl SharedDashboardState {
                 self.windows
                     .read()
                     .ok()
-                    .and_then(|list| find_window(&list, key))
+                    .and_then(|store| store.get(key))
                     .is_some_and(|cw| cw.window != filter.window)
             };
             let ensured = if needs_ensure {
@@ -405,20 +361,18 @@ impl SharedDashboardState {
                 versions,
             };
             if let Ok(guard) = self.cached_unfiltered_json.read()
-                && let Some(hit) = guard.iter().find(|entry| entry.key == cache_key)
+                && let Some(hit) = guard.get(cache_key, self.next_access_seq())
             {
-                hit.last_used
-                    .store(self.next_access_seq(), Ordering::Relaxed);
                 #[cfg(test)]
                 self.json_cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(hit.json.clone());
+                return Ok(hit);
             }
             // Re-read after capturing versions so we never pair a stale window with a newer version.
             let fresh_win = self
                 .windows
                 .read()
                 .ok()
-                .and_then(|list| find_window(&list, key))
+                .and_then(|store| store.get(key))
                 .filter(|cw| cw.window == filter.window);
             let used_evicted_fallback = fresh_win.is_none() && ensured.is_some();
             let pinned = fresh_win.or(ensured);
@@ -430,24 +384,13 @@ impl SharedDashboardState {
                 && self.snapshot_versions() == versions
                 && let Ok(mut guard) = self.cached_unfiltered_json.write()
             {
-                let init_key = WindowCacheKey::from_window(self.initial_window);
-                guard.retain(|e| e.key.window_key != key && e.key.versions == versions);
-                while guard.len() >= MAX_CACHED_WINDOWS {
-                    let Some((idx, _)) = guard.iter().enumerate().min_by_key(|(_, e)| {
-                        (
-                            e.key.window_key == init_key,
-                            e.last_used.load(Ordering::Relaxed),
-                        )
-                    }) else {
-                        break;
-                    };
-                    guard.swap_remove(idx);
-                }
-                guard.push(CachedSerializedJson {
-                    key: cache_key,
-                    json: json.clone(),
-                    last_used: AtomicU64::new(self.next_access_seq()),
-                });
+                guard.insert(
+                    cache_key,
+                    json.clone(),
+                    init_key,
+                    MAX_CACHED_WINDOWS,
+                    self.next_access_seq(),
+                );
             }
             return Ok(json);
         }
@@ -504,10 +447,12 @@ impl DashboardServer {
             telemetry_stores: RwLock::new(Vec::new()),
             telemetry_ms: Mutex::new(0.0),
             telemetry_version: AtomicU64::new(1),
-            corpus_caches: Mutex::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
+            corpus: Mutex::new(TranscriptCorpusCache::new()),
             window_access_seq: AtomicU64::new(0),
-            windows: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
-            cached_unfiltered_json: RwLock::new(Vec::with_capacity(MAX_CACHED_WINDOWS)),
+            windows: RwLock::new(WindowViewStore::with_capacity(MAX_CACHED_WINDOWS)),
+            cached_unfiltered_json: RwLock::new(SnapshotJsonCache::with_capacity(
+                MAX_CACHED_WINDOWS,
+            )),
             #[cfg(test)]
             json_cache_hits: AtomicU64::new(0),
             initial_window: config.initial_window,
@@ -548,24 +493,31 @@ impl DashboardServer {
                     }
                     cb_state.bump_notify();
                 };
-                if let Ok(mut caches) = scan_state.corpus_caches.lock() {
+                if let Ok(mut corpus) = scan_state.corpus.lock() {
                     let key = WindowCacheKey::from_window(win);
-                    let seq = scan_state.next_access_seq();
-                    let entry = cache_entry_for(&mut caches, key, win, seq);
-                    let result =
-                        entry
-                            .cache
-                            .refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
-                    let progress = result.progress.clone();
-                    if let Ok(mut list) = scan_state.windows.write() {
-                        upsert_window(
-                            &mut list,
-                            key,
-                            snap_from_refresh(win, result, Arc::clone(&entry.last_used)),
-                        );
-                    }
-                    if let Ok(mut g) = scan_state.scan_progress.write() {
-                        *g = progress;
+                    let already_loaded = scan_state
+                        .windows
+                        .read()
+                        .ok()
+                        .and_then(|store| store.get(key))
+                        .is_some();
+                    if !already_loaded {
+                        let result =
+                            corpus.refresh_corpus(&scan_state.transcript_roots, win, Some(&cb));
+                        let corpus_gen = corpus.generation();
+                        let progress = result.progress.clone();
+                        let seq = scan_state.next_access_seq();
+                        if let Ok(mut store) = scan_state.windows.write() {
+                            store.upsert(
+                                key,
+                                snap_from_refresh(win, result, corpus_gen, seq),
+                                key,
+                                MAX_CACHED_WINDOWS,
+                            );
+                        }
+                        if let Ok(mut g) = scan_state.scan_progress.write() {
+                            *g = progress;
+                        }
                     }
                 }
                 scan_state.transcript_ready.store(true, Ordering::Release);

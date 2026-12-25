@@ -199,27 +199,17 @@ fn resolve_relative_days_window(
         .ok()
         .and_then(|dur| i64::try_from(dur.as_millis()).ok())
         .unwrap_or(0);
-    // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
-    let bucketed_now = now - now.rem_euclid(60_000);
-    let expected_since = bucketed_now.saturating_sub(
-        i64::try_from(days)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(86_400_000),
-    );
+    let resolved = DashboardTimeWindow::rolling_days_at(days, now, until_ms);
     if until_ms.is_none()
         && default_window.days == Some(days)
         && default_window.until_ms.is_none()
-        && default_window
-            .since_ms
-            .is_some_and(|s| expected_since.abs_diff(s) < 60_000)
+        && let (Some(expected_since), Some(default_since)) =
+            (resolved.since_ms, default_window.since_ms)
+        && expected_since.abs_diff(default_since) < 60_000
     {
         default_window
     } else {
-        DashboardTimeWindow {
-            since_ms: Some(expected_since),
-            until_ms,
-            days: Some(days),
-        }
+        resolved
     }
 }
 
