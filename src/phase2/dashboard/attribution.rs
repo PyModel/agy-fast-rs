@@ -3,13 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::phase2::benchmark::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, BenchmarkMetrics, SessionBenchAccum, TurnTokenRecord,
 };
 use crate::phase2::telemetry::TelemetrySummary;
-use crate::utils::telemetry::{ReasoningEffort, parse_model_id};
+use crate::utils::telemetry::{
+    ReasoningEffort, canonical_model_label, model_matches_filter, parse_model_id,
+};
 
 use super::ledger::{TokenAccum, insert_unique_str, push_check};
 
@@ -50,29 +53,41 @@ impl AttributionAccum {
     }
 }
 
+pub(super) fn insert_unique_cow<'a>(list: &mut Vec<Cow<'a, str>>, val: Cow<'a, str>) -> bool {
+    match list.binary_search(&val) {
+        Ok(_) => false,
+        Err(pos) => {
+            list.insert(pos, val);
+            true
+        }
+    }
+}
+
 /// Build exact per-model (with parsed family/effort and per-tool `agy-fast` counts)
 /// and per-effort token breakdowns across `filtered_sessions`.
 pub(super) fn build_model_and_effort_breakdowns(
     filtered_sessions: &[&AnalyzedSession],
     model_filter: Option<&str>,
 ) -> (Vec<ModelTokenStats>, Vec<EffortTokenStats>) {
-    let mut by_model_map: BTreeMap<&str, AttributionAccum> = BTreeMap::new();
+    let mut by_model_map: BTreeMap<Cow<'_, str>, AttributionAccum> = BTreeMap::new();
     let mut by_effort_map: BTreeMap<ReasoningEffort, AttributionAccum> = BTreeMap::new();
 
     for s in filtered_sessions {
-        let mut seen_models: Vec<&str> = Vec::new();
+        let mut seen_models: Vec<Cow<'_, str>> = Vec::new();
         let mut seen_efforts: Vec<&'static str> = Vec::new();
 
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
         {
-            let effort = parse_model_id(&t.model).effort;
+            let canon = canonical_model_label(&t.model);
+            let effort = parse_model_id(&canon).effort;
+            let first_model = insert_unique_cow(&mut seen_models, canon.clone());
             by_model_map
-                .entry(&t.model)
+                .entry(canon)
                 .or_default()
-                .add_turn(t, insert_unique_str(&mut seen_models, &t.model));
+                .add_turn(t, first_model);
             by_effort_map
                 .entry(effort)
                 .or_default()
@@ -83,11 +98,11 @@ pub(super) fn build_model_and_effort_breakdowns(
     let mut by_model: Vec<ModelTokenStats> = by_model_map
         .into_iter()
         .map(|(model, acc)| {
-            let parsed = parse_model_id(model);
+            let parsed = parse_model_id(&model);
             ModelTokenStats {
                 family: parsed.family,
                 effort: parsed.effort.as_str().to_owned(),
-                model: model.to_owned(),
+                model: model.into_owned(),
                 sessions: acc.tokens.sessions,
                 llm_turns: acc.tokens.llm_turns,
                 input_tokens: acc.tokens.input_tokens,
@@ -164,7 +179,7 @@ pub(super) fn build_orchestrator_summary(
             for t in s
                 .turns
                 .iter()
-                .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+                .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
             {
                 let turn_tot = t
                     .input_tokens
@@ -179,11 +194,14 @@ pub(super) fn build_orchestrator_summary(
         }
 
         for tr in &s.model_transitions {
-            if model_filter.is_some_and(|m| !tr.to_model.eq_ignore_ascii_case(m)) {
+            if model_filter.is_some_and(|m| !model_matches_filter(&tr.to_model, m)) {
                 continue;
             }
             let entry = transitions
-                .entry((tr.from_model.clone(), tr.to_model.clone()))
+                .entry((
+                    canonical_model_label(&tr.from_model).into_owned(),
+                    canonical_model_label(&tr.to_model).into_owned(),
+                ))
                 .or_insert((0, 0, tr.cross_family));
             entry.0 = entry.0.saturating_add(tr.mid_turn_count);
             entry.1 = entry.1.saturating_add(tr.manual_count);
@@ -248,27 +266,26 @@ fn classify_requested_mode(requested: Option<&str>) -> &'static str {
 struct InheritancePattern<'a> {
     tool: &'a str,
     requested_mode: &'static str,
-    parent_active_model: &'a str,
-    child_primary_model: &'a str,
-    child_start_model: Option<&'a str>,
+    parent_active_model: Cow<'a, str>,
+    child_primary_model: Cow<'a, str>,
+    child_start_model: Option<Cow<'a, str>>,
     exact_match: Option<bool>,
     effort_downgraded: Option<bool>,
 }
 
-fn primary_model_of(session: &AnalyzedSession) -> &str {
-    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+fn primary_model_of(session: &AnalyzedSession) -> Cow<'_, str> {
+    let mut counts: BTreeMap<Cow<'_, str>, u64> = BTreeMap::new();
     for t in &session.turns {
-        // The analyzer canonicalizes every missing model to this one placeholder.
-        if t.model == "(unknown)" {
+        let canon = canonical_model_label(&t.model);
+        if canon == "(unknown)" {
             continue;
         }
-        let entry = counts.entry(t.model.as_str()).or_insert(0);
-        *entry = entry.saturating_add(1);
+        *counts.entry(canon).or_insert(0) += 1;
     }
     counts
         .into_iter()
-        .max_by(|(m_a, c_a), (m_b, c_b)| c_a.cmp(c_b).then_with(|| m_b.cmp(m_a)))
-        .map_or("(unknown)", |(m, _)| m)
+        .max_by(|(k_a, c_a), (k_b, c_b)| c_a.cmp(c_b).then_with(|| k_b.cmp(k_a)))
+        .map_or(Cow::Borrowed("(unknown)"), |(k, _)| k)
 }
 
 /// Join parent `invoke_subagent`/`swarm(add)` edges against child sessions in the window
@@ -303,7 +320,8 @@ pub(super) fn build_subagent_inheritance_summary(
 
     for parent in filtered_sessions {
         for sp in &parent.spawns {
-            if model_filter.is_some_and(|m| !sp.parent_active_model.eq_ignore_ascii_case(m)) {
+            let parent_active_canon = canonical_model_label(&sp.parent_active_model);
+            if model_filter.is_some_and(|m| parent_active_canon != canonical_model_label(m)) {
                 continue;
             }
             total_spawns = total_spawns.saturating_add(1);
@@ -329,30 +347,30 @@ pub(super) fn build_subagent_inheritance_summary(
                 child_orchestrator_spawns = child_orchestrator_spawns.saturating_add(1);
             }
 
-            let child_primary = primary_model_of(child);
-            let active_effort = parse_model_id(&sp.parent_active_model).effort;
-            let child_effort = parse_model_id(child_primary).effort;
+            let child_primary_canon = primary_model_of(child);
+            let active_effort = parse_model_id(&parent_active_canon).effort;
+            let child_effort = parse_model_id(&child_primary_canon).effort;
             let models_known = active_effort != ReasoningEffort::Unknown
                 && child_effort != ReasoningEffort::Unknown;
-            let exact_match =
-                models_known.then(|| sp.parent_active_model.eq_ignore_ascii_case(child_primary));
+            let exact_match = models_known.then(|| parent_active_canon == child_primary_canon);
 
             if mode == "inherit" && sp.from_mid_turn_handoff {
                 executor_step_inherited_spawns = executor_step_inherited_spawns.saturating_add(1);
             }
 
             // Later switches can change a child's primary model, never its startup effort.
-            let child_start = child
+            let child_start_canon = child
                 .turns
                 .first()
-                .map(|turn| turn.model.as_str())
-                .filter(|model| *model != "(unknown)");
+                .map(|turn| canonical_model_label(&turn.model))
+                .filter(|model| model != "(unknown)");
             let parent_rank = if sp.from_mid_turn_handoff {
                 active_effort.rank().max(sp.parent_max_effort_rank_at_spawn)
             } else {
                 active_effort.rank()
             };
-            let effort_downgraded = child_start
+            let effort_downgraded = child_start_canon
+                .as_deref()
                 .filter(|_| mode == "inherit" && active_effort != ReasoningEffort::Unknown)
                 .and_then(|model| parse_model_id(model).effort.rank())
                 .zip(parent_rank)
@@ -364,14 +382,13 @@ pub(super) fn build_subagent_inheritance_summary(
             let key = InheritancePattern {
                 tool: &sp.tool,
                 requested_mode: mode,
-                parent_active_model: &sp.parent_active_model,
-                child_primary_model: child_primary,
-                child_start_model: child_start,
+                parent_active_model: parent_active_canon,
+                child_primary_model: child_primary_canon,
+                child_start_model: child_start_canon,
                 exact_match,
                 effort_downgraded,
             };
-            let cnt = pattern_counts.entry(key).or_insert(0);
-            *cnt = cnt.saturating_add(1);
+            *pattern_counts.entry(key).or_insert(0) += 1;
         }
     }
 
@@ -380,9 +397,9 @@ pub(super) fn build_subagent_inheritance_summary(
         .map(|(pattern, count)| InheritancePatternRow {
             tool: pattern.tool.to_owned(),
             requested_mode: pattern.requested_mode.to_owned(),
-            parent_active_model: pattern.parent_active_model.to_owned(),
-            child_primary_model: pattern.child_primary_model.to_owned(),
-            child_start_model: pattern.child_start_model.map(str::to_owned),
+            parent_active_model: pattern.parent_active_model.into_owned(),
+            child_primary_model: pattern.child_primary_model.into_owned(),
+            child_start_model: pattern.child_start_model.map(Cow::into_owned),
             count,
             exact_match: pattern.exact_match,
             effort_downgraded: pattern.effort_downgraded,

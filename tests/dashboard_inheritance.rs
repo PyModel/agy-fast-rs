@@ -1,6 +1,9 @@
 //! Model evidence in dashboard subagent inheritance patterns.
 
-use agy_fast::phase2::benchmark::{LoadedSession, analyze_single_session};
+use agy_fast::phase2::benchmark::{
+    AnalyzedSession, LoadedSession, SessionBenchAccum, SessionKind, SubagentSpawnRecord,
+    TurnTokenRecord, analyze_single_session,
+};
 use agy_fast::phase2::dashboard::{
     DashboardQueryFilter, DashboardSnapshot, ScanProgress, StageTimings, TranscriptStatus,
     build_dashboard_snapshot,
@@ -127,4 +130,205 @@ fn startup_effort_is_independent_of_the_childs_later_model() -> serde_json::Resu
         assert_eq!(json["childStartModel"], models[0]);
     }
     Ok(())
+}
+
+#[test]
+fn direct_analyzed_sessions_merge_case_variants_and_skip_unknown_placeholders() {
+    let make_turn = |model: &str| TurnTokenRecord {
+        ts_ms: Some(1_700_000_000_000),
+        model: model.to_owned(),
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 20,
+        estimated_thinking_tokens: 0,
+        context_tokens: 100,
+        agy_fast_calls: 0,
+        agy_fast_logical_ops: 0,
+        total_logical_ops: 1,
+        cache_miss: false,
+        agy_fast_tool_calls: [0; 5],
+        mid_turn_model_switch: false,
+    };
+    let parent = AnalyzedSession {
+        session_id: "parent-direct".to_owned(),
+        surface: "CLI".to_owned(),
+        kind: SessionKind::Main,
+        uses_agy_fast: false,
+        bench: SessionBenchAccum {
+            has_planner: true,
+            llm_turns: 1,
+            total_input_tokens: 100,
+            total_output_tokens: 20,
+            ..SessionBenchAccum::default()
+        },
+        model_benches: Vec::new(),
+        turns: vec![make_turn("Gemini-high")],
+        first_ts_ms: Some(1_700_000_000_000),
+        last_ts_ms: Some(1_700_000_000_000),
+        model_transitions: Vec::new(),
+        spawns: vec![
+            SubagentSpawnRecord {
+                tool: "invoke_subagent".to_owned(),
+                target: "worker".to_owned(),
+                requested_model: Some("inherit".to_owned()),
+                parent_active_model: "Gemini-High".to_owned(),
+                child_session_id: "child-direct".to_owned(),
+                parent_had_handoff_at_spawn: false,
+                from_mid_turn_handoff: false,
+                parent_max_effort_rank_at_spawn: Some(3),
+            },
+            SubagentSpawnRecord {
+                tool: "invoke_subagent".to_owned(),
+                target: "worker".to_owned(),
+                requested_model: Some("inherit".to_owned()),
+                parent_active_model: "GEMINI-HIGH".to_owned(),
+                child_session_id: "child-direct".to_owned(),
+                parent_had_handoff_at_spawn: false,
+                from_mid_turn_handoff: false,
+                parent_max_effort_rank_at_spawn: Some(3),
+            },
+        ],
+    };
+    let partial_bench = SessionBenchAccum {
+        kind: SessionKind::Subagent,
+        has_planner: true,
+        llm_turns: 1,
+        total_input_tokens: 100,
+        total_output_tokens: 20,
+        ..SessionBenchAccum::default()
+    };
+    let child = AnalyzedSession {
+        session_id: "child-direct".to_owned(),
+        surface: "CLI".to_owned(),
+        kind: SessionKind::Subagent,
+        uses_agy_fast: false,
+        bench: SessionBenchAccum {
+            kind: SessionKind::Subagent,
+            has_planner: true,
+            llm_turns: 9,
+            total_input_tokens: 900,
+            total_output_tokens: 180,
+            ..SessionBenchAccum::default()
+        },
+        // Incomplete raw-keyed bench covering only 1 of 3 case/truncation-variant gemini-high turns.
+        model_benches: vec![("Gemini-high".to_owned(), partial_bench)],
+        turns: vec![
+            make_turn("Gemini-High\x00"),
+            make_turn("GEMINI-HIGH"),
+            make_turn(&format!("gemini-high{}x", " ".repeat(120))),
+            make_turn("Claude-low"),
+            make_turn("unknown"),
+            make_turn("\x07unknown"),
+            make_turn("\x07  unknown  \x07"),
+            make_turn(&format!("unknown{}x", " ".repeat(121))),
+            make_turn(""),
+        ],
+        first_ts_ms: Some(1_700_000_000_000),
+        last_ts_ms: Some(1_700_000_000_000),
+        model_transitions: Vec::new(),
+        spawns: Vec::new(),
+    };
+    let sessions = [parent, child];
+    let snap = build_dashboard_snapshot(
+        &[],
+        true,
+        "test",
+        &sessions,
+        &[],
+        &DashboardQueryFilter::default(),
+        StageTimings::default(),
+        TranscriptStatus::Ready,
+        ScanProgress::default(),
+    );
+    assert!(snap.conservation.ok && snap.conservation.drift_count == 0);
+    let summary = &snap.transcripts.subagent_inheritance;
+    assert_eq!(summary.linked_spawns, 2);
+    assert_eq!(summary.effort_downgraded_spawns, 0);
+    assert_eq!(summary.patterns.len(), 1);
+    assert_eq!(summary.patterns[0].count, 2);
+    assert_eq!(summary.patterns[0].parent_active_model, "gemini-high");
+    assert_eq!(summary.patterns[0].child_primary_model, "gemini-high");
+    assert_eq!(
+        summary.patterns[0].child_start_model.as_deref(),
+        Some("gemini-high")
+    );
+    assert_eq!(summary.patterns[0].exact_match, Some(true));
+    assert_eq!(summary.patterns[0].effort_downgraded, Some(false));
+    assert_eq!(
+        snap.transcripts
+            .by_model
+            .iter()
+            .find(|row| row.model == "gemini-high")
+            .map(|row| (row.sessions, row.llm_turns)),
+        Some((2, 4))
+    );
+    assert_eq!(
+        snap.transcripts
+            .by_model
+            .iter()
+            .find(|row| row.model == "(unknown)")
+            .map(|row| (row.sessions, row.llm_turns)),
+        Some((1, 5))
+    );
+    assert_eq!(
+        snap.available_filters
+            .models
+            .iter()
+            .filter(|m| m.eq_ignore_ascii_case("gemini-high"))
+            .count(),
+        1
+    );
+    let child_row = snap
+        .transcripts
+        .sessions
+        .iter()
+        .find(|row| row.session_id == "child-direct");
+    assert_eq!(
+        child_row.map(|row| row.models.clone()),
+        Some(vec![
+            "(unknown)".to_owned(),
+            "claude-low".to_owned(),
+            "gemini-high".to_owned(),
+        ])
+    );
+    assert_eq!(
+        child_row.map(|row| row.efforts.clone()),
+        Some(vec![
+            "high".to_owned(),
+            "low".to_owned(),
+            "unknown".to_owned()
+        ])
+    );
+
+    // Filtering by canonical "(unknown)" or mixed-case "GEMINI-HIGH" must conserve totals
+    // and bypass incomplete raw-keyed `model_benches` entries.
+    for (filter_model, expected_turns) in [("(unknown)", 5u64), ("GEMINI-HIGH", 4u64)] {
+        let filtered = build_dashboard_snapshot(
+            &[],
+            true,
+            "test",
+            &sessions,
+            &[],
+            &DashboardQueryFilter {
+                model: Some(filter_model.to_owned()),
+                ..DashboardQueryFilter::default()
+            },
+            StageTimings::default(),
+            TranscriptStatus::Ready,
+            ScanProgress::default(),
+        );
+        assert!(
+            filtered.conservation.ok && filtered.conservation.drift_count == 0,
+            "drift under model filter {filter_model}: {:?}",
+            filtered.conservation
+        );
+        assert_eq!(
+            filtered.transcripts.totals.llm_turns, expected_turns,
+            "model filter {filter_model}"
+        );
+        assert_eq!(
+            filtered.transcripts.metrics.llm_turns, expected_turns,
+            "metrics.llm_turns under model filter {filter_model}"
+        );
+    }
 }

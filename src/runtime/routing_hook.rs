@@ -134,8 +134,10 @@ fn attribution_failed(payload: &Value) -> bool {
                     .into_iter()
                     .filter_map(|key| outcome.get(key))
                     .any(|code| match code {
+                        Value::Null => false,
                         Value::String(s) => s.trim().parse::<i64>() != Ok(0),
-                        _ => code.as_i64() != Some(0),
+                        Value::Number(n) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
+                        _ => true,
                     })
         })
 }

@@ -344,8 +344,11 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "exit>out 0 && agy-fast-mcp --cli search --text x",
         "time exit 0 && agy-fast-mcp --cli search --text x",
         "env --help agy-fast-mcp --cli search --text x",
+        "env -- -u FOO agy-fast-mcp --cli search --text x",
         "npx --version agy-fast-mcp --cli search --text x",
+        "npx -- -p foo agy-fast-mcp --cli search --text x",
         "node --version mcp-server.mjs --cli search --text x",
+        "node -- --no-warnings mcp-server.mjs --cli search --text x",
         "exec true && agy-fast-mcp --cli search --text x",
         ">out exit 0 && agy-fast-mcp --cli search --text x",
         "FOO=1 builtin exit 0 && agy-fast-mcp --cli search --text x",
@@ -398,13 +401,21 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         r#""agy-fast-mcp" --cli search --text exit"#,
         json!({"toolResponse": {"exitCode": 0}}),
     )?;
+    run_hook_with_outcome(
+        "agy-fast-mcp --cli search --text null-exit",
+        json!({"toolResponse": {"exitCode": null, "result": {"exit_code": null}}}),
+    )?;
+    run_hook_with_outcome(
+        "agy-fast-mcp --cli search --text float-zero",
+        json!({"toolResponse": {"exitCode": 0.0}}),
+    )?;
     run_hook("agy-fast-mcp --cli search --text \"#foo\" # trailing comment")?;
     run_hook("agy-fast-mcp --cli search -- --help")?;
     run_hook("agy-fast-mcp --cli search --text=--help")?;
     run_hook("agy-fast-mcp --cli pack needle")?;
     let read_after = read_events(&paths);
     assert_eq!(read_after.events.len(), 0);
-    assert_eq!(read_after.hook_attributions.len(), 9);
+    assert_eq!(read_after.hook_attributions.len(), 11);
     assert_eq!(
         read_after
             .hook_attributions

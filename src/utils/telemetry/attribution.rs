@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -89,7 +90,29 @@ pub struct ParsedModelId {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn is_unknown_model_placeholder(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("(unknown)")
+}
+
+/// Strip control characters, trim whitespace, bound to `MAX_MODEL_CHARS`, and re-trim any
+/// trailing whitespace exposed by truncation. Idempotent across all UTF-8 inputs and
+/// zero-allocation when the input has no control characters and fits within `MAX_MODEL_CHARS`.
+fn normalize_model_str(raw: &str) -> Cow<'_, str> {
+    let fast_trimmed = raw.trim();
+    if !fast_trimmed.chars().any(char::is_control)
+        && fast_trimmed.chars().count() <= MAX_MODEL_CHARS
+    {
+        return Cow::Borrowed(fast_trimmed);
+    }
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    Cow::Owned(truncate_chars(stripped.trim(), MAX_MODEL_CHARS))
 }
 
 /// Sanitize an untrusted model name before storing it in telemetry.
@@ -98,22 +121,13 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// or redacted.
 #[must_use]
 pub fn sanitize_model_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_MODEL_CHARS)
-        .collect();
+    let cleaned = normalize_model_str(raw);
     if cleaned.is_empty() {
         return None;
     }
     let scrubbed = scrub_secrets(&cleaned);
     let trimmed = scrubbed.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("[REDACTED")
-        || trimmed.eq_ignore_ascii_case("unknown")
-        || trimmed.eq_ignore_ascii_case("(unknown)")
-    {
+    if trimmed.contains("[REDACTED") || is_unknown_model_placeholder(trimmed) {
         return None;
     }
     Some(truncate_chars(trimmed, MAX_MODEL_CHARS))
@@ -151,6 +165,31 @@ fn split_trailing_delimiter(s: &str) -> Option<(&str, &str)> {
     Some((prefix, suffix))
 }
 
+/// Canonicalize a model identifier for case-insensitive aggregation and filter matching.
+///
+/// Control characters are stripped, whitespace is trimmed (including trailing whitespace
+/// exposed by `MAX_MODEL_CHARS` truncation), missing/placeholder values (`""`, `"unknown"`,
+/// `"(unknown)"`, case-insensitive) map to `"(unknown)"`, and ASCII uppercase letters are
+/// lowercased without allocating when the input is already canonical lowercase.
+#[must_use]
+pub fn canonical_model_label(raw: &str) -> Cow<'_, str> {
+    let cleaned = normalize_model_str(raw);
+    if is_unknown_model_placeholder(&cleaned) {
+        return Cow::Borrowed("(unknown)");
+    }
+    if cleaned.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(cleaned.to_ascii_lowercase())
+    } else {
+        cleaned
+    }
+}
+
+/// Return `true` when `raw` matches `filter` after canonical model-label normalization.
+#[must_use]
+pub fn model_matches_filter(raw: &str, filter: &str) -> bool {
+    canonical_model_label(raw) == canonical_model_label(filter)
+}
+
 /// Total, panic-free parser decomposing any model identifier into `(family, effort)`.
 ///
 /// Handles wire suffixes (`gemini-4-neon-xhigh`, `claude-opus-5-5-medium`, `gemini-3.8-flash-high`),
@@ -158,22 +197,15 @@ fn split_trailing_delimiter(s: &str) -> Option<(&str, &str)> {
 /// preserving non-effort qualifiers (`Orchestrator (Neon)` -> `orchestrator-neon`, `Implicit`).
 #[must_use]
 pub fn parse_model_id(raw: &str) -> ParsedModelId {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_MODEL_CHARS)
-        .collect();
-    if cleaned.is_empty()
-        || cleaned.eq_ignore_ascii_case("(unknown)")
-        || cleaned.eq_ignore_ascii_case("unknown")
-    {
+    let cleaned = normalize_model_str(raw);
+    if is_unknown_model_placeholder(&cleaned) {
         return ParsedModelId {
             raw: "(unknown)".to_owned(),
             family: "(unknown)".to_owned(),
             effort: ReasoningEffort::Unknown,
         };
     }
+    let cleaned = cleaned.into_owned();
 
     // 1. Check trailing parenthesized effort token, e.g. "Gemini Neon (XHigh)".
     if let Some(without_close) = cleaned.strip_suffix(')')

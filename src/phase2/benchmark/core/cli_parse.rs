@@ -221,11 +221,15 @@ fn parse_agy_fast_cli_tokens(
                 && !f.starts_quoted
                 && f.value.starts_with('-')
             {
+                if f.value == "--" {
+                    idx += 1;
+                    break;
+                }
                 if matches!(f.value.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                     idx += 2;
                 } else if wrapper_exits(&f.value)
                     || (source == CliSource::Hook
-                        && !matches!(f.value.as_str(), "-" | "--" | "-i" | "--ignore-environment"))
+                        && !matches!(f.value.as_str(), "-" | "-i" | "--ignore-environment"))
                 {
                     // A wrapper may exit successfully without running its operand (e.g. --help).
                     return None;
@@ -242,6 +246,10 @@ fn parse_agy_fast_cli_tokens(
     if bin_base == "npx" {
         idx += 1;
         while let Some(f) = tokens.get(idx) {
+            if f.value == "--" {
+                idx += 1;
+                break;
+            }
             if f.value == "-p" || f.value == "--package" {
                 idx += 2;
                 continue;
@@ -249,8 +257,7 @@ fn parse_agy_fast_cli_tokens(
             if f.value.starts_with('-') {
                 if wrapper_exits(&f.value)
                     || matches!(f.value.as_str(), "-h" | "-v")
-                    || (source == CliSource::Hook
-                        && !matches!(f.value.as_str(), "--" | "-y" | "--yes"))
+                    || (source == CliSource::Hook && !matches!(f.value.as_str(), "-y" | "--yes"))
                 {
                     return None;
                 }
@@ -266,7 +273,11 @@ fn parse_agy_fast_cli_tokens(
     let cli_flag_idx = if bin_base == "node" {
         idx += 1;
         while let Some(flag) = tokens.get(idx).filter(|t| t.value.starts_with("--")) {
-            if wrapper_exits(&flag.value) || (source == CliSource::Hook && flag.value != "--") {
+            if flag.value == "--" {
+                idx += 1;
+                break;
+            }
+            if wrapper_exits(&flag.value) || source == CliSource::Hook {
                 return None;
             }
             idx += 1;

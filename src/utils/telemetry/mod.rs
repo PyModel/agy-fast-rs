@@ -25,8 +25,8 @@ use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 use crate::utils::saved_settings::main_home_setting;
 
 pub use attribution::{
-    EventAttribution, ParsedModelId, ReasoningEffort, TraceContext, hash_session_key,
-    parse_model_id, parse_traceparent, sanitize_model_name,
+    EventAttribution, ParsedModelId, ReasoningEffort, TraceContext, canonical_model_label,
+    hash_session_key, model_matches_filter, parse_model_id, parse_traceparent, sanitize_model_name,
 };
 pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
 pub(crate) use redact::{key_follows, scrub_command_output, scrub_secrets};

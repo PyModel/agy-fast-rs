@@ -13,7 +13,7 @@ use super::types::{
     BenchmarkMetrics, CacheMissAttribution, SessionKind, UsageSplitBucket, UsageSplitByKind,
     UsageSplitMetrics, non_neg_f64_to_u64, u64_to_f64,
 };
-use crate::utils::telemetry::{parse_model_id, scrub_secrets};
+use crate::utils::telemetry::{model_matches_filter, parse_model_id, scrub_secrets};
 
 pub const AGY_FAST_TOOL_ORDER: [&str; 5] = [
     "batch_search",
@@ -745,17 +745,31 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
 #[must_use]
 #[inline(never)]
 pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) -> SessionBenchAccum {
-    if session
-        .turns
-        .iter()
-        .all(|t| t.model.eq_ignore_ascii_case(model))
-    {
+    let mut matching_turns = 0u64;
+    let mut matching_tokens = 0u64;
+    for t in &session.turns {
+        if model_matches_filter(&t.model, model) {
+            matching_turns = matching_turns.saturating_add(1);
+            matching_tokens = matching_tokens
+                .saturating_add(t.input_tokens)
+                .saturating_add(t.cache_read_tokens)
+                .saturating_add(t.output_tokens);
+        }
+    }
+    if usize::try_from(matching_turns).ok() == Some(session.turns.len()) {
         return session.bench.clone();
     }
-    if let Some((_, bench)) = session
+    let mut matching_benches = session
         .model_benches
         .iter()
-        .find(|(m, _)| m.eq_ignore_ascii_case(model))
+        .filter(|(m, _)| model_matches_filter(m, model));
+    if let (Some((_, bench)), None) = (matching_benches.next(), matching_benches.next())
+        && bench.llm_turns == matching_turns
+        && bench
+            .total_input_tokens
+            .saturating_add(bench.total_cache_read_tokens)
+            .saturating_add(bench.total_output_tokens)
+            == matching_tokens
     {
         return bench.clone();
     }
@@ -767,7 +781,7 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
     for t in &session.turns {
         let prev = prev_turn_model;
         prev_turn_model = Some(t.model.as_str());
-        if !t.model.eq_ignore_ascii_case(model) {
+        if !model_matches_filter(&t.model, model) {
             continue;
         }
         acc.has_planner = true;

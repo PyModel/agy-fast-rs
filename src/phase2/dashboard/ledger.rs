@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,12 +20,14 @@ use crate::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
     summarize_sources,
 };
-use crate::utils::telemetry::{parse_model_id, sanitize_diagnostic_summary};
+use crate::utils::telemetry::{
+    canonical_model_label, model_matches_filter, parse_model_id, sanitize_diagnostic_summary,
+};
 
 use super::attribution::{
     AttributionConservationInputs, append_attribution_conservation_checks,
     build_model_and_effort_breakdowns, build_orchestrator_summary,
-    build_subagent_inheritance_summary,
+    build_subagent_inheritance_summary, insert_unique_cow,
 };
 pub use super::corpus_cache::{CorpusRefreshResult, TranscriptCorpusCache};
 pub use super::ledger_types::{
@@ -603,20 +606,20 @@ pub fn build_dashboard_snapshot(
         .collect();
 
     // Build unfiltered option values from the active time window corpus.
-    let mut avail_models: Vec<&str> = Vec::new();
+    let mut avail_models: Vec<Cow<'_, str>> = Vec::new();
     let mut avail_host_surfaces: Vec<&str> = Vec::new();
     let mut avail_tools: Vec<&str> = Vec::new();
     for s in sessions {
         insert_unique_str(&mut avail_host_surfaces, s.surface.as_str());
         for t in &s.turns {
-            insert_unique_str(&mut avail_models, t.model.as_str());
+            insert_unique_cow(&mut avail_models, canonical_model_label(t.model.as_str()));
         }
     }
     for ev in &merged_telem.events {
         insert_unique_str(&mut avail_tools, ev.tool.as_str());
     }
     let available_filters = AvailableFilters {
-        models: avail_models.into_iter().map(str::to_owned).collect(),
+        models: avail_models.into_iter().map(Cow::into_owned).collect(),
         host_surfaces: avail_host_surfaces.into_iter().map(str::to_owned).collect(),
         tools: avail_tools.into_iter().map(str::to_owned).collect(),
         telemetry_surfaces: vec!["mcp".to_owned(), "cli".to_owned(), "hook".to_owned()],
@@ -636,7 +639,8 @@ pub fn build_dashboard_snapshot(
         if kind_filter.is_some_and(|k| s.kind != k) {
             continue;
         }
-        if model_filter.is_some_and(|m| !s.turns.iter().any(|t| t.model.eq_ignore_ascii_case(m))) {
+        if model_filter.is_some_and(|m| !s.turns.iter().any(|t| model_matches_filter(&t.model, m)))
+        {
             continue;
         }
         filtered_sessions.push(s);
@@ -666,7 +670,7 @@ pub fn build_dashboard_snapshot(
     for (s, bench_acc) in filtered_sessions.iter().zip(&bench_accs) {
         let row_uses_fast = bench_acc.session_fast_calls > 0;
         let mut s_acc = TokenAccum::default();
-        let mut s_models: Vec<&str> = Vec::new();
+        let mut s_models: Vec<Cow<'_, str>> = Vec::new();
         let mut s_efforts: Vec<&str> = Vec::new();
         let mut s_first: Option<i64> = None;
         let mut s_last: Option<i64> = None;
@@ -677,7 +681,7 @@ pub fn build_dashboard_snapshot(
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
         {
             s_acc.add_turn(t);
             total_acc.add_turn(t);
@@ -685,7 +689,7 @@ pub fn build_dashboard_snapshot(
             if t.cache_miss {
                 s_misses = s_misses.saturating_add(1);
             }
-            insert_unique_str(&mut s_models, t.model.as_str());
+            insert_unique_cow(&mut s_models, canonical_model_label(t.model.as_str()));
             insert_unique_str(&mut s_efforts, parse_model_id(&t.model).effort.as_str());
             upsert_acc(&mut by_surface_acc, s.surface.as_str()).add_turn(t);
             upsert_acc(&mut by_kind_acc, kind_label).add_turn(t);
@@ -717,7 +721,7 @@ pub fn build_dashboard_snapshot(
             uses_agy_fast: row_uses_fast,
             first_ts_ms: s_first,
             last_ts_ms: s_last,
-            models: s_models.into_iter().map(str::to_owned).collect(),
+            models: s_models.into_iter().map(Cow::into_owned).collect(),
             efforts: s_efforts.into_iter().map(str::to_owned).collect(),
             is_orchestrator: bench_acc.mid_turn_model_switches > 0,
             mid_turn_model_switches: bench_acc.mid_turn_model_switches,
@@ -773,7 +777,7 @@ pub fn build_dashboard_snapshot(
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
         {
             let b = upsert_bucket(&mut buckets, t.ts_ms, hourly, gran_label);
             b.llm_turns = b.llm_turns.saturating_add(1);
