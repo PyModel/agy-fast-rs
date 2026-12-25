@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
@@ -143,25 +143,18 @@ fn http_request(
     Ok((status, head.to_owned(), body.to_owned()))
 }
 
-fn read_next_sse_snapshot(
-    reader: &mut BufReader<TcpStream>,
-) -> Result<DashboardSnapshot, Box<dyn std::error::Error>> {
-    let mut cur_event = String::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err("SSE stream closed before snapshot".into());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some(ev) = trimmed.strip_prefix("event: ") {
-            cur_event = ev.to_owned();
-        } else if let Some(data) = trimmed.strip_prefix("data: ")
-            && cur_event == "snapshot"
-        {
-            return Ok(serde_json::from_str::<DashboardSnapshot>(data)?);
-        }
-    }
+#[path = "support/sse.rs"]
+mod sse;
+#[path = "support/urls.rs"]
+mod urls;
+use sse::read_next_sse_versions;
+use urls::{ALLOWED_ISSUE_ORIGIN, assert_only_allowed_https_urls};
+
+#[test]
+#[should_panic(expected = "unexpected https:// URL")]
+fn issue_url_check_rejects_suffix_inside_quotes() {
+    let text = format!(r#"const url = "{ALLOWED_ISSUE_ORIGIN};wrong";"#);
+    assert_only_allowed_https_urls(&text, "fixture", &[ALLOWED_ISSUE_ORIGIN]);
 }
 
 fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -188,29 +181,23 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
     })?;
     assert!(server.addr().ip().is_loopback());
 
-    let mut stream = TcpStream::connect(server.addr())?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let req = format!(
-        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
-        server.addr().port()
-    );
-    stream.write_all(req.as_bytes())?;
-    let mut reader = BufReader::new(stream);
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
+    let mut reader = sse::connect(server.addr())?;
 
-    let initial = read_next_sse_snapshot(&mut reader)?;
+    let (initial_ver, initial_bytes) = read_next_sse_versions(&mut reader)?;
+    assert!(
+        initial_bytes < 256,
+        "expected compact SSE versions payload, got {initial_bytes} B"
+    );
+    let (status, _, body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+    assert!(status.contains("200"), "unexpected status: {status}");
+    let initial: DashboardSnapshot = serde_json::from_str(&body)?;
     assert_eq!(initial.telemetry.summary.calls, 0);
 
-    // Every append must reach the client; the 200 ms budget applies to the
-    // fastest of 3. One sample also measured runner load: it reached 224 and
-    // 311 ms in 2 of 2000 loaded Windows runs. A broken push path (missed
-    // change, slow poll) is slow on every append.
+    // Every append must reach the client as a compact version tick; the 200 ms
+    // budget applies to the fastest of 3. One sample also measured runner load:
+    // it reached 224 and 311 ms in 2 of 2000 loaded Windows runs. A broken push
+    // path (missed change, slow poll) is slow on every append.
+    let mut last_tv = initial_ver.telemetry_version;
     let mut latencies = Vec::with_capacity(3);
     for k in 1..=3u64 {
         let ev = make_event(1_797_700_000_000 + k, 777, None);
@@ -221,13 +208,23 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
             &line,
             RotationPolicy::default()
         ));
-        let updated = loop {
-            let snap = read_next_sse_snapshot(&mut reader)?;
-            if snap.telemetry.summary.calls == k {
-                break snap;
+        let next_ver = loop {
+            let (ver, bytes) = read_next_sse_versions(&mut reader)?;
+            assert!(
+                bytes < 256,
+                "expected compact SSE versions payload, got {bytes} B"
+            );
+            let _ = (ver.transcript_version, ver.transcript_ready);
+            if ver.telemetry_version > last_tv {
+                break ver;
             }
         };
         latencies.push(started.elapsed());
+        last_tv = next_ver.telemetry_version;
+        let (st, _, snap_body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+        assert!(st.contains("200"), "unexpected status: {st}");
+        let updated: DashboardSnapshot = serde_json::from_str(&snap_body)?;
+        assert_eq!(updated.telemetry.summary.calls, k);
         assert_eq!(updated.telemetry.summary.tokens_saved, 777 * k);
     }
     let fastest = latencies.iter().min().copied().unwrap_or(Duration::MAX);
@@ -341,15 +338,24 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
             !body.contains("http://"),
             "unexpected http:// URL in {path}"
         );
-        assert!(
-            !body.contains("https://"),
-            "unexpected https:// URL in {path}"
-        );
+        if path == "/app.js" {
+            assert_only_allowed_https_urls(&body, path, &[ALLOWED_ISSUE_ORIGIN]);
+        } else {
+            assert_only_allowed_https_urls(&body, path, &[]);
+        }
         assert!(!body.contains(secret_body), "secret leaked in {path}");
         assert!(
             !body.contains("/Users/alice/"),
             "raw user path leaked in {path}"
         );
+        if path == "/api/snapshot?sync=1" {
+            let snap: DashboardSnapshot = serde_json::from_str(&body)?;
+            let rt = snap.runtime.ok_or("missing runtime metadata on snapshot")?;
+            assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(rt.os, std::env::consts::OS);
+            assert_eq!(rt.arch, std::env::consts::ARCH);
+            assert_eq!(rt.repo, "PyModel/agy-fast-rs");
+        }
     }
     for surf_q in [
         "/api/snapshot?sync=1&surface=mcp",
@@ -535,7 +541,11 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("default-src 'none'"));
     assert!(!html.contains("http://"));
-    assert!(!html.contains("https://"));
+    assert_only_allowed_https_urls(&html, "offline export HTML", &[ALLOWED_ISSUE_ORIGIN]);
+    assert!(
+        html.contains(r#"<dialog id="issue-dialog""#),
+        "offline exported HTML must embed the issue report dialog"
+    );
     assert!(!html.contains("ZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
     assert!(
         !html.contains("</script><script>alert(1)"),
@@ -559,6 +569,9 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     let snap: DashboardSnapshot = serde_json::from_str(&html[start..end])?;
     assert!(snap.conservation.ok);
     assert_eq!(snap.telemetry.summary.tokens_saved, 123);
+    let rt = snap.runtime.ok_or("missing offline runtime metadata")?;
+    assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(rt.repo, "PyModel/agy-fast-rs");
     let _ = Value::Null;
     Ok(())
 }

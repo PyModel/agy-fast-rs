@@ -13,6 +13,10 @@ use std::time::Duration;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+#[path = "support/urls.rs"]
+mod urls;
+use urls::{ALLOWED_ISSUE_ORIGIN, assert_only_allowed_https_urls};
+
 use agy_fast::phase2::benchmark::{
     AnalyzedFileOutcome, analyze_single_session, load_single_analyzed_file,
     load_transcript_jsonl_file,
@@ -971,9 +975,10 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     assert_eq!(si.effort_downgraded_spawns, 1);
     assert_eq!(si.child_orchestrator_spawns, 0);
 
-    // Offline export round-trip preserves all new fields with zero external URLs.
+    // Offline export round-trip preserves all new fields with only the pinned issue origin.
     let html = render_offline_export_html(&snap)?;
-    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(!html.contains("http://"));
+    assert_only_allowed_https_urls(&html, "offline export HTML", &[ALLOWED_ISSUE_ORIGIN]);
     let marker = r#"<script id="agy-fast-snapshot" type="application/json">"#;
     let start = html.find(marker).ok_or("missing marker")? + marker.len();
     let end = html[start..].find("</script>").ok_or("missing end")? + start;

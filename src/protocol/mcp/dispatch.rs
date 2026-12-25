@@ -466,15 +466,15 @@ pub(super) async fn execute_tool_call(
         emit_progress_notification(tx, token, 0, 1, call.use_content_length).await;
     }
 
+    let run = super::ON_DELIVERY.scope(std::cell::Cell::default(), async {
+        let result = (call.handler)(call.args).await;
+        (result, super::ON_DELIVERY.with(std::cell::Cell::take))
+    });
     let (result, delivery) = super::REQUEST_TRACE_CONTEXT
-        .scope(call.trace_context, async {
-            super::ON_DELIVERY
-                .scope(std::cell::Cell::default(), async {
-                    let result = (call.handler)(call.args).await;
-                    (result, super::ON_DELIVERY.with(std::cell::Cell::take))
-                })
-                .await
-        })
+        .scope(
+            call.trace_context,
+            super::REPLY_ID.scope(call.id.clone(), run),
+        )
         .await;
     let (text, is_error) = match result {
         Ok(res) => (res.text, res.is_error),
@@ -496,17 +496,63 @@ pub(super) async fn execute_tool_call(
     }
 }
 
-fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
-    let mut response = json!({
+/// A reply without its text, and the bytes that it uses of [`TOOL_WIRE_LIMIT`].
+fn tool_envelope(id: &Value, is_error: bool) -> (Value, usize) {
+    let response = json!({
         "jsonrpc": "2.0", "id": id,
         "result": {"content": [{"type": "text", "text": ""}], "isError": is_error}
     });
-    // JSON-RPC requires an exact ID echo, even when the ID alone exceeds the text budget.
     let overhead = response.to_string().len().saturating_sub(2);
+    (response, overhead)
+}
+
+/// Whether [`tool_response`] will cut `text` in the reply to the request that is now running.
+/// Tool telemetry is final before the reply is built, so it has to ask.
+pub(crate) fn reply_will_be_cut(result: &super::McpToolResult) -> bool {
+    super::REPLY_ID
+        .try_with(|id| {
+            let (_, overhead) = tool_envelope(id, result.is_error);
+            crate::utils::output_filter::json_string_encoded_len(&result.text) + overhead
+                > TOOL_WIRE_LIMIT
+        })
+        .unwrap_or(false)
+}
+
+fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
+    // JSON-RPC requires an exact ID echo, even when the ID alone exceeds the text budget.
+    let (mut response, overhead) = tool_envelope(id, is_error);
     response["result"]["content"][0]["text"] = Value::String(
         crate::utils::output_filter::clamp_text_to_wire_bytes(text, TOOL_WIRE_LIMIT, overhead),
     );
     response
+}
+
+#[tokio::test]
+async fn reply_cut_prediction_matches_the_reply() {
+    assert!(
+        !reply_will_be_cut(&super::McpToolResult {
+            text: "x".repeat(20_000),
+            is_error: false
+        }),
+        "no request"
+    );
+    for id in [json!(7), json!("\"\\\n".repeat(300))] {
+        for is_error in [true, false] {
+            let (_, overhead) = tool_envelope(&id, is_error);
+            let fits = TOOL_WIRE_LIMIT - overhead - 2;
+            for len in [fits - 1, fits, fits + 1] {
+                let text = "x".repeat(len);
+                let reply = tool_response(&id, &text, is_error);
+                let was_cut = reply["result"]["content"][0]["text"] != json!(text);
+                let predicted = super::REPLY_ID
+                    .scope(id.clone(), async {
+                        reply_will_be_cut(&super::McpToolResult { text, is_error })
+                    })
+                    .await;
+                assert_eq!((predicted, was_cut), (len > fits, len > fits), "{len}");
+            }
+        }
+    }
 }
 
 #[test]

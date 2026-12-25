@@ -1,9 +1,11 @@
+use crate::utils::telemetry::{current_call_stats, with_sync_call_stats};
+
+use super::gate::EDITS;
 use super::{
     DEFAULT_INLINE_MAX_BYTES, DEFAULT_MAX_FILE_BYTES, Digest, ErrorKind, File, HASH_CHUNK_BYTES,
-    HashSet, OVERWRITE_HEADER_PEEK_BYTES, PENDING_EDIT_COMMIT, Path, PathBuf, PlannedWrite, Read,
-    Sha256, Write, detect_utf16_bom, format_error_bullets_within_bytes, fs,
-    invalidate_caches_after_write, is_likely_binary, read_regular_file_nofollow_bounded,
-    relative_path, resolve_path,
+    HashSet, OVERWRITE_HEADER_PEEK_BYTES, Path, PathBuf, PlannedWrite, Read, Sha256, Write,
+    detect_utf16_bom, format_error_bullets_within_bytes, fs, invalidate_caches_after_write,
+    is_likely_binary, read_regular_file_nofollow_bounded, relative_path, resolve_path,
 };
 
 fn open_regular_file_nofollow(path: &Path) -> Result<File, std::io::Error> {
@@ -633,9 +635,10 @@ fn restore_verified(item: &PlannedWrite, original: Option<&FileIdentity>) -> std
 }
 
 pub(super) async fn rollback_verified_edits(plans: Vec<PlannedWrite>, receipt: Receipt) -> String {
-    let guard = PENDING_EDIT_COMMIT.lock().await;
+    let turn = EDITS.rollback_turn().await;
+    let call_stats = current_call_stats();
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
+        let _turn = turn;
         let mut failures = Vec::new();
         for (index, identity) in receipt.files.iter().rev() {
             let item = &plans[*index];
@@ -648,7 +651,9 @@ pub(super) async fn rollback_verified_edits(plans: Vec<PlannedWrite>, receipt: R
         if failures.is_empty() {
             "Changes rolled back.".to_owned()
         } else {
-            format_error_bullets_within_bytes("Rollback incomplete:", &failures, 1500)
+            with_sync_call_stats(call_stats, || {
+                format_error_bullets_within_bytes("Rollback incomplete:", &failures, 1500)
+            })
         }
     })
     .await
@@ -708,10 +713,14 @@ pub(super) async fn commit_planned_writes(
     plans: Vec<PlannedWrite>,
     rollback: bool,
 ) -> Result<(Vec<PlannedWrite>, Receipt), String> {
-    let guard = PENDING_EDIT_COMMIT.lock().await;
+    let Some(turn) = EDITS.admit_commit().await else {
+        return Err("Write skipped (0 files modified): the server is shutting down".to_owned());
+    };
+    let call_stats = current_call_stats();
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        let dirs = commit_planned_writes_sync(&plans, rollback)?;
+        let _turn = turn;
+        let dirs =
+            with_sync_call_stats(call_stats, || commit_planned_writes_sync(&plans, rollback))?;
         invalidate_plans(&plans);
         Ok((plans, dirs))
     })

@@ -230,6 +230,7 @@ pub(super) async fn render_reply(sections: &[ExecutedQuerySection], limit: Size)
     if reply.is_complete {
         return reply.text;
     }
+    crate::utils::telemetry::record_wire_clamped();
 
     let mut full = join_texts(sections.iter().map(ExecutedQuerySection::full_text));
     if !full.ends_with('\n') {

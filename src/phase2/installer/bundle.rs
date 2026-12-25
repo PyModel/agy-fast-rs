@@ -11,10 +11,12 @@ use super::{
     NATIVE_BIN_NAME, RUNTIME_FILES, config, escape_posix_single_quoted, has_control_chars,
     is_native_mcp_command, native_binary_path, path_exists, to_compare_path, write_file_atomically,
 };
-use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
+use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
+pub(crate) const PLUGIN_README_SOURCE_REL: &str = "assets/plugin-readme.md";
+const EMBEDDED_PLUGIN_README_MD: &[u8] = include_bytes!("../../../assets/plugin-readme.md");
 pub(crate) const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
 const EXTRA_BUNDLE_ASSETS: &[&str] = &[
     "assets/logo-light.svg",
@@ -40,7 +42,7 @@ const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/logo-dark.svg"),
     ),
     ("LICENSE", include_bytes!("../../../LICENSE")),
-    ("README.md", include_bytes!("../../../README.md")),
+    ("README.md", EMBEDDED_PLUGIN_README_MD),
     (
         "skills/token-dashboard/SKILL.md",
         include_bytes!("../../../skills/token-dashboard/SKILL.md"),
@@ -192,6 +194,15 @@ fn write_asset(dst: &Path, src: Result<&Path, &[u8]>) -> io::Result<()> {
     Ok(())
 }
 
+fn directory_readme(src: &Path) -> io::Result<PathBuf> {
+    let overview = src.join(PLUGIN_README_SOURCE_REL);
+    match fs::symlink_metadata(&overview) {
+        Ok(meta) if meta.is_file() => Ok(overview),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(src.join("README.md")),
+    }
+}
+
 fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()> {
     fs::create_dir_all(dst_root)?;
     match source {
@@ -204,7 +215,12 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
                     .copied()
                     .filter(|o| path_exists(&src.join(o))),
             ) {
-                write_asset(&dst_root.join(rel), Ok(&src.join(rel)))?;
+                let src_path = if rel == "README.md" {
+                    directory_readme(src)?
+                } else {
+                    src.join(rel)
+                };
+                write_asset(&dst_root.join(rel), Ok(&src_path))?;
             }
         }
         PluginSource::Embedded => {
@@ -359,6 +375,56 @@ enum BackupOp {
     RestoreFile(PathBuf, PathBuf),
 }
 
+/// Unix file mode applied to all non-binary plugin bundle assets.
+const EXPECTED_BUNDLE_FILE_MODE: u32 = 0o644;
+
+fn read_full_or_eof(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    use io::Read as _;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let Some(slice) = buf.get_mut(filled..) else {
+            break;
+        };
+        match file.read(slice) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn regular_file_matches(src: &Path, dst: &Path) -> io::Result<bool> {
+    let (mut src_file, src_meta) = open_regular_file_sync(src, true)?;
+    let (mut dst_file, dst_meta) = open_regular_file_sync(dst, true)?;
+    if src_meta.len() != dst_meta.len() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (dst_meta.permissions().mode() & 0o7777) != EXPECTED_BUNDLE_FILE_MODE {
+            return Ok(false);
+        }
+    }
+    let mut src_buf = [0u8; 8192];
+    let mut dst_buf = [0u8; 8192];
+    loop {
+        let n_src = read_full_or_eof(&mut src_file, &mut src_buf)?;
+        let n_dst = read_full_or_eof(&mut dst_file, &mut dst_buf)?;
+        if n_src != n_dst {
+            return Ok(false);
+        }
+        if n_src == 0 {
+            return Ok(true);
+        }
+        if src_buf.get(..n_src) != dst_buf.get(..n_dst) {
+            return Ok(false);
+        }
+    }
+}
+
 fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
     let parent = dst
         .parent()
@@ -369,7 +435,7 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
         .prefix(".agy-sync-")
         .tempfile_in(parent)?;
     io::copy(&mut fs::File::open(src)?, tmp.as_file_mut())?;
-    set_mode(tmp.path(), 0o644);
+    set_mode(tmp.path(), EXPECTED_BUNDLE_FILE_MODE);
     tmp.as_file().sync_all()?;
     tmp.persist(dst).map(|_| ()).map_err(|e| e.error)
 }
@@ -418,6 +484,9 @@ pub fn sync_staged_dir_in_place_atomically(
             let (src, dst) = (stage_root.join(rel), dst_root.join(rel));
             match fs::symlink_metadata(&dst) {
                 Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    if regular_file_matches(&src, &dst)? {
+                        continue;
+                    }
                     let b = bak_root.join(rel);
                     if let Some(p) = b.parent() {
                         fs::create_dir_all(p)?;
@@ -640,6 +709,159 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".agy-sync-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn s7_sync_staged_dir_skips_unchanged_regular_files_and_repairs_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let stage = tmp.path().join("stage");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&stage)?;
+        fs::create_dir_all(&dst)?;
+        let bin = stage.join(NATIVE_BIN_NAME);
+        fs::write(&bin, b"binary-v1")?;
+        fs::write(stage.join("mcp_config.json"), b"{\"mcpServers\":{}}\n")?;
+        fs::write(stage.join("hooks.json"), b"{\"hooks\":{}}\n")?;
+        fs::write(stage.join("plugin.json"), b"{\"version\":\"1.0.0\"}\n")?;
+
+        let rels = ["mcp_config.json", "hooks.json", "plugin.json"];
+        sync_staged_dir_in_place_atomically(&stage, &dst, Some(&bin), &rels)?;
+
+        // Backdate mtimes so any redundant rewrite changes mtime on every platform.
+        let past = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(120))
+            .ok_or("past time")?;
+        for rel in ["mcp_config.json", "hooks.json"] {
+            let f = fs::OpenOptions::new().write(true).open(dst.join(rel))?;
+            f.set_times(fs::FileTimes::new().set_modified(past))?;
+        }
+        let mcp_meta_before = fs::symlink_metadata(dst.join("mcp_config.json"))?;
+        let mcp_mtime_before = mcp_meta_before.modified()?;
+        #[cfg(unix)]
+        let mcp_id_before = {
+            use std::os::unix::fs::MetadataExt;
+            (mcp_meta_before.dev(), mcp_meta_before.ino())
+        };
+        // Break permissions on hooks.json on Unix (including special bits like setgid 0o2644)
+        // to prove any permission mismatch still rewrites and repairs it to 0o644.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dst.join("hooks.json"), fs::Permissions::from_mode(0o2644))?;
+        }
+
+        // Update only binary and plugin.json; keep mcp_config.json and hooks.json byte-identical.
+        fs::write(&bin, b"binary-v2")?;
+        fs::write(stage.join("plugin.json"), b"{\"version\":\"1.0.1\"}\n")?;
+        sync_staged_dir_in_place_atomically(&stage, &dst, Some(&bin), &rels)?;
+
+        assert_eq!(
+            fs::read_to_string(dst.join("plugin.json"))?,
+            "{\"version\":\"1.0.1\"}\n"
+        );
+        let mcp_meta_after = fs::symlink_metadata(dst.join("mcp_config.json"))?;
+        assert_eq!(
+            mcp_meta_after.modified()?,
+            mcp_mtime_before,
+            "unchanged mcp_config.json must not be rewritten"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            assert_eq!(
+                (mcp_meta_after.dev(), mcp_meta_after.ino()),
+                mcp_id_before,
+                "unchanged mcp_config.json must keep its inode"
+            );
+            let hooks_mode = fs::symlink_metadata(dst.join("hooks.json"))?
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(hooks_mode, 0o644, "wrong mode must be repaired to 0o644");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_plugin_readme_is_clean_markdown_for_antigravity_overview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readme = std::str::from_utf8(EMBEDDED_PLUGIN_README_MD)?;
+        assert!(
+            readme.starts_with("# AGY FAST\n"),
+            "plugin README must start with clean H1 heading"
+        );
+        for forbidden in [
+            "<img",
+            "<picture",
+            "<p ",
+            "<a ",
+            "img.shields.io",
+            "http://",
+            "](assets/",
+            "](docs/",
+            "](site/",
+            "](CONTRIBUTING.md",
+            "](SECURITY.md",
+            "](CHANGELOG.md",
+            "](LICENSE)",
+        ] {
+            assert!(
+                !readme.contains(forbidden),
+                "plugin README must not contain {forbidden:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_runtime_assets_prefers_plugin_readme_with_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+
+        let src = tmp.path().join("src");
+        stage_runtime_assets(&PluginSource::Embedded, &src)?;
+        assert_eq!(fs::read(src.join("README.md"))?, EMBEDDED_PLUGIN_README_MD);
+
+        fs::write(src.join("README.md"), "root README")?;
+        let overview = src.join(PLUGIN_README_SOURCE_REL);
+        let source = PluginSource::Directory(src);
+        let check = |case: &str, expected: &str| -> io::Result<()> {
+            let dst = tmp.path().join(case);
+            stage_runtime_assets(&source, &dst)?;
+            assert_eq!(
+                fs::read_to_string(dst.join("README.md"))?,
+                expected,
+                "{case}"
+            );
+            Ok(())
+        };
+
+        check("absent", "root README")?;
+        fs::write(&overview, "# Clean Plugin Overview\n")?;
+        check("regular", "# Clean Plugin Overview\n")?;
+        fs::remove_file(&overview)?;
+        fs::create_dir(&overview)?;
+        check("directory", "root README")?;
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&overview)?;
+            std::os::unix::fs::symlink("../LICENSE", &overview)?;
+            check("symlink", "root README")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_readme_propagates_lookup_errors() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("assets"), "not a directory")?;
+        assert!(matches!(
+            directory_readme(tmp.path()),
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory
+        ));
         Ok(())
     }
 }

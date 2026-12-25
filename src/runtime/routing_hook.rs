@@ -8,9 +8,11 @@
 //! doubles after every reminder. The same event carries one notice about a large context
 //! (`context_notice`). Every path fails open with `{}`: a hint must never stop or slow a turn.
 
+mod prune;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -19,6 +21,7 @@ use crate::phase2::benchmark::core::{
 };
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
+use crate::runtime::session_start::StdinPayloadRead;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
@@ -29,6 +32,8 @@ use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::is_subagent_session;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
+
+pub(super) use prune::finish_sweep;
 
 /// Overrides the saved `routingReminders` preference (`on`/`off`).
 pub const ROUTING_REMINDERS_ENV: &str = "AGY_FAST_ROUTING_REMINDERS";
@@ -44,8 +49,6 @@ const FIRST_THRESHOLD: usize = 3;
 const MAX_REMINDERS: usize = 3;
 /// One byte per marker, so this bounds a conversation at 64 Ki tool calls.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
-const STATE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const MAX_PRUNE_SCAN: usize = 256;
 const MAX_CONVERSATION_ID_LEN: usize = 128;
 /// Injected text persists in the trajectory, so every later turn pays for it.
 const MAX_REMINDER_BYTES: usize = 400;
@@ -259,31 +262,6 @@ fn append_marker(path: &Path, marker: u8) -> bool {
         .is_ok()
 }
 
-/// Removes state files untouched for a week. Runs only when a conversation starts its file.
-fn prune_stale(dir: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten().take(MAX_PRUNE_SCAN) {
-        let path = entry.path();
-        if path == keep {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > STATE_TTL);
-        if meta.is_file() && stale {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
 /// Adds a marker and says whether it was written.
 fn record(conversation: &str, marker: u8) -> bool {
     let Some(dir) = state_dir(true) else {
@@ -296,7 +274,7 @@ fn record(conversation: &str, marker: u8) -> bool {
         return false;
     }
     if meta.is_err() {
-        prune_stale(&dir, &path);
+        prune::prune_stale(&dir, &path);
     }
     true
 }
@@ -439,6 +417,44 @@ fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitte
     );
     let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
     ev.apply_attribution(&attr);
+    crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
+/// Records non-empty stdin read failures (truncation, timeout, malformed JSON) so `routing-hook`
+/// never silently goes blind without leaving a diagnostic event.
+pub(crate) fn emit_stdin_failure_telemetry(read: &StdinPayloadRead, started: Instant) {
+    if matches!(
+        read,
+        StdinPayloadRead::Ok(_) | StdinPayloadRead::Empty { .. }
+    ) {
+        return;
+    }
+    let Err(failure) = read.payload() else {
+        return;
+    };
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return;
+    }
+    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+        return;
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let stats = crate::utils::telemetry::CallStats::default();
+    let mut ev = crate::utils::telemetry::build_event(
+        crate::utils::telemetry::TelemetrySurface::Hook,
+        "routing_hook",
+        &cwd,
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        1,
+        0,
+        0,
+        "",
+        false,
+        &stats,
+    );
+    ev.ok = false;
+    ev.error_code = Some(failure.code.to_owned());
+    ev.error_summary = Some(failure.summary);
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 

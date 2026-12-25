@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::telemetry::{
-    ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, dropped_event_count,
-    parse_model_id, sanitize_model_name,
+    ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, default_batch_size,
+    dropped_event_count, is_false, is_zero_u32, parse_model_id, sanitize_diagnostic_summary,
+    sanitize_model_name,
 };
 
 pub use cli::run_telemetry_cli;
@@ -36,7 +37,7 @@ pub struct TelemetryFilter {
 impl TelemetryFilter {
     #[must_use]
     pub fn matches(&self, ev: &TelemetryEvent) -> bool {
-        self.matches_tool(ev, &ev.tool)
+        self.matches_tool(ev, ev.tool_name())
     }
 
     fn matches_tool(&self, ev: &TelemetryEvent, observed_tool: &str) -> bool {
@@ -115,6 +116,14 @@ pub struct ToolTelemetryStats {
     pub(crate) mcp_net_p95_us: u64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+const fn is_default_batch_size(v: &u32) -> bool {
+    *v <= default_batch_size()
+}
+
 /// Compact error sample surfaced by `agy-fast telemetry errors`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +135,19 @@ pub struct ErrorSample {
     pub total_us: u64,
     pub error_code: String,
     pub error_summary: String,
+    #[serde(
+        default = "default_batch_size",
+        skip_serializing_if = "is_default_batch_size"
+    )]
+    pub batch_size: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wire_clamped: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub drift_recovered: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rollback_triggered: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub checks_failed: u32,
 }
 
 /// Compact slow-call sample surfaced by `agy-fast telemetry slow`.
@@ -339,7 +361,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut tools: BTreeMap<String, ToolAccum> = BTreeMap::new();
     let mut by_surface: BTreeMap<String, u64> = BTreeMap::new();
     let mut error_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut recent_errors: Vec<ErrorSample> = Vec::new();
+    let mut error_events = Vec::new();
     let mut all_slow: Vec<SlowSample> = Vec::new();
 
     let mut calls = 0u64;
@@ -372,6 +394,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         if !filter.matches(ev) {
             continue;
         }
+        let tool = ev.tool_name();
         calls += 1;
         *by_surface
             .entry(ev.surface.as_str().to_owned())
@@ -417,11 +440,11 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         skeleton_hits_total = skeleton_hits_total.saturating_add(u64::from(ev.skeleton_hits));
         skeleton_misses_total = skeleton_misses_total.saturating_add(u64::from(ev.skeleton_misses));
         if ev.skeleton_hits > 0 || ev.skeleton_misses > 0 {
-            skeleton_tools.insert(ev.tool.clone());
+            skeleton_tools.insert(tool.to_owned());
         }
         if ev.surface == TelemetrySurface::Cli && ev.skeleton_misses > 0 {
             cli_skeleton_misses = cli_skeleton_misses.saturating_add(u64::from(ev.skeleton_misses));
-            cli_skeleton_tools.insert(ev.tool.clone());
+            cli_skeleton_tools.insert(tool.to_owned());
         }
 
         tokens_in = tokens_in.saturating_add(ev.tokens_in);
@@ -437,29 +460,18 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
 
         if !ev.ok {
             errors += 1;
-            let code = ev
-                .error_code
-                .clone()
-                .unwrap_or_else(|| "tool_error".to_owned());
-            *error_counts.entry(code.clone()).or_insert(0) += 1;
+            let code = ev.error_code.as_deref().unwrap_or("tool_error");
+            *error_counts.entry(code.to_owned()).or_insert(0) += 1;
             if code == "corrupted_host_args" {
-                corrupted_arg_tools.insert(ev.tool.clone());
+                corrupted_arg_tools.insert(tool.to_owned());
             }
-            recent_errors.push(ErrorSample {
-                ts_ms: ev.ts_ms,
-                surface: ev.surface,
-                tool: ev.tool.clone(),
-                ws: ev.ws.clone(),
-                total_us: ev.total_us,
-                error_code: code,
-                error_summary: ev.error_summary.clone().unwrap_or_default(),
-            });
+            error_events.push((ev, tool, code));
         }
 
         all_slow.push(SlowSample {
             ts_ms: ev.ts_ms,
             surface: ev.surface,
-            tool: ev.tool.clone(),
+            tool: tool.to_owned(),
             ws: ev.ws.clone(),
             total_us: ev.total_us,
             verify_us: ev.verify_us,
@@ -468,7 +480,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             ok: ev.ok,
         });
 
-        let acc = tools.entry(ev.tool.clone()).or_default();
+        let acc = tools.entry(tool.to_owned()).or_default();
         acc.calls += 1;
         if !ev.ok {
             acc.errors += 1;
@@ -479,7 +491,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         // Pre-v0.8.0 `apply_edits` events with inline `verify` did not record `verify_us` yet,
         // so their multi-kilobyte compacted verify output (`raw_bytes > emitted_bytes` without wire
         // clamping) would otherwise trigger false slow-edit alerts.
-        let legacy_unmeasured_verify = ev.tool == "apply_edits"
+        let legacy_unmeasured_verify = tool == "apply_edits"
             && ev.verify_us == 0
             && !ev.wire_clamped
             && ev.raw_bytes > ev.emitted_bytes
@@ -591,8 +603,29 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         .collect();
     by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
 
-    recent_errors.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
-    recent_errors.truncate(25);
+    error_events.sort_by_key(|(ev, _, _)| std::cmp::Reverse(ev.ts_ms));
+    let recent_errors = error_events
+        .into_iter()
+        .take(25)
+        .map(|(ev, tool, code)| ErrorSample {
+            ts_ms: ev.ts_ms,
+            surface: ev.surface,
+            tool: tool.to_owned(),
+            ws: ev.ws.clone(),
+            total_us: ev.total_us,
+            error_code: code.to_owned(),
+            error_summary: ev
+                .error_summary
+                .as_deref()
+                .map(sanitize_diagnostic_summary)
+                .unwrap_or_default(),
+            batch_size: ev.batch_size.max(default_batch_size()),
+            wire_clamped: ev.wire_clamped,
+            drift_recovered: ev.drift_recovered,
+            rollback_triggered: ev.rollback_triggered,
+            checks_failed: ev.checks_failed,
+        })
+        .collect();
 
     all_slow.sort_by(|a, b| {
         b.total_us
@@ -728,5 +761,142 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         cli_skeleton_misses,
         skeleton_tools,
         cli_skeleton_tools,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_events_persist_only_canonical_tool_names() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::utils::telemetry::{CallStats, build_event, serialize_event_bounded};
+
+        let work = tempfile::tempdir()?;
+        for (name, expected) in [
+            ("caller-provided-value", "unknown"),
+            ("telemetry_gap", "unknown"),
+            ("search", "batch_search"),
+            ("OUTLINE", "quick_outline"),
+            (" pack ", "read_slices"),
+            ("edit", "apply_edits"),
+            ("checks", "run_checks"),
+            ("read_slices", "read_slices"),
+        ] {
+            let event = build_event(
+                TelemetrySurface::Cli,
+                name,
+                work.path(),
+                20,
+                1,
+                16,
+                0,
+                "Error: unknown --cli command",
+                true,
+                &CallStats::default(),
+            );
+            let line = serialize_event_bounded(&event).ok_or("missing event")?;
+            let persisted: TelemetryEvent = serde_json::from_str(&line)?;
+            assert_eq!(persisted.tool, expected);
+            assert_eq!(persisted.error_code.as_deref(), Some("protocol_error"));
+            assert!(!line.contains("caller-provided-value"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_retained_errors_are_scrubbed_and_keep_their_own_details() {
+        use crate::utils::telemetry::redact::DIAGNOSTIC_SCRUBS;
+
+        let mut read = ReadEventsResult::default();
+        for i in 1..=1000_u32 {
+            let mut error = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+            "run_checks".clone_into(&mut error.tool);
+            error.ok = false;
+            error.ts_ms = u64::from(i);
+            error.checks_failed = i;
+            error.error_summary = Some(format!("failure {i} in /home/example/repo"));
+            read.events.push(error);
+        }
+        read.events.rotate_left(993);
+        let before = DIAGNOSTIC_SCRUBS.get();
+        let summary = aggregate_events(&read, &TelemetryFilter::default());
+        assert_eq!(DIAGNOSTIC_SCRUBS.get() - before, 25);
+        assert_eq!(summary.errors, 1000);
+        assert_eq!(summary.error_counts["tool_error"], 1000);
+        assert_eq!(summary.recent_errors.len(), 25);
+        for (error, i) in summary.recent_errors.iter().zip((976..=1000_u32).rev()) {
+            assert_eq!(error.ts_ms, u64::from(i));
+            assert_eq!(error.checks_failed, i);
+            assert_eq!(error.error_summary, format!("failure {i} in <path>"));
+        }
+    }
+
+    #[test]
+    fn aggregate_events_resanitizes_legacy_summaries_and_emits_only_active_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut legacy = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        legacy.tool = "apply_edits".to_owned();
+        legacy.ts_ms = 1_797_700_000_000;
+        legacy.ok = false;
+        legacy.batch_size = 4;
+        legacy.rollback_triggered = true;
+        legacy.wire_clamped = true;
+        legacy.drift_recovered = 2;
+        legacy.checks_failed = 1;
+        legacy.error_code = Some("rollback".to_owned());
+        legacy.error_summary = Some(format!(
+            "Failed at C:/Users/alice/secret.rs with ghp_{}",
+            "a1".repeat(16)
+        ));
+
+        let mut plain = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        plain.tool = "batch_search".to_owned();
+        plain.ts_ms = 1_797_700_001_000;
+        plain.ok = false;
+        plain.batch_size = 1;
+        plain.error_code = Some("timeout".to_owned());
+        plain.error_summary = Some("Timed out".to_owned());
+
+        let read = ReadEventsResult {
+            events: vec![legacy, plain],
+            gap_markers: Vec::new(),
+            hook_attributions: Vec::new(),
+            corrupt_lines: 0,
+            files_read: 1,
+            read_errors: 0,
+            total_bytes: 256,
+        };
+        let summary = aggregate_events(&read, &TelemetryFilter::default());
+        assert_eq!(summary.recent_errors.len(), 2);
+
+        let plain_json = serde_json::to_value(&summary.recent_errors[0])?;
+        assert_eq!(plain_json["tool"], "batch_search");
+        assert!(plain_json.get("batchSize").is_none());
+        assert!(plain_json.get("wireClamped").is_none());
+        assert!(plain_json.get("rollbackTriggered").is_none());
+        assert!(plain_json.get("driftRecovered").is_none());
+        assert!(plain_json.get("checksFailed").is_none());
+        assert_eq!(
+            serde_json::from_value::<ErrorSample>(plain_json)?.batch_size,
+            1
+        );
+
+        let legacy_sample = &summary.recent_errors[1];
+        assert!(!legacy_sample.error_summary.contains("alice"));
+        assert!(!legacy_sample.error_summary.contains("ghp_"));
+        assert!(legacy_sample.error_summary.contains("<path>"));
+        assert!(legacy_sample.error_summary.contains("[REDACTED]"));
+        let legacy_json = serde_json::to_value(legacy_sample)?;
+        assert_eq!(legacy_json["batchSize"], 4);
+        assert_eq!(legacy_json["wireClamped"], true);
+        assert_eq!(legacy_json["rollbackTriggered"], true);
+        assert_eq!(legacy_json["driftRecovered"], 2);
+        assert_eq!(legacy_json["checksFailed"], 1);
+        assert_eq!(
+            serde_json::from_value::<ErrorSample>(legacy_json)?.batch_size,
+            4
+        );
+        Ok(())
     }
 }

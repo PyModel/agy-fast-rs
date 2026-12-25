@@ -15,7 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::utils::exec_utils::terminate_active_children;
+use crate::tools::apply_edits::{drain_active_edits, refuse_new_edits};
+use crate::utils::exec_utils::shutdown_children;
 
 pub use cli_runner::{
     CliCanonicalTool, format_cli_usage, resolve_cli_tool_alias, run_agy_fast_cli,
@@ -29,6 +30,8 @@ pub use mcp_server_core::{
 pub use session_start::run_session_start;
 
 const CLI_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound for file writes and rollbacks that have already started. An idle server does not wait.
+const EDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOOK_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 /// `PreInvocation` runs before every model call, so the payload read stays short.
 const ROUTING_STDIN_TIMEOUT_MS: u64 = 1000;
@@ -162,8 +165,6 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             if !outcome.is_help
                 && let (Some(paths), Some(started), Some(stats)) = (telemetry_paths, started, stats)
             {
-                let tool: &str = cli_runner::resolve_cli_tool_alias(Some(first_cli))
-                    .map_or(first_cli, |t| t.as_str());
                 let input_bytes: u64 = cli_args
                     .iter()
                     .map(|a| u64::try_from(a.len()).unwrap_or(0))
@@ -181,7 +182,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 };
                 let mut ev = crate::utils::telemetry::build_event(
                     crate::utils::telemetry::TelemetrySurface::Cli,
-                    tool,
+                    first_cli,
                     &cwd,
                     total_us,
                     outcome.batch_size,
@@ -224,16 +225,26 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             ExitCode::from(code)
         }
         Some("routing-hook") => {
+            if let [_, flag, lease] = rest_args.as_slice()
+                && flag == "--finish-sweep"
+            {
+                routing_hook::finish_sweep(lease);
+                return ExitCode::SUCCESS;
+            }
             let started = std::time::Instant::now();
             let line = catch_unwind(AssertUnwindSafe(|| {
-                let payload = build_current_thread_runtime().ok().and_then(|rt| {
-                    let payload = rt.block_on(session_start::read_stdin_payload_with_timeout(
+                let read = build_current_thread_runtime().ok().map(|rt| {
+                    let read = rt.block_on(session_start::read_stdin_payload_with_timeout(
                         ROUTING_STDIN_TIMEOUT_MS,
                     ));
                     rt.shutdown_timeout(Duration::from_millis(5));
-                    payload
+                    read
                 });
-                routing_hook::routing_hook_response(payload.as_ref(), started)
+                if let Some(ref read) = read {
+                    routing_hook::emit_stdin_failure_telemetry(read, started);
+                }
+                let payload = read.as_ref().and_then(|read| read.payload().ok());
+                routing_hook::routing_hook_response(payload, started)
             }))
             .unwrap_or_else(|_| "{}\n".to_owned());
             let mut stdout = std::io::stdout().lock();
@@ -261,6 +272,11 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
             "install" | "update" | "uninstall" | "config" | "swarm-brief" | "status" | "doctor",
         ) => ExitCode::from(crate::phase2::installer::run_installer_cli(&rest_args)),
         _ => {
+            enum ServerExit {
+                StdinClosed,
+                Signal,
+            }
+
             let parsed = match parse_mcp_server_cli_args(&rest_args, None) {
                 Ok(parsed) => parsed,
                 Err(msg) => {
@@ -306,16 +322,30 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            rt.block_on(async move {
-                tokio::select! {
-                    () = server.listen(tokio::io::stdin(), tokio::io::stdout()) => {}
-                    () = wait_for_shutdown_signal() => {}
-                }
-                let _ = std::io::stdout().flush();
-                terminate_active_children();
+
+            let exit = rt.block_on(async move {
+                let exit = tokio::select! {
+                    () = server.listen(tokio::io::stdin(), tokio::io::stdout()) => ServerExit::StdinClosed,
+                    () = wait_for_shutdown_signal() => ServerExit::Signal,
+                };
+                // Do not flush stdout here. `listen` flushes each reply, and a flush blocks for as long
+                // as the host does not read.
+                //
+                // The order matters. First no new write, then no new command, so that an edit still
+                // waiting for its verify rolls back. Then only file writes and rollbacks remain.
+                refuse_new_edits();
+                shutdown_children();
+                drain_active_edits(EDIT_DRAIN_TIMEOUT).await;
+                exit
             });
             crate::utils::telemetry::flush_on_shutdown();
-            rt.shutdown_timeout(CLI_SHUTDOWN_TIMEOUT);
+            // When a signal interrupts an open stdin pipe, `tokio::io::stdin()`'s blocking
+            // worker stays in `read(0)` until shutdown expires; do not stall exit for 2 s.
+            let shutdown_timeout = match exit {
+                ServerExit::Signal => Duration::from_millis(5),
+                ServerExit::StdinClosed => CLI_SHUTDOWN_TIMEOUT,
+            };
+            rt.shutdown_timeout(shutdown_timeout);
             ExitCode::SUCCESS
         }
     }

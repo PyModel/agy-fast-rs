@@ -1,4 +1,16 @@
 use super::{McpToolResult, OwnedCorruptedItem, Value, format_owned_corrupted, js_trim};
+use crate::utils::arg_validation::describe_value_type;
+
+pub(super) fn create_type_error(create: &Value) -> Option<String> {
+    (!create.is_string()).then(|| {
+        format!(
+            "'create' must be a string that holds the whole file text; received {}",
+            describe_value_type(Some(create))
+        )
+    })
+}
+
+pub(super) const EXAMPLE_APPLY_EDITS_CREATE: &str = r#"{"edits":[{"path":"src/app.ts","hunks":[{"target":"old","replacement":"new"}]},{"path":"src/new.ts","create":"whole file text"}]}"#;
 
 pub(super) fn corrupted_edits_error(items: &[OwnedCorruptedItem]) -> McpToolResult {
     McpToolResult {

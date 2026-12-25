@@ -571,6 +571,7 @@ impl SpillReservation {
             SPILL_TTL_MS,
         );
         let path = self.paths.spill_dir.join(written_name);
+        crate::utils::telemetry::record_wire_clamped();
         // Keep this suffix within the standard footer reservation.
         if delta && !self.capped.capped {
             return Some(format!(

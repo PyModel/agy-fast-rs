@@ -399,11 +399,38 @@ pub struct ConservationCheck {
     pub checks: Vec<String>,
 }
 
+/// Build and platform metadata embedded in snapshots for diagnostics and issue reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardRuntimeInfo {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub repo: String,
+}
+
+impl DashboardRuntimeInfo {
+    /// Canonical GitHub repository slug (`owner/repo`) without a scheme or URL.
+    pub const REPO_SLUG: &'static str = "PyModel/agy-fast-rs";
+
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            repo: Self::REPO_SLUG.to_owned(),
+        }
+    }
+}
+
 /// Complete serialized snapshot powering live SSE frames, HTTP JSON API, `--json`, and `--export`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
     pub generated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<DashboardRuntimeInfo>,
     pub window: WindowSummary,
     pub filters: ActiveFiltersView,
     pub available_filters: AvailableFilters,

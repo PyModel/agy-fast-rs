@@ -97,7 +97,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str) -> Vec<u8> {
+const RELEASE_OVERVIEW: &str = "# Overview from the new release\n";
+const RELEASE_RULES: &str = "---\ntrigger: always_on\n---\n# Updated Rules v0.9.9\n";
+const RELEASE_LOGO: &str = "<svg><title>Release logo</title></svg>";
+const RELEASE_ASSETS: &[(&str, &str)] = &[
+    ("plugin-readme.md", RELEASE_OVERVIEW),
+    ("AGENTS.md", RELEASE_RULES),
+    ("logo.svg", RELEASE_LOGO),
+];
+
+fn build_test_release_archive(
+    tmp: &Path,
+    archive_name: &str,
+    new_version: &str,
+    assets: &[(&str, &str)],
+) -> Vec<u8> {
     let bin_name = if cfg!(windows) {
         "agy-fast-mcp.exe"
     } else {
@@ -114,13 +128,10 @@ fn build_test_release_archive(tmp: &Path, archive_name: &str, new_version: &str)
     let plugin_json =
         format!(r#"{{"name":"agy-fast","version":"{new_version}","description":"test release"}}"#);
     assert!(fs::write(payload_dir.join("plugin.json"), plugin_json).is_ok());
-    assert!(
-        fs::write(
-            payload_dir.join("AGENTS.md"),
-            "---\ntrigger: always_on\n---\n# Updated Rules v0.9.9\n"
-        )
-        .is_ok()
-    );
+    assert!(fs::write(payload_dir.join("README.md"), r#"<img src="banner.png">"#).is_ok());
+    for (name, body) in assets {
+        assert!(fs::write(payload_dir.join(name), body).is_ok());
+    }
 
     let archive_path = tmp.join(archive_name);
     if Path::new(archive_name)
@@ -235,12 +246,7 @@ fn offline_updater_env(tmp: &Path) -> EnvMap {
     env
 }
 
-/// Updates v0.1.0 to v0.9.9 while the user skips `skip`.
-fn update_while_the_user_skips(
-    tmp: &Path,
-    skip: &str,
-    background: bool,
-) -> (UpdateRunResult, UpdateState, PathBuf) {
+fn mock_release(tmp: &Path, assets: &[(&str, &str)]) -> MockReleaseHttpClient {
     let candidates = candidate_release_archive_names();
     assert!(
         !candidates.is_empty(),
@@ -248,15 +254,12 @@ fn update_while_the_user_skips(
     );
     let archive_name = candidates[0];
 
-    let plugin_dir = tmp.join("plugin");
-    seed_native_plugin_install(&plugin_dir, "0.1.0");
-
-    let archive_bytes = build_test_release_archive(tmp, archive_name, "0.9.9");
+    let archive_bytes = build_test_release_archive(tmp, archive_name, "0.9.9", assets);
     assert_ne!(archive_bytes.len(), 0);
     let digest = sha256_hex(&archive_bytes);
     let download = "https://github.com/PyModel/agy-fast-rs/releases/download/v0.9.9";
     let ok = |body: String| HttpResponse { status: 200, body };
-    let inner = MockReleaseHttpClient {
+    MockReleaseHttpClient {
         text_routes: BTreeMap::from([
             (LATEST_URL.to_string(), ok(LATEST_BODY.to_string())),
             (
@@ -271,7 +274,18 @@ fn update_while_the_user_skips(
                 body: archive_bytes,
             },
         )]),
-    };
+    }
+}
+
+/// Updates v0.1.0 to v0.9.9 while the user skips `skip`.
+fn update_while_the_user_skips(
+    tmp: &Path,
+    skip: &str,
+    background: bool,
+) -> (UpdateRunResult, UpdateState, PathBuf) {
+    let plugin_dir = tmp.join("plugin");
+    seed_native_plugin_install(&plugin_dir, "0.1.0");
+    let inner = mock_release(tmp, RELEASE_ASSETS);
     let mut env = offline_updater_env(tmp);
     env.insert("AGY_FAST_AUTO_UPDATE".to_string(), "auto".to_string());
     let client = SkipDuringDownload {
@@ -297,12 +311,9 @@ fn update_while_the_user_skips(
 }
 
 #[test]
-fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically() {
-    let tmp = TempDir::new();
-    assert!(tmp.is_ok(), "tempdir");
-    let Ok(tmp) = tmp else {
-        return;
-    };
+fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
     let (res, state, plugin_dir) = update_while_the_user_skips(tmp.path(), "1.0.0", false);
     assert_eq!(
         res.status,
@@ -311,6 +322,18 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     );
     assert_eq!(res.checksum_verified, Some(true));
     assert_eq!(res.current_version, "0.9.9");
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("README.md"))?,
+        RELEASE_OVERVIEW
+    );
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("assets/logo.svg"))?,
+        RELEASE_LOGO
+    );
+    assert_eq!(
+        fs::read_to_string(plugin_dir.join("rules/AGENTS.md"))?,
+        RELEASE_RULES
+    );
 
     let updated_manifest = fs::read_to_string(plugin_dir.join("plugin.json")).unwrap_or_default();
     assert!(
@@ -327,6 +350,75 @@ fn g1_native_self_update_downloads_verifies_sha256_smokes_and_swaps_atomically()
     assert_eq!(state.last_applied_version.as_deref(), Some("0.9.9"));
     // The user skipped it during the update, and it is later than the applied release.
     assert_eq!(state.skipped_version.as_deref(), Some("1.0.0"));
+    Ok(())
+}
+
+fn force_same_version_update(
+    tmp: &Path,
+    assets: &[(&str, &str)],
+    profile: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let plugin_dir = tmp.join("plugin");
+    seed_native_plugin_install(&plugin_dir, "0.9.9");
+    for rel in ["README.md", "rules/AGENTS.md", "assets/logo.svg"] {
+        fs::write(plugin_dir.join(rel), "stale asset")?;
+    }
+    let mut env = offline_updater_env(tmp);
+    env.insert("AGY_FAST_RULES_PROFILE".into(), profile.into());
+    let client = mock_release(tmp, assets);
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin_dir.clone(),
+        force: true,
+        channel: Some(UpdateChannel::Release),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(res.status, UpdateRunStatus::Updated, "{res:?}");
+    Ok(plugin_dir)
+}
+
+#[test]
+fn forced_same_version_update_uses_embedded_assets_when_archive_has_only_root_readme()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let plugin = force_same_version_update(tmp.path(), &[], "default")?;
+    assert_eq!(
+        fs::read(plugin.join("README.md"))?,
+        include_bytes!("../assets/plugin-readme.md")
+    );
+    assert_eq!(
+        fs::read(plugin.join("rules/AGENTS.md"))?,
+        include_bytes!("../rules/AGENTS.md")
+    );
+    assert_eq!(
+        fs::read(plugin.join("assets/logo.svg"))?,
+        include_bytes!("../assets/logo.svg")
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_update_keeps_release_rules_for_restoring_the_default_profile()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let plugin = force_same_version_update(tmp.path(), RELEASE_ASSETS, "compact")?;
+    assert_eq!(
+        fs::read_to_string(plugin.join("rules/AGENTS.md"))?,
+        agy_fast::utils::rules_profile::render_compact_plugin_rules()
+    );
+    assert_eq!(
+        fs::read_to_string(plugin.join("scripts/.rules-default.md"))?,
+        RELEASE_RULES
+    );
+    agy_fast::phase2::installer::rules::apply_rules_profile_to_copied_plugin_dir(
+        &plugin, "default", None,
+    )?;
+    assert_eq!(
+        fs::read_to_string(plugin.join("rules/AGENTS.md"))?,
+        RELEASE_RULES
+    );
+    Ok(())
 }
 
 #[test]
@@ -400,7 +492,8 @@ fn g1_native_self_update_rejects_tampered_checksum_without_mutating_install() {
     let plugin_dir = tmp.path().join("plugin");
     seed_native_plugin_install(&plugin_dir, "0.1.0");
 
-    let archive_bytes = build_test_release_archive(tmp.path(), archive_name, "0.9.9");
+    let archive_bytes =
+        build_test_release_archive(tmp.path(), archive_name, "0.9.9", RELEASE_ASSETS);
     let bad_digest = "0".repeat(64);
     let sums_text = format!("{bad_digest}  {archive_name}\n");
 

@@ -546,11 +546,21 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
                 result.corrupt_lines += 1;
                 continue;
             }
-            match serde_json::from_str::<TelemetryEvent>(trimmed) {
-                Ok(ev) if ev.is_gap_marker() => result.gap_markers.push(ev),
-                Ok(ev) if ev.is_hook_attribution() => result.hook_attributions.push(ev),
-                Ok(ev) if !hook_only => result.events.push(ev),
-                Ok(_) | Err(_) => result.corrupt_lines += 1,
+            let Ok(mut ev) = serde_json::from_str::<TelemetryEvent>(trimmed) else {
+                result.corrupt_lines += 1;
+                continue;
+            };
+            if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
+                tool.clone_into(&mut ev.tool);
+            }
+            if ev.is_gap_marker() {
+                result.gap_markers.push(ev);
+            } else if ev.is_hook_attribution() {
+                result.hook_attributions.push(ev);
+            } else if !hook_only {
+                result.events.push(ev);
+            } else {
+                result.corrupt_lines += 1;
             }
         }
     }
@@ -598,6 +608,45 @@ mod tests {
     use std::io::{self, Write};
 
     use super::write_record;
+
+    #[test]
+    fn rejected_cli_names_cannot_mask_calls_as_gap_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::utils::telemetry::{
+            ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, TelemetryEvent, TelemetryPaths,
+            TelemetrySurface, read_events,
+        };
+
+        let root = tempfile::tempdir()?;
+        let paths = TelemetryPaths {
+            cache_dir: root.path().to_owned(),
+            telemetry_dir: root.path().to_owned(),
+            strict_dirs: vec![root.path().to_owned()],
+        };
+        let marker = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 3);
+        let mut rejected_gap = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        rejected_gap.surface = TelemetrySurface::Cli;
+        rejected_gap.ok = false;
+        let mut rejected_hook = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        rejected_hook.surface = TelemetrySurface::Cli;
+        rejected_hook.tool = HOOK_ATTRIBUTION_TOOL.to_owned();
+        rejected_hook.ok = false;
+        let original = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&rejected_gap)?,
+            serde_json::to_string(&rejected_hook)?,
+            serde_json::to_string(&marker)?
+        );
+        let file = root.path().join(ACTIVE_SEGMENT_NAME);
+        std::fs::write(&file, &original)?;
+        let read = read_events(&paths);
+        assert_eq!(read.events.len(), 2);
+        assert!(read.events.iter().all(|ev| ev.tool == "unknown"));
+        assert_eq!(read.hook_attributions, Vec::<TelemetryEvent>::new());
+        assert_eq!(read.gap_markers, [marker]);
+        assert_eq!(std::fs::read_to_string(&file)?, original);
+        Ok(())
+    }
 
     /// Accepts `room` bytes, then fails like a full disk.
     struct FullDisk {

@@ -7,12 +7,10 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use crate::protocol::mcp::McpToolResult;
 use crate::utils::arg_validation::{
@@ -55,8 +53,6 @@ const OVERWRITE_HEADER_PEEK_BYTES: usize = 8192;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MCP_CALL_BUDGET_SEC: u64 = 150;
 
-static PENDING_EDIT_COMMIT: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
 struct PlannedWrite {
     api_impact: bool,
     abs_path: PathBuf,
@@ -72,7 +68,7 @@ struct PlannedWrite {
     created: bool,
     is_no_op: bool,
     shifted_hunks: Vec<String>,
-    diff_text: Option<String>,
+    diff_text: Option<diff::Preview>,
 }
 
 fn rel_display_path(base_cwd: &Path, abs_path: &Path) -> String {
@@ -183,6 +179,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     }
 
     let mut corrupted_items: Vec<OwnedCorruptedItem> = Vec::new();
+    let mut example = EXAMPLE_APPLY_EDITS;
     let mut normalized_edits: Vec<NormalizedFileEdit> = Vec::new();
 
     for (i, raw_entry) in raw_edits.iter().enumerate() {
@@ -199,10 +196,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         };
         let normalized_create = entry_obj.get("create").filter(|v| !v.is_null());
         let mut entry_errors: Vec<String> = Vec::new();
-        if let Some(raw_create) = normalized_create
-            && !raw_create.is_string()
-        {
-            entry_errors.push("'create' must be a string".to_string());
+        if let Some(error) = normalized_create.and_then(create_type_error) {
+            example = arguments::EXAMPLE_APPLY_EDITS_CREATE;
+            entry_errors.push(error);
         }
         let normalized_overwrite = match entry_obj.get("overwrite").filter(|v| !v.is_null()) {
             None => None,
@@ -213,8 +209,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
         };
         let raw_hunks = entry_obj.get("hunks");
-        let ignore_strict_null_hunks = raw_hunks.is_some_and(Value::is_null)
-            && normalized_create.is_some_and(Value::is_string);
+        let ignore_strict_null_hunks =
+            raw_hunks.is_some_and(Value::is_null) && normalized_create.is_some();
 
         let mut normalized_hunks: Option<Vec<NormalizedHunk>> = None;
         let mut hunk_alias_errors: Vec<(usize, String)> = Vec::new();
@@ -523,14 +519,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
 
     if is_validation_err {
-        let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
+        let example_suffix = format!("\nExample: {example}");
         let formatted = format_error_bullets_within_bytes(
             "Validation failed (0 files modified):",
             &errors,
             DEFAULT_INLINE_MAX_BYTES.saturating_sub(example_suffix.len()),
         );
         return McpToolResult {
-            text: with_validation_example(&formatted, EXAMPLE_APPLY_EDITS),
+            text: with_validation_example(&formatted, example),
             is_error: true,
         };
     }
@@ -578,6 +574,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             match commit_planned_writes(plans, rollback).await {
                 Ok(committed) => (plans, receipt) = committed,
                 Err(err_msg) => {
+                    if err_msg.len() > DEFAULT_INLINE_MAX_BYTES {
+                        crate::utils::telemetry::record_wire_clamped();
+                    }
                     return McpToolResult {
                         text: truncate_with_byte_notice(&err_msg, DEFAULT_INLINE_MAX_BYTES),
                         is_error: true,
@@ -700,6 +699,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
 
             let status = if res.timed_out {
                 "TIMEOUT".to_string()
+            } else if res.aborted {
+                "ABORTED".to_string()
             } else if res.error.is_some() {
                 "ERROR".to_string()
             } else if res.exit_code == Some(0) {
@@ -828,6 +829,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             let mut spill_footer = String::new();
 
             if initial_truncated {
+                crate::utils::telemetry::record_wire_clamped();
                 let raw_out = normalize_terminal_output(&res.stdout);
                 let raw_err = normalize_terminal_output(&res.stderr);
                 let raw_combined = match (raw_out.is_empty(), raw_err.is_empty()) {
@@ -908,17 +910,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
 
             if include_diff && status == "PASS" && applied_section == applied_full {
-                let diff_blocks: Vec<&str> = plans
-                    .iter()
-                    .filter_map(|p| p.diff_text.as_deref())
-                    .collect();
-                if !diff_blocks.is_empty() {
-                    let remaining = DEFAULT_INLINE_MAX_BYTES
-                        .saturating_sub(final_text.len() + spill_footer.len() + 2);
-                    let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
-                    if !packed_diff.is_empty() {
-                        final_text = format!("{final_text}\n\n{packed_diff}");
-                    }
+                let remaining = DEFAULT_INLINE_MAX_BYTES
+                    .saturating_sub(final_text.len() + spill_footer.len() + 2);
+                let packed_diff = pack_compact_diffs_within_budget(&plans, remaining);
+                if !packed_diff.is_empty() {
+                    final_text = format!("{final_text}\n\n{packed_diff}");
                 }
             }
 
@@ -933,23 +929,20 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             };
         }
 
-        if include_diff {
-            let diff_blocks: Vec<&str> = plans
-                .iter()
-                .filter_map(|p| p.diff_text.as_deref())
-                .collect();
-            if !diff_blocks.is_empty() && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
-                let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
-                let packed_diff = pack_compact_diffs_within_budget(&diff_blocks, remaining);
-                if !packed_diff.is_empty() {
-                    return McpToolResult {
-                        text: format!("{applied_full}\n\n{packed_diff}"),
-                        is_error: false,
-                    };
-                }
+        if include_diff && applied_full.len() <= DEFAULT_INLINE_MAX_BYTES {
+            let remaining = DEFAULT_INLINE_MAX_BYTES.saturating_sub(applied_full.len() + 2);
+            let packed_diff = pack_compact_diffs_within_budget(&plans, remaining);
+            if !packed_diff.is_empty() {
+                return McpToolResult {
+                    text: format!("{applied_full}\n\n{packed_diff}"),
+                    is_error: false,
+                };
             }
         }
 
+        if applied_full.len() > DEFAULT_INLINE_MAX_BYTES {
+            crate::utils::telemetry::record_wire_clamped();
+        }
         McpToolResult {
             text: truncate_with_byte_notice(&applied_full, DEFAULT_INLINE_MAX_BYTES),
             is_error: false,
@@ -957,14 +950,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     };
     if rollback && !dry_run {
         let call_stats = crate::utils::telemetry::current_call_stats();
-        tokio::spawn(crate::utils::telemetry::scope_optional_call_stats(
-            call_stats, operation,
-        ))
-        .await
-        .unwrap_or_else(|err| McpToolResult {
-            text: format!("Edit interrupted; inspect files before retrying: {err}"),
-            is_error: true,
-        })
+        gate::EDITS
+            .run_guarded(crate::utils::telemetry::scope_optional_call_stats(
+                call_stats, operation,
+            ))
+            .await
     } else {
         operation.await
     }
@@ -976,6 +966,8 @@ use commit::{
     read_overwrite_original,
 };
 pub use commit::{is_git_internal_path, is_path_within_dir};
+mod gate;
+pub(crate) use gate::{drain_active_edits, refuse_new_edits};
 mod report;
 use report::{
     compact_summary_lines_to_bytes, format_applied_summary_compact,
@@ -985,6 +977,6 @@ mod planning;
 use planning::plan_edits;
 
 mod arguments;
-use arguments::{corrupted_edits_error, parse_optional_f64};
+use arguments::{corrupted_edits_error, create_type_error, parse_optional_f64};
 mod normalize;
 use normalize::normalize_edit_hunk;

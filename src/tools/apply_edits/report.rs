@@ -139,6 +139,7 @@ pub(super) fn format_error_bullets_within_bytes(
     if full.len() <= max_bytes {
         return full;
     }
+    crate::utils::telemetry::record_wire_clamped();
     let heading_prefix = format!("{heading}\n");
     let avail_bytes = max_bytes.saturating_sub(heading_prefix.len());
     if avail_bytes <= 64 || errors.len() <= 1 {
@@ -212,6 +213,7 @@ pub(super) fn compact_summary_lines_to_bytes(
     if full.len() <= max_bytes {
         return full;
     }
+    crate::utils::telemetry::record_wire_clamped();
     let count_summary = format_applied_summary_compact(summary_lines.len(), no_op_count, false);
     let total_phrase = format_applied_count_phrase(summary_lines.len(), no_op_count, false);
     let minimal =
@@ -292,6 +294,7 @@ pub(super) fn format_best_effort_partial_result(
     if full_text.len() <= max_bytes {
         return full_text;
     }
+    crate::utils::telemetry::record_wire_clamped();
 
     let count_summary = format_applied_summary_compact(summary_lines.len(), no_op_count, dry_run);
     let total_phrase = format_applied_count_phrase(summary_lines.len(), no_op_count, dry_run);

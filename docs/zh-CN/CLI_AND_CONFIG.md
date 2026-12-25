@@ -55,7 +55,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 - 打包工具保留 `pack.path` 开头的空白字符。如果指定的路径以空白字符结尾，工具会拒绝该路径。扫描时遇到此类匹配项，工具会跳过并提示，以免将片段路径复制到 `apply_edits` 后选中其他文件。
 - 在 `batch_search` 中，传入 `dedup: true` 可折叠近似重复命中（Jaccard >= 0.6），传入 `groupNoisy: true` 可把 `tests / mocks / generated` 命中分组排在源码之后。使用 `type: "bm25"` 进行代码感知的 BM25 词法排序，或使用 `type: "impact"` 搭配 `<symbol>`、`<file>::<symbol>`、`@changed` 或 `@staged` 进行 CSR 调用图影响面分析。
 - 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化，并在调用图已预热时附加外部调用方摘要。
-- 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
+- 把 `rollbackOnVerifyFail: true` 与 `verify` 一起使用，检查失败时，或者服务器在检查通过之前收到停止信号时，会恢复原始字节并删除新建的文件。此选项不能与 `bestEffort` 同时使用。如果文件内容在验证期间发生变化，回滚会跳过这些文件，并报告恢复不完整。服务器停止时最多等待 10 秒让写入和回滚完成；如果到时仍未完成，请检查相关文件。命令本身的副作用会保留。不设置此选项时，检查失败后编辑仍然保留。
 - 搜索遍历和快照布局中，`.antigravityignore` 的优先级高于 `.rgignore`、`.ignore` 和 `.gitignore`。全局忽略文件取自您自己的 Git 配置中的 `core.excludesFile`，否则为 `$XDG_CONFIG_HOME/git/ignore`（该变量未设置为绝对路径时为 `~/.config/git/ignore`）；`include` 部分和仓库自身的配置不会用于此目的。空值或相对路径表示不使用全局忽略文件。明确的正向搜索 glob 可以覆盖忽略规则。忽略文件不是访问控制手段。
 - 在 Unix 上，内置搜索引擎会先检查文件元数据，再根据索引排除路径，并直接扫描候选文件和不受支持的模式。其他平台使用直接扫描，因为仅凭文件时间戳无法发现所有重写。外部对目录和忽略规则的更改最多可能需要五秒才会生效。`apply_edits` 写入时会使受影响的缓存失效。
 
@@ -125,7 +125,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 该计数不保留丢失调用的工具、工作区或时间。过滤条件（`--tool`、`--since`、`--until`、工作区）筛选的是承载计数的记录，因此过滤后的 `droppedEvents` 可能包含其他工具或时间的丢失，也可能漏掉它们。只有 `--tool telemetry_gap` 会选中 `telemetry_gap` 记录；其他工具名会排除它们。未过滤的总数包含所有已写入记录的丢失，但不包含上文所述的丢失。
 
-每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）或 `no_workspace`（没有存在的工作区路径）。
+每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）、`stdin_truncated`（输入超过 4 MiB 标准输入上限）、`invalid_json`（输入不是有效的 JSON）或 `no_workspace`（没有存在的工作区路径）。
 
 缓存命中是指搜索、大纲或切片在检查文件元数据之后，复用了索引或已解析的文件。`concurrency_saved_us` 是一个批次因查询同时运行而节省的时间。
 
@@ -136,6 +136,8 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 在宽屏上，点击标志旁的菜单按钮可将侧边栏折叠为图标或展开。在窄屏（`920 px` 及以下）上，菜单默认关闭；点击菜单按钮可打开或关闭导航，选择分区后菜单也会自动关闭。
 
 在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
+
+点击任意错误行末尾的臭虫图标，或点击 **Errors** 标题栏中的 **Report issue**，即可在本地起草 GitHub 问题报告。弹窗会在数据离开 `127.0.0.1` 之前让您审阅并编辑标题、Markdown 正文与可选上下文；若草稿中出现疑似路径、邮箱或凭据片段会发出提示，提供相似问题检索链接与离线可用的复制功能，并在链接超出 GitHub URL 长度预算时自动切换为短链接并提示粘贴。实时 SSE 刷新不会打断正在编辑的弹窗，且在离线 `--export` 报告中同样可用，不会修改任何本地遥测文件。
 
 已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用正在运行的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
 

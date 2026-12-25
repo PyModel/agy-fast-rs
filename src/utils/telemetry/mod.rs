@@ -56,6 +56,17 @@ pub enum TelemetrySurface {
 }
 
 impl TelemetrySurface {
+    // A rejected --cli command can be arbitrary caller data. Only retain known names,
+    // including when reading events written before this rule.
+    fn tool_replacement(self, raw: &str) -> Option<&'static str> {
+        if self != Self::Cli {
+            return None;
+        }
+        let canonical = crate::runtime::resolve_cli_tool_alias(Some(raw))
+            .map_or("unknown", crate::runtime::CliCanonicalTool::as_str);
+        (canonical != raw).then_some(canonical)
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -78,7 +89,7 @@ pub enum TelemetryCacheKind {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if requires fn(&T) -> bool"
 )]
-fn is_zero_u32(v: &u32) -> bool {
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -94,7 +105,7 @@ fn is_zero_u64(v: &u64) -> bool {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if requires fn(&T) -> bool"
 )]
-fn is_false(v: &bool) -> bool {
+pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
 
@@ -188,6 +199,12 @@ pub const GAP_MARKER_TOOL: &str = "telemetry_gap";
 pub const HOOK_ATTRIBUTION_TOOL: &str = "hook_attribution";
 
 impl TelemetryEvent {
+    pub(crate) fn tool_name(&self) -> &str {
+        self.surface
+            .tool_replacement(&self.tool)
+            .unwrap_or(&self.tool)
+    }
+
     #[must_use]
     pub fn gap_marker(ws: String, dropped: u64) -> Self {
         Self {
@@ -308,7 +325,7 @@ impl TelemetryEvent {
     }
 }
 
-const fn default_batch_size() -> u32 {
+pub(crate) const fn default_batch_size() -> u32 {
     1
 }
 
@@ -620,6 +637,7 @@ pub fn build_event(
     is_error: bool,
     stats: &CallStats,
 ) -> TelemetryEvent {
+    let tool = surface.tool_replacement(tool).unwrap_or(tool);
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
@@ -633,15 +651,7 @@ pub fn build_event(
     let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
-    let tail_bytes = output_text
-        .as_bytes()
-        .get(output_text.len().saturating_sub(512)..)
-        .unwrap_or(output_text.as_bytes());
-    let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed)
-        || memchr::memmem::find(tail_bytes, b"Full output saved:").is_some()
-        || memchr::memmem::find(tail_bytes, b"Output saved (capped at ").is_some()
-        || memchr::memmem::find(tail_bytes, b"[truncated:").is_some()
-        || memchr::memmem::find(tail_bytes, b"[output truncated").is_some();
+    let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed);
     let (error_code, error_summary) = classify_error(
         tool,
         output_text,

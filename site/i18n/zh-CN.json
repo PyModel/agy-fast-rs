@@ -239,7 +239,7 @@
   "Effect": "作用",
   "Expose schemas eagerly or load on demand via <code>call_mcp_tool</code>": "预先提供 schema，或通过 <code>call_mcp_tool</code> 按需加载",
   "Select all 5 tools, 3 read-only tools, or 3 core edit/search/check tools": "选择全部 5 个工具、3 个只读工具，或 3 个核心工具（编辑/搜索/检查）",
-  "Switch always-on <code>rules/AGENTS.md</code> between default (~<span id=\"rules-default-tok\">367</span> tok) and compact (~<span id=\"rules-compact-tok\">263</span> tok)": "把始终加载的 <code>rules/AGENTS.md</code> 切换为默认版（约 <span id=\"rules-default-tok\">367</span> tok）或精简版（约 <span id=\"rules-compact-tok\">263</span> tok）",
+  "Switch always-on <code>rules/AGENTS.md</code> between default (~<span id=\"rules-default-tok\">363</span> tok) and compact (~<span id=\"rules-compact-tok\">300</span> tok)": "把始终加载的 <code>rules/AGENTS.md</code> 切换为默认版（约 <span id=\"rules-default-tok\">363</span> tok）或精简版（约 <span id=\"rules-compact-tok\">300</span> tok）",
   "directory path": "目录路径",
   "Override default <code>~/.gemini</code> plugin and cache root": "覆盖默认的插件与缓存根目录 <code>~/.gemini</code>",
   "Toggle spill-to-disk for tool outputs exceeding 9,600 B": "开启或关闭把超过 9,600 B 的工具输出写入磁盘",

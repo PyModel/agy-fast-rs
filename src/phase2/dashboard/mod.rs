@@ -24,13 +24,13 @@ use crate::utils::telemetry::TelemetrySurface;
 pub use cli::run_dashboard_cli;
 pub use export::{render_offline_export_html, write_offline_export_file};
 pub use ledger::{
-    AvailableFilters, ConservationCheck, CorpusRefreshResult, DashboardSnapshot, EffortTokenStats,
-    InheritancePatternRow, MeasuredDirectSavings, ModelTokenStats, ModelTransitionRow,
-    ModeledTurnEliminationSavings, OrchestratorSummary, SavingsByTool, ScanProgress,
-    SessionKindTokenStats, SessionLedgerRow, StageTimings, SubagentInheritanceSummary,
-    SurfaceTokenStats, TelemetrySection, TimeBucketStats, TokenSavingsLedger, TokenTotals,
-    TranscriptCorpusCache, TranscriptSection, TranscriptStatus, WindowSummary,
-    build_dashboard_snapshot, build_window_summary, serialize_snapshot_compact,
+    AvailableFilters, ConservationCheck, CorpusRefreshResult, DashboardRuntimeInfo,
+    DashboardSnapshot, EffortTokenStats, InheritancePatternRow, MeasuredDirectSavings,
+    ModelTokenStats, ModelTransitionRow, ModeledTurnEliminationSavings, OrchestratorSummary,
+    SavingsByTool, ScanProgress, SessionKindTokenStats, SessionLedgerRow, StageTimings,
+    SubagentInheritanceSummary, SurfaceTokenStats, TelemetrySection, TimeBucketStats,
+    TokenSavingsLedger, TokenTotals, TranscriptCorpusCache, TranscriptSection, TranscriptStatus,
+    WindowSummary, build_dashboard_snapshot, build_window_summary, serialize_snapshot_compact,
 };
 pub use server::{DashboardServer, DashboardServerConfig};
 
@@ -63,4 +63,82 @@ pub struct DashboardDataSources {
     pub telemetry_sources: Option<Vec<TelemetrySource>>,
     pub transcript_roots: Option<Vec<PathBuf>>,
     pub telemetry_enabled: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phase2::telemetry::SourceEvents;
+    use crate::utils::telemetry::{ReadEventsResult, TelemetryEvent, TelemetryPaths};
+
+    #[test]
+    fn historical_cli_tool_names_are_safe_and_filterable_across_the_dashboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let mut read = ReadEventsResult::default();
+        for (surface, name) in [
+            (TelemetrySurface::Cli, "caller-provided-value"),
+            (TelemetrySurface::Cli, "another-private-value"),
+            (TelemetrySurface::Cli, "pack"),
+            (TelemetrySurface::Mcp, "custom_mcp_tool"),
+            (TelemetrySurface::Hook, "session_start"),
+        ] {
+            let mut ev = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+            ev.surface = surface;
+            ev.ts_ms = 1_797_700_000_000;
+            name.clone_into(&mut ev.tool);
+            ev.ok = false;
+            ev.tokens_saved = 1;
+            read.events.push(ev);
+        }
+        let stores = [SourceEvents {
+            source: TelemetrySource {
+                label: "test".to_owned(),
+                paths: TelemetryPaths {
+                    cache_dir: root.path().to_owned(),
+                    telemetry_dir: root.path().join("telemetry"),
+                    strict_dirs: vec![],
+                },
+            },
+            read,
+        }];
+        let snapshot = |tool| {
+            build_dashboard_snapshot(
+                &stores,
+                true,
+                "telemetry",
+                &[],
+                &[],
+                &DashboardQueryFilter {
+                    tool,
+                    ..DashboardQueryFilter::default()
+                },
+                StageTimings::default(),
+                TranscriptStatus::Ready,
+                ScanProgress::default(),
+            )
+        };
+        let all = snapshot(None);
+        let json = serde_json::to_string(&all)?;
+        assert!(!json.contains("caller-provided-value"));
+        assert!(!json.contains("another-private-value"));
+        assert_eq!(
+            all.available_filters.tools,
+            ["custom_mcp_tool", "read_slices", "session_start", "unknown"]
+        );
+        for (tool, count) in [("unknown", 2_u64), ("read_slices", 1)] {
+            let filtered = snapshot(Some(tool.to_owned()));
+            let summary = &filtered.telemetry.summary;
+            assert_eq!(summary.calls, count);
+            assert_eq!(filtered.telemetry.sources[0].calls, usize::try_from(count)?);
+            assert_eq!(summary.by_tool[0].tool, tool);
+            assert!(summary.recent_errors.iter().all(|e| e.tool == tool));
+            assert!(summary.slowest.iter().all(|s| s.tool == tool));
+            assert_eq!(
+                filtered.time_series[0].by_tool_saved.get(tool),
+                Some(&count)
+            );
+        }
+        Ok(())
+    }
 }

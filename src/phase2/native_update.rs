@@ -25,6 +25,7 @@ const RULES_DEFAULT_BACKUP_REL: &str = "scripts/.rules-default.md";
 const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "rules/AGENTS.md",
     "assets/logo.svg",
+    "README.md",
     "skills/token-dashboard/SKILL.md",
     "mcp_config.json",
     "hooks.json",
@@ -121,6 +122,12 @@ fn fetch_native_checksums(
     ))
 }
 
+fn checked_extracted_file(path: PathBuf, canon_root: &Path) -> Option<PathBuf> {
+    (fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && fs::canonicalize(&path).is_ok_and(|c| c.starts_with(canon_root)))
+    .then_some(path)
+}
+
 fn find_safe_extracted_file(
     root: &Path,
     canon_root: &Path,
@@ -130,13 +137,10 @@ fn find_safe_extracted_file(
     if depth > 2 {
         return None;
     }
-    if rel.contains('/') {
-        let cand = root.join(rel);
-        if fs::symlink_metadata(&cand).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            && fs::canonicalize(&cand).is_ok_and(|c| c.starts_with(canon_root))
-        {
-            return Some(cand);
-        }
+    if rel.contains('/')
+        && let Some(found) = checked_extracted_file(root.join(rel), canon_root)
+    {
+        return Some(found);
     }
     let mut subdirs = Vec::new();
     for entry in fs::read_dir(root).ok()?.flatten() {
@@ -162,6 +166,19 @@ fn find_safe_extracted_file(
     subdirs
         .into_iter()
         .find_map(|d| find_safe_extracted_file(&d, canon_root, rel, depth + 1))
+}
+
+fn find_runtime_asset(root: &Path, canon_root: &Path, binary: &Path, rel: &str) -> Option<PathBuf> {
+    // cargo-dist places individual includes beside the executable. Only these assets have
+    // flat aliases, and the repository README is never the plugin overview.
+    let (nested, flat) = match rel {
+        "README.md" => (bundle::PLUGIN_README_SOURCE_REL, "plugin-readme.md"),
+        "rules/AGENTS.md" => (rel, "AGENTS.md"),
+        "assets/logo.svg" => (rel, "logo.svg"),
+        _ => return find_safe_extracted_file(root, canon_root, rel, 0),
+    };
+    find_safe_extracted_file(root, canon_root, nested, 0)
+        .or_else(|| checked_extracted_file(binary.with_file_name(flat), canon_root))
 }
 
 fn copy_staged_file(src: &Path, dst: &Path, executable: bool) -> Result<(), String> {
@@ -334,7 +351,7 @@ pub(crate) fn apply_native_release_update(
     let staged_bin = stage.join("bin").join(NATIVE_BIN_NAME);
     copy_staged_file(&ext_bin, &staged_bin, true)?;
     for rel in RUNTIME_BUNDLE_FILES {
-        if let Some(found) = find_safe_extracted_file(&ext_dir, &canon_ext, rel, 0) {
+        if let Some(found) = find_runtime_asset(&ext_dir, &canon_ext, &ext_bin, rel) {
             copy_staged_file(&found, &stage.join(rel), false)?;
         }
     }
@@ -461,4 +478,55 @@ pub(crate) fn apply_native_release_update(
     );
     outcome.checksum_verified = Some(true);
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_bundle_prefers_nested_assets_and_excludes_the_repository_readme()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readme_pos = RUNTIME_BUNDLE_FILES
+            .iter()
+            .position(|&r| r == "README.md")
+            .ok_or("README.md missing from RUNTIME_BUNDLE_FILES")?;
+        let manifest_pos = RUNTIME_BUNDLE_FILES
+            .iter()
+            .position(|&r| r == "plugin.json")
+            .ok_or("plugin.json missing from RUNTIME_BUNDLE_FILES")?;
+        assert!(
+            readme_pos < manifest_pos,
+            "README.md must sync before plugin.json"
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let ext = tmp.path().join("extracted");
+        let top = ext.join("release/agy-fast-rs-target");
+        fs::create_dir_all(top.join("assets"))?;
+        fs::create_dir_all(top.join("rules"))?;
+        let binary = top.join(NATIVE_BIN_NAME);
+        let canon = fs::canonicalize(&ext)?;
+        let find = |rel| find_runtime_asset(&ext, &canon, &binary, rel);
+
+        fs::write(top.join("plugin.json"), "{}")?;
+        assert_eq!(find("plugin.json"), Some(top.join("plugin.json")));
+        fs::write(top.join("README.md"), "<img src=\"assets/banners/x.png\"/>")?;
+        fs::write(top.join("SKILL.md"), "unrelated")?;
+        assert!(find("skills/token-dashboard/SKILL.md").is_none());
+
+        for (rel, nested, flat) in [
+            ("README.md", "assets/plugin-readme.md", "plugin-readme.md"),
+            ("rules/AGENTS.md", "rules/AGENTS.md", "AGENTS.md"),
+            ("assets/logo.svg", "assets/logo.svg", "logo.svg"),
+        ] {
+            fs::write(ext.join(flat), "outside the package")?;
+            assert!(find(rel).is_none(), "{rel}");
+            fs::write(top.join(flat), "packaged")?;
+            assert_eq!(find(rel), Some(top.join(flat)));
+            fs::write(top.join(nested), "nested")?;
+            assert_eq!(find(rel), Some(top.join(nested)));
+        }
+        Ok(())
+    }
 }
