@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::runtime::cli_runner::hook_args_could_skip_execution;
+use crate::runtime::cli_runner::{HookArgMeta, hook_args_could_skip_execution};
 
 use super::types::{
     AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
@@ -246,7 +246,8 @@ fn parse_agy_fast_cli_tokens(
                 if matches!(f.value.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                     if source == CliSource::Hook
                         && tokens.get(idx + 1).is_none_or(|arg| {
-                            arg.has_outside_dquote_comma
+                            arg.value.starts_with('-')
+                                || arg.has_outside_dquote_comma
                                 || arg.outside_dquote_eq_count > 0
                                 || arg.split_piece_starts_with_dash
                         })
@@ -268,6 +269,7 @@ fn parse_agy_fast_cli_tokens(
         }
         break;
     }
+    let prefix_cmd_start = idx;
     let first = tokens.get(idx)?;
     let mut bin_base = strip_bin_ext(base_name_any_sep(&first.value)).to_ascii_lowercase();
     if bin_base == "npx" {
@@ -280,7 +282,8 @@ fn parse_agy_fast_cli_tokens(
             if f.value == "-p" || f.value == "--package" {
                 if source == CliSource::Hook
                     && tokens.get(idx + 1).is_none_or(|arg| {
-                        arg.has_outside_dquote_comma
+                        arg.value.starts_with('-')
+                            || arg.has_outside_dquote_comma
                             || arg.outside_dquote_eq_count > 0
                             || arg.split_piece_starts_with_dash
                     })
@@ -350,33 +353,27 @@ fn parse_agy_fast_cli_tokens(
     let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
     if source == CliSource::Hook {
         if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
-            prefix.iter().any(|tok| {
+            prefix.iter().enumerate().any(|(pos, tok)| {
                 tok.has_unquoted_glob
                     || tok.has_outside_dquote_comma
                     || tok.split_piece_starts_with_dash
+                    || (pos >= prefix_cmd_start && tok.outside_dquote_eq_count > 0)
             })
         }) {
             return None;
         }
-        let mut has_ambiguous_split = false;
-        for tok in arg_tokens {
-            if tok.has_unquoted_glob || tok.has_outside_dquote_comma {
-                has_ambiguous_split = true;
-            }
-            let is_single_inline_value_flag = !tok.starts_quoted
-                && !tok.has_outside_dquote_comma
-                && tok.outside_dquote_eq_count == 1
-                && tok.value.split_once('=').is_some_and(|(flag, _)| {
-                    crate::runtime::cli_runner::is_hook_inline_value_flag(tool, flag)
-                });
-            if tok.outside_dquote_eq_count > 0 && !is_single_inline_value_flag {
-                has_ambiguous_split = true;
-            }
-            if tok.split_piece_starts_with_dash && !is_single_inline_value_flag {
-                return None;
-            }
-        }
-        if hook_args_could_skip_execution(tool, &args, has_ambiguous_split) {
+        let arg_meta: Vec<HookArgMeta<'_>> = arg_tokens
+            .iter()
+            .map(|tok| HookArgMeta {
+                value: tok.value.as_str(),
+                starts_quoted: tok.starts_quoted,
+                has_unquoted_glob: tok.has_unquoted_glob,
+                has_outside_dquote_comma: tok.has_outside_dquote_comma,
+                outside_dquote_eq_count: tok.outside_dquote_eq_count,
+                split_piece_starts_with_dash: tok.split_piece_starts_with_dash,
+            })
+            .collect();
+        if hook_args_could_skip_execution(tool, &arg_meta) {
             return None;
         }
     }
@@ -404,60 +401,6 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
     }
     None
 }
-
-const HOOK_CONTROL_KEYWORDS: &[&str] = &[
-    "if",
-    "then",
-    "elif",
-    "elseif",
-    "else",
-    "fi",
-    "case",
-    "esac",
-    "for",
-    "foreach",
-    "in",
-    "while",
-    "until",
-    "repeat",
-    "do",
-    "done",
-    "select",
-    "function",
-    "filter",
-    "param",
-    "using",
-    "alias",
-    "coproc",
-    "noglob",
-    "nocorrect",
-    "set",
-    "setopt",
-    "shopt",
-    "enable",
-    "disable",
-    "-",
-    "{",
-    "}",
-    "!",
-    "exit",
-    "return",
-    "exec",
-    "eval",
-    "source",
-    ".",
-    "rem",
-    "goto",
-    "call",
-    "break",
-    "continue",
-    "throw",
-    "switch",
-    "try",
-    "catch",
-    "finally",
-    "trap",
-];
 
 fn hook_quote_ends_cleanly(chars: &[char], idx: usize) -> bool {
     idx >= chars.len() || matches!(chars.get(idx).copied(), Some(' ' | '\t' | '&'))
@@ -510,6 +453,7 @@ fn scan_hook_single_quoted(
     *i += 1;
     let mut closed = false;
     let mut dquote_count = 0usize;
+    let mut piece_start_seen_non_quote = !*after_delim;
     while *i < len {
         let ch = chars.get(*i).copied().unwrap_or('\0');
         if ch == '\'' {
@@ -526,10 +470,9 @@ fn scan_hook_single_quoted(
             return None;
         }
         if ch == '"' {
-            if *after_delim && chars.get(*i + 1).copied() == Some('-') {
-                *split_dash = true;
-            }
-            *after_delim = false;
+            // Leave `piece_start_seen_non_quote` unchanged: Windows CommandLineToArgvW strips
+            // `"` (including empty `""` pairs) before argv reaches the process, so `""--help`
+            // still starts with `-` after `,` or `=` splitting in a `.cmd` shim.
             dquote_count += 1;
         } else if dquote_count.is_multiple_of(2) && matches!(ch, ',' | '=') {
             if ch == ',' {
@@ -538,10 +481,12 @@ fn scan_hook_single_quoted(
                 *eq_count += 1;
             }
             *after_delim = true;
-        } else {
-            if *after_delim && ch == '-' {
+            piece_start_seen_non_quote = false;
+        } else if !piece_start_seen_non_quote {
+            if ch == '-' {
                 *split_dash = true;
             }
+            piece_start_seen_non_quote = true;
             *after_delim = false;
         }
         value.push(ch);
@@ -556,18 +501,22 @@ fn scan_hook_single_quoted(
     Some(())
 }
 
-/// Strictly tokenize a command line into `&&`-separated literal segments whose word, quote, and
-/// operator boundaries are identical across POSIX `sh`, `bash`, `zsh`, PowerShell, and `cmd.exe`.
-/// Returns `None` on any shell expansion, redirection, control character, backtick, or ambiguous
-/// cross-shell syntax so Hook attribution fails closed.
+/// Strictly tokenize a printable-ASCII command line into `&&`-separated literal segments whose
+/// word, quote, and operator boundaries agree across POSIX `sh`, `bash`, `zsh`, PowerShell, and
+/// `cmd.exe`. Returns `None` on non-ASCII characters (including PowerShell Unicode quotes and
+/// separators), control characters, backticks, `!`, two-or-more `%`, expansions, redirections,
+/// or ambiguous cross-shell syntax so Hook attribution fails closed.
 fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToken>>> {
     let cmd = cmd.trim();
     if cmd.is_empty() || !cmd.contains("--cli") {
         return None;
     }
-    if cmd
-        .chars()
-        .any(|ch| (ch.is_control() && ch != '\t') || ch == '`')
+    // Restrict Hook attribution to printable ASCII (plus `\t`) without `` ` `` or `!`: blocks
+    // control chars, PowerShell Unicode curly quotes/spaces/line separators, backtick escapes and
+    // substitutions, bash/zsh `!` negation/history expansion, and cmd.exe `!VAR!` delayed expansion.
+    if !cmd
+        .bytes()
+        .all(|b| b == b'\t' || ((0x20..=0x7E).contains(&b) && !matches!(b, b'`' | b'!')))
     {
         return None;
     }
@@ -768,91 +717,38 @@ fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToke
     }
 }
 
-/// Extract an `agy-fast --cli` tool name ONLY when the command is a straight literal invocation
-/// or flat `&&`-only chain with no shell expansions, redirections, control characters, branching,
-/// pipes, subshells, early-terminating builtins (`exit`/`exec`/`return`), or control-flow
-/// keywords — guaranteeing that exit code 0 proves the CLI actually executed across POSIX `sh`,
-/// `bash`, `zsh`, PowerShell, and Windows `cmd.exe`.
+/// True only for a literal `cd <dir>` directory-change segment that cannot terminate the shell,
+/// modify shell execution/alias/hash state, or skip the following `&&` segment in any shell.
+fn is_safe_hook_cd_segment(tokens: &[CliSegmentToken]) -> bool {
+    let [cmd, dir] = tokens else {
+        return false;
+    };
+    !cmd.starts_quoted
+        && cmd.value == "cd"
+        && !cmd.has_unquoted_glob
+        && !cmd.has_outside_dquote_comma
+        && cmd.outside_dquote_eq_count == 0
+        && !dir.value.is_empty()
+        && !dir.value.starts_with('-')
+        && !dir.has_unquoted_glob
+        && !dir.has_outside_dquote_comma
+        && dir.outside_dquote_eq_count == 0
+}
+
+/// Extract an `agy-fast --cli` tool name ONLY when the command is a printable-ASCII direct
+/// literal invocation — optionally preceded by a single literal `cd <dir> &&` — with no shell
+/// expansions, redirections, control characters, Unicode quote/separator ambiguity, arbitrary
+/// chained commands, or help/skip flags, guaranteeing that exit code 0 proves the CLI executed
+/// across POSIX `sh`, `bash`, `zsh`, PowerShell, and Windows `cmd.exe`.
 #[must_use]
 pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
     let segments = tokenize_guaranteed_hook_segments(cmd)?;
-    let mut matched: Option<&'static str> = None;
-    for tokens in &segments {
-        let command = first_command_token(tokens)?;
-        if is_disallowed_hook_command(&command) {
-            return None;
-        }
-        if matched.is_none()
-            && let Some(inv) = parse_agy_fast_cli_tokens(tokens, CliSource::Hook)
-        {
-            matched = Some(inv.tool);
-        }
-    }
-    matched
-}
-
-fn is_disallowed_hook_command_form(command: &str) -> bool {
-    if HOOK_CONTROL_KEYWORDS.contains(&command)
-        || command.starts_with("::")
-        || command.contains([',', '='])
-    {
-        return true;
-    }
-    if let Some((head, _)) = command.split_once(['/', '.', '+', ':', '\\'])
-        && !head.is_empty()
-        && HOOK_CONTROL_KEYWORDS.contains(&head)
-    {
-        return true;
-    }
-    false
-}
-
-fn is_disallowed_hook_command(raw_command: &str) -> bool {
-    let stripped = raw_command.replace('\\', "");
-    is_disallowed_hook_command_form(raw_command) || is_disallowed_hook_command_form(&stripped)
-}
-
-/// Resolve the first executable command token in a segment after unwrapping `builtin` / `command`
-/// / `time` prefixes with known zero-arity flags. Bare leading `VAR=val` tokens are NOT skipped
-/// because Windows `cmd.exe` splits on `=` and runs `VAR` as a command (e.g. `echo=1 agy-fast-mcp`).
-fn first_command_token(tokens: &[CliSegmentToken]) -> Option<String> {
-    let mut i = 0usize;
-    while let Some(tok) = tokens.get(i) {
-        if tok.has_unquoted_glob || tok.has_outside_dquote_comma || tok.outside_dquote_eq_count > 0
-        {
-            return None;
-        }
-        let raw_command = tok.value.trim_start_matches('@').to_ascii_lowercase();
-        let stripped = raw_command.replace('\\', "");
-        if stripped.is_empty() {
-            return None;
-        }
-        if matches!(stripped.as_str(), "builtin" | "command" | "time") {
-            i += 1;
-            while let Some(arg) = tokens.get(i) {
-                if arg.has_unquoted_glob
-                    || arg.has_outside_dquote_comma
-                    || arg.outside_dquote_eq_count > 0
-                {
-                    return None;
-                }
-                if arg.value.starts_with('-') {
-                    if !matches!(arg.value.as_str(), "-p" | "-v" | "-V" | "--") {
-                        return None;
-                    }
-                    i += 1;
-                    if arg.value == "--" {
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-            continue;
-        }
-        return Some(raw_command);
-    }
-    None
+    let cli_segment = match segments.as_slice() {
+        [only] => only,
+        [first, second] if is_safe_hook_cd_segment(first) => second,
+        _ => return None,
+    };
+    parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook).map(|inv| inv.tool)
 }
 
 fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {
