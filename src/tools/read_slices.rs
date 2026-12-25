@@ -45,8 +45,6 @@ const MAX_OUTLINES: usize = 40;
 const MAX_SLICE_FILES: usize = 30;
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const SLICE_TRUNCATION_TIP: &str = "\n[tip: MCP responses are hard-capped <=9.6KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
-const OUTLINE_BATCH_TIP: &str = "batch <=5-8 files or use mode=\"skeleton\"";
-const SKELETON_BATCH_TIP: &str = "batch <=5-8 files or use read_file/batch_search";
 
 static RE_SLICE_SHORTHAND: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(.+):(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)$").ok());

@@ -1,0 +1,249 @@
+use std::io::Write as _;
+
+use super::*;
+use crate::phase2::benchmark::core::types::MAX_TRANSCRIPT_LINE_BYTES;
+use crate::phase2::benchmark::load_single_analyzed_file;
+
+fn planner(idx: usize, ts: &str, model: &str, input: u64) -> String {
+    format!(
+        "{{\"step_index\":{idx},\"type\":\"PLANNER_RESPONSE\",\"model\":\"{model}\",\
+         \"created_at\":\"{ts}\",\"input_tokens\":{input},\"cache_read_tokens\":1000,\
+         \"output_tokens\":25}}"
+    )
+}
+
+fn assert_outcomes_equal(a: &AnalyzedFileOutcome, b: &AnalyzedFileOutcome) {
+    assert_eq!(
+        std::mem::discriminant(a),
+        std::mem::discriminant(b),
+        "outcome variant mismatch: {a:?} vs {b:?}"
+    );
+    match (a, b) {
+        (AnalyzedFileOutcome::Session(sa), AnalyzedFileOutcome::Session(sb)) => {
+            assert_eq!(sa, sb);
+        }
+        (AnalyzedFileOutcome::Skipped(sa), AnalyzedFileOutcome::Skipped(sb)) => {
+            assert_eq!(sa, sb);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn incremental_append_reads_only_tail_and_matches_full_parse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+    let mut initial = String::new();
+    // Make initial content > 16 KiB so header and tail fingerprint windows are distinct.
+    let pad = "x".repeat(400);
+    for i in 0..45usize {
+        let step = format!(
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-25T10:{:02}:00.000Z\",\"input_tokens\":{},\"cache_read_tokens\":5000,\
+             \"output_tokens\":40,\"response\":\"{pad}\"}}\n",
+            i % 60,
+            1000 + i
+        );
+        initial.push_str(&step);
+    }
+    fs::write(&path, &initial)?;
+    let initial_len = fs::metadata(&path)?.len();
+    assert!(initial_len > 20_000);
+
+    let mut cache = IncrementalTranscriptCache::new();
+    let (out1, inc1, bytes1) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(!inc1, "first load must be a full parse");
+    assert_eq!(bytes1, initial_len);
+    assert_outcomes_equal(&out1, &load_single_analyzed_file(&file_str, None, None));
+
+    // Append one new turn (~200 B).
+    let appended = format!(
+        "{}\n",
+        planner(45, "2026-12-25T11:00:00.000Z", "gemini-4-neon-xhigh", 9999)
+    );
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+        f.write_all(appended.as_bytes())?;
+    }
+    let (out2, inc2, bytes2) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(inc2, "append must take incremental path");
+    assert_eq!(bytes2, u64::try_from(appended.len()).unwrap_or(0));
+    assert!(bytes2 < 500);
+    assert_outcomes_equal(&out2, &load_single_analyzed_file(&file_str, None, None));
+
+    // Append a tool call + generic result pair and verify parity across a narrowed window too.
+    let tool_turn = concat!(
+        "{\"step_index\":46,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T11:05:00.000Z\",\"input_tokens\":12000,\"cache_read_tokens\":9000,",
+        "\"output_tokens\":55,\"tool_calls\":[{\"id\":\"tc1\",\"name\":\"mcp_agy-fast_fast_batch_search\",",
+        "\"args\":{\"queries\":[{\"type\":\"text\",\"pattern\":\"foo\"},{\"type\":\"text\",\"pattern\":\"bar\"}]}}]}\n",
+        "{\"step_index\":47,\"type\":\"GENERIC\",\"tool_call_id\":\"tc1\",",
+        "\"created_at\":\"2026-12-25T11:05:02.000Z\",\"content\":\"ok\"}\n"
+    );
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+        f.write_all(tool_turn.as_bytes())?;
+    }
+    let since_11 = parse_time_ms(Some("2026-12-25T10:59:00.000Z"));
+    let (out3, inc3, bytes3) = analyze_via_incremental(&mut cache, &file_str, since_11, None);
+    assert!(inc3, "second append must also take incremental path");
+    assert_eq!(bytes3, u64::try_from(tool_turn.len()).unwrap_or(0));
+    assert_outcomes_equal(&out3, &load_single_analyzed_file(&file_str, since_11, None));
+    Ok(())
+}
+
+#[test]
+fn handles_partial_trailing_line_rewrite_and_truncation_identically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+
+    let line1 = format!(
+        "{}\n",
+        planner(0, "2026-12-25T10:00:00.000Z", "gemini-4-neon-xhigh", 100)
+    );
+    let partial =
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\"";
+    fs::write(&path, format!("{line1}{partial}"))?;
+
+    let mut cache = IncrementalTranscriptCache::new();
+    let (out1, _, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert_outcomes_equal(&out1, &load_single_analyzed_file(&file_str, None, None));
+
+    // Complete the trailing line and add newline.
+    let rest = ",\"created_at\":\"2026-12-25T10:01:00.000Z\",\"input_tokens\":250,\"cache_read_tokens\":1000,\"output_tokens\":20}\n";
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+        f.write_all(rest.as_bytes())?;
+    }
+    let (out2, inc2, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(
+        inc2,
+        "completing trailing line must resume from committed newline offset"
+    );
+    assert_outcomes_equal(&out2, &load_single_analyzed_file(&file_str, None, None));
+
+    // Rewrite in place with same or larger length -> header/tail hash must force full re-parse.
+    let rewritten = format!(
+        "{}\n{}\n",
+        planner(0, "2026-12-25T10:00:00.000Z", "claude-opus-5-5-high", 777),
+        planner(1, "2026-12-25T10:02:00.000Z", "claude-opus-5-5-high", 888),
+    );
+    fs::write(&path, &rewritten)?;
+    let (out3, inc3, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(!inc3, "in-place rewrite must fail closed to full parse");
+    assert_outcomes_equal(&out3, &load_single_analyzed_file(&file_str, None, None));
+
+    // Truncate shorter -> must fail closed to full parse.
+    let truncated = format!(
+        "{}\n",
+        planner(0, "2026-12-25T10:00:00.000Z", "gemini-4-carbon-low", 50)
+    );
+    fs::write(&path, &truncated)?;
+    let (out4, inc4, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(!inc4, "truncation must fail closed to full parse");
+    assert_outcomes_equal(&out4, &load_single_analyzed_file(&file_str, None, None));
+    Ok(())
+}
+
+#[test]
+fn handles_appended_oversized_line_identically_to_full_parse()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+    fs::write(
+        &path,
+        format!(
+            "{}\n",
+            planner(0, "2026-12-25T10:00:00.000Z", "gemini-4-neon-xhigh", 100)
+        ),
+    )?;
+
+    let mut cache = IncrementalTranscriptCache::new();
+    let (out1, _, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert_outcomes_equal(&out1, &load_single_analyzed_file(&file_str, None, None));
+
+    // Append an oversized malformed line followed by a valid turn.
+    let oversized = "z".repeat(MAX_TRANSCRIPT_LINE_BYTES + 256);
+    let valid = planner(1, "2026-12-25T10:05:00.000Z", "gemini-4-neon-xhigh", 333);
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&path)?;
+        f.write_all(format!("{oversized}\n{valid}\n").as_bytes())?;
+    }
+    let (out2, inc2, _) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(inc2, "oversized appended line must still stay incremental");
+    assert_outcomes_equal(&out2, &load_single_analyzed_file(&file_str, None, None));
+    Ok(())
+}
+
+#[test]
+fn incremental_cache_enforces_entry_cap_and_idle_eviction() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let mut cache = IncrementalTranscriptCache::new();
+    for i in 0..20usize {
+        let path = dir.path().join(format!("sess-{i}.jsonl"));
+        let file_str = path.to_string_lossy().into_owned();
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                planner(0, "2026-12-25T10:00:00.000Z", "gemini-4-neon-xhigh", 100)
+            ),
+        )?;
+        let _ = analyze_via_incremental(&mut cache, &file_str, None, None);
+    }
+    assert!(
+        cache.len() <= 16,
+        "entry cap must stay bounded at <= 16 (got {})",
+        cache.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transcript.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+    let body = format!(
+        "{}\n{}\n",
+        planner(0, "2026-12-20T10:00:00.000Z", "gemini-4-neon-xhigh", 100),
+        planner(1, "2026-12-25T10:00:00.000Z", "gemini-4-neon-xhigh", 200),
+    );
+    fs::write(&path, &body)?;
+    let meta = fs::metadata(&path)?;
+    let key = TickFileKey {
+        path,
+        file_len: meta.len(),
+        mtime_ns: 42,
+        file_id: file_identity(&meta),
+    };
+
+    let out = load_or_update_transcript_file(&file_str, None, None, None, true, true);
+    let state = out.state;
+    let mut tick = TickParsedCache::default();
+    tick.insert(key.clone(), None, None, state, out.outcome);
+
+    // Second window (last 24h) filters the already-parsed state without re-reading disk.
+    let since_1d = parse_time_ms(Some("2026-12-24T10:00:00.000Z"));
+    let hit_1d = tick.lookup(&key, &file_str, since_1d, None);
+    assert!(hit_1d.is_some());
+    if let Some(res) = hit_1d {
+        assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_1d, None));
+    }
+
+    // Third window (30d) covers all steps -> reuses full_outcome directly.
+    let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
+    let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
+    assert!(hit_30d.is_some());
+    if let Some(res) = hit_30d {
+        assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_30d, None));
+    }
+    Ok(())
+}

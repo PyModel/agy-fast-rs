@@ -21,17 +21,17 @@ use super::types::{
     TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
 };
 
-const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
+pub(super) const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
 const CREATED_AT_KEY: &[u8] = b"\"created_at\":\"";
 
-enum ParsedJsonlLine {
+pub(super) enum ParsedJsonlLine {
     Empty,
     Step(Box<TranscriptStep>),
     Malformed,
 }
 
-fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
+pub(super) fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
         return ParsedJsonlLine::Empty;
@@ -182,20 +182,20 @@ struct WindowedTranscript {
 #[derive(Deserialize)]
 #[serde(default)]
 #[derive(Default)]
-struct SlimGenericStep {
+pub(super) struct SlimGenericStep {
     step_index: Option<serde_json::Value>,
     id: Option<serde_json::Value>,
     call_id: Option<serde_json::Value>,
     tool_call_id: Option<serde_json::Value>,
     #[serde(rename = "type")]
-    step_type: Option<String>,
+    pub(super) step_type: Option<String>,
     status: Option<String>,
     created_at: Option<String>,
     media: Option<Vec<TranscriptMedia>>,
 }
 
 impl SlimGenericStep {
-    fn into_transcript_step(self) -> TranscriptStep {
+    pub(super) fn into_transcript_step(self) -> TranscriptStep {
         TranscriptStep {
             step_index: self.step_index,
             id: self.id,
@@ -305,7 +305,7 @@ fn load_windowed_transcript(
 /// Transcripts are append-only, so one is skipped only when both independent clocks agree:
 /// the file was last written before the window, and so was every step in its tail. Anything
 /// unreadable or without a timestamp in the tail counts as a possible match.
-fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
+pub(super) fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
     let written_before = || -> io::Result<bool> {
         let mut file = File::open(file_path)?;
         let meta = file.metadata()?;

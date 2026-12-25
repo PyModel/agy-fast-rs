@@ -24,6 +24,7 @@ const MAX_GLOB_FILES: usize = 2_000;
 const DEFAULT_REQUESTED_FILES: usize = 80;
 const OUT_OF_BUDGET: &str =
     "(no files matched before scan budget reached — narrow 'path' or 'glob')";
+const REGEX_GLOB_HINT: &str = "(no files matched; hint: glob uses *, **, {a,b}, and ./pattern for top-level only — not regex syntax)";
 
 type GlobMatcher = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -43,8 +44,55 @@ fn is_bare_keyword(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
+    if pattern.starts_with('^') || pattern.ends_with('$') {
+        return true;
+    }
+    if [
+        ".*", ".+", "]+", ")+", "\\+", "\\?", "\\(", "\\)", "\\d", "\\w", "\\s", "\\b",
+    ]
+    .iter()
+    .any(|tok| pattern.contains(tok))
+    {
+        return true;
+    }
+    if pattern.contains('(')
+        && pattern.contains(')')
+        && (pattern.contains('|') || pattern.contains("\\."))
+    {
+        return true;
+    }
+    pattern.contains("\\.")
+        && (pattern.contains('/')
+            || pattern.contains('+')
+            || pattern.contains('|')
+            || pattern.contains('('))
+}
+
+fn empty_glob_message(pattern: &str, is_negated: bool) -> &'static str {
+    if !is_negated && looks_like_regex_glob_pattern(pattern) {
+        REGEX_GLOB_HINT
+    } else {
+        "(no files matched)"
+    }
+}
+
+fn glob_walk_max_depth(effective_pattern: &str, is_negated: bool, match_basename: bool) -> usize {
+    let default_depth = WalkOptions::default().max_depth;
+    if is_negated || match_basename {
+        return default_depth;
+    }
+    let trimmed = effective_pattern.trim().replace('\\', "/");
+    let normalized = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    // Any `**` or character class (e.g. `[.-0]` or `[/]`) can match across directory separators.
+    if normalized.contains("**") || normalized.contains('[') {
+        return default_depth;
+    }
+    normalized.matches('/').count().min(default_depth)
+}
+
 pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
-    if !pattern.contains('{') && pattern.contains('|') {
+    if !pattern.contains('{') && pattern.contains('|') && !looks_like_regex_glob_pattern(pattern) {
         let count = pattern
             .split('|')
             .filter(|p| !js_trim(p).is_empty())
@@ -57,8 +105,9 @@ pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
 }
 
 fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
-    // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
-    if !pattern.contains('{') && pattern.contains('|') {
+    // Case 1: Simple alternation (`a|b|c`) accidentally passed to a glob query (skip full regex
+    // patterns such as `^[^/]+\.(ts|tsx)$` so they get the direct glob-syntax hint instead).
+    if !pattern.contains('{') && pattern.contains('|') && !looks_like_regex_glob_pattern(pattern) {
         let terms: Vec<String> = pattern
             .split('|')
             .map(js_trim)
@@ -71,7 +120,7 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
                 if has_glob_meta(term)
                     && let Ok(re) = glob_to_regex(term)
                 {
-                    let match_base = !term.contains('/');
+                    let match_base = !term.contains(['/', '\\']);
                     matchers.push(Arc::new(move |rel_posix: &str, base: &str| {
                         re.is_match(rel_posix) || (match_base && re.is_match(base))
                     }));
@@ -82,7 +131,9 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
                     rel_posix.to_lowercase().contains(&needle)
                 }));
             }
-            let all_bare = terms.iter().all(|t| !has_glob_meta(t) && !t.contains('/'));
+            let all_bare = terms
+                .iter()
+                .all(|t| !has_glob_meta(t) && !t.contains(['/', '\\']));
             let joined = terms.join(",");
             let label = if all_bare {
                 format!("**/*{{{joined}}}*")
@@ -275,7 +326,8 @@ pub(super) async fn run_glob_query(
     let matcher = glob_to_regex(effective_pattern)?;
     let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
     let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
-    let match_basename = !effective_pattern.contains('/');
+    let match_basename = !effective_pattern.contains(['/', '\\']);
+    let max_depth = glob_walk_max_depth(effective_pattern, is_negated, match_basename);
     let include_hidden = should_include_hidden(search_root, base_cwd, &[Some(pattern)]);
 
     if is_file_target {
@@ -298,7 +350,10 @@ pub(super) async fn run_glob_query(
                 PathListing::empty(header, &fallback.empty_message)
             });
         }
-        return Ok(PathListing::empty(header, "(no files matched)"));
+        return Ok(PathListing::empty(
+            header,
+            empty_glob_message(effective_pattern, is_negated),
+        ));
     }
 
     let walk_remaining_ms = budget.effective_walk_timeout_ms();
@@ -344,6 +399,7 @@ pub(super) async fn run_glob_query(
             &root_owned,
             &WalkOptions {
                 max_files: MAX_GLOB_FILES,
+                max_depth,
                 include_hidden,
                 timeout_ms: Some(walk_remaining_ms),
                 max_dirs: Some(max_dirs),
@@ -442,7 +498,10 @@ pub(super) async fn run_glob_query(
         return Ok(PathListing::empty(header, &fallback.empty_message));
     }
 
-    Ok(PathListing::empty(header, "(no files matched)"))
+    Ok(PathListing::empty(
+        header,
+        empty_glob_message(effective_pattern, is_negated),
+    ))
 }
 
 pub(crate) async fn run_fuzzy_query(
@@ -467,7 +526,7 @@ pub(crate) async fn run_fuzzy_query(
         Some(g) => Some(glob_to_regex(g)?),
         None => None,
     };
-    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains(['/', '\\']));
     let raw_glob_owned = raw_glob.map(str::to_string);
     let matches_candidate = Arc::new(move |rel_posix: &str| -> bool {
         if !matches_type.matches_rel(rel_posix) {

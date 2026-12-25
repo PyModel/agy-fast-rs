@@ -21,6 +21,18 @@ pub(super) struct AgyFastCliInvocation {
     pub(super) tool: &'static str,
     pub(super) args: Vec<String>,
     pub(super) invoked_as_pack: bool,
+    pub(super) env_chdirs: Vec<String>,
+    pub(super) cwd_arg: Option<String>,
+}
+
+/// Verified literal `agy-fast --cli` invocation parsed for `routing-hook` attribution,
+/// including any directory changes (`cd <dir> &&`, `env -C/--chdir <dir>`, `--cwd` / JSON `"cwd"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuaranteedCliInvocation {
+    pub(crate) tool: &'static str,
+    pub(crate) cd_dir: Option<String>,
+    pub(crate) env_chdirs: Vec<String>,
+    pub(crate) cwd_arg: Option<String>,
 }
 
 fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
@@ -218,6 +230,7 @@ fn parse_agy_fast_cli_tokens(
     }
     let mut idx = 0usize;
     let mut saw_env_wrapper = false;
+    let mut env_chdirs = Vec::new();
     while let Some(t) = tokens.get(idx) {
         if !t.starts_quoted
             && (source == CliSource::Transcript || saw_env_wrapper)
@@ -254,6 +267,11 @@ fn parse_agy_fast_cli_tokens(
                         })
                     {
                         return None;
+                    }
+                    if matches!(f.value.as_str(), "-C" | "--chdir")
+                        && let Some(dir_tok) = tokens.get(idx + 1)
+                    {
+                        env_chdirs.push(dir_tok.value.clone());
                     }
                     idx += 2;
                 } else if wrapper_exits(&f.value)
@@ -353,6 +371,7 @@ fn parse_agy_fast_cli_tokens(
     let invoked_as_pack = crate::runtime::cli_runner::is_pack_alias(subcmd);
     let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
     let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
+    let mut cwd_arg = None;
     if source == CliSource::Hook {
         if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
             prefix.iter().enumerate().any(|(pos, tok)| {
@@ -375,15 +394,15 @@ fn parse_agy_fast_cli_tokens(
                 split_piece_starts_with_dash: tok.split_piece_starts_with_dash,
             })
             .collect();
-        if hook_args_could_skip_execution(tool, &arg_meta)
-            || crate::runtime::cli_runner::cli_args_abort_before_tool_exec(
-                tool,
-                invoked_as_pack,
-                &args,
-            )
-        {
+        if hook_args_could_skip_execution(tool, &arg_meta) {
             return None;
         }
+        let crate::runtime::cli_runner::HookCliExecCheck::Runs { cwd_override } =
+            crate::runtime::cli_runner::check_guaranteed_cli_exec(tool, invoked_as_pack, &args)
+        else {
+            return None;
+        };
+        cwd_arg = cwd_override;
     } else if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
         return None;
     }
@@ -391,6 +410,8 @@ fn parse_agy_fast_cli_tokens(
         tool: tool.as_str(),
         args,
         invoked_as_pack,
+        env_chdirs,
+        cwd_arg,
     })
 }
 
@@ -409,20 +430,31 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
     None
 }
 
-/// Extract an `agy-fast --cli` tool name ONLY when the command is a printable-ASCII direct
-/// literal invocation — optionally preceded by a single literal `cd <dir> &&` — with no shell
-/// expansions, redirections, control characters, Unicode quote/separator ambiguity, arbitrary
-/// chained commands, or help/skip flags, guaranteeing that exit code 0 proves the CLI executed
-/// across POSIX `sh`, `bash`, `zsh`, PowerShell, and Windows `cmd.exe`.
+/// Extract an `agy-fast --cli` tool invocation (and any `cd` / `env -C` / `--cwd` overrides)
+/// ONLY when the command is a printable-ASCII direct literal invocation — optionally preceded by
+/// a single literal `cd <dir> &&` — with no shell expansions, redirections, control characters,
+/// Unicode quote/separator ambiguity, arbitrary chained commands, or help/skip flags, guaranteeing
+/// that exit code 0 proves the CLI executed across POSIX `sh`, `bash`, `zsh`, PowerShell, and
+/// Windows `cmd.exe`.
 #[must_use]
-pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
+    cmd: &str,
+) -> Option<GuaranteedCliInvocation> {
     let segments = tokenize_guaranteed_hook_segments(cmd)?;
-    let cli_segment = match segments.as_slice() {
-        [only] => only,
-        [first, second] if is_safe_hook_cd_segment(first) => second,
+    let (cd_dir, cli_segment) = match segments.as_slice() {
+        [only] => (None, only),
+        [first, second] if is_safe_hook_cd_segment(first) => {
+            (first.get(1).map(|tok| tok.value.clone()), second)
+        }
         _ => return None,
     };
-    parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook).map(|inv| inv.tool)
+    let inv = parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook)?;
+    Some(GuaranteedCliInvocation {
+        tool: inv.tool,
+        cd_dir,
+        env_chdirs: inv.env_chdirs,
+        cwd_arg: inv.cwd_arg,
+    })
 }
 
 fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {

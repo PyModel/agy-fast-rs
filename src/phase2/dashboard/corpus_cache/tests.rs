@@ -454,3 +454,123 @@ fn cached_discovery_rejects_out_of_root_symlink_redirect_even_with_same_len_and_
     );
     Ok(())
 }
+
+#[test]
+fn shared_incremental_and_tick_cache_reuses_single_parse_across_windows() -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    use crate::phase2::benchmark::{IncrementalTranscriptCache, TickParsedCache, parse_time_ms};
+
+    let tmp = tempfile::tempdir()?;
+    let brain = tmp.path().join("brain");
+    let s1 = brain.join("sess-active");
+    fs::create_dir_all(&s1)?;
+    let tx = s1.join("transcript.jsonl");
+
+    let mut body = String::new();
+    let pad = "p".repeat(400);
+    for i in 0..45usize {
+        let day = if i < 10 { 20 } else { 25 };
+        let _ = writeln!(
+            body,
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-{day:02}T10:{:02}:00.000Z\",\"input_tokens\":{},\"cache_read_tokens\":1000,\
+             \"output_tokens\":20,\"response\":\"{pad}\"}}",
+            i % 60,
+            100 + i
+        );
+    }
+    fs::write(&tx, &body)?;
+
+    let roots = vec![brain];
+    let windows = [
+        DashboardTimeWindow::default(),
+        DashboardTimeWindow {
+            since_ms: parse_time_ms(Some("2026-12-01T00:00:00.000Z")),
+            until_ms: None,
+            ..DashboardTimeWindow::default()
+        },
+        DashboardTimeWindow {
+            since_ms: parse_time_ms(Some("2026-12-24T00:00:00.000Z")),
+            until_ms: None,
+            ..DashboardTimeWindow::default()
+        },
+    ];
+
+    let mut discovery = super::CorpusDiscoveryCache::default();
+    let mut caches = [
+        TranscriptCorpusCache::new(),
+        TranscriptCorpusCache::new(),
+        TranscriptCorpusCache::new(),
+    ];
+    let mut incremental = IncrementalTranscriptCache::new();
+
+    // Tick 1: active transcript (mtime near now) is parsed once and shared across all 3 windows.
+    let mtime_ns = fs::metadata(&tx)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let now_tick1 = mtime_ns + 5_000_000_000; // 5s after mtime -> settled & within active window
+    let disc1 = discovery.discover(&roots, now_tick1);
+    let mut tick1 = TickParsedCache::default();
+    for (cache, &win) in caches.iter_mut().zip(&windows) {
+        let (res, stale) = cache.refresh_from_discovered_shared(
+            &disc1,
+            win,
+            None,
+            true,
+            &|| now_tick1,
+            Some(&mut incremental),
+            Some(&mut tick1),
+        );
+        assert!(!stale);
+        let cold = TranscriptCorpusCache::new().refresh_corpus(&roots, win, None);
+        assert_eq!(res.sessions, cold.sessions);
+    }
+    assert_eq!(incremental.stats().full_parses, 1);
+    assert_eq!(incremental.stats().incremental_hits, 0);
+    assert_eq!(incremental.stats().tick_shared_hits, 2);
+
+    // Append one new turn (~180 B) and run Tick 2 across all 3 windows.
+    let appended = concat!(
+        "{\"step_index\":45,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T12:00:00.000Z\",\"input_tokens\":5555,",
+        "\"cache_read_tokens\":2000,\"output_tokens\":33}\n"
+    );
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&tx)?;
+        f.write_all(appended.as_bytes())?;
+    }
+    let mtime_ns2 = fs::metadata(&tx)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(mtime_ns + 1_000_000_000, |d| d.as_nanos());
+    let now_tick2 = mtime_ns2 + 5_000_000_000;
+    let bytes_before = incremental.stats().bytes_read_incremental;
+    let mut tick2 = TickParsedCache::default();
+    for (cache, &win) in caches.iter_mut().zip(&windows) {
+        let (res, stale) = cache.refresh_from_discovered_shared(
+            &disc1,
+            win,
+            None,
+            true,
+            &|| now_tick2,
+            Some(&mut incremental),
+            Some(&mut tick2),
+        );
+        assert!(!stale);
+        assert!(res.changed);
+        let cold = TranscriptCorpusCache::new().refresh_corpus(&roots, win, None);
+        assert_eq!(res.sessions, cold.sessions);
+    }
+    assert_eq!(incremental.stats().full_parses, 1);
+    assert_eq!(incremental.stats().incremental_hits, 1);
+    assert_eq!(incremental.stats().tick_shared_hits, 4);
+    assert_eq!(
+        incremental.stats().bytes_read_incremental - bytes_before,
+        u64::try_from(appended.len()).unwrap_or(0),
+        "tick 2 must read only the newly appended tail bytes once across all 3 windows"
+    );
+    Ok(())
+}

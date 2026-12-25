@@ -1,7 +1,23 @@
-use super::{
-    BTreeMap, BTreeSet, OUTLINE_BATCH_TIP, OutlineMode, SKELETON_BATCH_TIP, SymbolEntry,
-    format_symbol_line, utf16_len,
-};
+use super::{BTreeMap, BTreeSet, OutlineMode, SymbolEntry, format_symbol_line, utf16_len};
+
+fn outline_batch_tip(total_files: usize, outline_mode: OutlineMode) -> String {
+    let alt = match outline_mode {
+        OutlineMode::Outline => "use mode=\"skeleton\"",
+        OutlineMode::Skeleton => "use read_file/batch_search",
+    };
+    if total_files > 8 {
+        format!("batch <=5-8 files or {alt}")
+    } else if total_files > 1 {
+        let smaller = (total_files / 2).max(1);
+        let unit = if smaller == 1 { "file" } else { "files" };
+        format!("batch <={smaller} {unit} or {alt}")
+    } else {
+        match outline_mode {
+            OutlineMode::Outline => "use mode=\"skeleton\" or read_slices/batch_search".to_owned(),
+            OutlineMode::Skeleton => "use read_slices, read_file, or batch_search".to_owned(),
+        }
+    }
+}
 
 pub(super) fn format_outline_truncation_footer(
     omitted_files: usize,
@@ -14,10 +30,7 @@ pub(super) fn format_outline_truncation_footer(
             "\n[truncated: {omitted_files}/{total_files} files omitted symbols; budget reached]"
         );
     }
-    let tip = match outline_mode {
-        OutlineMode::Skeleton => SKELETON_BATCH_TIP,
-        OutlineMode::Outline => OUTLINE_BATCH_TIP,
-    };
+    let tip = outline_batch_tip(total_files, outline_mode);
     format!(
         "\n[truncated: {omitted_files}/{total_files} files omitted symbols; budget reached — {tip}]"
     )
@@ -411,4 +424,65 @@ pub(super) fn fit_symbols(
         text.replace_range(range, &short);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_truncation_footer_adapts_batch_tip_to_total_files() {
+        // Large batches (>8) keep the <=5-8 guidance.
+        let large_out = format_outline_truncation_footer(6, 12, OutlineMode::Outline, false);
+        assert!(large_out.contains("batch <=5-8 files or use mode=\"skeleton\""));
+        let large_skel = format_outline_truncation_footer(6, 9, OutlineMode::Skeleton, false);
+        assert!(large_skel.contains("batch <=5-8 files or use read_file/batch_search"));
+
+        // Batches of 2..=8 files recommend half the current batch, never <=5-8.
+        let eight_skel = format_outline_truncation_footer(5, 8, OutlineMode::Skeleton, false);
+        assert!(
+            eight_skel.contains("batch <=4 files or use read_file/batch_search"),
+            "{eight_skel}"
+        );
+        assert!(!eight_skel.contains("<=5-8"), "{eight_skel}");
+
+        let four_out = format_outline_truncation_footer(2, 4, OutlineMode::Outline, false);
+        assert!(
+            four_out.contains("batch <=2 files or use mode=\"skeleton\""),
+            "{four_out}"
+        );
+
+        let two_skel = format_outline_truncation_footer(1, 2, OutlineMode::Skeleton, false);
+        assert!(
+            two_skel.contains("batch <=1 file or use read_file/batch_search"),
+            "{two_skel}"
+        );
+        assert!(!two_skel.contains("1 files"), "{two_skel}");
+
+        // Single-file footers drop batch advice completely.
+        let one_out = format_outline_truncation_footer(1, 1, OutlineMode::Outline, false);
+        assert!(!one_out.contains("batch <="), "{one_out}");
+        assert!(one_out.contains("mode=\"skeleton\""), "{one_out}");
+        let one_skel = format_outline_truncation_footer(1, 1, OutlineMode::Skeleton, false);
+        assert!(!one_skel.contains("batch <="), "{one_skel}");
+        assert!(one_skel.contains("read_slices"), "{one_skel}");
+
+        // Compact mode omits the tip.
+        let compact = format_outline_truncation_footer(3, 8, OutlineMode::Skeleton, true);
+        assert_eq!(
+            compact,
+            "\n[truncated: 3/8 files omitted symbols; budget reached]"
+        );
+
+        // Reservation invariant: max_possible (N/N) is never shorter than actual (k/N).
+        for total in 1..=15 {
+            for mode in [OutlineMode::Outline, OutlineMode::Skeleton] {
+                let reserved = format_outline_truncation_footer(total, total, mode, false);
+                for omitted in 1..=total {
+                    let actual = format_outline_truncation_footer(omitted, total, mode, false);
+                    assert!(reserved.len() >= actual.len());
+                }
+            }
+        }
+    }
 }

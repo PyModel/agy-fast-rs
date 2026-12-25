@@ -224,32 +224,59 @@ pub(crate) fn hook_args_could_skip_execution(
     expecting_value || (has_ambiguous_split && has_any_help_token)
 }
 
-/// Returns `true` when the real `--cli` front-door would exit with help or abort during pure
-/// in-memory pre-execution validation (flag/type parse error, invalid inline JSON/Base64,
-/// conflicting input sources, empty `--cwd`, `--stdin` without shell pipe/redirect, or missing
-/// required shorthand arguments) before executing `tool`.
-pub(crate) fn cli_args_abort_before_tool_exec(
+/// Pre-execution result for guaranteed `routing-hook` `--cli` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookCliExecCheck {
+    Aborts,
+    Runs { cwd_override: Option<String> },
+}
+
+/// Validates guaranteed-hook CLI arguments (returning [`HookCliExecCheck::Aborts`] if the real
+/// `--cli` front-door would exit with help or abort during pure in-memory pre-execution
+/// validation) and returns any explicit `cwd` override (`--cwd`, else inline `--json`/`--json-b64`
+/// `"cwd"`), matching `exec.rs`'s precedence.
+pub(crate) fn check_guaranteed_cli_exec(
     tool: CliCanonicalTool,
     invoked_as_pack: bool,
     args: &[String],
-) -> bool {
+) -> HookCliExecCheck {
     let Ok(opts) = parse::parse_tool_flags(tool, args) else {
-        return true;
+        return HookCliExecCheck::Aborts;
     };
     if opts.show_help || opts.cwd.as_deref().is_some_and(|c| js_trim(c).is_empty()) {
-        return true;
+        return HookCliExecCheck::Aborts;
     }
     let Ok(json_input) = payload::validate_inline_json_input(tool, &opts) else {
-        return true;
+        return HookCliExecCheck::Aborts;
     };
+    let cli_cwd = opts
+        .cwd
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let json_cwd = json_input
+        .as_ref()
+        .and_then(|m| m.get("cwd"))
+        .and_then(Value::as_str)
+        .map(js_trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if opts.input_file.is_some() {
-        return false;
+        return HookCliExecCheck::Runs {
+            cwd_override: cli_cwd,
+        };
     }
     if opts.explicit_stdin {
         // Hook mode rejects pipes and input redirections, so `--stdin` cannot receive a payload.
-        return true;
+        return HookCliExecCheck::Aborts;
     }
-    payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err()
+    if payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err() {
+        return HookCliExecCheck::Aborts;
+    }
+    HookCliExecCheck::Runs {
+        cwd_override: cli_cwd.or(json_cwd),
+    }
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {

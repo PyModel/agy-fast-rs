@@ -538,7 +538,7 @@ pub fn format_rule_limit_notice_with_limit(
         String::new()
     };
     Some(format!(
-        "[agy-fast rule-limit] {rel_path} is {size_kb:.1}KB (>{limit_bytes}B cap on Antigravity Desktop v2.34-v2.36 / CLI v1.5.x; tail ~{trunc_kb:.1}KB silently truncated{extra} — read tail via read_file if needed & advise splitting)."
+        "[agy-fast rule-limit] {rel_path} is {size_kb:.1}KB (>{limit_bytes}B cap on Antigravity Desktop / CLI; tail ~{trunc_kb:.1}KB silently truncated{extra} — read tail via read_file if needed & advise splitting)."
     ))
 }
 

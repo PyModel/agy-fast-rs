@@ -12,6 +12,7 @@ mod cli_hook;
 mod cli_ops;
 mod cli_parse;
 mod discover;
+mod incremental;
 mod ledger;
 mod markdown;
 mod session_identity;
@@ -21,9 +22,14 @@ mod types;
 
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
-pub(crate) use cli_parse::extract_guaranteed_agy_fast_cli_tool;
+pub(crate) use cli_parse::extract_guaranteed_agy_fast_cli_invocation;
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
+pub(crate) use incremental::{
+    IncrementalFileState, TickFileKey, TickParsedCache, file_identity,
+    load_or_update_transcript_file,
+};
+pub use incremental::{IncrementalParseStats, IncrementalTranscriptCache};
 pub use ledger::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, ModelTransitionRecord, SessionBenchAccum,
     SubagentSpawnRecord, TurnTokenRecord, build_usage_split_from_analyzed,

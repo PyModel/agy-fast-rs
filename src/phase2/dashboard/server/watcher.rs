@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::phase2::benchmark::{IncrementalTranscriptCache, TickParsedCache};
 use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns};
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
@@ -67,6 +68,7 @@ pub(super) fn run_watcher_loop(
 ) {
     let mut sources = state.active_telemetry_sources();
     let mut discovery_cache = CorpusDiscoveryCache::default();
+    let mut incremental_cache = IncrementalTranscriptCache::new();
     let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
     let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
     let mut last_rediscover = Instant::now();
@@ -109,13 +111,16 @@ pub(super) fn run_watcher_loop(
                 let mut init_progress: Option<ScanProgress> = None;
                 let mut pass1_changed: Vec<WindowKey> = Vec::new();
                 let mut any_stale = false;
+                let mut tick_cache = TickParsedCache::default();
                 for (key, entry) in caches.iter_mut() {
-                    let (result, needs_rescan) = entry.cache.refresh_from_discovered(
+                    let (result, needs_rescan) = entry.cache.refresh_from_discovered_shared(
                         &discovered,
                         entry.window,
                         None,
                         false,
                         &system_now_ns,
+                        Some(&mut incremental_cache),
+                        Some(&mut tick_cache),
                     );
                     any_stale |= needs_rescan;
                     if result.changed {
@@ -131,17 +136,20 @@ pub(super) fn run_watcher_loop(
                 }
                 if any_stale {
                     discovery_cache.invalidate();
+                    tick_cache.clear();
                     discovered = discovery_cache.discover(&state.transcript_roots, system_now_ns());
                     updates.clear();
                     init_progress = None;
                     for (key, entry) in caches.iter_mut() {
                         let had_pass1 = pass1_changed.contains(key);
-                        let (result, _) = entry.cache.refresh_from_discovered(
+                        let (result, _) = entry.cache.refresh_from_discovered_shared(
                             &discovered,
                             entry.window,
                             None,
                             had_pass1,
                             &system_now_ns,
+                            Some(&mut incremental_cache),
+                            Some(&mut tick_cache),
                         );
                         if result.changed || had_pass1 {
                             if *key == init_key {
@@ -154,6 +162,8 @@ pub(super) fn run_watcher_loop(
                         }
                     }
                 }
+                drop(tick_cache);
+                incremental_cache.evict_idle();
                 if !updates.is_empty() {
                     if let Ok(mut list) = state.windows.write() {
                         for (key, snap) in updates {

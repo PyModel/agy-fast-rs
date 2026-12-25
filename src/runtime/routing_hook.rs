@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::phase2::benchmark::core::{
-    count_readonly_searches, extract_guaranteed_agy_fast_cli_tool, is_agy_fast_cli_command,
+    count_readonly_searches, extract_guaranteed_agy_fast_cli_invocation, is_agy_fast_cli_command,
 };
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
@@ -25,13 +25,15 @@ use crate::runtime::session_start::StdinPayloadRead;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, open_append_nofollow, read_regular_file_nofollow_bounded,
-    resolve_agy_fast_cache_dir, verify_real_dir_owned,
+    create_strict_dir_0700, normalize_lexical, open_append_nofollow,
+    read_regular_file_nofollow_bounded, resolve_agy_fast_cache_dir, resolve_path,
+    verify_real_dir_owned,
 };
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
-use crate::utils::session_workspace::is_subagent_session;
+use crate::utils::session_workspace::{is_subagent_session, resolve_home_from_env};
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
+use crate::utils::utf16::js_trim;
 
 pub(super) use prune::finish_sweep;
 
@@ -343,14 +345,88 @@ fn canonical_agy_fast_tool(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn observed_agy_fast_tool(tool_call: &Value) -> Option<&'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedAgyFastCall {
+    tool: &'static str,
+    workspace: PathBuf,
+}
+
+fn extract_mcp_arguments_map(
+    outer: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut inner = outer
+        .get("Arguments")
+        .or_else(|| outer.get("arguments"))?
+        .clone();
+    for _ in 0..2 {
+        let Value::String(s) = &inner else {
+            break;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(s) else {
+            break;
+        };
+        inner = parsed;
+    }
+    match inner {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Resolves an MCP tool's explicit `cwd` argument using the same tilde + relative resolution
+/// rules as `mcp_server_core::CwdResolver::resolve`, so `hook-attributions.jsonl` hashes the
+/// exact workspace directory recorded in `events.jsonl`.
+fn resolve_mcp_cwd(raw: &str, base_workspace: &Path) -> Option<PathBuf> {
+    let trimmed = js_trim(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(
+            resolve_home_from_env(None)
+                .unwrap_or_else(|| resolve_path(trimmed, Some(base_workspace))),
+        );
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = resolve_home_from_env(None)
+    {
+        return Some(normalize_lexical(&home.join(rest)));
+    }
+    Some(resolve_path(trimmed, Some(base_workspace)))
+}
+
+fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<ObservedAgyFastCall> {
     let args = tool_call.get("args");
     match tool_call.get("name").and_then(Value::as_str) {
         Some("run_command") => {
             let cmd = args
                 .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
                 .and_then(Value::as_str)?;
-            extract_guaranteed_agy_fast_cli_tool(cmd)
+            let inv = extract_guaranteed_agy_fast_cli_invocation(cmd)?;
+            let mut effective = args
+                .and_then(|a| a.get("Cwd").or_else(|| a.get("cwd")))
+                .and_then(Value::as_str)
+                .map(js_trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || base_workspace.to_path_buf(),
+                    |dir| resolve_path(dir, Some(base_workspace)),
+                );
+            if let Some(ref dir) = inv.cd_dir {
+                effective = resolve_path(dir, Some(&effective));
+            }
+            for dir in &inv.env_chdirs {
+                effective = resolve_path(dir, Some(&effective));
+            }
+            if let Some(ref dir) = inv.cwd_arg {
+                effective = resolve_path(dir, Some(&effective));
+            }
+            Some(ObservedAgyFastCall {
+                tool: inv.tool,
+                workspace: effective,
+            })
         }
         Some("mcp_tool" | "call_mcp_tool") => {
             let obj = args.and_then(Value::as_object)?;
@@ -358,25 +434,48 @@ fn observed_agy_fast_tool(tool_call: &Value) -> Option<&'static str> {
                 return None;
             }
             let mut saw_explicit_key = false;
+            let mut matched_tool = None;
             for key in ["ToolName", "toolName", "tool_name"] {
                 if let Some(name) = obj.get(key).and_then(Value::as_str) {
                     saw_explicit_key = true;
                     if let Some(tool) = canonical_agy_fast_tool(name) {
-                        return Some(tool);
+                        matched_tool = Some(tool);
+                        break;
                     }
                 }
             }
-            if !saw_explicit_key && let Some(name) = obj.get("name").and_then(Value::as_str) {
-                return canonical_agy_fast_tool(name);
+            if matched_tool.is_none()
+                && !saw_explicit_key
+                && let Some(name) = obj.get("name").and_then(Value::as_str)
+            {
+                matched_tool = canonical_agy_fast_tool(name);
             }
-            None
+            let tool = matched_tool?;
+            let workspace = extract_mcp_arguments_map(obj)
+                .and_then(|inner| {
+                    inner
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| resolve_mcp_cwd(raw, base_workspace))
+                })
+                .unwrap_or_else(|| base_workspace.to_path_buf());
+            Some(ObservedAgyFastCall { tool, workspace })
         }
-        Some(name) if name.starts_with("mcp_agy-fast_") => canonical_agy_fast_tool(name),
+        Some(name) if name.starts_with("mcp_agy-fast_") => {
+            let tool = canonical_agy_fast_tool(name)?;
+            let workspace = args
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("cwd"))
+                .and_then(Value::as_str)
+                .and_then(|raw| resolve_mcp_cwd(raw, base_workspace))
+                .unwrap_or_else(|| base_workspace.to_path_buf());
+            Some(ObservedAgyFastCall { tool, workspace })
+        }
         _ => None,
     }
 }
 
-fn emit_hook_tool_attribution(payload: &Value, observed_tool: &str) {
+fn emit_hook_tool_attribution(payload: &Value, observed: &ObservedAgyFastCall) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
     }
@@ -388,8 +487,8 @@ fn emit_hook_tool_attribution(payload: &Value, observed_tool: &str) {
         return;
     };
     let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
-        &workspace_of(payload),
-        observed_tool,
+        &observed.workspace,
+        observed.tool,
         &attr,
     );
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
@@ -573,10 +672,11 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
                 return EMPTY.into();
             }
             if !attribution_failed(payload)
-                && let Some(observed_tool) =
-                    payload.get("toolCall").and_then(observed_agy_fast_tool)
+                && let Some(observed) = payload
+                    .get("toolCall")
+                    .and_then(|call| observed_agy_fast_call(call, &workspace_of(payload)))
             {
-                emit_hook_tool_attribution(payload, observed_tool);
+                emit_hook_tool_attribution(payload, &observed);
             }
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
                 Observed::Search => Some(SEARCH),
