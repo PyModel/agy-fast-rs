@@ -489,6 +489,7 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         parsed.max_bytes,
     );
     if initial.truncated {
+        crate::utils::telemetry::record_wire_clamped();
         let spill_content = build_run_checks_spill_content(&prep.summary_header, &batch.outcomes);
         let spill_result = reserve_and_commit_spill_async(
             SpillToolName::RunChecks,

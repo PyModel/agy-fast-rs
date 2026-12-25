@@ -45,6 +45,9 @@ pub(crate) fn run_context_pack(
         match candidates::collect_candidates(base_cwd, trimmed_query, request.path.as_deref()) {
             Ok(col) => col,
             Err(msg) => {
+                if msg.len() > budget {
+                    crate::utils::telemetry::record_wire_clamped();
+                }
                 return ReadSlicesResult {
                     text: truncate_with_byte_notice(&msg, budget),
                     is_error: true,

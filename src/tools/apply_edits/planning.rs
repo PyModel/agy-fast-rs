@@ -298,13 +298,11 @@ pub(super) fn plan_edits(
             let new_lines = count_lines(create_body);
             let diff_text = if include_diff && !is_no_op {
                 let norm_body = create_body.replace("\r\n", "\n");
-                let d = build_compact_diff_for_create(
+                build_compact_diff_for_create(
                     &item.rel_path,
                     original_buffer.as_deref(),
                     &norm_body,
-                    exists,
-                );
-                (!d.is_empty()).then_some(d)
+                )
             } else {
                 None
             };
@@ -425,7 +423,7 @@ pub(super) fn plan_edits(
                 &normalized_original,
                 &planned.spans,
             );
-            (!d.is_empty()).then_some(d)
+            (!d.is_empty()).then_some(super::diff::Preview::Full(d))
         } else {
             None
         };

@@ -2,6 +2,7 @@
 //! environment normalization, active-child tracking, and Windows shell routing.
 
 pub mod busy_retry;
+mod children;
 pub mod decode;
 pub mod spawn;
 pub mod windows;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+pub(crate) use children::shutdown_children;
 pub use decode::parse_windows_code_page;
 pub use spawn::{
     build_non_interactive_check_env, build_spawn_env, exec_binary_async, find_binary_in_path_sync,

@@ -1,3 +1,26 @@
+# Live Telemetry & Reliability Fixes (`B-live-deep-20261224-1855`)
+
+Branch: `fix/live-telemetry-and-reliability` (base: `origin/main` `d3f3c75`).
+
+## Acceptance Criteria
+
+- [x] `S1` Default (`rules/AGENTS.md`) and compact (`render_compact_plugin_rules`) routing rules document JSON array string syntax for `apply_edits.edits` (and `read_slices.slices` / flat `lineRanges`) so compaction never re-introduces native-array corruption under `call_mcp_tool`.
+- [x] `S2` `routing_hook::prune_stale` replaces the `MAX_PRUNE_SCAN = 256` cap with a once-per-day `.prune-stamp` gate (enabled once `>= 64` entries survive or the budget is hit) and wall-clock-bounded (`50 ms`) full directory scan so stale files sorting past entry 256 are evicted cleanly while small directories keep immediate pruning.
+- [x] `S3` `batch_search/content/pipeline.rs` stops adding intra-query scan thread overlap into `CallStats::concurrency_saved_us`, keeping `concurrency_saved_us` strictly inter-query (`batch_size == 1` reports `0`).
+- [x] `S4` `session_start` and `routing_hook` raise `MAX_STDIN_BYTES` to `4 MiB` and return typed `StdinPayloadRead` errors (`no_payload`, `stdin_timeout`, `stdin_truncated`, `invalid_json`) with redacted byte-count summaries instead of silently dropping large Turn-0 hook payloads.
+- [x] `S5` Dashboard SSE (`/api/events`) pushes compact `event: versions` ticks (`{telemetryVersion, transcriptVersion, transcriptReady}`), `app.js` refetches `/api/snapshot` debounced when visible, and `cached_unfiltered_json` caches serialized snapshots per window up to `MAX_CACHED_WINDOWS`.
+- [x] `S6` MCP server tracks shutdown-signal exit (`SIGTERM` / `Ctrl-C`) and uses a `5 ms` runtime shutdown timeout after cleanup so it exits immediately instead of hanging `2 s` on `tokio::io::stdin()` and triggering host `SIGKILL`.
+- [x] `S7` `bundle::sync_staged_dir_in_place_atomically` skips replacing regular files whose bytes and permissions already match the staged copy, avoiding redundant watcher churn on unchanged `mcp_config.json` / `hooks.json`.
+- [x] `S8` `telemetry::build_event` and `cli_runner::exec` rely strictly on explicit `stats.wire_clamped` recorded at every real truncation/spill boundary instead of grepping arbitrary output text tails.
+- [x] `S6b` After a stop signal the server refuses new edit commits and new child processes, then waits only for writes and rollbacks that already started. A guarded edit (`rollbackOnVerifyFail`) whose verify did not pass is rolled back, and shutdown does not wait for the verify command.
+- [x] `S8b` `wire_clamped` is also recorded for a cut `diff`, omitted applied-file lines, errors formatted inside blocking edit workers, and the final 16 KiB MCP reply limit.
+- [x] `F6` A non-string `create` is rejected with what `create` must hold and an example that uses it; the default and compact rules show `create` inside an edit object.
+- [x] `S2b` The sweep budget covers the directory listing, there is no sort, and an interrupted sweep keeps its position for the next one.
+- [x] `S5b` The dashboard runs one snapshot fetch at a time with one follow-up, starts it 150 ms after the first event, and refreshes after each reconnect. The all-time calendar uses the same code and follows the data at most once a minute.
+- [x] `V3` Fail-before-fix regression tests pass for `S1`–`S8` (8/8 verified failing on `origin/main` and passing on candidate), all maintained source files stay `<= 1,000` lines, and full `./scripts/check.sh` + release build pass.
+
+---
+
 # Telemetry Audit Robustness & Performance Fixes
 
 Branch: `fix/telemetry-audit-robustness` (base: `origin/main` `cbeba57`).

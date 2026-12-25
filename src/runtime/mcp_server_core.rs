@@ -530,6 +530,14 @@ impl CwdResolver {
     }
 }
 
+fn record_final_cut(stats: &crate::utils::telemetry::CallStats, result: &McpToolResult) {
+    if crate::protocol::mcp::reply_will_be_cut(result) {
+        stats
+            .wire_clamped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn make_tool_handler<F, Fut>(
     resolver: Arc<CwdResolver>,
     tool_name: AgyFastToolName,
@@ -561,6 +569,7 @@ where
                             invoke(resolved_args, effective_cwd.clone()),
                         )
                         .await;
+                        record_final_cut(&stats, &res);
                         let total_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
@@ -583,12 +592,17 @@ where
                     }
                 }
                 Err(error) => {
+                    let result = McpToolResult {
+                        text: error,
+                        is_error: true,
+                    };
                     if let (Some(paths), Some(started)) = (telemetry_paths, started) {
                         let total_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                        let emitted = u64::try_from(error.len()).unwrap_or(u64::MAX);
+                        let emitted = u64::try_from(result.text.len()).unwrap_or(u64::MAX);
                         let fallback_cwd = (resolver.process_cwd)();
                         let stats = crate::utils::telemetry::CallStats::default();
+                        record_final_cut(&stats, &result);
                         let ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),
@@ -597,16 +611,13 @@ where
                             batch_size,
                             input_bytes,
                             emitted,
-                            &error,
+                            &result.text,
                             true,
                             &stats,
                         );
                         crate::utils::telemetry::enqueue_mcp_event(ev, paths);
                     }
-                    Ok(McpToolResult {
-                        text: error,
-                        is_error: true,
-                    })
+                    Ok(result)
                 }
             }
         })
