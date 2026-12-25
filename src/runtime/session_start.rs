@@ -106,11 +106,11 @@ fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
     }
 }
 
-async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
+async fn read_stdin_payload_from_with_status<R: AsyncRead + Unpin>(
     mut reader: R,
     timeout_ms: u64,
     max_bytes: usize,
-) -> StdinPayloadRead {
+) -> (StdinPayloadRead, bool) {
     let read_cap = max_bytes.saturating_add(1);
     let mut collected = Vec::new();
     let mut chunk = vec![0u8; STDIN_READ_CHUNK_BYTES.min(read_cap.max(1))];
@@ -154,33 +154,49 @@ async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
                 if ends_with_close_brace(got)
                     && let Some(parsed) = parse_complete_json_object(&collected)
                 {
-                    return StdinPayloadRead::Ok(parsed);
+                    return (StdinPayloadRead::Ok(parsed), false);
                 }
             }
         }
     }
 
     if truncated {
-        return StdinPayloadRead::Truncated {
-            bytes: collected.len(),
-        };
+        return (
+            StdinPayloadRead::Truncated {
+                bytes: collected.len(),
+            },
+            false,
+        );
     }
 
     let bytes = collected.len();
     let raw = std::str::from_utf8(&collected).ok().map(js_trim);
     // A deadline can split a UTF-8 code point as well as a JSON token.
-    match raw.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+    let read = match raw.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
         Some(val) => StdinPayloadRead::Ok(val),
         None if timed_out => StdinPayloadRead::TimedOut { bytes },
         None if raw == Some("") => StdinPayloadRead::Empty { bytes },
         None => StdinPayloadRead::InvalidJson { bytes },
-    }
+    };
+    (read, timed_out)
+}
+
+#[cfg(test)]
+async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
+    reader: R,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> StdinPayloadRead {
+    read_stdin_payload_from_with_status(reader, timeout_ms, max_bytes)
+        .await
+        .0
 }
 
 pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> StdinPayloadRead {
     STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
-    let read = read_stdin_payload_from(tokio::io::stdin(), timeout_ms, MAX_STDIN_BYTES).await;
-    if matches!(read, StdinPayloadRead::TimedOut { .. }) {
+    let (read, timed_out) =
+        read_stdin_payload_from_with_status(tokio::io::stdin(), timeout_ms, MAX_STDIN_BYTES).await;
+    if timed_out {
         STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
     }
     read
@@ -468,6 +484,22 @@ mod tests {
         assert_eq!(timed.payload().err().map(|f| f.code), Some("stdin_timeout"));
         let eof = read_stdin_payload_from(&partial[..], 100, MAX_STDIN_BYTES).await;
         assert_eq!(eof, StdinPayloadRead::InvalidJson { bytes });
+    }
+
+    #[tokio::test]
+    async fn deadline_sets_timeout_flag_even_when_payload_parses() {
+        let with_trailing_bom = b"{\"ok\":1}\xef\xbb\xbf";
+        let (_writer, reader) = tokio::io::duplex(64);
+        let pending = tokio::io::AsyncReadExt::chain(&with_trailing_bom[..], reader);
+        let (read, timed_out) =
+            read_stdin_payload_from_with_status(pending, 25, MAX_STDIN_BYTES).await;
+        assert_eq!(read, StdinPayloadRead::Ok(json!({ "ok": 1 })));
+        assert!(timed_out, "deadline hit must flag a stranded stdin read");
+
+        let (eof_read, eof_timed_out) =
+            read_stdin_payload_from_with_status(&with_trailing_bom[..], 100, MAX_STDIN_BYTES).await;
+        assert_eq!(eof_read, StdinPayloadRead::Ok(json!({ "ok": 1 })));
+        assert!(!eof_timed_out, "clean EOF must not flag a timeout");
     }
 
     #[tokio::test]
