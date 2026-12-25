@@ -42,7 +42,8 @@ pub(crate) struct IncrementalFileState {
     file_id: (u64, u64),
     file_len: u64,
     mtime_ns: u128,
-    /// True only when the last parse/verification occurred at least `RACY_WINDOW` after `mtime_ns`.
+    /// True when the last parse/verification occurred at least `RACY_WINDOW` after `mtime_ns`
+    /// (or when `opts.read_ns` is `None` in unit tests).
     settled: bool,
     committed_offset: u64,
     header_hash: [u8; 32],

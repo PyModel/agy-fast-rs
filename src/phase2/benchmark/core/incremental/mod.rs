@@ -213,10 +213,10 @@ struct TickFileEntry {
     /// tick never upgrade an unsettled (`< RACY_WINDOW`) read into a permanently settled entry.
     read_ns: u128,
     settled: bool,
-    state: Option<Arc<IncrementalFileState>>,
+    state: Arc<IncrementalFileState>,
     /// Cached full-session analysis when a window already covered every step of `state`.
     full_outcome: Option<AnalyzedFileOutcome>,
-    /// Exact window-keyed analysis results `(since_ms, until_ms) -> outcome`.
+    /// Exact window-keyed analysis results `(since_ms, until_ms) -> outcome` for partial windows.
     by_window: HashMap<(Option<i64>, Option<i64>), AnalyzedFileOutcome>,
 }
 
@@ -240,6 +240,14 @@ impl TickParsedCache {
         let entry = self.by_file.get_mut(key)?;
         let read_ns = entry.read_ns;
         let settled = entry.settled;
+        let covers_all = entry.state.window_covers_all_steps(since_ms, until_ms);
+        if covers_all && let Some(full) = &entry.full_outcome {
+            return Some(TickLookupHit {
+                outcome: full.clone(),
+                read_ns,
+                settled,
+            });
+        }
         if let Some(exact) = entry.by_window.get(&(since_ms, until_ms)) {
             return Some(TickLookupHit {
                 outcome: exact.clone(),
@@ -247,24 +255,14 @@ impl TickParsedCache {
                 settled,
             });
         }
-        let state = entry.state.as_ref()?;
-        if state.window_covers_all_steps(since_ms, until_ms)
-            && let Some(full) = &entry.full_outcome
-        {
-            entry.by_window.insert((since_ms, until_ms), full.clone());
-            return Some(TickLookupHit {
-                outcome: full.clone(),
-                read_ns,
-                settled,
-            });
-        }
-        let computed = state.analyze_for_window(file_str, since_ms, until_ms);
-        if state.window_covers_all_steps(since_ms, until_ms) && entry.full_outcome.is_none() {
+        let computed = entry.state.analyze_for_window(file_str, since_ms, until_ms);
+        if covers_all {
             entry.full_outcome = Some(computed.clone());
+        } else {
+            entry
+                .by_window
+                .insert((since_ms, until_ms), computed.clone());
         }
-        entry
-            .by_window
-            .insert((since_ms, until_ms), computed.clone());
         Some(TickLookupHit {
             outcome: computed,
             read_ns,
@@ -283,34 +281,39 @@ impl TickParsedCache {
         settled: bool,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
-        state: Option<Arc<IncrementalFileState>>,
-        outcome: AnalyzedFileOutcome,
+        state: Arc<IncrementalFileState>,
+        outcome: &AnalyzedFileOutcome,
     ) {
-        let covers_all = state
-            .as_ref()
-            .is_some_and(|st| st.window_covers_all_steps(since_ms, until_ms));
-        let entry = self.by_file.entry(key).or_insert_with(|| TickFileEntry {
-            read_ns,
-            settled,
-            state: None,
-            full_outcome: None,
-            by_window: HashMap::new(),
-        });
+        let covers_all = state.window_covers_all_steps(since_ms, until_ms);
+        let entry = match self.by_file.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let st_bytes = state.effective_estimated_bytes();
+                if self.retained_state_bytes.saturating_add(st_bytes) > MAX_TICK_STATE_BYTES {
+                    return;
+                }
+                self.retained_state_bytes = self.retained_state_bytes.saturating_add(st_bytes);
+                v.insert(TickFileEntry {
+                    read_ns,
+                    settled,
+                    state,
+                    full_outcome: None,
+                    by_window: HashMap::new(),
+                })
+            }
+        };
         entry.read_ns = entry.read_ns.min(read_ns);
         entry.settled &= settled;
-        if entry.state.is_none()
-            && let Some(st) = state
-        {
-            let st_bytes = st.effective_estimated_bytes();
-            if self.retained_state_bytes.saturating_add(st_bytes) <= MAX_TICK_STATE_BYTES {
-                self.retained_state_bytes = self.retained_state_bytes.saturating_add(st_bytes);
-                entry.state = Some(st);
+        if covers_all {
+            if entry.full_outcome.is_none() {
+                entry.full_outcome = Some(outcome.clone());
             }
+        } else {
+            entry
+                .by_window
+                .entry((since_ms, until_ms))
+                .or_insert_with(|| outcome.clone());
         }
-        if covers_all && entry.full_outcome.is_none() {
-            entry.full_outcome = Some(outcome.clone());
-        }
-        entry.by_window.insert((since_ms, until_ms), outcome);
     }
 }
 

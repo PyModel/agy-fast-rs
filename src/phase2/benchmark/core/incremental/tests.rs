@@ -236,7 +236,7 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     };
 
     let out = load_or_update_transcript_file(&file_str, None, default_load_opts());
-    let state = out.state;
+    let state = out.state.ok_or("expected retained incremental state")?;
     let mut tick = TickParsedCache::default();
     tick.insert(
         key.clone(),
@@ -245,7 +245,7 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         None,
         None,
         state,
-        out.outcome,
+        &out.outcome,
     );
 
     // Second window (last 24h) filters the already-parsed state without re-reading disk.
@@ -261,7 +261,7 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         );
     }
 
-    // Third window (30d) covers all steps -> reuses full_outcome directly.
+    // Third window (30d) covers all steps -> reuses full_outcome directly without duplicating in by_window.
     let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
     let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
     assert!(hit_30d.is_some());
@@ -273,6 +273,27 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
             &load_single_analyzed_file(&file_str, since_30d, None),
         );
     }
+
+    // Entries whose state exceeds remaining MAX_TICK_STATE_BYTES must not retain dead outcomes.
+    let mut full_tick = TickParsedCache {
+        by_file: HashMap::new(),
+        retained_state_bytes: MAX_TICK_STATE_BYTES,
+    };
+    let out2 = load_or_update_transcript_file(&file_str, None, default_load_opts());
+    let state2 = out2.state.ok_or("expected retained incremental state")?;
+    full_tick.insert(
+        key.clone(),
+        9_999,
+        out2.settled,
+        None,
+        None,
+        state2,
+        &out2.outcome,
+    );
+    assert!(
+        full_tick.lookup(&key, &file_str, None, None).is_none(),
+        "over-budget tick insert must not retain an un-reusable outcome copy"
+    );
     Ok(())
 }
 

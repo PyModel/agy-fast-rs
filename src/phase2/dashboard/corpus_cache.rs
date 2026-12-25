@@ -789,20 +789,22 @@ impl TranscriptCorpusCache {
                     chunk_bytes = chunk_bytes.saturating_add(res.bytes_read);
                     inc.record_load(res.used_incremental, res.bytes_read);
                     if let Some(tc) = tick_cache.as_deref_mut() {
-                        tc.insert(
-                            TickFileKey {
-                                path: res.cand.path.clone(),
-                                file_len: res.cand.stamp.file_len,
-                                mtime_ns: res.cand.stamp.mtime_ns,
-                                file_id: res.cand.stamp.file_id,
-                            },
-                            res.read_ns,
-                            res.settled,
-                            window.since_ms,
-                            window.until_ms,
-                            res.state.clone(),
-                            res.outcome.clone(),
-                        );
+                        if let Some(ref st) = res.state {
+                            tc.insert(
+                                TickFileKey {
+                                    path: res.cand.path.clone(),
+                                    file_len: res.cand.stamp.file_len,
+                                    mtime_ns: res.cand.stamp.mtime_ns,
+                                    file_id: res.cand.stamp.file_id,
+                                },
+                                res.read_ns,
+                                res.settled,
+                                window.since_ms,
+                                window.until_ms,
+                                Arc::clone(st),
+                                &res.outcome,
+                            );
+                        }
                         if !tc.has_state_budget() {
                             tick_budget_open.store(false, Ordering::Relaxed);
                         }

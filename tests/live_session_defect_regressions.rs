@@ -287,14 +287,16 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
             { "type": "glob", "path": "src", "pattern": "*.(ts|tsx)" },
             { "type": "glob", "pattern": "src\\?.rs|src\\*.tsx" },
             { "type": "glob", "pattern": "app\\(auth)\\*.tsx|app\\(public)\\*.tsx" },
-            { "type": "glob", "pattern": "src\\routes\\+page.svelte|src\\routes\\+layout.svelte" }
+            { "type": "glob", "pattern": "src\\routes\\+page.svelte|src\\routes\\+layout.svelte" },
+            { "type": "glob", "path": "src", "pattern": "src\\?.rs|src\\*.tsx" },
+            { "type": "glob", "path": "src", "pattern": "src" }
         ]
     });
     let res = run_batch_search(args.as_object().ok_or("args")?, tmp.path()).await;
     assert!(!res.is_error, "{}", res.text);
 
     let sections: Vec<&str> = res.text.split("## Query ").skip(1).collect();
-    assert_eq!(sections.len(), 15, "{}", res.text);
+    assert_eq!(sections.len(), 17, "{}", res.text);
     let body_of = |idx: usize| -> &str {
         sections
             .get(idx)
@@ -399,6 +401,18 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
         "{q15}"
     );
     assert!(!q15.contains("not regex syntax"), "{q15}");
+
+    // 16. Glob-term `|` fallback matches cwd-relative paths under scoped `path: "src"`.
+    let q16 = body_of(15);
+    assert!(q16.contains("auto-expanded regex '|'"), "{q16}");
+    assert!(q16.lines().any(|l| l == "src/a.rs"), "{q16}");
+    assert!(q16.lines().any(|l| l == "src/app.tsx"), "{q16}");
+    assert!(!q16.contains("not regex syntax"), "{q16}");
+
+    // 17. Bare keyword fallback stays root-relative (`path: "src"` + `"src"` must not match all files).
+    let q17 = body_of(16);
+    assert!(q17.contains("(no files matched)"), "{q17}");
+    assert!(!q17.contains("src/index.ts"), "{q17}");
     Ok(())
 }
 

@@ -855,9 +855,23 @@ fn unsettled_retry_forces_full_parse_on_interior_edit_across_single_and_shared_w
             tick: None,
         }),
     );
+    let (r2_cached, _) = cache2.refresh_from_discovered_shared(
+        &disc,
+        win2,
+        None,
+        true,
+        &|| mtime_ns + 10_000_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: None,
+        }),
+    );
     assert!(!r1_cached.changed);
     assert_eq!(r1_cached.progress.files_parsed, 0);
     assert_eq!(r1_cached.progress.files_cached, 1);
+    assert!(!r2_cached.changed);
+    assert_eq!(r2_cached.progress.files_parsed, 0);
+    assert_eq!(r2_cached.progress.files_cached, 1);
 
     // Part B: Standalone refresh_corpus_with_clock path (no TickParsedCache).
     let tmp_single = tempfile::tempdir()?;

@@ -166,13 +166,13 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
                     && let Ok(re) = glob_to_regex(term)
                 {
                     let match_base = !term.contains(['/', '\\']);
-                    matchers.push(Arc::new(move |rel_posix: &str, base: &str| {
-                        re.is_match(rel_posix) || (match_base && re.is_match(base))
+                    matchers.push(Arc::new(move |full_rel: &str, rel_posix: &str| {
+                        glob_matches_candidate(&re, match_base, full_rel, rel_posix)
                     }));
                     continue;
                 }
                 let needle = term.to_lowercase();
-                matchers.push(Arc::new(move |rel_posix: &str, _base: &str| {
+                matchers.push(Arc::new(move |_full_rel: &str, rel_posix: &str| {
                     rel_posix.to_lowercase().contains(&needle)
                 }));
             }
@@ -186,8 +186,8 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
                 format!("{{{joined}}}")
             };
             return Some(GlobFallbackPlan {
-                match_fn: Arc::new(move |rel_posix: &str, base: &str| {
-                    matchers.iter().any(|fn_ref| fn_ref(rel_posix, base))
+                match_fn: Arc::new(move |full_rel: &str, rel_posix: &str| {
+                    matchers.iter().any(|fn_ref| fn_ref(full_rel, rel_posix))
                 }),
                 matched_note: format!(
                     "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
@@ -202,7 +202,7 @@ fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
     if is_bare_keyword(pattern) {
         let needle = pattern.to_lowercase();
         return Some(GlobFallbackPlan {
-            match_fn: Arc::new(move |rel_posix: &str, _base: &str| {
+            match_fn: Arc::new(move |_full_rel: &str, rel_posix: &str| {
                 rel_posix.to_lowercase().contains(&needle)
             }),
             matched_note: format!(
@@ -380,16 +380,12 @@ pub(super) async fn run_glob_query(
             return Ok(PathListing::empty(header, "(no files matched)"));
         }
         let rel = relative_file(base_cwd, search_root);
-        let base = search_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&rel);
         let hit = glob_matches_candidate(&matcher, match_basename, &rel, &rel);
         if if is_negated { !hit } else { hit } {
             return Ok(PathListing::single(header, rel));
         }
         if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
-            return Ok(if (fallback.match_fn)(&rel, base) {
+            return Ok(if (fallback.match_fn)(&rel, &rel) {
                 PathListing::single(format!("{header}\n{}", fallback.matched_note), rel)
             } else {
                 PathListing::empty(header, &fallback.empty_message)
@@ -423,16 +419,17 @@ pub(super) async fn run_glob_query(
     } else {
         rel_prefix
     };
+    let rel_prefix_primary = rel_prefix.clone();
 
     let walked = tokio::task::spawn_blocking(move || {
         let filter = move |rel_posix: &str| -> bool {
             if !mt_clone.matches_rel(rel_posix) {
                 return false;
             }
-            let full_rel = if rel_prefix.is_empty() {
+            let full_rel = if rel_prefix_primary.is_empty() {
                 rel_posix.to_string()
             } else {
-                format!("{rel_prefix}/{rel_posix}")
+                format!("{rel_prefix_primary}/{rel_posix}")
             };
             let hit = glob_matches_candidate(&matcher, match_basename, &full_rel, rel_posix);
             if is_negated { !hit } else { hit }
@@ -497,8 +494,12 @@ pub(super) async fn run_glob_query(
                 if !mt_clone.matches_rel(rel_posix) {
                     return false;
                 }
-                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-                fb_match(rel_posix, base)
+                let full_rel = if rel_prefix.is_empty() {
+                    rel_posix.to_string()
+                } else {
+                    format!("{rel_prefix}/{rel_posix}")
+                };
+                fb_match(&full_rel, rel_posix)
             };
             let unignore = move |dir_name: &str, _rel: &str| -> bool {
                 glob_targets_dir(&pat_for_unignore, dir_name)

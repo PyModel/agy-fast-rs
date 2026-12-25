@@ -419,7 +419,7 @@ fn resolve_logical_cd(raw: &str, base: &Path) -> PathBuf {
         base.join(target)
     };
     let logical = normalize_lexical(&joined);
-    canonical_or_lexical_abs(&logical)
+    std::fs::canonicalize(&logical).map_or_else(|_| logical, |p| strip_verbatim_prefix_path(&p))
 }
 
 fn resolve_env_home_for_child(env_home: &EnvHomeOverride, base: &Path) -> Option<PathBuf> {
