@@ -19,6 +19,7 @@ use crate::utils::utf16::{is_js_whitespace, js_trim};
 mod exec;
 mod flags;
 mod parse;
+mod payload;
 
 pub use exec::run_agy_fast_cli;
 pub(crate) use exec::{run_agy_fast_cli_with_meta, try_run_sync_cli_with_meta};
@@ -121,6 +122,134 @@ pub fn resolve_cli_tool_alias(name: Option<&str>) -> Option<CliCanonicalTool> {
         "check" | "checks" | "run_checks" => Some(CliCanonicalTool::RunChecks),
         _ => None,
     }
+}
+
+pub(crate) fn is_pack_alias(name: &str) -> bool {
+    js_trim(name).eq_ignore_ascii_case("pack")
+}
+
+pub(crate) fn requests_tool_help(tool: CliCanonicalTool, args: &[String]) -> bool {
+    // A help flag can also be query data, for example after `--`.
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        && parse::parse_tool_flags(tool, args).is_ok_and(|opts| opts.show_help)
+}
+
+pub(crate) struct HookArgMeta<'a> {
+    pub(crate) value: &'a str,
+    pub(crate) starts_quoted: bool,
+    pub(crate) has_unquoted_glob: bool,
+    pub(crate) has_outside_dquote_comma: bool,
+    pub(crate) outside_dquote_eq_count: usize,
+    pub(crate) split_piece_starts_with_dash: bool,
+}
+
+fn is_hook_inline_value_flag(tool: CliCanonicalTool, flag: &str) -> bool {
+    flags::is_tool_inline_long_flag(tool, flag)
+        && flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Value)
+}
+
+/// Conservative Hook-mode check on already-literalized CLI arguments: returns `true` if `args`
+/// requests help (`-h`/`--help`), contains an unknown, empty-inline (`--flag=`), invalid-bool
+/// inline, or dangling flag, contains a tracked `,`/`=` split (unquoted, single-quoted, or
+/// space-free double-quoted) producing a `-*` piece outside an unshifted flag-position non-empty
+/// single-`=` inline `Value` flag, or mixes any tracked cross-shell arg splitter (unquoted glob,
+/// tracked `,`, or tracked `=` outside an unshifted flag-position non-empty single-`=` inline
+/// `Value` flag) with `-h`/`--help`.
+pub(crate) fn hook_args_could_skip_execution(
+    tool: CliCanonicalTool,
+    args: &[HookArgMeta<'_>],
+) -> bool {
+    let has_any_help_token = args.iter().any(|tok| matches!(tok.value, "-h" | "--help"));
+    let mut has_ambiguous_split = false;
+    let mut after_double_dash = false;
+    let mut expecting_value = false;
+
+    for tok in args {
+        let arg = tok.value;
+        let in_flag_position = !after_double_dash && !expecting_value && !has_ambiguous_split;
+        let is_single_inline_value_flag = in_flag_position
+            && !tok.starts_quoted
+            && !tok.has_unquoted_glob
+            && !tok.has_outside_dquote_comma
+            && tok.outside_dquote_eq_count == 1
+            && arg.split_once('=').is_some_and(|(flag, val)| {
+                !val.is_empty() && is_hook_inline_value_flag(tool, flag)
+            });
+        if tok.has_unquoted_glob
+            || tok.has_outside_dquote_comma
+            || (tok.outside_dquote_eq_count > 0 && !is_single_inline_value_flag)
+        {
+            has_ambiguous_split = true;
+        }
+        if tok.split_piece_starts_with_dash && !is_single_inline_value_flag {
+            return true;
+        }
+        if after_double_dash {
+            continue;
+        }
+        if expecting_value {
+            expecting_value = false;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if let Some((flag, val)) = arg.split_once('=')
+            && flags::is_tool_inline_long_flag(tool, flag)
+        {
+            if val.is_empty()
+                || (flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Bool)
+                    && !matches!(val, "true" | "false"))
+            {
+                return true;
+            }
+            continue;
+        }
+        match flags::tool_flag_arity(tool, arg) {
+            Some(flags::ToolFlagArity::Value) => {
+                expecting_value = true;
+            }
+            None if arg.starts_with('-') => {
+                return true;
+            }
+            Some(flags::ToolFlagArity::Bool) | None => {}
+        }
+    }
+
+    expecting_value || (has_ambiguous_split && has_any_help_token)
+}
+
+/// Returns `true` when the real `--cli` front-door would exit with help or abort during pure
+/// in-memory pre-execution validation (flag/type parse error, invalid inline JSON/Base64,
+/// conflicting input sources, empty `--cwd`, `--stdin` without shell pipe/redirect, or missing
+/// required shorthand arguments) before executing `tool`.
+pub(crate) fn cli_args_abort_before_tool_exec(
+    tool: CliCanonicalTool,
+    invoked_as_pack: bool,
+    args: &[String],
+) -> bool {
+    let Ok(opts) = parse::parse_tool_flags(tool, args) else {
+        return true;
+    };
+    if opts.show_help || opts.cwd.as_deref().is_some_and(|c| js_trim(c).is_empty()) {
+        return true;
+    }
+    let Ok(json_input) = payload::validate_inline_json_input(tool, &opts) else {
+        return true;
+    };
+    if opts.input_file.is_some() {
+        return false;
+    }
+    if opts.explicit_stdin {
+        // Hook mode rejects pipes and input redirections, so `--stdin` cannot receive a payload.
+        return true;
+    }
+    payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err()
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {
@@ -420,6 +549,9 @@ pub(crate) fn should_cli_exit_non_zero(
 
 #[cfg(test)]
 mod tests {
+    use super::flags::{
+        ToolFlagArity, is_tool_inline_long_flag, tool_flag_arity, valid_flags_hint,
+    };
     use super::parse::parse_tool_flags;
     use super::*;
 
@@ -434,5 +566,108 @@ mod tests {
             res.is_err(),
             "--type regex --text foo must error, not drop --type"
         );
+    }
+
+    #[test]
+    fn tool_flag_arity_covers_every_valid_flag_hint_consistently() {
+        let extra_aliases = |tool: CliCanonicalTool| -> &'static [&'static str] {
+            match tool {
+                CliCanonicalTool::BatchSearch => &[
+                    "--maxChars",
+                    "--fileType",
+                    "--globFilter",
+                    "--outputMode",
+                    "--sortBy",
+                    "--context-lines",
+                    "--contextLines",
+                    "--maxResults",
+                    "--ignoreCase",
+                    "--groupNoisy",
+                ],
+                CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => &["--maxChars"],
+                CliCanonicalTool::RunChecks => &[
+                    "--maxChars",
+                    "--outputMode",
+                    "--timeout-sec",
+                    "--timeoutSec",
+                    "--failFast",
+                ],
+                CliCanonicalTool::ApplyEdits => &[
+                    "--maxChars",
+                    "--replaceAll",
+                    "--startLine",
+                    "--endLine",
+                    "--bestEffort",
+                    "--dryRun",
+                    "--verify-timeout-sec",
+                    "--verifyTimeout",
+                    "--verifyTimeoutSec",
+                    "--maxVerifyChars",
+                ],
+            }
+        };
+
+        for tool in [
+            CliCanonicalTool::BatchSearch,
+            CliCanonicalTool::QuickOutline,
+            CliCanonicalTool::ReadSlices,
+            CliCanonicalTool::ApplyEdits,
+            CliCanonicalTool::RunChecks,
+        ] {
+            let flags = valid_flags_hint(tool)
+                .split_whitespace()
+                .chain(extra_aliases(tool).iter().copied());
+            for flag in flags {
+                let arity = tool_flag_arity(tool, flag);
+                assert!(
+                    arity.is_some(),
+                    "missing tool_flag_arity entry for {} {flag}",
+                    tool.as_str()
+                );
+                // Verify Value vs Bool arity directly against parse_tool_flags when followed by `--help`:
+                // a Value flag consumes `--help` as its value (so show_help stays false or errors on type),
+                // while a Bool flag leaves `--help` in flag position (so show_help becomes true, except
+                // ApplyEdits hunk-scoped bool flags that require an active --old hunk).
+                let args = vec![flag.to_owned(), "--help".to_owned()];
+                let parsed = parse_tool_flags(tool, &args);
+                match arity {
+                    Some(ToolFlagArity::Value) => {
+                        assert!(
+                            parsed.as_ref().is_err()
+                                || parsed.as_ref().is_ok_and(|opts| !opts.show_help),
+                            "value flag {} {flag} should consume --help",
+                            tool.as_str()
+                        );
+                    }
+                    Some(ToolFlagArity::Bool)
+                        if !(tool == CliCanonicalTool::ApplyEdits
+                            && matches!(flag, "--replace-all" | "--replaceAll")) =>
+                    {
+                        assert!(
+                            parsed.as_ref().is_ok_and(|opts| opts.show_help),
+                            "bool flag {} {flag} should leave --help in flag position: {:?}",
+                            tool.as_str(),
+                            parsed.err()
+                        );
+                    }
+                    Some(ToolFlagArity::Bool) | None => {}
+                }
+                if flag.starts_with("--") {
+                    let inline_args = vec![format!("{flag}=true")];
+                    let inline_parsed = parse_tool_flags(tool, &inline_args);
+                    let parser_rejected_unknown = inline_parsed
+                        .as_ref()
+                        .err()
+                        .is_some_and(|err| err.starts_with("Unknown option '"));
+                    assert_eq!(
+                        is_tool_inline_long_flag(tool, flag),
+                        !parser_rejected_unknown,
+                        "is_tool_inline_long_flag mismatch for {} {flag}: {:?}",
+                        tool.as_str(),
+                        inline_parsed.err()
+                    );
+                }
+            }
+        }
     }
 }

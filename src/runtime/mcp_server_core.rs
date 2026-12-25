@@ -560,6 +560,8 @@ where
             let input_bytes = telemetry_paths.as_ref().map_or(0, |_| {
                 crate::utils::telemetry::estimate_json_map_bytes(&args)
             });
+            let trace_attr = crate::protocol::mcp::current_request_trace_context()
+                .map(|ctx| crate::utils::telemetry::EventAttribution::from_trace_context(&ctx));
             match resolver.resolve(tool_name, args) {
                 Ok((resolved_args, effective_cwd)) => {
                     if let (Some(paths), Some(started)) = (telemetry_paths, started) {
@@ -573,7 +575,7 @@ where
                         let total_us =
                             u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
-                        let ev = crate::utils::telemetry::build_event(
+                        let mut ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),
                             &effective_cwd,
@@ -585,6 +587,9 @@ where
                             res.is_error,
                             &stats,
                         );
+                        if let Some(ref attr) = trace_attr {
+                            ev.apply_attribution(attr);
+                        }
                         crate::utils::telemetry::enqueue_mcp_event(ev, paths);
                         Ok(res)
                     } else {
@@ -603,7 +608,7 @@ where
                         let fallback_cwd = (resolver.process_cwd)();
                         let stats = crate::utils::telemetry::CallStats::default();
                         record_final_cut(&stats, &result);
-                        let ev = crate::utils::telemetry::build_event(
+                        let mut ev = crate::utils::telemetry::build_event(
                             crate::utils::telemetry::TelemetrySurface::Mcp,
                             tool_name.as_str(),
                             &fallback_cwd,
@@ -615,6 +620,9 @@ where
                             true,
                             &stats,
                         );
+                        if let Some(ref attr) = trace_attr {
+                            ev.apply_attribution(attr);
+                        }
                         crate::utils::telemetry::enqueue_mcp_event(ev, paths);
                     }
                     Ok(result)
@@ -819,6 +827,7 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
 
     if should_register(AgyFastToolName::ReadSlices) {
         let history = crate::utils::read_session::SharedReadSession::default();
+        let delivery = server.delivery_barrier();
         let def_shared = Arc::clone(&shared);
         server.register_tool(
             McpToolDefinitionProvider::Dynamic(Arc::new(move || {
@@ -830,7 +839,12 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                 AgyFastToolName::ReadSlices,
                 move |args_map, cwd| {
                     let history = Arc::clone(&history);
+                    let delivery = Arc::clone(&delivery);
                     async move {
+                        let delta = args_map.get("delta") == Some(&Value::Bool(true));
+                        if delta {
+                            drop(delivery.lock().await);
+                        }
                         let call_stats = crate::utils::telemetry::current_call_stats();
                         match tokio::task::spawn_blocking(move || {
                             let _guard =
@@ -844,7 +858,9 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                         .await
                         {
                             Ok((res, session)) => {
-                                crate::protocol::mcp::on_delivery(move || session.commit());
+                                if delta {
+                                    crate::protocol::mcp::on_delivery(move || session.commit());
+                                }
                                 res.into()
                             }
                             Err(err) => McpToolResult {

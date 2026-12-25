@@ -8,12 +8,13 @@ use memchr::memmem;
 use serde::Deserialize;
 
 use super::analyze::analyze_single_session;
-use super::cli_parse::{IdentityScan, TimeWindow, extract_agy_fast_tool_name};
+use super::cli_parse::extract_agy_fast_tool_name;
 use super::discover::collect_transcript_files;
 use super::ledger::{
     AnalyzedSession, SessionBenchAccum, build_usage_split_from_analyzed,
     classify_transcript_surface, merge_session_bench, redact_session_id,
 };
+use super::session_identity::{IdentityScan, TimeWindow};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
@@ -44,15 +45,48 @@ fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
     }
 }
 
+fn observe_parsed_line(
+    line: &str,
+    scan: &mut IdentityScan,
+    steps: &mut Vec<TranscriptStep>,
+) -> bool {
+    match parse_transcript_jsonl_line(line) {
+        ParsedJsonlLine::Step(step) => {
+            scan.observe(&step);
+            steps.push(*step);
+            true
+        }
+        ParsedJsonlLine::Malformed => {
+            scan.observe_unparsed_line();
+            false
+        }
+        ParsedJsonlLine::Empty => true,
+    }
+}
+
+/// Load a transcript from JSONL text into a [`LoadedSession`], preserving whole-session
+/// [`super::SessionIdentity`] (including `startup_model` uncertainty when malformed lines
+/// precede the first `PLANNER_RESPONSE`).
+#[must_use]
+pub fn load_transcript_jsonl(content: &str) -> LoadedSession {
+    let mut steps = Vec::new();
+    let mut scan = IdentityScan::default();
+    for line in content.lines() {
+        let _ = observe_parsed_line(line, &mut scan, &mut steps);
+    }
+    LoadedSession {
+        steps,
+        identity: scan.finish(),
+    }
+}
+
+/// Parse valid transcript steps from JSONL text, dropping malformed lines.
+///
+/// Prefer [`load_transcript_jsonl`] when constructing a [`LoadedSession`] so malformed lines
+/// before the first `PLANNER_RESPONSE` preserve `startup_model` uncertainty.
 #[must_use]
 pub fn parse_transcript_jsonl(content: &str) -> Vec<TranscriptStep> {
-    let mut steps = Vec::new();
-    for line in content.lines() {
-        if let ParsedJsonlLine::Step(step) = parse_transcript_jsonl_line(line) {
-            steps.push(*step);
-        }
-    }
-    steps
+    load_transcript_jsonl(content).steps
 }
 
 fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
@@ -73,11 +107,11 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
     }
 }
 
-/// Calls `on_line` for every line within the size cap and returns the malformed-line count:
-/// lines that are oversized, not UTF-8, or rejected by `on_line`.
+/// Calls `on_line` for every line (`Some(line)` when readable UTF-8 within the size cap, or
+/// `None` for oversized/non-UTF-8 lines) and returns the malformed-line count.
 fn for_each_transcript_line(
     file_path: &Path,
-    mut on_line: impl FnMut(&str) -> bool,
+    mut on_line: impl FnMut(Option<&str>) -> bool,
 ) -> io::Result<u64> {
     let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
     let mut malformed = 0u64;
@@ -91,29 +125,40 @@ fn for_each_transcript_line(
         }
         if buf.len() > MAX_TRANSCRIPT_LINE_BYTES && !buf.ends_with(b"\n") {
             drain_until_newline(&mut reader)?;
+            let _ = on_line(None);
             malformed += 1;
             continue;
         }
-        if !std::str::from_utf8(&buf).is_ok_and(&mut on_line) {
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            if !on_line(Some(line)) {
+                malformed += 1;
+            }
+        } else {
+            let _ = on_line(None);
             malformed += 1;
         }
     }
 }
 
-pub(super) fn parse_transcript_jsonl_file_detailed(
+pub(super) fn load_transcript_jsonl_file_detailed(
     file_path: &Path,
-) -> io::Result<(Vec<TranscriptStep>, u64)> {
+) -> io::Result<(LoadedSession, u64)> {
     let mut steps = Vec::new();
-    let malformed =
-        for_each_transcript_line(file_path, |line| match parse_transcript_jsonl_line(line) {
-            ParsedJsonlLine::Step(step) => {
-                steps.push(*step);
-                true
-            }
-            ParsedJsonlLine::Malformed => false,
-            ParsedJsonlLine::Empty => true,
-        })?;
-    Ok((steps, malformed))
+    let mut scan = IdentityScan::default();
+    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+        let Some(line) = maybe_line else {
+            scan.observe_unparsed_line();
+            return false;
+        };
+        observe_parsed_line(line, &mut scan, &mut steps)
+    })?;
+    Ok((
+        LoadedSession {
+            steps,
+            identity: scan.finish(),
+        },
+        malformed,
+    ))
 }
 
 /// The two fields that decide whether a line matters to a bounded window.
@@ -178,8 +223,13 @@ fn load_windowed_transcript(
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
     let mut last_planner_had_agy_fast = false;
+    let mut last_planner_had_spawn = false;
     let mut last_planner_had_calls = false;
-    let malformed = for_each_transcript_line(file_path, |line| {
+    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+        let Some(line) = maybe_line else {
+            scan.observe_unparsed_line();
+            return false;
+        };
         if has_valid_step
             && !window.is_unbounded()
             && let Ok(header) = serde_json::from_str::<StepHeader<'_>>(line)
@@ -190,6 +240,7 @@ fn load_windowed_transcript(
         }
         if has_valid_step
             && !last_planner_had_agy_fast
+            && !last_planner_had_spawn
             && memmem::find(line.as_bytes(), b"\"GENERIC\"").is_some()
             && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(line)
             && slim.step_type.as_deref() == Some("GENERIC")
@@ -209,10 +260,12 @@ fn load_windowed_transcript(
                     match step.step_type.as_deref() {
                         Some("USER_INPUT") => {
                             last_planner_had_agy_fast = false;
+                            last_planner_had_spawn = false;
                             last_planner_had_calls = false;
                         }
                         Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
                             last_planner_had_agy_fast = false;
+                            last_planner_had_spawn = false;
                         }
                         Some("PLANNER_RESPONSE") => {
                             let calls = step.tool_calls.as_deref().unwrap_or(&[]);
@@ -220,6 +273,9 @@ fn load_windowed_transcript(
                             last_planner_had_agy_fast = calls
                                 .iter()
                                 .any(|c| extract_agy_fast_tool_name(c).is_some());
+                            last_planner_had_spawn = calls.iter().any(|c| {
+                                matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm"))
+                            });
                         }
                         _ => {}
                     }
@@ -227,7 +283,10 @@ fn load_windowed_transcript(
                 }
                 true
             }
-            ParsedJsonlLine::Malformed => false,
+            ParsedJsonlLine::Malformed => {
+                scan.observe_unparsed_line();
+                false
+            }
             ParsedJsonlLine::Empty => true,
         }
     })?;
@@ -273,9 +332,22 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
     !written_before().unwrap_or(false)
 }
 
+/// Load a transcript JSONL file into a [`LoadedSession`], preserving whole-session
+/// [`super::SessionIdentity`] (including `startup_model` uncertainty when invalid UTF-8,
+/// oversized, or malformed lines precede the first `PLANNER_RESPONSE`).
+pub fn load_transcript_jsonl_file(file_path: &Path) -> io::Result<LoadedSession> {
+    let (session, _) = load_transcript_jsonl_file_detailed(file_path)?;
+    Ok(session)
+}
+
+/// Parse valid transcript steps from a JSONL file, dropping malformed lines.
+///
+/// Prefer [`load_transcript_jsonl_file`] when constructing a [`LoadedSession`] so malformed,
+/// oversized, or invalid UTF-8 lines before the first `PLANNER_RESPONSE` preserve
+/// `startup_model` uncertainty.
 pub fn parse_transcript_jsonl_file(file_path: &Path) -> io::Result<Vec<TranscriptStep>> {
-    let (steps, _) = parse_transcript_jsonl_file_detailed(file_path)?;
-    Ok(steps)
+    let (session, _) = load_transcript_jsonl_file_detailed(file_path)?;
+    Ok(session.steps)
 }
 
 pub(super) fn extract_io_code(err: &io::Error) -> Option<String> {

@@ -1,33 +1,26 @@
 use serde_json::{Map, Value};
 
+use crate::runtime::cli_runner::{HookArgMeta, hook_args_could_skip_execution};
+
+use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
-    AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, ANY_REDIRECT_TOKEN_RE, BARE_REDIRECT_OP_RE, BIN_EXT_RE,
-    ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE, LoadedSession, SUBAGENT_MESSAGE_SENDER_RE,
-    SessionIdentity, SessionKind, TranscriptStep, TranscriptToolCall, get_call_args,
-    get_command_string, parse_time_ms, re_is_match, unwrap_json_string,
+    AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
+    TranscriptToolCall, get_call_args, get_command_string, re_is_match, unwrap_json_string,
 };
 
-const STARTUP_SNAPSHOT_MARKER: &str = "[agy-fast startup snapshot]";
-
-fn map_cli_alias(subcmd: &str) -> Option<&'static str> {
-    match subcmd.to_ascii_lowercase().as_str() {
-        "search" | "batch_search" => Some("batch_search"),
-        "outline" | "quick_outline" => Some("quick_outline"),
-        "slice" | "slices" | "read_slices" => Some("read_slices"),
-        "edit" | "apply_edits" => Some("apply_edits"),
-        "check" | "checks" | "run_checks" => Some("run_checks"),
-        _ => None,
-    }
-}
-
-struct CliSegmentToken {
-    value: String,
-    starts_quoted: bool,
+pub(super) struct CliSegmentToken {
+    pub(super) value: String,
+    pub(super) starts_quoted: bool,
+    pub(super) has_unquoted_glob: bool,
+    pub(super) has_outside_dquote_comma: bool,
+    pub(super) outside_dquote_eq_count: usize,
+    pub(super) split_piece_starts_with_dash: bool,
 }
 
 pub(super) struct AgyFastCliInvocation {
     pub(super) tool: &'static str,
     pub(super) args: Vec<String>,
+    pub(super) invoked_as_pack: bool,
 }
 
 fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
@@ -87,10 +80,20 @@ fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
     out
 }
 
+fn redirect_width(chars: &[char]) -> usize {
+    match chars {
+        ['&', '>', '>', ..] | ['<', '<', '-' | '<', ..] => 3,
+        ['>', '>' | '&', ..] | ['<', '<' | '>' | '&', ..] | ['&', '>', ..] => 2,
+        ['>' | '<', ..] => 1,
+        _ => 0,
+    }
+}
+
 fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
     let chars: Vec<char> = seg.chars().collect();
     let len = chars.len();
     let mut tokens = Vec::new();
+    let mut redirect_target = false;
     let mut i = 0usize;
     while i < len {
         while i < len && matches!(chars.get(i).copied(), Some(' ' | '\t' | '\r' | '\n')) {
@@ -99,11 +102,23 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
         if i >= len {
             break;
         }
+        // The shell removes redirects even when attached to a word. Classify them
+        // before unquoting so literal operators in queries stay part of the argument.
+        let width = redirect_width(&chars[i..]);
+        if width != 0 {
+            if redirect_target {
+                return Vec::new();
+            }
+            redirect_target = true;
+            i += width;
+            continue;
+        }
+        let start = i;
         let starts_quoted = matches!(chars.get(i).copied(), Some('\'' | '"'));
         let mut value = String::new();
         while i < len {
             let ch = chars.get(i).copied().unwrap_or('\0');
-            if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if redirect_width(&chars[i..]) != 0 || matches!(ch, ' ' | '\t' | '\r' | '\n') {
                 break;
             }
             if ch == '\'' {
@@ -142,7 +157,7 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
             }
             if ch == '\\'
                 && let Some(&nxt) = chars.get(i + 1)
-                && matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\')
+                && matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\' | '>' | '<' | '&')
             {
                 value.push(nxt);
                 i += 2;
@@ -151,12 +166,22 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
             value.push(ch);
             i += 1;
         }
-        tokens.push(CliSegmentToken {
-            value,
-            starts_quoted,
-        });
+        if redirect_target {
+            redirect_target = false;
+        } else if !(matches!(chars.get(i), Some('<' | '>'))
+            && chars[start..i].iter().all(char::is_ascii_digit))
+        {
+            tokens.push(CliSegmentToken {
+                value,
+                starts_quoted,
+                has_unquoted_glob: false,
+                has_outside_dquote_comma: false,
+                outside_dquote_eq_count: 0,
+                split_piece_starts_with_dash: false,
+            });
+        }
     }
-    tokens
+    if redirect_target { Vec::new() } else { tokens }
 }
 
 fn base_name_any_sep(p: &str) -> &str {
@@ -174,47 +199,69 @@ fn strip_bin_ext(name: &str) -> String {
     }
 }
 
-fn strip_shell_redirections(tokens: &[CliSegmentToken]) -> Vec<String> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if let Some(tok) = tokens.get(i) {
-            if !tok.starts_quoted && re_is_match(&ANY_REDIRECT_TOKEN_RE, &tok.value) {
-                if re_is_match(&BARE_REDIRECT_OP_RE, &tok.value) {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            out.push(tok.value.clone());
-        }
-        i += 1;
-    }
-    out
+fn wrapper_exits(flag: &str) -> bool {
+    matches!(flag, "--help" | "--version")
 }
 
-fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
-    if !seg.contains("--cli") {
-        return None;
-    }
-    let tokens = tokenize_cli_segment(seg);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliSource {
+    Transcript,
+    Hook,
+}
+
+fn parse_agy_fast_cli_tokens(
+    tokens: &[CliSegmentToken],
+    source: CliSource,
+) -> Option<AgyFastCliInvocation> {
     if tokens.len() < 3 {
         return None;
     }
     let mut idx = 0usize;
+    let mut saw_env_wrapper = false;
     while let Some(t) = tokens.get(idx) {
-        if !t.starts_quoted && re_is_match(&ENV_ASSIGN_TOKEN_RE, &t.value) {
+        if !t.starts_quoted
+            && (source == CliSource::Transcript || saw_env_wrapper)
+            && re_is_match(&ENV_ASSIGN_TOKEN_RE, &t.value)
+        {
+            if source == CliSource::Hook
+                && (t.has_outside_dquote_comma
+                    || t.outside_dquote_eq_count != 1
+                    || t.split_piece_starts_with_dash)
+            {
+                return None;
+            }
             idx += 1;
             continue;
         }
         if !t.starts_quoted && t.value == "env" {
+            saw_env_wrapper = true;
             idx += 1;
             while let Some(f) = tokens.get(idx)
                 && !f.starts_quoted
                 && f.value.starts_with('-')
             {
+                if f.value == "--" {
+                    idx += 1;
+                    break;
+                }
                 if matches!(f.value.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                    if source == CliSource::Hook
+                        && tokens.get(idx + 1).is_none_or(|arg| {
+                            arg.value.starts_with('-')
+                                || arg.has_outside_dquote_comma
+                                || arg.outside_dquote_eq_count > 0
+                                || arg.split_piece_starts_with_dash
+                        })
+                    {
+                        return None;
+                    }
                     idx += 2;
+                } else if wrapper_exits(&f.value)
+                    || (source == CliSource::Hook
+                        && !matches!(f.value.as_str(), "-" | "-i" | "--ignore-environment"))
+                {
+                    // A wrapper may exit successfully without running its operand (e.g. --help).
+                    return None;
                 } else {
                     idx += 1;
                 }
@@ -223,16 +270,37 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
         }
         break;
     }
+    let prefix_cmd_start = idx;
     let first = tokens.get(idx)?;
     let mut bin_base = strip_bin_ext(base_name_any_sep(&first.value)).to_ascii_lowercase();
     if bin_base == "npx" {
         idx += 1;
         while let Some(f) = tokens.get(idx) {
+            if f.value == "--" {
+                idx += 1;
+                break;
+            }
             if f.value == "-p" || f.value == "--package" {
+                if source == CliSource::Hook
+                    && tokens.get(idx + 1).is_none_or(|arg| {
+                        arg.value.starts_with('-')
+                            || arg.has_outside_dquote_comma
+                            || arg.outside_dquote_eq_count > 0
+                            || arg.split_piece_starts_with_dash
+                    })
+                {
+                    return None;
+                }
                 idx += 2;
                 continue;
             }
             if f.value.starts_with('-') {
+                if wrapper_exits(&f.value)
+                    || matches!(f.value.as_str(), "-h" | "-v")
+                    || (source == CliSource::Hook && !matches!(f.value.as_str(), "-y" | "--yes"))
+                {
+                    return None;
+                }
                 idx += 1;
                 continue;
             }
@@ -244,7 +312,14 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
 
     let cli_flag_idx = if bin_base == "node" {
         idx += 1;
-        while tokens.get(idx).is_some_and(|t| t.value.starts_with("--")) {
+        while let Some(flag) = tokens.get(idx).filter(|t| t.value.starts_with("--")) {
+            if flag.value == "--" {
+                idx += 1;
+                break;
+            }
+            if wrapper_exits(&flag.value) || source == CliSource::Hook {
+                return None;
+            }
             idx += 1;
         }
         let script = tokens.get(idx)?;
@@ -274,10 +349,48 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
         return None;
     }
     let subcmd = tokens.get(cli_flag_idx + 1)?.value.as_str();
-    let canonical = map_cli_alias(subcmd)?;
+    let tool = crate::runtime::resolve_cli_tool_alias(Some(subcmd))?;
+    let invoked_as_pack = crate::runtime::cli_runner::is_pack_alias(subcmd);
+    let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
+    let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
+    if source == CliSource::Hook {
+        if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
+            prefix.iter().enumerate().any(|(pos, tok)| {
+                tok.has_unquoted_glob
+                    || tok.has_outside_dquote_comma
+                    || tok.split_piece_starts_with_dash
+                    || (pos >= prefix_cmd_start && tok.outside_dquote_eq_count > 0)
+            })
+        }) {
+            return None;
+        }
+        let arg_meta: Vec<HookArgMeta<'_>> = arg_tokens
+            .iter()
+            .map(|tok| HookArgMeta {
+                value: tok.value.as_str(),
+                starts_quoted: tok.starts_quoted,
+                has_unquoted_glob: tok.has_unquoted_glob,
+                has_outside_dquote_comma: tok.has_outside_dquote_comma,
+                outside_dquote_eq_count: tok.outside_dquote_eq_count,
+                split_piece_starts_with_dash: tok.split_piece_starts_with_dash,
+            })
+            .collect();
+        if hook_args_could_skip_execution(tool, &arg_meta)
+            || crate::runtime::cli_runner::cli_args_abort_before_tool_exec(
+                tool,
+                invoked_as_pack,
+                &args,
+            )
+        {
+            return None;
+        }
+    } else if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
+        return None;
+    }
     Some(AgyFastCliInvocation {
-        tool: canonical,
-        args: strip_shell_redirections(tokens.get(cli_flag_idx + 2..).unwrap_or(&[])),
+        tool: tool.as_str(),
+        args,
+        invoked_as_pack,
     })
 }
 
@@ -286,11 +399,30 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
         return None;
     }
     for seg in split_unquoted_shell_segments(cmd) {
-        if let Some(inv) = parse_agy_fast_cli_segment(&seg) {
+        if seg.contains("--cli")
+            && let Some(inv) =
+                parse_agy_fast_cli_tokens(&tokenize_cli_segment(&seg), CliSource::Transcript)
+        {
             return Some(inv);
         }
     }
     None
+}
+
+/// Extract an `agy-fast --cli` tool name ONLY when the command is a printable-ASCII direct
+/// literal invocation — optionally preceded by a single literal `cd <dir> &&` — with no shell
+/// expansions, redirections, control characters, Unicode quote/separator ambiguity, arbitrary
+/// chained commands, or help/skip flags, guaranteeing that exit code 0 proves the CLI executed
+/// across POSIX `sh`, `bash`, `zsh`, PowerShell, and Windows `cmd.exe`.
+#[must_use]
+pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+    let segments = tokenize_guaranteed_hook_segments(cmd)?;
+    let cli_segment = match segments.as_slice() {
+        [only] => only,
+        [first, second] if is_safe_hook_cd_segment(first) => second,
+        _ => return None,
+    };
+    parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook).map(|inv| inv.tool)
 }
 
 fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {
@@ -403,134 +535,4 @@ pub(super) fn maybe_parse_json_value(val: &Value) -> Value {
         cur = parsed;
     }
     cur
-}
-
-/// Accumulates the facts that identify a session, one step at a time.
-#[derive(Debug, Default)]
-pub(super) struct IdentityScan {
-    has_user_request: bool,
-    has_swarm_worker_tool: bool,
-    has_subagent_signal: bool,
-    has_startup_snapshot: bool,
-}
-
-impl IdentityScan {
-    /// Whether steps of this type can change the identity.
-    pub(super) fn is_relevant(step_type: Option<&str>) -> bool {
-        matches!(
-            step_type,
-            Some("USER_INPUT" | "SYSTEM_MESSAGE" | "PLANNER_RESPONSE")
-        )
-    }
-
-    pub(super) fn observe(&mut self, step: &TranscriptStep) {
-        let content = step.content.as_ref().and_then(Value::as_str);
-        match step.step_type.as_deref() {
-            Some("USER_INPUT") => {
-                let text = content.unwrap_or("");
-                let has_media = step.media.as_ref().is_some_and(|m| !m.is_empty());
-                self.has_user_request |= has_media || !text.trim().is_empty();
-                self.has_startup_snapshot |=
-                    text.contains(STARTUP_SNAPSHOT_MARKER) && text.contains("SessionStart");
-            }
-            Some("SYSTEM_MESSAGE") => {
-                let Some(text) = content else { return };
-                self.has_startup_snapshot |= text.contains(STARTUP_SNAPSHOT_MARKER);
-                self.has_subagent_signal |= SUBAGENT_MESSAGE_SENDER_RE
-                    .as_ref()
-                    .and_then(|re| re.captures(text))
-                    .and_then(|caps| caps.get(1))
-                    .is_some_and(|sender| !sender.as_str().contains("/task-"));
-            }
-            Some("PLANNER_RESPONSE") => {
-                for call in step.tool_calls.iter().flatten() {
-                    match call.name.as_deref() {
-                        Some("read_board" | "post_message" | "swarm_wait") => {
-                            self.has_swarm_worker_tool = true;
-                        }
-                        Some("send_message") => self.has_subagent_signal = true,
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn finish(&self) -> SessionIdentity {
-        let kind = if self.has_user_request {
-            SessionKind::Main
-        } else if self.has_swarm_worker_tool {
-            SessionKind::Swarm
-        } else if self.has_subagent_signal {
-            SessionKind::Subagent
-        } else {
-            SessionKind::Main
-        };
-        SessionIdentity {
-            kind,
-            has_startup_snapshot: self.has_startup_snapshot,
-        }
-    }
-}
-
-#[must_use]
-pub fn classify_session_kind(steps: &[TranscriptStep]) -> SessionKind {
-    let mut scan = IdentityScan::default();
-    for step in steps {
-        scan.observe(step);
-    }
-    scan.finish().kind
-}
-
-#[must_use]
-pub fn session_uses_agy_fast(steps: &[TranscriptStep]) -> bool {
-    for step in steps {
-        if step.step_type.as_deref() != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        if let Some(calls) = &step.tool_calls
-            && calls
-                .iter()
-                .any(|c| extract_agy_fast_tool_name(c).is_some())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[must_use]
-pub fn filter_steps_by_time(
-    steps: &[TranscriptStep],
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-) -> LoadedSession {
-    let mut session = LoadedSession::new(steps.to_vec());
-    let window = TimeWindow { since_ms, until_ms };
-    session
-        .steps
-        .retain(|step| window.contains(step.created_at.as_deref()));
-    session
-}
-
-/// Inclusive step filter. An unbounded window also keeps steps without a timestamp.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct TimeWindow {
-    pub(super) since_ms: Option<i64>,
-    pub(super) until_ms: Option<i64>,
-}
-
-impl TimeWindow {
-    pub(super) fn is_unbounded(self) -> bool {
-        self.since_ms.is_none() && self.until_ms.is_none()
-    }
-
-    pub(super) fn contains(self, created_at: Option<&str>) -> bool {
-        self.is_unbounded()
-            || parse_time_ms(created_at).is_some_and(|ms| {
-                self.since_ms.is_none_or(|since| ms >= since)
-                    && self.until_ms.is_none_or(|until| ms <= until)
-            })
-    }
 }

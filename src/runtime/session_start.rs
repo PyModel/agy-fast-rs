@@ -232,6 +232,7 @@ fn emit_session_start_telemetry(
     emitted_bytes: usize,
     truncated: bool,
     failure: Option<&HookFailure>,
+    attribution: Option<&crate::utils::telemetry::EventAttribution>,
 ) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
@@ -259,6 +260,9 @@ fn emit_session_start_telemetry(
         false,
         &stats,
     );
+    if let Some(attr) = attribution {
+        ev.apply_attribution(attr);
+    }
     if let Some(failure) = failure {
         ev.ok = false;
         ev.error_code = Some(failure.code.to_owned());
@@ -267,9 +271,13 @@ fn emit_session_start_telemetry(
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
-fn emit_session_start_skip(started: std::time::Instant, failure: &HookFailure) {
+fn emit_session_start_skip(
+    started: std::time::Instant,
+    failure: &HookFailure,
+    attribution: Option<&crate::utils::telemetry::EventAttribution>,
+) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    emit_session_start_telemetry(&cwd, started, 0, false, Some(failure));
+    emit_session_start_telemetry(&cwd, started, 0, false, Some(failure), attribution);
 }
 
 /// Joins the stable sections, the notices and then the Git state, which changes the most. The second
@@ -314,10 +322,12 @@ async fn run_session_start_with_read(
         Ok(payload) => payload,
         Err(failure) => {
             write_payload("{}\n");
-            emit_session_start_skip(started, &failure);
+            emit_session_start_skip(started, &failure, None);
             return 0;
         }
     };
+
+    let attribution = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
 
     let plugin_dir = default_plugin_root();
     let Some(workspace_dir) = resolve_session_workspace_dir(payload, &plugin_dir, None) else {
@@ -328,6 +338,7 @@ async fn run_session_start_with_read(
                 code: "no_workspace",
                 summary: "no existing workspace path".to_owned(),
             },
+            Some(&attribution),
         );
         return 0;
     };
@@ -444,7 +455,7 @@ async fn run_session_start_with_read(
     let (message_text, truncated) = assemble_message(snapshot_opt, &notices);
     if message_text.is_empty() {
         write_payload("{}\n");
-        emit_session_start_telemetry(&workspace_dir, started, 0, false, None);
+        emit_session_start_telemetry(&workspace_dir, started, 0, false, None, Some(&attribution));
         return 0;
     }
 
@@ -465,7 +476,14 @@ async fn run_session_start_with_read(
         write_payload("{}\n");
         3
     };
-    emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated, None);
+    emit_session_start_telemetry(
+        &workspace_dir,
+        started,
+        serialized_len,
+        truncated,
+        None,
+        Some(&attribution),
+    );
     0
 }
 

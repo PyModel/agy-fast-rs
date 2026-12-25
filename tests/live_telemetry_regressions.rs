@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 use agy_fast::phase2::benchmark::{
     AnalyzeOptions, LoadedSession, analyze_paths_by_usage, analyze_transcript_sessions,
-    collect_transcript_files, filter_steps_by_time, format_usage_split_markdown,
-    parse_transcript_jsonl,
+    collect_transcript_files, format_usage_split_markdown, load_transcript_jsonl,
 };
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::run_checks::run_checks;
@@ -456,7 +455,7 @@ fn d3_analyzer_counts_empty_queries_as_corrupted_like_empty_edits() {
         ),
     ]
     .join("\n");
-    let metrics = analyze_transcript_sessions(&[LoadedSession::new(parse_transcript_jsonl(&raw))]);
+    let metrics = analyze_transcript_sessions(&[load_transcript_jsonl(&raw)]);
     assert_eq!(metrics.agy_corrupted_arg_calls, 3);
 }
 
@@ -664,9 +663,7 @@ fn d8_windowed_analysis_matches_a_full_parse() -> TestResult {
     names.sort_by_key(|(name, ..)| *name);
     let reference: Vec<LoadedSession> = names
         .iter()
-        .map(|(_, lines, _)| {
-            filter_steps_by_time(&parse_transcript_jsonl(&lines.join("\n")), since, None)
-        })
+        .map(|(_, lines, _)| load_transcript_jsonl(&lines.join("\n")).filter_by_time(since, None))
         .collect();
     assert_eq!(split.overall, analyze_transcript_sessions(&reference));
     assert_eq!(split.overall.sessions, 4);

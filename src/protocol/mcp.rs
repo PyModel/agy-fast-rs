@@ -17,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
+use crate::utils::telemetry::TraceContext;
 use crate::utils::utf16::js_trim;
 
 /// Maximum permitted `NDJSON` line or `Content-Length` payload size in bytes (64 MiB).
@@ -161,6 +162,7 @@ struct PendingRoots {
 type Delivery = Box<dyn FnOnce() + Send>;
 tokio::task_local! {
     static ON_DELIVERY: std::cell::Cell<Option<Delivery>>;
+    static REQUEST_TRACE_CONTEXT: TraceContext;
     /// ID of the request that the running tool answers. It uses part of the reply limit.
     static REPLY_ID: Value;
 }
@@ -168,6 +170,17 @@ tokio::task_local! {
 /// A tool may defer state changes until its entire result survives framing and flush.
 pub(crate) fn on_delivery(callback: impl FnOnce() + Send + 'static) {
     let _ = ON_DELIVERY.try_with(|slot| slot.set(Some(Box::new(callback))));
+}
+
+/// Request-scoped SEP-414 `_meta` trace context for the currently executing MCP `tools/call`.
+///
+/// Strictly isolated per JSON-RPC request; never leaks across interleaved calls on one stdio pipe.
+#[must_use]
+pub(crate) fn current_request_trace_context() -> Option<TraceContext> {
+    REQUEST_TRACE_CONTEXT
+        .try_with(|ctx| (!ctx.is_empty()).then(|| ctx.clone()))
+        .ok()
+        .flatten()
 }
 
 struct OutgoingFrame {
@@ -233,6 +246,7 @@ struct ServerInner {
     roots_timeout_ms: u64,
     max_frame_bytes: usize,
     state: Mutex<ServerState>,
+    delivery_barrier: Arc<tokio::sync::Mutex<()>>,
     roots_notify: Notify,
     tool_semaphore: Arc<Semaphore>,
     pending_tool_semaphore: Arc<Semaphore>,
@@ -244,6 +258,7 @@ struct PendingToolCall {
     args: Map<String, Value>,
     wait_roots_seq: Option<u64>,
     progress_token: Option<Value>,
+    trace_context: TraceContext,
     use_content_length: bool,
     _pending_permit: OwnedSemaphorePermit,
 }
@@ -303,7 +318,7 @@ fn request_id_key(id: &Value) -> Option<String> {
 
 enum PreparedDispatch {
     Ready(Option<Value>),
-    Pending(PendingToolCall),
+    Pending(Box<PendingToolCall>),
 }
 
 /// Async MCP stdio `JSON-RPC` 2.0 server.
@@ -386,11 +401,17 @@ impl McpStdioServer {
                 roots_timeout_ms,
                 max_frame_bytes,
                 state: Mutex::new(ServerState::default()),
+                delivery_barrier: Arc::default(),
                 roots_notify: Notify::new(),
                 tool_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS)),
                 pending_tool_semaphore: Arc::new(Semaphore::new(MAX_PENDING_TOOL_CALLS)),
             }),
         }
+    }
+
+    /// Wait on this barrier before consulting state published by a delivery callback.
+    pub(crate) fn delivery_barrier(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.inner.delivery_barrier)
     }
 
     /// Register a tool in deterministic insertion order for `tools/list`.
@@ -426,7 +447,7 @@ impl McpStdioServer {
         match prepared {
             PreparedDispatch::Ready(resp) => resp,
             PreparedDispatch::Pending(call) => {
-                let frame = execute_tool_call(&self.inner, call, None).await;
+                let frame = execute_tool_call(&self.inner, *call, None).await;
                 for deliver in frame.deliveries {
                     deliver();
                 }
@@ -529,6 +550,13 @@ impl McpStdioServer {
                         frame_buf.extend_from_slice(serialized.as_bytes());
                         frame_buf.push(b'\n');
                     }
+                    // A peer can see the last byte before flush completes. Keep dependent
+                    // reads behind this frame until its callbacks run or the write fails.
+                    let _delivery = if frame.deliveries.is_empty() {
+                        None
+                    } else {
+                        Some(self.inner.delivery_barrier.lock().await)
+                    };
                     if output.write_all(&frame_buf).await.is_err() || output.flush().await.is_err()
                     {
                         break;
@@ -764,7 +792,7 @@ async fn dispatch_raw_json(
                 PreparedDispatch::Pending(call) => {
                     slots.push(None);
                     let call_id = call.id.clone();
-                    let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
+                    let guard = spawn_tracked_tool_call(inner, *call, out_tx.clone());
                     pending_tasks.push((idx, call_id, guard));
                 }
             }
@@ -815,7 +843,7 @@ async fn dispatch_raw_json(
                 let _ = out_tx.send(frame).await;
             }
             let call_id = call.id.clone();
-            let guard = spawn_tracked_tool_call(inner, call, out_tx.clone());
+            let guard = spawn_tracked_tool_call(inner, *call, out_tx.clone());
             let tx_clone = out_tx.clone();
             join_set.spawn(async move {
                 match guard.join().await {

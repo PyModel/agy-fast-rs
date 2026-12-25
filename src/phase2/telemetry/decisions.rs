@@ -437,6 +437,7 @@ mod tests {
             total_bytes: 0,
             read_errors: 0,
             gap_markers: Vec::new(),
+            hook_attributions: Vec::new(),
         };
         aggregate_events(&read, filter)
     }

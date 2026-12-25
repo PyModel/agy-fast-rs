@@ -6,7 +6,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::cli_parse::IdentityScan;
+use super::session_identity::IdentityScan;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +77,11 @@ pub struct LoadedSession {
 }
 
 impl LoadedSession {
+    /// Build a [`LoadedSession`] from already-parsed steps.
+    ///
+    /// Prefer [`super::load_transcript_jsonl`] or [`super::load_transcript_jsonl_file`] when
+    /// loading raw JSONL so malformed, oversized, or non-UTF-8 lines before the first
+    /// `PLANNER_RESPONSE` keep `startup_model` unestablished.
     #[must_use]
     pub fn new(steps: Vec<TranscriptStep>) -> Self {
         let mut scan = IdentityScan::default();
@@ -90,10 +95,13 @@ impl LoadedSession {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionIdentity {
     pub kind: SessionKind,
     pub has_startup_snapshot: bool,
+    /// Canonical model from the transcript's very first `PLANNER_RESPONSE` (before time-window
+    /// filtering), or `None` when unknown or unestablished.
+    pub startup_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +118,13 @@ pub struct CacheMissAttribution {
     pub total: u64,
     pub plan_mode_switch: u64,
     pub model_switch: u64,
+    /// Subset of `model_switch` where the model changed mid-turn without an intervening `USER_INPUT`
+    /// (Orchestrator Planner↔Executor handoffs or automatic mid-turn switches).
+    #[serde(default)]
+    pub orchestrator_handoff: u64,
+    /// Subset of `model_switch` where the model changed across a `USER_INPUT` turn boundary.
+    #[serde(default)]
+    pub manual_model_switch: u64,
     pub error_retry: u64,
     pub active_slow_gap: u64,
     pub idle_or_wait_gap: u64,
@@ -437,6 +452,10 @@ pub(super) const CLI_EDIT_VALUE_FLAGS: &[&str] = &[
     "--max-verify-chars",
 ];
 pub(super) const CLI_SLICE_VALUE_FLAGS: &[&str] = &[
+    "--session",
+    "-p",
+    "--pack",
+    "--path",
     "--cwd",
     "--max-chars",
     "--json",
@@ -479,10 +498,6 @@ pub(super) static FD_TARGET_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:\d+|-)$").ok());
 pub(super) static GIT_TAG_N_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^-n\d*$").ok());
-pub(super) static BARE_REDIRECT_OP_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:\d*(?:>>?|<<-?|<>|<<<|[<>]&)|&>>?)$").ok());
-pub(super) static ANY_REDIRECT_TOKEN_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:\d*[<>]|&>)").ok());
 pub(super) static ENV_ASSIGN_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").ok());
 pub(super) static FAST_SERVER_RE: LazyLock<Option<Regex>> =

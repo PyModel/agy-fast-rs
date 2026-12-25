@@ -180,7 +180,7 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 } else {
                     format!("exit code {code}")
                 };
-                let ev = crate::utils::telemetry::build_event(
+                let mut ev = crate::utils::telemetry::build_event(
                     crate::utils::telemetry::TelemetrySurface::Cli,
                     first_cli,
                     &cwd,
@@ -192,6 +192,12 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                     code != 0,
                     &stats,
                 );
+                let trace_ctx = crate::utils::telemetry::TraceContext::from_env_map(None);
+                if !trace_ctx.is_empty() {
+                    let attr =
+                        crate::utils::telemetry::EventAttribution::from_trace_context(&trace_ctx);
+                    ev.apply_attribution(&attr);
+                }
                 crate::utils::telemetry::write_oneshot_event(&ev, &paths);
             }
             ExitCode::from(code)

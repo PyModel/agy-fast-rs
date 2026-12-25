@@ -244,6 +244,89 @@ pub(super) fn is_bool_long_flag(flag: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolFlagArity {
+    Value,
+    Bool,
+}
+
+/// Exact flag arity for `tool`, matching `parse::parse_tool_flags` (excluding `-h`/`--help`).
+pub(super) fn tool_flag_arity(tool: CliCanonicalTool, flag: &str) -> Option<ToolFlagArity> {
+    match flag {
+        "--cwd" | "--max-chars" | "--maxChars" | "--json" | "--json-b64" | "--file"
+        | "--from-file" => return Some(ToolFlagArity::Value),
+        "--stdin" => return Some(ToolFlagArity::Bool),
+        _ => {}
+    }
+    match tool {
+        CliCanonicalTool::BatchSearch => {
+            if is_batch_search_value_long_flag(flag)
+                || matches!(flag, "-t" | "-r" | "-s" | "-g" | "-f" | "-q" | "-p" | "-C")
+            {
+                Some(ToolFlagArity::Value)
+            } else if matches!(
+                flag,
+                "-i" | "--ignore-case"
+                    | "--ignoreCase"
+                    | "--multiline"
+                    | "--enclosing"
+                    | "--dedup"
+                    | "--group-noisy"
+                    | "--groupNoisy"
+            ) {
+                Some(ToolFlagArity::Bool)
+            } else {
+                None
+            }
+        }
+        CliCanonicalTool::QuickOutline => match flag {
+            "--mode" => Some(ToolFlagArity::Value),
+            "--skeleton" => Some(ToolFlagArity::Bool),
+            _ => None,
+        },
+        CliCanonicalTool::ReadSlices => match flag {
+            "--outline" | "-o" | "--symbol" | "-s" | "--pack" | "--path" | "-p" | "--session" => {
+                Some(ToolFlagArity::Value)
+            }
+            "--delta" => Some(ToolFlagArity::Bool),
+            _ => None,
+        },
+        CliCanonicalTool::RunChecks => match flag {
+            "--output-mode" | "--outputMode" | "--concurrency" | "--timeout" | "--timeout-sec"
+            | "--timeoutSec" => Some(ToolFlagArity::Value),
+            "--compact" | "--full" | "--fail-fast" | "--failFast" => Some(ToolFlagArity::Bool),
+            _ => None,
+        },
+        CliCanonicalTool::ApplyEdits => match flag {
+            "--path"
+            | "--old"
+            | "--new"
+            | "--start-line"
+            | "--startLine"
+            | "--end-line"
+            | "--endLine"
+            | "--verify"
+            | "--verify-timeout"
+            | "--verify-timeout-sec"
+            | "--verifyTimeout"
+            | "--verifyTimeoutSec"
+            | "--max-verify-chars"
+            | "--maxVerifyChars" => Some(ToolFlagArity::Value),
+            "--replace-all" | "--replaceAll" | "--best-effort" | "--bestEffort" | "--dry-run"
+            | "--dryRun" | "--diff" => Some(ToolFlagArity::Bool),
+            _ => None,
+        },
+    }
+}
+
+/// Whether `parse::parse_tool_flags` splits `--<flag>=<val>` inline for `tool`.
+pub(super) fn is_tool_inline_long_flag(tool: CliCanonicalTool, flag: &str) -> bool {
+    flag.starts_with("--")
+        && flag.len() > 2
+        && (is_value_long_flag(flag) || is_bool_long_flag(flag))
+        && tool_flag_arity(tool, flag).is_some()
+}
+
 pub(super) fn is_known_batch_search_flag_token(token: &str) -> bool {
     if matches!(
         token,
@@ -452,6 +535,27 @@ pub(super) struct ParsedCliOptions {
     pub(super) verify: Option<String>,
     pub(super) verify_timeout_sec: Option<i64>,
     pub(super) max_verify_chars: Option<i64>,
+}
+
+impl ParsedCliOptions {
+    pub(super) fn has_shorthand_args(&self) -> bool {
+        !self.positionals.is_empty()
+            || !self.search_queries.is_empty()
+            || !self.outline_files.is_empty()
+            || self.trailing_search_type.is_some()
+            || !self.trailing_search_mods.is_empty()
+            || !self.symbol_specs.is_empty()
+            || self.pack_query.is_some()
+            || self.pack_path.is_some()
+            || !self.inline_edits.is_empty()
+    }
+
+    pub(super) fn explicit_json_sources(&self) -> usize {
+        usize::from(self.json_raw.is_some())
+            + usize::from(self.json_b64_raw.is_some())
+            + usize::from(self.input_file.is_some())
+            + usize::from(self.explicit_stdin)
+    }
 }
 
 pub(super) fn flush_pending_hunk(

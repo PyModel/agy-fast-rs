@@ -72,6 +72,12 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
         error_code: (!ok).then(|| "tool_error".to_owned()),
         error_summary: summary.map(sanitize_diagnostic_summary),
         dropped: 0,
+        model: None,
+        effort: None,
+        session_key: None,
+        root_session_key: None,
+        trace_id: None,
+        observed_tool: None,
     }
 }
 
@@ -139,34 +145,10 @@ fn http_request(
 
 #[path = "support/sse.rs"]
 mod sse;
+#[path = "support/urls.rs"]
+mod urls;
 use sse::read_next_sse_versions;
-
-const ALLOWED_ISSUE_ORIGIN: &str = "https://github.com/PyModel/agy-fast-rs/issues";
-
-fn assert_only_allowed_https_urls(body: &str, path: &str, allowed: &[&str]) {
-    let mut found = Vec::new();
-    let mut rest = body;
-    while let Some(idx) = rest.find("https://") {
-        let candidate = &rest[idx..];
-        let delimiter = rest[..idx].chars().next_back();
-        let url = match delimiter {
-            Some(quote @ ('"' | '\'' | '`')) => candidate.split(quote).next().unwrap_or_default(),
-            _ => candidate.split_whitespace().next().unwrap_or_default(),
-        };
-        assert!(
-            allowed.contains(&url),
-            "unexpected https:// URL {url:?} in {path}; allowed: {allowed:?}"
-        );
-        found.push(url);
-        rest = &candidate["https://".len()..];
-    }
-    if !allowed.is_empty() {
-        assert!(
-            !found.is_empty(),
-            "expected pinned issue origin in {path}, found none"
-        );
-    }
-}
+use urls::{ALLOWED_ISSUE_ORIGIN, assert_only_allowed_https_urls};
 
 #[test]
 #[should_panic(expected = "unexpected https:// URL")]

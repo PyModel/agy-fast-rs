@@ -427,7 +427,10 @@ async fn mcp_delta_never_hides_wire_truncated_ranges_or_shares_cli_history() -> 
     use agy_fast::protocol::mcp::McpFraming;
     use agy_fast::runtime::{AgyFastServerOptions, create_agy_fast_server};
     let tmp = tempfile::tempdir()?;
-    let server = create_agy_fast_server(AgyFastServerOptions::default())?;
+    let server = create_agy_fast_server(AgyFastServerOptions {
+        env: Some([("AGY_FAST_TELEMETRY".to_owned(), "0".to_owned())].into()),
+        ..AgyFastServerOptions::default()
+    })?;
     let call = |id: usize, args: Value| {
         server.handle_message(
         json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"read_slices","arguments":args}}),
@@ -553,4 +556,87 @@ fn delta_spill_explains_how_to_recover_unchanged_ranges() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn delta_read_waits_for_visible_frame_to_finish_flushing() -> TestResult {
+    use agy_fast::protocol::mcp::McpFraming;
+    use agy_fast::runtime::{AgyFastServerOptions, create_agy_fast_server};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+    use tokio::sync::oneshot;
+
+    struct ControlledOutput {
+        written: Option<oneshot::Sender<Vec<u8>>>,
+        flush: oneshot::Receiver<bool>,
+    }
+    impl AsyncWrite for ControlledOutput {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(written) = self.written.take() {
+                let _ = written.send(buf.to_vec());
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            match std::task::ready!(Pin::new(&mut self.flush).poll(cx)) {
+                Ok(true) => Poll::Ready(Ok(())),
+                _ => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("frame.txt"), "first line\nsecond line\n")?;
+        let request = |id: usize| json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {
+                "name": "read_slices",
+                "arguments": {"cwd": tmp.path(), "lineRanges": ["frame.txt:1-2"], "delta": true}
+            }
+        });
+        for success in [false, true] {
+            let server = create_agy_fast_server(AgyFastServerOptions {
+                env: Some([("AGY_FAST_TELEMETRY".to_owned(), "0".to_owned())].into()),
+                ..AgyFastServerOptions::default()
+            })?;
+            let (written, frame) = oneshot::channel();
+            let (finish, flush) = oneshot::channel();
+            let output = ControlledOutput { written: Some(written), flush };
+            let listener = server.clone();
+            let input = format!("{}\n", request(1));
+            let task = tokio::spawn(async move { listener.listen(input.as_bytes(), output).await });
+            let first: Value = serde_json::from_slice(&frame.await?)?;
+            assert!(first["result"]["content"][0]["text"].as_str().is_some_and(|s| s.contains("first line")), "{first}");
+
+            let second = server.handle_message(request(2), McpFraming::Ndjson);
+            tokio::pin!(second);
+            tokio::select! {
+                biased;
+                response = &mut second => return Err(format!("read completed before flush: {response:?}").into()),
+                () = std::future::ready(()) => {}
+            }
+            // Drain any work the second handler submitted to the single blocking worker.
+            tokio::task::spawn_blocking(|| ()).await?;
+            finish.send(success).map_err(|_| "listener ended before flush")?;
+            task.await?;
+            let response = second.await.ok_or("missing second response")?;
+            let text = response["result"]["content"][0]["text"].as_str().ok_or("missing slice")?;
+            assert_eq!(text.contains("already read in session"), success, "{text}");
+            assert_eq!(text.contains("first line"), !success, "{text}");
+        }
+        Ok(())
+    })
 }

@@ -1,19 +1,19 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::utils::fs_utils::{detect_utf16_bom, resolve_path};
 use crate::utils::read_session::ActiveReadSession;
 use crate::utils::utf16::js_trim;
 
-use super::flags::{CliSearchQuery, InlineEditFileSpec, ParsedCliOptions};
+use super::flags::ParsedCliOptions;
 use super::parse::parse_tool_flags;
+use super::payload::{build_tool_payload, validate_inline_json_input, validate_json_cwd};
 use super::{
-    CliCanonicalTool, LINE_RANGE_SUFFIX_RE, MAX_CLI_STDIN_BYTES, decode_json_base64_payload,
-    format_cli_usage, parse_json_payload, re_is_match, read_stdin_text, resolve_cli_tool_alias,
-    should_cli_exit_non_zero, unknown_command_hint,
+    CliCanonicalTool, MAX_CLI_STDIN_BYTES, format_cli_usage, parse_json_payload, read_stdin_text,
+    resolve_cli_tool_alias, should_cli_exit_non_zero, unknown_command_hint,
 };
 
 async fn read_input_file_payload(
@@ -299,31 +299,20 @@ fn run_sync_outline_or_slice(
     json_input: Option<Map<String, Value>>,
     effective_cwd: &Path,
 ) -> Result<CliToolExecution, String> {
-    let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
+    if !matches!(
+        tool,
+        CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices
+    ) {
+        return Err("Error: unsupported synchronous --cli tool.".to_owned());
+    }
+    let mut payload = build_tool_payload(tool, invoked_as_pack, opts, json_input)
+        .map_err(|msg| format!("Error: {msg}"))?;
+    payload.insert(
+        "cwd".to_owned(),
+        Value::String(effective_cwd.to_string_lossy().into_owned()),
+    );
     match tool {
         CliCanonicalTool::QuickOutline => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                if opts.positionals.is_empty() {
-                    return Err(
-                        "Error: 'outline' requires one or more file paths (e.g. --cli outline src/a.ts src/b.ts) or JSON input.".to_owned(),
-                    );
-                }
-                let mut map = Map::new();
-                map.insert(
-                    "paths".to_owned(),
-                    Value::Array(opts.positionals.into_iter().map(Value::String).collect()),
-                );
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(mode) = opts.outline_mode {
-                payload.insert("mode".to_owned(), Value::String(mode.to_owned()));
-            }
-            if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
-            }
             let res =
                 crate::tools::read_slices::run_quick_outline_detailed(&payload, effective_cwd);
             Ok(CliToolExecution {
@@ -335,106 +324,6 @@ fn run_sync_outline_or_slice(
             })
         }
         CliCanonicalTool::ReadSlices => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else if invoked_as_pack || opts.pack_query.is_some() {
-                if !opts.outline_files.is_empty() || !opts.symbol_specs.is_empty() {
-                    return Err(
-                        "Error: cannot combine '--pack' with '--outline' or '--symbol'.".to_owned(),
-                    );
-                }
-                if !invoked_as_pack && !opts.positionals.is_empty() {
-                    return Err(
-                        "Error: cannot combine '--pack' with positional lineRanges/symbol arguments."
-                            .to_owned(),
-                    );
-                }
-                if invoked_as_pack && opts.pack_query.is_some() && !opts.positionals.is_empty() {
-                    return Err(
-                        "Error: pass the pack query either positionally (--cli pack \"<query>\") or via --pack \"<query>\", not both."
-                            .to_owned(),
-                    );
-                }
-                let raw_query = opts
-                    .pack_query
-                    .unwrap_or_else(|| opts.positionals.join(" "));
-                if js_trim(&raw_query).is_empty() {
-                    return Err(
-                        "Error: 'pack' requires a non-empty query string (e.g. --cli pack \"invoice tax\" [--path src] [--max-chars 4000])."
-                            .to_owned(),
-                    );
-                }
-                let mut pack_obj = Map::new();
-                pack_obj.insert("query".to_owned(), Value::String(raw_query));
-                if let Some(path) = opts.pack_path {
-                    pack_obj.insert("path".to_owned(), Value::String(path));
-                }
-                let mut map = Map::new();
-                map.insert("pack".to_owned(), Value::Object(pack_obj));
-                map
-            } else {
-                if opts.pack_path.is_some() {
-                    return Err(
-                        "Error: '--path' on 'read_slices' requires '--pack <query>' (or '--cli pack')."
-                            .to_owned(),
-                    );
-                }
-                let mut auto_symbols = opts.symbol_specs;
-                let mut line_ranges = Vec::new();
-                for pos in opts.positionals {
-                    let trimmed_pos = js_trim(&pos);
-                    if trimmed_pos.contains("::")
-                        || (trimmed_pos.contains('#')
-                            && !re_is_match(LINE_RANGE_SUFFIX_RE.as_ref(), trimmed_pos))
-                    {
-                        auto_symbols.push(pos);
-                    } else {
-                        line_ranges.push(pos);
-                    }
-                }
-                if line_ranges.is_empty()
-                    && opts.outline_files.is_empty()
-                    && auto_symbols.is_empty()
-                {
-                    return Err(
-                        "Error: 'slice' requires lineRanges specs (e.g. src/a.ts:1-60), symbol specs (e.g. src/a.ts::fn), --outline <file>, --symbol <path::sym>, --pack <query>, or JSON input.".to_owned(),
-                    );
-                }
-                let mut map = Map::new();
-                if !opts.outline_files.is_empty() {
-                    map.insert(
-                        "outlines".to_owned(),
-                        Value::Array(opts.outline_files.into_iter().map(Value::String).collect()),
-                    );
-                }
-                if !auto_symbols.is_empty() {
-                    map.insert(
-                        "symbols".to_owned(),
-                        Value::Array(auto_symbols.into_iter().map(Value::String).collect()),
-                    );
-                }
-                if !line_ranges.is_empty() {
-                    map.insert(
-                        "lineRanges".to_owned(),
-                        Value::Array(line_ranges.into_iter().map(Value::String).collect()),
-                    );
-                }
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(delta) = opts.delta {
-                payload.insert("delta".to_owned(), Value::Bool(delta));
-            }
-            if let Some(session) = opts.session {
-                payload.insert("session".to_owned(), Value::String(session));
-            }
-            if let Some(mc) = opts.max_chars {
-                if let Some(pack) = payload.get_mut("pack").and_then(Value::as_object_mut) {
-                    pack.insert("maxChars".to_owned(), json!(mc));
-                } else {
-                    payload.insert("maxChars".to_owned(), json!(mc));
-                }
-            }
             let (res, session) =
                 crate::tools::read_slices::prepare_read_slices(&payload, effective_cwd, None);
             Ok(CliToolExecution {
@@ -462,7 +351,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     }
     let cmd_str = cmd_arg?;
     let rest = args.get(1..).unwrap_or(&[]);
-    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
+    let invoked_as_pack = super::is_pack_alias(cmd_str);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return Some(fail_with_stderr(
@@ -506,52 +395,13 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     if opts.input_file.is_some() || opts.explicit_stdin {
         return None;
     }
-    let has_shorthand_args = !opts.positionals.is_empty()
-        || !opts.outline_files.is_empty()
-        || !opts.symbol_specs.is_empty()
-        || opts.pack_query.is_some()
-        || opts.pack_path.is_some();
-    let inline_json_sources =
-        usize::from(opts.json_raw.is_some()) + usize::from(opts.json_b64_raw.is_some());
-    if !has_shorthand_args && inline_json_sources == 0 {
+    if !opts.has_shorthand_args() && opts.explicit_json_sources() == 0 {
         return None;
     }
-    if inline_json_sources > 1 {
-        return Some(fail_with_stderr(
-            "Error: Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64').",
-            cli_cwd,
-        ));
-    }
-    if inline_json_sources > 0 && has_shorthand_args {
-        return Some(fail_with_stderr(
-            "Error: Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags.",
-            cli_cwd,
-        ));
-    }
-    let json_input = if let Some(ref raw) = opts.json_raw {
-        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        match parse_json_payload(stripped, tool) {
-            Ok(v) => Some(v),
-            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
-        }
-    } else if let Some(ref raw) = opts.json_b64_raw {
-        match decode_json_base64_payload(raw, tool) {
-            Ok(v) => Some(v),
-            Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
-        }
-    } else {
-        None
+    let json_input = match validate_inline_json_input(tool, &opts) {
+        Ok(v) => v,
+        Err(msg) => return Some(fail_with_stderr(&format!("Error: {msg}"), cli_cwd)),
     };
-    if let Some(ref map) = json_input
-        && let Some(cwd_val) = map.get("cwd")
-        && !cwd_val.is_null()
-        && !cwd_val.is_string()
-    {
-        return Some(fail_with_stderr(
-            "Error: 'cwd' in JSON input must be a string.",
-            cli_cwd,
-        ));
-    }
     let json_cwd = json_input
         .as_ref()
         .and_then(|m| m.get("cwd"))
@@ -586,7 +436,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         return CliRunOutcome::help();
     };
     let rest = args.get(1..).unwrap_or(&[]);
-    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
+    let invoked_as_pack = super::is_pack_alias(cmd_str);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return fail_with_stderr(
@@ -621,57 +471,30 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         .filter(|s| !s.is_empty())
         .map(|c| resolve_path(c, Some(&default_cwd)));
 
-    let has_shorthand_args = !opts.positionals.is_empty()
-        || !opts.search_queries.is_empty()
-        || !opts.outline_files.is_empty()
-        || opts.trailing_search_type.is_some()
-        || !opts.trailing_search_mods.is_empty()
-        || !opts.symbol_specs.is_empty()
-        || opts.pack_query.is_some()
-        || opts.pack_path.is_some()
-        || !opts.inline_edits.is_empty();
-
-    let explicit_json_sources = usize::from(opts.json_raw.is_some())
-        + usize::from(opts.json_b64_raw.is_some())
-        + usize::from(opts.input_file.is_some())
-        + usize::from(opts.explicit_stdin);
-
     let json_input_res: Result<Option<Map<String, Value>>, String> = async {
-        if explicit_json_sources > 1 {
-            return Err(
-                "Cannot combine '--json', '--file'/'--from-file', and '--stdin' (or '--json-b64')."
-                    .to_owned(),
-            );
+        if let Some(map) = validate_inline_json_input(tool, &opts)? {
+            return Ok(Some(map));
         }
-        if explicit_json_sources > 0 && has_shorthand_args {
-            return Err(
-                "Cannot combine JSON input ('--json'/'--json-b64'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline/edit flags."
-                    .to_owned(),
-            );
-        }
-        if let Some(ref raw) = opts.json_raw {
-            let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-            Ok(Some(parse_json_payload(stripped, tool)?))
-        } else if let Some(ref raw) = opts.json_b64_raw {
-            Ok(Some(decode_json_base64_payload(raw, tool)?))
-        } else if let Some(ref file) = opts.input_file {
-            Ok(Some(
-                read_input_file_payload(file, opts.cwd.as_deref(), &default_cwd, tool).await?,
-            ))
-        } else if opts.explicit_stdin || !has_shorthand_args {
+        let loaded = if let Some(ref file) = opts.input_file {
+            Some(read_input_file_payload(file, opts.cwd.as_deref(), &default_cwd, tool).await?)
+        } else if opts.explicit_stdin || !opts.has_shorthand_args() {
             let raw_stdin = read_stdin_text(opts.explicit_stdin).await?;
             let stripped = raw_stdin.strip_prefix('\u{feff}').unwrap_or(&raw_stdin);
             let trimmed = js_trim(stripped);
             if !trimmed.is_empty() {
-                Ok(Some(parse_json_payload(trimmed, tool)?))
+                Some(parse_json_payload(trimmed, tool)?)
             } else if opts.explicit_stdin {
-                Err("'--stdin' was specified but stdin is empty.".to_owned())
+                return Err("'--stdin' was specified but stdin is empty.".to_owned());
             } else {
-                Ok(None)
+                None
             }
         } else {
-            Ok(None)
+            None
+        };
+        if let Some(ref map) = loaded {
+            validate_json_cwd(map)?;
         }
+        Ok(loaded)
     }
     .await;
 
@@ -679,14 +502,6 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         Ok(val) => val,
         Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), cli_cwd),
     };
-
-    if let Some(ref map) = json_input
-        && let Some(cwd_val) = map.get("cwd")
-        && !cwd_val.is_null()
-        && !cwd_val.is_string()
-    {
-        return fail_with_stderr("Error: 'cwd' in JSON input must be a string.", cli_cwd);
-    }
 
     let json_cwd = json_input
         .as_ref()
@@ -698,50 +513,14 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
     let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();
 
+    let mut payload = match build_tool_payload(tool, invoked_as_pack, opts, json_input) {
+        Ok(payload) => payload,
+        Err(msg) => return fail_with_stderr(&format!("Error: {msg}"), Some(effective_cwd)),
+    };
+    payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
+
     let exec = match tool {
         CliCanonicalTool::BatchSearch => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                let mut queries: Vec<CliSearchQuery> = opts
-                    .search_queries
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, mut q)| {
-                        if let Some(tt) = opts.trailing_search_type
-                            && opts.implicit_type_query_indices.contains(&idx)
-                        {
-                            q.query_type = tt;
-                        }
-                        q
-                    })
-                    .collect();
-                for pat in opts.positionals {
-                    queries.push(CliSearchQuery::new(
-                        opts.trailing_search_type.unwrap_or("text"),
-                        pat,
-                    ));
-                }
-                for q in &mut queries {
-                    q.apply_modifiers(&opts.trailing_search_mods);
-                }
-                if queries.is_empty() {
-                    return fail_with_stderr(
-                        "Error: 'search' requires at least one query (--text/--regex/--symbol/--related/--bm25/--impact/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).",
-                        Some(effective_cwd),
-                    );
-                }
-                let mut map = Map::new();
-                map.insert(
-                    "queries".to_owned(),
-                    Value::Array(queries.iter().map(CliSearchQuery::to_json).collect()),
-                );
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
-            }
             let res = crate::tools::batch_search::run_batch_search(&payload, &effective_cwd).await;
             CliToolExecution {
                 session: ActiveReadSession::Noop,
@@ -751,67 +530,29 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
                 all_sections_failed: None,
             }
         }
-        CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices => {
-            match run_sync_outline_or_slice(tool, invoked_as_pack, opts, json_input, &effective_cwd)
-            {
-                Ok(res) => res,
-                Err(msg) => return fail_with_stderr(&msg, Some(effective_cwd)),
+        CliCanonicalTool::QuickOutline => {
+            let res =
+                crate::tools::read_slices::run_quick_outline_detailed(&payload, &effective_cwd);
+            CliToolExecution {
+                session: ActiveReadSession::Noop,
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: Some(res.all_sections_failed),
+            }
+        }
+        CliCanonicalTool::ReadSlices => {
+            let (res, session) =
+                crate::tools::read_slices::prepare_read_slices(&payload, &effective_cwd, None);
+            CliToolExecution {
+                session,
+                payload,
+                text: res.text,
+                is_error: res.is_error,
+                all_sections_failed: Some(res.all_sections_failed),
             }
         }
         CliCanonicalTool::ApplyEdits => {
-            if !opts.inline_edits.is_empty()
-                && let Some(first_pos) = opts.positionals.first()
-            {
-                return fail_with_stderr(
-                    &format!(
-                        "Error: Unexpected positional argument '{first_pos}' for 'edit'. Pass target file via '--path <file>'."
-                    ),
-                    Some(effective_cwd),
-                );
-            }
-            if json_input.is_none() && opts.inline_edits.is_empty() {
-                return fail_with_stderr(
-                    "Error: 'edit' requires inline flags (--path <file> --old <target> --new <replacement>) or JSON input via --from-file <edits.json>, --json '<json>', --json-b64 <base64>, or --stdin (e.g. {\"edits\":[...],\"bestEffort\":true}).",
-                    Some(effective_cwd),
-                );
-            }
-            let effective_max_verify_chars = opts
-                .max_verify_chars
-                .or_else(|| opts.max_chars.map(|v| v.clamp(300, 7500)));
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                let mut map = Map::new();
-                map.insert(
-                    "edits".to_owned(),
-                    Value::Array(
-                        opts.inline_edits
-                            .iter()
-                            .map(InlineEditFileSpec::to_json)
-                            .collect(),
-                    ),
-                );
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(be) = opts.best_effort {
-                payload.insert("bestEffort".to_owned(), Value::Bool(be));
-            }
-            if let Some(dr) = opts.dry_run {
-                payload.insert("dryRun".to_owned(), Value::Bool(dr));
-            }
-            if let Some(diff) = opts.diff {
-                payload.insert("diff".to_owned(), Value::Bool(diff));
-            }
-            if let Some(verify) = opts.verify {
-                payload.insert("verify".to_owned(), Value::String(verify));
-            }
-            if let Some(vt) = opts.verify_timeout_sec {
-                payload.insert("verifyTimeoutSec".to_owned(), json!(vt));
-            }
-            if let Some(mvc) = effective_max_verify_chars {
-                payload.insert("maxVerifyChars".to_owned(), json!(mvc));
-            }
             let res = crate::tools::apply_edits::run_apply_edits(&payload, &effective_cwd).await;
             CliToolExecution {
                 session: ActiveReadSession::Noop,
@@ -822,43 +563,6 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
             }
         }
         CliCanonicalTool::RunChecks => {
-            let mut payload = if let Some(map) = json_input {
-                map
-            } else {
-                if opts.positionals.is_empty() {
-                    return fail_with_stderr(
-                        "Error: 'check' requires one or more shell command strings (e.g. --cli check \"npm run typecheck\" \"npm test\") or JSON input.",
-                        Some(effective_cwd),
-                    );
-                }
-                let mut map = Map::new();
-                map.insert(
-                    "commands".to_owned(),
-                    Value::Array(
-                        opts.positionals
-                            .into_iter()
-                            .map(|command| json!({ "command": command }))
-                            .collect(),
-                    ),
-                );
-                map
-            };
-            payload.insert("cwd".to_owned(), Value::String(effective_cwd_str));
-            if let Some(om) = opts.output_mode {
-                payload.insert("outputMode".to_owned(), Value::String(om.to_owned()));
-            }
-            if let Some(c) = opts.concurrency {
-                payload.insert("concurrency".to_owned(), json!(c));
-            }
-            if let Some(t) = opts.timeout_sec {
-                payload.insert("timeoutSec".to_owned(), json!(t));
-            }
-            if let Some(ff) = opts.fail_fast {
-                payload.insert("failFast".to_owned(), Value::Bool(ff));
-            }
-            if let Some(mc) = opts.max_chars {
-                payload.insert("maxChars".to_owned(), json!(mc));
-            }
             let res = crate::tools::run_checks::run_checks(&payload, &effective_cwd).await;
             CliToolExecution {
                 session: ActiveReadSession::Noop,

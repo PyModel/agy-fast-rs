@@ -16,7 +16,8 @@ use super::TelemetryEvent;
 
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
-/// Maximum number of rotated + active segments retained (`5 × 2 MiB = 10 MiB` hard cap).
+/// Maximum number of rotated + active segments retained per stream (`5 × 2 MiB = 10 MiB` per
+/// stream across `events` and `hook-attributions`).
 pub const DEFAULT_MAX_SEGMENTS: usize = 5;
 /// Maximum age of rotated telemetry segments before automatic pruning (30 days).
 pub const DEFAULT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -24,6 +25,29 @@ pub const DEFAULT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_EVENT_LINE_BYTES: usize = 2048;
 
 pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
+/// Separate active segment for `PostToolUse` `hook_attribution` observations so older readers
+/// (which only scan `events.jsonl` / `events.*.jsonl`) never miscount markers as tool calls
+/// across a rollback.
+pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "hook-attributions.jsonl";
+
+#[derive(Clone, Copy)]
+struct SegmentStream {
+    active_name: &'static str,
+    rotated_prefix: &'static str,
+    lock_name: &'static str,
+}
+
+const EVENTS_STREAM: SegmentStream = SegmentStream {
+    active_name: ACTIVE_SEGMENT_NAME,
+    rotated_prefix: "events.",
+    lock_name: ".rotate.lock",
+};
+
+const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
+    active_name: HOOK_ATTRIBUTION_SEGMENT_NAME,
+    rotated_prefix: "hook-attributions.",
+    lock_name: ".rotate-hook-attr.lock",
+};
 
 /// Resolved telemetry directory and its strict ownership chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +81,9 @@ pub struct ReadEventsResult {
     pub events: Vec<TelemetryEvent>,
     /// `telemetry_gap` records: not calls, only carriers of [`TelemetryEvent::dropped`].
     pub gap_markers: Vec<TelemetryEvent>,
+    /// `hook_attribution` records emitted by `PostToolUse` for live `agy-fast` model/effort
+    /// visibility without double-counting calls in `events`.
+    pub hook_attributions: Vec<TelemetryEvent>,
     pub corrupt_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
@@ -123,12 +150,20 @@ pub fn resolve_telemetry_paths(env: Option<&HashMap<String, String>>) -> Option<
     })
 }
 
-fn is_telemetry_segment_name(name: &str) -> bool {
-    name == ACTIVE_SEGMENT_NAME
-        || (name.starts_with("events.")
+fn is_stream_segment_name(name: &str, stream: SegmentStream) -> bool {
+    name == stream.active_name
+        || (name.starts_with(stream.rotated_prefix)
             && Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
+}
+
+/// Return `true` when `name` is an active or rotated NDJSON segment for either primary events
+/// (`events.jsonl` / `events.*.jsonl`) or `PostToolUse` hook attribution markers
+/// (`hook-attributions.jsonl` / `hook-attributions.*.jsonl`).
+#[must_use]
+pub fn is_telemetry_segment_name(name: &str) -> bool {
+    is_stream_segment_name(name, EVENTS_STREAM) || is_stream_segment_name(name, HOOK_ATTR_STREAM)
 }
 
 /// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).
@@ -150,13 +185,32 @@ pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
 /// Append one serialized NDJSON event line into a verified `0o700` telemetry directory,
 /// rotating and enforcing hard disk caps fail-open.
 pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: RotationPolicy) -> bool {
+    append_line_to_stream(real_dir, line, policy, EVENTS_STREAM)
+}
+
+/// Append one serialized `hook_attribution` marker line into its isolated sibling segment so
+/// older telemetry readers on rollback never interpret markers as primary calls.
+pub fn append_hook_attribution_to_verified_dir(
+    real_dir: &Path,
+    line: &str,
+    policy: RotationPolicy,
+) -> bool {
+    append_line_to_stream(real_dir, line, policy, HOOK_ATTR_STREAM)
+}
+
+fn append_line_to_stream(
+    real_dir: &Path,
+    line: &str,
+    policy: RotationPolicy,
+    stream: SegmentStream,
+) -> bool {
     if line.is_empty() || line.len() > MAX_EVENT_LINE_BYTES || line.contains(['\n', '\r']) {
         return false;
     }
     if !verify_real_dir_owned(real_dir) {
         return false;
     }
-    let active_path = real_dir.join(ACTIVE_SEGMENT_NAME);
+    let active_path = real_dir.join(stream.active_name);
     // Reject symlinks before attempting to append.
     if let Ok(meta) = fs::symlink_metadata(&active_path)
         && (meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta))
@@ -184,7 +238,7 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     let current_len = file.metadata().map_or(0, |m| m.len());
     drop(file);
     if current_len >= policy.max_segment_bytes {
-        rotate_and_enforce_budget(real_dir, policy);
+        rotate_and_enforce_budget(real_dir, policy, stream);
     }
     true
 }
@@ -232,6 +286,19 @@ pub fn append_line_strict(paths: &TelemetryPaths, line: &str, policy: RotationPo
     append_line_to_verified_dir(&real_dir, line, policy)
 }
 
+/// Ensure the telemetry directory exists with strict `0o700` permissions and append one
+/// `hook_attribution` marker line into the isolated sibling segment.
+pub fn append_hook_attribution_strict(
+    paths: &TelemetryPaths,
+    line: &str,
+    policy: RotationPolicy,
+) -> bool {
+    let Some(real_dir) = create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs) else {
+        return false;
+    };
+    append_hook_attribution_to_verified_dir(&real_dir, line, policy)
+}
+
 struct SegmentMeta {
     path: PathBuf,
     is_active: bool,
@@ -239,11 +306,22 @@ struct SegmentMeta {
     mtime_ms: u64,
 }
 
-fn list_verified_segments(real_dir: &Path) -> Vec<SegmentMeta> {
-    list_verified_segments_checked(real_dir).0
+fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<SegmentMeta> {
+    list_verified_segments_checked(real_dir, Some(stream))
+        .0
+        .into_iter()
+        .map(|(seg, _)| seg)
+        .collect()
 }
 
-fn list_verified_segments_checked(real_dir: &Path) -> (Vec<SegmentMeta>, usize) {
+/// Scan `real_dir` once and return verified regular segments owned by the current user.
+/// When `only_stream` is `None`, returns both `EVENTS_STREAM` (`hook_only = false`) and
+/// `HOOK_ATTR_STREAM` (`hook_only = true`) in a single `fs::read_dir` pass so directory errors
+/// are never double-counted.
+fn list_verified_segments_checked(
+    real_dir: &Path,
+    only_stream: Option<SegmentStream>,
+) -> (Vec<(SegmentMeta, bool)>, usize) {
     let Ok(entries) = fs::read_dir(real_dir) else {
         return (Vec::new(), 1);
     };
@@ -255,9 +333,14 @@ fn list_verified_segments_checked(real_dir: &Path) -> (Vec<SegmentMeta>, usize) 
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_telemetry_segment_name(&name) {
-            continue;
-        }
+        let (matched_stream, hook_only) = match only_stream {
+            Some(stream) if is_stream_segment_name(&name, stream) => {
+                (stream, stream.active_name == HOOK_ATTRIBUTION_SEGMENT_NAME)
+            }
+            None if is_stream_segment_name(&name, EVENTS_STREAM) => (EVENTS_STREAM, false),
+            None if is_stream_segment_name(&name, HOOK_ATTR_STREAM) => (HOOK_ATTR_STREAM, true),
+            Some(_) | None => continue,
+        };
         let path = entry.path();
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -276,24 +359,28 @@ fn list_verified_segments_checked(real_dir: &Path) -> (Vec<SegmentMeta>, usize) 
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        out.push(SegmentMeta {
-            path,
-            is_active: name == ACTIVE_SEGMENT_NAME,
-            len: meta.len(),
-            mtime_ms,
-        });
+        out.push((
+            SegmentMeta {
+                path,
+                is_active: name == matched_stream.active_name,
+                len: meta.len(),
+                mtime_ms,
+            },
+            hook_only,
+        ));
     }
-    // Chronological order: oldest rotated segments first, active segment last.
-    out.sort_by(|a, b| {
-        a.is_active
-            .cmp(&b.is_active)
+    // Chronological order within each stream: primary events first, hook attributions second,
+    // oldest rotated segments before each stream's active segment.
+    out.sort_by(|(a, a_hook), (b, b_hook)| {
+        a_hook
+            .cmp(b_hook)
+            .then_with(|| a.is_active.cmp(&b.is_active))
             .then_with(|| a.mtime_ms.cmp(&b.mtime_ms))
             .then_with(|| a.path.cmp(&b.path))
     });
     (out, read_errors)
 }
 
-const ROTATE_LOCK_NAME: &str = ".rotate.lock";
 const STALE_ROTATE_LOCK_MS: u64 = 30_000;
 
 struct RotateLockGuard {
@@ -318,8 +405,8 @@ fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
     opts.open(lock_path)
 }
 
-fn try_acquire_rotate_lock(real_dir: &Path) -> Option<RotateLockGuard> {
-    let lock_path = real_dir.join(ROTATE_LOCK_NAME);
+fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLockGuard> {
+    let lock_path = real_dir.join(lock_name);
     // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
     // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
     for attempt in 0..2 {
@@ -344,14 +431,14 @@ fn try_acquire_rotate_lock(real_dir: &Path) -> Option<RotateLockGuard> {
     None
 }
 
-fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
+fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: SegmentStream) {
     // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
-    // tiny `events.jsonl` segment and churning older segments out of the ring.
-    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir) else {
+    // tiny active segment and churning older segments out of the ring.
+    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir, stream.lock_name) else {
         return;
     };
 
-    let active_path = real_dir.join(ACTIVE_SEGMENT_NAME);
+    let active_path = real_dir.join(stream.active_name);
     let should_rotate = fs::symlink_metadata(&active_path).is_ok_and(|meta| {
         !meta.file_type().is_symlink()
             && meta.is_file()
@@ -359,7 +446,12 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
             && meta.len() >= policy.max_segment_bytes
     });
     if should_rotate {
-        let rotated_name = format!("events.{}.{}.jsonl", now_epoch_ms(), random_hex_bytes(6));
+        let rotated_name = format!(
+            "{}{}.{}.jsonl",
+            stream.rotated_prefix,
+            now_epoch_ms(),
+            random_hex_bytes(6)
+        );
         let rotated_path = real_dir.join(rotated_name);
         let _ = fs::rename(&active_path, &rotated_path);
     }
@@ -369,7 +461,7 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy) {
         .max_segment_bytes
         .saturating_mul(u64::try_from(max_segments).unwrap_or(1));
     let now = now_epoch_ms();
-    let mut segments = list_verified_segments(real_dir);
+    let mut segments = list_verified_segments(real_dir, stream);
 
     // First remove expired rotated segments.
     if policy.max_age_ms > 0 {
@@ -431,9 +523,9 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
         result.read_errors += 1;
         return result;
     }
-    let (segments, list_errors) = list_verified_segments_checked(&real_dir);
+    let (segments, list_errors) = list_verified_segments_checked(&real_dir, None);
     result.read_errors += list_errors;
-    for seg in segments {
+    for (seg, hook_only) in segments {
         let Ok(file) = fs::File::open(&seg.path) else {
             result.read_errors += 1;
             continue;
@@ -463,8 +555,12 @@ pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
             }
             if ev.is_gap_marker() {
                 result.gap_markers.push(ev);
-            } else {
+            } else if ev.is_hook_attribution() {
+                result.hook_attributions.push(ev);
+            } else if !hook_only {
                 result.events.push(ev);
+            } else {
+                result.corrupt_lines += 1;
             }
         }
     }
@@ -490,7 +586,8 @@ pub fn prune_telemetry(
     }
     let now = now_epoch_ms();
     let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
-    for seg in list_verified_segments(&real_dir) {
+    let (segments, _) = list_verified_segments_checked(&real_dir, None);
+    for (seg, _) in segments {
         let should_remove = clear_all
             || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
         if should_remove {
@@ -516,7 +613,8 @@ mod tests {
     fn rejected_cli_names_cannot_mask_calls_as_gap_markers()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::utils::telemetry::{
-            ACTIVE_SEGMENT_NAME, TelemetryEvent, TelemetryPaths, TelemetrySurface, read_events,
+            ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, TelemetryEvent, TelemetryPaths,
+            TelemetrySurface, read_events,
         };
 
         let root = tempfile::tempdir()?;
@@ -526,16 +624,25 @@ mod tests {
             strict_dirs: vec![root.path().to_owned()],
         };
         let marker = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 3);
-        let mut rejected = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
-        rejected.surface = TelemetrySurface::Cli;
-        rejected.ok = false;
-        let line = serde_json::to_string(&rejected)?;
-        let original = format!("{line}\n{}\n", serde_json::to_string(&marker)?);
+        let mut rejected_gap = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        rejected_gap.surface = TelemetrySurface::Cli;
+        rejected_gap.ok = false;
+        let mut rejected_hook = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        rejected_hook.surface = TelemetrySurface::Cli;
+        rejected_hook.tool = HOOK_ATTRIBUTION_TOOL.to_owned();
+        rejected_hook.ok = false;
+        let original = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&rejected_gap)?,
+            serde_json::to_string(&rejected_hook)?,
+            serde_json::to_string(&marker)?
+        );
         let file = root.path().join(ACTIVE_SEGMENT_NAME);
         std::fs::write(&file, &original)?;
         let read = read_events(&paths);
-        assert_eq!(read.events.len(), 1);
-        assert_eq!(read.events[0].tool, "unknown");
+        assert_eq!(read.events.len(), 2);
+        assert!(read.events.iter().all(|ev| ev.tool == "unknown"));
+        assert_eq!(read.hook_attributions, Vec::<TelemetryEvent>::new());
         assert_eq!(read.gap_markers, [marker]);
         assert_eq!(std::fs::read_to_string(&file)?, original);
         Ok(())

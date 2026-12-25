@@ -348,22 +348,25 @@ fn prepare_tool_call(
         None
     };
 
-    let progress_token = params
+    let meta_obj = params
         .and_then(|p| p.get("_meta"))
-        .and_then(Value::as_object)
+        .and_then(Value::as_object);
+    let progress_token = meta_obj
         .and_then(|meta| meta.get("progressToken"))
         .filter(|tok| matches!(tok, Value::String(_) | Value::Number(_)))
         .cloned();
+    let trace_context = crate::utils::telemetry::TraceContext::from_mcp_meta(meta_obj);
 
-    PreparedDispatch::Pending(PendingToolCall {
+    PreparedDispatch::Pending(Box::new(PendingToolCall {
         id,
         handler,
         args,
         wait_roots_seq,
         progress_token,
+        trace_context,
         use_content_length,
         _pending_permit: pending_permit,
-    })
+    }))
 }
 
 fn request_roots(
@@ -467,7 +470,12 @@ pub(super) async fn execute_tool_call(
         let result = (call.handler)(call.args).await;
         (result, super::ON_DELIVERY.with(std::cell::Cell::take))
     });
-    let (result, delivery) = super::REPLY_ID.scope(call.id.clone(), run).await;
+    let (result, delivery) = super::REQUEST_TRACE_CONTEXT
+        .scope(
+            call.trace_context,
+            super::REPLY_ID.scope(call.id.clone(), run),
+        )
+        .await;
     let (text, is_error) = match result {
         Ok(res) => (res.text, res.is_error),
         Err(message) => (format!("Tool error: {message}"), true),

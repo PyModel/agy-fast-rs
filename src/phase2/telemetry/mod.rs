@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::telemetry::{
-    ReadEventsResult, TelemetryEvent, TelemetrySurface, default_batch_size, dropped_event_count,
-    is_false, is_zero_u32, sanitize_diagnostic_summary,
+    ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, default_batch_size,
+    dropped_event_count, is_false, is_zero_u32, parse_model_id, sanitize_diagnostic_summary,
+    sanitize_model_name,
 };
 
 pub use cli::run_telemetry_cli;
@@ -36,6 +37,10 @@ pub struct TelemetryFilter {
 impl TelemetryFilter {
     #[must_use]
     pub fn matches(&self, ev: &TelemetryEvent) -> bool {
+        self.matches_tool(ev, ev.tool_name())
+    }
+
+    fn matches_tool(&self, ev: &TelemetryEvent, observed_tool: &str) -> bool {
         if let Some(since) = self.since_ms
             && ev.ts_ms < since
         {
@@ -47,7 +52,7 @@ impl TelemetryFilter {
             return false;
         }
         if let Some(tool) = self.tool.as_deref()
-            && !ev.tool_name().eq_ignore_ascii_case(tool)
+            && !observed_tool.eq_ignore_ascii_case(tool)
         {
             return false;
         }
@@ -161,6 +166,51 @@ pub struct SlowSample {
     pub ok: bool,
 }
 
+/// Per-model live telemetry attribution bucket (strictly directly observed events, never guessed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryModelStats {
+    pub model: String,
+    pub family: String,
+    pub effort: String,
+    pub calls: u64,
+    pub errors: u64,
+}
+
+/// Per-effort live telemetry attribution bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryEffortStats {
+    pub effort: String,
+    pub calls: u64,
+    pub errors: u64,
+}
+
+/// Live `PostToolUse` hook attribution bucket mapping an observed `agy-fast` tool to model/effort.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryHookToolStats {
+    pub tool: String,
+    pub model: String,
+    pub family: String,
+    pub effort: String,
+    pub calls: u64,
+}
+
+/// Live structural attribution coverage across filtered telemetry events and `PostToolUse` markers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryAttributionSummary {
+    pub attributed_calls: u64,
+    pub unattributed_calls: u64,
+    pub traced_calls: u64,
+    pub session_correlated_calls: u64,
+    pub hook_attributed_calls: u64,
+    pub by_model: Vec<TelemetryModelStats>,
+    pub by_effort: Vec<TelemetryEffortStats>,
+    pub by_hook_tool: Vec<TelemetryHookToolStats>,
+}
+
 /// Complete local telemetry summary over filtered events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +238,8 @@ pub struct TelemetrySummary {
     pub error_counts: BTreeMap<String, u64>,
     pub recent_errors: Vec<ErrorSample>,
     pub slowest: Vec<SlowSample>,
+    #[serde(default)]
+    pub attribution: TelemetryAttributionSummary,
     /// See [`corrupted_args_quiet_until`].
     #[serde(skip)]
     pub(crate) corrupted_args_quiet_until: Option<u64>,
@@ -331,6 +383,13 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut cli_skeleton_tools: BTreeSet<String> = BTreeSet::new();
     let mut corrupted_arg_tools: BTreeSet<String> = BTreeSet::new();
 
+    let mut attributed_calls = 0u64;
+    let mut unattributed_calls = 0u64;
+    let mut traced_calls = 0u64;
+    let mut session_correlated_calls = 0u64;
+    let mut attr_by_model: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut attr_by_effort: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
     for ev in &read.events {
         if !filter.matches(ev) {
             continue;
@@ -340,6 +399,35 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         *by_surface
             .entry(ev.surface.as_str().to_owned())
             .or_insert(0) += 1;
+        if ev.trace_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            traced_calls += 1;
+        }
+        if ev.session_key.as_deref().is_some_and(|s| !s.is_empty()) {
+            session_correlated_calls += 1;
+        }
+        if let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) {
+            attributed_calls += 1;
+            let parsed = parse_model_id(&clean_model);
+            let effort_key = ev
+                .effort
+                .as_deref()
+                .and_then(ReasoningEffort::parse_token)
+                .unwrap_or(parsed.effort)
+                .as_str()
+                .to_owned();
+            let m_entry = attr_by_model.entry(parsed.raw).or_insert((0, 0));
+            m_entry.0 += 1;
+            if !ev.ok {
+                m_entry.1 += 1;
+            }
+            let e_entry = attr_by_effort.entry(effort_key).or_insert((0, 0));
+            e_entry.0 += 1;
+            if !ev.ok {
+                e_entry.1 += 1;
+            }
+        } else {
+            unattributed_calls += 1;
+        }
 
         let hits = u64::from(ev.file_index_hits)
             .saturating_add(u64::from(ev.trigram_hits))
@@ -555,6 +643,83 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         1.0
     };
 
+    let mut hook_attributed_calls = 0u64;
+    let mut hook_tool_map: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for ev in &read.hook_attributions {
+        let observed_tool = ev
+            .observed_tool
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown");
+        if !filter.matches_tool(ev, observed_tool) {
+            continue;
+        }
+        let Some(raw_model) = ev.model.as_deref().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let parsed = parse_model_id(raw_model);
+        hook_attributed_calls += 1;
+        *hook_tool_map
+            .entry((observed_tool.to_owned(), parsed.raw))
+            .or_insert(0) += 1;
+    }
+
+    let mut attr_models: Vec<TelemetryModelStats> = attr_by_model
+        .into_iter()
+        .map(|(model, (c, e))| {
+            let parsed = parse_model_id(&model);
+            TelemetryModelStats {
+                model,
+                family: parsed.family,
+                effort: parsed.effort.as_str().to_owned(),
+                calls: c,
+                errors: e,
+            }
+        })
+        .collect();
+    attr_models.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.model.cmp(&b.model)));
+
+    let mut attr_efforts: Vec<TelemetryEffortStats> = attr_by_effort
+        .into_iter()
+        .map(|(effort, (c, e))| TelemetryEffortStats {
+            effort,
+            calls: c,
+            errors: e,
+        })
+        .collect();
+    attr_efforts.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.effort.cmp(&b.effort)));
+
+    let mut by_hook_tool: Vec<TelemetryHookToolStats> = hook_tool_map
+        .into_iter()
+        .map(|((tool, model), c)| {
+            let parsed = parse_model_id(&model);
+            TelemetryHookToolStats {
+                tool,
+                model,
+                family: parsed.family,
+                effort: parsed.effort.as_str().to_owned(),
+                calls: c,
+            }
+        })
+        .collect();
+    by_hook_tool.sort_by(|a, b| {
+        b.calls
+            .cmp(&a.calls)
+            .then_with(|| a.tool.cmp(&b.tool))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let attribution = TelemetryAttributionSummary {
+        attributed_calls,
+        unattributed_calls,
+        traced_calls,
+        session_correlated_calls,
+        hook_attributed_calls,
+        by_model: attr_models,
+        by_effort: attr_efforts,
+        by_hook_tool,
+    };
+
     TelemetrySummary {
         events_total: read.events.len(),
         corrupt_lines: read.corrupt_lines,
@@ -588,6 +753,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         error_counts,
         recent_errors,
         slowest: all_slow,
+        attribution,
         corrupted_args_quiet_until: corrupted_args_quiet_until(&read.events, filter),
         corrupted_arg_tools,
         skeleton_hits_total,
@@ -695,6 +861,7 @@ mod tests {
         let read = ReadEventsResult {
             events: vec![legacy, plain],
             gap_markers: Vec::new(),
+            hook_attributions: Vec::new(),
             corrupt_lines: 0,
             files_read: 1,
             read_errors: 0,

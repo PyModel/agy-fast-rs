@@ -13,9 +13,9 @@ use super::types::{
     BenchmarkMetrics, CacheMissAttribution, SessionKind, UsageSplitBucket, UsageSplitByKind,
     UsageSplitMetrics, non_neg_f64_to_u64, u64_to_f64,
 };
-use crate::utils::telemetry::scrub_secrets;
+use crate::utils::telemetry::{model_matches_filter, parse_model_id, scrub_secrets};
 
-pub(super) const AGY_FAST_TOOL_ORDER: [&str; 5] = [
+pub const AGY_FAST_TOOL_ORDER: [&str; 5] = [
     "batch_search",
     "apply_edits",
     "read_slices",
@@ -49,6 +49,46 @@ pub struct TurnTokenRecord {
     pub agy_fast_logical_ops: u32,
     pub total_logical_ops: u32,
     pub cache_miss: bool,
+    /// Per-tool `agy-fast` call counts indexed by [`AGY_FAST_TOOL_ORDER`].
+    #[serde(default)]
+    pub agy_fast_tool_calls: [u32; 5],
+    /// `true` when this turn switched model from the previous planner turn with no `USER_INPUT`.
+    #[serde(default)]
+    pub mid_turn_model_switch: bool,
+}
+
+/// One parent→child `invoke_subagent` or `swarm(add)` spawn edge extracted from a transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSpawnRecord {
+    pub tool: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    pub parent_active_model: String,
+    pub child_session_id: String,
+    /// Includes only handoffs observed by the time this call started.
+    #[serde(default)]
+    pub parent_had_handoff_at_spawn: bool,
+    /// `true` when the parent entered `parent_active_model` via a mid-turn Orchestrator handoff
+    /// away from its active baseline model and has not manually switched models since.
+    #[serde(default)]
+    pub from_mid_turn_handoff: bool,
+    /// Maximum parent reasoning-effort rank observed up to and including the spawn turn
+    /// within the current phase (strictly causal — excludes later turns in the session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_max_effort_rank_at_spawn: Option<u8>,
+}
+
+/// Directed model-to-model transition observed within a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTransitionRecord {
+    pub from_model: String,
+    pub to_model: String,
+    pub mid_turn_count: u64,
+    pub manual_count: u64,
+    pub cross_family: bool,
 }
 
 /// Additive per-session benchmark accumulator folded deterministically into [`BenchmarkMetrics`].
@@ -124,6 +164,8 @@ pub struct SessionBenchAccum {
     pub long_sse60s_turns: u64,
     pub long_sse120s_turns: u64,
     pub network_error_count: u64,
+    pub mid_turn_model_switches: u64,
+    pub cross_family_mid_turn_switches: u64,
     pub cache_miss: CacheMissAttribution,
 }
 
@@ -200,6 +242,8 @@ impl Default for SessionBenchAccum {
             long_sse60s_turns: 0,
             long_sse120s_turns: 0,
             network_error_count: 0,
+            mid_turn_model_switches: 0,
+            cross_family_mid_turn_switches: 0,
             cache_miss: CacheMissAttribution::default(),
         }
     }
@@ -212,11 +256,16 @@ pub struct AnalyzedSession {
     pub surface: String,
     pub kind: SessionKind,
     pub uses_agy_fast: bool,
+    /// Canonical model from the session's very first `PLANNER_RESPONSE` across the whole
+    /// transcript (before time-window filtering), or `None` if unknown or unestablished.
+    pub startup_model: Option<String>,
     pub first_ts_ms: Option<i64>,
     pub last_ts_ms: Option<i64>,
     pub bench: SessionBenchAccum,
     pub model_benches: Vec<(String, SessionBenchAccum)>,
     pub turns: Vec<TurnTokenRecord>,
+    pub spawns: Vec<SubagentSpawnRecord>,
+    pub model_transitions: Vec<ModelTransitionRecord>,
 }
 
 /// Classify an Antigravity host surface from a transcript path in a cross-platform way.
@@ -482,6 +531,12 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         cache_miss.model_switch = cache_miss
             .model_switch
             .saturating_add(acc.cache_miss.model_switch);
+        cache_miss.orchestrator_handoff = cache_miss
+            .orchestrator_handoff
+            .saturating_add(acc.cache_miss.orchestrator_handoff);
+        cache_miss.manual_model_switch = cache_miss
+            .manual_model_switch
+            .saturating_add(acc.cache_miss.manual_model_switch);
         cache_miss.error_retry = cache_miss
             .error_retry
             .saturating_add(acc.cache_miss.error_retry);
@@ -693,17 +748,31 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
 #[must_use]
 #[inline(never)]
 pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) -> SessionBenchAccum {
-    if session
-        .turns
-        .iter()
-        .all(|t| t.model.eq_ignore_ascii_case(model))
-    {
+    let mut matching_turns = 0u64;
+    let mut matching_tokens = 0u64;
+    for t in &session.turns {
+        if model_matches_filter(&t.model, model) {
+            matching_turns = matching_turns.saturating_add(1);
+            matching_tokens = matching_tokens
+                .saturating_add(t.input_tokens)
+                .saturating_add(t.cache_read_tokens)
+                .saturating_add(t.output_tokens);
+        }
+    }
+    if usize::try_from(matching_turns).ok() == Some(session.turns.len()) {
         return session.bench.clone();
     }
-    if let Some((_, bench)) = session
+    let mut matching_benches = session
         .model_benches
         .iter()
-        .find(|(m, _)| m.eq_ignore_ascii_case(model))
+        .filter(|(m, _)| model_matches_filter(m, model));
+    if let (Some((_, bench)), None) = (matching_benches.next(), matching_benches.next())
+        && bench.llm_turns == matching_turns
+        && bench
+            .total_input_tokens
+            .saturating_add(bench.total_cache_read_tokens)
+            .saturating_add(bench.total_output_tokens)
+            == matching_tokens
     {
         return bench.clone();
     }
@@ -711,16 +780,32 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
         kind: session.kind,
         ..SessionBenchAccum::default()
     };
-    for t in session
-        .turns
-        .iter()
-        .filter(|t| t.model.eq_ignore_ascii_case(model))
-    {
+    let mut prev_turn_model: Option<&str> = None;
+    for t in &session.turns {
+        let prev = prev_turn_model;
+        prev_turn_model = Some(t.model.as_str());
+        if !model_matches_filter(&t.model, model) {
+            continue;
+        }
         acc.has_planner = true;
         acc.llm_turns = acc.llm_turns.saturating_add(1);
         acc.session_fast_calls = acc
             .session_fast_calls
             .saturating_add(u64::from(t.agy_fast_calls));
+        for (dst, &src) in acc
+            .agy_fast_tool_calls
+            .iter_mut()
+            .zip(&t.agy_fast_tool_calls)
+        {
+            *dst = dst.saturating_add(u64::from(src));
+        }
+        if t.mid_turn_model_switch {
+            acc.mid_turn_model_switches = acc.mid_turn_model_switches.saturating_add(1);
+            if prev.is_some_and(|pm| parse_model_id(pm).family != parse_model_id(&t.model).family) {
+                acc.cross_family_mid_turn_switches =
+                    acc.cross_family_mid_turn_switches.saturating_add(1);
+            }
+        }
         acc.total_logical_ops = acc
             .total_logical_ops
             .saturating_add(u64::from(t.total_logical_ops));

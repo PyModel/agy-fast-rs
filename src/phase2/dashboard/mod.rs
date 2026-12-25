@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod attribution;
 pub mod cli;
 mod corpus_cache;
 pub mod export;
@@ -24,11 +25,12 @@ pub use cli::run_dashboard_cli;
 pub use export::{render_offline_export_html, write_offline_export_file};
 pub use ledger::{
     AvailableFilters, ConservationCheck, CorpusRefreshResult, DashboardRuntimeInfo,
-    DashboardSnapshot, MeasuredDirectSavings, ModelTokenStats, ModeledTurnEliminationSavings,
+    DashboardSnapshot, EffortTokenStats, InheritancePatternRow, MeasuredDirectSavings,
+    ModelTokenStats, ModelTransitionRow, ModeledTurnEliminationSavings, OrchestratorSummary,
     SavingsByTool, ScanProgress, SessionKindTokenStats, SessionLedgerRow, StageTimings,
-    SurfaceTokenStats, TelemetrySection, TimeBucketStats, TokenSavingsLedger, TokenTotals,
-    TranscriptCorpusCache, TranscriptSection, TranscriptStatus, WindowSummary,
-    build_dashboard_snapshot, build_window_summary, serialize_snapshot_compact,
+    SubagentInheritanceSummary, SurfaceTokenStats, TelemetrySection, TimeBucketStats,
+    TokenSavingsLedger, TokenTotals, TranscriptCorpusCache, TranscriptSection, TranscriptStatus,
+    WindowSummary, build_dashboard_snapshot, build_window_summary, serialize_snapshot_compact,
 };
 pub use server::{DashboardServer, DashboardServerConfig};
 

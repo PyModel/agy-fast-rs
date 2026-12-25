@@ -575,6 +575,9 @@ pub(super) fn count_cli_logical_ops(
                     _ => {}
                 }
             }
+            if inv.invoked_as_pack || scanned.flags.iter().any(|(flag, _)| *flag == "--pack") {
+                return 1;
+            }
             let mut ops = 0u64;
             for &(flag, val) in &scanned.flags {
                 if flag == "--outline" || flag == "-o" {

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,15 +20,23 @@ use crate::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
     summarize_sources,
 };
-use crate::utils::telemetry::sanitize_diagnostic_summary;
+use crate::utils::telemetry::{
+    canonical_model_label, model_matches_filter, parse_model_id, sanitize_diagnostic_summary,
+};
 
+use super::attribution::{
+    AttributionConservationInputs, append_attribution_conservation_checks,
+    build_model_and_effort_breakdowns, build_orchestrator_summary,
+    build_subagent_inheritance_summary, insert_unique_cow,
+};
 pub use super::corpus_cache::{CorpusRefreshResult, TranscriptCorpusCache};
 pub use super::ledger_types::{
     ActiveFiltersView, AvailableFilters, ConservationCheck, DashboardRuntimeInfo,
-    DashboardSnapshot, MeasuredDirectSavings, ModelTokenStats, ModeledTurnEliminationSavings,
+    DashboardSnapshot, EffortTokenStats, InheritancePatternRow, MeasuredDirectSavings,
+    ModelTokenStats, ModelTransitionRow, ModeledTurnEliminationSavings, OrchestratorSummary,
     SavingsByTool, ScanProgress, SessionKindTokenStats, SessionLedgerRow, SourceSummaryView,
-    StageTimings, SurfaceTokenStats, TelemetrySection, TimeBucketStats, TokenSavingsLedger,
-    TokenTotals, TranscriptSection, TranscriptStatus, WindowSummary,
+    StageTimings, SubagentInheritanceSummary, SurfaceTokenStats, TelemetrySection, TimeBucketStats,
+    TokenSavingsLedger, TokenTotals, TranscriptSection, TranscriptStatus, WindowSummary,
 };
 use super::{DashboardQueryFilter, DashboardTimeWindow};
 
@@ -120,7 +129,7 @@ fn format_utc_bucket(floored_ms: i64, hourly: bool) -> String {
     )
 }
 
-fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
+pub(super) fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
     match list.binary_search(&val) {
         Ok(_) => false,
         Err(pos) => {
@@ -194,19 +203,19 @@ fn upsert_bucket<'a>(
 }
 
 #[derive(Default)]
-struct TokenAccum {
-    sessions: u64,
-    llm_turns: u64,
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    output_tokens: u64,
-    estimated_thinking_tokens: u64,
-    agy_fast_calls: u64,
+pub(super) struct TokenAccum {
+    pub(super) sessions: u64,
+    pub(super) llm_turns: u64,
+    pub(super) input_tokens: u64,
+    pub(super) cache_read_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) estimated_thinking_tokens: u64,
+    pub(super) agy_fast_calls: u64,
     agy_fast_logical_ops: u64,
 }
 
 impl TokenAccum {
-    fn add_turn(&mut self, t: &TurnTokenRecord) {
+    pub(super) fn add_turn(&mut self, t: &TurnTokenRecord) {
         self.llm_turns = self.llm_turns.saturating_add(1);
         self.input_tokens = self.input_tokens.saturating_add(t.input_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(t.cache_read_tokens);
@@ -222,13 +231,13 @@ impl TokenAccum {
             .saturating_add(u64::from(t.agy_fast_logical_ops));
     }
 
-    fn total_tokens(&self) -> u64 {
+    pub(super) fn total_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.output_tokens)
     }
 
-    fn cache_hit_rate(&self) -> f64 {
+    pub(super) fn cache_hit_rate(&self) -> f64 {
         let ctx = self.input_tokens.saturating_add(self.cache_read_tokens);
         ratio_u64(self.cache_read_tokens, ctx)
     }
@@ -388,17 +397,26 @@ fn build_savings_ledger(
 
 struct ConservationInputs<'a> {
     totals: &'a TokenTotals,
+    metrics: &'a BenchmarkMetrics,
     telem: &'a TelemetrySummary,
     by_model: &'a [ModelTokenStats],
+    by_effort: &'a [EffortTokenStats],
     by_surface: &'a [SurfaceTokenStats],
     by_kind: &'a [SessionKindTokenStats],
+    subagent_inheritance: &'a SubagentInheritanceSummary,
     sessions: &'a [SessionLedgerRow],
     series: &'a [TimeBucketStats],
     savings: &'a TokenSavingsLedger,
 }
 
 #[inline(never)]
-fn push_check(checks: &mut Vec<String>, drift_count: &mut usize, name: &str, lhs: u64, rhs: u64) {
+pub(super) fn push_check(
+    checks: &mut Vec<String>,
+    drift_count: &mut usize,
+    name: &str,
+    lhs: u64,
+    rhs: u64,
+) {
     if lhs == rhs {
         checks.push(format!("ok:{name}"));
     } else {
@@ -443,7 +461,7 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
     let totals = inp.totals;
     let telem = inp.telem;
     let mut drift_count = 0usize;
-    let mut checks = Vec::with_capacity(16);
+    let mut checks = Vec::with_capacity(30);
 
     let (mut m_tok, mut m_turns) = (0u64, 0u64);
     for m in inp.by_model {
@@ -520,6 +538,18 @@ fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
     for (name, lhs, rhs) in pairs {
         push_check(&mut checks, &mut drift_count, name, lhs, rhs);
     }
+    append_attribution_conservation_checks(
+        &mut checks,
+        &mut drift_count,
+        &AttributionConservationInputs {
+            totals,
+            metrics: inp.metrics,
+            telem,
+            by_model: inp.by_model,
+            by_effort: inp.by_effort,
+            subagent_inheritance: inp.subagent_inheritance,
+        },
+    );
 
     ConservationCheck {
         ok: drift_count == 0,
@@ -573,20 +603,20 @@ pub fn build_dashboard_snapshot(
         .collect();
 
     // Build unfiltered option values from the active time window corpus.
-    let mut avail_models: Vec<&str> = Vec::new();
+    let mut avail_models: Vec<Cow<'_, str>> = Vec::new();
     let mut avail_host_surfaces: Vec<&str> = Vec::new();
     let mut avail_tools: Vec<&str> = Vec::new();
     for s in sessions {
         insert_unique_str(&mut avail_host_surfaces, s.surface.as_str());
         for t in &s.turns {
-            insert_unique_str(&mut avail_models, t.model.as_str());
+            insert_unique_cow(&mut avail_models, canonical_model_label(t.model.as_str()));
         }
     }
     for ev in &merged_telem.events {
         insert_unique_str(&mut avail_tools, ev.tool_name());
     }
     let available_filters = AvailableFilters {
-        models: avail_models.into_iter().map(str::to_owned).collect(),
+        models: avail_models.into_iter().map(Cow::into_owned).collect(),
         host_surfaces: avail_host_surfaces.into_iter().map(str::to_owned).collect(),
         tools: avail_tools.into_iter().map(str::to_owned).collect(),
         telemetry_surfaces: vec!["mcp".to_owned(), "cli".to_owned(), "hook".to_owned()],
@@ -606,7 +636,8 @@ pub fn build_dashboard_snapshot(
         if kind_filter.is_some_and(|k| s.kind != k) {
             continue;
         }
-        if model_filter.is_some_and(|m| !s.turns.iter().any(|t| t.model.eq_ignore_ascii_case(m))) {
+        if model_filter.is_some_and(|m| !s.turns.iter().any(|t| model_matches_filter(&t.model, m)))
+        {
             continue;
         }
         filtered_sessions.push(s);
@@ -626,7 +657,6 @@ pub fn build_dashboard_snapshot(
     let metrics = merge_session_bench(&bench_accs);
     let usage_split = build_usage_split_from_benches(&bench_accs);
 
-    let mut by_model_acc: Vec<(&str, TokenAccum)> = Vec::new();
     let mut by_surface_acc: Vec<(&str, TokenAccum)> = Vec::new();
     let mut by_kind_acc: Vec<(&str, TokenAccum)> = Vec::new();
     let mut session_rows: Vec<SessionLedgerRow> = Vec::with_capacity(filtered_sessions.len());
@@ -637,7 +667,8 @@ pub fn build_dashboard_snapshot(
     for (s, bench_acc) in filtered_sessions.iter().zip(&bench_accs) {
         let row_uses_fast = bench_acc.session_fast_calls > 0;
         let mut s_acc = TokenAccum::default();
-        let mut s_models: Vec<&str> = Vec::new();
+        let mut s_models: Vec<Cow<'_, str>> = Vec::new();
+        let mut s_efforts: Vec<&str> = Vec::new();
         let mut s_first: Option<i64> = None;
         let mut s_last: Option<i64> = None;
         let mut s_misses = 0u64;
@@ -647,7 +678,7 @@ pub fn build_dashboard_snapshot(
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
         {
             s_acc.add_turn(t);
             total_acc.add_turn(t);
@@ -655,12 +686,8 @@ pub fn build_dashboard_snapshot(
             if t.cache_miss {
                 s_misses = s_misses.saturating_add(1);
             }
-            let first_for_model = insert_unique_str(&mut s_models, t.model.as_str());
-            let m_acc = upsert_acc(&mut by_model_acc, t.model.as_str());
-            m_acc.add_turn(t);
-            if first_for_model {
-                m_acc.sessions = m_acc.sessions.saturating_add(1);
-            }
+            insert_unique_cow(&mut s_models, canonical_model_label(t.model.as_str()));
+            insert_unique_str(&mut s_efforts, parse_model_id(&t.model).effort.as_str());
             upsert_acc(&mut by_surface_acc, s.surface.as_str()).add_turn(t);
             upsert_acc(&mut by_kind_acc, kind_label).add_turn(t);
             if let Some(ms) = t.ts_ms {
@@ -691,7 +718,10 @@ pub fn build_dashboard_snapshot(
             uses_agy_fast: row_uses_fast,
             first_ts_ms: s_first,
             last_ts_ms: s_last,
-            models: s_models.into_iter().map(str::to_owned).collect(),
+            models: s_models.into_iter().map(Cow::into_owned).collect(),
+            efforts: s_efforts.into_iter().map(str::to_owned).collect(),
+            is_orchestrator: bench_acc.mid_turn_model_switches > 0,
+            mid_turn_model_switches: bench_acc.mid_turn_model_switches,
             llm_turns: s_acc.llm_turns,
             total_logical_ops: s_total_ops,
             agy_fast_calls: s_acc.agy_fast_calls,
@@ -744,7 +774,7 @@ pub fn build_dashboard_snapshot(
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
         {
             let b = upsert_bucket(&mut buckets, t.ts_ms, hourly, gran_label);
             b.llm_turns = b.llm_turns.saturating_add(1);
@@ -781,25 +811,14 @@ pub fn build_dashboard_snapshot(
     }
     let time_series: Vec<TimeBucketStats> = buckets.into_iter().map(|(_, v)| v).collect();
 
-    sort_token_accums(&mut by_model_acc);
     sort_token_accums(&mut by_surface_acc);
     sort_token_accums(&mut by_kind_acc);
 
-    let by_model: Vec<ModelTokenStats> = by_model_acc
-        .into_iter()
-        .map(|(model, acc)| ModelTokenStats {
-            model: model.to_owned(),
-            sessions: acc.sessions,
-            llm_turns: acc.llm_turns,
-            input_tokens: acc.input_tokens,
-            cache_read_tokens: acc.cache_read_tokens,
-            output_tokens: acc.output_tokens,
-            total_tokens: acc.total_tokens(),
-            estimated_thinking_tokens: acc.estimated_thinking_tokens,
-            cache_hit_rate: acc.cache_hit_rate(),
-            agy_fast_calls: acc.agy_fast_calls,
-        })
-        .collect();
+    let (by_model, by_effort) = build_model_and_effort_breakdowns(&filtered_sessions, model_filter);
+    let orchestrator =
+        build_orchestrator_summary(&filtered_sessions, &bench_accs, &metrics, model_filter);
+    let subagent_inheritance =
+        build_subagent_inheritance_summary(sessions, &filtered_sessions, model_filter);
 
     let by_surface: Vec<SurfaceTokenStats> = by_surface_acc
         .into_iter()
@@ -873,10 +892,13 @@ pub fn build_dashboard_snapshot(
     );
     let conservation = verify_conservation(&ConservationInputs {
         totals: &totals,
+        metrics: &metrics,
         telem: &telem_summary,
         by_model: &by_model,
+        by_effort: &by_effort,
         by_surface: &by_surface,
         by_kind: &by_session_kind,
+        subagent_inheritance: &subagent_inheritance,
         sessions: &session_rows,
         series: &time_series,
         savings: &savings,
@@ -931,8 +953,11 @@ pub fn build_dashboard_snapshot(
             metrics,
             usage_split,
             by_model,
+            by_effort,
             by_surface,
             by_session_kind,
+            orchestrator,
+            subagent_inheritance,
             sessions: session_rows,
             skipped_files: sanitized_skipped,
             skipped_files_count: skipped_files.len(),
