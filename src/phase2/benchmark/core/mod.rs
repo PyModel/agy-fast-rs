@@ -28,8 +28,8 @@ pub(crate) use cli_parse::{
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub(crate) use incremental::{
-    IncrementalFileState, TickFileKey, TickParsedCache, file_identity,
-    load_or_update_transcript_file,
+    IncrementalFileState, IncrementalLoadOptions, RACY_WINDOW, TickFileKey, TickParsedCache,
+    file_identity, load_or_update_transcript_file,
 };
 pub use incremental::{IncrementalParseStats, IncrementalTranscriptCache};
 pub use ledger::{

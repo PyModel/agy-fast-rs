@@ -248,15 +248,19 @@ async fn f3_glob_top_level_prefix_windows_sep_regex_hint_and_schema() -> TestRes
 async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let src = tmp.path().join("src");
+    let routes = src.join("routes");
     let web = tmp.path().join("apps/web");
     let auth_group = tmp.path().join("app/(auth)");
     let public_group = tmp.path().join("app/(public)");
-    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&routes)?;
     fs::create_dir_all(&web)?;
     fs::create_dir_all(&auth_group)?;
     fs::create_dir_all(&public_group)?;
     fs::write(src.join("index.ts"), "export const i = 1;\n")?;
     fs::write(src.join("app.tsx"), "export const a = 2;\n")?;
+    fs::write(src.join("a.rs"), "pub const A: usize = 1;\n")?;
+    fs::write(routes.join("+page.svelte"), "<main>page</main>\n")?;
+    fs::write(routes.join("+layout.svelte"), "<slot />\n")?;
     fs::write(web.join("page.ts"), "export const p = 3;\n")?;
     fs::write(web.join("view.tsx"), "export const v = 4;\n")?;
     fs::write(auth_group.join("login.tsx"), "export const l = 5;\n")?;
@@ -280,14 +284,17 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
             { "type": "glob", "pattern": "src\\s{a,b}.ts" },
             { "type": "glob", "pattern": "app/(auth)/*.tsx|app/(public)/*.tsx" },
             { "type": "glob", "pattern": "src/.*\\.rs" },
-            { "type": "glob", "path": "src", "pattern": "*.(ts|tsx)" }
+            { "type": "glob", "path": "src", "pattern": "*.(ts|tsx)" },
+            { "type": "glob", "pattern": "src\\?.rs|src\\*.tsx" },
+            { "type": "glob", "pattern": "app\\(auth)\\*.tsx|app\\(public)\\*.tsx" },
+            { "type": "glob", "pattern": "src\\routes\\+page.svelte|src\\routes\\+layout.svelte" }
         ]
     });
     let res = run_batch_search(args.as_object().ok_or("args")?, tmp.path()).await;
     assert!(!res.is_error, "{}", res.text);
 
     let sections: Vec<&str> = res.text.split("## Query ").skip(1).collect();
-    assert_eq!(sections.len(), 12, "{}", res.text);
+    assert_eq!(sections.len(), 15, "{}", res.text);
     let body_of = |idx: usize| -> &str {
         sections
             .get(idx)
@@ -368,6 +375,30 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
     // 12. Parenthesized regex alternation `*.(ts|tsx)` emits the actionable regex hint.
     let q12 = body_of(11);
     assert!(q12.contains("not regex syntax"), "{q12}");
+
+    // 13. Windows `\` + `?` glob wildcard (`src\?.rs|src\*.tsx`) expands `|` cleanly.
+    let q13 = body_of(12);
+    assert!(q13.contains("auto-expanded regex '|'"), "{q13}");
+    assert!(q13.lines().any(|l| l == "src/a.rs"), "{q13}");
+    assert!(q13.lines().any(|l| l == "src/app.tsx"), "{q13}");
+    assert!(!q13.contains("not regex syntax"), "{q13}");
+
+    // 14. Windows `\` + Next.js route-group `(` (`app\(auth)\*.tsx|app\(public)\*.tsx`) expands `|`.
+    let q14 = body_of(13);
+    assert!(q14.contains("auto-expanded regex '|'"), "{q14}");
+    assert!(q14.lines().any(|l| l == "app/(auth)/login.tsx"), "{q14}");
+    assert!(q14.lines().any(|l| l == "app/(public)/home.tsx"), "{q14}");
+    assert!(!q14.contains("not regex syntax"), "{q14}");
+
+    // 15. Windows `\` + SvelteKit `+` (`src\routes\+page.svelte|src\routes\+layout.svelte`) expands `|`.
+    let q15 = body_of(14);
+    assert!(q15.contains("auto-expanded regex '|'"), "{q15}");
+    assert!(q15.lines().any(|l| l == "src/routes/+page.svelte"), "{q15}");
+    assert!(
+        q15.lines().any(|l| l == "src/routes/+layout.svelte"),
+        "{q15}"
+    );
+    assert!(!q15.contains("not regex syntax"), "{q15}");
     Ok(())
 }
 
@@ -626,6 +657,48 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         })),
     )?;
 
+    // 16-19. Quoted `~` operands in `cd` and `env -C` stay literal `./~` (never expand `$HOME`).
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c16",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "cd \"~\" && agy-fast-mcp --cli search --text foo"
+            }
+        })),
+    )?;
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c17",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "cd \"~\" && agy-fast-mcp --cli search --cwd .. --text foo"
+            }
+        })),
+    )?;
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c18",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "env -C \"~\" agy-fast-mcp --cli search --text foo"
+            }
+        })),
+    )?;
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c19",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "env -C \"~\" agy-fast-mcp --cli search --cwd .. --text foo"
+            }
+        })),
+    )?;
+
     let attr_file = home
         .join(".gemini")
         .join("cache")
@@ -640,8 +713,8 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         .collect::<Result<_, _>>()?;
     assert_eq!(
         events.len(),
-        15,
-        "expected 15 hook attribution events: {raw}"
+        19,
+        "expected 19 hook attribution events: {raw}"
     );
 
     let ws_session_hash = hash_workspace(&ws_session);
@@ -653,7 +726,7 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
     assert_ne!(literal_tilde_hash, ws_session_hash);
     assert_ne!(literal_tilde_hash, ws_target_hash);
 
-    let expected: [(&str, &str); 15] = [
+    let expected: [(&str, &str); 19] = [
         ("batch_search", &ws_target_hash),
         ("quick_outline", &ws_target_hash),
         ("read_slices", &ws_target_hash),
@@ -669,6 +742,10 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         ("batch_search", &ws_target_hash),
         ("batch_search", &ws_session_hash),
         ("batch_search", &ws_target_hash),
+        ("batch_search", &literal_tilde_hash),
+        ("batch_search", &ws_session_hash),
+        ("batch_search", &literal_tilde_hash),
+        ("batch_search", &ws_session_hash),
     ];
     for (idx, (ev, (exp_tool, exp_ws))) in events.iter().zip(expected).enumerate() {
         assert_eq!(ev.tool, HOOK_ATTRIBUTION_TOOL, "event {idx}");
@@ -685,12 +762,16 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
 
     #[cfg(unix)]
     {
-        // 16-20. Symlink transitions (`cd`, symlink `base_workspace`, `args.Cwd`, and `env -C`)
-        // resolve `..` against the physical target directory, matching OS `chdir`/`current_dir`.
-        let nested_holder = ws_session.join("holder/deep");
+        // 20-26. Symlink transitions: physical `args.Cwd`/`env -C` resolve `symlink/..` against
+        // the symlink's physical parent, while shell `cd` collapses `..` logically first before
+        // canonicalizing the resulting directory to match the spawned CLI child's `current_dir()`.
+        let ws_holder = ws_session.join("holder");
+        let nested_holder = ws_holder.join("deep");
         fs::create_dir_all(&nested_holder)?;
         let link_path = nested_holder.join("to_target");
         std::os::unix::fs::symlink(&ws_target, &link_path)?;
+        let ws_holder_hash = hash_workspace(&ws_holder);
+        let ws_holder_deep_hash = hash_workspace(&nested_holder);
         let symlink_base_payload = |tool_call: Value| {
             json!({
                 "hookEventName": "PostToolUse",
@@ -701,33 +782,33 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
             })
         };
 
-        // 16. `cd <symlink> && ... --cwd ..`
+        // 20. `cd <symlink> && ... --cwd ..` -> enters physical target_repo, then `--cwd ..` -> ws_session
         post_hook(
             &home,
             &base_payload(json!({
-                "id": "c16",
+                "id": "c20",
                 "name": "run_command",
                 "args": {
                     "CommandLine": "cd holder/deep/to_target && agy-fast-mcp --cli search --cwd .. --text foo"
                 }
             })),
         )?;
-        // 17. Symlink `base_workspace` + `--cwd ..`
+        // 21. Symlink `base_workspace` + `--cwd ..` -> ws_session
         post_hook(
             &home,
             &symlink_base_payload(json!({
-                "id": "c17",
+                "id": "c21",
                 "name": "run_command",
                 "args": {
                     "CommandLine": "agy-fast-mcp --cli search --cwd .. --text foo"
                 }
             })),
         )?;
-        // 18. Symlink `base_workspace` + `args.Cwd: ".."`
+        // 22. Symlink `base_workspace` + `args.Cwd: ".."` -> ws_session
         post_hook(
             &home,
             &symlink_base_payload(json!({
-                "id": "c18",
+                "id": "c22",
                 "name": "run_command",
                 "args": {
                     "Cwd": "..",
@@ -735,26 +816,48 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
                 }
             })),
         )?;
-        // 19. `env -C holder/deep/to_target/..` (physical chdir before lexical `..`)
+        // 23. `env -C holder/deep/to_target/..` (physical chdir before lexical `..`) -> ws_session
         post_hook(
             &home,
             &base_payload(json!({
-                "id": "c19",
+                "id": "c23",
                 "name": "run_command",
                 "args": {
                     "CommandLine": "env -C holder/deep/to_target/.. agy-fast-mcp --cli search --text foo"
                 }
             })),
         )?;
-        // 20. `args.Cwd: "holder/deep/to_target/.."` (physical chdir before lexical `..`)
+        // 24. `args.Cwd: "holder/deep/to_target/.."` (physical chdir before lexical `..`) -> ws_session
         post_hook(
             &home,
             &base_payload(json!({
-                "id": "c20",
+                "id": "c24",
                 "name": "run_command",
                 "args": {
                     "Cwd": "holder/deep/to_target/..",
                     "CommandLine": "agy-fast-mcp --cli search --text foo"
+                }
+            })),
+        )?;
+        // 25. Logical `cd holder/deep/to_target/..` collapses `to_target/..` logically -> holder/deep
+        post_hook(
+            &home,
+            &base_payload(json!({
+                "id": "c25",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "cd holder/deep/to_target/.. && agy-fast-mcp --cli search --text foo"
+                }
+            })),
+        )?;
+        // 26. Logical `cd holder/deep/to_target/..` followed by `--cwd ..` -> holder
+        post_hook(
+            &home,
+            &base_payload(json!({
+                "id": "c26",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "cd holder/deep/to_target/.. && agy-fast-mcp --cli search --cwd .. --text foo"
                 }
             })),
         )?;
@@ -765,11 +868,22 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
-        assert_eq!(all_events.len(), 20, "expected 20 total events: {updated}");
-        for (idx, ev) in all_events.iter().enumerate().skip(15) {
+        assert_eq!(all_events.len(), 26, "expected 26 total events: {updated}");
+        let expected_unix: [&str; 7] = [
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_holder_deep_hash,
+            &ws_holder_hash,
+        ];
+        for (offset, (ev, exp_ws)) in all_events.iter().skip(19).zip(expected_unix).enumerate() {
             assert_eq!(
-                ev.ws, ws_session_hash,
-                "symlink case {idx} must resolve to physical parent ws_session"
+                ev.ws,
+                exp_ws,
+                "symlink case {} hashed wrong workspace",
+                offset + 20
             );
         }
     }

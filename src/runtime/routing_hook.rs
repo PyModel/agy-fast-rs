@@ -384,20 +384,42 @@ fn canonical_or_lexical_abs(path: &Path) -> PathBuf {
     )
 }
 
-/// Resolves an OS `chdir` target (`run_command` `Cwd`, `cd`, or `env -C`) against a physical
-/// `base` directory, canonicalizing the joined path before lexical normalization so `symlink/..`
+/// Resolves an OS `chdir` target (`run_command` `Cwd` or `env -C`) against a physical `base`
+/// directory, canonicalizing the joined path before lexical normalization so `symlink/..`
 /// resolves against the symlink's physical parent (matching kernel `chdir` and `current_dir()`).
-fn resolve_chdir_target(raw: &str, base: &Path) -> PathBuf {
-    let expanded = expand_home(js_trim(raw));
-    let joined = if expanded.is_absolute() {
-        expanded
+///
+/// Only host `args.Cwd` expands `~`; shell-quoted `env -C` operands stay literal because `env`
+/// passes the operand straight to `chdir(2)`.
+fn resolve_physical_chdir(raw: &str, base: &Path, expand_tilde: bool) -> PathBuf {
+    let target = if expand_tilde {
+        expand_home(raw)
     } else {
-        base.join(expanded)
+        PathBuf::from(raw)
+    };
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        base.join(target)
     };
     std::fs::canonicalize(&joined).map_or_else(
         |_| normalize_lexical(&joined),
         |p| strip_verbatim_prefix_path(&p),
     )
+}
+
+/// Resolves a shell `cd` operand (`cd -L` default) against `base`: quoted `~` stays literal
+/// (unquoted `~` is rejected by the hook tokenizer), `..` collapses logically before entering
+/// the directory, and the resulting directory is then canonicalized to match the physical
+/// `current_dir()` observed by the spawned CLI child.
+fn resolve_logical_cd(raw: &str, base: &Path) -> PathBuf {
+    let target = PathBuf::from(raw);
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        base.join(target)
+    };
+    let logical = normalize_lexical(&joined);
+    canonical_or_lexical_abs(&logical)
 }
 
 fn resolve_env_home_for_child(env_home: &EnvHomeOverride, base: &Path) -> Option<PathBuf> {
@@ -485,13 +507,13 @@ fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<Ob
                 .map(js_trim)
                 .filter(|s| !s.is_empty())
             {
-                effective = resolve_chdir_target(dir, &effective);
+                effective = resolve_physical_chdir(dir, &effective, true);
             }
             if let Some(ref dir) = inv.cd_dir {
-                effective = resolve_chdir_target(dir, &effective);
+                effective = resolve_logical_cd(dir, &effective);
             }
             for dir in &inv.env_chdirs {
-                effective = resolve_chdir_target(dir, &effective);
+                effective = resolve_physical_chdir(dir, &effective, false);
             }
             if let Some(ref dir) = inv.cwd_arg {
                 effective = resolve_cli_cwd_arg(dir, &effective, &inv.env_home);

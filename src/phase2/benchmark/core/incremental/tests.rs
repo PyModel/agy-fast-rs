@@ -12,6 +12,16 @@ fn planner(idx: usize, ts: &str, model: &str, input: u64) -> String {
     )
 }
 
+fn default_load_opts() -> IncrementalLoadOptions {
+    IncrementalLoadOptions {
+        since_ms: None,
+        until_ms: None,
+        track_for_incremental: true,
+        keep_state_if_parsed: true,
+        read_ns: None,
+    }
+}
+
 fn assert_outcomes_equal(a: &AnalyzedFileOutcome, b: &AnalyzedFileOutcome) {
     assert_eq!(
         std::mem::discriminant(a),
@@ -225,27 +235,43 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         file_id: file_identity(&meta),
     };
 
-    let out = load_or_update_transcript_file(&file_str, None, None, None, true, true);
+    let out = load_or_update_transcript_file(&file_str, None, default_load_opts());
     let state = out.state;
     let mut tick = TickParsedCache::default();
-    tick.insert(key.clone(), 9_999, None, None, state, out.outcome);
+    tick.insert(
+        key.clone(),
+        9_999,
+        out.settled,
+        None,
+        None,
+        state,
+        out.outcome,
+    );
 
     // Second window (last 24h) filters the already-parsed state without re-reading disk.
     let since_1d = parse_time_ms(Some("2026-12-24T10:00:00.000Z"));
     let hit_1d = tick.lookup(&key, &file_str, since_1d, None);
     assert!(hit_1d.is_some());
-    if let Some((res, read_ns)) = hit_1d {
-        assert_eq!(read_ns, 9_999);
-        assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_1d, None));
+    if let Some(hit) = hit_1d {
+        assert_eq!(hit.read_ns, 9_999);
+        assert!(hit.settled);
+        assert_outcomes_equal(
+            &hit.outcome,
+            &load_single_analyzed_file(&file_str, since_1d, None),
+        );
     }
 
     // Third window (30d) covers all steps -> reuses full_outcome directly.
     let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
     let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
     assert!(hit_30d.is_some());
-    if let Some((res, read_ns)) = hit_30d {
-        assert_eq!(read_ns, 9_999);
-        assert_outcomes_equal(&res, &load_single_analyzed_file(&file_str, since_30d, None));
+    if let Some(hit) = hit_30d {
+        assert_eq!(hit.read_ns, 9_999);
+        assert!(hit.settled);
+        assert_outcomes_equal(
+            &hit.outcome,
+            &load_single_analyzed_file(&file_str, since_30d, None),
+        );
     }
     Ok(())
 }
@@ -279,7 +305,7 @@ fn oversized_nested_tool_call_args_respects_entry_memory_cap()
     }
     fs::write(&path, &body)?;
 
-    let out = load_or_update_transcript_file(&file_str, None, None, None, true, true);
+    let out = load_or_update_transcript_file(&file_str, None, default_load_opts());
     assert!(
         out.state.is_none(),
         "transcript with >4 MiB nested tool_calls[].args must not be retained in incremental state"
@@ -391,7 +417,7 @@ fn oversized_media_and_trailing_step_respect_entry_memory_cap()
         );
     }
     fs::write(&media_path, &body)?;
-    let out_media = load_or_update_transcript_file(&media_str, None, None, None, true, true);
+    let out_media = load_or_update_transcript_file(&media_str, None, default_load_opts());
     assert!(
         out_media.state.is_none(),
         "transcript with >4 MiB media[].uri must not be retained in incremental state"
@@ -417,7 +443,7 @@ fn oversized_media_and_trailing_step_respect_entry_memory_cap()
          \"output_tokens\":20,\"response\":\"{chunk}\"}}"
     );
     fs::write(&trailing_path, &trailing_body)?;
-    let out_trailing = load_or_update_transcript_file(&trailing_str, None, None, None, true, true);
+    let out_trailing = load_or_update_transcript_file(&trailing_str, None, default_load_opts());
     assert!(
         out_trailing.state.is_none(),
         "committed + uncommitted trailing step >4 MiB must not be retained in incremental state"

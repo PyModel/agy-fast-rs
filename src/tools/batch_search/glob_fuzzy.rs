@@ -103,7 +103,9 @@ fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
     if pattern.starts_with('^') || pattern.ends_with('$') {
         return true;
     }
-    if [".+", ".*\\.", "]+", ")+", "\\+", "\\?", "\\(", "\\)"]
+    // Exclude `\?`, `\+`, and `\(` because on Windows `\` is a path separator before valid
+    // glob/framework segments such as `src\?.rs`, `src\routes\+page.svelte`, and `app\(auth)`.
+    if [".+", ".*\\.", "]+", ")+", "\\)"]
         .iter()
         .any(|tok| pattern.contains(tok))
     {

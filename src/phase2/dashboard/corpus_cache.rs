@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
-    AnalyzedFileOutcome, AnalyzedSession, IncrementalFileState, IncrementalTranscriptCache,
-    SkippedTranscriptFile, TickFileKey, TickParsedCache, collect_transcript_files_with_real_paths,
-    file_identity, is_brain_child_dir_skipped, load_or_update_transcript_file,
+    AnalyzedFileOutcome, AnalyzedSession, IncrementalFileState, IncrementalLoadOptions,
+    IncrementalTranscriptCache, RACY_WINDOW, SkippedTranscriptFile, TickFileKey, TickParsedCache,
+    collect_transcript_files_with_real_paths, file_identity, is_brain_child_dir_skipped,
+    load_or_update_transcript_file,
 };
 use crate::utils::fs_utils::resolve_path;
 
@@ -28,14 +29,6 @@ const MAX_PARSE_WORKERS: usize = 6;
 const BRAIN_FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
 /// Newly created session subdirectories without a transcript yet are probed until this age.
 const PENDING_SESSION_WINDOW: Duration = Duration::from_secs(300);
-
-/// A file read less than this long after its mtime may have been read while a
-/// writer was still filling it, yet carry the length and mtime of the finished
-/// write (observed on Windows). Such a read is cached but parsed again on the
-/// next refresh, until a read happens this long after the mtime. An mtime later
-/// than the read is never trusted. 2 s also covers the coarsest common mtime
-/// granularity (FAT).
-const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -65,6 +58,7 @@ struct ParseJob {
 struct ParseWorkerResult {
     cand: ParseCandidate,
     read_ns: u128,
+    settled: bool,
     track_for_incremental: bool,
     used_incremental: bool,
     bytes_read: u64,
@@ -92,6 +86,7 @@ struct OutcomeRecordMeta {
     path: PathBuf,
     stamp: FileStamp,
     read_ns: u128,
+    read_settled: bool,
 }
 
 fn record_analyzed_outcome(
@@ -117,10 +112,12 @@ fn record_analyzed_outcome(
         stamp: meta.stamp,
         since_ms: window.since_ms,
         until_ms: window.until_ms,
-        settled: meta
-            .read_ns
-            .checked_sub(meta.stamp.mtime_ns)
-            .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
+        settled: meta.read_settled
+            && meta.stamp.mtime_ns > 0
+            && meta
+                .read_ns
+                .checked_sub(meta.stamp.mtime_ns)
+                .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
         outcome: cached_outcome,
     };
     let same = entries
@@ -630,7 +627,7 @@ impl TranscriptCorpusCache {
                     continue;
                 }
                 if let Some(tc) = tick_cache.as_deref_mut()
-                    && let Some((shared_outcome, read_ns)) = tc.lookup(
+                    && let Some(shared_hit) = tc.lookup(
                         &TickFileKey {
                             path: path.clone(),
                             file_len: stamp.file_len,
@@ -651,10 +648,11 @@ impl TranscriptCorpusCache {
                         OutcomeRecordMeta {
                             path,
                             stamp,
-                            read_ns,
+                            read_ns: shared_hit.read_ns,
+                            read_settled: shared_hit.settled,
                         },
                         window,
-                        shared_outcome,
+                        shared_hit.outcome,
                     );
                     continue;
                 }
@@ -758,15 +756,19 @@ impl TranscriptCorpusCache {
                                 || tick_budget_ref.load(Ordering::Relaxed);
                             let out = load_or_update_transcript_file(
                                 &job.cand.file_str,
-                                window.since_ms,
-                                window.until_ms,
                                 job.existing,
-                                job.track_for_incremental,
-                                keep_state,
+                                IncrementalLoadOptions {
+                                    since_ms: window.since_ms,
+                                    until_ms: window.until_ms,
+                                    track_for_incremental: job.track_for_incremental,
+                                    keep_state_if_parsed: keep_state,
+                                    read_ns: Some(read_ns),
+                                },
                             );
                             let worker_res = ParseWorkerResult {
                                 cand: job.cand,
                                 read_ns,
+                                settled: out.settled,
                                 track_for_incremental: job.track_for_incremental,
                                 used_incremental: out.used_incremental,
                                 bytes_read: out.bytes_read,
@@ -795,6 +797,7 @@ impl TranscriptCorpusCache {
                                 file_id: res.cand.stamp.file_id,
                             },
                             res.read_ns,
+                            res.settled,
                             window.since_ms,
                             window.until_ms,
                             res.state.clone(),
@@ -817,6 +820,7 @@ impl TranscriptCorpusCache {
                             path: res.cand.path,
                             stamp: res.cand.stamp,
                             read_ns: res.read_ns,
+                            read_settled: res.settled,
                         },
                         window,
                         res.outcome,

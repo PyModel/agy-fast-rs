@@ -6,14 +6,15 @@
 //!
 //! This module maintains a strictly bounded, LRU + idle-evicted incremental state for recently
 //! active transcripts only:
-//! - Before seeking to `committed_offset`, every reuse verifies regular-file metadata, monotonic
-//!   length (`file_len >= prev.file_len`, rejecting truncation and same-size `mtime` changes),
-//!   platform file identity `(dev, ino)` on Unix, and SHA-256 digests of both the header window
-//!   (`0..min(offset, 8 KiB)`) and the tail window (`offset - 8 KiB..offset`). Truncation,
-//!   replacement, rotation, same-size in-place rewrites with a changed `mtime`, and edits in
-//!   either 8 KiB window fail closed to a full byte-0 parse. (O(delta) verification assumes
-//!   append-only JSONL writers; simultaneous mutation strictly inside the unsampled interior
-//!   `8 KiB..offset - 8 KiB` combined with file growth is not scanned.)
+//! - Before seeking to `committed_offset`, every reuse verifies that the prior read was settled
+//!   (`read_ns - mtime_ns >= RACY_WINDOW`), regular-file metadata, monotonic length
+//!   (`file_len >= prev.file_len`, rejecting truncation and same-size `mtime` changes), platform
+//!   file identity `(dev, ino)` on Unix, and SHA-256 digests of both the header window
+//!   (`0..min(offset, 8 KiB)`) and the tail window (`offset - 8 KiB..offset`). Unsettled retries,
+//!   truncation, replacement, rotation, same-size in-place rewrites with a changed `mtime`, and
+//!   edits in either 8 KiB window fail closed to a full byte-0 parse. (O(delta) verification
+//!   assumes append-only JSONL writers; simultaneous mutation strictly inside the unsampled
+//!   interior `8 KiB..offset - 8 KiB` combined with file growth is not scanned.)
 //! - Complete newline-terminated lines advance `committed_offset`. An incomplete trailing line
 //!   without `\n` is applied transiently without mutating committed state so mid-write flushes
 //!   never corrupt or drop a step.
@@ -32,9 +33,16 @@ use super::transcript::AnalyzedFileOutcome;
 
 mod state;
 
-pub(crate) use state::{IncrementalFileState, load_or_update_transcript_file};
+pub(crate) use state::{
+    IncrementalFileState, IncrementalLoadOptions, load_or_update_transcript_file,
+};
 
 pub(super) const FINGERPRINT_WINDOW_BYTES: u64 = 8 * 1024;
+/// A file read less than this long after its mtime may have been read while a writer was still
+/// filling it, yet carry the length and mtime of the finished write (observed on Windows). Such a
+/// read stays unsettled and forces a full byte-0 parse on retry until a read occurs at least
+/// `RACY_WINDOW` after the mtime. 2 s also covers the coarsest common mtime granularity (FAT).
+pub(crate) const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Only transcripts modified within 15 minutes of the refresh clock are kept in incremental state.
 const ACTIVE_FILE_WINDOW_NS: u128 = 15 * 60 * 1_000_000_000;
 /// Evict active entries untouched for 2 minutes so idle sessions release parsed step memory.
@@ -193,10 +201,18 @@ pub(crate) struct TickFileKey {
 }
 
 #[derive(Debug)]
+pub(crate) struct TickLookupHit {
+    pub(crate) outcome: AnalyzedFileOutcome,
+    pub(crate) read_ns: u128,
+    pub(crate) settled: bool,
+}
+
+#[derive(Debug)]
 struct TickFileEntry {
     /// Timestamp captured immediately before reading disk, preserved so later windows in the same
     /// tick never upgrade an unsettled (`< RACY_WINDOW`) read into a permanently settled entry.
     read_ns: u128,
+    settled: bool,
     state: Option<Arc<IncrementalFileState>>,
     /// Cached full-session analysis when a window already covered every step of `state`.
     full_outcome: Option<AnalyzedFileOutcome>,
@@ -220,18 +236,27 @@ impl TickParsedCache {
         file_str: &str,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
-    ) -> Option<(AnalyzedFileOutcome, u128)> {
+    ) -> Option<TickLookupHit> {
         let entry = self.by_file.get_mut(key)?;
         let read_ns = entry.read_ns;
+        let settled = entry.settled;
         if let Some(exact) = entry.by_window.get(&(since_ms, until_ms)) {
-            return Some((exact.clone(), read_ns));
+            return Some(TickLookupHit {
+                outcome: exact.clone(),
+                read_ns,
+                settled,
+            });
         }
         let state = entry.state.as_ref()?;
         if state.window_covers_all_steps(since_ms, until_ms)
             && let Some(full) = &entry.full_outcome
         {
             entry.by_window.insert((since_ms, until_ms), full.clone());
-            return Some((full.clone(), read_ns));
+            return Some(TickLookupHit {
+                outcome: full.clone(),
+                read_ns,
+                settled,
+            });
         }
         let computed = state.analyze_for_window(file_str, since_ms, until_ms);
         if state.window_covers_all_steps(since_ms, until_ms) && entry.full_outcome.is_none() {
@@ -240,13 +265,22 @@ impl TickParsedCache {
         entry
             .by_window
             .insert((since_ms, until_ms), computed.clone());
-        Some((computed, read_ns))
+        Some(TickLookupHit {
+            outcome: computed,
+            read_ns,
+            settled,
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "per-tick cache entry records key, read metadata, window bounds, state, and outcome"
+    )]
     pub(crate) fn insert(
         &mut self,
         key: TickFileKey,
         read_ns: u128,
+        settled: bool,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         state: Option<Arc<IncrementalFileState>>,
@@ -257,11 +291,13 @@ impl TickParsedCache {
             .is_some_and(|st| st.window_covers_all_steps(since_ms, until_ms));
         let entry = self.by_file.entry(key).or_insert_with(|| TickFileEntry {
             read_ns,
+            settled,
             state: None,
             full_outcome: None,
             by_window: HashMap::new(),
         });
         entry.read_ns = entry.read_ns.min(read_ns);
+        entry.settled &= settled;
         if entry.state.is_none()
             && let Some(st) = state
         {
@@ -288,7 +324,17 @@ pub(crate) fn analyze_via_incremental(
 ) -> (AnalyzedFileOutcome, bool, u64) {
     let path = PathBuf::from(file);
     let existing = cache.take(&path);
-    let out = load_or_update_transcript_file(file, since_ms, until_ms, existing, true, true);
+    let out = load_or_update_transcript_file(
+        file,
+        existing,
+        IncrementalLoadOptions {
+            since_ms,
+            until_ms,
+            track_for_incremental: true,
+            keep_state_if_parsed: true,
+            read_ns: None,
+        },
+    );
     cache.record_load(out.used_incremental, out.bytes_read);
     if let Some(st) = out.state {
         cache.put(path, st);

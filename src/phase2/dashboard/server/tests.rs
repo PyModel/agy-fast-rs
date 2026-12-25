@@ -72,6 +72,15 @@ fn startup_scan_and_secondary_window_share_single_incremental_cache()
             "\"cache_read_tokens\":1000,\"output_tokens\":25}\n"
         ),
     )?;
+    // Set mtime past the 2 s RACY_WINDOW (still well inside the 15 min active window) so the
+    // startup scan produces a settled incremental state reusable by the secondary window.
+    let settled_active_mtime = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .ok_or("system clock before UNIX_EPOCH")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(settled_active_mtime)?;
 
     let mut server = DashboardServer::start(DashboardServerConfig {
         port: Some(0),

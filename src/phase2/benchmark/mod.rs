@@ -28,8 +28,9 @@ pub use self::core::{
     parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
 };
 pub(crate) use self::core::{
-    IncrementalFileState, TickFileKey, TickParsedCache, collect_transcript_files_with_real_paths,
-    file_identity, is_brain_child_dir_skipped, load_or_update_transcript_file,
+    IncrementalFileState, IncrementalLoadOptions, RACY_WINDOW, TickFileKey, TickParsedCache,
+    collect_transcript_files_with_real_paths, file_identity, is_brain_child_dir_skipped,
+    load_or_update_transcript_file,
 };
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,

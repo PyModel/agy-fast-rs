@@ -23,7 +23,7 @@ use super::super::types::{
     MAX_TRANSCRIPT_LINE_BYTES, SessionIdentity, SkippedTranscriptFile, TranscriptMedia,
     TranscriptStep, TranscriptToolCall, parse_time_ms,
 };
-use super::{FINGERPRINT_WINDOW_BYTES, MAX_ENTRY_ESTIMATED_BYTES, file_identity};
+use super::{FINGERPRINT_WINDOW_BYTES, MAX_ENTRY_ESTIMATED_BYTES, RACY_WINDOW, file_identity};
 
 #[derive(Debug, Clone)]
 struct TrailingLineState {
@@ -42,6 +42,8 @@ pub(crate) struct IncrementalFileState {
     file_id: (u64, u64),
     file_len: u64,
     mtime_ns: u128,
+    /// True only when the last parse/verification occurred at least `RACY_WINDOW` after `mtime_ns`.
+    settled: bool,
     committed_offset: u64,
     header_hash: [u8; 32],
     tail_hash: [u8; 32],
@@ -72,6 +74,7 @@ impl IncrementalFileState {
             file_id,
             file_len: 0,
             mtime_ns: 0,
+            settled: false,
             committed_offset: 0,
             header_hash: [0u8; 32],
             tail_hash: [0u8; 32],
@@ -523,25 +526,37 @@ fn parse_from_offset(
     Ok(total_read)
 }
 
+/// Options controlling one [`load_or_update_transcript_file`] call.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IncrementalLoadOptions {
+    pub(crate) since_ms: Option<i64>,
+    pub(crate) until_ms: Option<i64>,
+    pub(crate) track_for_incremental: bool,
+    pub(crate) keep_state_if_parsed: bool,
+    /// Wall-clock timestamp captured immediately before reading disk (`None` in direct unit tests
+    /// that do not simulate the `RACY_WINDOW` settle check).
+    pub(crate) read_ns: Option<u128>,
+}
+
 /// Outcome of loading or incrementally updating one transcript file.
 pub(crate) struct IncrementalLoadOutput {
     pub(crate) state: Option<Arc<IncrementalFileState>>,
     pub(crate) outcome: AnalyzedFileOutcome,
     pub(crate) used_incremental: bool,
     pub(crate) bytes_read: u64,
+    pub(crate) settled: bool,
 }
 
 fn finish_loaded_state(
     file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
+    opts: IncrementalLoadOptions,
     state: IncrementalFileState,
-    keep_state_if_parsed: bool,
     used_incremental: bool,
     bytes_read: u64,
 ) -> IncrementalLoadOutput {
-    let outcome = state.analyze_for_window(file, since_ms, until_ms);
-    let keep = keep_state_if_parsed
+    let settled = state.settled;
+    let outcome = state.analyze_for_window(file, opts.since_ms, opts.until_ms);
+    let keep = opts.keep_state_if_parsed
         && !state.budget_exceeded
         && state.effective_estimated_bytes() <= MAX_ENTRY_ESTIMATED_BYTES;
     IncrementalLoadOutput {
@@ -549,23 +564,22 @@ fn finish_loaded_state(
         outcome,
         used_incremental,
         bytes_read,
+        settled,
     }
 }
 
-/// Parse or incrementally update `file` for `[since_ms, until_ms]` without holding any cache lock.
+/// Parse or incrementally update `file` for `[opts.since_ms, opts.until_ms]` without holding any
+/// cache lock.
 ///
-/// If `existing` is provided and passes monotonic length, same-size `mtime`, `(dev, ino)`, and
-/// 8 KiB header+tail SHA-256 checks, only bytes after `committed_offset` are read and parsed.
-/// Otherwise falls back cleanly to a full byte-0 parse — using the bounded windowed reader
-/// directly when state retention is not requested so historical scans never retain out-of-window
-/// payloads.
+/// If `existing` is provided, was read after `RACY_WINDOW` (`settled == true`), and passes
+/// monotonic length, same-size `mtime`, `(dev, ino)`, and 8 KiB header+tail SHA-256 checks, only
+/// bytes after `committed_offset` are read and parsed. Otherwise falls back cleanly to a full
+/// byte-0 parse — using the bounded windowed reader directly when state retention is not requested
+/// so historical scans never retain out-of-window payloads.
 pub(crate) fn load_or_update_transcript_file(
     file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
     existing: Option<Arc<IncrementalFileState>>,
-    track_for_incremental: bool,
-    keep_state_if_parsed: bool,
+    opts: IncrementalLoadOptions,
 ) -> IncrementalLoadOutput {
     let path = Path::new(file);
     let mut handle = match File::open(path) {
@@ -576,6 +590,7 @@ pub(crate) fn load_or_update_transcript_file(
                 outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
                 used_incremental: false,
                 bytes_read: 0,
+                settled: false,
             };
         }
     };
@@ -587,6 +602,7 @@ pub(crate) fn load_or_update_transcript_file(
                 outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
                 used_incremental: false,
                 bytes_read: 0,
+                settled: false,
             };
         }
     };
@@ -597,19 +613,30 @@ pub(crate) fn load_or_update_transcript_file(
             outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
             used_incremental: false,
             bytes_read: 0,
+            settled: false,
         };
     }
 
     let file_len = meta.len();
     let mtime_ns = mtime_ns_from_metadata(&meta);
+    let read_settled = opts.read_ns.is_none_or(|read_ns| {
+        mtime_ns > 0
+            && read_ns
+                .checked_sub(mtime_ns)
+                .is_some_and(|age| age >= RACY_WINDOW.as_nanos())
+    });
     let file_id = file_identity(&meta);
     let now = Instant::now();
-    let window = TimeWindow { since_ms, until_ms };
+    let window = TimeWindow {
+        since_ms: opts.since_ms,
+        until_ms: opts.until_ms,
+    };
 
-    // Fast path: reuse verified prefix and read only newly appended tail bytes.
-    // Reject any shrink below the last observed length or any same-length mtime change (e.g. an
-    // in-place rewrite strictly inside the unsampled committed interior).
+    // Fast path: reuse verified settled prefix and read only newly appended tail bytes.
+    // Unsettled prior reads (`< RACY_WINDOW` after mtime), any shrink below the last observed
+    // length, or any same-length mtime change fail closed to a full byte-0 parse.
     if let Some(prev_arc) = existing
+        && prev_arc.settled
         && prev_arc.committed_offset > 0
         && prev_arc.file_id == file_id
         && file_len >= prev_arc.file_len
@@ -628,46 +655,47 @@ pub(crate) fn load_or_update_transcript_file(
             Ok(bytes_read) => {
                 prev.file_len = start.saturating_add(bytes_read);
                 prev.mtime_ns = mtime_ns;
+                prev.settled = read_settled;
                 prev.last_touched = now;
-                finish_loaded_state(
-                    file,
-                    since_ms,
-                    until_ms,
-                    prev,
-                    keep_state_if_parsed,
-                    true,
-                    bytes_read,
-                )
+                finish_loaded_state(file, opts, prev, true, bytes_read)
             }
             Err(err) => IncrementalLoadOutput {
                 state: None,
                 outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
                 used_incremental: false,
                 bytes_read: 0,
+                settled: false,
             },
         };
     }
 
     // Cold non-retained files bypass IncrementalFileState entirely so bounded windows skip
     // out-of-window payloads and avoid computing header/tail SHA-256 hashes.
-    if !keep_state_if_parsed {
+    if !opts.keep_state_if_parsed {
         drop(handle);
-        let (outcome, bytes_read) = load_single_analyzed_file_counted(file, since_ms, until_ms);
+        let (outcome, bytes_read) =
+            load_single_analyzed_file_counted(file, opts.since_ms, opts.until_ms);
         return IncrementalLoadOutput {
             state: None,
             outcome,
             used_incremental: false,
             bytes_read,
+            settled: read_settled,
         };
     }
 
     // If this file is not active/tracked and cannot reach `since_ms`, skip without reading it.
-    if !track_for_incremental && since_ms.is_some_and(|since| !may_reach_window(path, since)) {
+    if !opts.track_for_incremental
+        && opts
+            .since_ms
+            .is_some_and(|since| !may_reach_window(path, since))
+    {
         return IncrementalLoadOutput {
             state: None,
             outcome: AnalyzedFileOutcome::Empty,
             used_incremental: false,
             bytes_read: 0,
+            settled: read_settled,
         };
     }
 
@@ -678,21 +706,15 @@ pub(crate) fn load_or_update_transcript_file(
         Ok(bytes_read) => {
             fresh.file_len = bytes_read;
             fresh.mtime_ns = mtime_ns;
-            finish_loaded_state(
-                file,
-                since_ms,
-                until_ms,
-                fresh,
-                keep_state_if_parsed,
-                false,
-                bytes_read,
-            )
+            fresh.settled = read_settled;
+            finish_loaded_state(file, opts, fresh, false, bytes_read)
         }
         Err(err) => IncrementalLoadOutput {
             state: None,
             outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
             used_incremental: false,
             bytes_read: 0,
+            settled: false,
         },
     }
 }

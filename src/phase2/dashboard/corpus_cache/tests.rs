@@ -688,3 +688,277 @@ fn tick_cache_preserves_unsettled_read_timestamp_across_windows() -> std::io::Re
     );
     Ok(())
 }
+
+#[test]
+fn unsettled_retry_forces_full_parse_on_interior_edit_across_single_and_shared_windows()
+-> std::io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::{Seek, SeekFrom, Write as _};
+
+    use crate::phase2::benchmark::{IncrementalTranscriptCache, TickParsedCache, parse_time_ms};
+
+    // Build a > 24 KiB transcript so line 25's `"input_tokens":1000` sits strictly outside
+    // both 8 KiB header and 8 KiB tail SHA-256 fingerprint windows.
+    let make_large_transcript = || -> std::io::Result<(String, u64, u64)> {
+        let pad = "p".repeat(400);
+        let mut body = String::new();
+        let mut edit_pos = None;
+        let mut initial_sum = 0u64;
+        for i in 0..60usize {
+            let tok = if i == 25 { 1000u64 } else { 2000u64 };
+            initial_sum += tok;
+            let line = format!(
+                "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+                 \"created_at\":\"2026-12-25T10:{:02}:00.000Z\",\"input_tokens\":{tok},\
+                 \"cache_read_tokens\":5000,\"output_tokens\":25,\"response\":\"{pad}\"}}\n",
+                i % 60
+            );
+            if i == 25 {
+                let needle = line
+                    .find("\"input_tokens\":1000")
+                    .ok_or_else(|| std::io::Error::other("missing needle"))?;
+                edit_pos = Some(
+                    u64::try_from(body.len() + needle + "\"input_tokens\":".len())
+                        .map_err(std::io::Error::other)?,
+                );
+            }
+            body.push_str(&line);
+        }
+        let pos = edit_pos.ok_or_else(|| std::io::Error::other("missing edit_pos"))?;
+        let total_len = u64::try_from(body.len()).map_err(std::io::Error::other)?;
+        assert!(
+            pos > 8 * 1024 && pos + 4 < total_len.saturating_sub(8 * 1024),
+            "edit offset {pos} must sit strictly inside the unsampled interior (len={total_len})"
+        );
+        Ok((body, pos, initial_sum))
+    };
+
+    let rewrite_interior_same_mtime =
+        |path: &Path, pos: u64, mtime: SystemTime| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new().read(true).write(true).open(path)?;
+            f.seek(SeekFrom::Start(pos))?;
+            f.write_all(b"9999")?;
+            f.flush()?;
+            f.set_modified(mtime)
+        };
+
+    // Part A: Shared watcher path (TickParsedCache + shared IncrementalTranscriptCache).
+    let tmp_shared = tempfile::tempdir()?;
+    let brain_shared = tmp_shared.path().join("brain");
+    let s_shared = brain_shared.join("sess-racy-interior");
+    fs::create_dir_all(&s_shared)?;
+    let tx_shared = s_shared.join("transcript.jsonl");
+    let (body, edit_pos, initial_sum) = make_large_transcript()?;
+    fs::write(&tx_shared, &body)?;
+    let mtime = fs::metadata(&tx_shared)?.modified()?;
+    let mtime_ns = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+
+    let roots_shared = vec![brain_shared];
+    let win1 = DashboardTimeWindow::default();
+    let win2 = DashboardTimeWindow {
+        since_ms: parse_time_ms(Some("2026-12-24T00:00:00.000Z")),
+        until_ms: None,
+        ..DashboardTimeWindow::default()
+    };
+    let mut disc_cache = super::CorpusDiscoveryCache::default();
+    let disc = disc_cache.discover(&roots_shared, mtime_ns + 1_500_000_000);
+    let mut cache1 = TranscriptCorpusCache::new();
+    let mut cache2 = TranscriptCorpusCache::new();
+    let mut incremental = IncrementalTranscriptCache::new();
+    let mut tick1 = TickParsedCache::default();
+
+    // Tick 1 (unsettled: mtime + 1.5s). Window 2 inherits unsettled status via TickParsedCache.
+    let (r1, _) = cache1.refresh_from_discovered_shared(
+        &disc,
+        win1,
+        None,
+        true,
+        &|| mtime_ns + 1_500_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick1),
+        }),
+    );
+    let (r2, _) = cache2.refresh_from_discovered_shared(
+        &disc,
+        win2,
+        None,
+        true,
+        &|| mtime_ns + 2_500_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick1),
+        }),
+    );
+    assert_eq!(
+        r1.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(initial_sum)
+    );
+    assert_eq!(
+        r2.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(initial_sum)
+    );
+    assert_eq!(incremental.stats().full_parses, 1);
+    assert_eq!(incremental.stats().incremental_hits, 0);
+
+    // Finish flushing an interior edit (1000 -> 9999) preserving exact length, inode, head/tail
+    // SHA-256 windows, and mtime.
+    rewrite_interior_same_mtime(&tx_shared, edit_pos, mtime)?;
+
+    // Tick 2 (settled: mtime + 5s): unsettled retry MUST force a full byte-0 parse.
+    let mut tick2 = TickParsedCache::default();
+    let (r1_next, _) = cache1.refresh_from_discovered_shared(
+        &disc,
+        win1,
+        None,
+        true,
+        &|| mtime_ns + 5_000_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick2),
+        }),
+    );
+    let (r2_next, _) = cache2.refresh_from_discovered_shared(
+        &disc,
+        win2,
+        None,
+        true,
+        &|| mtime_ns + 5_000_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: Some(&mut tick2),
+        }),
+    );
+    let updated_sum = initial_sum + 8999;
+    assert!(r1_next.changed);
+    assert!(r2_next.changed);
+    assert_eq!(
+        r1_next.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(updated_sum)
+    );
+    assert_eq!(
+        r2_next.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(updated_sum)
+    );
+    assert_eq!(incremental.stats().full_parses, 2);
+    assert_eq!(incremental.stats().incremental_hits, 0);
+
+    // Tick 3 (settled: mtime + 10s): both windows now hit cache cleanly with 0 parses.
+    let (r1_cached, _) = cache1.refresh_from_discovered_shared(
+        &disc,
+        win1,
+        None,
+        true,
+        &|| mtime_ns + 10_000_000_000,
+        Some(super::SharedRefreshCaches {
+            incremental: &mut incremental,
+            tick: None,
+        }),
+    );
+    assert!(!r1_cached.changed);
+    assert_eq!(r1_cached.progress.files_parsed, 0);
+    assert_eq!(r1_cached.progress.files_cached, 1);
+
+    // Part B: Standalone refresh_corpus_with_clock path (no TickParsedCache).
+    let tmp_single = tempfile::tempdir()?;
+    let s_single = tmp_single.path().join("sess-single");
+    fs::create_dir_all(&s_single)?;
+    let tx_single = s_single.join("transcript.jsonl");
+    fs::write(&tx_single, &body)?;
+    let single_mtime = fs::metadata(&tx_single)?.modified()?;
+    let single_mtime_ns = single_mtime
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let roots_single = vec![tmp_single.path().to_path_buf()];
+    let mut single_cache = TranscriptCorpusCache::new();
+
+    // Unsettled read at mtime + 1.5s.
+    let s1 = single_cache.refresh_corpus_with_clock(
+        &roots_single,
+        win1,
+        None,
+        &|| single_mtime_ns + 1_500_000_000,
+        None,
+    );
+    assert_eq!(
+        s1.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(initial_sum)
+    );
+    assert_eq!(single_cache.incremental_stats().full_parses, 1);
+
+    // Interior edit with same length and mtime; retry while STILL unsettled (mtime + 1.8s).
+    rewrite_interior_same_mtime(&tx_single, edit_pos, single_mtime)?;
+    let s2 = single_cache.refresh_corpus_with_clock(
+        &roots_single,
+        win1,
+        None,
+        &|| single_mtime_ns + 1_800_000_000,
+        None,
+    );
+    assert!(s2.changed);
+    assert_eq!(
+        s2.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(updated_sum)
+    );
+    assert_eq!(single_cache.incremental_stats().full_parses, 2);
+    assert_eq!(single_cache.incremental_stats().incremental_hits, 0);
+
+    // Retry once settled (mtime + 5s) -> still forces full parse since s2 was unsettled, then settles.
+    let s3 = single_cache.refresh_corpus_with_clock(
+        &roots_single,
+        win1,
+        None,
+        &|| single_mtime_ns + 5_000_000_000,
+        None,
+    );
+    assert!(!s3.changed);
+    assert_eq!(single_cache.incremental_stats().full_parses, 3);
+    assert_eq!(single_cache.incremental_stats().incremental_hits, 0);
+
+    // Next read hits cache with 0 parses.
+    let s4 = single_cache.refresh_corpus_with_clock(
+        &roots_single,
+        win1,
+        None,
+        &|| single_mtime_ns + 10_000_000_000,
+        None,
+    );
+    assert!(!s4.changed);
+    assert_eq!(s4.progress.files_parsed, 0);
+    assert_eq!(s4.progress.files_cached, 1);
+
+    // Subsequent settled append takes the fast incremental tail-only path.
+    let mut appended = String::new();
+    let _ = writeln!(
+        appended,
+        "{{\"step_index\":60,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+         \"created_at\":\"2026-12-25T11:30:00.000Z\",\"input_tokens\":500,\
+         \"cache_read_tokens\":1000,\"output_tokens\":20}}"
+    );
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&tx_single)?;
+        f.write_all(appended.as_bytes())?;
+    }
+    let appended_mtime_ns = fs::metadata(&tx_single)?
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_or(single_mtime_ns + 1_000_000_000, |d| d.as_nanos());
+    let s5 = single_cache.refresh_corpus_with_clock(
+        &roots_single,
+        win1,
+        None,
+        &|| appended_mtime_ns + 5_000_000_000,
+        None,
+    );
+    assert!(s5.changed);
+    assert_eq!(
+        s5.sessions.first().map(|s| s.bench.total_input_tokens),
+        Some(updated_sum + 500)
+    );
+    assert_eq!(single_cache.incremental_stats().incremental_hits, 1);
+    assert_eq!(
+        single_cache.incremental_stats().bytes_read_incremental,
+        u64::try_from(appended.len()).unwrap_or(0)
+    );
+    Ok(())
+}
