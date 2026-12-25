@@ -6,10 +6,14 @@
 //!
 //! This module maintains a strictly bounded, LRU + idle-evicted incremental state for recently
 //! active transcripts only:
-//! - Before seeking to `committed_offset`, every reuse verifies regular-file metadata, length,
+//! - Before seeking to `committed_offset`, every reuse verifies regular-file metadata, monotonic
+//!   length (`file_len >= prev.file_len`, rejecting truncation and same-size `mtime` changes),
 //!   platform file identity `(dev, ino)` on Unix, and SHA-256 digests of both the header window
-//!   (`0..min(offset, 8 KiB)`) and the tail window (`offset - 8 KiB..offset`). Any truncation,
-//!   replacement, rotation, or in-place rewrite fails closed to a full byte-0 parse.
+//!   (`0..min(offset, 8 KiB)`) and the tail window (`offset - 8 KiB..offset`). Truncation,
+//!   replacement, rotation, same-size in-place rewrites with a changed `mtime`, and edits in
+//!   either 8 KiB window fail closed to a full byte-0 parse. (O(delta) verification assumes
+//!   append-only JSONL writers; simultaneous mutation strictly inside the unsampled interior
+//!   `8 KiB..offset - 8 KiB` combined with file growth is not scanned.)
 //! - Complete newline-terminated lines advance `committed_offset`. An incomplete trailing line
 //!   without `\n` is applied transiently without mutating committed state so mid-write flushes
 //!   never corrupt or drop a step.

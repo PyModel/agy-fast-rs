@@ -30,6 +30,7 @@ use crate::utils::fs_utils::{
     read_regular_file_nofollow_bounded, resolve_agy_fast_cache_dir, resolve_path,
     verify_real_dir_owned,
 };
+use crate::utils::mcp_cwd::is_explicit_absolute_or_home_path;
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::{
@@ -457,10 +458,15 @@ fn workspace_from_mcp_args(
     base_workspace: &Path,
 ) -> PathBuf {
     let physical_base = canonical_or_lexical_abs(base_workspace);
+    // Only override with an explicit absolute or `~` MCP `cwd`. Relative MCP `cwd` values are
+    // resolved by the MCP server against its `roots/list` directory (which `PostToolUse` does not
+    // receive), so applying a relative `cwd` to `payload.cwd` could attribute to a third unrelated
+    // workspace when those bases differ.
     args_map
         .and_then(|map| map.get("cwd"))
         .and_then(Value::as_str)
-        .and_then(|raw| resolve_tilde_path(raw, Some(&physical_base), None))
+        .filter(|raw| is_explicit_absolute_or_home_path(js_trim(raw)))
+        .and_then(|raw| resolve_tilde_path(raw, None, None))
         .unwrap_or(physical_base)
 }
 

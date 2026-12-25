@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -40,6 +40,8 @@ struct TrailingLineState {
 #[derive(Debug, Clone)]
 pub(crate) struct IncrementalFileState {
     file_id: (u64, u64),
+    file_len: u64,
+    mtime_ns: u128,
     committed_offset: u64,
     header_hash: [u8; 32],
     tail_hash: [u8; 32],
@@ -57,10 +59,19 @@ pub(crate) struct IncrementalFileState {
     pub(super) last_touched: Instant,
 }
 
+fn mtime_ns_from_metadata(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
 impl IncrementalFileState {
     fn empty(file_id: (u64, u64), now: Instant) -> Self {
         Self {
             file_id,
+            file_len: 0,
+            mtime_ns: 0,
             committed_offset: 0,
             header_hash: [0u8; 32],
             tail_hash: [0u8; 32],
@@ -543,10 +554,11 @@ fn finish_loaded_state(
 
 /// Parse or incrementally update `file` for `[since_ms, until_ms]` without holding any cache lock.
 ///
-/// If `existing` is provided and passes length, `(dev, ino)`, and header+tail SHA-256 checks,
-/// only bytes after `committed_offset` are read and parsed. Otherwise falls back cleanly to a
-/// full byte-0 parse — using the bounded windowed reader directly when state retention is not
-/// requested so historical scans never retain out-of-window payloads.
+/// If `existing` is provided and passes monotonic length, same-size `mtime`, `(dev, ino)`, and
+/// 8 KiB header+tail SHA-256 checks, only bytes after `committed_offset` are read and parsed.
+/// Otherwise falls back cleanly to a full byte-0 parse — using the bounded windowed reader
+/// directly when state retention is not requested so historical scans never retain out-of-window
+/// payloads.
 pub(crate) fn load_or_update_transcript_file(
     file: &str,
     since_ms: Option<i64>,
@@ -589,15 +601,20 @@ pub(crate) fn load_or_update_transcript_file(
     }
 
     let file_len = meta.len();
+    let mtime_ns = mtime_ns_from_metadata(&meta);
     let file_id = file_identity(&meta);
     let now = Instant::now();
     let window = TimeWindow { since_ms, until_ms };
 
     // Fast path: reuse verified prefix and read only newly appended tail bytes.
+    // Reject any shrink below the last observed length or any same-length mtime change (e.g. an
+    // in-place rewrite strictly inside the unsampled committed interior).
     if let Some(prev_arc) = existing
         && prev_arc.committed_offset > 0
         && prev_arc.file_id == file_id
+        && file_len >= prev_arc.file_len
         && file_len >= prev_arc.committed_offset
+        && (file_len > prev_arc.file_len || (mtime_ns > 0 && prev_arc.mtime_ns == mtime_ns))
         && let Ok(true) = verify_prefix_and_tail(
             &mut handle,
             prev_arc.committed_offset,
@@ -609,6 +626,8 @@ pub(crate) fn load_or_update_transcript_file(
         let start = prev.committed_offset;
         return match parse_from_offset(&mut handle, start, &mut prev, window) {
             Ok(bytes_read) => {
+                prev.file_len = start.saturating_add(bytes_read);
+                prev.mtime_ns = mtime_ns;
                 prev.last_touched = now;
                 finish_loaded_state(
                     file,
@@ -656,15 +675,19 @@ pub(crate) fn load_or_update_transcript_file(
     // mid-stream if estimated memory ever crosses `MAX_ENTRY_ESTIMATED_BYTES`).
     let mut fresh = IncrementalFileState::empty(file_id, now);
     match parse_from_offset(&mut handle, 0, &mut fresh, window) {
-        Ok(bytes_read) => finish_loaded_state(
-            file,
-            since_ms,
-            until_ms,
-            fresh,
-            keep_state_if_parsed,
-            false,
-            bytes_read,
-        ),
+        Ok(bytes_read) => {
+            fresh.file_len = bytes_read;
+            fresh.mtime_ns = mtime_ns;
+            finish_loaded_state(
+                file,
+                since_ms,
+                until_ms,
+                fresh,
+                keep_state_if_parsed,
+                false,
+                bytes_read,
+            )
+        }
         Err(err) => IncrementalLoadOutput {
             state: None,
             outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),

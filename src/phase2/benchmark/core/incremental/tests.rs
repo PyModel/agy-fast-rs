@@ -428,3 +428,89 @@ fn oversized_media_and_trailing_step_respect_entry_memory_cap()
     );
     Ok(())
 }
+
+#[test]
+fn same_size_interior_edit_with_mtime_change_falls_back_to_full_parse()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Seek, SeekFrom};
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("interior-edit.jsonl");
+    let file_str = path.to_string_lossy().into_owned();
+
+    // Build a > 24 KiB transcript so bytes around 12 KiB sit strictly outside both 8 KiB
+    // header and tail SHA-256 fingerprint windows.
+    let pad = "p".repeat(400);
+    let mut initial = String::new();
+    let mut target_offset = None;
+    for i in 0..60usize {
+        let token_str = if i == 25 { "1000" } else { "2000" };
+        let line = format!(
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-25T10:{:02}:00.000Z\",\"input_tokens\":{token_str},\
+             \"cache_read_tokens\":5000,\"output_tokens\":25,\"response\":\"{pad}\"}}\n",
+            i % 60
+        );
+        if i == 25 {
+            let needle_pos = line.find("\"input_tokens\":1000").ok_or("missing needle")?;
+            target_offset = Some(initial.len() + needle_pos + "\"input_tokens\":".len());
+        }
+        initial.push_str(&line);
+    }
+    fs::write(&path, &initial)?;
+    let initial_len = fs::metadata(&path)?.len();
+    let edit_pos = u64::try_from(target_offset.ok_or("missing target offset")?)?;
+    assert!(
+        edit_pos > FINGERPRINT_WINDOW_BYTES
+            && edit_pos + 4 < initial_len.saturating_sub(FINGERPRINT_WINDOW_BYTES),
+        "edit_pos={edit_pos} must sit strictly inside the unsampled committed interior (len={initial_len})"
+    );
+
+    let mut cache = IncrementalTranscriptCache::new();
+    let (out1, inc1, bytes1) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(!inc1, "initial parse must be full");
+    assert_eq!(bytes1, initial_len);
+    assert_outcomes_equal(&out1, &load_single_analyzed_file(&file_str, None, None));
+
+    // Unmodified file with identical mtime and length still reuses cached state cleanly.
+    let (out_same, inc_same, bytes_same) =
+        analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(
+        inc_same,
+        "unmodified file with identical mtime must reuse state"
+    );
+    assert_eq!(bytes_same, 0);
+    assert_outcomes_equal(&out_same, &out1);
+
+    // Edit 4 bytes strictly inside the committed interior (1000 -> 9999) with identical file
+    // length, identical (dev, ino), and identical 8 KiB head/tail hashes, advancing mtime.
+    {
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        f.seek(SeekFrom::Start(edit_pos))?;
+        f.write_all(b"9999")?;
+        f.flush()?;
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))?;
+    }
+    assert_eq!(fs::metadata(&path)?.len(), initial_len);
+
+    let (out2, inc2, bytes2) = analyze_via_incremental(&mut cache, &file_str, None, None);
+    assert!(
+        !inc2,
+        "same-size interior edit with changed mtime must fail closed to a full byte-0 parse"
+    );
+    assert_eq!(bytes2, initial_len);
+    assert_outcomes_equal(&out2, &load_single_analyzed_file(&file_str, None, None));
+    assert_ne!(
+        match &out1 {
+            AnalyzedFileOutcome::Session(s) => s.bench.total_input_tokens,
+            _ => 0,
+        },
+        match &out2 {
+            AnalyzedFileOutcome::Session(s) => s.bench.total_input_tokens,
+            _ => 0,
+        },
+        "updated interior token count must be reflected after full re-parse"
+    );
+    Ok(())
+}
