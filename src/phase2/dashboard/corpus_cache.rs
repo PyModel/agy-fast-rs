@@ -418,15 +418,17 @@ impl TranscriptCorpusCache {
     /// - ONE `fs::metadata` stat pass across all discovered files
     /// - ONE parse per modified or unsettled file, shared across all windows via a batch epoch
     ///
-    /// Returns a `Vec<Option<CorpusRefreshResult>>` parallel to `windows`. Entries are `None`
-    /// when no file metadata/state changed and the window already matches `self.generation()`.
+    /// Returns a `Vec<Option<(CorpusRefreshResult, u64)>>` parallel to `windows`, pairing each
+    /// materialized window with `self.corpus_generation` captured right after that window ran
+    /// (so an earlier window is never stamped with a later sibling's generation bump). Entries are
+    /// `None` when no file metadata/state changed and the window already matches `self.generation()`.
     #[inline(never)]
     pub(crate) fn refresh_windows_batch(
         &mut self,
         roots: &[PathBuf],
         windows: &[(DashboardTimeWindow, u64)],
         now_ns: &(dyn Fn() -> u128 + Sync),
-    ) -> Vec<Option<CorpusRefreshResult>> {
+    ) -> Vec<Option<(CorpusRefreshResult, u64)>> {
         if windows.is_empty() {
             return Vec::new();
         }
@@ -479,7 +481,7 @@ impl TranscriptCorpusCache {
             let result = self.materialize_window(&probed, window, Some(epoch), None, true, now_ns);
             materialized_any = true;
             any_parse_skipped |= result.skipped_files.len() > probed.walk_skipped.len();
-            out.push(Some(result));
+            out.push(Some((result, self.corpus_generation)));
         }
         if materialized_any {
             self.had_parse_skipped = any_parse_skipped;

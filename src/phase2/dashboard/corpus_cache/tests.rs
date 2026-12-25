@@ -662,13 +662,13 @@ fn refresh_windows_batch_parses_unsettled_file_once_per_tick_and_reparses_next_t
     ];
 
     let batch1 = cache.refresh_windows_batch(&roots, &windows, &|| unsettled_clock);
-    let Some(r0) = batch1[0].as_ref() else {
+    let Some((r0, _)) = batch1[0].as_ref() else {
         return Err(std::io::Error::other("window 0 not materialized"));
     };
     assert_eq!(r0.progress.files_parsed, 1);
     assert_eq!(r0.sessions[0].turns[0].input_tokens, 100);
     for res in batch1.iter().skip(1) {
-        let Some(r) = res.as_ref() else {
+        let Some((r, _)) = res.as_ref() else {
             return Err(std::io::Error::other("sibling window not materialized"));
         };
         assert_eq!(
@@ -684,7 +684,7 @@ fn refresh_windows_batch_parses_unsettled_file_once_per_tick_and_reparses_next_t
     let corpus_gen = cache.generation();
     let windows_gen: Vec<_> = windows.iter().map(|(w, _)| (*w, corpus_gen)).collect();
     let batch2 = cache.refresh_windows_batch(&roots, &windows_gen, &|| unsettled_clock);
-    let Some(r0_next) = batch2[0].as_ref() else {
+    let Some((r0_next, _)) = batch2[0].as_ref() else {
         return Err(std::io::Error::other("window 0 not re-materialized"));
     };
     assert_eq!(
@@ -693,7 +693,7 @@ fn refresh_windows_batch_parses_unsettled_file_once_per_tick_and_reparses_next_t
     );
     assert_eq!(r0_next.sessions[0].turns[0].input_tokens, 200);
     for res in batch2.iter().skip(1) {
-        let Some(r) = res.as_ref() else {
+        let Some((r, _)) = res.as_ref() else {
             return Err(std::io::Error::other("sibling window not updated"));
         };
         assert_eq!(r.progress.files_parsed, 0);
@@ -807,12 +807,12 @@ fn modified_file_unchanged_in_one_window_still_bumps_generation_for_sibling_wind
         &[(w7, gen_before), (w1, cache.generation())],
         &|| settled_clock2,
     );
-    let Some(r7) = batch[0].as_ref() else {
+    let Some((r7, _)) = batch[0].as_ref() else {
         return Err(std::io::Error::other("7d window must be materialized"));
     };
     assert_eq!(r7.sessions.len(), 1);
     assert_eq!(r7.sessions[0].turns.len(), 2);
-    if let Some(r1_sync) = batch[1].as_ref() {
+    if let Some((r1_sync, _)) = batch[1].as_ref() {
         assert_eq!(r1_sync.progress.files_parsed, 0);
         assert_eq!(r1_sync.sessions.len(), 0);
     }
@@ -855,7 +855,7 @@ fn deleting_corrupted_parse_skipped_file_clears_skipped_files_in_watcher_batch()
     // Deleting the corrupted file must cause the next watcher batch to emit cleared skipped_files.
     fs::remove_file(&bad_path)?;
     let batch = cache.refresh_windows_batch(&roots, &[(win, gen0)], &|| clock);
-    let Some(r1) = batch[0].as_ref() else {
+    let Some((r1, _)) = batch[0].as_ref() else {
         return Err(std::io::Error::other(
             "deleting parse-skipped file must materialize watcher update",
         ));
@@ -912,12 +912,29 @@ fn settled_merge_discards_prior_unsettled_full_outcome_in_same_epoch() -> std::i
         }
     };
     let batch = cache.refresh_windows_batch(&roots, &[(w_all, 0), (w_partial, 0)], &stepping_clock);
-    assert!(batch[0].is_some());
-    assert!(batch[1].is_some());
+    let Some((_, all_gen)) = batch[0].as_ref() else {
+        return Err(std::io::Error::other("w_all must be materialized"));
+    };
+    let Some((_, partial_gen)) = batch[1].as_ref() else {
+        return Err(std::io::Error::other("w_partial must be materialized"));
+    };
+    assert!(
+        all_gen < partial_gen,
+        "w_all must retain its pre-sibling generation so the next watcher tick re-materializes it"
+    );
 
-    // Subsequent unbounded lookup must NOT serve the superseded unsettled full_outcome (200);
-    // it must re-parse and observe the updated file content (100 + 200 = 300).
-    let fresh = cache.refresh_corpus_with_clock(&roots, w_all, None, &|| settled_ns);
+    // Next watcher batch using each window's stamped generation must re-materialize w_all
+    // (100 + 200 = 300) instead of stranding it on the torn read (200).
+    let batch2 = cache.refresh_windows_batch(
+        &roots,
+        &[(w_all, *all_gen), (w_partial, *partial_gen)],
+        &|| settled_ns,
+    );
+    let Some((fresh, _)) = batch2[0].as_ref() else {
+        return Err(std::io::Error::other(
+            "w_all must be re-materialized on the next watcher batch",
+        ));
+    };
     assert_eq!(fresh.progress.files_parsed, 1);
     let total_in: u64 = fresh.sessions[0].turns.iter().map(|t| t.input_tokens).sum();
     assert_eq!(total_in, 300);

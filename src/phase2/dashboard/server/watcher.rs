@@ -121,27 +121,25 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
         .map(|(_, snap)| (snap.window, snap.corpus_gen.load(Ordering::Relaxed)))
         .collect();
 
-    let (batch, new_gen) = {
+    let batch = {
         let Ok(mut corpus) = state.corpus.lock() else {
             return;
         };
-        let results =
-            corpus.refresh_windows_batch(&state.transcript_roots, &query_windows, &system_now_ns);
-        (results, corpus.generation())
+        corpus.refresh_windows_batch(&state.transcript_roots, &query_windows, &system_now_ns)
     };
 
     let init_key = WindowCacheKey::from_window(state.initial_window);
     let mut updates = Vec::new();
     for ((key, prev_snap), maybe_result) in active.into_iter().zip(batch) {
-        let Some(result) = maybe_result else {
+        let Some((result, win_gen)) = maybe_result else {
             continue;
         };
         if window_snapshot_unchanged(&prev_snap, &result.sessions, &result.skipped_files) {
-            prev_snap.corpus_gen.store(new_gen, Ordering::Relaxed);
+            prev_snap.corpus_gen.store(win_gen, Ordering::Relaxed);
             continue;
         }
         let prev_last_used = prev_snap.last_used.load(Ordering::Relaxed);
-        let next_snap = snap_from_refresh(prev_snap.window, result, new_gen, prev_last_used);
+        let next_snap = snap_from_refresh(prev_snap.window, result, win_gen, prev_last_used);
         updates.push((key, prev_snap, next_snap));
     }
 
