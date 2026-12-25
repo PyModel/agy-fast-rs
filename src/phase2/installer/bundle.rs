@@ -15,6 +15,8 @@ use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
+pub(crate) const PLUGIN_README_SOURCE_REL: &str = "assets/plugin-readme.md";
+const EMBEDDED_PLUGIN_README_MD: &[u8] = include_bytes!("../../../assets/plugin-readme.md");
 pub(crate) const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
 const EXTRA_BUNDLE_ASSETS: &[&str] = &[
     "assets/logo-light.svg",
@@ -40,7 +42,7 @@ const EMBEDDED_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/logo-dark.svg"),
     ),
     ("LICENSE", include_bytes!("../../../LICENSE")),
-    ("README.md", include_bytes!("../../../README.md")),
+    ("README.md", EMBEDDED_PLUGIN_README_MD),
     (
         "skills/token-dashboard/SKILL.md",
         include_bytes!("../../../skills/token-dashboard/SKILL.md"),
@@ -204,7 +206,17 @@ fn stage_runtime_assets(source: &PluginSource, dst_root: &Path) -> io::Result<()
                     .copied()
                     .filter(|o| path_exists(&src.join(o))),
             ) {
-                write_asset(&dst_root.join(rel), Ok(&src.join(rel)))?;
+                let src_path = if rel == "README.md" {
+                    let plugin_readme = src.join(PLUGIN_README_SOURCE_REL);
+                    if fs::symlink_metadata(&plugin_readme).is_ok_and(|m| m.file_type().is_file()) {
+                        plugin_readme
+                    } else {
+                        src.join(rel)
+                    }
+                } else {
+                    src.join(rel)
+                };
+                write_asset(&dst_root.join(rel), Ok(&src_path))?;
             }
         }
         PluginSource::Embedded => {
@@ -640,6 +652,91 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".agy-sync-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_plugin_readme_is_clean_markdown_for_antigravity_overview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readme = std::str::from_utf8(EMBEDDED_PLUGIN_README_MD)?;
+        assert!(
+            readme.starts_with("# AGY FAST\n"),
+            "plugin README must start with clean H1 heading"
+        );
+        for forbidden in [
+            "<img",
+            "<picture",
+            "<p ",
+            "<a ",
+            "img.shields.io",
+            "http://",
+            "](assets/",
+            "](docs/",
+            "](site/",
+            "](CONTRIBUTING.md",
+            "](SECURITY.md",
+            "](CHANGELOG.md",
+            "](LICENSE)",
+        ] {
+            assert!(
+                !readme.contains(forbidden),
+                "plugin README must not contain {forbidden:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage_runtime_assets_prefers_plugin_readme_with_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+
+        // 1. Embedded source installs assets/plugin-readme.md as README.md.
+        let dst_embedded = tmp.path().join("dst-embedded");
+        stage_runtime_assets(&PluginSource::Embedded, &dst_embedded)?;
+        assert_eq!(
+            fs::read(dst_embedded.join("README.md"))?,
+            EMBEDDED_PLUGIN_README_MD
+        );
+
+        // 2. Directory source with assets/plugin-readme.md prefers it over root README.md.
+        let src_full = tmp.path().join("src-full");
+        for rel in RUNTIME_FILES {
+            let p = src_full.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, format!("root:{rel}"))?;
+        }
+        fs::create_dir_all(src_full.join("assets"))?;
+        fs::write(
+            src_full.join(PLUGIN_README_SOURCE_REL),
+            "# Clean Plugin Overview\n",
+        )?;
+        let dst_full = tmp.path().join("dst-full");
+        stage_runtime_assets(&PluginSource::Directory(src_full), &dst_full)?;
+        assert_eq!(
+            fs::read_to_string(dst_full.join("README.md"))?,
+            "# Clean Plugin Overview\n"
+        );
+
+        // 3. Minimal directory source without assets/plugin-readme.md falls back to root README.md.
+        let src_min = tmp.path().join("src-min");
+        for rel in RUNTIME_FILES {
+            let p = src_min.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, format!("min:{rel}"))?;
+        }
+        // A directory at assets/plugin-readme.md must also fall back safely.
+        fs::create_dir_all(src_min.join(PLUGIN_README_SOURCE_REL))?;
+        let dst_min = tmp.path().join("dst-min");
+        stage_runtime_assets(&PluginSource::Directory(src_min), &dst_min)?;
+        assert_eq!(
+            fs::read_to_string(dst_min.join("README.md"))?,
+            "min:README.md"
+        );
         Ok(())
     }
 }

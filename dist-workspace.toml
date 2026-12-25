@@ -30,7 +30,7 @@ cache-builds = true
 github-attestations = true
 pr-run-mode = "plan"
 precise-builds = true
-include = ["plugin.json", "mcp_config.json", "hooks.json", "rules/AGENTS.md", "assets/logo.svg"]
+include = ["plugin.json", "mcp_config.json", "hooks.json", "rules/AGENTS.md", "assets/logo.svg", "assets/plugin-readme.md"]
 
 [dist.github-custom-runners]
 global = "ubuntu-26.04"
