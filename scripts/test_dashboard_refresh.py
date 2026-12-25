@@ -17,9 +17,9 @@ HARNESS = r"""
 let now = 0, timers = [], nextId = 1, latency = 20, calendarLatency = 20, failing = false;
 let version = 1, shown = 0, running = 0, stream = null, visibility = null, filter = 'a', calendar = null;
 const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0};
-const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + (ms || 0), f}), nextId++);
+const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + Math.max(ms || 0, 0), f}), nextId++);
 const clearTimeout = id => { timers = timers.filter(t => t.id !== id); };
-const D = {hidden: false}, node = {}, $ = () => node, FS = [], qs = w => `days=${w || S.win}&tool=${filter}`;
+const performance = {now: () => now}, D = {hidden: false}, node = {}, $ = () => node, FS = [], qs = w => `days=${w || S.win}&tool=${filter}`;
 const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; };
 const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.errors++; };
 const rCal = c => { calendar = c; }, ren = s => { S.snap = s; shown = s.version; log.rendered++; };
@@ -72,7 +72,7 @@ SCENARIOS = {
     "busy": "await start(); for (let i = 0; i < 40; i++) { change(); await advance(100); } const during = log.rendered;"
     " await advance(2000); return {first: log.starts[0], during, current: current(), idle: await idle()};",
     "slow": "await start(); latency = 1000; for (let i = 0; i < 25; i++) { change(); await advance(200); } const during = log.rendered;"
-    " await advance(5000); return {during, overlap: log.overlap, current: current(), idle: await idle()};",
+    " await advance(5000); return {during, pause: Math.min(...waits()), overlap: log.overlap, current: current(), idle: await idle()};",
     # The new server process can report the version numbers of the old one, so only the reconnect tells.
     "reconnect": "await start(); stream.onerror(); version = 'other data'; connect(); await advance(5000);"
     " return {fetches: log.starts.length, current: current()};",
@@ -94,6 +94,10 @@ SCENARIOS = {
     " failing = true; change(); await advance(1000); return {fresh, wait: waits().at(-1)};",
     "reconnect_ends_backoff": "await start(); failing = true; change(); await advance(20000); failing = false; const before = log.starts.length;"
     " stream.onerror(); connect(); await advance(200); return {fetches: log.starts.length - before, current: current()};",
+    "shown_page_ends_backoff": "await start(); failing = true; change(); await advance(60000); hide(true); await advance(60000);"
+    " log.starts = []; log.ends = []; hide(false); await advance(4000); return {waits: waits()};",
+    "new_filters_end_backoff": "await start(); failing = true; change(); await advance(60000); log.starts = []; log.ends = [];"
+    " go(); await advance(4000); return {waits: waits()};",
     "hung": "await start(); latency = 1e9; change(); await advance(1000); latency = 20; change(); await advance(300000);"
     " return {current: current(), idle: await idle()};",
     "new_filters": "await start(); latency = 1000; change(); await advance(300); go(); connect(); await advance(900); const stale = log.rendered;"
@@ -113,6 +117,13 @@ SCENARIOS = {
     "calendar_of_other_window": "await start(); const before = log.calendars.length; S.win = '30d'; go(); await advance(1000); const kept = !!S.cal;"
     " const same = log.calendars.length - before; S.win = 'all'; go(); await advance(70000); const all = log.calendars.length - before;"
     " S.win = '7d'; go(); await advance(1000); return {kept, same, all, again: log.calendars.length - before, current: calendarCurrent()};",
+    # One change a minute, and each switch away and back comes before the calendar's minute ends.
+    "calendar_with_tab_switches": "await start(); let behind = 0; for (let i = 0; i < 20; i++) { change(); await advance(50000);"
+    " hide(true); await advance(10000); hide(false); await advance(100); behind = Math.max(behind, version - calendar.version); }"
+    " return {followed: behind <= 2};",
+    "calendar_retry_with_tab_switch": "failing = true; go(); connect(); failing = false; await advance(2000); filter = 'b'; calendarLatency = 1000;"
+    " go(); await advance(500); failing = true; await advance(600); failing = false; hide(true); hide(false); await advance(10000);"
+    " return {current: calendarCurrent()};",
     "calendar_retries_when_shown": "await start(); change(); await advance(1000); failing = true; await advance(59500); hide(true); await advance(1000);"
     " failing = false; const before = log.calendars.length; await advance(100000); const hidden = log.calendars.length - before;"
     " hide(false); await advance(61000); return {hidden, current: calendarCurrent()};",
@@ -144,7 +155,7 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("busy", first=2150, during=20, current=True, idle=True)
 
     def test_slow_replies_are_shown_and_never_overlap(self) -> None:
-        self.check("slow", during=4, overlap=1, current=True, idle=True)
+        self.check("slow", during=4, pause=150, overlap=1, current=True, idle=True)
 
     def test_each_reconnect_refreshes(self) -> None:
         self.check("reconnect", fetches=1, current=True)
@@ -162,6 +173,8 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("backoff_with_events", waits=steps)
         self.check("recovers", fresh=True, wait=500)
         self.check("reconnect_ends_backoff", fetches=1, current=True)
+        self.check("shown_page_ends_backoff", waits=[500, 1000, 2000])
+        self.check("new_filters_end_backoff", waits=[500, 1000, 2000])
 
     def test_a_reply_that_never_comes_does_not_stop_the_refresh(self) -> None:
         self.check("hung", current=True, idle=True)
@@ -174,6 +187,8 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_the_calendar_follows_the_data_at_most_once_a_minute(self) -> None:
         self.check("calendar", during=5, overlap=1, current=True, idle=True)
         self.check("calendar_quiet", more=0)
+        self.check("calendar_with_tab_switches", followed=True)
+        self.check("calendar_retry_with_tab_switch", current=True)
         self.check("calendar_retries_when_shown", hidden=0, current=True)
 
     def test_the_calendar_belongs_to_the_selected_filters(self) -> None:

@@ -104,23 +104,29 @@
       if(!r.ok)throw new Error("HTTP "+r.status);
       return r.json();
     },
-    // Repeats `load` when the data changed, one load at a time. A `mark` during a load or on a hidden
-    // page is kept and causes one load `delay` later. `start` loads at once and replaces a running load.
-    // `wake` ends the wait after a failure, because the page is shown or connected again.
+    // Repeats `load` when the data changed, one load at a time and `delay` apart. `due` is the time of
+    // the next load. It stays when a load runs, the page is hidden or more changes come, so none of
+    // them loses or postpones a refresh. `start` loads at once and replaces a running load. `wake` ends
+    // the wait after a failure, because the page is shown or connected again.
     refresher=(load,delay)=>{
-      let id=0,busy=false,stale=false,timer=0,wait=500;
-      const plan=(ms=delay)=>{if(stale&&!busy&&!timer&&!D.hidden)timer=setTimeout(start,ms)},
-      cancel=()=>{clearTimeout(timer);timer=0},
-      start=async()=>{
+      let id=0,busy=false,due=0,timer=0,wait=500;
+      const now=()=>performance.now(),
+      plan=()=>{clearTimeout(timer);if(due&&!busy&&!D.hidden)timer=setTimeout(run,due-now())},
+      run=async()=>{
         const mine=++id,current=()=>mine===id;
-        cancel();stale=false;busy=true;
+        clearTimeout(timer);due=0;busy=true;
         const ok=await load(current).then(()=>true,()=>false);
         if(!current())return;
         busy=false;
-        if(ok){wait=500;plan()}
-        else{stale=true;plan(wait);wait=Math.min(wait*2,1e4)}
+        if(ok){wait=500;if(due)due=now()+delay}
+        else{due=now()+wait;wait=Math.min(wait*2,1e4)}
+        plan();
       };
-      return{start,mark(){stale=true;plan()},wake(){cancel();wait=500;plan()}};
+      return{
+        start(){wait=500;run()},
+        mark(){due=due||now()+delay;plan()},
+        wake(){wait=500;if(due)due=Math.min(due,now()+delay);plan()}
+      };
     },
     feed=refresher(async current=>{
       try{
