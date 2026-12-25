@@ -94,9 +94,9 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.11.0-13-g4222d74"
+      "version": "0.11.0-16-g649d393"
     },
-    "binaryBytes": 10632512,
+    "binaryBytes": 10632448,
     "binaryMb": 10.14,
     "contextCompression": {
       "quickOutline6RustFiles": {
