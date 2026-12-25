@@ -151,14 +151,40 @@ impl CorpusDiscoveryCache {
                 for pdir in cached.pending_session_dirs.drain(..) {
                     // Re-verify canonical containment before probing so a redirected intermediate
                     // symlink under a cached brain root can never escape outside `root_canon`.
-                    if !cached.root_canon.as_ref().is_some_and(|rc| {
-                        fs::canonicalize(&pdir).is_ok_and(|real| real.starts_with(rc))
-                    }) {
-                        cached
-                            .walk_skipped
-                            .retain(|sk| !Path::new(&sk.path).starts_with(&pdir));
-                        cached.probe_skipped.remove(&pdir);
-                        continue;
+                    match (&cached.root_canon, fs::canonicalize(&pdir)) {
+                        (Some(rc), Ok(real)) if real.starts_with(rc) => {}
+                        (Some(_), Ok(_)) | (None, _) => {
+                            cached
+                                .walk_skipped
+                                .retain(|sk| !Path::new(&sk.path).starts_with(&pdir));
+                            cached.probe_skipped.remove(&pdir);
+                            continue;
+                        }
+                        (Some(_), Err(err)) => {
+                            cached
+                                .walk_skipped
+                                .retain(|sk| !Path::new(&sk.path).starts_with(&pdir));
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                cached.probe_skipped.remove(&pdir);
+                            } else {
+                                let code = (err.kind() == std::io::ErrorKind::PermissionDenied)
+                                    .then(|| "EACCES".to_owned());
+                                cached.probe_skipped.insert(
+                                    pdir.clone(),
+                                    vec![SkippedTranscriptFile {
+                                        path: pdir.to_string_lossy().into_owned(),
+                                        reason: err.to_string(),
+                                        code,
+                                    }],
+                                );
+                                if err.kind() == std::io::ErrorKind::PermissionDenied
+                                    || is_recent_dir(&pdir, now_ns)
+                                {
+                                    still_pending.push(pdir);
+                                }
+                            }
+                            continue;
+                        }
                     }
                     let pdir_str = pdir.to_string_lossy().into_owned();
                     let mut probe_skipped = Vec::new();
@@ -462,6 +488,55 @@ mod tests {
             "escaped pending_session_dir symlink must never be probed: {:?}",
             d2.files
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_session_dir_probe_reports_canonicalize_permission_denied_and_recovers()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let brain = tmp.path().join("brain");
+        let pending = brain.join("sess-pending");
+        fs::create_dir_all(&pending)?;
+
+        let clock = fs::metadata(&brain)?
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+            + RACY_WINDOW.as_nanos()
+            + 1_000_000_000;
+        let mut discovery = CorpusDiscoveryCache::default();
+        let d1 = discovery.discover(std::slice::from_ref(&brain), clock);
+        assert_eq!(d1.files.len(), 0);
+
+        // Remove execute bit on `brain` while keeping metadata readable and mtime unchanged.
+        fs::set_permissions(&brain, fs::Permissions::from_mode(0o644))?;
+        let canon_blocked = fs::canonicalize(&pending).is_err();
+        if canon_blocked {
+            let d_err = discovery.discover(std::slice::from_ref(&brain), clock);
+            assert!(d_err.used_cache);
+            assert!(
+                d_err.skipped.iter().any(
+                    |sk| sk.code.as_deref() == Some("EACCES") && Path::new(&sk.path) == pending
+                ),
+                "permission-denied canonicalize must report EACCES skipped entry: {:?}",
+                d_err.skipped
+            );
+
+            fs::set_permissions(&brain, fs::Permissions::from_mode(0o755))?;
+            let d_ok = discovery.discover(std::slice::from_ref(&brain), clock);
+            assert!(d_ok.used_cache);
+            assert!(
+                !d_ok.skipped.iter().any(|sk| Path::new(&sk.path) == pending),
+                "restoring execute bit must clear prior canonicalize EACCES entry: {:?}",
+                d_ok.skipped
+            );
+        } else {
+            fs::set_permissions(&brain, fs::Permissions::from_mode(0o755))?;
+        }
         Ok(())
     }
 }

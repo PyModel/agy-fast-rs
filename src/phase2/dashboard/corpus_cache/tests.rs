@@ -868,3 +868,58 @@ fn deleting_corrupted_parse_skipped_file_clears_skipped_files_in_watcher_batch()
     assert!(idle[0].is_none());
     Ok(())
 }
+
+#[test]
+fn settled_merge_discards_prior_unsettled_full_outcome_in_same_epoch() -> std::io::Result<()> {
+    let (_dir, path, roots) = one_transcript()?;
+    // Two steps: t1 = 12:00:00Z (1_797_681_600_000), t2 = 12:05:00Z (1_797_681_900_000).
+    let body = |t2_tokens: u64| {
+        format!(
+            "{{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\
+             \"created_at\":\"2026-12-19T12:00:00Z\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":1}}\n\
+             {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-pro\",\
+             \"created_at\":\"2026-12-19T12:05:00Z\",\"input_tokens\":{t2_tokens},\"cache_read_tokens\":0,\"output_tokens\":1}}\n"
+        )
+    };
+    write_at_fixed_mtime(&path, &body(100))?;
+
+    let mtime_ns = u128::from(MTIME_SECS) * 1_000_000_000;
+    let unsettled_ns = mtime_ns + RACY_WINDOW.as_nanos() - 1;
+    let settled_ns = mtime_ns + RACY_WINDOW.as_nanos() + 1_000;
+
+    let mut cache = TranscriptCorpusCache::new();
+    let w_all = DashboardTimeWindow::default();
+    let w_partial = DashboardTimeWindow {
+        since_ms: Some(1_797_681_700_000),
+        until_ms: None,
+        days: Some(1),
+    };
+
+    // Pass 1 (unbounded, unsettled): stores unsettled full_outcome (total input_tokens = 200).
+    // Simulate a torn-read overwrite (same len, same mtime) and clock crossing RACY_WINDOW
+    // before the sibling partial window parses in the same watcher batch.
+    let call_num = std::sync::atomic::AtomicUsize::new(0);
+    let body_200 = body(200);
+    let stepping_clock = || -> u128 {
+        let n = call_num.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n <= 1 {
+            unsettled_ns
+        } else {
+            if n == 2 {
+                let _ = write_at_fixed_mtime(&path, &body_200);
+            }
+            settled_ns
+        }
+    };
+    let batch = cache.refresh_windows_batch(&roots, &[(w_all, 0), (w_partial, 0)], &stepping_clock);
+    assert!(batch[0].is_some());
+    assert!(batch[1].is_some());
+
+    // Subsequent unbounded lookup must NOT serve the superseded unsettled full_outcome (200);
+    // it must re-parse and observe the updated file content (100 + 200 = 300).
+    let fresh = cache.refresh_corpus_with_clock(&roots, w_all, None, &|| settled_ns);
+    assert_eq!(fresh.progress.files_parsed, 1);
+    let total_in: u64 = fresh.sessions[0].turns.iter().map(|t| t.input_tokens).sum();
+    assert_eq!(total_in, 300);
+    Ok(())
+}

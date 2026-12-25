@@ -188,6 +188,14 @@ impl CachedTranscriptEntry {
     }
 
     fn record_parse(&mut self, window: DashboardTimeWindow, parsed: ParsedRecord, epoch: u64) {
+        if parsed.settled && !self.settled {
+            // A settled read supersedes any state learned from an earlier unsettled read.
+            self.always_empty = false;
+            self.fast_empty_since_ms = None;
+            self.file_span_ms = None;
+            self.full_outcome = None;
+            self.slices.clear();
+        }
         self.settled = parsed.settled;
         self.last_parsed_epoch = epoch;
         if parsed.clock_dependent {
