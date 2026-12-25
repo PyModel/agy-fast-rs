@@ -381,7 +381,9 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
     let ws_session = home.join("workspace_session");
     let ws_target = ws_session.join("target_repo");
     let ws_nested = ws_target.join("nested_pkg");
+    let literal_tilde_dir = ws_session.join("~");
     fs::create_dir_all(&ws_nested)?;
+    fs::create_dir_all(&literal_tilde_dir)?;
 
     let conv = "c0ffee00-0000-4000-8000-0000000000f4";
     let base_payload = |tool_call: Value| {
@@ -534,6 +536,61 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         })),
     )?;
 
+    // 11. Empty primary home assignment (`HOME=` on Unix, `USERPROFILE=` on Windows) suppresses
+    // `~` expansion without falling back to the secondary variable (matches `fs_utils::home_dir`).
+    let empty_primary_cmd = if cfg!(windows) {
+        format!(
+            "env USERPROFILE= HOME=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~\" --text foo"
+        )
+    } else {
+        format!(
+            "env HOME= USERPROFILE=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~\" --text foo"
+        )
+    };
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c11",
+            "name": "run_command",
+            "args": {
+                "CommandLine": empty_primary_cmd
+            }
+        })),
+    )?;
+
+    // 12. `env -i` clears both HOME and USERPROFILE so `--cwd "~"` stays literal `<cwd>/~`.
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c12",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "env -i agy-fast-mcp --cli search --cwd \"~\" --text foo"
+            }
+        })),
+    )?;
+
+    // 13. `env -u` unsets the primary variable so `fs_utils::home_dir()` falls back to the secondary.
+    let unset_primary_cmd = if cfg!(windows) {
+        format!(
+            "env -u USERPROFILE HOME=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~\" --text foo"
+        )
+    } else {
+        format!(
+            "env -u HOME USERPROFILE=\"{ws_target_posix}\" agy-fast-mcp --cli search --cwd \"~\" --text foo"
+        )
+    };
+    post_hook(
+        &home,
+        &base_payload(json!({
+            "id": "c13",
+            "name": "run_command",
+            "args": {
+                "CommandLine": unset_primary_cmd
+            }
+        })),
+    )?;
+
     let attr_file = home
         .join(".gemini")
         .join("cache")
@@ -548,17 +605,20 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         .collect::<Result<_, _>>()?;
     assert_eq!(
         events.len(),
-        10,
-        "expected 10 hook attribution events: {raw}"
+        13,
+        "expected 13 hook attribution events: {raw}"
     );
 
     let ws_session_hash = hash_workspace(&ws_session);
     let ws_target_hash = hash_workspace(&ws_target);
     let ws_nested_hash = hash_workspace(&ws_nested);
+    let literal_tilde_hash = hash_workspace(&literal_tilde_dir);
     assert_ne!(ws_session_hash, ws_target_hash);
     assert_ne!(ws_target_hash, ws_nested_hash);
+    assert_ne!(literal_tilde_hash, ws_session_hash);
+    assert_ne!(literal_tilde_hash, ws_target_hash);
 
-    let expected: [(&str, &str); 10] = [
+    let expected: [(&str, &str); 13] = [
         ("batch_search", &ws_target_hash),
         ("quick_outline", &ws_target_hash),
         ("read_slices", &ws_target_hash),
@@ -568,6 +628,9 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         ("batch_search", &ws_nested_hash),
         ("batch_search", &ws_session_hash),
         ("batch_search", &ws_nested_hash),
+        ("batch_search", &ws_target_hash),
+        ("batch_search", &literal_tilde_hash),
+        ("batch_search", &literal_tilde_hash),
         ("batch_search", &ws_target_hash),
     ];
     for (idx, (ev, (exp_tool, exp_ws))) in events.iter().zip(expected).enumerate() {
@@ -585,32 +648,93 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
 
     #[cfg(unix)]
     {
-        // 11. `cd` across a symlink resolves `--cwd ..` from the physical target directory,
-        // matching `std::env::current_dir()` inside the spawned CLI process.
+        // 14-18. Symlink transitions (`cd`, symlink `base_workspace`, `args.Cwd`, and `env -C`)
+        // resolve `..` against the physical target directory, matching OS `chdir`/`current_dir`.
         let nested_holder = ws_session.join("holder/deep");
         fs::create_dir_all(&nested_holder)?;
         let link_path = nested_holder.join("to_target");
         std::os::unix::fs::symlink(&ws_target, &link_path)?;
+        let symlink_base_payload = |tool_call: Value| {
+            json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "cwd": link_path.to_string_lossy(),
+                "modelName": "gemini-4-neon-xhigh",
+                "toolCall": tool_call,
+            })
+        };
+
+        // 14. `cd <symlink> && ... --cwd ..`
         post_hook(
             &home,
             &base_payload(json!({
-                "id": "c11",
+                "id": "c14",
                 "name": "run_command",
                 "args": {
                     "CommandLine": "cd holder/deep/to_target && agy-fast-mcp --cli search --cwd .. --text foo"
                 }
             })),
         )?;
+        // 15. Symlink `base_workspace` + `--cwd ..`
+        post_hook(
+            &home,
+            &symlink_base_payload(json!({
+                "id": "c15",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "agy-fast-mcp --cli search --cwd .. --text foo"
+                }
+            })),
+        )?;
+        // 16. Symlink `base_workspace` + `args.Cwd: ".."`
+        post_hook(
+            &home,
+            &symlink_base_payload(json!({
+                "id": "c16",
+                "name": "run_command",
+                "args": {
+                    "Cwd": "..",
+                    "CommandLine": "agy-fast-mcp --cli search --text foo"
+                }
+            })),
+        )?;
+        // 17. `env -C holder/deep/to_target/..` (physical chdir before lexical `..`)
+        post_hook(
+            &home,
+            &base_payload(json!({
+                "id": "c17",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "env -C holder/deep/to_target/.. agy-fast-mcp --cli search --text foo"
+                }
+            })),
+        )?;
+        // 18. `args.Cwd: "holder/deep/to_target/.."` (physical chdir before lexical `..`)
+        post_hook(
+            &home,
+            &base_payload(json!({
+                "id": "c18",
+                "name": "run_command",
+                "args": {
+                    "Cwd": "holder/deep/to_target/..",
+                    "CommandLine": "agy-fast-mcp --cli search --text foo"
+                }
+            })),
+        )?;
+
         let updated = fs::read_to_string(&attr_file)?;
-        let last_line = updated
+        let all_events: Vec<TelemetryEvent> = updated
             .lines()
-            .rfind(|l| !l.trim().is_empty())
-            .ok_or("missing symlink attribution event")?;
-        let last: TelemetryEvent = serde_json::from_str(last_line)?;
-        assert_eq!(
-            last.ws, ws_session_hash,
-            "cd across symlink followed by --cwd .. must resolve against physical target parent"
-        );
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(all_events.len(), 18, "expected 18 total events: {updated}");
+        for (idx, ev) in all_events.iter().enumerate().skip(13) {
+            assert_eq!(
+                ev.ws, ws_session_hash,
+                "symlink case {idx} must resolve to physical parent ws_session"
+            );
+        }
     }
     Ok(())
 }

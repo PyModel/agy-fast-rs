@@ -259,8 +259,14 @@ fn oversized_nested_tool_call_args_respects_entry_memory_cap()
     let path = dir.path().join("heavy-tool-calls.jsonl");
     let file_str = path.to_string_lossy().into_owned();
 
-    // 10 turns × ~500 KiB deeply nested (depth 6) tool-call payload = ~5 MiB > 4 MiB entry cap.
-    let payload = "x".repeat(500 * 1024);
+    // 10 turns × ~500 KiB deeply nested (depth 12, past old depth-8 cap) tool-call payload = ~5 MiB > 4 MiB entry cap.
+    let mut nested = serde_json::Value::String("x".repeat(500 * 1024));
+    for depth in (1..=12).rev() {
+        let mut map = serde_json::Map::new();
+        map.insert(format!("l{depth}"), nested);
+        nested = serde_json::Value::Object(map);
+    }
+    let nested_json = serde_json::to_string(&nested)?;
     let mut body = String::new();
     for i in 0..10usize {
         let _ = writeln!(
@@ -268,7 +274,7 @@ fn oversized_nested_tool_call_args_respects_entry_memory_cap()
             "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
              \"created_at\":\"2026-12-25T10:{i:02}:00.000Z\",\"input_tokens\":100,\
              \"cache_read_tokens\":1000,\"output_tokens\":20,\
-             \"tool_calls\":[{{\"id\":\"tc-{i}\",\"name\":\"apply_edits\",\"args\":{{\"a\":{{\"b\":{{\"c\":{{\"d\":{{\"e\":\"{payload}\"}}}}}}}}}}}}]}}"
+             \"tool_calls\":[{{\"id\":\"tc-{i}\",\"name\":\"apply_edits\",\"args\":{nested_json}}}]}}"
         );
     }
     fs::write(&path, &body)?;
@@ -353,6 +359,13 @@ fn bounded_window_parity_with_timestampless_or_out_of_order_user_input_before_ge
     let (inc2_all, _, _) = analyze_via_incremental(&mut cache, &file2, None, None);
     let cold2_all = load_single_analyzed_file(&file2, None, None);
     assert_outcomes_equal(&inc2_all, &cold2_all);
+    match &inc2_all {
+        AnalyzedFileOutcome::Session(s) => assert_eq!(
+            s.bench.agy_truncated_calls, 0,
+            "unbounded window includes the intervening USER_INPUT separator"
+        ),
+        other => return Err(format!("expected Session, got {other:?}").into()),
+    }
     Ok(())
 }
 

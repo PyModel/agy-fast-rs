@@ -60,11 +60,10 @@ impl EnvHomeOverride {
         let Some((key, val)) = token.split_once('=') else {
             return;
         };
-        let state = if val.is_empty() {
-            EnvVarState::Unset
-        } else {
-            EnvVarState::Set(val.to_owned())
-        };
+        // Preserve empty assignments (`HOME=`, `USERPROFILE=`) as `Set("")` rather than `Unset`:
+        // `fs_utils::home_dir()` treats a present-but-empty primary variable as no home without
+        // falling back to the secondary variable.
+        let state = EnvVarState::Set(val.to_owned());
         match key {
             "HOME" => self.home = state,
             "USERPROFILE" => self.userprofile = state,

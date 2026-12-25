@@ -66,7 +66,7 @@ pub fn canonicalize_dir_sync(dir_path: &Path) -> PathBuf {
     std::fs::canonicalize(&resolved).unwrap_or(resolved)
 }
 
-fn strip_verbatim_prefix_path(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw
         .strip_prefix(r"\\?\UNC\")

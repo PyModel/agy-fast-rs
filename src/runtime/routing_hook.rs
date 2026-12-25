@@ -26,13 +26,15 @@ use crate::runtime::session_start::StdinPayloadRead;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, normalize_lexical, open_append_nofollow,
+    create_strict_dir_0700, expand_home, normalize_lexical, open_append_nofollow,
     read_regular_file_nofollow_bounded, resolve_agy_fast_cache_dir, resolve_path,
     verify_real_dir_owned,
 };
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
-use crate::utils::session_workspace::{is_subagent_session, resolve_tilde_path};
+use crate::utils::session_workspace::{
+    is_subagent_session, resolve_tilde_path, strip_verbatim_prefix_path,
+};
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
 use crate::utils::utf16::js_trim;
 
@@ -374,8 +376,27 @@ fn extract_mcp_arguments_map(
     }
 }
 
-fn canonical_or_lexical(path: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+fn canonical_or_lexical_abs(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).map_or_else(
+        |_| resolve_path(&path.to_string_lossy(), None),
+        |p| strip_verbatim_prefix_path(&p),
+    )
+}
+
+/// Resolves an OS `chdir` target (`run_command` `Cwd`, `cd`, or `env -C`) against a physical
+/// `base` directory, canonicalizing the joined path before lexical normalization so `symlink/..`
+/// resolves against the symlink's physical parent (matching kernel `chdir` and `current_dir()`).
+fn resolve_chdir_target(raw: &str, base: &Path) -> PathBuf {
+    let expanded = expand_home(js_trim(raw));
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
+    std::fs::canonicalize(&joined).map_or_else(
+        |_| normalize_lexical(&joined),
+        |p| strip_verbatim_prefix_path(&p),
+    )
 }
 
 fn resolve_env_home_for_child(env_home: &EnvHomeOverride, base: &Path) -> Option<PathBuf> {
@@ -390,29 +411,24 @@ fn resolve_env_home_for_child(env_home: &EnvHomeOverride, base: &Path) -> Option
             (&env_home.userprofile, "USERPROFILE"),
         ]
     };
+    // Match `fs_utils::home_dir()`: the first present variable (even when empty, e.g. `HOME=`)
+    // wins; only an unset primary variable falls back to the secondary variable.
     for (state, key) in order {
-        match state {
-            EnvVarState::Set(val) => {
-                let p = PathBuf::from(val);
-                return Some(if p.is_absolute() {
-                    normalize_lexical(&p)
-                } else {
-                    normalize_lexical(&base.join(p))
-                });
+        let raw = match state {
+            EnvVarState::Set(val) => Some(std::ffi::OsString::from(val)),
+            EnvVarState::Inherited => std::env::var_os(key),
+            EnvVarState::Unset => None,
+        };
+        if let Some(val) = raw {
+            if val.is_empty() {
+                return None;
             }
-            EnvVarState::Inherited => {
-                if let Some(val) = std::env::var_os(key)
-                    && !val.is_empty()
-                {
-                    let p = PathBuf::from(val);
-                    return Some(if p.is_absolute() {
-                        normalize_lexical(&p)
-                    } else {
-                        normalize_lexical(&base.join(p))
-                    });
-                }
-            }
-            EnvVarState::Unset => {}
+            let p = PathBuf::from(val);
+            return Some(if p.is_absolute() {
+                normalize_lexical(&p)
+            } else {
+                normalize_lexical(&base.join(p))
+            });
         }
     }
     None
@@ -440,11 +456,12 @@ fn workspace_from_mcp_args(
     args_map: Option<&serde_json::Map<String, Value>>,
     base_workspace: &Path,
 ) -> PathBuf {
+    let physical_base = canonical_or_lexical_abs(base_workspace);
     args_map
         .and_then(|map| map.get("cwd"))
         .and_then(Value::as_str)
-        .and_then(|raw| resolve_tilde_path(raw, Some(base_workspace), None))
-        .unwrap_or_else(|| base_workspace.to_path_buf())
+        .and_then(|raw| resolve_tilde_path(raw, Some(&physical_base), None))
+        .unwrap_or(physical_base)
 }
 
 fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<ObservedAgyFastCall> {
@@ -455,20 +472,20 @@ fn observed_agy_fast_call(tool_call: &Value, base_workspace: &Path) -> Option<Ob
                 .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
                 .and_then(Value::as_str)?;
             let inv = extract_guaranteed_agy_fast_cli_invocation(cmd)?;
-            let mut effective = args
+            let mut effective = canonical_or_lexical_abs(base_workspace);
+            if let Some(dir) = args
                 .and_then(|a| a.get("Cwd").or_else(|| a.get("cwd")))
                 .and_then(Value::as_str)
                 .map(js_trim)
                 .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || base_workspace.to_path_buf(),
-                    |dir| canonical_or_lexical(resolve_path(dir, Some(base_workspace))),
-                );
+            {
+                effective = resolve_chdir_target(dir, &effective);
+            }
             if let Some(ref dir) = inv.cd_dir {
-                effective = canonical_or_lexical(resolve_path(dir, Some(&effective)));
+                effective = resolve_chdir_target(dir, &effective);
             }
             for dir in &inv.env_chdirs {
-                effective = canonical_or_lexical(resolve_path(dir, Some(&effective)));
+                effective = resolve_chdir_target(dir, &effective);
             }
             if let Some(ref dir) = inv.cwd_arg {
                 effective = resolve_cli_cwd_arg(dir, &effective, &inv.env_home);
