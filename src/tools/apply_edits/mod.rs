@@ -578,6 +578,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             match commit_planned_writes(plans, rollback).await {
                 Ok(committed) => (plans, receipt) = committed,
                 Err(err_msg) => {
+                    if err_msg.len() > DEFAULT_INLINE_MAX_BYTES {
+                        crate::utils::telemetry::record_wire_clamped();
+                    }
                     return McpToolResult {
                         text: truncate_with_byte_notice(&err_msg, DEFAULT_INLINE_MAX_BYTES),
                         is_error: true,
@@ -828,6 +831,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             let mut spill_footer = String::new();
 
             if initial_truncated {
+                crate::utils::telemetry::record_wire_clamped();
                 let raw_out = normalize_terminal_output(&res.stdout);
                 let raw_err = normalize_terminal_output(&res.stderr);
                 let raw_combined = match (raw_out.is_empty(), raw_err.is_empty()) {
@@ -950,6 +954,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             }
         }
 
+        if applied_full.len() > DEFAULT_INLINE_MAX_BYTES {
+            crate::utils::telemetry::record_wire_clamped();
+        }
         McpToolResult {
             text: truncate_with_byte_notice(&applied_full, DEFAULT_INLINE_MAX_BYTES),
             is_error: false,

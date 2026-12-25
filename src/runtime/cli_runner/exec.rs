@@ -265,17 +265,6 @@ fn emit_cli_result(
         .len()
         .saturating_add(usize::from(!text.ends_with('\n')));
     crate::utils::telemetry::record_emitted_bytes(u64::try_from(emitted).unwrap_or(u64::MAX));
-    let tail = text
-        .as_bytes()
-        .get(text.len().saturating_sub(512)..)
-        .unwrap_or(text.as_bytes());
-    if memchr::memmem::find(tail, b"Full output saved:").is_some()
-        || memchr::memmem::find(tail, b"Output saved (capped at ").is_some()
-        || memchr::memmem::find(tail, b"[truncated:").is_some()
-        || memchr::memmem::find(tail, b"[output truncated").is_some()
-    {
-        crate::utils::telemetry::record_wire_clamped();
-    }
     let exit_code = u8::from(should_cli_exit_non_zero(
         tool,
         text,

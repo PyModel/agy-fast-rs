@@ -123,7 +123,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 该计数不保留丢失调用的工具、工作区或时间。过滤条件（`--tool`、`--since`、`--until`、工作区）筛选的是承载计数的记录，因此过滤后的 `droppedEvents` 可能包含其他工具或时间的丢失，也可能漏掉它们。只有 `--tool telemetry_gap` 会选中 `telemetry_gap` 记录；其他工具名会排除它们。未过滤的总数包含所有已写入记录的丢失，但不包含上文所述的丢失。
 
-每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）或 `no_workspace`（没有存在的工作区路径）。
+每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）、`stdin_truncated`（输入超过 4 MiB 标准输入上限）、`invalid_json`（输入不是有效的 JSON）或 `no_workspace`（没有存在的工作区路径）。
 
 缓存命中是指搜索、大纲或切片在检查文件元数据之后，复用了索引或已解析的文件。`concurrency_saved_us` 是一个批次因查询同时运行而节省的时间。
 

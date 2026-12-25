@@ -9,14 +9,10 @@ use super::{
     read_scannable_file, relative_file, scan_file_bytes,
 };
 use crate::tools::batch_search::fit::{DEFAULT_TEXT_MATCHES, MAX_LOCATED_MATCHES};
-use crate::utils::telemetry::{
-    TelemetryCacheKind, record_cache_event, record_concurrency_saved_us,
-};
+use crate::utils::telemetry::{TelemetryCacheKind, record_cache_event};
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile};
 use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
 use std::borrow::Cow;
-use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 
 const FILES_PER_BATCH: usize = 64;
 
@@ -160,7 +156,6 @@ struct Scan {
     stop: AtomicBool,
     reused: AtomicUsize,
     indexed: AtomicUsize,
-    busy_us: AtomicU64,
 }
 
 /// The matches of each query, or the files it may not read.
@@ -173,7 +168,6 @@ struct BatchOutput {
 
 impl Scan {
     fn scan_batch(&self, range: std::ops::Range<usize>) -> BatchOutput {
-        let started = Instant::now();
         let positions = self.files.order.get(range).unwrap_or(&[]);
         let paths: Vec<PathBuf> = positions.iter().map(|&idx| self.files.path(idx)).collect();
         let use_index = !self.conditions.is_empty();
@@ -271,8 +265,6 @@ impl Scan {
         self.indexed.fetch_add(fresh.len(), Ordering::Relaxed);
         content_index::record(fresh);
         content_index::record_texts(reread);
-        self.busy_us
-            .fetch_add(micros(started.elapsed()), Ordering::Relaxed);
         out
     }
 
@@ -286,10 +278,6 @@ impl Scan {
             self.stop.store(true, Ordering::Relaxed);
         }
     }
-}
-
-fn micros(elapsed: Duration) -> u64 {
-    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Collects one query's matches in display order until its result cap.
@@ -401,13 +389,11 @@ pub(super) async fn scan_files(
         stop: AtomicBool::new(false),
         reused: AtomicUsize::new(0),
         indexed: AtomicUsize::new(0),
-        busy_us: AtomicU64::new(0),
     });
     if use_index {
         content_index::load_saved(&scan.files.root);
     }
 
-    let started = Instant::now();
     let mut collectors: Vec<Collector> = scan.specs.iter().map(|_| Collector::default()).collect();
     let mut running: JoinSet<(usize, BatchOutput)> = JoinSet::new();
     let mut waiting: BTreeMap<usize, BatchOutput> = BTreeMap::new();
@@ -476,11 +462,6 @@ pub(super) async fn scan_files(
     running.abort_all();
     outcome?;
 
-    record_concurrency_saved_us(
-        scan.busy_us
-            .load(Ordering::Relaxed)
-            .saturating_sub(micros(started.elapsed())),
-    );
     let (reused, indexed) = (
         scan.reused.load(Ordering::Relaxed),
         scan.indexed.load(Ordering::Relaxed),

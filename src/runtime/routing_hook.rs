@@ -8,20 +8,22 @@
 //! doubles after every reminder. The same event carries one notice about a large context
 //! (`context_notice`). Every path fails open with `{}`: a hint must never stop or slow a turn.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::phase2::benchmark::core::{count_readonly_searches, is_agy_fast_cli_command};
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
+use crate::runtime::session_start::StdinPayloadRead;
 use crate::utils::cli_skills::cli_session_may_lack_mcp;
 use crate::utils::env_flags::parse_bool_value;
 use crate::utils::fs_utils::{
     create_strict_dir_0700, open_append_nofollow, read_regular_file_nofollow_bounded,
-    resolve_agy_fast_cache_dir, verify_real_dir_owned,
+    resolve_agy_fast_cache_dir, verify_real_dir_owned, write_private_file_atomic,
 };
 use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
@@ -43,7 +45,14 @@ const MAX_REMINDERS: usize = 3;
 /// One byte per marker, so this bounds a conversation at 64 Ki tool calls.
 const MAX_STATE_BYTES: u64 = 64 * 1024;
 const STATE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const MAX_PRUNE_SCAN: usize = 256;
+/// Marker file recording the Unix epoch seconds of the last completed stale-file sweep.
+const PRUNE_STAMP_FILE: &str = ".prune-stamp";
+const PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
+/// Only gate subsequent sweeps behind `.prune-stamp` once at least this many entries survive;
+/// smaller directories scan in microseconds and preserve immediate pruning on each new session.
+const PRUNE_STAMP_MIN_ENTRIES: usize = 64;
+/// Cap per-sweep wall time so even a huge backlog never stalls a hook call.
+const PRUNE_TIME_BUDGET: Duration = Duration::from_millis(50);
 const MAX_CONVERSATION_ID_LEN: usize = 128;
 /// Injected text persists in the trajectory, so every later turn pays for it.
 const MAX_REMINDER_BYTES: usize = 400;
@@ -214,15 +223,68 @@ fn append_marker(path: &Path, marker: u8) -> bool {
         .is_ok()
 }
 
-/// Removes state files untouched for a week. Runs only when a conversation starts its file.
-fn prune_stale(dir: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn prune_stamp_is_fresh(dir: &Path, now_secs: u64) -> bool {
+    let stamp_path = dir.join(PRUNE_STAMP_FILE);
+    let Ok(bytes) = read_regular_file_nofollow_bounded(&stamp_path, 64, true) else {
+        return false;
     };
-    let now = SystemTime::now();
-    for entry in entries.flatten().take(MAX_PRUNE_SCAN) {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(stamp_secs) = text.trim().parse::<u64>() else {
+        return false;
+    };
+    // Treat future timestamps (clock jumped backwards) as expired so pruning cannot stall.
+    stamp_secs <= now_secs && now_secs.saturating_sub(stamp_secs) < PRUNE_INTERVAL_SECS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneOutcome {
+    SkippedFreshStamp,
+    Swept,
+}
+
+/// Removes state files untouched for a week. Gated once per day via `.prune-stamp` and bounded by
+/// `budget` so every directory entry is eventually visited regardless of filesystem order.
+fn prune_stale_with_budget(
+    dir: &Path,
+    keep: &Path,
+    now: SystemTime,
+    budget: Duration,
+) -> PruneOutcome {
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map_or(0, |d| d.as_secs());
+    let stamp_path = dir.join(PRUNE_STAMP_FILE);
+    let had_stamp = std::fs::symlink_metadata(&stamp_path).is_ok();
+    if had_stamp && prune_stamp_is_fresh(dir, now_secs) {
+        return PruneOutcome::SkippedFreshStamp;
+    }
+    // If an expired stamp already marks a large directory, claim the sweep up front so concurrent
+    // session starts do not stampede-scan.
+    if had_stamp {
+        let _ =
+            write_private_file_atomic(dir, PRUNE_STAMP_FILE, format!("{now_secs}\n").as_bytes());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return PruneOutcome::SkippedFreshStamp;
+    };
+    let deadline = Instant::now() + budget;
+    let mut removed = 0usize;
+    let mut surviving = 0usize;
+    let mut budget_hit = false;
+    for entry in entries.flatten() {
+        if Instant::now() >= deadline {
+            budget_hit = true;
+            break;
+        }
+        if entry.file_name() == OsStr::new(PRUNE_STAMP_FILE) {
+            continue;
+        }
         let path = entry.path();
         if path == keep {
+            surviving += 1;
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -233,10 +295,33 @@ fn prune_stale(dir: &Path, keep: &Path) {
             .ok()
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age > STATE_TTL);
-        if meta.is_file() && stale {
-            let _ = std::fs::remove_file(&path);
+        if meta.is_file() && stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        } else {
+            surviving += 1;
         }
     }
+    // Drain large stale backlogs across subsequent sessions instead of waiting 24 h; only throttle
+    // behind `.prune-stamp` when enough surviving entries remain to make per-session scans costly.
+    if budget_hit && removed > 0 {
+        let _ = std::fs::remove_file(&stamp_path);
+    } else if budget_hit || surviving >= PRUNE_STAMP_MIN_ENTRIES {
+        if !had_stamp {
+            let _ = write_private_file_atomic(
+                dir,
+                PRUNE_STAMP_FILE,
+                format!("{now_secs}\n").as_bytes(),
+            );
+        }
+    } else if had_stamp {
+        let _ = std::fs::remove_file(&stamp_path);
+    }
+    PruneOutcome::Swept
+}
+
+/// Removes state files untouched for a week. Runs only when a conversation starts its file.
+fn prune_stale(dir: &Path, keep: &Path) {
+    let _ = prune_stale_with_budget(dir, keep, SystemTime::now(), PRUNE_TIME_BUDGET);
 }
 
 /// Adds a marker and says whether it was written.
@@ -324,6 +409,41 @@ fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitte
         false,
         &stats,
     );
+    crate::utils::telemetry::write_oneshot_event(&ev, &paths);
+}
+
+/// Records non-empty stdin read failures (truncation, timeout, malformed JSON) so `routing-hook`
+/// never silently goes blind without leaving a diagnostic event.
+pub(crate) fn emit_stdin_failure_telemetry(read: &StdinPayloadRead, started: Instant) {
+    if matches!(read, StdinPayloadRead::Ok(_) | StdinPayloadRead::Empty) {
+        return;
+    }
+    let Some(failure) = read.failure_diagnostic() else {
+        return;
+    };
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return;
+    }
+    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+        return;
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let stats = crate::utils::telemetry::CallStats::default();
+    let mut ev = crate::utils::telemetry::build_event(
+        crate::utils::telemetry::TelemetrySurface::Hook,
+        "routing_hook",
+        &cwd,
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        1,
+        0,
+        0,
+        "",
+        false,
+        &stats,
+    );
+    ev.ok = false;
+    ev.error_code = Some(failure.code.to_owned());
+    ev.error_summary = Some(failure.summary);
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
@@ -647,5 +767,77 @@ mod tests {
         assert_eq!(routing_hook_response(Some(&json!([1])), now), EMPTY);
         let unknown = json!({"hookEventName": "Stop", "conversationId": "abc"});
         assert_eq!(routing_hook_response(Some(&unknown), now), EMPTY);
+    }
+
+    #[test]
+    fn s2_prune_stale_evicts_past_256_entries_and_gates_daily_stamp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let stale_mtime = now
+            .checked_sub(STATE_TTL + Duration::from_secs(3600))
+            .ok_or("failed to compute stale mtime")?;
+
+        for i in 0..300u32 {
+            std::fs::write(dir.join(format!("fresh_{i:03}")), b"s")?;
+        }
+        let stale_path = dir.join("zzz_stale");
+        {
+            let f = std::fs::File::create(&stale_path)?;
+            f.set_times(std::fs::FileTimes::new().set_modified(stale_mtime))?;
+        }
+        let keep_path = dir.join("keep_stale");
+        {
+            let f = std::fs::File::create(&keep_path)?;
+            f.set_times(std::fs::FileTimes::new().set_modified(stale_mtime))?;
+        }
+
+        assert_eq!(
+            prune_stale_with_budget(dir, &keep_path, now, Duration::from_secs(2)),
+            PruneOutcome::Swept
+        );
+        assert!(
+            !stale_path.exists(),
+            "stale file past entry 256 must be pruned"
+        );
+        assert!(keep_path.exists(), "keep path must not be deleted");
+        assert!(dir.join(PRUNE_STAMP_FILE).exists());
+
+        // Within 24 h the stamp short-circuits without scanning.
+        let later_stale = dir.join("zzz_stale_2");
+        {
+            let f = std::fs::File::create(&later_stale)?;
+            f.set_times(std::fs::FileTimes::new().set_modified(stale_mtime))?;
+        }
+        assert_eq!(
+            prune_stale_with_budget(
+                dir,
+                &keep_path,
+                now + Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            PruneOutcome::SkippedFreshStamp
+        );
+        assert!(
+            later_stale.exists(),
+            "daily stamp should skip immediate rescan"
+        );
+
+        // After 24 h the next sweep runs and deletes the newly stale file.
+        assert_eq!(
+            prune_stale_with_budget(
+                dir,
+                &keep_path,
+                now + Duration::from_secs(PRUNE_INTERVAL_SECS + 60),
+                Duration::from_secs(2),
+            ),
+            PruneOutcome::Swept
+        );
+        assert!(
+            !later_stale.exists(),
+            "stale file must be pruned after 24 h"
+        );
+        Ok(())
     }
 }

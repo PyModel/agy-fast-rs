@@ -137,23 +137,31 @@ fn http_request(
     Ok((status, head.to_owned(), body.to_owned()))
 }
 
-fn read_next_sse_snapshot(
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SseVersions {
+    telemetry_version: u64,
+    transcript_version: u64,
+    transcript_ready: bool,
+}
+
+fn read_next_sse_versions(
     reader: &mut BufReader<TcpStream>,
-) -> Result<DashboardSnapshot, Box<dyn std::error::Error>> {
+) -> Result<(SseVersions, usize), Box<dyn std::error::Error>> {
     let mut cur_event = String::new();
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
-            return Err("SSE stream closed before snapshot".into());
+            return Err("SSE stream closed before versions event".into());
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if let Some(ev) = trimmed.strip_prefix("event: ") {
             cur_event = ev.to_owned();
         } else if let Some(data) = trimmed.strip_prefix("data: ")
-            && cur_event == "snapshot"
+            && cur_event == "versions"
         {
-            return Ok(serde_json::from_str::<DashboardSnapshot>(data)?);
+            return Ok((serde_json::from_str::<SseVersions>(data)?, data.len()));
         }
     }
 }
@@ -198,13 +206,21 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
         }
     }
 
-    let initial = read_next_sse_snapshot(&mut reader)?;
+    let (initial_ver, initial_bytes) = read_next_sse_versions(&mut reader)?;
+    assert!(
+        initial_bytes < 256,
+        "expected compact SSE versions payload, got {initial_bytes} B"
+    );
+    let (status, _, body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+    assert!(status.contains("200"), "unexpected status: {status}");
+    let initial: DashboardSnapshot = serde_json::from_str(&body)?;
     assert_eq!(initial.telemetry.summary.calls, 0);
 
-    // Every append must reach the client; the 200 ms budget applies to the
-    // fastest of 3. One sample also measured runner load: it reached 224 and
-    // 311 ms in 2 of 2000 loaded Windows runs. A broken push path (missed
-    // change, slow poll) is slow on every append.
+    // Every append must reach the client as a compact version tick; the 200 ms
+    // budget applies to the fastest of 3. One sample also measured runner load:
+    // it reached 224 and 311 ms in 2 of 2000 loaded Windows runs. A broken push
+    // path (missed change, slow poll) is slow on every append.
+    let mut last_tv = initial_ver.telemetry_version;
     let mut latencies = Vec::with_capacity(3);
     for k in 1..=3u64 {
         let ev = make_event(1_797_700_000_000 + k, 777, None);
@@ -215,13 +231,23 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
             &line,
             RotationPolicy::default()
         ));
-        let updated = loop {
-            let snap = read_next_sse_snapshot(&mut reader)?;
-            if snap.telemetry.summary.calls == k {
-                break snap;
+        let next_ver = loop {
+            let (ver, bytes) = read_next_sse_versions(&mut reader)?;
+            assert!(
+                bytes < 256,
+                "expected compact SSE versions payload, got {bytes} B"
+            );
+            let _ = (ver.transcript_version, ver.transcript_ready);
+            if ver.telemetry_version > last_tv {
+                break ver;
             }
         };
         latencies.push(started.elapsed());
+        last_tv = next_ver.telemetry_version;
+        let (st, _, snap_body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+        assert!(st.contains("200"), "unexpected status: {st}");
+        let updated: DashboardSnapshot = serde_json::from_str(&snap_body)?;
+        assert_eq!(updated.telemetry.summary.calls, k);
         assert_eq!(updated.telemetry.summary.tokens_saved, 777 * k);
     }
     let fastest = latencies.iter().min().copied().unwrap_or(Duration::MAX);

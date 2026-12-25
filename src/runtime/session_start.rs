@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
 use crate::phase2::updater::{
@@ -28,7 +28,9 @@ use crate::utils::snapshot::{
 use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
 use crate::utils::utf16::js_trim;
 
-const MAX_STDIN_BYTES: usize = 256 * 1024;
+/// Cap for hook JSON payloads read from stdin (4 MiB accommodates large Turn-0 prompts).
+pub(crate) const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+const STDIN_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// Limit for the whole message, notices included.
 const MAX_MESSAGE_BYTES: usize = 1500;
 /// Limit for the snapshot alone. Every later turn of the session pays for it.
@@ -39,6 +41,54 @@ static STDIN_READ_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn take_stdin_read_timed_out() -> bool {
     STDIN_READ_TIMED_OUT.swap(false, Ordering::AcqRel)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HookFailure {
+    pub(crate) code: &'static str,
+    pub(crate) summary: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StdinPayloadRead {
+    Ok(Value),
+    Empty,
+    TimedOut { bytes: usize },
+    Truncated { bytes: usize },
+    InvalidJson { bytes: usize },
+}
+
+impl StdinPayloadRead {
+    pub(crate) fn as_value(&self) -> Option<&Value> {
+        match self {
+            Self::Ok(val) => Some(val),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn failure_diagnostic(&self) -> Option<HookFailure> {
+        match self {
+            Self::Ok(_) => None,
+            Self::Empty => Some(HookFailure {
+                code: "no_payload",
+                summary: "stdin empty (0 bytes)".to_owned(),
+            }),
+            Self::TimedOut { bytes } => Some(HookFailure {
+                code: "stdin_timeout",
+                summary: format!("stdin timed out after {bytes} bytes"),
+            }),
+            Self::Truncated { bytes } => Some(HookFailure {
+                code: "stdin_truncated",
+                summary: format!(
+                    "stdin exceeded {MAX_STDIN_BYTES} byte limit ({bytes} bytes read)"
+                ),
+            }),
+            Self::InvalidJson { bytes } => Some(HookFailure {
+                code: "invalid_json",
+                summary: format!("stdin payload was not valid JSON ({bytes} bytes)"),
+            }),
+        }
+    }
 }
 
 fn ends_with_close_brace(buf: &[u8]) -> bool {
@@ -63,21 +113,27 @@ fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
     }
 }
 
-pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<Value> {
-    STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
-    let mut stdin = tokio::io::stdin();
+pub(crate) async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
+    mut reader: R,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> StdinPayloadRead {
+    let read_cap = max_bytes.saturating_add(1);
     let mut collected = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; STDIN_READ_CHUNK_BYTES.min(read_cap.max(1))];
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
+    let mut truncated = false;
 
     loop {
-        let remaining_bytes = MAX_STDIN_BYTES.saturating_sub(collected.len());
+        let remaining_bytes = read_cap.saturating_sub(collected.len());
         if remaining_bytes == 0 {
+            truncated = true;
             break;
         }
         let now = Instant::now();
         if now >= deadline {
-            STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+            timed_out = true;
             break;
         }
         let wait = deadline.saturating_duration_since(now);
@@ -85,10 +141,10 @@ pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<V
         let Some(slice) = chunk.get_mut(..read_len) else {
             break;
         };
-        match tokio::time::timeout(wait, stdin.read(slice)).await {
+        match tokio::time::timeout(wait, reader.read(slice)).await {
             Ok(Ok(0) | Err(_)) => break,
             Err(_) => {
-                STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+                timed_out = true;
                 break;
             }
             Ok(Ok(n)) => {
@@ -96,7 +152,8 @@ pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<V
                     break;
                 };
                 collected.extend_from_slice(got);
-                if collected.len() >= MAX_STDIN_BYTES {
+                if collected.len() > max_bytes {
+                    truncated = true;
                     break;
                 }
                 // Return immediately once a complete JSON object arrives instead of waiting
@@ -104,18 +161,47 @@ pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> Option<V
                 if ends_with_close_brace(got)
                     && let Some(parsed) = parse_complete_json_object(&collected)
                 {
-                    return Some(parsed);
+                    return StdinPayloadRead::Ok(parsed);
                 }
             }
         }
     }
 
+    if truncated {
+        return StdinPayloadRead::Truncated {
+            bytes: collected.len(),
+        };
+    }
+
     let raw_full = String::from_utf8_lossy(&collected);
     let raw = js_trim(&raw_full);
     if raw.is_empty() {
-        return None;
+        return if timed_out {
+            StdinPayloadRead::TimedOut {
+                bytes: collected.len(),
+            }
+        } else {
+            StdinPayloadRead::Empty
+        };
     }
-    serde_json::from_str::<Value>(raw).ok()
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) => StdinPayloadRead::Ok(val),
+        Err(_) if timed_out => StdinPayloadRead::TimedOut {
+            bytes: collected.len(),
+        },
+        Err(_) => StdinPayloadRead::InvalidJson {
+            bytes: collected.len(),
+        },
+    }
+}
+
+pub(crate) async fn read_stdin_payload_with_timeout(timeout_ms: u64) -> StdinPayloadRead {
+    STDIN_READ_TIMED_OUT.store(false, Ordering::Release);
+    let read = read_stdin_payload_from(tokio::io::stdin(), timeout_ms, MAX_STDIN_BYTES).await;
+    if matches!(read, StdinPayloadRead::TimedOut { .. }) {
+        STDIN_READ_TIMED_OUT.store(true, Ordering::Release);
+    }
+    read
 }
 
 fn write_payload(payload: &str) {
@@ -137,17 +223,17 @@ fn pick_str_field(payload: &Value, primary: &str, alias: &str) -> Option<String>
 pub async fn run_session_start() -> u8 {
     let started = std::time::Instant::now();
     let payload = read_stdin_payload_with_timeout(DEFAULT_STDIN_TIMEOUT_MS).await;
-    run_session_start_with_payload(payload.as_ref(), started).await
+    run_session_start_with_read(&payload, started).await
 }
 
 /// Records the run. Every `session-start` run leaves exactly one event, so a session that got no
-/// snapshot shows why: `error_code` names a run that could not inject anything.
+/// snapshot shows why: `error` names a run that could not inject anything.
 fn emit_session_start_telemetry(
     workspace_dir: &std::path::Path,
     started: std::time::Instant,
     emitted_bytes: usize,
     truncated: bool,
-    error_code: Option<&'static str>,
+    failure: Option<&HookFailure>,
 ) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
@@ -175,16 +261,19 @@ fn emit_session_start_telemetry(
         false,
         &stats,
     );
-    if let Some(code) = error_code {
+    if let Some(failure) = failure {
         ev.ok = false;
-        ev.error_code = Some(code.to_owned());
+        ev.error_code = Some(failure.code.to_owned());
+        if !failure.summary.is_empty() {
+            ev.error_summary = Some(failure.summary.clone());
+        }
     }
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
-fn emit_session_start_skip(started: std::time::Instant, error_code: &'static str) {
+fn emit_session_start_skip(started: std::time::Instant, failure: &HookFailure) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    emit_session_start_telemetry(&cwd, started, 0, false, Some(error_code));
+    emit_session_start_telemetry(&cwd, started, 0, false, Some(failure));
 }
 
 /// Joins the stable sections, the notices and then the Git state, which changes the most. The second
@@ -221,25 +310,30 @@ fn assemble_message(snapshot: Option<SessionSnapshot>, notices: &[String]) -> (S
     (message, is_cut)
 }
 
-async fn run_session_start_with_payload(
-    payload_opt: Option<&Value>,
+async fn run_session_start_with_read(
+    payload_read: &StdinPayloadRead,
     started: std::time::Instant,
 ) -> u8 {
-    let Some(payload) = payload_opt else {
+    let Some(payload) = payload_read.as_value() else {
         write_payload("{}\n");
-        let code = if STDIN_READ_TIMED_OUT.load(Ordering::Acquire) {
-            "stdin_timeout"
-        } else {
-            "no_payload"
-        };
-        emit_session_start_skip(started, code);
+        let failure = payload_read.failure_diagnostic().unwrap_or(HookFailure {
+            code: "no_payload",
+            summary: String::new(),
+        });
+        emit_session_start_skip(started, &failure);
         return 0;
     };
 
     let plugin_dir = default_plugin_root();
     let Some(workspace_dir) = resolve_session_workspace_dir(payload, &plugin_dir, None) else {
         write_payload("{}\n");
-        emit_session_start_skip(started, "no_workspace");
+        emit_session_start_skip(
+            started,
+            &HookFailure {
+                code: "no_workspace",
+                summary: "no existing workspace path".to_owned(),
+            },
+        );
         return 0;
     };
 
@@ -378,4 +472,60 @@ async fn run_session_start_with_payload(
     };
     emit_session_start_telemetry(&workspace_dir, started, serialized_len, truncated, None);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s4_read_stdin_payload_handles_large_payloads_and_typed_errors() {
+        assert_eq!(
+            read_stdin_payload_from(std::io::Cursor::new(b""), 100, MAX_STDIN_BYTES).await,
+            StdinPayloadRead::Empty
+        );
+
+        let bad =
+            read_stdin_payload_from(std::io::Cursor::new(b"{bad"), 100, MAX_STDIN_BYTES).await;
+        assert_eq!(bad, StdinPayloadRead::InvalidJson { bytes: 4 });
+        assert_eq!(
+            bad.failure_diagnostic().map(|f| f.code),
+            Some("invalid_json")
+        );
+
+        // 350 KiB JSON payload exceeds the old 256 KiB cap and must parse cleanly now.
+        let large_prompt = "x".repeat(350 * 1024);
+        let large_json = json!({ "cwd": "/tmp", "prompt": large_prompt }).to_string();
+        assert!(large_json.len() > 256 * 1024);
+        let parsed = read_stdin_payload_from(
+            std::io::Cursor::new(large_json.as_bytes()),
+            500,
+            MAX_STDIN_BYTES,
+        )
+        .await;
+        assert!(matches!(parsed, StdinPayloadRead::Ok(_)), "{parsed:?}");
+
+        // Exceeding the configured cap classifies explicitly as Truncated.
+        let over =
+            read_stdin_payload_from(std::io::Cursor::new(b"{\"a\":\"123456\"}"), 100, 8).await;
+        assert_eq!(over, StdinPayloadRead::Truncated { bytes: 9 });
+        assert_eq!(
+            over.failure_diagnostic().map(|f| f.code),
+            Some("stdin_truncated")
+        );
+
+        // Exact cap boundary must still succeed without false truncation.
+        let exact = b"{\"ok\":1}";
+        let at_cap = read_stdin_payload_from(std::io::Cursor::new(exact), 100, exact.len()).await;
+        assert!(matches!(at_cap, StdinPayloadRead::Ok(_)), "{at_cap:?}");
+
+        // Hung stdin classifies as TimedOut.
+        let (_writer, reader) = tokio::io::duplex(64);
+        let timed = read_stdin_payload_from(reader, 25, MAX_STDIN_BYTES).await;
+        assert_eq!(timed, StdinPayloadRead::TimedOut { bytes: 0 });
+        assert_eq!(
+            timed.failure_diagnostic().map(|f| f.code),
+            Some("stdin_timeout")
+        );
+    }
 }

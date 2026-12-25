@@ -123,7 +123,7 @@ Antigravity can run shell commands in a sandbox that blocks writes below `~/.gem
 
 The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. Only `--tool telemetry_gap` selects `telemetry_gap` records; other tool names exclude them. The unfiltered total counts every loss that reached a record; the losses named above are not in it.
 
-Every `session-start` run writes one `session_start` event. A run that reads its input and finds the workspace has `ok: true`, also when it has nothing to inject (`emitted_bytes` is then absent). A run that skips has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), or `no_workspace` (no workspace path exists).
+Every `session-start` run writes one `session_start` event. A run that reads its input and finds the workspace has `ok: true`, also when it has nothing to inject (`emitted_bytes` is then absent). A run that skips has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), `stdin_truncated` (the input exceeded the 4 MiB stdin cap), `invalid_json` (the input was not valid JSON), or `no_workspace` (no workspace path exists).
 
 A cache hit is a search, outline or slice that reused an index or a parsed file after a check of the file metadata. `concurrency_saved_us` is the time that a batch saved because its queries ran at the same time.
 
