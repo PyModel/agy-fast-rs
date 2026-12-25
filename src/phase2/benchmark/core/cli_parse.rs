@@ -242,6 +242,11 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
         }
         if quote == Some('"') {
             if ch == '\\' && i + 1 < chars.len() {
+                if chars.get(i + 1).copied() == Some('"') {
+                    // Windows cmd.exe does not escape `"` with `\` inside double quotes,
+                    // diverging from POSIX quote boundaries.
+                    return None;
+                }
                 i += 2;
                 continue;
             }
@@ -284,6 +289,10 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
             end = i;
             break;
         }
+        if ch == '<' && chars.get(i + 1).copied() == Some('#') {
+            // PowerShell `<# ... #>` block comment can hide following `&&` commands.
+            return None;
+        }
         if ch == '$' && chars.get(i + 1).copied() == Some('\'') {
             quote = Some('$');
             i += 2;
@@ -296,37 +305,72 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
             continue;
         }
         if ch == '^' {
-            if chars.get(i + 1).copied() == Some('^') {
-                i += 2;
-                continue;
-            }
             if matches!(
                 chars.get(i + 1).copied(),
-                Some('"' | '\'' | '&' | '|' | ';' | '(' | ')' | '`' | '<' | '>' | '\n' | '\r')
+                Some(
+                    '"' | '\''
+                        | '\\'
+                        | '&'
+                        | '|'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '\n'
+                        | '\r'
+                        | ' '
+                        | '\t'
+                ) | None
             ) {
-                // Windows cmd.exe escapes quotes and shell operators with unquoted `^`,
-                // diverging from POSIX quote/segment boundaries.
+                // Windows cmd.exe escapes quotes, redirects, and shell operators with unquoted `^`,
+                // diverging from POSIX quote/segment boundaries. Advance by 1 on `^^` so trailing
+                // `^"` after any number of carets still fails closed.
                 return None;
             }
+            i += 1;
+            continue;
         }
-        if ch == '\\' && i + 1 < chars.len() {
+        if ch == '\\' {
             if matches!(
                 chars.get(i + 1).copied(),
-                Some('&' | '|' | ';' | '(' | ')' | '`' | '\n' | '\r')
+                Some(
+                    '"' | '\''
+                        | '^'
+                        | '&'
+                        | '|'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '\n'
+                        | '\r'
+                        | ' '
+                        | '\t'
+                ) | None
             ) {
-                // Windows cmd.exe treats `\` literally, so `\&\&` separates commands there.
+                // Windows cmd.exe treats `\` literally, so unquoted `\^"`, `\"`, `\>`, `\ `, and
+                // `\&\&` diverge from POSIX quote/redirection/command boundaries. Advance by 1 on
+                // `\\` so trailing `\"` after any number of backslashes still fails closed.
                 return None;
             }
-            i += 2;
+            i += 1;
             continue;
         }
         if matches!(ch, ';' | '\n' | '\r' | '|' | '(' | ')' | '`') {
             return None;
         }
         if ch == '&' {
-            let is_redirect = chars.get(i + 1).copied() == Some('>')
-                || (i > 0 && matches!(chars.get(i - 1).copied(), Some('>' | '<')));
-            if is_redirect {
+            let is_fd_redirect = i > 0
+                && matches!(chars.get(i - 1).copied(), Some('>' | '<'))
+                && chars
+                    .get(i + 1)
+                    .copied()
+                    .is_some_and(|nxt| nxt.is_ascii_digit() || nxt == '-');
+            if is_fd_redirect {
                 i += 1;
                 continue;
             }
@@ -337,7 +381,8 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
                 start = i;
                 continue;
             }
-            // Standalone background `&` does not wait for CLI exit status.
+            // Standalone `&` (background in POSIX, command separator in cmd.exe) and bash `&>`
+            // (separator + redirect in cmd.exe) do not guarantee CLI execution on exit 0.
             return None;
         }
         i += 1;

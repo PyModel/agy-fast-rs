@@ -91,8 +91,63 @@ fn redirect_width(chars: &[char]) -> usize {
     }
 }
 
-fn is_shell_param_start(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@' | '*' | '?' | '$' | '!' | '-' | '#')
+/// Allowlist of braced parameter expansions inside `"..."` guaranteed to produce a single argv
+/// word across POSIX `sh`, `bash`, and `zsh` (plain scalars, `${#VAR}`, and scalar default/trim/
+/// substitution modifiers with no array subscripts, indirect refs, zsh flags, or multi-word `$`).
+fn is_safe_double_quoted_braced_param(inner: &[char]) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    if inner.first() == Some(&'#') {
+        idx += 1;
+    }
+    let Some(&first) = inner.get(idx) else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() || first == '_' {
+        idx += 1;
+        while inner
+            .get(idx)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+        {
+            idx += 1;
+        }
+    } else if first.is_ascii_digit() {
+        idx += 1;
+        while inner.get(idx).is_some_and(char::is_ascii_digit) {
+            idx += 1;
+        }
+    } else {
+        return false;
+    }
+    if idx == inner.len() {
+        return true;
+    }
+    if inner.first() == Some(&'#') {
+        return false;
+    }
+    let Some(&op) = inner.get(idx) else {
+        return false;
+    };
+    if !matches!(op, ':' | '-' | '+' | '?' | '%' | '#' | '/' | '^' | ',') {
+        return false;
+    }
+    let mut k = idx + 1;
+    while let Some(&ch) = inner.get(k) {
+        if matches!(ch, '`' | '{' | '[' | '"' | '\'') {
+            return false;
+        }
+        if ch == '$' {
+            match inner.get(k + 1).copied() {
+                None | Some(' ' | '\t' | '/' | ':' | ';' | ',' | '.') => {}
+                Some(nxt) if nxt.is_ascii_alphanumeric() || nxt == '_' => {}
+                Some(_) => return false,
+            }
+        }
+        k += 1;
+    }
+    true
 }
 
 fn classify_double_quoted_braced_param(chars: &[char], brace_idx: usize) -> TokenExpansion {
@@ -117,18 +172,10 @@ fn classify_double_quoted_braced_param(chars: &[char], brace_idx: usize) -> Toke
         return TokenExpansion::MultiWord;
     };
     let inner = chars.get(brace_idx + 1..end).unwrap_or(&[]);
-    let splits_words = matches!(inner.first(), Some('@' | '*' | '!' | '(' | '=' | '^' | '~'))
-        || inner.contains(&'`')
-        || inner
-            .windows(3)
-            .any(|w| w == ['[', '@', ']'] || w == ['[', '*', ']'])
-        || inner
-            .windows(2)
-            .any(|w| matches!(w, ['$', '@' | '*' | '{' | '(']));
-    if splits_words {
-        TokenExpansion::MultiWord
-    } else {
+    if is_safe_double_quoted_braced_param(inner) {
         TokenExpansion::SingleWord
+    } else {
+        TokenExpansion::MultiWord
     }
 }
 
@@ -189,16 +236,18 @@ fn has_unquoted_brace_expansion(chars: &[char], open_idx: usize) -> bool {
     false
 }
 
-/// Detect Windows `cmd.exe` `%VAR%`, `%VAR:~slice%`, and `%VAR:find=repl%` expansions without
+/// Detect Windows `cmd.exe` `%VAR%`, `%VAR:~slice%`, and `%VAR:find=repl%` expansions
+/// (including whitespace in replacements and `wcstol` slice syntax like `~+0` / `~0x0`) without
 /// matching git format placeholders such as `--format=%s`, `--format=%H %s`, or `--format=%h:%s`.
 fn has_cmd_percent_var(chars: &[char], pct_idx: usize) -> bool {
     let mut j = pct_idx + 1;
     let mut name_len = 0usize;
+    let mut last_was_sep = false;
     while let Some(&ch) = chars.get(j) {
         if ch == '%' {
-            return name_len > 0;
+            return name_len > 0 && !last_was_sep;
         }
-        if ch == ':' && name_len > 0 {
+        if ch == ':' && name_len > 0 && !last_was_sep {
             let mod_start = j + 1;
             let mut k = mod_start;
             let mut has_eq = false;
@@ -214,10 +263,7 @@ fn has_cmd_percent_var(chars: &[char], pct_idx: usize) -> bool {
                         has_eq && k > mod_start + 1
                     };
                 }
-                if matches!(mc, ' ' | '\t' | '\r' | '\n' | '"') {
-                    return false;
-                }
-                if is_slice && !mc.is_ascii_digit() && !matches!(mc, '-' | ',') {
+                if matches!(mc, '\r' | '\n' | '"') {
                     return false;
                 }
                 if mc == '=' && k > mod_start {
@@ -227,81 +273,17 @@ fn has_cmd_percent_var(chars: &[char], pct_idx: usize) -> bool {
             }
             return false;
         }
-        if !ch.is_ascii_alphanumeric() && ch != '_' {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            last_was_sep = false;
+        } else if name_len > 0 && matches!(ch, '-' | '.') {
+            last_was_sep = true;
+        } else {
             return false;
         }
         name_len += 1;
         j += 1;
     }
     false
-}
-
-/// Scan a POSIX glob bracket expression `[...]` within one shell word, returning the index of
-/// its closing `]` (respecting leading `!`/`^`, leading `]`, quotes, escapes, and nested
-/// `[:class:]` / `[.coll.]` / `[=equiv=]`).
-fn scan_glob_bracket(chars: &[char], open_idx: usize) -> Option<usize> {
-    let len = chars.len();
-    let mut j = open_idx + 1;
-    if matches!(chars.get(j).copied(), Some('!' | '^')) {
-        j += 1;
-    }
-    if chars.get(j).copied() == Some(']') {
-        j += 1;
-    }
-    while j < len {
-        let ch = chars.get(j).copied().unwrap_or('\0');
-        if matches!(ch, ' ' | '\t' | '\r' | '\n') || redirect_width(&chars[j..]) != 0 {
-            return None;
-        }
-        if ch == '\'' {
-            j += 1;
-            while j < len && chars.get(j).copied() != Some('\'') {
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
-        }
-        if ch == '"' {
-            j += 1;
-            while j < len && chars.get(j).copied() != Some('"') {
-                if chars.get(j).copied() == Some('\\') && j + 1 < len {
-                    j += 2;
-                    continue;
-                }
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
-        }
-        if ch == '\\' && j + 1 < len {
-            j += 2;
-            continue;
-        }
-        if ch == '['
-            && let Some(kind @ (':' | '.' | '=')) = chars.get(j + 1).copied()
-        {
-            j += 2;
-            while j + 1 < len
-                && !(chars.get(j).copied() == Some(kind) && chars.get(j + 1).copied() == Some(']'))
-            {
-                j += 1;
-            }
-            if j + 1 < len {
-                j += 2;
-                continue;
-            }
-            return None;
-        }
-        if ch == ']' {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
 }
 
 struct ExpansionTracker {
@@ -354,17 +336,21 @@ fn scan_double_quoted_segment(
             tracker.record(TokenExpansion::MultiWord, value.len());
         } else if ch == '$' {
             match chars.get(*i + 1).copied() {
-                Some('@' | '*' | '(') => {
-                    tracker.record(TokenExpansion::MultiWord, value.len());
-                }
+                None
+                | Some('"' | ' ' | '\t' | '\r' | '\n' | '/' | ':' | ';' | ',' | '.' | '\\') => {}
                 Some('{') => {
                     let kind = classify_double_quoted_braced_param(chars, *i + 1);
                     tracker.record(kind, value.len());
                 }
-                Some(nxt) if is_shell_param_start(nxt) => {
+                Some(nxt)
+                    if nxt.is_ascii_alphanumeric()
+                        || matches!(nxt, '_' | '?' | '$' | '!' | '-' | '#') =>
+                {
                     tracker.record(TokenExpansion::SingleWord, value.len());
                 }
-                _ => {}
+                Some(_) => {
+                    tracker.record(TokenExpansion::MultiWord, value.len());
+                }
             }
         }
         value.push(ch);
@@ -442,16 +428,11 @@ pub(super) fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
         let mut tracker = ExpansionTracker::new();
         let mut first_unquoted_escape_pos: Option<usize> = None;
         let mut has_unquoted_glob = false;
-        let mut glob_bracket_end: Option<usize> = None;
-        let mut has_literal_dot_or_required_slash = false;
+        let mut has_unsafe_glob_syntax = false;
+        let mut has_guaranteed_literal_dot = false;
         let mut starts_with_literal_non_flag = false;
-        let mut consecutive_unquoted_stars = 0usize;
 
         while i < len {
-            if glob_bracket_end.is_some_and(|end| i > end) {
-                glob_bracket_end = None;
-            }
-            let in_glob_bracket = glob_bracket_end.is_some();
             let ch = chars.get(i).copied().unwrap_or('\0');
             if redirect_width(&chars[i..]) != 0 || matches!(ch, ' ' | '\t' | '\r' | '\n') {
                 break;
@@ -468,61 +449,54 @@ pub(super) fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
                 if i < len && chars.get(i).copied() == Some('\'') {
                     i += 1;
                 }
-                if !in_glob_bracket {
-                    let added = value.get(before_len..).unwrap_or("");
-                    if before_len == 0
-                        && tracker.expansion == TokenExpansion::None
-                        && !added.is_empty()
-                        && !added.starts_with('-')
-                    {
-                        starts_with_literal_non_flag = true;
-                    }
-                    if added.contains('.')
-                        || (consecutive_unquoted_stars < 2 && added.contains('/'))
-                    {
-                        has_literal_dot_or_required_slash = true;
-                    }
+                let added = value.get(before_len..).unwrap_or("");
+                if before_len == 0
+                    && tracker.expansion == TokenExpansion::None
+                    && !has_unquoted_glob
+                    && first_unquoted_escape_pos.is_none()
+                    && !added.is_empty()
+                    && !added.starts_with('-')
+                {
+                    starts_with_literal_non_flag = true;
                 }
-                consecutive_unquoted_stars = 0;
+                if !has_unsafe_glob_syntax && added.contains('.') {
+                    has_guaranteed_literal_dot = true;
+                }
                 continue;
             }
             if ch == '"' {
                 let before_len = value.len();
                 scan_double_quoted_segment(&chars, &mut i, &mut value, &mut tracker);
-                if !in_glob_bracket {
-                    let lit_end = tracker.literal_prefix_len.min(value.len());
-                    let added_literal = if lit_end > before_len {
-                        value.get(before_len..lit_end).unwrap_or("")
-                    } else {
-                        ""
-                    };
-                    if before_len == 0
-                        && !added_literal.is_empty()
-                        && !added_literal.starts_with('-')
-                    {
-                        starts_with_literal_non_flag = true;
-                    }
-                    if added_literal.contains('.')
-                        || (consecutive_unquoted_stars < 2 && added_literal.contains('/'))
-                    {
-                        has_literal_dot_or_required_slash = true;
-                    }
+                let lit_end = tracker.literal_prefix_len.min(value.len());
+                let added_literal = if lit_end > before_len {
+                    value.get(before_len..lit_end).unwrap_or("")
+                } else {
+                    ""
+                };
+                if before_len == 0
+                    && !has_unquoted_glob
+                    && first_unquoted_escape_pos.is_none()
+                    && !added_literal.is_empty()
+                    && !added_literal.starts_with('-')
+                {
+                    starts_with_literal_non_flag = true;
                 }
-                consecutive_unquoted_stars = 0;
+                if !has_unsafe_glob_syntax && added_literal.contains('.') {
+                    has_guaranteed_literal_dot = true;
+                }
                 continue;
             }
             if ch == '\\' {
-                consecutive_unquoted_stars = 0;
                 if let Some(&nxt) = chars.get(i + 1) {
-                    if matches!(nxt, ' ' | '\t') {
-                        // Windows cmd.exe does not escape whitespace with `\`, so `dir\ --help`
-                        // splits into separate argv words there.
+                    if matches!(nxt, ' ' | '\t' | '"' | '\'' | '>' | '<' | '&') {
+                        // Windows cmd.exe treats `\` literally, so escaping whitespace, quotes,
+                        // or operators with `\` diverges from POSIX argv/redirection boundaries.
                         tracker.record(TokenExpansion::MultiWord, value.len());
                         value.push(nxt);
                         i += 2;
                         continue;
                     }
-                    if matches!(nxt, '"' | '\'' | '\\' | '>' | '<' | '&') {
+                    if nxt == '\\' {
                         value.push(nxt);
                         i += 2;
                         continue;
@@ -539,7 +513,6 @@ pub(super) fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
                 continue;
             }
             if ch == '$' {
-                consecutive_unquoted_stars = 0;
                 match chars.get(i + 1).copied() {
                     Some('\'') => {
                         scan_ansi_c_quoted_segment(&chars, &mut i, &mut value, &mut tracker);
@@ -548,42 +521,36 @@ pub(super) fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
                     Some('"') => {
                         tracker.record(TokenExpansion::SingleWord, value.len());
                     }
-                    Some(nxt) if matches!(nxt, '{' | '(') || is_shell_param_start(nxt) => {
+                    None | Some(' ' | '\t' | '\r' | '\n') => {}
+                    Some(_) => {
                         tracker.record(TokenExpansion::MultiWord, value.len());
                     }
-                    _ => {}
                 }
             } else if ch == '^' {
-                consecutive_unquoted_stars = 0;
                 first_unquoted_escape_pos.get_or_insert(value.len());
             } else if (ch == '{' && has_unquoted_brace_expansion(&chars, i))
                 || (ch == '%' && has_cmd_percent_var(&chars, i))
             {
-                consecutive_unquoted_stars = 0;
                 tracker.record(TokenExpansion::MultiWord, value.len());
             } else if matches!(ch, '*' | '?') {
                 has_unquoted_glob = true;
-                if ch == '*' && !in_glob_bracket {
-                    consecutive_unquoted_stars += 1;
-                } else {
-                    consecutive_unquoted_stars = 0;
-                }
-            } else if ch == '[' {
-                consecutive_unquoted_stars = 0;
-                if !in_glob_bracket && let Some(end) = scan_glob_bracket(&chars, i) {
-                    has_unquoted_glob = true;
-                    glob_bracket_end = Some(end);
-                }
+            } else if matches!(ch, '[' | '#' | '~') {
+                // Fail closed on unquoted glob brackets (`[...]`) and zsh extended-glob
+                // modifiers (`#`, `~`) rather than trying to mirror shell-specific fallbacks.
+                has_unquoted_glob = true;
+                has_unsafe_glob_syntax = true;
             } else {
-                if !in_glob_bracket {
-                    if ch == '.' || (ch == '/' && consecutive_unquoted_stars < 2) {
-                        has_literal_dot_or_required_slash = true;
-                    }
-                    if value.is_empty() && tracker.expansion == TokenExpansion::None && ch != '-' {
-                        starts_with_literal_non_flag = true;
-                    }
+                if !has_unsafe_glob_syntax && ch == '.' {
+                    has_guaranteed_literal_dot = true;
                 }
-                consecutive_unquoted_stars = 0;
+                if value.is_empty()
+                    && tracker.expansion == TokenExpansion::None
+                    && !has_unquoted_glob
+                    && first_unquoted_escape_pos.is_none()
+                    && ch != '-'
+                {
+                    starts_with_literal_non_flag = true;
+                }
             }
             value.push(ch);
             i += 1;
@@ -593,7 +560,9 @@ pub(super) fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
         {
             tracker.record(TokenExpansion::SingleWord, pos);
         }
-        if has_unquoted_glob && !has_literal_dot_or_required_slash && !starts_with_literal_non_flag
+        if has_unquoted_glob
+            && (has_unsafe_glob_syntax
+                || (!has_guaranteed_literal_dot && !starts_with_literal_non_flag))
         {
             tracker.record(TokenExpansion::MultiWord, 0);
         }
