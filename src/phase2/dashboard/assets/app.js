@@ -78,9 +78,9 @@
     },
     privacyFindings = text => {
       const s = String(text || ""), hits = [];
-      if (/(?:^|[\s"'`(])\/(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)]+/.test(s)
-        || /\b[A-Za-z]:(?:\\[^\s"'`)]+|\/[^/\s"'`)][^\s"'`)]*)/.test(s)
-        || /\\\\[^\s\\"'`]+\\[^\s"'`]+/.test(s)) hits.push("absolute path");
+      if (/(?:^|[\s"'`(=:\[,;]|file:\/\/)\/(?:Users|home|Volumes|private|root|mnt|var|tmp|etc|opt|srv|data)\/[^\s"'`)]+/.test(s)
+        || /(?:\\\\+[?.]\\+|\b)[A-Za-z]:(?:\\[^\s"'`)]+|\/[^/\s"'`)][^\s"'`)]*)/.test(s)
+        || /\\\\+[^\s\\"'`]+\\+[^\s"'`]+/.test(s)) hits.push("absolute path");
       if (/\b(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|A(?:KIA|SIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/.test(s)
         || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(s)) hits.push("credential");
       if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(s)) hits.push("email");
@@ -275,7 +275,8 @@
         for (let i = 0; i < groups.length; i++) {
           const g = groups[i];
           const flagNote = g.flags.size ? ` [${[...g.flags].join(", ")}]` : "";
-          const row = `| ${fi(g.count)} | \`${mdCell(g.code)}\` | \`${mdCell(g.tool)}\` | \`${mdCell(g.surface)}\` | \`${fz(g.latestTs)}\` | ${mdCell(truncChars(g.summary + flagNote, 110)) || "—"} |`;
+          const sample = mdCell(truncChars(g.summary + flagNote, 110));
+          const row = `| ${fi(g.count)} | \`${mdCell(g.code)}\` | \`${mdCell(g.tool)}\` | \`${mdCell(g.surface)}\` | \`${fz(g.latestTs)}\` | ${sample ? `\`${sample}\`` : "—"} |`;
           const left = groups.length - i - 1;
           const note = left > 0 ? ["", `_… and ${fi(left)} more error group(s) omitted to fit URL budget._`] : [];
           const candidate = [...intro, ...header, ...included, row, ...note, ...tail].join("\n");
@@ -454,7 +455,13 @@
       const ic = $("issue-icon");
       if (ic && !ic.firstChild) A(ic, iconSvg(BUG_ICON_D));
       on($("issue-close"), "click", closeIssueModal);
-      on(dlg, "click", e => { if (e.target === dlg) closeIssueModal(); });
+      let backdropDown = false;
+      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
+      on(dlg, "click", e => {
+        const down = backdropDown;
+        backdropDown = false;
+        if (down && e.target === dlg) closeIssueModal();
+      });
       on(dlg, "keydown", e => { if (e.key === "Escape" && dlg.open && typeof dlg.showModal !== "function") closeIssueModal(); });
       on(dlg, "close", restoreIssueFocus);
       for (const id of ["issue-title", "issue-body"]) {

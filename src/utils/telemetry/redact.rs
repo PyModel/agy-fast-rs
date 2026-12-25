@@ -195,9 +195,9 @@ fn redact_private_keys(text: &str) -> Cow<'_, str> {
 
 static ABS_PATH_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?:/(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
-        r#"|(?-u:\b)[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
-        r#"|\\\\[^\s\\:'",;)\]]+\\[^\s:'",;)\]]+)"#,
+        r#"(?:(^|[\s"'`(=:\[,;]|file://)/(?:Users|home|Volumes|private|var|tmp|etc|opt|root|mnt|srv|data)/[^\s:'",;)\]]+"#,
+        r#"|(?:\\\\+[?.]\\+|(?-u:\b))[A-Za-z]:(?:\\[^\s:'",;)\]]+|/[^/\s:'",;)\]][^\s:'",;)\]]*)"#,
+        r#"|\\\\+[^\s\\:'",;)\]]+\\+[^\s:'",;)\]]+)"#,
     ))
     .ok()
 });
@@ -350,7 +350,7 @@ pub fn sanitize_diagnostic_summary(raw: &str) -> String {
     }
     let scrubbed = scrub_secrets(&headline);
     let path_free = match ABS_PATH_RE.as_ref() {
-        Some(re) => re.replace_all(&scrubbed, "<path>"),
+        Some(re) => re.replace_all(&scrubbed, "${1}<path>"),
         None => scrubbed,
     };
     let collapsed: String = path_free.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -703,11 +703,18 @@ mod tests {
         let samples = [
             "read C:/Users/alice/repo/src/lib.rs failed",
             r"read D:\work\secret\file.rs failed",
+            r"read \\?\C:\Users\alice\repo\src\lib.rs failed",
+            r"read \\.\C:\Users\alice\repo\src\lib.rs failed",
+            r"read \\\\?\\C:\\Users\\alice\\repo\\src\\lib.rs failed",
             r"open \\fileserver\private\key.txt failed",
+            r"open \\?\UNC\fileserver\private\key.txt failed",
+            r"open \\\\fileserver\\private\\key.txt failed",
             "failed in /root/.ssh/id_ed25519",
             "failed in /mnt/c/Users/alice/app.rs",
             "failed in /srv/prod/config.toml",
             "failed in /data/data/com.termux/files/home/app.rs",
+            "AGY_FAST_TELEMETRY_DIR=/Users/alice/.gemini/telemetry",
+            "file:///Users/alice/report.html",
         ];
         for raw in samples {
             let once = sanitize_diagnostic_summary(raw);
@@ -720,7 +727,13 @@ mod tests {
             assert!(!once.contains("termux"), "Termux path leaked: {once}");
             assert_eq!(sanitize_diagnostic_summary(&once), once, "not idempotent");
         }
-        let url_line = "see https://github.com/PyModel/agy-fast-rs for details";
-        assert_eq!(sanitize_diagnostic_summary(url_line), url_line);
+        for preserved in [
+            "see https://github.com/PyModel/agy-fast-rs for details",
+            "see https://example.com/data/v1/status for details",
+            "failed editing src/data/models.rs hunk #2",
+            "failed reading crates/srv/root/main.rs",
+        ] {
+            assert_eq!(sanitize_diagnostic_summary(preserved), preserved);
+        }
     }
 }
