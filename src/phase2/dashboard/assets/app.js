@@ -328,10 +328,16 @@
       return {title, body, searchUrl: buildSearchUrl(searchQuery), badges};
     },
     issueState = {ctx: null, dirty: false, triggerId: "", statusTimer: 0},
+    clearState = {through: 0, snap: null, confirmed: false},
     issueModalOpen = () => {
       const d = $("issue-dialog");
       return !!(d && d.open);
     },
+    clearModalOpen = () => {
+      const d = $("clear-dialog");
+      return !!(d && d.open);
+    },
+    anyModalOpen = () => issueModalOpen() || clearModalOpen(),
     setIssueStatus = (msg, ttl) => {
       const el0 = $("issue-status");
       if (!el0) return;
@@ -501,6 +507,70 @@
       on($("issue-reset"), "click", applyIssueDraft);
       on($("issue-copy"), "click", copyIssueMarkdown);
     },
+    openClearModal = (count, through, snap) => {
+      const dlg = $("clear-dialog");
+      if (!dlg) return;
+      clearState.through = through;
+      clearState.snap = snap;
+      clearState.confirmed = false;
+      const desc = $("clear-dialog-desc");
+      if (desc) {
+        const noun = count === 1 ? "visible error" : "visible errors";
+        desc.textContent = `Hide ${fi(count)} ${noun} through ${fz(through)} across all filters.`;
+      }
+      if (!dlg.open) {
+        if (typeof dlg.showModal === "function") dlg.showModal();
+        else sa(dlg, "open", "");
+      }
+      $("clear-cancel")?.focus({preventScroll: true});
+    },
+    closeClearModal = () => {
+      const dlg = $("clear-dialog");
+      if (!dlg || !dlg.open) return;
+      if (typeof dlg.close === "function") dlg.close();
+      else {
+        dlg.removeAttribute("open");
+        restoreClearFocus();
+      }
+    },
+    restoreClearFocus = () => {
+      const targetId = clearState.confirmed ? "restore-errors" : "clear-errors";
+      clearState.confirmed = false;
+      ($(targetId) || $("report-errors") || $("t3"))?.focus({preventScroll: true});
+    },
+    bindClearDialog = () => {
+      const dlg = $("clear-dialog");
+      if (!dlg) return;
+      const ic = $("clear-icon");
+      if (ic && !ic.firstChild) A(ic, iconSvg(TRASH_ICON_D));
+      const confirmBtn = $("clear-confirm");
+      if (confirmBtn && !confirmBtn.firstChild) {
+        confirmBtn.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
+      }
+      on($("clear-close"), "click", closeClearModal);
+      on($("clear-cancel"), "click", closeClearModal);
+      let backdropDown = false;
+      on(dlg, "pointerdown", e => { backdropDown = e.target === dlg; });
+      on(dlg, "click", e => {
+        const down = backdropDown;
+        backdropDown = false;
+        if (down && e.target === dlg) closeClearModal();
+      });
+      on(dlg, "keydown", e => { if (e.key === "Escape" && dlg.open && typeof dlg.showModal !== "function") closeClearModal(); });
+      on(dlg, "close", restoreClearFocus);
+      on(confirmBtn, "click", () => {
+        const through = clearState.through;
+        const snap = S.snap || clearState.snap;
+        clearState.confirmed = true;
+        closeClearModal();
+        if (through > 0 && snap) {
+          errorView.through = through;
+          if (!S.off) LS(errorKey, String(through));
+          rDiag(snap, "restore-errors");
+          updateDot(snap);
+        }
+      });
+    },
     visibleErrors = u => (u.recentErrors || []).filter(e => !errorView.through || e.tsMs > errorView.through),
     updateDot = s => {
       const u = s.telemetry.summary || {};
@@ -537,7 +607,7 @@
         clear.id = "clear-errors";
         clear.title = "Hide errors through the latest row across all filters. Keep telemetry and totals.";
         clear.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
-        on(clear, "click", e => change(latest, p.contains(D.activeElement) || e.detail === 0));
+        on(clear, "click", () => openClearModal(errors.length, latest, s));
         actions.append(clear);
       }
       const reportAll = el("button", "bt bt-ic");
@@ -571,7 +641,7 @@
       p.append(heading, bodyNode);
     },
     rDiag=(s, nextFocus)=>{
-      const modalOpen = issueModalOpen();
+      const modalOpen = anyModalOpen();
       const p=$("p3"), hadFocus = !modalOpen && p.contains(D.activeElement), target = nextFocus || (hadFocus ? D.activeElement.id : "");
       clr(p);
       const u=s.telemetry.summary||{},rc=s.recommendations||[];
@@ -601,6 +671,7 @@
     rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};if(!S.wh&&s.window){S.wh=1;const w=s.window;S.win=w.days===1?"24h":w.days===7?"7d":w.days===30?"30d":"all"}$("wsel").value=S.win||"all";const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal(S.win==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},fetCal=()=>{if(S.off||S.win==="all")return;const k=qs("all");if(S.calKey===k&&S.cal)return;const sq=++S.cseq;fetch("/api/snapshot?"+k,{cache:"no-store"}).then(r=>r.ok?r.json():null).then(c=>{if(c&&sq===S.cseq){S.cal=c;S.calKey=k;if(S.snap)rCal(c,S.cMap)}}).catch(()=>{})},fet=()=>{const sq=++S.seq,q=qs();fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store"}).then(r=>{if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}).then(s=>{if(sq===S.seq){er("");ren(s);fetCal()}}).catch(e=>{if(sq===S.seq){er(e.message||e+"");st("error","Disconnected")}})},con=()=>{if(S.off||typeof EventSource==="undefined")return;if(S.es)S.es.close();const q=qs(),es=new EventSource("/api/events"+(q?"?"+q:""));S.es=es;on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});on(es,"snapshot",e=>{if(S.es!==es)return;try{S.seq++;er("");ren(JSON.parse(e.data))}catch{}});es.onerror=()=>{if(S.es===es&&!S.off)st("error","Reconnecting…")}},go=()=>{if(S.off)return;S.snap=null;$("btn-export-json").disabled=1;for(const[id,k]of FS)$(id).value=S.f[k]||"";$("wsel").value=S.win||"all";syncDd();fet();con()},bind=()=>{
       bindSidebar();
       bindIssueDialog();
+      bindClearDialog();
       if (!$("agy-fast-snapshot")) {
         const saved = Number(LS(errorKey));
         if (Number.isSafeInteger(saved) && saved > 0 && saved <= Date.now()) errorView.through = saved;

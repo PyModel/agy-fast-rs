@@ -120,7 +120,7 @@ td.wrap{overflow-wrap:anywhere}
   .idlg{translate:0 .5rem}
   .idlg[open]{translate:0 0}
   @starting-style{.idlg[open]{translate:0 .5rem}}
-  .err-bug,#issue-close,#issue-copy,#issue-open,#issue-reset,#clear-errors,#report-errors{transition:transform 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out,background-color 140ms ease-out}
+  .err-bug,#issue-close,#issue-copy,#issue-open,#issue-reset,#clear-errors,#report-errors,#clear-close,#clear-cancel,#clear-confirm{transition:transform 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out,background-color 140ms ease-out,opacity 140ms ease-out}
   .error-line{transition:color 160ms var(--ease-out)}
   .error-line .el-flow{transition:opacity 160ms var(--ease-out)}
   .error-heading:has(#clear-errors:is(:hover,:focus-visible)) .error-line{color:color-mix(in oklch,var(--rd) 30%,var(--b))}
@@ -152,14 +152,18 @@ td.wrap{overflow-wrap:anywhere}
 .idlg-open{display:inline-flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;white-space:nowrap}
 .idlg-open svg{flex:none;inline-size:16px;block-size:16px}
 .idlg-over{color:var(--am);font-weight:600}
+.cdlg{inline-size:min(440px,calc(100vw - 24px))}
+.cdlg-ic{color:var(--rd)}
+.cdlg-p{font-size:.84rem;line-height:1.5;color:var(--x)}
+.bt-dng{background:var(--rd);color:var(--g);border:0}
 #issue-status{font-size:.75rem}
 @media (hover:hover) and (pointer:fine){
   .err-bug:hover:not(:disabled),#clear-errors:hover:not(:disabled){border-color:var(--rd);color:var(--rd);background:var(--rb)}
-  #issue-close:hover,#issue-copy:hover,#issue-reset:hover{border-color:var(--br);color:var(--br)}
+  #issue-close:hover,#issue-copy:hover,#issue-reset:hover,#clear-close:hover,#clear-cancel:hover{border-color:var(--br);color:var(--br)}
   .idlg-lk:hover{color:var(--br)}
-  .idlg-open:hover{opacity:.9}
+  .idlg-open:hover,.bt-dng:hover{opacity:.9}
 }
-.err-bug:active,#issue-close:active,#issue-copy:active,#issue-open:active,#issue-reset:active,#report-errors:active{transform:scale(.97)}
+.err-bug:active,#issue-close:active,#issue-copy:active,#issue-open:active,#issue-reset:active,#clear-errors:active,#report-errors:active,#clear-close:active,#clear-cancel:active,#clear-confirm:active{transform:scale(.97)}
 @media (pointer:coarse){
   .err-bug{inline-size:36px;block-size:36px}
 }
