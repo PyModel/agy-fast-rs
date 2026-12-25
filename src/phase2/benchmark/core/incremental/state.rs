@@ -95,7 +95,9 @@ impl IncrementalFileState {
     }
 
     pub(super) fn effective_estimated_bytes(&self) -> usize {
-        self.estimated_bytes
+        std::mem::size_of::<Self>()
+            .saturating_add(self.scan.estimated_bytes())
+            .saturating_add(self.estimated_bytes)
             .saturating_add(self.trailing.as_ref().map_or(0, |t| t.estimated_bytes))
     }
 
@@ -162,7 +164,7 @@ impl IncrementalFileState {
     fn push_committed_step(&mut self, step: TranscriptStep, window: TimeWindow) {
         let step_bytes = estimate_step_bytes(&step);
         self.estimated_bytes = self.estimated_bytes.saturating_add(step_bytes);
-        if !self.budget_exceeded && self.estimated_bytes > MAX_ENTRY_ESTIMATED_BYTES {
+        if !self.budget_exceeded && self.effective_estimated_bytes() > MAX_ENTRY_ESTIMATED_BYTES {
             self.budget_exceeded = true;
             if !window.is_unbounded() {
                 self.steps
@@ -259,7 +261,11 @@ impl IncrementalFileState {
     ) {
         let ts_ms = parse_time_ms(step.created_at.as_deref());
         let step_bytes = estimate_step_bytes(&step);
-        if self.estimated_bytes.saturating_add(step_bytes) > MAX_ENTRY_ESTIMATED_BYTES {
+        let projected_bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.scan.estimated_bytes())
+            .saturating_add(self.estimated_bytes)
+            .saturating_add(step_bytes);
+        if projected_bytes > MAX_ENTRY_ESTIMATED_BYTES {
             self.budget_exceeded = true;
         }
         let keep_step = !self.budget_exceeded || window.contains(step.created_at.as_deref());

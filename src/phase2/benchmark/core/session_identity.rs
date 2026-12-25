@@ -83,6 +83,10 @@ impl IdentityScan {
         }
     }
 
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.startup_model.as_ref().map_or(0, String::len)
+    }
+
     pub(super) fn finish(&self) -> SessionIdentity {
         let kind = if self.has_user_request {
             SessionKind::Main

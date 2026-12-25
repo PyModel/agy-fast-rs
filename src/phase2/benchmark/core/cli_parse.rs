@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::runtime::cli_runner::{HookArgMeta, hook_args_could_skip_execution};
+use crate::runtime::cli_runner::{HookArgMeta, HookCliCwdSource, hook_args_could_skip_execution};
 
 use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
@@ -23,7 +23,7 @@ pub(super) struct AgyFastCliInvocation {
     pub(super) invoked_as_pack: bool,
     pub(super) env_chdirs: Vec<String>,
     pub(super) env_home: EnvHomeOverride,
-    pub(super) cwd_arg: Option<String>,
+    pub(super) cwd_source: HookCliCwdSource,
 }
 
 /// Effective `HOME` / `USERPROFILE` state produced by leading `env` wrapper options and assignments.
@@ -81,7 +81,7 @@ pub(crate) struct GuaranteedCliInvocation {
     pub(crate) cd_dir: Option<String>,
     pub(crate) env_chdirs: Vec<String>,
     pub(crate) env_home: EnvHomeOverride,
-    pub(crate) cwd_arg: Option<String>,
+    pub(crate) cwd_source: HookCliCwdSource,
 }
 
 fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
@@ -436,7 +436,7 @@ fn parse_agy_fast_cli_tokens(
     let invoked_as_pack = crate::runtime::cli_runner::is_pack_alias(subcmd);
     let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
     let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
-    let mut cwd_arg = None;
+    let mut cwd_source = HookCliCwdSource::LaunchDir;
     if source == CliSource::Hook {
         if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
             prefix.iter().enumerate().any(|(pos, tok)| {
@@ -462,12 +462,13 @@ fn parse_agy_fast_cli_tokens(
         if hook_args_could_skip_execution(tool, &arg_meta) {
             return None;
         }
-        let crate::runtime::cli_runner::HookCliExecCheck::Runs { cwd_override } =
-            crate::runtime::cli_runner::check_guaranteed_cli_exec(tool, invoked_as_pack, &args)
+        let crate::runtime::cli_runner::HookCliExecCheck::Runs {
+            cwd_source: resolved_source,
+        } = crate::runtime::cli_runner::check_guaranteed_cli_exec(tool, invoked_as_pack, &args)
         else {
             return None;
         };
-        cwd_arg = cwd_override;
+        cwd_source = resolved_source;
     } else if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
         return None;
     }
@@ -477,7 +478,7 @@ fn parse_agy_fast_cli_tokens(
         invoked_as_pack,
         env_chdirs,
         env_home,
-        cwd_arg,
+        cwd_source,
     })
 }
 
@@ -520,7 +521,7 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
         cd_dir,
         env_chdirs: inv.env_chdirs,
         env_home: inv.env_home,
-        cwd_arg: inv.cwd_arg,
+        cwd_source: inv.cwd_source,
     })
 }
 

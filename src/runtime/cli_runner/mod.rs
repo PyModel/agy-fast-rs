@@ -224,11 +224,23 @@ pub(crate) fn hook_args_could_skip_execution(
     expecting_value || (has_ambiguous_split && has_any_help_token)
 }
 
+/// How a guaranteed `--cli` invocation determines its effective working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookCliCwdSource {
+    /// Uses the process launch directory (no `--cwd`, inline JSON `"cwd"`, or `--file`).
+    LaunchDir,
+    /// Uses an explicit `--cwd` flag or inline `--json`/`--json-b64` `"cwd"` string.
+    Explicit(String),
+    /// Uses `--file`/`--from-file` without `--cwd`: the external request file may override
+    /// `"cwd"` outside the `PostToolUse` payload.
+    InputFile,
+}
+
 /// Pre-execution result for guaranteed `routing-hook` `--cli` commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookCliExecCheck {
     Aborts,
-    Runs { cwd_override: Option<String> },
+    Runs { cwd_source: HookCliCwdSource },
 }
 
 pub(super) fn trimmed_non_empty(raw: Option<&str>) -> Option<&str> {
@@ -241,8 +253,9 @@ pub(super) fn extract_json_cwd(map: &serde_json::Map<String, Value>) -> Option<&
 
 /// Validates guaranteed-hook CLI arguments (returning [`HookCliExecCheck::Aborts`] if the real
 /// `--cli` front-door would exit with help or abort during pure in-memory pre-execution
-/// validation) and returns any explicit `cwd` override (`--cwd`, else inline `--json`/`--json-b64`
-/// `"cwd"`), matching `exec.rs`'s precedence.
+/// validation) and returns how the command resolves its working directory (`--cwd`, else
+/// `--file`/`--from-file` opaque input, else inline `--json`/`--json-b64` `"cwd"`, else launch
+/// directory), matching `exec.rs`'s precedence.
 pub(crate) fn check_guaranteed_cli_exec(
     tool: CliCanonicalTool,
     invoked_as_pack: bool,
@@ -263,9 +276,8 @@ pub(crate) fn check_guaranteed_cli_exec(
         .and_then(extract_json_cwd)
         .map(str::to_owned);
     if opts.input_file.is_some() {
-        return HookCliExecCheck::Runs {
-            cwd_override: cli_cwd,
-        };
+        let cwd_source = cli_cwd.map_or(HookCliCwdSource::InputFile, HookCliCwdSource::Explicit);
+        return HookCliExecCheck::Runs { cwd_source };
     }
     if opts.explicit_stdin {
         // Hook mode rejects pipes and input redirections, so `--stdin` cannot receive a payload.
@@ -274,9 +286,10 @@ pub(crate) fn check_guaranteed_cli_exec(
     if payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err() {
         return HookCliExecCheck::Aborts;
     }
-    HookCliExecCheck::Runs {
-        cwd_override: cli_cwd.or(json_cwd),
-    }
+    let cwd_source = cli_cwd
+        .or(json_cwd)
+        .map_or(HookCliCwdSource::LaunchDir, HookCliCwdSource::Explicit);
+    HookCliExecCheck::Runs { cwd_source }
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {

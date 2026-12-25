@@ -1,0 +1,283 @@
+//! End-to-end subprocess regression tests for `routing-hook` workspace-attribution boundaries:
+//! external `--file`/`--from-file` request files, shell `CDPATH`, missing local `cd` targets,
+//! symlink-valued `PWD` divergence, and explicit absolute/`~` re-anchoring.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use agy_fast::utils::telemetry::{HOOK_ATTRIBUTION_TOOL, TelemetryEvent, hash_workspace};
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
+
+fn post_hook_with_env(home: &Path, payload: &Value, extra_env: &[(&str, &str)]) -> TestResult {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PATH", if cfg!(windows) { "" } else { "/usr/bin:/bin" })
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_TELEMETRY", "1");
+    for key in [
+        "CDPATH",
+        "GEMINI_HOME",
+        "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_TELEMETRY_DIR",
+        "AGY_FAST_ROUTING_REMINDERS",
+        "AGY_FAST_INVOKED_AS",
+        "ANTIGRAVITY_LS_VERSION",
+    ] {
+        cmd.env_remove(key);
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .arg("routing-hook")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(payload.to_string().as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "routing-hook exited {:?}", out.status);
+    Ok(())
+}
+
+#[test]
+fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws_session = home.join("workspace_session");
+    let ws_target = ws_session.join("target_repo");
+    let ws_nested = ws_target.join("nested_pkg");
+    let ws_elsewhere = home.join("cdpath_root").join("target_repo");
+    fs::create_dir_all(&ws_nested)?;
+    fs::create_dir_all(&ws_elsewhere)?;
+
+    let req_file = ws_target.join("req.json");
+    fs::write(
+        &req_file,
+        json!({
+            "cwd": ws_session.to_string_lossy(),
+            "queries": [{ "type": "text", "pattern": "foo" }]
+        })
+        .to_string(),
+    )?;
+
+    let conv = "c0ffee00-0000-4000-8000-0000000000a4";
+    let base_payload = |id: &str, cmd: String| {
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "cwd": ws_session.to_string_lossy(),
+            "modelName": "gemini-4-neon-xhigh",
+            "toolCall": {
+                "id": id,
+                "name": "run_command",
+                "args": { "CommandLine": cmd }
+            }
+        })
+    };
+
+    let ws_nested_posix = ws_nested.to_string_lossy().replace('\\', "/");
+    let cdpath_root = home.join("cdpath_root").to_string_lossy().into_owned();
+
+    // 1. `--file` without `--cwd` after `cd`: file may override `cwd`, so stay on session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b1",
+            "cd target_repo && agy-fast-mcp --cli search --file req.json".to_owned(),
+        ),
+        &[],
+    )?;
+
+    // 2. `--file` WITH explicit `--cwd`: `--cwd` takes precedence over file `"cwd"` in `exec.rs`.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b2",
+            "cd target_repo && agy-fast-mcp --cli search --cwd nested_pkg --file req.json"
+                .to_owned(),
+        ),
+        &[],
+    )?;
+
+    // 3. Bare relative `cd` under non-empty `CDPATH` stays on session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b3",
+            "cd target_repo && agy-fast-mcp --cli search --text foo".to_owned(),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 4. Bare relative `cd` under `CDPATH` + relative `--cwd` stays on session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b4",
+            "cd target_repo && agy-fast-mcp --cli search --cwd nested_pkg --text foo".to_owned(),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 5. Bare relative `cd` under `CDPATH` + explicit absolute `--cwd` re-anchors cleanly.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b5",
+            format!(
+                "cd target_repo && agy-fast-mcp --cli search --cwd \"{ws_nested_posix}\" --text foo"
+            ),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 6. Dot-prefixed `cd ./target_repo` bypasses POSIX `CDPATH` and resolves cleanly.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b6",
+            "cd ./target_repo && agy-fast-mcp --cli search --text foo".to_owned(),
+        ),
+        &[("CDPATH", &cdpath_root)],
+    )?;
+
+    // 7. `cd` to a directory absent under `payload.cwd` (e.g. shell-startup `CDPATH` redirect)
+    // falls back to session workspace.
+    post_hook_with_env(
+        &home,
+        &base_payload(
+            "b7",
+            "cd only_in_shell_cdpath && agy-fast-mcp --cli search --text foo".to_owned(),
+        ),
+        &[],
+    )?;
+
+    let attr_file = home
+        .join(".gemini")
+        .join("cache")
+        .join("agy-fast")
+        .join("telemetry")
+        .join("hook-attributions.jsonl");
+    let raw = fs::read_to_string(&attr_file)?;
+    let events: Vec<TelemetryEvent> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 7, "expected 7 events: {raw}");
+
+    let ws_session_hash = hash_workspace(&ws_session);
+    let ws_target_hash = hash_workspace(&ws_target);
+    let ws_nested_hash = hash_workspace(&ws_nested);
+
+    let expected: [&str; 7] = [
+        &ws_session_hash,
+        &ws_nested_hash,
+        &ws_session_hash,
+        &ws_session_hash,
+        &ws_nested_hash,
+        &ws_target_hash,
+        &ws_session_hash,
+    ];
+    for (idx, (ev, exp_ws)) in events.iter().zip(expected).enumerate() {
+        assert_eq!(ev.tool, HOOK_ATTRIBUTION_TOOL, "event {idx}");
+        assert_eq!(ev.ws, exp_ws, "event {} hashed wrong workspace", idx + 1);
+    }
+
+    #[cfg(unix)]
+    {
+        // Symlink-valued `PWD` boundary: if `payload.cwd` is a symlink `/ws/holder/deep/to_target`
+        // pointing to `/ws/target_repo`, `cd ..` diverges between logical `PWD` (`holder/deep`)
+        // and physical `PWD` (`ws_session`), so attribution falls back safely to `ws_target`
+        // unless re-anchored by an absolute override; `cd nested_pkg` agrees on both and resolves.
+        let holder_deep = ws_session.join("holder").join("deep");
+        fs::create_dir_all(&holder_deep)?;
+        let link_path = holder_deep.join("to_target");
+        std::os::unix::fs::symlink(&ws_target, &link_path)?;
+        let symlink_payload = |id: &str, cmd: String| {
+            json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "cwd": link_path.to_string_lossy(),
+                "modelName": "gemini-4-neon-xhigh",
+                "toolCall": {
+                    "id": id,
+                    "name": "run_command",
+                    "args": { "CommandLine": cmd }
+                }
+            })
+        };
+
+        // 8. Ambiguous `cd ..` + relative `--cwd ../target_repo` falls back to physical base (`ws_target`).
+        post_hook_with_env(
+            &home,
+            &symlink_payload(
+                "b8",
+                "cd .. && agy-fast-mcp --cli search --cwd ../target_repo --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 9. Non-diverging `cd nested_pkg` from symlink base agrees under both logical and physical PWD.
+        post_hook_with_env(
+            &home,
+            &symlink_payload(
+                "b9",
+                "cd nested_pkg && agy-fast-mcp --cli search --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 10. Ambiguous `cd ..` re-anchored by explicit absolute `--cwd` resolves to `ws_nested`.
+        post_hook_with_env(
+            &home,
+            &symlink_payload(
+                "b10",
+                format!(
+                    "cd .. && agy-fast-mcp --cli search --cwd \"{ws_nested_posix}\" --text foo"
+                ),
+            ),
+            &[],
+        )?;
+
+        let updated = fs::read_to_string(&attr_file)?;
+        let all_events: Vec<TelemetryEvent> = updated
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(all_events.len(), 10, "expected 10 total events: {updated}");
+        let expected_unix: [&str; 3] = [&ws_target_hash, &ws_nested_hash, &ws_nested_hash];
+        for (offset, (ev, exp_ws)) in all_events.iter().skip(7).zip(expected_unix).enumerate() {
+            assert_eq!(
+                ev.ws,
+                exp_ws,
+                "symlink case {} hashed wrong workspace",
+                offset + 8
+            );
+        }
+    }
+
+    Ok(())
+}

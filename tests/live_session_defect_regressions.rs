@@ -37,6 +37,7 @@ fn agy_hook_cmd(home: &Path) -> Command {
         .env("AGY_FAST_AUTO_UPDATE", "off")
         .env("AGY_FAST_TELEMETRY", "1");
     for key in [
+        "CDPATH",
         "GEMINI_HOME",
         "AGY_FAST_CACHE_DIR",
         "AGY_FAST_TELEMETRY_DIR",

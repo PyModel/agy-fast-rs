@@ -265,6 +265,11 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
     let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
     assert!(hit_30d.is_some());
+    assert_eq!(
+        tick.by_file.get(&key).map(|e| e.by_window.len()),
+        Some(1),
+        "covers-all 30d lookup must reuse full_outcome without duplicating into by_window"
+    );
     if let Some(hit) = hit_30d {
         assert_eq!(hit.read_ns, 9_999);
         assert!(hit.settled);
@@ -293,6 +298,38 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     assert!(
         full_tick.lookup(&key, &file_str, None, None).is_none(),
         "over-budget tick insert must not retain an un-reusable outcome copy"
+    );
+
+    // Even zero-step / malformed-only states charge struct overhead so they cannot bypass
+    // MAX_TICK_STATE_BYTES when the cache is already at budget.
+    let empty_path = dir.path().join("empty.jsonl");
+    fs::write(&empty_path, "not-json\n")?;
+    let empty_str = empty_path.to_string_lossy().into_owned();
+    let empty_out = load_or_update_transcript_file(&empty_str, None, default_load_opts());
+    let empty_state = empty_out
+        .state
+        .ok_or("expected retained state for small malformed file")?;
+    assert!(empty_state.effective_estimated_bytes() >= std::mem::size_of::<IncrementalFileState>());
+    let empty_key = TickFileKey {
+        path: empty_path,
+        file_len: 9,
+        mtime_ns: 1_000,
+        file_id: (0, 0),
+    };
+    full_tick.insert(
+        empty_key.clone(),
+        9_999,
+        empty_out.settled,
+        None,
+        None,
+        empty_state,
+        &empty_out.outcome,
+    );
+    assert!(
+        full_tick
+            .lookup(&empty_key, &empty_str, None, None)
+            .is_none(),
+        "zero-step state must not bypass MAX_TICK_STATE_BYTES"
     );
     Ok(())
 }
