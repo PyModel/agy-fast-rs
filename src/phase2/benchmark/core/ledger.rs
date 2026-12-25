@@ -67,6 +67,14 @@ pub struct SubagentSpawnRecord {
     pub requested_model: Option<String>,
     pub parent_active_model: String,
     pub child_session_id: String,
+    /// `true` when the parent entered `parent_active_model` via a mid-turn Orchestrator handoff
+    /// away from its active baseline model and has not manually switched models since.
+    #[serde(default)]
+    pub from_mid_turn_handoff: bool,
+    /// Maximum parent reasoning-effort rank observed up to and including the spawn turn
+    /// within the current phase (strictly causal — excludes later turns in the session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_max_effort_rank_at_spawn: Option<u8>,
 }
 
 /// Directed model-to-model transition observed within a session.

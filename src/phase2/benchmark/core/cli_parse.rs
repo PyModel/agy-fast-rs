@@ -293,6 +293,156 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
     None
 }
 
+/// Extract an `agy-fast --cli` tool name ONLY when the command is a straight invocation or a
+/// flat `&&`-only chain with no branching, short-circuit `||`, `;`, pipes, subshells, comments
+/// before `&&`, early-terminating builtins (`exit`/`exec`/`return`), or shell control-flow
+/// keywords — guaranteeing that exit code 0 proves the CLI actually executed.
+pub(super) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+    const CONTROL_KEYWORDS: &[&str] = &[
+        "if", "then", "elif", "else", "fi", "case", "esac", "for", "while", "until", "do", "done",
+        "select", "function", "{", "}", "!", "exit", "return", "exec", "eval", "source", ".",
+        "rem", "goto", "call",
+    ];
+    let cmd = cmd.trim();
+    if cmd.is_empty() || !cmd.contains("--cli") {
+        return None;
+    }
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut end = chars.len();
+    while i < chars.len() {
+        let ch = chars.get(i).copied().unwrap_or('\0');
+        if quote == Some('\'') {
+            if ch == '\'' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if quote == Some('"') {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '`' || (ch == '$' && chars.get(i + 1).copied() == Some('(')) {
+                return None;
+            }
+            if ch == '"' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#'
+            && (i == start
+                || chars
+                    .get(i.saturating_sub(1))
+                    .copied()
+                    .is_some_and(|p| matches!(p, ' ' | '\t' | '\r' | '\n')))
+        {
+            // POSIX and PowerShell comment: ignore `#` through end of line so commented-out
+            // `&& agy-fast-mcp --cli ...` never registers as an executed segment.
+            end = i;
+            break;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if matches!(ch, ';' | '\n' | '\r' | '|' | '(' | ')' | '`') {
+            return None;
+        }
+        if ch == '&' {
+            let is_redirect = chars.get(i + 1).copied() == Some('>')
+                || (i > 0 && matches!(chars.get(i - 1).copied(), Some('>' | '<')));
+            if is_redirect {
+                i += 1;
+                continue;
+            }
+            if chars.get(i + 1).copied() == Some('&') {
+                let seg: String = chars.get(start..i).into_iter().flatten().collect();
+                segments.push(seg);
+                i += 2;
+                start = i;
+                continue;
+            }
+            // Standalone background `&` does not wait for CLI exit status.
+            return None;
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    let tail: String = chars.get(start..end).into_iter().flatten().collect();
+    segments.push(tail);
+
+    let mut matched: Option<&'static str> = None;
+    for seg in &segments {
+        let tokens = tokenize_cli_segment(seg);
+        let cmd_tok = first_command_token(&tokens)?;
+        if !cmd_tok.starts_quoted {
+            let lower = cmd_tok.value.to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches('@');
+            if CONTROL_KEYWORDS.contains(&trimmed) || trimmed.starts_with("::") {
+                return None;
+            }
+        }
+        if matched.is_none()
+            && let Some(inv) = parse_agy_fast_cli_segment(seg)
+        {
+            matched = Some(inv.tool);
+        }
+    }
+    matched
+}
+
+/// Resolve the first executable command token in a segment after stripping shell redirections,
+/// leading `VAR=val` assignments, and `builtin` / `command` wrapper prefixes.
+fn first_command_token(tokens: &[CliSegmentToken]) -> Option<&CliSegmentToken> {
+    let mut i = 0usize;
+    while let Some(tok) = tokens.get(i) {
+        if !tok.starts_quoted && re_is_match(&ANY_REDIRECT_TOKEN_RE, &tok.value) {
+            if re_is_match(&BARE_REDIRECT_OP_RE, &tok.value) {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if !tok.starts_quoted && re_is_match(&ENV_ASSIGN_TOKEN_RE, &tok.value) {
+            i += 1;
+            continue;
+        }
+        if !tok.starts_quoted
+            && (tok.value.eq_ignore_ascii_case("builtin")
+                || tok.value.eq_ignore_ascii_case("command"))
+        {
+            i += 1;
+            while let Some(arg) = tokens.get(i) {
+                if !arg.starts_quoted && arg.value.starts_with('-') {
+                    i += 1;
+                    if arg.value == "--" {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
 fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {
     let caps = AGY_FAST_TOOL_RE.as_ref()?.captures(name)?;
     match caps.get(1)?.as_str() {

@@ -319,10 +319,15 @@ pub(super) fn build_subagent_inheritance_summary(
     filtered_sessions: &[&AnalyzedSession],
     model_filter: Option<&str>,
 ) -> SubagentInheritanceSummary {
-    let mut child_by_id: HashMap<&str, &AnalyzedSession> =
+    // Reject ambiguous duplicate display IDs (`None`) instead of letting a later transcript
+    // silently overwrite an earlier one and alter reported lineage on refresh.
+    let mut child_by_id: HashMap<&str, Option<&AnalyzedSession>> =
         HashMap::with_capacity(all_sessions.len());
     for s in all_sessions {
-        child_by_id.insert(s.session_id.as_str(), s);
+        child_by_id
+            .entry(s.session_id.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(s));
     }
 
     let mut total_spawns = 0u64;
@@ -343,26 +348,20 @@ pub(super) fn build_subagent_inheritance_summary(
             continue;
         }
         let parent_is_orch = parent.bench.mid_turn_model_switches > 0;
-        let parent_first_model = parent
-            .turns
-            .iter()
-            .find(|t| t.model != "(unknown)")
-            .map(|t| t.model.as_str());
-        let parent_max_effort_rank = parent
-            .turns
-            .iter()
-            .filter_map(|t| parse_model_id(&t.model).effort.rank())
-            .max();
 
         for sp in &parent.spawns {
             if model_filter.is_some_and(|m| !sp.parent_active_model.eq_ignore_ascii_case(m)) {
                 continue;
             }
             total_spawns = total_spawns.saturating_add(1);
-            let Some(child) = child_by_id.get(sp.child_session_id.as_str()).copied() else {
+            let Some(Some(child)) = child_by_id.get(sp.child_session_id.as_str()).copied() else {
                 unlinked_spawns = unlinked_spawns.saturating_add(1);
                 continue;
             };
+            if child.session_id == parent.session_id {
+                unlinked_spawns = unlinked_spawns.saturating_add(1);
+                continue;
+            }
             linked_spawns = linked_spawns.saturating_add(1);
             let mode = classify_requested_mode(sp.requested_model.as_deref());
             match mode {
@@ -382,19 +381,17 @@ pub(super) fn build_subagent_inheritance_summary(
             let active_rank = parse_model_id(&sp.parent_active_model).effort.rank();
             let child_rank = parse_model_id(&child_primary).effort.rank();
 
-            if parent_is_orch
-                && mode == "inherit"
-                && parent_first_model
-                    .is_some_and(|first| !first.eq_ignore_ascii_case(&sp.parent_active_model))
-            {
+            if mode == "inherit" && sp.from_mid_turn_handoff {
                 executor_step_inherited_spawns = executor_step_inherited_spawns.saturating_add(1);
             }
 
             let effort_downgraded = mode == "inherit"
                 && child_rank.is_some_and(|child_r| {
                     active_rank.is_some_and(|act_r| child_r < act_r)
-                        || (parent_is_orch
-                            && parent_max_effort_rank.is_some_and(|max_r| child_r < max_r))
+                        || (sp.from_mid_turn_handoff
+                            && sp
+                                .parent_max_effort_rank_at_spawn
+                                .is_some_and(|max_r| child_r < max_r))
                 });
             if effort_downgraded {
                 effort_downgraded_spawns = effort_downgraded_spawns.saturating_add(1);

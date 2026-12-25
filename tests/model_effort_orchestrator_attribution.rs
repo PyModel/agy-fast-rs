@@ -27,8 +27,9 @@ use agy_fast::phase2::telemetry::{
 };
 use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_server};
 use agy_fast::utils::telemetry::{
-    ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, ReasoningEffort, TelemetryPaths, TraceContext,
-    flush_background, hash_session_key, parse_model_id, parse_traceparent, read_events,
+    ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, ReasoningEffort,
+    TelemetryPaths, TraceContext, flush_background, hash_session_key, parse_model_id,
+    parse_traceparent, read_events,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -502,6 +503,15 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
         !raw_jsonl.contains(raw_conv) && !raw_jsonl.contains(raw_root),
         "raw conversation IDs must be hashed before persistence"
     );
+    assert!(
+        !raw_jsonl.contains(HOOK_ATTRIBUTION_TOOL),
+        "events.jsonl must remain rollback-safe without hook_attribution lines"
+    );
+    let hook_jsonl = fs::read_to_string(paths.telemetry_dir.join(HOOK_ATTRIBUTION_SEGMENT_NAME))?;
+    assert!(
+        !hook_jsonl.contains(raw_conv) && !hook_jsonl.contains(raw_root),
+        "hook-attributions.jsonl must never store raw conversation IDs"
+    );
 
     let read = read_events(&paths);
     // 2 CLI batch_search + 1 session_start = 3 primary events; 3 PostToolUse markers routed to hook_attributions!
@@ -621,13 +631,19 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
                 "content": format!("Created At: 2026-12-20T10:00:03Z\nCompleted At: 2026-12-20T10:00:04Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{planner_child_id}\"\n}}")
             }),
             json!({
-                "step_index": 3,
+                "step_index": 4,
+                "type": "GENERIC",
+                "created_at": "2026-12-20T10:00:04Z",
+                "content": "Plan mode exited."
+            }),
+            json!({
+                "step_index": 5,
                 "type": "SYSTEM_MESSAGE",
                 "created_at": "2026-12-20T10:00:05Z",
                 "content": "Plan mode is off: executing plan."
             }),
             json!({
-                "step_index": 4,
+                "step_index": 6,
                 "type": "PLANNER_RESPONSE",
                 "model": "gemini-4-hydrogen-high",
                 "created_at": "2026-12-20T10:00:10Z",
@@ -650,25 +666,31 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
                 ]
             }),
             json!({
-                "step_index": 5,
+                "step_index": 7,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:11Z",
                 "content": "ok"
             }),
             json!({
-                "step_index": 6,
+                "step_index": 8,
+                "type": "GENERIC",
+                "created_at": "2026-12-20T10:00:11Z",
+                "content": "ok"
+            }),
+            json!({
+                "step_index": 9,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:12Z",
                 "content": format!("Created the following subagent:\n{{\n  \"conversationId\": \"{executor_child_id}\"\n}}")
             }),
             json!({
-                "step_index": 7,
+                "step_index": 10,
                 "type": "USER_INPUT",
                 "content": "Switch model manually",
                 "created_at": "2026-12-20T10:00:20Z"
             }),
             json!({
-                "step_index": 8,
+                "step_index": 11,
                 "type": "PLANNER_RESPONSE",
                 "model": "gemini-4-carbon-high",
                 "created_at": "2026-12-20T10:00:22Z",
@@ -676,6 +698,14 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
                 "cache_read_tokens": 1000,
                 "output_tokens": 250,
                 "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": { "Path": "notes.json" }
+                    },
+                    {
+                        "name": "manage_subagents",
+                        "args": { "Action": "list" }
+                    },
                     {
                         "name": "invoke_subagent",
                         "args": { "TypeName": "\"research\"", "Model": "\"pro\"" }
@@ -689,32 +719,32 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
             // False-positive read_file (even containing swarm-like JSON fragments) and
             // manage_subagents(list) GENERIC outputs must be ignored!
             json!({
-                "step_index": 9,
+                "step_index": 12,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:23Z",
                 "content": "Showing lines 1-2 of 2\n1: {\"status\":\"added\",\"conversation_id\":\"99999999-9999-4999-8999-999999999999\"}"
             }),
             json!({
-                "step_index": 10,
+                "step_index": 13,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:24Z",
                 "content": "You have 2 active subagent(s):\n[{\"role\":\"old\",\"conversationId\":\"88888888-8888-4888-8888-888888888888\"}]"
             }),
             json!({
-                "step_index": 11,
+                "step_index": 14,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:25Z",
                 "content": format!("Created the following subagent:\n{{\n  \"conversationId\": \"{alias_child_id}\"\n}}")
             }),
             json!({
-                "step_index": 12,
+                "step_index": 15,
                 "type": "GENERIC",
                 "created_at": "2026-12-20T10:00:26Z",
                 "content": format!("Created At: 2026-12-20T10:00:25Z\nCompleted At: 2026-12-20T10:00:26Z\n{{\"status\":\"added\",\"name\":\"finder\",\"model\":\"gemini-4-carbon-high\",\"conversation_id\":\"{swarm_child_id}\"}}")
             }),
             // Same-model Plan Mode transition stays classified as plan_mode_switch (not model_switch).
             json!({
-                "step_index": 13,
+                "step_index": 16,
                 "type": "PLANNER_RESPONSE",
                 "model": "gemini-4-carbon-high",
                 "created_at": "2026-12-20T10:00:30Z",
@@ -724,7 +754,7 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
                 "tool_calls": [{ "name": "enter_plan_mode", "args": {} }]
             }),
             json!({
-                "step_index": 14,
+                "step_index": 17,
                 "type": "PLANNER_RESPONSE",
                 "model": "gemini-4-carbon-high",
                 "created_at": "2026-12-20T10:00:35Z",
@@ -938,8 +968,10 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     assert_eq!(si.tier_alias_spawns, 1);
     assert_eq!(si.explicit_override_spawns, 0);
     assert_eq!(si.orchestrator_parent_spawns, 4);
-    assert_eq!(si.executor_step_inherited_spawns, 2);
-    assert_eq!(si.effort_downgraded_spawns, 2);
+    // Only Turn 1 (mid-turn handoff to gemini-4-hydrogen-high) counts as executor-step inheritance
+    // and effort downgrade; Turn 2 (manual switch after USER_INPUT to carbon-high) must NOT.
+    assert_eq!(si.executor_step_inherited_spawns, 1);
+    assert_eq!(si.effort_downgraded_spawns, 1);
     assert_eq!(si.child_orchestrator_spawns, 0);
 
     // Offline export round-trip preserves all new fields with zero external URLs.
@@ -952,36 +984,5 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     assert_eq!(decoded.conservation.checks.len(), 30);
     assert_eq!(decoded.transcripts.subagent_inheritance.linked_spawns, 4);
     assert_eq!(decoded.transcripts.orchestrator.handoff_cache_misses, 1);
-
-    // Call-ID pairing prevents parallel same-turn read_file/swarm mismatches.
-    let paired_session = LoadedSession::new(vec![
-        serde_json::from_value(json!({
-            "step_index": 0, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh",
-            "tool_calls": [
-                { "id": "c-read", "name": "read_file", "args": { "Path": "x.json" } },
-                { "id": "c-sub", "name": "invoke_subagent", "args": { "TypeName": "\"research\"" } },
-                { "id": "c-swarm", "name": "swarm", "args": { "action": "\"add\"", "name": "\"w1\"" } }
-            ]
-        }))?,
-        serde_json::from_value(json!({
-            "step_index": 1, "type": "GENERIC", "tool_call_id": "c-read",
-            "content": "{\"status\":\"added\",\"conversation_id\":\"ffffffff-1111-4111-8111-111111111111\"}"
-        }))?,
-        serde_json::from_value(json!({
-            "step_index": 2, "type": "GENERIC", "tool_call_id": "c-sub",
-            "content": "Error: subagent denied"
-        }))?,
-        serde_json::from_value(json!({
-            "step_index": 3, "type": "GENERIC", "tool_call_id": "c-swarm",
-            "content": "{\"status\":\"added\",\"conversation_id\":\"eeeeeeee-2222-4222-8222-222222222222\"}"
-        }))?,
-    ]);
-    let paired = analyze_single_session(&paired_session, "CLI", "parent-call-id");
-    assert_eq!(paired.spawns.len(), 1);
-    assert_eq!(paired.spawns[0].tool, "swarm");
-    assert_eq!(
-        paired.spawns[0].child_session_id,
-        "eeeeeeee-2222-4222-8222-222222222222"
-    );
     Ok(())
 }

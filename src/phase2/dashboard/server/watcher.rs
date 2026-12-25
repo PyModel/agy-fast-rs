@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::phase2::dashboard::corpus_cache::{CorpusDiscoveryCache, system_now_ns};
 use crate::phase2::telemetry::TelemetrySource;
+use crate::utils::telemetry::is_telemetry_segment_name;
 
 use super::{
     CachedWindowSnapshot, REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState,
@@ -33,12 +34,7 @@ pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Tele
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name == "events.jsonl"
-                || (name.starts_with("events.")
-                    && std::path::Path::new(&name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))))
-            {
+            if !is_telemetry_segment_name(&name) {
                 continue;
             }
             let Ok(meta) = fs::metadata(entry.path()) else {
@@ -174,5 +170,53 @@ pub(super) fn run_watcher_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::phase2::telemetry::TelemetrySource;
+    use crate::utils::telemetry::{HOOK_ATTRIBUTION_SEGMENT_NAME, TelemetryPaths};
+
+    use super::compute_telemetry_fingerprint;
+
+    #[test]
+    fn telemetry_fingerprint_tracks_hook_attribution_segments_and_ignores_locks() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let telem = dir.path().join("telemetry");
+        if fs::create_dir_all(&telem).is_err() {
+            return;
+        }
+        let sources = vec![TelemetrySource {
+            label: "test".to_owned(),
+            paths: TelemetryPaths {
+                cache_dir: dir.path().to_path_buf(),
+                strict_dirs: vec![dir.path().to_path_buf(), telem.clone()],
+                telemetry_dir: telem.clone(),
+            },
+        }];
+
+        let fp0 = compute_telemetry_fingerprint(&sources);
+        assert_eq!(fp0.file_count, 0);
+
+        let _ = fs::write(telem.join(".rotate-hook-attr.lock"), b"");
+        assert_eq!(compute_telemetry_fingerprint(&sources), fp0);
+
+        let _ = fs::write(telem.join(HOOK_ATTRIBUTION_SEGMENT_NAME), b"{}\n");
+        let fp1 = compute_telemetry_fingerprint(&sources);
+        assert_ne!(fp1, fp0);
+        assert_eq!(fp1.file_count, 1);
+
+        let _ = fs::write(
+            telem.join("hook-attributions.1700000000.abcdef.jsonl"),
+            b"{}\n",
+        );
+        let fp2 = compute_telemetry_fingerprint(&sources);
+        assert_ne!(fp2, fp1);
+        assert_eq!(fp2.file_count, 2);
     }
 }

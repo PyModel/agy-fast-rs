@@ -11,7 +11,8 @@ use crate::utils::fs_utils::create_strict_dir_0700;
 
 use super::TelemetryEvent;
 use super::storage::{
-    RotationPolicy, TelemetryPaths, append_line_strict, append_line_to_verified_dir,
+    RotationPolicy, TelemetryPaths, append_hook_attribution_strict,
+    append_hook_attribution_to_verified_dir, append_line_strict, append_line_to_verified_dir,
     serialize_event_bounded,
 };
 
@@ -54,12 +55,17 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
                         paths,
                         policy,
                     } => {
-                        let carried = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
-                        event.dropped = event.dropped.saturating_add(carried);
-                        if !record_event(&event, &paths, policy, &mut cached_dir) {
-                            DROPPED_EVENTS.fetch_add(carried.saturating_add(1), Ordering::Relaxed);
+                        if event.is_hook_attribution() {
+                            let _ = record_event(&event, &paths, policy, &mut cached_dir);
+                        } else {
+                            let carried = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
+                            event.dropped = event.dropped.saturating_add(carried);
+                            if !record_event(&event, &paths, policy, &mut cached_dir) {
+                                DROPPED_EVENTS
+                                    .fetch_add(carried.saturating_add(1), Ordering::Relaxed);
+                            }
+                            last_target = Some((paths, policy, event.ws));
                         }
-                        last_target = Some((paths, policy, event.ws));
                     }
                     WriterMsg::Flush(ack) => {
                         let _ = ack.try_send(());
@@ -102,7 +108,11 @@ fn record_event(
     let Some(real_dir) = verified else {
         return false;
     };
-    let written = append_line_to_verified_dir(&real_dir, &line, policy);
+    let written = if event.is_hook_attribution() {
+        append_hook_attribution_to_verified_dir(&real_dir, &line, policy)
+    } else {
+        append_line_to_verified_dir(&real_dir, &line, policy)
+    };
     if !written {
         // The directory may have been removed or replaced; verify it again next time.
         *cached_dir = None;
@@ -135,7 +145,11 @@ pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
 /// Direct single-syscall append for short-lived `--cli` and `session-start` invocations.
 pub fn write_oneshot_event(event: &TelemetryEvent, paths: &TelemetryPaths) {
     if let Some(line) = serialize_event_bounded(event) {
-        let _ = append_line_strict(paths, &line, active_policy());
+        if event.is_hook_attribution() {
+            let _ = append_hook_attribution_strict(paths, &line, active_policy());
+        } else {
+            let _ = append_line_strict(paths, &line, active_policy());
+        }
     }
 }
 

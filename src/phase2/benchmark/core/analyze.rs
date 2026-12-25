@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::utils::telemetry::parse_model_id;
 
 use super::analyze_helpers::{
-    PendingSpawn, evaluate_turn_results_and_timing, extract_pending_spawn,
-    extract_spawn_result_children, get_tool_call_id_from_step,
+    PendingSpawn, SpawnPairingContext, evaluate_turn_results_and_timing, extract_pending_spawn,
 };
 use super::cli_ops::{
     RunChecksFullModeKind, count_cli_logical_ops, count_mcp_logical_ops, get_canonical_tool_name,
@@ -130,8 +129,10 @@ fn analyze_session_inner(
     let mut prev_turn_had_user_input_between = false;
     let mut prev_turn_had_calls = false;
     let mut prev_turn_model: Option<String> = None;
+    let mut baseline_model: Option<String> = None;
+    let mut on_handoff_executor_step = false;
+    let mut phase_max_effort_rank: Option<u8> = None;
     let mut saw_user_since_model = false;
-    let mut pending_spawns: VecDeque<PendingSpawn> = VecDeque::new();
     let mut spawns: Vec<SubagentSpawnRecord> = Vec::new();
     let mut transition_counts: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
 
@@ -174,55 +175,6 @@ fn analyze_session_inner(
             prev_turn_had_calls = false;
             between_cache_user_input = true;
             saw_user_since_model = true;
-            pending_spawns.clear();
-            continue;
-        }
-        if st == "GENERIC" {
-            if model_filter.is_none() && !pending_spawns.is_empty() {
-                let step_call_id = get_tool_call_id_from_step(step);
-                let any_pending_has_id = pending_spawns.iter().any(|p| p.call_id.is_some());
-                if let Some(cid) = step_call_id.as_deref()
-                    && any_pending_has_id
-                {
-                    let Some(idx) = pending_spawns
-                        .iter()
-                        .position(|p| p.call_id.as_deref() == Some(cid))
-                    else {
-                        continue;
-                    };
-                    if let Some(pending) = pending_spawns.remove(idx)
-                        && let Some((_, child_ids)) = extract_spawn_result_children(
-                            step.content.as_ref(),
-                            session_id,
-                            Some(pending.tool),
-                        )
-                    {
-                        for child_session_id in child_ids {
-                            spawns.push(SubagentSpawnRecord {
-                                tool: pending.tool.to_owned(),
-                                target: pending.target.clone(),
-                                requested_model: pending.requested_model.clone(),
-                                parent_active_model: pending.parent_active_model.clone(),
-                                child_session_id,
-                            });
-                        }
-                    }
-                } else if let Some((preferred_tool, child_ids)) =
-                    extract_spawn_result_children(step.content.as_ref(), session_id, None)
-                    && let Some(idx) = pending_spawns.iter().position(|p| p.tool == preferred_tool)
-                    && let Some(pending) = pending_spawns.remove(idx)
-                {
-                    for child_session_id in child_ids {
-                        spawns.push(SubagentSpawnRecord {
-                            tool: pending.tool.to_owned(),
-                            target: pending.target.clone(),
-                            requested_model: pending.requested_model.clone(),
-                            parent_active_model: pending.parent_active_model.clone(),
-                            child_session_id,
-                        });
-                    }
-                }
-            }
             continue;
         }
         if st == "SYSTEM_MESSAGE" {
@@ -260,7 +212,11 @@ fn analyze_session_inner(
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("unknown")
+                    && !s.eq_ignore_ascii_case("(unknown)")
+            })
             .map(str::to_string);
         let calls: &[TranscriptToolCall] = step.tool_calls.as_deref().unwrap_or(&[]);
         let has_blocking_tool = calls.iter().any(|c| {
@@ -281,7 +237,7 @@ fn analyze_session_inner(
             turn_cross_family_switch,
             prev_model_for_transition,
         ) = if let (Some(pm), Some(cm)) = (&prev_turn_model, &cur_model)
-            && pm != cm
+            && !pm.eq_ignore_ascii_case(cm)
         {
             let mid_turn = !saw_user_since_model;
             let cross_family = parse_model_id(pm).family != parse_model_id(cm).family;
@@ -290,11 +246,30 @@ fn analyze_session_inner(
             (false, false, false, None)
         };
         if let Some(cm) = &cur_model {
+            let cur_effort_rank = parse_model_id(cm).effort.rank();
+            if baseline_model.is_none() {
+                baseline_model = Some(cm.clone());
+            }
+            if turn_model_switched {
+                if turn_mid_turn_switch {
+                    on_handoff_executor_step = baseline_model
+                        .as_deref()
+                        .is_some_and(|base| !base.eq_ignore_ascii_case(cm));
+                    if let Some(r) = cur_effort_rank {
+                        phase_max_effort_rank =
+                            Some(phase_max_effort_rank.map_or(r, |cur| cur.max(r)));
+                    }
+                } else {
+                    // A manual model switch across USER_INPUT starts a new user-chosen baseline.
+                    on_handoff_executor_step = false;
+                    baseline_model = Some(cm.clone());
+                    phase_max_effort_rank = cur_effort_rank;
+                }
+            } else if let Some(r) = cur_effort_rank {
+                phase_max_effort_rank = Some(phase_max_effort_rank.map_or(r, |cur| cur.max(r)));
+            }
             prev_turn_model = Some(cm.clone());
             saw_user_since_model = false;
-        }
-        if model_filter.is_none() {
-            pending_spawns.clear();
         }
         if model_filter.is_some_and(|want| !cur_model_label.eq_ignore_ascii_case(want)) {
             prev_turn_had_user_input_between = false;
@@ -488,7 +463,7 @@ fn analyze_session_inner(
                         // attributed to `model_switch` (and `orchestrator_handoff` when mid-turn)
                         // while same-model plan transitions remain `plan_mode_switch`.
                         if let (Some(pm), Some(cm)) = (&prev_cache_model, &cur_model)
-                            && pm != cm
+                            && !pm.eq_ignore_ascii_case(cm)
                         {
                             acc.cache_miss.model_switch += 1;
                             if between_cache_user_input {
@@ -563,6 +538,7 @@ fn analyze_session_inner(
         }
 
         let mut agy_calls_this_turn: Vec<(usize, &TranscriptToolCall, &'static str)> = Vec::new();
+        let mut spawn_calls_this_turn: Vec<(usize, &TranscriptToolCall, PendingSpawn)> = Vec::new();
         let mut turn_corrupted_agy_calls = 0u64;
         let mut turn_fast_calls = 0u64;
         let mut turn_tool_calls = [0u32; 5];
@@ -600,10 +576,15 @@ fn analyze_session_inner(
                 let name = call.name.as_deref().unwrap_or("");
                 let call_args = get_call_args(call);
                 if model_filter.is_none()
-                    && let Some(pending) =
-                        extract_pending_spawn(call, call_args.as_ref(), cur_model_label)
+                    && let Some(pending) = extract_pending_spawn(
+                        call,
+                        call_args.as_ref(),
+                        cur_model_label,
+                        cur_model.is_some() && on_handoff_executor_step,
+                        cur_model.as_ref().and(phase_max_effort_rank),
+                    )
                 {
-                    pending_spawns.push_back(pending);
+                    spawn_calls_this_turn.push((call_idx, call, pending));
                 }
                 if name == "edit_file" {
                     acc.edit_file_calls += 1;
@@ -724,14 +705,22 @@ fn analyze_session_inner(
         acc.total_logical_ops = acc.total_logical_ops.saturating_add(turn_total_ops);
         prev_turn_had_calls = !calls.is_empty();
 
+        let spawn_ctx = (model_filter.is_none() && !spawn_calls_this_turn.is_empty()).then_some(
+            SpawnPairingContext {
+                calls: spawn_calls_this_turn.as_slice(),
+                session_id,
+            },
+        );
         let turn_deltas = evaluate_turn_results_and_timing(
             step,
             steps.get(i + 1..).unwrap_or(&[]),
             calls,
             &agy_calls_this_turn,
+            spawn_ctx,
             t_planner,
             has_blocking_tool,
         );
+        spawns.extend(turn_deltas.spawns);
         acc.agy_unpaired_result_calls += turn_deltas.agy_unpaired_result_calls;
         acc.mcp_spill_calls += turn_deltas.mcp_spill_calls;
         acc.agy_spill_calls += turn_deltas.agy_spill_calls;

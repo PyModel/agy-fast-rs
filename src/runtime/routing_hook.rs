@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::phase2::benchmark::core::{
-    count_readonly_searches, extract_agy_fast_cli_tool, is_agy_fast_cli_command,
+    count_readonly_searches, extract_guaranteed_agy_fast_cli_tool, is_agy_fast_cli_command,
 };
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
@@ -106,6 +106,10 @@ fn is_error_status(val: &Value) -> bool {
             .get("status")
             .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("denied"))
+        || ["exitCode", "exit_code"]
+            .into_iter()
+            .filter_map(|k| val.get(k).and_then(Value::as_i64))
+            .any(|code| code != 0)
 }
 
 fn post_tool_failed(payload: &Value) -> bool {
@@ -333,7 +337,7 @@ fn observed_agy_fast_tool(tool_call: &Value) -> Option<&'static str> {
             let cmd = args
                 .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
                 .and_then(Value::as_str)?;
-            extract_agy_fast_cli_tool(cmd)
+            extract_guaranteed_agy_fast_cli_tool(cmd)
         }
         Some("mcp_tool" | "call_mcp_tool") => {
             let obj = args.and_then(Value::as_object)?;

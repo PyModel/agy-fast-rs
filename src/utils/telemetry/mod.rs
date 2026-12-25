@@ -32,8 +32,9 @@ pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
 pub(crate) use redact::{key_follows, scrub_command_output, scrub_secrets};
 pub use storage::{
     ACTIVE_SEGMENT_NAME, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS,
-    MAX_EVENT_LINE_BYTES, PruneReport, ReadEventsResult, RotationPolicy, TelemetryPaths,
-    append_line_strict, prune_telemetry, read_events, resolve_telemetry_paths,
+    HOOK_ATTRIBUTION_SEGMENT_NAME, MAX_EVENT_LINE_BYTES, PruneReport, ReadEventsResult,
+    RotationPolicy, TelemetryPaths, append_hook_attribution_strict, append_line_strict,
+    is_telemetry_segment_name, prune_telemetry, read_events, resolve_telemetry_paths,
     serialize_event_bounded,
 };
 pub use writer::{

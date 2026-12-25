@@ -37,8 +37,8 @@ pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
 }
 
 #[must_use]
-pub(crate) fn extract_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
-    cli_parse::extract_agy_fast_cli_invocation(cmd).map(|inv| inv.tool)
+pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+    cli_parse::extract_guaranteed_agy_fast_cli_tool(cmd)
 }
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,

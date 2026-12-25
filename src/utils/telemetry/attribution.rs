@@ -19,6 +19,7 @@ const MAX_MODEL_CHARS: usize = 128;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_BAGGAGE_BYTES: usize = 8 * 1024;
 const MAX_BAGGAGE_MEMBERS: usize = 64;
+const MAX_TRACEPARENT_BYTES: usize = 512;
 const SESSION_HASH_DOMAIN: &[u8] = b"agy-fast:session:v1:";
 
 /// Canonical reasoning/thinking effort tier parsed from a model identifier.
@@ -249,17 +250,23 @@ fn is_valid_hex_nonzero(s: &str, expected_len: usize) -> bool {
 
 /// Strict W3C Trace Context `traceparent` parser (`version-trace_id-parent_id-flags`).
 ///
-/// Returns `(trace_id, parent_span_id)` normalized to lowercase hex, or `None` when malformed
-/// or all-zero per W3C Trace Context §3.2.2.
+/// Returns `(trace_id, parent_span_id)` normalized to lowercase hex, or `None` when malformed,
+/// oversized, or all-zero per W3C Trace Context §3.2.2. Parses with zero heap allocations for
+/// invalid headers so adversarial metadata cannot amplify memory usage on the MCP dispatcher.
 #[must_use]
 pub fn parse_traceparent(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
-    let parts: Vec<&str> = trimmed.split('-').collect();
-    let (&version, &trace_id, &parent_id, &flags) = match parts.as_slice() {
-        [v, t, p, f] => (v, t, p, f),
-        [v, t, p, f, ..] if !v.eq_ignore_ascii_case("00") => (v, t, p, f),
-        _ => return None,
-    };
+    if trimmed.is_empty() || trimmed.len() > MAX_TRACEPARENT_BYTES {
+        return None;
+    }
+    let mut parts = trimmed.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if version.eq_ignore_ascii_case("00") && parts.next().is_some() {
+        return None;
+    }
     if version.len() != 2
         || !version.bytes().all(|b| b.is_ascii_hexdigit())
         || version.eq_ignore_ascii_case("ff")
@@ -597,6 +604,21 @@ mod tests {
             parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
             None
         );
+        // Version 00 forbids extra fields; future versions allow trailing fields.
+        assert_eq!(
+            parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"),
+            None
+        );
+        assert_eq!(
+            parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"),
+            Some((
+                "4bf92f3577b34da6a3ce929d0e0e4736".to_owned(),
+                "00f067aa0ba902b7".to_owned()
+            ))
+        );
+        // Adversarial oversized dash-filled traceparent must be rejected without allocating.
+        let dashes = "-".repeat(1024 * 1024);
+        assert_eq!(parse_traceparent(&dashes), None);
         assert_eq!(parse_traceparent("not-a-traceparent"), None);
     }
 

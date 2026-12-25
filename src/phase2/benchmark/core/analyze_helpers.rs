@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value};
 
+use super::ledger::SubagentSpawnRecord;
 use super::types::{
     AGY_BUDGET_TRUNCATED_RE, AGY_ERROR_HEAD_RE, AGY_MAX_RESULTS_CAPPED_RE, AGY_SPILL_FOOTER_RE,
     AGY_VERIFY_FAILED_RE, BenchmarkDiagnostic, BenchmarkMetrics, CLI_CHECKS_SUMMARY_RE,
@@ -39,7 +40,7 @@ fn get_tool_call_id_from_call(call: &TranscriptToolCall) -> Option<String> {
     None
 }
 
-pub(super) fn get_tool_call_id_from_step(step: &TranscriptStep) -> Option<String> {
+fn get_tool_call_id_from_step(step: &TranscriptStep) -> Option<String> {
     for val in [&step.tool_call_id, &step.call_id, &step.id] {
         if let Some(s) = value_as_non_empty_str(val.as_ref()) {
             return Some(s.to_string());
@@ -143,6 +144,12 @@ pub(super) struct TurnResultDeltas {
     pub(super) active_time_sec: f64,
     pub(super) turn_active_sec: f64,
     pub(super) turn_timed: bool,
+    pub(super) spawns: Vec<SubagentSpawnRecord>,
+}
+
+pub(super) struct SpawnPairingContext<'a> {
+    pub(super) calls: &'a [(usize, &'a TranscriptToolCall, PendingSpawn)],
+    pub(super) session_id: &'a str,
 }
 
 pub(super) fn evaluate_turn_results_and_timing(
@@ -150,6 +157,7 @@ pub(super) fn evaluate_turn_results_and_timing(
     following_steps: &[TranscriptStep],
     calls: &[TranscriptToolCall],
     agy_calls_this_turn: &[(usize, &TranscriptToolCall, &'static str)],
+    spawn_ctx: Option<SpawnPairingContext<'_>>,
     t_planner: Option<i64>,
     has_blocking_tool: bool,
 ) -> TurnResultDeltas {
@@ -169,6 +177,7 @@ pub(super) fn evaluate_turn_results_and_timing(
         active_time_sec: 0.0,
         turn_active_sec: 0.0,
         turn_timed: false,
+        spawns: Vec::new(),
     };
 
     let mut generic_times: Vec<i64> = Vec::new();
@@ -204,7 +213,11 @@ pub(super) fn evaluate_turn_results_and_timing(
     });
     let mut ui_progress_generic_indices: BTreeSet<usize> = BTreeSet::new();
 
-    if !agy_calls_this_turn.is_empty() || (has_ui_progress_call && !generic_steps.is_empty()) {
+    let has_spawn_calls = spawn_ctx.as_ref().is_some_and(|ctx| !ctx.calls.is_empty());
+    if !agy_calls_this_turn.is_empty()
+        || has_spawn_calls
+        || (has_ui_progress_call && !generic_steps.is_empty())
+    {
         let mut call_ids: BTreeSet<String> = BTreeSet::new();
         for c in calls {
             if let Some(cid) = get_tool_call_id_from_call(c) {
@@ -253,6 +266,44 @@ pub(super) fn evaluate_turn_results_and_timing(
                     any_generic_has_id,
                 ) {
                     ui_progress_generic_indices.insert(g_idx);
+                }
+            }
+        }
+
+        if let Some(ctx) = spawn_ctx {
+            for (call_idx, call, pending) in ctx.calls {
+                let Some(g_idx) = pair_tool_call_result_idx(
+                    step,
+                    call,
+                    *call_idx,
+                    calls.len(),
+                    generic_steps.len(),
+                    &generic_by_id,
+                    &generic_by_index,
+                    any_generic_has_id,
+                ) else {
+                    continue;
+                };
+                let Some(&res_step) = generic_steps.get(g_idx) else {
+                    continue;
+                };
+                if let Some((_, child_ids)) = extract_spawn_result_children(
+                    res_step.content.as_ref(),
+                    ctx.session_id,
+                    Some(pending.tool),
+                ) {
+                    for child_session_id in child_ids {
+                        deltas.spawns.push(SubagentSpawnRecord {
+                            tool: pending.tool.to_owned(),
+                            target: pending.target.clone(),
+                            requested_model: pending.requested_model.clone(),
+                            parent_active_model: pending.parent_active_model.clone(),
+                            child_session_id,
+                            from_mid_turn_handoff: pending.from_mid_turn_handoff,
+                            parent_max_effort_rank_at_spawn: pending
+                                .parent_max_effort_rank_at_spawn,
+                        });
+                    }
                 }
             }
         }
@@ -527,11 +578,12 @@ pub fn format_diagnostics_markdown(diagnostics: &[BenchmarkDiagnostic]) -> Strin
 }
 
 pub(super) struct PendingSpawn {
-    pub call_id: Option<String>,
     pub tool: &'static str,
     pub target: String,
     pub requested_model: Option<String>,
     pub parent_active_model: String,
+    pub from_mid_turn_handoff: bool,
+    pub parent_max_effort_rank_at_spawn: Option<u8>,
 }
 
 static SUBAGENT_CONVERSATION_ID_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -563,6 +615,8 @@ pub(super) fn extract_pending_spawn(
     call: &TranscriptToolCall,
     call_args: Option<&Map<String, Value>>,
     active_model: &str,
+    from_mid_turn_handoff: bool,
+    parent_max_effort_rank_at_spawn: Option<u8>,
 ) -> Option<PendingSpawn> {
     match call.name.as_deref()? {
         "invoke_subagent" => {
@@ -575,11 +629,12 @@ pub(super) fn extract_pending_spawn(
             let requested_model = call_args
                 .and_then(|o| unwrap_transcript_arg_str(obj_get_either(o, "Model", "model")));
             Some(PendingSpawn {
-                call_id: get_tool_call_id_from_call(call),
                 tool: "invoke_subagent",
                 target,
                 requested_model,
                 parent_active_model: active_model.to_owned(),
+                from_mid_turn_handoff,
+                parent_max_effort_rank_at_spawn,
             })
         }
         "swarm" => {
@@ -592,11 +647,12 @@ pub(super) fn extract_pending_spawn(
                 .unwrap_or_else(|| "worker".to_owned());
             let requested_model = unwrap_transcript_arg_str(obj_get_either(obj, "model", "Model"));
             Some(PendingSpawn {
-                call_id: get_tool_call_id_from_call(call),
                 tool: "swarm",
                 target,
                 requested_model,
                 parent_active_model: active_model.to_owned(),
+                from_mid_turn_handoff,
+                parent_max_effort_rank_at_spawn,
             })
         }
         _ => None,
@@ -632,7 +688,7 @@ fn collect_conversation_ids_from_json(
     }
 }
 
-pub(super) fn extract_spawn_result_children(
+fn extract_spawn_result_children(
     content: Option<&Value>,
     parent_session_id: &str,
     expected_tool: Option<&'static str>,
