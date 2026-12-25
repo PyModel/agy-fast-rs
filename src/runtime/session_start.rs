@@ -166,31 +166,14 @@ async fn read_stdin_payload_from<R: AsyncRead + Unpin>(
         };
     }
 
-    let Ok(raw_full) = std::str::from_utf8(&collected) else {
-        return StdinPayloadRead::InvalidJson {
-            bytes: collected.len(),
-        };
-    };
-    let raw = js_trim(raw_full);
-    if raw.is_empty() {
-        return if timed_out {
-            StdinPayloadRead::TimedOut {
-                bytes: collected.len(),
-            }
-        } else {
-            StdinPayloadRead::Empty {
-                bytes: collected.len(),
-            }
-        };
-    }
-    match serde_json::from_str::<Value>(raw) {
-        Ok(val) => StdinPayloadRead::Ok(val),
-        Err(_) if timed_out => StdinPayloadRead::TimedOut {
-            bytes: collected.len(),
-        },
-        Err(_) => StdinPayloadRead::InvalidJson {
-            bytes: collected.len(),
-        },
+    let bytes = collected.len();
+    let raw = std::str::from_utf8(&collected).ok().map(js_trim);
+    // A deadline can split a UTF-8 code point as well as a JSON token.
+    match raw.and_then(|text| serde_json::from_str::<Value>(text).ok()) {
+        Some(val) => StdinPayloadRead::Ok(val),
+        None if timed_out => StdinPayloadRead::TimedOut { bytes },
+        None if raw == Some("") => StdinPayloadRead::Empty { bytes },
+        None => StdinPayloadRead::InvalidJson { bytes },
     }
 }
 
@@ -473,6 +456,19 @@ async fn run_session_start_with_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incomplete_utf8_distinguishes_timeout_from_eof() {
+        let partial = b"{\"x\":\"\xc3";
+        let bytes = partial.len();
+        let (_writer, reader) = tokio::io::duplex(64);
+        let pending = tokio::io::AsyncReadExt::chain(&partial[..], reader);
+        let timed = read_stdin_payload_from(pending, 25, MAX_STDIN_BYTES).await;
+        assert_eq!(timed, StdinPayloadRead::TimedOut { bytes });
+        assert_eq!(timed.payload().err().map(|f| f.code), Some("stdin_timeout"));
+        let eof = read_stdin_payload_from(&partial[..], 100, MAX_STDIN_BYTES).await;
+        assert_eq!(eof, StdinPayloadRead::InvalidJson { bytes });
+    }
 
     #[tokio::test]
     async fn s4_read_stdin_payload_handles_large_payloads_and_typed_errors() {
