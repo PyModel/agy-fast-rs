@@ -94,27 +94,27 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.11.0-1-g9c425d4"
+      "version": "0.11.0-5-geff923c"
     },
-    "binaryBytes": 10615808,
-    "binaryMb": 10.12,
+    "binaryBytes": 10632624,
+    "binaryMb": 10.14,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,
-        "rawBytes": 145118,
-        "rawEstTokens": 36280,
+        "rawBytes": 145207,
+        "rawEstTokens": 36302,
         "batchedBytes": 9558,
         "batchedEstTokens": 2390,
-        "reductionRatio": 15.18,
+        "reductionRatio": 15.19,
         "tokensSavedPct": 93.4
       },
       "readSlices2Symbols": {
         "fileCount": 2,
-        "rawBytes": 46319,
-        "rawEstTokens": 11580,
+        "rawBytes": 46408,
+        "rawEstTokens": 11602,
         "batchedBytes": 6039,
         "batchedEstTokens": 1510,
-        "reductionRatio": 7.67,
+        "reductionRatio": 7.68,
         "tokensSavedPct": 87.0
       },
       "batchSearchRoundTrips": {
