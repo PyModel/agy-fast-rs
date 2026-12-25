@@ -141,9 +141,12 @@ fn is_hook_inline_value_flag(tool: CliCanonicalTool, flag: &str) -> bool {
 }
 
 /// Conservative Hook-mode check on already-literalized CLI arguments: returns `true` if `args`
-/// requests help (`-h`/`--help`), contains an unknown, invalid-bool-inline, or dangling flag,
-/// contains a cross-shell `,`/`=` split that produces a `-*` piece outside a flag-position
-/// single-`=` inline `Value` flag, or mixes any cross-shell arg splitter with `-h`/`--help`.
+/// requests help (`-h`/`--help`), contains an unknown, empty-inline (`--flag=`), invalid-bool
+/// inline, or dangling flag, contains a tracked `,`/`=` split (unquoted, single-quoted, or
+/// space-free double-quoted) producing a `-*` piece outside an unshifted flag-position non-empty
+/// single-`=` inline `Value` flag, or mixes any tracked cross-shell arg splitter (unquoted glob,
+/// tracked `,`, or tracked `=` outside an unshifted flag-position non-empty single-`=` inline
+/// `Value` flag) with `-h`/`--help`.
 pub(crate) fn hook_args_could_skip_execution(
     tool: CliCanonicalTool,
     args: &[HookArgMeta<'_>],
@@ -155,18 +158,19 @@ pub(crate) fn hook_args_could_skip_execution(
 
     for tok in args {
         let arg = tok.value;
-        if tok.has_unquoted_glob || tok.has_outside_dquote_comma {
-            has_ambiguous_split = true;
-        }
-        let in_flag_position = !after_double_dash && !expecting_value;
+        let in_flag_position = !after_double_dash && !expecting_value && !has_ambiguous_split;
         let is_single_inline_value_flag = in_flag_position
             && !tok.starts_quoted
+            && !tok.has_unquoted_glob
             && !tok.has_outside_dquote_comma
             && tok.outside_dquote_eq_count == 1
-            && arg
-                .split_once('=')
-                .is_some_and(|(flag, _)| is_hook_inline_value_flag(tool, flag));
-        if tok.outside_dquote_eq_count > 0 && !is_single_inline_value_flag {
+            && arg.split_once('=').is_some_and(|(flag, val)| {
+                !val.is_empty() && is_hook_inline_value_flag(tool, flag)
+            });
+        if tok.has_unquoted_glob
+            || tok.has_outside_dquote_comma
+            || (tok.outside_dquote_eq_count > 0 && !is_single_inline_value_flag)
+        {
             has_ambiguous_split = true;
         }
         if tok.split_piece_starts_with_dash && !is_single_inline_value_flag {
@@ -189,8 +193,9 @@ pub(crate) fn hook_args_could_skip_execution(
         if let Some((flag, val)) = arg.split_once('=')
             && flags::is_tool_inline_long_flag(tool, flag)
         {
-            if flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Bool)
-                && !matches!(val, "true" | "false")
+            if val.is_empty()
+                || (flags::tool_flag_arity(tool, flag) == Some(flags::ToolFlagArity::Bool)
+                    && !matches!(val, "true" | "false"))
             {
                 return true;
             }

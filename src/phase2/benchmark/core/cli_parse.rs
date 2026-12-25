@@ -402,13 +402,32 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
     None
 }
 
+fn hook_quote_starts_cleanly(prefix: &str) -> bool {
+    prefix.is_empty()
+        || prefix.strip_suffix('=').is_some_and(|key| {
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
 fn hook_quote_ends_cleanly(chars: &[char], idx: usize) -> bool {
     idx >= chars.len() || matches!(chars.get(idx).copied(), Some(' ' | '\t' | '&'))
 }
 
-fn scan_hook_double_quoted(chars: &[char], i: &mut usize, value: &mut String) -> Option<()> {
+fn scan_hook_double_quoted(
+    chars: &[char],
+    i: &mut usize,
+    value: &mut String,
+    has_comma: &mut bool,
+    eq_count: &mut usize,
+    after_delim: &mut bool,
+    split_dash: &mut bool,
+) -> Option<()> {
     let len = chars.len();
     *i += 1;
+    let start_len = value.len();
     let mut closed = false;
     while *i < len {
         let ch = chars.get(*i).copied().unwrap_or('\0');
@@ -417,7 +436,18 @@ fn scan_hook_double_quoted(chars: &[char], i: &mut usize, value: &mut String) ->
             *i += 1;
             break;
         }
-        if ch == '\\' {
+        // PowerShell Legacy and Windows-default `.cmd` passing strips `"` from space-free args
+        // (`NeedQuotes` only re-quotes whitespace), so forbid `cmd.exe` operators/grouping inside
+        // `"..."` and allow `^` only immediately before `[A-Za-z0-9_]`.
+        if matches!(ch, '&' | '|' | ';' | '<' | '>' | '(' | ')') {
+            return None;
+        }
+        if ch == '^' {
+            let nxt = chars.get(*i + 1).copied()?;
+            if !nxt.is_ascii_alphanumeric() && nxt != '_' {
+                return None;
+            }
+        } else if ch == '\\' {
             // Only literal path backslashes before safe chars agree across POSIX, PowerShell,
             // and cmd.exe inside `"..."`; reject `\"`, `\\`, `\$`, etc.
             let nxt = chars.get(*i + 1).copied()?;
@@ -432,10 +462,36 @@ fn scan_hook_double_quoted(chars: &[char], i: &mut usize, value: &mut String) ->
         value.push(ch);
         *i += 1;
     }
-    // Reject unclosed quotes and any trailing text attached to the closing `"` (PowerShell splits
-    // `"foo"--help` into two arguments and treats `""` as an escaped quote).
-    if !closed || !hook_quote_ends_cleanly(chars, *i) {
+    // Reject unclosed quotes, empty `""` (dropped under PowerShell Legacy / `.cmd` unquoting),
+    // and any trailing text attached to the closing `"` (PowerShell splits `"foo"--help` into two
+    // arguments and treats `""` as an escaped quote).
+    if !closed || value.len() == start_len || !hook_quote_ends_cleanly(chars, *i) {
         return None;
+    }
+    let added = value.get(start_len..).unwrap_or("");
+    if *after_delim && added.starts_with('-') {
+        *split_dash = true;
+    }
+    *after_delim = false;
+    // Space-free `"..."` tokens lose their outer `"` in PowerShell `Legacy`/`Windows` -> `.cmd`
+    // dispatch, so any `,` or `=` inside them can split arguments in a `.cmd` shim just like
+    // unquoted delimiters.
+    if !added.bytes().any(|b| matches!(b, b' ' | b'\t')) {
+        let mut inner_after_delim = false;
+        for ch in added.chars() {
+            if ch == ',' {
+                *has_comma = true;
+                inner_after_delim = true;
+            } else if ch == '=' {
+                *eq_count += 1;
+                inner_after_delim = true;
+            } else {
+                if inner_after_delim && ch == '-' {
+                    *split_dash = true;
+                }
+                inner_after_delim = false;
+            }
+        }
     }
     Some(())
 }
@@ -451,8 +507,16 @@ fn scan_hook_single_quoted(
 ) -> Option<()> {
     let len = chars.len();
     *i += 1;
+    let start_len = value.len();
+    // Reject single-quoted strings starting with `"` (e.g. `'"--help"'`, `'""--help'`, `'"--text"'`):
+    // PowerShell Legacy argument passing strips outer `'...'` and passes inner `"` to Windows
+    // CommandLineToArgvW, which strips `"` and exposes `--help` / `--text` as a flag.
+    if chars.get(*i).copied() == Some('"') {
+        return None;
+    }
     let mut closed = false;
     let mut dquote_count = 0usize;
+    let mut prev_was_dquote = false;
     let mut piece_start_seen_non_quote = !*after_delim;
     while *i < len {
         let ch = chars.get(*i).copied().unwrap_or('\0');
@@ -470,44 +534,57 @@ fn scan_hook_single_quoted(
             return None;
         }
         if ch == '"' {
-            // Leave `piece_start_seen_non_quote` unchanged: Windows CommandLineToArgvW strips
-            // `"` (including empty `""` pairs) before argv reaches the process, so `""--help`
-            // still starts with `-` after `,` or `=` splitting in a `.cmd` shim.
+            // Reject empty `""` pairs inside `'...'` and leave `piece_start_seen_non_quote`
+            // unchanged because CommandLineToArgvW strips `"` before argv reaches the process.
+            if prev_was_dquote {
+                return None;
+            }
+            prev_was_dquote = true;
             dquote_count += 1;
-        } else if dquote_count.is_multiple_of(2) && matches!(ch, ',' | '=') {
-            if ch == ',' {
-                *has_comma = true;
-            } else {
-                *eq_count += 1;
+        } else {
+            prev_was_dquote = false;
+            if dquote_count.is_multiple_of(2) && matches!(ch, ',' | '=') {
+                if ch == ',' {
+                    *has_comma = true;
+                } else {
+                    *eq_count += 1;
+                }
+                *after_delim = true;
+                piece_start_seen_non_quote = false;
+            } else if !piece_start_seen_non_quote {
+                if ch == '-' {
+                    *split_dash = true;
+                }
+                piece_start_seen_non_quote = true;
+                *after_delim = false;
             }
-            *after_delim = true;
-            piece_start_seen_non_quote = false;
-        } else if !piece_start_seen_non_quote {
-            if ch == '-' {
-                *split_dash = true;
-            }
-            piece_start_seen_non_quote = true;
-            *after_delim = false;
         }
         value.push(ch);
         *i += 1;
     }
-    // Reject unclosed quotes, unbalanced `"` (which would stay open across `&&` in cmd.exe),
-    // and any trailing text attached to the closing `'` (PowerShell splits `'foo'--help` and
-    // treats `''` as an escaped quote).
-    if !closed || !dquote_count.is_multiple_of(2) || !hook_quote_ends_cleanly(chars, *i) {
+    // Reject unclosed quotes, empty `''` (dropped under PowerShell Legacy), unbalanced `"` (which
+    // would stay open across `&&` in cmd.exe), and any trailing text attached to the closing `'`
+    // (PowerShell splits `'foo'--help` and treats `''` as an escaped quote).
+    if !closed
+        || value.len() == start_len
+        || !dquote_count.is_multiple_of(2)
+        || !hook_quote_ends_cleanly(chars, *i)
+    {
         return None;
     }
     Some(())
 }
 
 /// Strictly tokenize a printable-ASCII command line into `&&`-separated literal segments whose
-/// word, quote, and operator boundaries agree across POSIX `sh`, `bash`, `zsh`, PowerShell, and
-/// `cmd.exe`. Returns `None` on non-ASCII characters (including PowerShell Unicode quotes and
-/// separators), control characters, backticks, `!`, two-or-more `%`, expansions, redirections,
-/// or ambiguous cross-shell syntax so Hook attribution fails closed.
+/// word, quote, and operator boundaries cannot bypass execution across POSIX `sh`, `bash`, `zsh`,
+/// PowerShell (`Standard`/`Windows`/`Legacy`), and Windows `cmd.exe`/`.cmd` shims. Returns `None`
+/// on non-ASCII characters, control characters (except `\t`), backticks, `!`, two-or-more `%`,
+/// expansions, redirections, `cmd.exe` operators inside quotes, empty quotes, mid-word quotes
+/// (except `[A-Za-z0-9_-]+="val"`/`'val'`), or ambiguous cross-shell syntax, and tracks `,`/`=`
+/// splits in unquoted, single-quoted, and space-free double-quoted tokens so Hook attribution
+/// fails closed.
 fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToken>>> {
-    let cmd = cmd.trim();
+    let cmd = cmd.trim_matches([' ', '\t']);
     if cmd.is_empty() || !cmd.contains("--cli") {
         return None;
     }
@@ -584,13 +661,23 @@ fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToke
                 break;
             }
             if ch == '"' {
-                let before_len = value.len();
-                scan_hook_double_quoted(&chars, &mut i, &mut value)?;
-                let added = value.get(before_len..).unwrap_or("");
-                if after_delim && added.starts_with('-') {
-                    split_piece_starts_with_dash = true;
+                // Allow quotes only at token start (`"val"`) or immediately after `[A-Za-z0-9_-]+=`
+                // (`--flag="val"`); mid-word quotes such as `."--help"` split into two tokens in
+                // PowerShell (`[".", "--help"]`).
+                if !hook_quote_starts_cleanly(&value) {
+                    return None;
                 }
-                after_delim = false;
+                let before_len = value.len();
+                scan_hook_double_quoted(
+                    &chars,
+                    &mut i,
+                    &mut value,
+                    &mut has_outside_dquote_comma,
+                    &mut outside_dquote_eq_count,
+                    &mut after_delim,
+                    &mut split_piece_starts_with_dash,
+                )?;
+                let added = value.get(before_len..).unwrap_or("");
                 if before_len == 0
                     && !has_unquoted_glob
                     && added
@@ -606,6 +693,9 @@ fn tokenize_guaranteed_hook_segments(cmd: &str) -> Option<Vec<Vec<CliSegmentToke
                 continue;
             }
             if ch == '\'' {
+                if !hook_quote_starts_cleanly(&value) {
+                    return None;
+                }
                 let before_len = value.len();
                 scan_hook_single_quoted(
                     &chars,
