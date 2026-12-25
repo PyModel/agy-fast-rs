@@ -106,17 +106,38 @@ fn is_error_status(val: &Value) -> bool {
             .get("status")
             .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("denied"))
-        || ["exitCode", "exit_code"]
-            .into_iter()
-            .filter_map(|k| val.get(k).and_then(Value::as_i64))
-            .any(|code| code != 0)
 }
 
-fn post_tool_failed(payload: &Value) -> bool {
-    is_error_status(payload)
-        || payload.get("toolCall").is_some_and(is_error_status)
-        || payload.get("toolResponse").is_some_and(is_error_status)
-        || payload.get("toolResult").is_some_and(is_error_status)
+fn post_tool_outcomes(payload: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(payload).chain(
+        ["toolCall", "toolResponse", "toolResult"]
+            .into_iter()
+            .filter_map(|key| payload.get(key)),
+    )
+}
+
+// Attribution claims success. Routing only tracks usage, including searches with no matches
+// (rg and grep exit 1). Inspect the host's outcome wrappers, never the tool arguments.
+fn attribution_failed(payload: &Value) -> bool {
+    post_tool_outcomes(payload)
+        .flat_map(|outer| std::iter::once(outer).chain(outer.get("result")))
+        .any(|outcome| {
+            is_error_status(outcome)
+                || outcome
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("failed"))
+                || ["success", "ok"]
+                    .into_iter()
+                    .any(|key| outcome.get(key).and_then(Value::as_bool) == Some(false))
+                || ["exitCode", "exit_code"]
+                    .into_iter()
+                    .filter_map(|key| outcome.get(key))
+                    .any(|code| match code {
+                        Value::String(s) => s.trim().parse::<i64>() != Ok(0),
+                        _ => code.as_i64() != Some(0),
+                    })
+        })
 }
 
 fn is_agy_fast_mcp_call_args(args: &serde_json::Map<String, Value>) -> bool {
@@ -518,10 +539,13 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
     };
     match payload.get("hookEventName").and_then(Value::as_str) {
         Some("PostToolUse") => {
-            if post_tool_failed(payload) {
+            if post_tool_outcomes(payload).any(is_error_status) {
                 return EMPTY.into();
             }
-            if let Some(observed_tool) = payload.get("toolCall").and_then(observed_agy_fast_tool) {
+            if !attribution_failed(payload)
+                && let Some(observed_tool) =
+                    payload.get("toolCall").and_then(observed_agy_fast_tool)
+            {
                 emit_hook_tool_attribution(payload, observed_tool);
             }
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {

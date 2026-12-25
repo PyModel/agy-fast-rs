@@ -217,7 +217,7 @@ fn analyze_session_inner(
                     && !s.eq_ignore_ascii_case("unknown")
                     && !s.eq_ignore_ascii_case("(unknown)")
             })
-            .map(str::to_string);
+            .map(str::to_ascii_lowercase);
         let calls: &[TranscriptToolCall] = step.tool_calls.as_deref().unwrap_or(&[]);
         let has_blocking_tool = calls.iter().any(|c| {
             c.name
@@ -538,7 +538,7 @@ fn analyze_session_inner(
         }
 
         let mut agy_calls_this_turn: Vec<(usize, &TranscriptToolCall, &'static str)> = Vec::new();
-        let mut spawn_calls_this_turn: Vec<(usize, &TranscriptToolCall, PendingSpawn)> = Vec::new();
+        let mut spawn_calls_this_turn: Vec<(usize, PendingSpawn)> = Vec::new();
         let mut turn_corrupted_agy_calls = 0u64;
         let mut turn_fast_calls = 0u64;
         let mut turn_tool_calls = [0u32; 5];
@@ -580,11 +580,12 @@ fn analyze_session_inner(
                         call,
                         call_args.as_ref(),
                         cur_model_label,
+                        acc.mid_turn_model_switches > 0,
                         cur_model.is_some() && on_handoff_executor_step,
                         cur_model.as_ref().and(phase_max_effort_rank),
                     )
                 {
-                    spawn_calls_this_turn.push((call_idx, call, pending));
+                    spawn_calls_this_turn.push((call_idx, pending));
                 }
                 if name == "edit_file" {
                     acc.edit_file_calls += 1;

@@ -305,6 +305,30 @@ fn reminds_after_three_searches_then_doubles_the_threshold() -> TestResult {
 }
 
 #[test]
+fn searches_without_matches_still_count_toward_a_reminder() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let post_search = |outcome: Value| {
+        let payload = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": CONV,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rg missing src"}},
+            "toolResponse": outcome,
+        });
+        hook_with(agy(&home), payload.to_string().as_bytes())
+    };
+    post_search(json!({"status": "denied"}))?;
+    post_search(json!({"isError": true}))?;
+    post_search(json!({"exitCode": 1}))?;
+    post_search(json!({"exit_code": 1}))?;
+    assert_eq!(reminder(&pre(&home, CONV)?)?, None);
+    post_search(json!({"exitCode": 1}))?;
+    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after three no-match searches")?;
+    assert!(text.contains("3 shell searches"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn other_commands_do_not_count_and_agy_fast_use_resets_the_count() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;

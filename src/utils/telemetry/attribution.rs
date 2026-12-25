@@ -255,11 +255,10 @@ fn is_valid_hex_nonzero(s: &str, expected_len: usize) -> bool {
 /// invalid headers so adversarial metadata cannot amplify memory usage on the MCP dispatcher.
 #[must_use]
 pub fn parse_traceparent(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TRACEPARENT_BYTES {
+    if raw.len() > MAX_TRACEPARENT_BYTES {
         return None;
     }
-    let mut parts = trimmed.split('-');
+    let mut parts = raw.trim().split('-');
     let version = parts.next()?;
     let trace_id = parts.next()?;
     let parent_id = parts.next()?;
@@ -319,18 +318,18 @@ fn parse_baggage_fields(raw: &str) -> (Option<String>, Option<String>, Option<St
             continue;
         };
         let key = k.trim();
-        let val = percent_decode_bounded(v.trim(), MAX_SESSION_ID_BYTES + 1);
+        let decode = || percent_decode_bounded(v.trim(), MAX_SESSION_ID_BYTES + 1);
         match key {
             "gen_ai.request.model" | "agy.model" if model.is_none() => {
-                model = sanitize_model_name(&val);
+                model = sanitize_model_name(&decode());
             }
             "gen_ai.conversation.id" | "agy.conversation_id" if session_key.is_none() => {
-                session_key = hash_session_key(&val);
+                session_key = hash_session_key(&decode());
             }
             "gen_ai.root_conversation.id" | "agy.root_conversation_id"
                 if root_session_key.is_none() =>
             {
-                root_session_key = hash_session_key(&val);
+                root_session_key = hash_session_key(&decode());
             }
             _ => {}
         }
@@ -617,6 +616,11 @@ mod tests {
             ))
         );
         // Adversarial oversized dash-filled traceparent must be rejected without allocating.
+        let padded = format!(
+            "{}00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            " ".repeat(1024 * 1024)
+        );
+        assert_eq!(parse_traceparent(&padded), None);
         let dashes = "-".repeat(1024 * 1024);
         assert_eq!(parse_traceparent(&dashes), None);
         assert_eq!(parse_traceparent("not-a-traceparent"), None);

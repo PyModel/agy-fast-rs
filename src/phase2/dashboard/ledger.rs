@@ -126,7 +126,7 @@ fn format_utc_bucket(floored_ms: i64, hourly: bool) -> String {
     )
 }
 
-fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
+pub(super) fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
     match list.binary_search(&val) {
         Ok(_) => false,
         Err(pos) => {
@@ -200,19 +200,19 @@ fn upsert_bucket<'a>(
 }
 
 #[derive(Default)]
-struct TokenAccum {
-    sessions: u64,
-    llm_turns: u64,
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    output_tokens: u64,
-    estimated_thinking_tokens: u64,
-    agy_fast_calls: u64,
+pub(super) struct TokenAccum {
+    pub(super) sessions: u64,
+    pub(super) llm_turns: u64,
+    pub(super) input_tokens: u64,
+    pub(super) cache_read_tokens: u64,
+    pub(super) output_tokens: u64,
+    pub(super) estimated_thinking_tokens: u64,
+    pub(super) agy_fast_calls: u64,
     agy_fast_logical_ops: u64,
 }
 
 impl TokenAccum {
-    fn add_turn(&mut self, t: &TurnTokenRecord) {
+    pub(super) fn add_turn(&mut self, t: &TurnTokenRecord) {
         self.llm_turns = self.llm_turns.saturating_add(1);
         self.input_tokens = self.input_tokens.saturating_add(t.input_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(t.cache_read_tokens);
@@ -228,13 +228,13 @@ impl TokenAccum {
             .saturating_add(u64::from(t.agy_fast_logical_ops));
     }
 
-    fn total_tokens(&self) -> u64 {
+    pub(super) fn total_tokens(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.output_tokens)
     }
 
-    fn cache_hit_rate(&self) -> f64 {
+    pub(super) fn cache_hit_rate(&self) -> f64 {
         let ctx = self.input_tokens.saturating_add(self.cache_read_tokens);
         ratio_u64(self.cache_read_tokens, ctx)
     }
@@ -407,7 +407,13 @@ struct ConservationInputs<'a> {
 }
 
 #[inline(never)]
-fn push_check(checks: &mut Vec<String>, drift_count: &mut usize, name: &str, lhs: u64, rhs: u64) {
+pub(super) fn push_check(
+    checks: &mut Vec<String>,
+    drift_count: &mut usize,
+    name: &str,
+    lhs: u64,
+    rhs: u64,
+) {
     if lhs == rhs {
         checks.push(format!("ok:{name}"));
     } else {

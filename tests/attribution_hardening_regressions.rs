@@ -75,6 +75,54 @@ fn idless_multi_spawn_failure_does_not_misattribute_second_child() -> TestResult
 }
 
 #[test]
+fn explicit_results_are_reserved_and_ambiguous_ids_stay_unlinked() -> TestResult {
+    let call = json!({"name": "invoke_subagent", "args": {"TypeName": "first"}});
+    let named = json!({"name": "invoke_subagent", "id": "c2", "args": {"TypeName": "second"}});
+    let result = json!({
+        "step_index": 1, "type": "GENERIC", "tool_call_id": "c2",
+        "content": "Created the following subagent:\n{\"conversationId\":\"child-1234\"}"
+    });
+    let failure = json!({"step_index": 2, "type": "GENERIC", "content": "Error: denied"});
+    for (first, second_result, expected) in [
+        (&call, &failure, 1),
+        (&named, &failure, 0),
+        (&call, &result, 0),
+    ] {
+        let session = LoadedSession::new(vec![
+            serde_json::from_value(json!({
+                "step_index": 0, "type": "PLANNER_RESPONSE", "model": "z-high",
+                "tool_calls": [first, named]
+            }))?,
+            serde_json::from_value(result.clone())?,
+            serde_json::from_value(second_result.clone())?,
+        ]);
+        let analyzed = analyze_single_session(&session, "CLI", "parent");
+        assert_eq!(analyzed.spawns.len(), expected);
+        if let Some(spawn) = analyzed.spawns.first() {
+            assert_eq!(spawn.target, "second");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_planner_indices_cannot_wrap_to_a_result() -> TestResult {
+    let session = LoadedSession::new(vec![
+        serde_json::from_value(json!({
+            "step_index": i64::MAX, "type": "PLANNER_RESPONSE", "model": "z-high",
+            "tool_calls": [{"name":"invoke_subagent"}]
+        }))?,
+        serde_json::from_value(json!({
+            "step_index": i64::MIN, "type": "GENERIC",
+            "content": "Created the following subagent:\n{\"conversationId\":\"child-1234\"}"
+        }))?,
+    ]);
+    let analyzed = analyze_single_session(&session, "CLI", "parent");
+    assert_eq!(analyzed.spawns.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn call_id_pairing_prevents_parallel_same_turn_read_file_and_swarm_mismatches() -> TestResult {
     let paired_session = LoadedSession::new(vec![
         serde_json::from_value(json!({
@@ -218,6 +266,10 @@ fn later_parent_upgrade_never_retroactively_downgrades_earlier_spawn_and_duplica
     );
     assert_eq!(si.unlinked_spawns, 1);
     assert_eq!(
+        si.orchestrator_parent_spawns, 0,
+        "a later handoff cannot change the only linked spawn"
+    );
+    assert_eq!(
         si.effort_downgraded_spawns, 0,
         "later xhigh turn must not retroactively mark an earlier high->high spawn downgraded"
     );
@@ -232,24 +284,26 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     let paths = make_paths(dir.path());
     let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
 
-    let run_hook_with_exit = |cmd: &str, exit_code: Option<i64>| -> TestResult {
-        let mut payload = json!({
-            "hookEventName": "PostToolUse",
-            "toolCall": {
-                "name": "run_command",
-                "args": { "CommandLine": cmd }
-            },
-            "modelName": "gemini-4-neon-xhigh",
-            "conversationId": "conv-shell-branch-test",
-            "cwd": ws.path().to_string_lossy()
-        });
-        if let Some(code) = exit_code {
-            payload["toolResponse"] = json!({ "exitCode": code });
-        }
+    let run_hook_with_outcome = |cmd: &str, mut payload: serde_json::Value| -> TestResult {
+        payload["hookEventName"] = json!("PostToolUse");
+        payload["toolCall"]["name"] = json!("run_command");
+        payload["toolCall"]["args"] = json!({"CommandLine": cmd});
+        payload["modelName"] = json!("gemini-4-neon-xhigh");
+        payload["conversationId"] = json!("conv-shell-branch-test");
+        payload["cwd"] = json!(ws.path());
         let mut child = Command::new(bin)
             .arg("routing-hook")
+            .current_dir(ws.path())
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env("GEMINI_HOME", home.path().join(".gemini"))
+            .env("AGY_FAST_CACHE_DIR", &paths.cache_dir)
+            .env("AGY_FAST_AUTO_UPDATE", "off")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("TRACEPARENT")
+            .env_remove("traceparent")
+            .env_remove("BAGGAGE")
+            .env_remove("baggage")
             .env("AGY_FAST_TELEMETRY", "1")
             .env("AGY_FAST_TELEMETRY_DIR", &paths.telemetry_dir)
             .env("AGY_FAST_TEST_MODE", "0")
@@ -262,12 +316,19 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         }
         let out = child.wait_with_output()?;
         assert!(out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)?,
+            json!({})
+        );
         Ok(())
     };
-    let run_hook = |cmd: &str| -> TestResult { run_hook_with_exit(cmd, None) };
+    let run_hook = |cmd: &str| run_hook_with_outcome(cmd, json!({}));
 
     // Unexecuted / masked / commented / early-exit branches must NOT emit hook_attribution markers:
     for blocked_cmd in [
+        "agy-fast-mcp --cli search --help",
+        "agy-fast-mcp --cli search --help>usage.txt",
+        "agy-fast-mcp --cli pack -h",
         "true || agy-fast-mcp --cli search --text x",
         "agy-fast-mcp --cli search --text x || true",
         "if false; then agy-fast-mcp --cli search --text x; fi",
@@ -275,6 +336,16 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "# && agy-fast-mcp --cli search --text x",
         "echo ok # && agy-fast-mcp --cli search --text x",
         "exit 0 && agy-fast-mcp --cli search --text x",
+        "'exit' 0 && agy-fast-mcp --cli search --text x",
+        r#""exec" true && agy-fast-mcp --cli search --text x"#,
+        r#""command" "--" exit 0 && agy-fast-mcp --cli search --text x"#,
+        "FOO=1 'builtin' 'exit' 0 && agy-fast-mcp --cli search --text x",
+        r"e\xit 0 && agy-fast-mcp --cli search --text x",
+        "exit>out 0 && agy-fast-mcp --cli search --text x",
+        "time exit 0 && agy-fast-mcp --cli search --text x",
+        "env --help agy-fast-mcp --cli search --text x",
+        "npx --version agy-fast-mcp --cli search --text x",
+        "node --version mcp-server.mjs --cli search --text x",
         "exec true && agy-fast-mcp --cli search --text x",
         ">out exit 0 && agy-fast-mcp --cli search --text x",
         "FOO=1 builtin exit 0 && agy-fast-mcp --cli search --text x",
@@ -286,10 +357,33 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "@IF 1==2 echo a && agy-fast-mcp --cli search --text x",
         "@exit 0 && agy-fast-mcp --cli search --text x",
     ] {
-        run_hook(blocked_cmd)?;
+        run_hook_with_outcome(blocked_cmd, json!({"toolResponse":{"exitCode":0}}))?;
+        assert!(
+            read_events(&paths).hook_attributions.is_empty(),
+            "{blocked_cmd}"
+        );
     }
-    // Non-zero exitCode on toolResponse must also suppress hook_attribution even on `&&` chains:
-    run_hook_with_exit("false && agy-fast-mcp --cli search --text x", Some(1))?;
+    run_hook_with_outcome(
+        "false && agy-fast-mcp --cli search --text x",
+        json!({"toolResponse": {"exitCode": 1}}),
+    )?;
+    for outcome in [
+        json!({"status": "denied"}),
+        json!({"toolCall": {"status": "FAILED"}}),
+        json!({"toolResponse": {"status": "failed"}}),
+        json!({"toolResult": {"isError": true}}),
+        json!({"toolResponse": {"success": false}}),
+        json!({"toolResponse": {"result": {"ok": false}}}),
+        json!({"toolResponse": {"exitCode": 1}}),
+        json!({"toolResult": {"exit_code": "1"}}),
+        json!({"toolResponse": {"result": {"exitCode": 1}}}),
+    ] {
+        run_hook_with_outcome("agy-fast-mcp --cli search --text x", outcome.clone())?;
+        assert!(
+            read_events(&paths).hook_attributions.is_empty(),
+            "{outcome}"
+        );
+    }
 
     let read_before = read_events(&paths);
     assert_eq!(read_before.hook_attributions.len(), 0);
@@ -297,10 +391,28 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
 
     // Direct successful && chain and trailing comment MUST emit into hook-attributions.jsonl:
     run_hook("cd sub && agy-fast-mcp --cli search --text x")?;
+    run_hook("env -i FOO=1 agy-fast-mcp --cli search --text x")?;
+    run_hook("npx -y agy-fast-mcp --cli search --text x")?;
+    run_hook("node -- mcp-server.mjs --cli search --text x")?;
+    run_hook_with_outcome(
+        r#""agy-fast-mcp" --cli search --text exit"#,
+        json!({"toolResponse": {"exitCode": 0}}),
+    )?;
     run_hook("agy-fast-mcp --cli search --text \"#foo\" # trailing comment")?;
+    run_hook("agy-fast-mcp --cli search -- --help")?;
+    run_hook("agy-fast-mcp --cli search --text=--help")?;
+    run_hook("agy-fast-mcp --cli pack needle")?;
     let read_after = read_events(&paths);
     assert_eq!(read_after.events.len(), 0);
-    assert_eq!(read_after.hook_attributions.len(), 2);
+    assert_eq!(read_after.hook_attributions.len(), 9);
+    assert_eq!(
+        read_after
+            .hook_attributions
+            .iter()
+            .filter(|ev| ev.observed_tool.as_deref() == Some("read_slices"))
+            .count(),
+        1
+    );
     assert!(!paths.telemetry_dir.join(ACTIVE_SEGMENT_NAME).exists());
     assert!(
         paths

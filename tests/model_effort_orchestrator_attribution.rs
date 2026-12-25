@@ -46,22 +46,25 @@ fn make_paths(dir: &Path) -> TelemetryPaths {
 fn run_bin_with_stdin(
     args: &[&str],
     home: &Path,
-    telem_dir: &Path,
+    paths: &TelemetryPaths,
     extra_env: &[(&str, &str)],
     stdin_payload: Option<&str>,
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
     let bin = env!("CARGO_BIN_EXE_agy-fast-mcp");
     let mut cmd = Command::new(bin);
     cmd.args(args)
+        .current_dir(home)
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env("AGY_FAST_TELEMETRY_DIR", telem_dir)
+        .env("GEMINI_HOME", home.join(".gemini"))
+        .env("AGY_FAST_CACHE_DIR", &paths.cache_dir)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_TELEMETRY_DIR", &paths.telemetry_dir)
         .env("AGY_FAST_TELEMETRY", "1")
         .env_remove("TRACEPARENT")
         .env_remove("traceparent")
         .env_remove("BAGGAGE")
         .env_remove("baggage")
-        .env_remove("GEMINI_HOME")
         .env_remove("ANTIGRAVITY_APP_DATA_DIR")
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
@@ -361,17 +364,19 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
     let trace_cli = "33333333333333333333333333333333";
 
     // 1) --cli with TRACEPARENT + BAGGAGE -> attributed.
+    let workspace = ws.path().to_string_lossy();
+    let search = [
+        "--cli",
+        "search",
+        "--path",
+        &workspace,
+        "--text",
+        "needle_cli",
+    ];
     let out_traced = run_bin_with_stdin(
-        &[
-            "--cli",
-            "search",
-            "--path",
-            &ws.path().to_string_lossy(),
-            "--text",
-            "needle_cli",
-        ],
+        &search,
         home.path(),
-        &paths.telemetry_dir,
+        &paths,
         &[
             (
                 "TRACEPARENT",
@@ -387,20 +392,7 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
     assert!(out_traced.status.success());
 
     // 2) --cli without TRACEPARENT / BAGGAGE -> strictly unattributed.
-    let out_plain = run_bin_with_stdin(
-        &[
-            "--cli",
-            "search",
-            "--path",
-            &ws.path().to_string_lossy(),
-            "--text",
-            "needle_cli",
-        ],
-        home.path(),
-        &paths.telemetry_dir,
-        &[],
-        None,
-    )?;
+    let out_plain = run_bin_with_stdin(&search, home.path(), &paths, &[], None)?;
     assert!(out_plain.status.success());
 
     // 3) session-start hook with modelName + conversationId + rootConversationId -> attributed.
@@ -408,13 +400,13 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
         "modelName": "gemini-4-neon-xhigh",
         "conversationId": raw_conv,
         "rootConversationId": raw_root,
-        "workspacePath": ws.path().to_string_lossy()
+        "workspacePaths": [workspace]
     })
     .to_string();
     let out_ss = run_bin_with_stdin(
         &["session-start"],
         home.path(),
-        &paths.telemetry_dir,
+        &paths,
         &[],
         Some(&ss_payload),
     )?;
@@ -491,7 +483,7 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
         let out_rh = run_bin_with_stdin(
             &["routing-hook"],
             home.path(),
-            &paths.telemetry_dir,
+            &paths,
             &[],
             Some(&p.to_string()),
         )?;
@@ -520,6 +512,20 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
         3,
         "hook_attribution must not inflate events"
     );
+    let start = read
+        .events
+        .iter()
+        .find(|e| e.tool == "session_start")
+        .ok_or("missing session_start telemetry")?;
+    assert!(start.ok, "session_start failed: {:?}", start.error_code);
+    assert_eq!(start.error_code, None);
+    assert!(start.emitted_bytes > 0);
+    assert_eq!(start.model.as_deref(), Some("gemini-4-neon-xhigh"));
+    assert_eq!(start.effort.as_deref(), Some("xhigh"));
+    // First 16 hex digits of SHA-256("agy-fast:session:v1:" + id) for the two fixture IDs.
+    assert_eq!(start.session_key.as_deref(), Some("a4d2d9f30d024551"));
+    assert_eq!(start.root_session_key.as_deref(), Some("60033598bd88d6a8"));
+    assert_eq!(start.trace_id, None);
     assert_eq!(read.hook_attributions.len(), 3);
     assert!(
         read.hook_attributions
@@ -967,7 +973,8 @@ fn orchestrator_handoffs_subagent_tree_slim_differential_and_30_conservation_che
     assert_eq!(si.inherit_spawns, 3);
     assert_eq!(si.tier_alias_spawns, 1);
     assert_eq!(si.explicit_override_spawns, 0);
-    assert_eq!(si.orchestrator_parent_spawns, 4);
+    // The first child predates the parent's first handoff. The other three follow it.
+    assert_eq!(si.orchestrator_parent_spawns, 3);
     // Only Turn 1 (mid-turn handoff to gemini-4-hydrogen-high) counts as executor-step inheritance
     // and effort downgrade; Turn 2 (manual switch after USER_INPUT to carbon-high) must NOT.
     assert_eq!(si.executor_step_inherited_spawns, 1);

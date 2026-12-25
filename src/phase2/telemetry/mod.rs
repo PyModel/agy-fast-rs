@@ -36,6 +36,10 @@ pub struct TelemetryFilter {
 impl TelemetryFilter {
     #[must_use]
     pub fn matches(&self, ev: &TelemetryEvent) -> bool {
+        self.matches_tool(ev, &ev.tool)
+    }
+
+    fn matches_tool(&self, ev: &TelemetryEvent, observed_tool: &str) -> bool {
         if let Some(since) = self.since_ms
             && ev.ts_ms < since
         {
@@ -47,7 +51,7 @@ impl TelemetryFilter {
             return false;
         }
         if let Some(tool) = self.tool.as_deref()
-            && !ev.tool.eq_ignore_ascii_case(tool)
+            && !observed_tool.eq_ignore_ascii_case(tool)
         {
             return false;
         }
@@ -609,34 +613,12 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut hook_attributed_calls = 0u64;
     let mut hook_tool_map: BTreeMap<(String, String), u64> = BTreeMap::new();
     for ev in &read.hook_attributions {
-        if let Some(since) = filter.since_ms
-            && ev.ts_ms < since
-        {
-            continue;
-        }
-        if let Some(until) = filter.until_ms
-            && ev.ts_ms > until
-        {
-            continue;
-        }
-        if let Some(ws) = filter.workspace.as_deref()
-            && ev.ws != ws
-        {
-            continue;
-        }
-        if let Some(surface) = filter.surface
-            && ev.surface != surface
-        {
-            continue;
-        }
         let observed_tool = ev
             .observed_tool
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("unknown");
-        if let Some(tool) = filter.tool.as_deref()
-            && !observed_tool.eq_ignore_ascii_case(tool)
-        {
+        if !filter.matches_tool(ev, observed_tool) {
             continue;
         }
         let Some(raw_model) = ev.model.as_deref().filter(|s| !s.trim().is_empty()) else {

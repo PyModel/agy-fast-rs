@@ -473,7 +473,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     }
     let cmd_str = cmd_arg?;
     let rest = args.get(1..).unwrap_or(&[]);
-    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
+    let invoked_as_pack = super::is_pack_alias(cmd_str);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return Some(fail_with_stderr(
@@ -597,7 +597,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
         return CliRunOutcome::help();
     };
     let rest = args.get(1..).unwrap_or(&[]);
-    let invoked_as_pack = js_trim(cmd_str).eq_ignore_ascii_case("pack");
+    let invoked_as_pack = super::is_pack_alias(cmd_str);
     let Some(tool) = resolve_cli_tool_alias(Some(cmd_str)) else {
         let hint = unknown_command_hint(cmd_str).map_or_else(String::new, |h| format!(" {h}"));
         return fail_with_stderr(

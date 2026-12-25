@@ -115,6 +115,17 @@ pub fn resolve_cli_tool_alias(name: Option<&str>) -> Option<CliCanonicalTool> {
     }
 }
 
+pub(crate) fn is_pack_alias(name: &str) -> bool {
+    js_trim(name).eq_ignore_ascii_case("pack")
+}
+
+pub(crate) fn requests_tool_help(tool: CliCanonicalTool, args: &[String]) -> bool {
+    // A help flag can also be query data, for example after `--`.
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        && parse::parse_tool_flags(tool, args).is_ok_and(|opts| opts.show_help)
+}
+
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {
     match js_trim(cmd).to_ascii_lowercase().as_str() {
         "grep" | "rg" | "ripgrep" => {

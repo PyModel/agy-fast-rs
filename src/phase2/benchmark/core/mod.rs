@@ -19,6 +19,7 @@ mod types;
 
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
+pub(crate) use cli_parse::extract_guaranteed_agy_fast_cli_tool;
 pub use cli_parse::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
@@ -36,10 +37,6 @@ pub(crate) fn is_agy_fast_cli_command(cmd: &str) -> bool {
     cli_parse::extract_agy_fast_cli_invocation(cmd).is_some()
 }
 
-#[must_use]
-pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
-    cli_parse::extract_guaranteed_agy_fast_cli_tool(cmd)
-}
 pub use transcript::{
     AnalyzedFileOutcome, analyze_paths, analyze_paths_by_usage, load_sessions_from_files,
     load_single_analyzed_file, parse_transcript_jsonl, parse_transcript_jsonl_file,
@@ -124,6 +121,61 @@ mod tests {
         if let Some(i) = inv {
             assert_eq!(i.tool, "batch_search");
             assert_eq!(count_cli_logical_ops(&i, None), 2);
+        }
+    }
+
+    #[test]
+    fn cli_pack_counts_one_query_and_help_is_not_a_tool_call() {
+        let pack = extract_agy_fast_cli_invocation("agy-fast-mcp --cli pack one two --path src");
+        assert_eq!(pack.as_ref().map(|inv| inv.tool), Some("read_slices"));
+        assert_eq!(
+            pack.as_ref().map(|inv| count_cli_logical_ops(inv, None)),
+            Some(1)
+        );
+        let slice =
+            extract_agy_fast_cli_invocation("agy-fast-mcp --cli slice --pack query --path src");
+        assert_eq!(
+            slice.as_ref().map(|inv| count_cli_logical_ops(inv, None)),
+            Some(1)
+        );
+        let named = extract_agy_fast_cli_invocation(
+            "agy-fast-mcp --cli slice file.rs:1-2 --delta --session demo",
+        );
+        assert_eq!(
+            named.as_ref().map(|inv| count_cli_logical_ops(inv, None)),
+            Some(1)
+        );
+        for command in [
+            "env --help agy-fast-mcp --cli search --text x",
+            "npx --version agy-fast-mcp --cli search --text x",
+            "npx -v agy-fast-mcp --cli search --text x",
+            "npx -h agy-fast-mcp --cli search --text x",
+            "node --help mcp-server.mjs --cli search --text x",
+        ] {
+            assert!(
+                extract_agy_fast_cli_invocation(command).is_none(),
+                "{command}"
+            );
+        }
+        for query in ["'a>b'", r"a\>b"] {
+            let cmd = format!("agy-fast-mcp --cli search --text {query} 2>log");
+            let parsed = extract_agy_fast_cli_invocation(&cmd);
+            assert_eq!(
+                parsed.map(|inv| inv.args),
+                Some(vec!["--text".to_string(), "a>b".to_string()])
+            );
+        }
+        for args in [
+            "--help",
+            "-h",
+            "--help>usage.txt",
+            "-h>> usage",
+            "--help&>file",
+        ] {
+            assert!(
+                extract_agy_fast_cli_invocation(&format!("agy-fast-mcp --cli search {args}"))
+                    .is_none()
+            );
         }
     }
 

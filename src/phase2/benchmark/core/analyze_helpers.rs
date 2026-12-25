@@ -31,60 +31,83 @@ fn is_host_spill_body(body: &str) -> bool {
         && head_lines.join("\n").contains("output.txt")
 }
 
-fn get_tool_call_id_from_call(call: &TranscriptToolCall) -> Option<String> {
-    for val in [&call.tool_call_id, &call.call_id, &call.id] {
-        if let Some(s) = value_as_non_empty_str(val.as_ref()) {
-            return Some(s.to_string());
-        }
-    }
-    None
+fn call_id(call: &TranscriptToolCall) -> Option<&str> {
+    [&call.tool_call_id, &call.call_id, &call.id]
+        .into_iter()
+        .find_map(|v| value_as_non_empty_str(v.as_ref()))
 }
 
-fn get_tool_call_id_from_step(step: &TranscriptStep) -> Option<String> {
-    for val in [&step.tool_call_id, &step.call_id, &step.id] {
-        if let Some(s) = value_as_non_empty_str(val.as_ref()) {
-            return Some(s.to_string());
-        }
-    }
-    None
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches pairToolCallResult indexing tables without extra wrapper allocation"
-)]
-fn pair_tool_call_result_idx(
-    planner_step: &TranscriptStep,
-    call: &TranscriptToolCall,
-    call_idx: usize,
-    total_calls: usize,
-    generic_count: usize,
-    generic_by_id: &BTreeMap<String, usize>,
-    generic_by_index: &BTreeMap<i64, usize>,
-    any_generic_has_tool_call_id: bool,
-) -> Option<usize> {
-    if let Some(call_id) = get_tool_call_id_from_call(call) {
-        if let Some(&idx) = generic_by_id.get(&call_id) {
-            return Some(idx);
-        }
-        if any_generic_has_tool_call_id {
-            return None;
-        }
-    }
-    if let Some(planner_idx) = value_to_i64_index(planner_step.step_index.as_ref()) {
-        if !generic_by_index.is_empty() {
-            let offset = i64::try_from(call_idx).ok()?;
-            return generic_by_index.get(&(planner_idx + 1 + offset)).copied();
-        }
-        return None;
-    }
-    if planner_step.step_index.is_none()
-        && generic_by_index.is_empty()
-        && generic_count == total_calls
+/// Reserve explicit matches before considering legacy positional results. An ambiguous
+/// key does not identify a call, even when one result happens to be in the expected slot.
+fn pair_tool_call_results(
+    step: &TranscriptStep,
+    calls: &[TranscriptToolCall],
+    results: &[&TranscriptStep],
+) -> Vec<Option<usize>> {
+    let mut owners = BTreeMap::new();
+    for (index, id) in calls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, call_id(c)?)))
     {
-        return Some(call_idx);
+        owners
+            .entry(id)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(index));
     }
-    None
+
+    let mut by_id = BTreeMap::new();
+    let mut by_index = BTreeMap::new();
+    let mut reserved = BTreeSet::new();
+    for (i, result) in results.iter().enumerate() {
+        let explicit = [&result.tool_call_id, &result.call_id]
+            .into_iter()
+            .find_map(|v| value_as_non_empty_str(v.as_ref()));
+        // A generic step may have a separate step ID. It is a call ID only when it matches.
+        if let Some(id) = explicit.or_else(|| {
+            value_as_non_empty_str(result.id.as_ref()).filter(|id| owners.contains_key(id))
+        }) {
+            reserved.insert(i);
+            by_id
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+        if let Some(index) = value_to_i64_index(result.step_index.as_ref()) {
+            by_index
+                .entry(index)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(i));
+        }
+    }
+
+    let planner_index = value_to_i64_index(step.step_index.as_ref());
+    calls
+        .iter()
+        .enumerate()
+        .map(|(i, call)| {
+            if let Some(id) = call_id(call) {
+                if owners.get(id) != Some(&Some(i)) {
+                    return None;
+                }
+                if !by_id.is_empty() {
+                    return by_id.get(id).copied().flatten();
+                }
+            }
+            let index = if let Some(base) = planner_index {
+                let expected = base.checked_add(1)?.checked_add(i64::try_from(i).ok()?)?;
+                by_index.get(&expected).copied().flatten()?
+            } else if step.step_index.is_none()
+                && by_index.is_empty()
+                && results.len() == calls.len()
+            {
+                i
+            } else {
+                return None;
+            };
+            (!reserved.contains(&index)).then_some(index)
+        })
+        .collect()
 }
 
 pub(super) fn median_of(arr: &[f64]) -> f64 {
@@ -148,7 +171,7 @@ pub(super) struct TurnResultDeltas {
 }
 
 pub(super) struct SpawnPairingContext<'a> {
-    pub(super) calls: &'a [(usize, &'a TranscriptToolCall, PendingSpawn)],
+    pub(super) calls: &'a [(usize, PendingSpawn)],
     pub(super) session_id: &'a str,
 }
 
@@ -218,33 +241,8 @@ pub(super) fn evaluate_turn_results_and_timing(
         || has_spawn_calls
         || (has_ui_progress_call && !generic_steps.is_empty())
     {
-        let mut call_ids: BTreeSet<String> = BTreeSet::new();
-        for c in calls {
-            if let Some(cid) = get_tool_call_id_from_call(c) {
-                call_ids.insert(cid);
-            }
-        }
-        let mut generic_by_id: BTreeMap<String, usize> = BTreeMap::new();
-        let mut generic_by_index: BTreeMap<i64, usize> = BTreeMap::new();
-        let mut any_explicit = false;
-        let mut any_matches = false;
-        for (g_idx, gs) in generic_steps.iter().enumerate() {
-            if value_as_non_empty_str(gs.tool_call_id.as_ref()).is_some()
-                || value_as_non_empty_str(gs.call_id.as_ref()).is_some()
-            {
-                any_explicit = true;
-            }
-            if let Some(gid) = get_tool_call_id_from_step(gs) {
-                if call_ids.contains(&gid) {
-                    any_matches = true;
-                }
-                generic_by_id.entry(gid).or_insert(g_idx);
-            }
-            if let Some(s_idx) = value_to_i64_index(gs.step_index.as_ref()) {
-                generic_by_index.entry(s_idx).or_insert(g_idx);
-            }
-        }
-        let any_generic_has_id = any_explicit || any_matches;
+        let pairs = pair_tool_call_results(step, calls, &generic_steps);
+        let result_for = |index: usize| pairs.get(index).copied().flatten();
 
         if has_ui_progress_call && !generic_steps.is_empty() {
             for (call_idx, call) in calls.iter().enumerate() {
@@ -255,42 +253,24 @@ pub(super) fn evaluate_turn_results_and_timing(
                 {
                     continue;
                 }
-                if let Some(g_idx) = pair_tool_call_result_idx(
-                    step,
-                    call,
-                    call_idx,
-                    calls.len(),
-                    generic_steps.len(),
-                    &generic_by_id,
-                    &generic_by_index,
-                    any_generic_has_id,
-                ) {
+                if let Some(g_idx) = result_for(call_idx) {
                     ui_progress_generic_indices.insert(g_idx);
                 }
             }
         }
 
         if let Some(ctx) = spawn_ctx {
-            for (call_idx, call, pending) in ctx.calls {
-                let Some(g_idx) = pair_tool_call_result_idx(
-                    step,
-                    call,
-                    *call_idx,
-                    calls.len(),
-                    generic_steps.len(),
-                    &generic_by_id,
-                    &generic_by_index,
-                    any_generic_has_id,
-                ) else {
+            for (call_idx, pending) in ctx.calls {
+                let Some(g_idx) = result_for(*call_idx) else {
                     continue;
                 };
                 let Some(&res_step) = generic_steps.get(g_idx) else {
                     continue;
                 };
-                if let Some((_, child_ids)) = extract_spawn_result_children(
+                if let Some(child_ids) = extract_spawn_result_children(
                     res_step.content.as_ref(),
                     ctx.session_id,
-                    Some(pending.tool),
+                    pending.tool,
                 ) {
                     for child_session_id in child_ids {
                         deltas.spawns.push(SubagentSpawnRecord {
@@ -299,6 +279,7 @@ pub(super) fn evaluate_turn_results_and_timing(
                             requested_model: pending.requested_model.clone(),
                             parent_active_model: pending.parent_active_model.clone(),
                             child_session_id,
+                            parent_had_handoff_at_spawn: pending.parent_had_handoff_at_spawn,
                             from_mid_turn_handoff: pending.from_mid_turn_handoff,
                             parent_max_effort_rank_at_spawn: pending
                                 .parent_max_effort_rank_at_spawn,
@@ -309,16 +290,7 @@ pub(super) fn evaluate_turn_results_and_timing(
         }
 
         for &(call_idx, call, fast_tool) in agy_calls_this_turn {
-            let Some(g_idx) = pair_tool_call_result_idx(
-                step,
-                call,
-                call_idx,
-                calls.len(),
-                generic_steps.len(),
-                &generic_by_id,
-                &generic_by_index,
-                any_generic_has_id,
-            ) else {
+            let Some(g_idx) = result_for(call_idx) else {
                 deltas.agy_unpaired_result_calls += 1;
                 continue;
             };
@@ -582,6 +554,7 @@ pub(super) struct PendingSpawn {
     pub target: String,
     pub requested_model: Option<String>,
     pub parent_active_model: String,
+    pub parent_had_handoff_at_spawn: bool,
     pub from_mid_turn_handoff: bool,
     pub parent_max_effort_rank_at_spawn: Option<u8>,
 }
@@ -615,10 +588,11 @@ pub(super) fn extract_pending_spawn(
     call: &TranscriptToolCall,
     call_args: Option<&Map<String, Value>>,
     active_model: &str,
+    parent_had_handoff_at_spawn: bool,
     from_mid_turn_handoff: bool,
     parent_max_effort_rank_at_spawn: Option<u8>,
 ) -> Option<PendingSpawn> {
-    match call.name.as_deref()? {
+    let (tool, target) = match call.name.as_deref()? {
         "invoke_subagent" => {
             let target = call_args
                 .and_then(|o| {
@@ -626,16 +600,7 @@ pub(super) fn extract_pending_spawn(
                         .or_else(|| unwrap_transcript_arg_str(obj_get_either(o, "Role", "role")))
                 })
                 .unwrap_or_else(|| "subagent".to_owned());
-            let requested_model = call_args
-                .and_then(|o| unwrap_transcript_arg_str(obj_get_either(o, "Model", "model")));
-            Some(PendingSpawn {
-                tool: "invoke_subagent",
-                target,
-                requested_model,
-                parent_active_model: active_model.to_owned(),
-                from_mid_turn_handoff,
-                parent_max_effort_rank_at_spawn,
-            })
+            ("invoke_subagent", target)
         }
         "swarm" => {
             let obj = call_args?;
@@ -645,18 +610,20 @@ pub(super) fn extract_pending_spawn(
             }
             let target = unwrap_transcript_arg_str(obj_get_either(obj, "name", "Name"))
                 .unwrap_or_else(|| "worker".to_owned());
-            let requested_model = unwrap_transcript_arg_str(obj_get_either(obj, "model", "Model"));
-            Some(PendingSpawn {
-                tool: "swarm",
-                target,
-                requested_model,
-                parent_active_model: active_model.to_owned(),
-                from_mid_turn_handoff,
-                parent_max_effort_rank_at_spawn,
-            })
+            ("swarm", target)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(PendingSpawn {
+        tool,
+        target,
+        requested_model: call_args
+            .and_then(|o| unwrap_transcript_arg_str(obj_get_either(o, "Model", "model"))),
+        parent_active_model: active_model.to_owned(),
+        parent_had_handoff_at_spawn,
+        from_mid_turn_handoff,
+        parent_max_effort_rank_at_spawn,
+    })
 }
 
 fn collect_conversation_ids_from_json(
@@ -691,10 +658,10 @@ fn collect_conversation_ids_from_json(
 fn extract_spawn_result_children(
     content: Option<&Value>,
     parent_session_id: &str,
-    expected_tool: Option<&'static str>,
-) -> Option<(&'static str, Vec<String>)> {
-    let allow_subagent = expected_tool.is_none_or(|t| t == "invoke_subagent");
-    let allow_swarm = expected_tool.is_none_or(|t| t == "swarm");
+    expected_tool: &str,
+) -> Option<Vec<String>> {
+    let allow_subagent = expected_tool == "invoke_subagent";
+    let allow_swarm = expected_tool == "swarm";
 
     match content? {
         Value::String(s) => {
@@ -713,7 +680,7 @@ fn extract_spawn_result_children(
                     }
                     ids.push(child_id.to_owned());
                 }
-                return (!ids.is_empty()).then_some(("invoke_subagent", ids));
+                return (!ids.is_empty()).then_some(ids);
             }
             if allow_swarm
                 && body.starts_with('{')
@@ -726,7 +693,7 @@ fn extract_spawn_result_children(
             {
                 let mut ids = Vec::new();
                 collect_conversation_ids_from_json(&parsed, parent_session_id, &mut ids);
-                return (!ids.is_empty()).then_some(("swarm", ids));
+                return (!ids.is_empty()).then_some(ids);
             }
             None
         }
@@ -734,7 +701,7 @@ fn extract_spawn_result_children(
             if allow_swarm && map.get("status").and_then(Value::as_str) == Some("added") {
                 let mut ids = Vec::new();
                 collect_conversation_ids_from_json(other, parent_session_id, &mut ids);
-                return (!ids.is_empty()).then_some(("swarm", ids));
+                return (!ids.is_empty()).then_some(ids);
             }
             None
         }

@@ -209,9 +209,12 @@ pub struct InheritancePatternRow {
     pub requested_mode: String,
     pub parent_active_model: String,
     pub child_primary_model: String,
+    pub child_start_model: Option<String>,
     pub count: u64,
-    pub exact_match: bool,
-    pub effort_downgraded: bool,
+    /// Unknown when the parent or child has no observed model.
+    pub exact_match: Option<bool>,
+    /// Only defined for inherited spawns with comparable startup effort.
+    pub effort_downgraded: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

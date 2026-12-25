@@ -67,6 +67,9 @@ pub struct SubagentSpawnRecord {
     pub requested_model: Option<String>,
     pub parent_active_model: String,
     pub child_session_id: String,
+    /// Includes only handoffs observed by the time this call started.
+    #[serde(default)]
+    pub parent_had_handoff_at_spawn: bool,
     /// `true` when the parent entered `parent_active_model` via a mid-turn Orchestrator handoff
     /// away from its active baseline model and has not manually switched models since.
     #[serde(default)]

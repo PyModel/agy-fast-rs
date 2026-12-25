@@ -444,6 +444,10 @@ pub(super) const CLI_EDIT_VALUE_FLAGS: &[&str] = &[
     "--max-verify-chars",
 ];
 pub(super) const CLI_SLICE_VALUE_FLAGS: &[&str] = &[
+    "--session",
+    "-p",
+    "--pack",
+    "--path",
     "--cwd",
     "--max-chars",
     "--json",
@@ -486,10 +490,6 @@ pub(super) static FD_TARGET_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:\d+|-)$").ok());
 pub(super) static GIT_TAG_N_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^-n\d*$").ok());
-pub(super) static BARE_REDIRECT_OP_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:\d*(?:>>?|<<-?|<>|<<<|[<>]&)|&>>?)$").ok());
-pub(super) static ANY_REDIRECT_TOKEN_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^(?:\d*[<>]|&>)").ok());
 pub(super) static ENV_ASSIGN_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").ok());
 pub(super) static FAST_SERVER_RE: LazyLock<Option<Regex>> =

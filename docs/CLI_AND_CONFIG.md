@@ -119,6 +119,8 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
+The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Older versions read only the event stream. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
+
 `droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
 
 The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. Only `--tool telemetry_gap` selects `telemetry_gap` records; other tool names exclude them. The unfiltered total counts every loss that reached a record; the losses named above are not in it.

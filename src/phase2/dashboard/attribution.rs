@@ -9,7 +9,9 @@ use crate::phase2::benchmark::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, BenchmarkMetrics, SessionBenchAccum, TurnTokenRecord,
 };
 use crate::phase2::telemetry::TelemetrySummary;
-use crate::utils::telemetry::parse_model_id;
+use crate::utils::telemetry::{ReasoningEffort, parse_model_id};
+
+use super::ledger::{TokenAccum, insert_unique_str, push_check};
 
 use super::ledger_types::{
     EffortTokenStats, InheritancePatternRow, ModelTokenStats, ModelTransitionRow,
@@ -18,54 +20,22 @@ use super::ledger_types::{
 
 #[derive(Default)]
 struct AttributionAccum {
-    sessions: u64,
-    llm_turns: u64,
-    input_tokens: u64,
-    cache_read_tokens: u64,
-    output_tokens: u64,
-    estimated_thinking_tokens: u64,
-    agy_fast_calls: u64,
-    agy_fast_tool_calls: [u64; 5],
+    tokens: TokenAccum,
+    agy_fast_tool_calls: [u64; AGY_FAST_TOOL_ORDER.len()],
 }
 
 impl AttributionAccum {
-    fn add_turn(&mut self, t: &TurnTokenRecord) {
-        self.llm_turns = self.llm_turns.saturating_add(1);
-        self.input_tokens = self.input_tokens.saturating_add(t.input_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(t.cache_read_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(t.output_tokens);
-        self.estimated_thinking_tokens = self
-            .estimated_thinking_tokens
-            .saturating_add(t.estimated_thinking_tokens);
-        self.agy_fast_calls = self
-            .agy_fast_calls
-            .saturating_add(u64::from(t.agy_fast_calls));
+    fn add_turn(&mut self, t: &TurnTokenRecord, first_in_session: bool) {
+        self.tokens.add_turn(t);
+        if first_in_session {
+            self.tokens.sessions = self.tokens.sessions.saturating_add(1);
+        }
         for (dst, &src) in self
             .agy_fast_tool_calls
             .iter_mut()
             .zip(&t.agy_fast_tool_calls)
         {
             *dst = dst.saturating_add(u64::from(src));
-        }
-    }
-
-    fn total_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.output_tokens)
-    }
-
-    fn cache_hit_rate(&self) -> f64 {
-        let ctx = self.input_tokens.saturating_add(self.cache_read_tokens);
-        if ctx == 0 {
-            return 0.0;
-        }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "display ratio tolerates f64 precision for counts > 2^53"
-        )]
-        {
-            (self.cache_read_tokens as f64) / (ctx as f64)
         }
     }
 
@@ -80,35 +50,14 @@ impl AttributionAccum {
     }
 }
 
-fn effort_rank_str(effort: &str) -> u8 {
-    match effort {
-        "max" => 5,
-        "xhigh" => 4,
-        "high" => 3,
-        "medium" => 2,
-        "low" => 1,
-        _ => 0,
-    }
-}
-
-fn insert_unique<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bool {
-    match list.binary_search(&val) {
-        Ok(_) => false,
-        Err(pos) => {
-            list.insert(pos, val);
-            true
-        }
-    }
-}
-
 /// Build exact per-model (with parsed family/effort and per-tool `agy-fast` counts)
 /// and per-effort token breakdowns across `filtered_sessions`.
 pub(super) fn build_model_and_effort_breakdowns(
     filtered_sessions: &[&AnalyzedSession],
     model_filter: Option<&str>,
 ) -> (Vec<ModelTokenStats>, Vec<EffortTokenStats>) {
-    let mut by_model_map: BTreeMap<String, AttributionAccum> = BTreeMap::new();
-    let mut by_effort_map: BTreeMap<&'static str, AttributionAccum> = BTreeMap::new();
+    let mut by_model_map: BTreeMap<&str, AttributionAccum> = BTreeMap::new();
+    let mut by_effort_map: BTreeMap<ReasoningEffort, AttributionAccum> = BTreeMap::new();
 
     for s in filtered_sessions {
         let mut seen_models: Vec<&str> = Vec::new();
@@ -119,42 +68,35 @@ pub(super) fn build_model_and_effort_breakdowns(
             .iter()
             .filter(|t| model_filter.is_none_or(|m| t.model.eq_ignore_ascii_case(m)))
         {
-            let parsed = parse_model_id(&t.model);
-            let effort_label = parsed.effort.as_str();
-
-            let first_model = insert_unique(&mut seen_models, t.model.as_str());
-            let m_acc = by_model_map.entry(t.model.clone()).or_default();
-            m_acc.add_turn(t);
-            if first_model {
-                m_acc.sessions = m_acc.sessions.saturating_add(1);
-            }
-
-            let first_effort = insert_unique(&mut seen_efforts, effort_label);
-            let e_acc = by_effort_map.entry(effort_label).or_default();
-            e_acc.add_turn(t);
-            if first_effort {
-                e_acc.sessions = e_acc.sessions.saturating_add(1);
-            }
+            let effort = parse_model_id(&t.model).effort;
+            by_model_map
+                .entry(&t.model)
+                .or_default()
+                .add_turn(t, insert_unique_str(&mut seen_models, &t.model));
+            by_effort_map
+                .entry(effort)
+                .or_default()
+                .add_turn(t, insert_unique_str(&mut seen_efforts, effort.as_str()));
         }
     }
 
     let mut by_model: Vec<ModelTokenStats> = by_model_map
         .into_iter()
         .map(|(model, acc)| {
-            let parsed = parse_model_id(&model);
+            let parsed = parse_model_id(model);
             ModelTokenStats {
                 family: parsed.family,
                 effort: parsed.effort.as_str().to_owned(),
-                model,
-                sessions: acc.sessions,
-                llm_turns: acc.llm_turns,
-                input_tokens: acc.input_tokens,
-                cache_read_tokens: acc.cache_read_tokens,
-                output_tokens: acc.output_tokens,
-                total_tokens: acc.total_tokens(),
-                estimated_thinking_tokens: acc.estimated_thinking_tokens,
-                cache_hit_rate: acc.cache_hit_rate(),
-                agy_fast_calls: acc.agy_fast_calls,
+                model: model.to_owned(),
+                sessions: acc.tokens.sessions,
+                llm_turns: acc.tokens.llm_turns,
+                input_tokens: acc.tokens.input_tokens,
+                cache_read_tokens: acc.tokens.cache_read_tokens,
+                output_tokens: acc.tokens.output_tokens,
+                total_tokens: acc.tokens.total_tokens(),
+                estimated_thinking_tokens: acc.tokens.estimated_thinking_tokens,
+                cache_hit_rate: acc.tokens.cache_hit_rate(),
+                agy_fast_calls: acc.tokens.agy_fast_calls,
                 agy_fast_by_tool: acc.tool_map(),
             }
         })
@@ -165,29 +107,31 @@ pub(super) fn build_model_and_effort_breakdowns(
             .then_with(|| a.model.cmp(&b.model))
     });
 
-    let mut by_effort: Vec<EffortTokenStats> = by_effort_map
+    let mut efforts: Vec<_> = by_effort_map.into_iter().collect();
+    efforts.sort_unstable_by(|(a, a_acc), (b, b_acc)| {
+        b_acc
+            .tokens
+            .total_tokens()
+            .cmp(&a_acc.tokens.total_tokens())
+            .then_with(|| b.rank().cmp(&a.rank()))
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+    let by_effort = efforts
         .into_iter()
         .map(|(effort, acc)| EffortTokenStats {
-            effort: effort.to_owned(),
-            sessions: acc.sessions,
-            llm_turns: acc.llm_turns,
-            input_tokens: acc.input_tokens,
-            cache_read_tokens: acc.cache_read_tokens,
-            output_tokens: acc.output_tokens,
-            total_tokens: acc.total_tokens(),
-            estimated_thinking_tokens: acc.estimated_thinking_tokens,
-            cache_hit_rate: acc.cache_hit_rate(),
-            agy_fast_calls: acc.agy_fast_calls,
+            effort: effort.as_str().to_owned(),
+            sessions: acc.tokens.sessions,
+            llm_turns: acc.tokens.llm_turns,
+            input_tokens: acc.tokens.input_tokens,
+            cache_read_tokens: acc.tokens.cache_read_tokens,
+            output_tokens: acc.tokens.output_tokens,
+            total_tokens: acc.tokens.total_tokens(),
+            estimated_thinking_tokens: acc.tokens.estimated_thinking_tokens,
+            cache_hit_rate: acc.tokens.cache_hit_rate(),
+            agy_fast_calls: acc.tokens.agy_fast_calls,
             agy_fast_by_tool: acc.tool_map(),
         })
         .collect();
-    by_effort.sort_unstable_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| effort_rank_str(&b.effort).cmp(&effort_rank_str(&a.effort)))
-            .then_with(|| a.effort.cmp(&b.effort))
-    });
-
     (by_model, by_effort)
 }
 
@@ -300,16 +244,31 @@ fn classify_requested_mode(requested: Option<&str>) -> &'static str {
     "explicit"
 }
 
-fn primary_model_of(session: &AnalyzedSession) -> String {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct InheritancePattern<'a> {
+    tool: &'a str,
+    requested_mode: &'static str,
+    parent_active_model: &'a str,
+    child_primary_model: &'a str,
+    child_start_model: Option<&'a str>,
+    exact_match: Option<bool>,
+    effort_downgraded: Option<bool>,
+}
+
+fn primary_model_of(session: &AnalyzedSession) -> &str {
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     for t in &session.turns {
+        // The analyzer canonicalizes every missing model to this one placeholder.
+        if t.model == "(unknown)" {
+            continue;
+        }
         let entry = counts.entry(t.model.as_str()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
     counts
         .into_iter()
         .max_by(|(m_a, c_a), (m_b, c_b)| c_a.cmp(c_b).then_with(|| m_b.cmp(m_a)))
-        .map_or_else(|| "(unknown)".to_owned(), |(m, _)| m.to_owned())
+        .map_or("(unknown)", |(m, _)| m)
 }
 
 /// Join parent `invoke_subagent`/`swarm(add)` edges against child sessions in the window
@@ -340,15 +299,9 @@ pub(super) fn build_subagent_inheritance_summary(
     let mut executor_step_inherited_spawns = 0u64;
     let mut effort_downgraded_spawns = 0u64;
     let mut child_orchestrator_spawns = 0u64;
-    let mut pattern_counts: BTreeMap<(String, &'static str, String, String, bool, bool), u64> =
-        BTreeMap::new();
+    let mut pattern_counts: BTreeMap<InheritancePattern<'_>, u64> = BTreeMap::new();
 
     for parent in filtered_sessions {
-        if parent.spawns.is_empty() {
-            continue;
-        }
-        let parent_is_orch = parent.bench.mid_turn_model_switches > 0;
-
         for sp in &parent.spawns {
             if model_filter.is_some_and(|m| !sp.parent_active_model.eq_ignore_ascii_case(m)) {
                 continue;
@@ -369,7 +322,7 @@ pub(super) fn build_subagent_inheritance_summary(
                 "tier_alias" => tier_alias_spawns = tier_alias_spawns.saturating_add(1),
                 _ => explicit_override_spawns = explicit_override_spawns.saturating_add(1),
             }
-            if parent_is_orch {
+            if sp.parent_had_handoff_at_spawn {
                 orchestrator_parent_spawns = orchestrator_parent_spawns.saturating_add(1);
             }
             if child.bench.mid_turn_model_switches > 0 {
@@ -377,34 +330,46 @@ pub(super) fn build_subagent_inheritance_summary(
             }
 
             let child_primary = primary_model_of(child);
-            let exact_match = sp.parent_active_model.eq_ignore_ascii_case(&child_primary);
-            let active_rank = parse_model_id(&sp.parent_active_model).effort.rank();
-            let child_rank = parse_model_id(&child_primary).effort.rank();
+            let active_effort = parse_model_id(&sp.parent_active_model).effort;
+            let child_effort = parse_model_id(child_primary).effort;
+            let models_known = active_effort != ReasoningEffort::Unknown
+                && child_effort != ReasoningEffort::Unknown;
+            let exact_match =
+                models_known.then(|| sp.parent_active_model.eq_ignore_ascii_case(child_primary));
 
             if mode == "inherit" && sp.from_mid_turn_handoff {
                 executor_step_inherited_spawns = executor_step_inherited_spawns.saturating_add(1);
             }
 
-            let effort_downgraded = mode == "inherit"
-                && child_rank.is_some_and(|child_r| {
-                    active_rank.is_some_and(|act_r| child_r < act_r)
-                        || (sp.from_mid_turn_handoff
-                            && sp
-                                .parent_max_effort_rank_at_spawn
-                                .is_some_and(|max_r| child_r < max_r))
-                });
-            if effort_downgraded {
+            // Later switches can change a child's primary model, never its startup effort.
+            let child_start = child
+                .turns
+                .first()
+                .map(|turn| turn.model.as_str())
+                .filter(|model| *model != "(unknown)");
+            let parent_rank = if sp.from_mid_turn_handoff {
+                active_effort.rank().max(sp.parent_max_effort_rank_at_spawn)
+            } else {
+                active_effort.rank()
+            };
+            let effort_downgraded = child_start
+                .filter(|_| mode == "inherit" && active_effort != ReasoningEffort::Unknown)
+                .and_then(|model| parse_model_id(model).effort.rank())
+                .zip(parent_rank)
+                .map(|(start, parent)| start < parent);
+            if effort_downgraded == Some(true) {
                 effort_downgraded_spawns = effort_downgraded_spawns.saturating_add(1);
             }
 
-            let key = (
-                sp.tool.clone(),
-                mode,
-                sp.parent_active_model.clone(),
-                child_primary,
+            let key = InheritancePattern {
+                tool: &sp.tool,
+                requested_mode: mode,
+                parent_active_model: &sp.parent_active_model,
+                child_primary_model: child_primary,
+                child_start_model: child_start,
                 exact_match,
                 effort_downgraded,
-            );
+            };
             let cnt = pattern_counts.entry(key).or_insert(0);
             *cnt = cnt.saturating_add(1);
         }
@@ -412,29 +377,16 @@ pub(super) fn build_subagent_inheritance_summary(
 
     let mut patterns: Vec<InheritancePatternRow> = pattern_counts
         .into_iter()
-        .map(
-            |(
-                (
-                    tool,
-                    mode,
-                    parent_active_model,
-                    child_primary_model,
-                    exact_match,
-                    effort_downgraded,
-                ),
-                count,
-            )| {
-                InheritancePatternRow {
-                    tool,
-                    requested_mode: mode.to_owned(),
-                    parent_active_model,
-                    child_primary_model,
-                    count,
-                    exact_match,
-                    effort_downgraded,
-                }
-            },
-        )
+        .map(|(pattern, count)| InheritancePatternRow {
+            tool: pattern.tool.to_owned(),
+            requested_mode: pattern.requested_mode.to_owned(),
+            parent_active_model: pattern.parent_active_model.to_owned(),
+            child_primary_model: pattern.child_primary_model.to_owned(),
+            child_start_model: pattern.child_start_model.map(str::to_owned),
+            count,
+            exact_match: pattern.exact_match,
+            effort_downgraded: pattern.effort_downgraded,
+        })
         .collect();
     patterns.sort_unstable_by(|a, b| {
         b.count
@@ -443,6 +395,8 @@ pub(super) fn build_subagent_inheritance_summary(
             .then_with(|| a.requested_mode.cmp(&b.requested_mode))
             .then_with(|| a.parent_active_model.cmp(&b.parent_active_model))
             .then_with(|| a.child_primary_model.cmp(&b.child_primary_model))
+            .then_with(|| a.child_start_model.cmp(&b.child_start_model))
+            .then_with(|| a.effort_downgraded.cmp(&b.effort_downgraded))
     });
 
     SubagentInheritanceSummary {
@@ -475,14 +429,7 @@ pub(super) fn append_attribution_conservation_checks(
     drift_count: &mut usize,
     inp: &AttributionConservationInputs<'_>,
 ) {
-    let mut push = |name: &str, lhs: u64, rhs: u64| {
-        if lhs == rhs {
-            checks.push(format!("ok:{name}"));
-        } else {
-            *drift_count += 1;
-            checks.push(format!("DRIFT:{name}:{lhs}!={rhs}"));
-        }
-    };
+    let mut push = |name: &str, lhs: u64, rhs: u64| push_check(checks, drift_count, name, lhs, rhs);
 
     let (mut e_tok, mut e_turns, mut e_fast, mut e_fast_tools) = (0u64, 0u64, 0u64, 0u64);
     for e in inp.by_effort {

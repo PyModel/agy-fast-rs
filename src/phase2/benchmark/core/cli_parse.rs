@@ -1,24 +1,13 @@
 use serde_json::{Map, Value};
 
 use super::types::{
-    AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, ANY_REDIRECT_TOKEN_RE, BARE_REDIRECT_OP_RE, BIN_EXT_RE,
-    ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE, LoadedSession, SUBAGENT_MESSAGE_SENDER_RE,
-    SessionIdentity, SessionKind, TranscriptStep, TranscriptToolCall, get_call_args,
-    get_command_string, parse_time_ms, re_is_match, unwrap_json_string,
+    AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
+    LoadedSession, SUBAGENT_MESSAGE_SENDER_RE, SessionIdentity, SessionKind, TranscriptStep,
+    TranscriptToolCall, get_call_args, get_command_string, parse_time_ms, re_is_match,
+    unwrap_json_string,
 };
 
 const STARTUP_SNAPSHOT_MARKER: &str = "[agy-fast startup snapshot]";
-
-fn map_cli_alias(subcmd: &str) -> Option<&'static str> {
-    match subcmd.to_ascii_lowercase().as_str() {
-        "search" | "batch_search" => Some("batch_search"),
-        "outline" | "quick_outline" => Some("quick_outline"),
-        "slice" | "slices" | "read_slices" => Some("read_slices"),
-        "edit" | "apply_edits" => Some("apply_edits"),
-        "check" | "checks" | "run_checks" => Some("run_checks"),
-        _ => None,
-    }
-}
 
 struct CliSegmentToken {
     value: String,
@@ -28,6 +17,7 @@ struct CliSegmentToken {
 pub(super) struct AgyFastCliInvocation {
     pub(super) tool: &'static str,
     pub(super) args: Vec<String>,
+    pub(super) invoked_as_pack: bool,
 }
 
 fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
@@ -87,10 +77,20 @@ fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
     out
 }
 
+fn redirect_width(chars: &[char]) -> usize {
+    match chars {
+        ['&', '>', '>', ..] | ['<', '<', '-' | '<', ..] => 3,
+        ['>', '>' | '&', ..] | ['<', '<' | '>' | '&', ..] | ['&', '>', ..] => 2,
+        ['>' | '<', ..] => 1,
+        _ => 0,
+    }
+}
+
 fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
     let chars: Vec<char> = seg.chars().collect();
     let len = chars.len();
     let mut tokens = Vec::new();
+    let mut redirect_target = false;
     let mut i = 0usize;
     while i < len {
         while i < len && matches!(chars.get(i).copied(), Some(' ' | '\t' | '\r' | '\n')) {
@@ -99,11 +99,23 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
         if i >= len {
             break;
         }
+        // The shell removes redirects even when attached to a word. Classify them
+        // before unquoting so literal operators in queries stay part of the argument.
+        let width = redirect_width(&chars[i..]);
+        if width != 0 {
+            if redirect_target {
+                return Vec::new();
+            }
+            redirect_target = true;
+            i += width;
+            continue;
+        }
+        let start = i;
         let starts_quoted = matches!(chars.get(i).copied(), Some('\'' | '"'));
         let mut value = String::new();
         while i < len {
             let ch = chars.get(i).copied().unwrap_or('\0');
-            if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if redirect_width(&chars[i..]) != 0 || matches!(ch, ' ' | '\t' | '\r' | '\n') {
                 break;
             }
             if ch == '\'' {
@@ -142,7 +154,7 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
             }
             if ch == '\\'
                 && let Some(&nxt) = chars.get(i + 1)
-                && matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\')
+                && matches!(nxt, ' ' | '\t' | '"' | '\'' | '\\' | '>' | '<' | '&')
             {
                 value.push(nxt);
                 i += 2;
@@ -151,12 +163,18 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
             value.push(ch);
             i += 1;
         }
-        tokens.push(CliSegmentToken {
-            value,
-            starts_quoted,
-        });
+        if redirect_target {
+            redirect_target = false;
+        } else if !(matches!(chars.get(i), Some('<' | '>'))
+            && chars[start..i].iter().all(char::is_ascii_digit))
+        {
+            tokens.push(CliSegmentToken {
+                value,
+                starts_quoted,
+            });
+        }
     }
-    tokens
+    if redirect_target { Vec::new() } else { tokens }
 }
 
 fn base_name_any_sep(p: &str) -> &str {
@@ -174,30 +192,20 @@ fn strip_bin_ext(name: &str) -> String {
     }
 }
 
-fn strip_shell_redirections(tokens: &[CliSegmentToken]) -> Vec<String> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if let Some(tok) = tokens.get(i) {
-            if !tok.starts_quoted && re_is_match(&ANY_REDIRECT_TOKEN_RE, &tok.value) {
-                if re_is_match(&BARE_REDIRECT_OP_RE, &tok.value) {
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            out.push(tok.value.clone());
-        }
-        i += 1;
-    }
-    out
+fn wrapper_exits(flag: &str) -> bool {
+    matches!(flag, "--help" | "--version")
 }
 
-fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
-    if !seg.contains("--cli") {
-        return None;
-    }
-    let tokens = tokenize_cli_segment(seg);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliSource {
+    Transcript,
+    Hook,
+}
+
+fn parse_agy_fast_cli_tokens(
+    tokens: &[CliSegmentToken],
+    source: CliSource,
+) -> Option<AgyFastCliInvocation> {
     if tokens.len() < 3 {
         return None;
     }
@@ -215,6 +223,12 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
             {
                 if matches!(f.value.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                     idx += 2;
+                } else if wrapper_exits(&f.value)
+                    || (source == CliSource::Hook
+                        && !matches!(f.value.as_str(), "-" | "--" | "-i" | "--ignore-environment"))
+                {
+                    // A wrapper may exit successfully without running its operand (e.g. --help).
+                    return None;
                 } else {
                     idx += 1;
                 }
@@ -233,6 +247,13 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
                 continue;
             }
             if f.value.starts_with('-') {
+                if wrapper_exits(&f.value)
+                    || matches!(f.value.as_str(), "-h" | "-v")
+                    || (source == CliSource::Hook
+                        && !matches!(f.value.as_str(), "--" | "-y" | "--yes"))
+                {
+                    return None;
+                }
                 idx += 1;
                 continue;
             }
@@ -244,7 +265,10 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
 
     let cli_flag_idx = if bin_base == "node" {
         idx += 1;
-        while tokens.get(idx).is_some_and(|t| t.value.starts_with("--")) {
+        while let Some(flag) = tokens.get(idx).filter(|t| t.value.starts_with("--")) {
+            if wrapper_exits(&flag.value) || (source == CliSource::Hook && flag.value != "--") {
+                return None;
+            }
             idx += 1;
         }
         let script = tokens.get(idx)?;
@@ -274,10 +298,19 @@ fn parse_agy_fast_cli_segment(seg: &str) -> Option<AgyFastCliInvocation> {
         return None;
     }
     let subcmd = tokens.get(cli_flag_idx + 1)?.value.as_str();
-    let canonical = map_cli_alias(subcmd)?;
+    let tool = crate::runtime::resolve_cli_tool_alias(Some(subcmd))?;
+    let args: Vec<_> = tokens
+        .get(cli_flag_idx + 2..)?
+        .iter()
+        .map(|tok| tok.value.clone())
+        .collect();
+    if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
+        return None;
+    }
     Some(AgyFastCliInvocation {
-        tool: canonical,
-        args: strip_shell_redirections(tokens.get(cli_flag_idx + 2..).unwrap_or(&[])),
+        tool: tool.as_str(),
+        args,
+        invoked_as_pack: crate::runtime::cli_runner::is_pack_alias(subcmd),
     })
 }
 
@@ -286,7 +319,10 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
         return None;
     }
     for seg in split_unquoted_shell_segments(cmd) {
-        if let Some(inv) = parse_agy_fast_cli_segment(&seg) {
+        if seg.contains("--cli")
+            && let Some(inv) =
+                parse_agy_fast_cli_tokens(&tokenize_cli_segment(&seg), CliSource::Transcript)
+        {
             return Some(inv);
         }
     }
@@ -297,7 +333,8 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
 /// flat `&&`-only chain with no branching, short-circuit `||`, `;`, pipes, subshells, comments
 /// before `&&`, early-terminating builtins (`exit`/`exec`/`return`), or shell control-flow
 /// keywords — guaranteeing that exit code 0 proves the CLI actually executed.
-pub(super) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+#[must_use]
+pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
     const CONTROL_KEYWORDS: &[&str] = &[
         "if", "then", "elif", "else", "fi", "case", "esac", "for", "while", "until", "do", "done",
         "select", "function", "{", "}", "!", "exit", "return", "exec", "eval", "source", ".",
@@ -388,16 +425,12 @@ pub(super) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
     let mut matched: Option<&'static str> = None;
     for seg in &segments {
         let tokens = tokenize_cli_segment(seg);
-        let cmd_tok = first_command_token(&tokens)?;
-        if !cmd_tok.starts_quoted {
-            let lower = cmd_tok.value.to_ascii_lowercase();
-            let trimmed = lower.trim_start_matches('@');
-            if CONTROL_KEYWORDS.contains(&trimmed) || trimmed.starts_with("::") {
-                return None;
-            }
+        let command = first_command_token(&tokens)?;
+        if CONTROL_KEYWORDS.contains(&command.as_str()) || command.starts_with("::") {
+            return None;
         }
         if matched.is_none()
-            && let Some(inv) = parse_agy_fast_cli_segment(seg)
+            && let Some(inv) = parse_agy_fast_cli_tokens(&tokens, CliSource::Hook)
         {
             matched = Some(inv.tool);
         }
@@ -406,28 +439,28 @@ pub(super) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static
 }
 
 /// Resolve the first executable command token in a segment after stripping shell redirections,
-/// leading `VAR=val` assignments, and `builtin` / `command` wrapper prefixes.
-fn first_command_token(tokens: &[CliSegmentToken]) -> Option<&CliSegmentToken> {
+/// leading `VAR=val` assignments, and `builtin` / `command` / `time` wrapper prefixes.
+fn first_command_token(tokens: &[CliSegmentToken]) -> Option<String> {
     let mut i = 0usize;
     while let Some(tok) = tokens.get(i) {
-        if !tok.starts_quoted && re_is_match(&ANY_REDIRECT_TOKEN_RE, &tok.value) {
-            if re_is_match(&BARE_REDIRECT_OP_RE, &tok.value) {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
         if !tok.starts_quoted && re_is_match(&ENV_ASSIGN_TOKEN_RE, &tok.value) {
             i += 1;
             continue;
         }
-        if !tok.starts_quoted
-            && (tok.value.eq_ignore_ascii_case("builtin")
-                || tok.value.eq_ignore_ascii_case("command"))
-        {
+        // Shells resolve builtins after quote removal. Backslashes may also escape letters
+        // in POSIX command names. Keep the original path intact for CLI parsing on Windows.
+        let command = tok
+            .value
+            .replace('\\', "")
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if command.contains(['<', '>', '$']) {
+            return None;
+        }
+        if matches!(command.as_str(), "builtin" | "command" | "time") {
             i += 1;
             while let Some(arg) = tokens.get(i) {
-                if !arg.starts_quoted && arg.value.starts_with('-') {
+                if arg.value.starts_with('-') {
                     i += 1;
                     if arg.value == "--" {
                         break;
@@ -438,7 +471,7 @@ fn first_command_token(tokens: &[CliSegmentToken]) -> Option<&CliSegmentToken> {
             }
             continue;
         }
-        return Some(tok);
+        return Some(command);
     }
     None
 }

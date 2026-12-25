@@ -183,14 +183,11 @@ mod tests {
     use super::compute_telemetry_fingerprint;
 
     #[test]
-    fn telemetry_fingerprint_tracks_hook_attribution_segments_and_ignores_locks() {
-        let Ok(dir) = tempfile::tempdir() else {
-            return;
-        };
+    fn telemetry_fingerprint_tracks_hook_attribution_segments_and_ignores_locks()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
         let telem = dir.path().join("telemetry");
-        if fs::create_dir_all(&telem).is_err() {
-            return;
-        }
+        fs::create_dir_all(&telem)?;
         let sources = vec![TelemetrySource {
             label: "test".to_owned(),
             paths: TelemetryPaths {
@@ -203,20 +200,21 @@ mod tests {
         let fp0 = compute_telemetry_fingerprint(&sources);
         assert_eq!(fp0.file_count, 0);
 
-        let _ = fs::write(telem.join(".rotate-hook-attr.lock"), b"");
+        fs::write(telem.join(".rotate-hook-attr.lock"), b"")?;
         assert_eq!(compute_telemetry_fingerprint(&sources), fp0);
 
-        let _ = fs::write(telem.join(HOOK_ATTRIBUTION_SEGMENT_NAME), b"{}\n");
+        fs::write(telem.join(HOOK_ATTRIBUTION_SEGMENT_NAME), b"{}\n")?;
         let fp1 = compute_telemetry_fingerprint(&sources);
         assert_ne!(fp1, fp0);
         assert_eq!(fp1.file_count, 1);
 
-        let _ = fs::write(
+        fs::write(
             telem.join("hook-attributions.1700000000.abcdef.jsonl"),
             b"{}\n",
-        );
+        )?;
         let fp2 = compute_telemetry_fingerprint(&sources);
         assert_ne!(fp2, fp1);
         assert_eq!(fp2.file_count, 2);
+        Ok(())
     }
 }
