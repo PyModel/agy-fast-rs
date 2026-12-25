@@ -22,10 +22,8 @@ fn s5_multi_window_json_cache_hits_without_evicting_other_windows()
         poll_interval_ms: 500,
     })?;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !server.state.transcript_ready.load(Ordering::Acquire) && Instant::now() < deadline {
-        let seq = server.state.current_notify_seq();
-        let _ = server.state.wait_for_change(seq, Duration::from_millis(50));
+    if let Some(h) = server.scan_handle.take() {
+        let _ = h.join();
     }
     assert!(server.state.transcript_ready.load(Ordering::Acquire));
 
@@ -110,10 +108,8 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
         poll_interval_ms: 500,
     })?;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !server.state.transcript_ready.load(Ordering::Acquire) && Instant::now() < deadline {
-        let seq = server.state.current_notify_seq();
-        let _ = server.state.wait_for_change(seq, Duration::from_millis(50));
+    if let Some(h) = server.scan_handle.take() {
+        let _ = h.join();
     }
     assert!(server.state.transcript_ready.load(Ordering::Acquire));
 

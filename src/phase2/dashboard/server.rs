@@ -307,8 +307,9 @@ impl SharedDashboardState {
                 .ok()
                 .and_then(|list| find_window(&list, key))
         });
+        let init_key = WindowCacheKey::from_window(self.initial_window);
         let needs_refresh = match cached_win.as_deref() {
-            None => wait_for_transcripts || filter.window != self.initial_window,
+            None => wait_for_transcripts || key != init_key,
             Some(cw) => cw.window != filter.window,
         };
         if needs_refresh {
@@ -381,7 +382,8 @@ impl SharedDashboardState {
             && filter.session_kind.is_none();
         let key = WindowCacheKey::from_window(filter.window);
         if is_unfiltered {
-            let needs_ensure = if wait_for_transcripts || filter.window != self.initial_window {
+            let init_key = WindowCacheKey::from_window(self.initial_window);
+            let needs_ensure = if wait_for_transcripts || key != init_key {
                 true
             } else {
                 self.windows

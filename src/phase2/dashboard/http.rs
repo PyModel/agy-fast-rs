@@ -189,6 +189,40 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn resolve_relative_days_window(
+    days: u64,
+    until_ms: Option<i64>,
+    default_window: DashboardTimeWindow,
+) -> DashboardTimeWindow {
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0);
+    // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
+    let bucketed_now = now - now.rem_euclid(60_000);
+    let expected_since = bucketed_now.saturating_sub(
+        i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400_000),
+    );
+    if until_ms.is_none()
+        && default_window.days == Some(days)
+        && default_window.until_ms.is_none()
+        && default_window
+            .since_ms
+            .is_some_and(|s| expected_since.abs_diff(s) < 60_000)
+    {
+        default_window
+    } else {
+        DashboardTimeWindow {
+            since_ms: Some(expected_since),
+            until_ms,
+            days: Some(days),
+        }
+    }
+}
+
 #[inline(never)]
 pub(super) fn parse_query_filter(
     query: &str,
@@ -278,30 +312,7 @@ pub(super) fn parse_query_filter(
             return Err("Cannot combine days and since".to_owned());
         }
         if let Some(d) = days {
-            let now = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|dur| i64::try_from(dur.as_millis()).ok())
-                .unwrap_or(0);
-            // Quantize relative windows to whole minutes so repeated queries reuse cache slots.
-            let bucketed_now = now - now.rem_euclid(60_000);
-            let expected_since = bucketed_now
-                .saturating_sub(i64::try_from(d).unwrap_or(7).saturating_mul(86_400_000));
-            if until_ms.is_none()
-                && default_window.days == days
-                && default_window.until_ms.is_none()
-                && default_window
-                    .since_ms
-                    .is_some_and(|s| expected_since.saturating_sub(s).abs() < 60_000)
-            {
-                default_window
-            } else {
-                DashboardTimeWindow {
-                    since_ms: Some(expected_since),
-                    until_ms,
-                    days,
-                }
-            }
+            resolve_relative_days_window(d, until_ms, default_window)
         } else {
             if let (Some(s), Some(u)) = (since_ms, until_ms)
                 && s > u
@@ -314,6 +325,12 @@ pub(super) fn parse_query_filter(
                 days,
             }
         }
+    } else if let Some(d) = default_window.days
+        && default_window.until_ms.is_none()
+    {
+        // Keep bare `/api/snapshot` aligned with explicit `?days=N` so open tabs never
+        // drift to stale launch-time bounds or ping-pong the shared RelativeDays cache slot.
+        resolve_relative_days_window(d, None, default_window)
     } else {
         default_window
     };
