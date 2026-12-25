@@ -10,7 +10,7 @@
         ? (expanded ? "Close navigation menu" : "Open navigation menu")
         : (expanded ? "Collapse sidebar" : "Expand sidebar");
       sa(toggle, "aria-label", alert ? label + " (diagnostics alert)" : label);
-      toggle.title = alert ? tip + " — diagnostics alert" : tip;
+      toggle.title = alert ? tip + " (diagnostics alert)" : tip;
     },
     bindSidebar = () => {
       const shell = q1(D, ".sh0"), toggle = $("sidebar-toggle");
@@ -60,6 +60,7 @@
     ISSUE_URL_LIMIT = 6000,
     ISSUE_BUNDLE_SOFT_LIMIT = 4800,
     BUG_ICON_D = "M9.5 4.8 8 3M14.5 4.8 16 3M9 7.5a3 3 0 0 1 6 0M7.5 11.5a4.5 4 0 0 1 9 0v3.5a4.5 4.5 0 0 1-9 0v-3.5ZM12 7.5v12M7.5 10 4.5 8.5M16.5 10l3-1.5M7.5 13H4M16.5 13H20M7.5 16 4.5 18M16.5 16l3 2",
+    TRASH_ICON_D = "M4 6h16M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M18 6l-.8 13a2 2 0 0 1-2 1.8H8.8a2 2 0 0 1-2-1.8L6 6M10 10.5v6M14 10.5v6",
     EXT_ICON_D = "M14 5h5v5M10 14 19 5M19 14v5H5V5h5",
     iconSvg = d => {
       const g = sv("svg", {viewBox: "0 0 24 24", "aria-hidden": "true"});
@@ -202,12 +203,7 @@
           title,
           body: parts.join("\n"),
           searchUrl: buildSearchUrl(`is:issue ${tool} ${code}`),
-          badges: [
-            {text: code, cls: "r"},
-            {text: tool, cls: ""},
-            {text: surface, cls: ""},
-            ...(rt.version ? [{text: "v" + rt.version, cls: ""}] : [])
-          ]
+          badges: [{text: code, cls: "r"}]
         };
       }
       // Consolidated diagnostics bundle report
@@ -298,9 +294,8 @@
         : (anomalies.driftCount ? "is:issue conservation drift" : "is:issue diagnostics");
       const badges = [];
       if (groups.length) badges.push({text: `${fi(visible.length)} errors`, cls: "r"});
-      if (anomalies.driftCount) badges.push({text: "drift", cls: "r"});
+      else if (anomalies.driftCount) badges.push({text: "drift", cls: "r"});
       else if (anomalies.hasAny) badges.push({text: "health alert", cls: "a"});
-      if (rt.version) badges.push({text: "v" + rt.version, cls: ""});
       return {title, body, searchUrl: buildSearchUrl(searchQuery), badges};
     },
     issueState = {ctx: null, dirty: false, triggerId: "", statusTimer: 0},
@@ -335,7 +330,7 @@
         openLink.dataset.overflow = "1";
         clr(openLink);
         openLink.append(D.createTextNode("Open blank issue"), iconSvg(EXT_ICON_D));
-        budgetEl.textContent = `Over URL limit (${fi(len)}/${fi(ISSUE_URL_LIMIT)}) — copy Markdown, then paste`;
+        budgetEl.textContent = `Over URL limit (${fi(len)}/${fi(ISSUE_URL_LIMIT)}). Copy Markdown, then paste.`;
         budgetEl.className = "mn idlg-over";
       } else {
         openLink.href = exactUrl;
@@ -348,7 +343,7 @@
       const findings = privacyFindings(title + "\n" + body);
       warnEl.hidden = !findings.length;
       warnEl.textContent = findings.length
-        ? `Possible ${findings.join(", ")} detected in draft — review or redact before posting.`
+        ? `Possible ${findings.join(", ")} detected in draft. Review or redact before posting.`
         : "";
       const resetBtn = $("issue-reset");
       if (resetBtn) resetBtn.hidden = !issueState.dirty;
@@ -386,7 +381,7 @@
           return;
         }
         if (bodyEl) { bodyEl.focus(); bodyEl.select(); }
-        setIssueStatus("Copy blocked — press Cmd/Ctrl+C.", 5000);
+        setIssueStatus("Copy blocked. Press Cmd/Ctrl+C.", 5000);
       };
       const fallback = () => {
         try {
@@ -496,7 +491,9 @@
         rDiag(s, keepFocus ? (through ? "restore-errors" : "clear-errors") : "");
         updateDot(s);
       };
-      heading.append(H("Errors"), actions);
+      const line = sv("svg", {class: "error-line", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true"});
+      A(line, sv("line", {x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
+      heading.append(H("Errors"), line, actions);
       if (errorView.through) {
         const restore = el("button", "bq", "Show all errors");
         restore.type = "button";
@@ -505,10 +502,11 @@
         actions.append(el("span", "ry", "Hidden through " + fz(errorView.through)), restore);
       }
       if (latest > 0) {
-        const clear = el("button", "bt", "Clear old errors");
+        const clear = el("button", "bt bt-ic");
         clear.type = "button";
         clear.id = "clear-errors";
         clear.title = "Hide errors through the latest row across all filters. Keep telemetry and totals.";
+        clear.append(iconSvg(TRASH_ICON_D), el("span", "", "Clear old errors"));
         on(clear, "click", e => change(latest, p.contains(D.activeElement) || e.detail === 0));
         actions.append(clear);
       }
