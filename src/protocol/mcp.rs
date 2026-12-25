@@ -244,6 +244,7 @@ struct ServerInner {
     roots_timeout_ms: u64,
     max_frame_bytes: usize,
     state: Mutex<ServerState>,
+    delivery_barrier: Arc<tokio::sync::Mutex<()>>,
     roots_notify: Notify,
     tool_semaphore: Arc<Semaphore>,
     pending_tool_semaphore: Arc<Semaphore>,
@@ -398,11 +399,17 @@ impl McpStdioServer {
                 roots_timeout_ms,
                 max_frame_bytes,
                 state: Mutex::new(ServerState::default()),
+                delivery_barrier: Arc::default(),
                 roots_notify: Notify::new(),
                 tool_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TOOLS)),
                 pending_tool_semaphore: Arc::new(Semaphore::new(MAX_PENDING_TOOL_CALLS)),
             }),
         }
+    }
+
+    /// Wait on this barrier before consulting state published by a delivery callback.
+    pub(crate) fn delivery_barrier(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.inner.delivery_barrier)
     }
 
     /// Register a tool in deterministic insertion order for `tools/list`.
@@ -541,6 +548,13 @@ impl McpStdioServer {
                         frame_buf.extend_from_slice(serialized.as_bytes());
                         frame_buf.push(b'\n');
                     }
+                    // A peer can see the last byte before flush completes. Keep dependent
+                    // reads behind this frame until its callbacks run or the write fails.
+                    let _delivery = if frame.deliveries.is_empty() {
+                        None
+                    } else {
+                        Some(self.inner.delivery_barrier.lock().await)
+                    };
                     if output.write_all(&frame_buf).await.is_err() || output.flush().await.is_err()
                     {
                         break;

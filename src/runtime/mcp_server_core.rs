@@ -816,6 +816,7 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
 
     if should_register(AgyFastToolName::ReadSlices) {
         let history = crate::utils::read_session::SharedReadSession::default();
+        let delivery = server.delivery_barrier();
         let def_shared = Arc::clone(&shared);
         server.register_tool(
             McpToolDefinitionProvider::Dynamic(Arc::new(move || {
@@ -827,7 +828,12 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                 AgyFastToolName::ReadSlices,
                 move |args_map, cwd| {
                     let history = Arc::clone(&history);
+                    let delivery = Arc::clone(&delivery);
                     async move {
+                        let delta = args_map.get("delta") == Some(&Value::Bool(true));
+                        if delta {
+                            drop(delivery.lock().await);
+                        }
                         let call_stats = crate::utils::telemetry::current_call_stats();
                         match tokio::task::spawn_blocking(move || {
                             let _guard =
@@ -841,7 +847,9 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
                         .await
                         {
                             Ok((res, session)) => {
-                                crate::protocol::mcp::on_delivery(move || session.commit());
+                                if delta {
+                                    crate::protocol::mcp::on_delivery(move || session.commit());
+                                }
                                 res.into()
                             }
                             Err(err) => McpToolResult {
