@@ -55,6 +55,35 @@
     },
     errorKey = "agy_fast_errors_through",
     errorView = {through: 0},
+    diagOpen = {recs: false, cache: false},
+    diagFold = (key, title, meta, content) => {
+      const open = !!diagOpen[key];
+      const wrap = el("div", "diag-fold" + (open ? " open" : ""));
+      const btn = el("button", "diag-ft");
+      btn.type = "button";
+      btn.id = "diag-toggle-" + key;
+      const panelId = "diag-panel-" + key;
+      sa(btn, "aria-expanded", String(open));
+      sa(btn, "aria-controls", panelId);
+      const chev = sv("svg", {viewBox: "0 0 16 16", class: "diag-chev", "aria-hidden": "true"});
+      A(chev, sv("path", {d: "M4 6l4 4 4-4"}));
+      btn.append(el("span", "diag-fl", title), el("span", "diag-fm mn", meta), chev);
+      const fw = el("div", "diag-fw"), fi0 = el("div", "diag-fi"), fb = el("div", "diag-fb");
+      fw.id = panelId;
+      fw.inert = !open;
+      A(fb, content);
+      A(fi0, fb);
+      A(fw, fi0);
+      on(btn, "click", () => {
+        const next = !diagOpen[key];
+        diagOpen[key] = next;
+        wrap.classList.toggle("open", next);
+        sa(btn, "aria-expanded", String(next));
+        fw.inert = !next;
+      });
+      wrap.append(btn, fw);
+      return wrap;
+    },
     ISSUE_ORIGIN = "https://github.com/PyModel/agy-fast-rs/issues",
     ISSUE_NEW_URL = ISSUE_ORIGIN + "/new",
     ISSUE_URL_LIMIT = 6000,
@@ -492,7 +521,8 @@
         updateDot(s);
       };
       const line = sv("svg", {class: "error-line", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true"});
-      A(line, sv("line", {x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
+      A(line, sv("line", {class: "el-base", x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
+      A(line, sv("line", {class: "el-flow", x1: "0", y1: "6", x2: "100", y2: "6", "vector-effect": "non-scaling-stroke"}));
       heading.append(H("Errors"), line, actions);
       if (errorView.through) {
         const restore = el("button", "bq", "Show all errors");
@@ -543,7 +573,29 @@
     rDiag=(s, nextFocus)=>{
       const modalOpen = issueModalOpen();
       const p=$("p3"), hadFocus = !modalOpen && p.contains(D.activeElement), target = nextFocus || (hadFocus ? D.activeElement.id : "");
-      clr(p);const u=s.telemetry.summary||{},rc=s.recommendations||[];p.append(H("Recommendations"));if(!rc.length)A(p,el("div","em","None."));else{const l=el("div","rl");for(const r of rc){const wn=r.severity==="warn",i=el("div","ri"+(wn?" rw":"")),hd=el("div","rt");hd.append(bg(r.severity,wn?"a":"b"),el("span","",r.id+" — "+r.evidence));i.append(hd,el("code","rc",r.command),el("p","ry",r.rationale));A(l,i)}A(p,l)}const a=s.transcripts.metrics&&s.transcripts.metrics.cacheMissAttribution;if(a)p.append(H("Cache misses"),tbl("Cause|Count#","Total:total|Plan:planModeSwitch|Model:modelSwitch|Retry:errorRetry|Slow:activeSlowGap|Idle:idleOrWaitGap|Wake:asyncWakeupFast|Prefix:fastReplicaOrPrefixMiss|Compact:compactionResets|Dilution:contextDilutionTurns".split("|").map(z=>{const[k,f]=z.split(":");return[k,fi(a[f])]})));renderErrors(p,s);p.append(H("Slowest"),tbl("UTC|Tool|Surface|Total#|Verify#|Batch#|Emit#|OK",(u.slowest||[]).map(e=>[fz(e.tsMs),e.tool,e.surface,fm(e.totalUs),fm(e.verifyUs),fi(e.batchSize),fi(e.emittedBytes),bg(e.ok?"yes":"no",e.ok?"g":"r")])));
+      clr(p);
+      const u=s.telemetry.summary||{},rc=s.recommendations||[];
+      let recContent;
+      if(!rc.length)recContent=el("div","em","None.");
+      else{
+        recContent=el("div","rl");
+        for(const r of rc){
+          const wn=r.severity==="warn",i=el("div","ri"+(wn?" rw":"")),hd=el("div","rt");
+          hd.append(bg(r.severity,wn?"a":"b"),el("span","",r.id+" — "+r.evidence));
+          i.append(hd,el("code","rc",r.command),el("p","ry",r.rationale));
+          A(recContent,i);
+        }
+      }
+      const warns=rc.filter(r=>r.severity==="warn").length;
+      const recMeta=!rc.length?"None":(rc.length===1?"1 item":`${fi(rc.length)} items`)+(warns?` · ${fi(warns)} warn`:"");
+      A(p,diagFold("recs","Recommendations",recMeta,recContent));
+      const a=s.transcripts.metrics&&s.transcripts.metrics.cacheMissAttribution;
+      if(a){
+        const cacheTbl=tbl("Cause|Count#","Total:total|Plan:planModeSwitch|Model:modelSwitch|Retry:errorRetry|Slow:activeSlowGap|Idle:idleOrWaitGap|Wake:asyncWakeupFast|Prefix:fastReplicaOrPrefixMiss|Compact:compactionResets|Dilution:contextDilutionTurns".split("|").map(z=>{const[k,f]=z.split(":");return[k,fi(a[f])]}));
+        A(p,diagFold("cache","Cache misses",`${fi(a.total)} total`,cacheTbl));
+      }
+      renderErrors(p,s);
+      p.append(H("Slowest"),tbl("UTC|Tool|Surface|Total#|Verify#|Batch#|Emit#|OK",(u.slowest||[]).map(e=>[fz(e.tsMs),e.tool,e.surface,fm(e.totalUs),fm(e.verifyUs),fi(e.batchSize),fi(e.emittedBytes),bg(e.ok?"yes":"no",e.ok?"g":"r")])));
       if (!modalOpen && (nextFocus || hadFocus)) ((target && $(target)) || $("t3"))?.focus({preventScroll:true});
     },
     rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};if(!S.wh&&s.window){S.wh=1;const w=s.window;S.win=w.days===1?"24h":w.days===7?"7d":w.days===30?"30d":"all"}$("wsel").value=S.win||"all";const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal(S.win==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},fetCal=()=>{if(S.off||S.win==="all")return;const k=qs("all");if(S.calKey===k&&S.cal)return;const sq=++S.cseq;fetch("/api/snapshot?"+k,{cache:"no-store"}).then(r=>r.ok?r.json():null).then(c=>{if(c&&sq===S.cseq){S.cal=c;S.calKey=k;if(S.snap)rCal(c,S.cMap)}}).catch(()=>{})},fet=()=>{const sq=++S.seq,q=qs();fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store"}).then(r=>{if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}).then(s=>{if(sq===S.seq){er("");ren(s);fetCal()}}).catch(e=>{if(sq===S.seq){er(e.message||e+"");st("error","Disconnected")}})},con=()=>{if(S.off||typeof EventSource==="undefined")return;if(S.es)S.es.close();const q=qs(),es=new EventSource("/api/events"+(q?"?"+q:""));S.es=es;on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});on(es,"snapshot",e=>{if(S.es!==es)return;try{S.seq++;er("");ren(JSON.parse(e.data))}catch{}});es.onerror=()=>{if(S.es===es&&!S.off)st("error","Reconnecting…")}},go=()=>{if(S.off)return;S.snap=null;$("btn-export-json").disabled=1;for(const[id,k]of FS)$(id).value=S.f[k]||"";$("wsel").value=S.win||"all";syncDd();fet();con()},bind=()=>{

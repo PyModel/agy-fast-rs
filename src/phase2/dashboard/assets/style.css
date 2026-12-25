@@ -6,18 +6,32 @@
 .error-heading{margin-block:16px 8px;gap:12px}
 .error-heading .sh{margin:0;flex:none}
 .error-heading .ry{margin:0}
+.diag-fold{margin-block-end:8px}
+.diag-ft{inline-size:100%;min-block-size:36px;padding-inline:12px;padding-block:8px;border:1px solid var(--b);border-radius:8px;background:var(--i);color:var(--x);display:flex;align-items:center;gap:8px;text-align:start;cursor:pointer}
+.diag-fl{font-size:.83rem;font-weight:650}
+.diag-fm{margin-inline-start:auto;font-size:.75rem;color:var(--m)}
+.diag-chev{inline-size:16px;block-size:16px;flex:none;color:var(--m)}
+.diag-fold.open>.diag-ft .diag-chev{transform:rotate(180deg);color:var(--x)}
+.diag-fw{display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden}
+.diag-fold.open>.diag-fw{grid-template-rows:1fr;opacity:1;visibility:visible}
+.diag-fi{min-block-size:0;overflow:clip}
+.diag-fb{padding-block-start:8px}
 .error-line{flex:1 1 24px;min-inline-size:24px;block-size:12px;color:color-mix(in oklch,var(--m) 28%,var(--b));overflow:visible}
-.error-line line{stroke-width:1.25}
-.error-heading:has(#clear-errors:is(:hover,:focus-visible)) .error-line{color:color-mix(in oklch,var(--br) 65%,var(--b))}
+.error-line .el-base{stroke-width:1.25}
+.error-line .el-flow{stroke:var(--rd);stroke-width:1.75;stroke-dasharray:10 8;opacity:0}
+.error-heading:has(#clear-errors:is(:hover,:focus-visible)) .error-line{color:var(--rd)}
 #wa-m{mask-type:alpha}
 .wa{inline-size:32px;block-size:32px;border-radius:8px;background:#101318;border:1px solid var(--b);overflow:hidden}
 .wa svg{inline-size:24px;block-size:24px;stroke:none}
 @media (hover:hover) and (pointer:fine){
   #sidebar-toggle:hover{background:var(--i);border-color:var(--b);color:var(--x)}
   .error-heading :is(.bt,.bq):hover:not(:disabled){border-color:var(--br);color:var(--br)}
+  .diag-ft:hover{border-color:var(--br)}
+  .diag-ft:hover .diag-chev{color:var(--x)}
   .nb:hover:not(.on){background:var(--i);color:var(--x)}
 }
 #sidebar-toggle:active,.error-heading button:active,.nb:active{transform:scale(.97)}
+.diag-ft:active{transform:scale(.99)}
 @media (width > 920px){
   #sidebar-toggle .ic-mb{display:none}
   .sn-w{display:contents}
@@ -76,7 +90,6 @@
   .compact .sn{opacity:0;visibility:hidden;pointer-events:none}
   #sidebar-toggle{position:relative}
   .compact #sidebar-toggle[data-alert]::after{content:"";position:absolute;inset-block-start:2px;inset-inline-end:2px;inline-size:7px;block-size:7px;border-radius:50%;background:var(--rd);box-shadow:0 0 0 1.5px var(--s)}
-  .error-heading:has(#restore-errors) .error-line{display:none}
   @media (prefers-reduced-motion:no-preference){
     .sb-ready .sn-w{transition:grid-template-rows 220ms var(--ease-drawer)}
     .sb-ready .sn{transition:opacity 160ms var(--ease-out),visibility 220ms}
@@ -107,9 +120,16 @@ td.wrap{overflow-wrap:anywhere}
   .idlg{translate:0 .5rem}
   .idlg[open]{translate:0 0}
   @starting-style{.idlg[open]{translate:0 .5rem}}
-  .err-bug,#issue-close,#issue-copy,#issue-open,#issue-reset,#clear-errors,#report-errors{transition:transform 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out}
+  .err-bug,#issue-close,#issue-copy,#issue-open,#issue-reset,#clear-errors,#report-errors{transition:transform 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out,background-color 140ms ease-out}
   .error-line{transition:color 160ms var(--ease-out)}
+  .error-line .el-flow{transition:opacity 160ms var(--ease-out)}
+  .error-heading:has(#clear-errors:is(:hover,:focus-visible)) .error-line{color:color-mix(in oklch,var(--rd) 30%,var(--b))}
+  .error-heading:has(#clear-errors:is(:hover,:focus-visible)) .el-flow{opacity:1;animation:el-flow .55s linear infinite}
+  .diag-ft{transition:border-color 140ms var(--ease-out),transform 140ms var(--ease-out)}
+  .diag-chev{transition:transform 200ms var(--ease-out),color 140ms var(--ease-out)}
+  .diag-fw{transition:grid-template-rows 220ms var(--ease-drawer),opacity 160ms var(--ease-out),visibility 220ms}
 }
+@keyframes el-flow{from{stroke-dashoffset:18}to{stroke-dashoffset:0}}
 .idlg-box{display:flex;flex-direction:column;max-block-size:min(88dvh,760px)}
 .idlg-hd,.idlg-ft{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-inline:16px;padding-block:12px}
 .idlg-hd{border-block-end:1px solid var(--b)}
@@ -134,7 +154,7 @@ td.wrap{overflow-wrap:anywhere}
 .idlg-over{color:var(--am);font-weight:600}
 #issue-status{font-size:.75rem}
 @media (hover:hover) and (pointer:fine){
-  .err-bug:hover:not(:disabled){border-color:var(--rd);color:var(--rd);background:var(--rb)}
+  .err-bug:hover:not(:disabled),#clear-errors:hover:not(:disabled){border-color:var(--rd);color:var(--rd);background:var(--rb)}
   #issue-close:hover,#issue-copy:hover,#issue-reset:hover{border-color:var(--br);color:var(--br)}
   .idlg-lk:hover{color:var(--br)}
   .idlg-open:hover{opacity:.9}
@@ -142,6 +162,9 @@ td.wrap{overflow-wrap:anywhere}
 .err-bug:active,#issue-close:active,#issue-copy:active,#issue-open:active,#issue-reset:active,#report-errors:active{transform:scale(.97)}
 @media (pointer:coarse){
   .err-bug{inline-size:36px;block-size:36px}
+}
+@media (max-width:1120px){
+  .error-heading:has(#restore-errors) .error-line{display:none}
 }
 @media (max-width:640px){
   .error-line{display:none}
