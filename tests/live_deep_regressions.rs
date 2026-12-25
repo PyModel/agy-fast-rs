@@ -759,6 +759,10 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
             .args(["routing-hook", "--finish-sweep", lease])
             .output()?;
         assert!(output.status.success());
+        assert!(
+            routing_dir.join(".prune-lock").is_file(),
+            "missing sweep lock"
+        );
         assert_eq!(tail.exists(), retained, "lease {lease}");
     }
     Ok(())
