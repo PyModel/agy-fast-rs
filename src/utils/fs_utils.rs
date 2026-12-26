@@ -184,7 +184,7 @@ pub(crate) fn read_regular_file_nofollow_bounded(
     }
     if meta.len() > max_bytes {
         return Err(Error::new(
-            ErrorKind::InvalidData,
+            ErrorKind::FileTooLarge,
             "file exceeds maximum allowed size",
         ));
     }
@@ -194,7 +194,7 @@ pub(crate) fn read_regular_file_nofollow_bounded(
         .read_to_end(&mut buf)?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(Error::new(
-            ErrorKind::InvalidData,
+            ErrorKind::FileTooLarge,
             "file exceeds maximum allowed size",
         ));
     }
@@ -206,9 +206,20 @@ pub(crate) fn read_regular_file_nofollow_prefix(
     path: &Path,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
+    read_opened_prefix(open_regular_file_sync(path, true)?, max_bytes)
+}
+
+/// Reads at most `max_bytes` from the start of a regular file (following symlinks).
+pub(crate) fn read_regular_file_prefix(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    read_opened_prefix(open_regular_file_sync(path, false)?, max_bytes)
+}
+
+fn read_opened_prefix(
+    (file, meta): (std::fs::File, std::fs::Metadata),
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
-    let (file, meta) = open_regular_file_sync(path, true)?;
     let cap_hint = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap_hint.saturating_add(1));
     file.take(max_bytes).read_to_end(&mut buf)?;
@@ -226,7 +237,7 @@ pub(crate) fn read_regular_file_bounded(
     let (file, meta) = open_regular_file_sync(path, false)?;
     if meta.len() > max_bytes {
         return Err(Error::new(
-            ErrorKind::InvalidData,
+            ErrorKind::FileTooLarge,
             "file exceeds maximum allowed size",
         ));
     }
@@ -237,7 +248,7 @@ pub(crate) fn read_regular_file_bounded(
         .read_to_end(&mut buf)?;
     if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(Error::new(
-            ErrorKind::InvalidData,
+            ErrorKind::FileTooLarge,
             "file exceeds maximum allowed size",
         ));
     }

@@ -2,8 +2,8 @@ use super::dedup::prepare_match_set;
 use super::smart::{EnclosingSectionOpts, SymbolSectionOpts};
 use super::{
     ContentSearchResult, DEFAULT_TEXT_MATCHES, ExecutedQuerySection, FileLines, ListedPath,
-    MAX_CONTEXT_LINES, Map, MatchSection, OutputMode, PERMISSION_DENIED_WARNING, Path, PathBuf,
-    PathListing, QueryBudgetContext, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
+    MAX_CONTEXT_LINES, Map, MatchSection, OutputMode, Path, PathBuf, PathListing,
+    QueryBudgetContext, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
     build_enclosing_section, build_symbol_regex_pattern, build_symbol_section, clamp_usize_opt,
     format_did_you_mean_suffix_sync, format_matched_file_header, js_trim, non_null,
     non_null_non_empty_str, resolve_path, run_bm25_query, run_content_search_in_process,
@@ -302,19 +302,17 @@ pub(super) async fn render_content_query_section(
     } else {
         ""
     };
-    let perm_note = if res.permission_denied {
-        PERMISSION_DENIED_WARNING
-    } else {
-        ""
-    };
+    let unsearched_note = res.unsearched_note();
 
-    if res.files.is_empty() && (summary_mode || !is_symbol) {
+    if res.files.is_empty() && (summary_mode || !is_symbol || !unsearched_note.is_empty()) {
         let body = if res.budget_exceeded {
             "(no matches before scan budget reached — narrow 'path' or 'glob')"
-        } else {
+        } else if unsearched_note.is_empty() {
             "(no matches)"
+        } else {
+            "(no matches in the files that were searched)"
         };
-        return ExecutedQuerySection::fixed(format!("{header}\n{body}{perm_note}"));
+        return ExecutedQuerySection::fixed(format!("{header}\n{body}{unsearched_note}"));
     }
 
     if summary_mode {
@@ -344,7 +342,7 @@ pub(super) async fn render_content_query_section(
             },
             is_ranked: false,
             is_requested: query.max_results.is_some(),
-            footer: format!("{footer}{perm_note}"),
+            footer: format!("{footer}{unsearched_note}"),
         }
         .into();
     }
@@ -368,7 +366,7 @@ pub(super) async fn render_content_query_section(
         };
         return build_enclosing_section(header, base_cwd, res.files.as_slice(), &enc_opts)
             .await
-            .with_warning(perm_note);
+            .with_warning(unsearched_note);
     }
 
     if is_symbol {
@@ -382,7 +380,7 @@ pub(super) async fn render_content_query_section(
         };
         let sec = build_symbol_section(header, res.files.as_slice(), &sym_opts);
         return ExecutedQuerySection::with_custom_fit(sec.text, sec.custom_fit)
-            .with_warning(perm_note);
+            .with_warning(unsearched_note);
     }
 
     let budget_notice = if res.budget_exceeded {
@@ -435,7 +433,7 @@ pub(super) async fn render_content_query_section(
         is_capped: res.truncated,
         context_lines,
         max_text: requested_max,
-        footer: format!("{dedup_note}{budget_notice}{perm_note}"),
+        footer: format!("{dedup_note}{budget_notice}{unsearched_note}"),
     }
     .into()
 }

@@ -1,6 +1,7 @@
 //! In-process `text` and `regex` content search (`src/tools/batch-search.ts`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -12,8 +13,8 @@ use tokio::task::JoinSet;
 
 use crate::utils::fs_utils::{
     DEFAULT_IGNORE_DIR_LIST, DecodeTextBufferOptions, DecodedTextBuffer, TextFileEncoding,
-    WalkOptions, decode_text_buffer, glob_to_regex, is_likely_binary, read_regular_file_bounded,
-    relative_path, resolve_path, to_posix_path, walk_files_sync,
+    WalkOptions, decode_text_buffer, detect_utf16_bom, glob_to_regex, is_likely_binary,
+    read_regular_file_bounded, relative_path, resolve_path, to_posix_path, walk_files_sync,
 };
 use crate::utils::utf16::{cmp_utf16, is_js_whitespace, js_trim, utf16_len};
 use crate::utils::workspace_cache::SharedWalkResult;
@@ -21,7 +22,17 @@ use crate::utils::workspace_cache::SharedWalkResult;
 use super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType, clamp_usize_opt};
 
 pub const MAX_CONTEXT_LINES: usize = 20;
-const MAX_CONTENT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// The largest file that a content search reads. An answer names each file above it.
+const MAX_CONTENT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Files up to this size are indexed and scanned in parallel. Larger ones are read one at a time.
+const MAX_ORDINARY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// How much one scan reads from files above the ordinary size, so that a folder of large data
+/// files cannot use up the time for the source files next to it.
+const MAX_LARGE_FILE_BYTES_PER_SCAN: u64 = 128 * 1024 * 1024;
+/// How long a scan waits for or works on one large file that the query does not name.
+const MAX_LARGE_FILE_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+/// The most files that one search lists.
+const MAX_WALK_FILES: usize = 8000;
 
 pub(crate) const PERMISSION_DENIED_WARNING: &str =
     "\n[warning: skipped unreadable file(s)/dir(s) due to permission denied]";
@@ -114,9 +125,27 @@ pub struct ContentSearchResult {
     pub truncated: bool,
     pub budget_exceeded: bool,
     pub permission_denied: bool,
+    pub skipped: SkippedFiles,
+    /// The folder has more files than one search lists.
+    pub reached_file_limit: bool,
 }
 
 impl ContentSearchResult {
+    /// Names what the answer does not cover. Empty when every file was searched.
+    pub(crate) fn unsearched_note(&self) -> String {
+        let mut note = self.skipped.warning();
+        if self.reached_file_limit {
+            let _ = write!(
+                note,
+                "\n[warning: only the first {MAX_WALK_FILES} files were searched; narrow 'path', 'glob' or 'fileType']"
+            );
+        }
+        if self.permission_denied {
+            note.push_str(PERMISSION_DENIED_WARNING);
+        }
+        note
+    }
+
     /// The answer when the call's time ran out before this query could start.
     fn out_of_budget() -> Self {
         Self {
@@ -707,7 +736,7 @@ pub(crate) fn walk_content_files_sync(
         let walked = walk_files_sync(
             root,
             &WalkOptions {
-                max_files: 8000,
+                max_files: MAX_WALK_FILES,
                 include_hidden,
                 require_git_for_gitignore: true,
                 timeout_ms: Some(walk_remaining_ms),
@@ -730,11 +759,13 @@ pub(crate) fn walk_content_files_sync(
 
 mod scan;
 use scan::{
-    LazyDecodedBuffer, PermissionDenied, ScanPlan, ScannedFile, build_file_matches,
+    FileContents, LazyDecodedBuffer, ReadFile, ScanPlan, ScannedFile, build_file_matches,
     build_scan_plan, read_scannable_file, scan_file_bytes,
 };
 mod pipeline;
 mod single;
+mod skipped;
+use skipped::{SkipReason, SkippedFile, SkippedFiles};
 pub(crate) mod warm;
 pub(crate) use single::{run_content_search_in_process, walk_content_files_for_query_sync};
 mod fused;

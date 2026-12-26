@@ -719,7 +719,7 @@ fn read_existing_gemini_sync(gemini_path: &Path) -> ReadExistingGeminiOutcome {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return ReadExistingGeminiOutcome::Missing;
             }
-            Err(err) if err.kind() == ErrorKind::InvalidData => {
+            Err(err) if err.kind() == ErrorKind::FileTooLarge => {
                 return ReadExistingGeminiOutcome::SkippedSizeCap;
             }
             Err(err) if err.kind() == ErrorKind::InvalidInput => {

@@ -1,18 +1,23 @@
 //! Scans a list of files for one or more queries: one read per file, in display order, on a
 //! bounded set of workers, skipping every file that the content index rules out.
 
+use super::scan::read_large_binary;
 use super::{
     Arc, AtomicBool, AtomicUsize, BTreeMap, CompiledContentFilter, ContentSearchResult,
-    FileMatches, Instant, JoinSet, LazyDecodedBuffer, MAX_CONTEXT_LINES, Ordering, OutputMode,
-    Path, PathBuf, PermissionDenied, ScanPlan, ScannedFile, SearchQuery, SharedWalkResult,
-    TextFileEncoding, build_file_matches, build_scan_plan, clamp_usize_opt, cmp_utf16,
-    read_scannable_file, relative_file, scan_file_bytes,
+    FileContents, FileMatches, Instant, JoinSet, LazyDecodedBuffer, MAX_CONTENT_FILE_BYTES,
+    MAX_CONTEXT_LINES, MAX_LARGE_FILE_BYTES_PER_SCAN, MAX_LARGE_FILE_TIME, MAX_ORDINARY_FILE_BYTES,
+    Ordering, OutputMode, Path, PathBuf, ReadFile, ScanPlan, ScannedFile, SearchQuery,
+    SharedWalkResult, SkipReason, SkippedFile, SkippedFiles, TextFileEncoding, build_file_matches,
+    build_scan_plan, clamp_usize_opt, cmp_utf16, read_scannable_file, relative_file,
+    scan_file_bytes,
 };
 use crate::tools::batch_search::fit::{DEFAULT_TEXT_MATCHES, MAX_LOCATED_MATCHES};
 use crate::utils::telemetry::{TelemetryCacheKind, record_cache_event};
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile};
 use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
 use std::borrow::Cow;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 const FILES_PER_BATCH: usize = 64;
 
@@ -68,6 +73,8 @@ pub(super) struct ScanFiles {
     display: Display,
     /// Whether results may come from, and feed, the content index.
     indexed: bool,
+    /// The query names this one file, so the answer must say why it was not searched.
+    is_named: bool,
 }
 
 enum Display {
@@ -84,6 +91,7 @@ impl ScanFiles {
             order: vec![0],
             display: Display::Each(vec![display]),
             indexed: false,
+            is_named: true,
         }
     }
 
@@ -123,6 +131,7 @@ impl ScanFiles {
             display,
             // Without a change time (or in one-shot CLI mode without disk cache), indexing is wasted work.
             indexed: content_index::should_index(),
+            is_named: false,
         }
     }
 
@@ -156,10 +165,44 @@ struct Scan {
     stop: AtomicBool,
     reused: AtomicUsize,
     indexed: AtomicUsize,
+    large_bytes_left: AtomicU64,
 }
 
-/// The matches of each query, or the files it may not read.
-type BatchHits = Vec<(usize, Result<ScannedFile, PermissionDenied>)>;
+/// The matches of each query, or the files it could not search.
+type BatchHits = Vec<(usize, Result<ScannedFile, SkippedFile>)>;
+
+/// Held while a large file is in memory. One at a time bounds the memory of all searches together.
+struct LargeFileTurn;
+
+static LARGE_FILE_IN_MEMORY: Mutex<bool> = Mutex::new(false);
+static LARGE_FILE_DONE: Condvar = Condvar::new();
+
+impl LargeFileTurn {
+    /// `None` means that other searches kept the turn until `end`.
+    fn wait(end: Instant) -> Option<Self> {
+        let in_memory = LARGE_FILE_IN_MEMORY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let time = end.saturating_duration_since(Instant::now());
+        let (mut in_memory, _) = LARGE_FILE_DONE
+            .wait_timeout_while(in_memory, time, |in_memory| *in_memory)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *in_memory {
+            return None;
+        }
+        *in_memory = true;
+        Some(Self)
+    }
+}
+
+impl Drop for LargeFileTurn {
+    fn drop(&mut self) {
+        *LARGE_FILE_IN_MEMORY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = false;
+        LARGE_FILE_DONE.notify_one();
+    }
+}
 
 struct BatchOutput {
     timed_out: bool,
@@ -167,6 +210,56 @@ struct BatchOutput {
 }
 
 impl Scan {
+    /// Whether no query needs further results, or the time of the call is over.
+    fn is_over(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+
+    /// When the work on one more large file has to end. A file that the query names may use the
+    /// whole call. Among other files, a slow one must not take the time of the rest.
+    fn large_file_end(&self) -> Instant {
+        if self.files.is_named {
+            self.deadline
+        } else {
+            self.deadline.min(Instant::now() + MAX_LARGE_FILE_TIME)
+        }
+    }
+
+    /// Reads a file of any supported size. A large file comes with the turn to keep it in memory,
+    /// and is never indexed.
+    fn read(
+        &self,
+        path: &Path,
+        known: Option<FileStamp>,
+    ) -> Result<(ReadFile, Option<LargeFileTurn>), SkipReason> {
+        let use_index = !self.conditions.is_empty();
+        match read_scannable_file(path, known, use_index, MAX_ORDINARY_FILE_BYTES) {
+            Err(SkipReason::TooLarge) => {}
+            read => return Ok((read?, None)),
+        }
+        // A binary file needs no search, so it must not use up the limits for large files.
+        if let Some(binary) = read_large_binary(path)? {
+            return Ok((binary, None));
+        }
+        let bytes = path.metadata().map_err(|_| SkipReason::Unreadable)?.len();
+        if bytes > MAX_CONTENT_FILE_BYTES {
+            return Err(SkipReason::TooLarge);
+        }
+        if self.large_bytes_left.load(Ordering::Relaxed) < bytes {
+            return Err(SkipReason::LargeFileLimit);
+        }
+        let Some(turn) = LargeFileTurn::wait(self.large_file_end()) else {
+            self.large_bytes_left.store(0, Ordering::Relaxed);
+            return Err(SkipReason::LargeFileLimit);
+        };
+        // Other workers of this scan may have used the budget during the wait.
+        let left = self.large_bytes_left.load(Ordering::Relaxed);
+        let left = left.checked_sub(bytes).ok_or(SkipReason::LargeFileLimit)?;
+        self.large_bytes_left.store(left, Ordering::Relaxed);
+        let read = read_scannable_file(path, None, false, MAX_CONTENT_FILE_BYTES)?;
+        Ok((read, Some(turn)))
+    }
+
     fn scan_batch(&self, range: std::ops::Range<usize>) -> BatchOutput {
         let positions = self.files.order.get(range).unwrap_or(&[]);
         let paths: Vec<PathBuf> = positions.iter().map(|&idx| self.files.path(idx)).collect();
@@ -186,7 +279,7 @@ impl Scan {
         let mut fresh: Vec<(String, IndexedFile)> = Vec::new();
         let mut reread: Vec<(String, FileStamp, Arc<[u8]>)> = Vec::new();
         let mut reused = 0usize;
-        for (n, (&idx, path)) in positions.iter().zip(&paths).enumerate() {
+        'files: for (n, (&idx, path)) in positions.iter().zip(&paths).enumerate() {
             if self.stop.load(Ordering::Relaxed) || self.open_queries.load(Ordering::Relaxed) == 0 {
                 break;
             }
@@ -212,7 +305,15 @@ impl Scan {
                 continue;
             }
             let admitted = |query: &usize| known.is_none_or(|k| k.admits & (1 << *query) != 0);
+            let skip = |queries: Vec<usize>, reason: SkipReason| {
+                let file = self.files.display(idx);
+                queries.into_iter().map(move |query| {
+                    let file = file.clone();
+                    (query, Err(SkippedFile { file, reason }))
+                })
+            };
             let mut unchanged = false;
+            let mut large_file_turn = None;
             let mut text: Option<Cow<'_, [u8]>> = None;
             if let Some(known) = known {
                 let ruled_out = !wanted.iter().any(admitted);
@@ -228,14 +329,30 @@ impl Scan {
                 }
             }
             if !unchanged {
-                let Ok(read) = read_scannable_file(path, known.map(|k| k.stamp), use_index) else {
-                    out.hits
-                        .extend(wanted.into_iter().map(|q| (q, Err(PermissionDenied))));
-                    continue;
+                let read = match self.read(path, known.map(|k| k.stamp)) {
+                    Ok((read, turn)) => {
+                        large_file_turn = turn;
+                        read
+                    }
+                    Err(SkipReason::LargeFileLimit) if self.is_over() => {
+                        out.timed_out = true;
+                        break;
+                    }
+                    Err(reason) => {
+                        out.hits.extend(skip(wanted, reason));
+                        continue;
+                    }
                 };
                 unchanged = read.unchanged;
                 reused += usize::from(unchanged);
-                text = read.text.map(Cow::Owned);
+                text = match read.contents {
+                    FileContents::Text(text) => Some(Cow::Owned(text)),
+                    FileContents::Binary if self.files.is_named => {
+                        out.hits.extend(skip(wanted, SkipReason::Binary));
+                        continue;
+                    }
+                    FileContents::Binary | FileContents::Gone => None,
+                };
                 if let Some(key) = path.to_str() {
                     if let Some(file) = read.fresh {
                         fresh.push((key.to_owned(), file));
@@ -247,6 +364,12 @@ impl Scan {
             let Some(buf) = text else {
                 continue;
             };
+            let file_end = if large_file_turn.is_some() {
+                self.large_file_end()
+            } else {
+                self.deadline
+            };
+            let is_over = || self.is_over() || Instant::now() >= file_end;
             let mut decoded = LazyDecodedBuffer::Unloaded;
             for query in wanted {
                 let Some(spec) = self.specs.get(query) else {
@@ -256,10 +379,23 @@ impl Scan {
                     continue;
                 }
                 let display = self.files.display(idx);
-                if let Some(hit) = scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan) {
-                    out.hits.push((query, Ok(hit)));
+                match scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over) {
+                    Ok(Some(hit)) => out.hits.push((query, Ok(hit))),
+                    Ok(None) => {}
+                    Err(SkipReason::LargeFileLimit) => {
+                        if self.is_over() {
+                            out.timed_out = true;
+                            break 'files;
+                        }
+                        self.large_bytes_left.store(0, Ordering::Relaxed);
+                        out.hits
+                            .extend(skip(vec![query], SkipReason::LargeFileLimit));
+                    }
+                    Err(reason) => out.hits.extend(skip(vec![query], reason)),
                 }
             }
+            drop((buf, decoded));
+            drop(large_file_turn);
         }
         self.reused.fetch_add(reused, Ordering::Relaxed);
         self.indexed.fetch_add(fresh.len(), Ordering::Relaxed);
@@ -288,9 +424,18 @@ struct Collector {
     any_file_truncated: bool,
     cap_reached: bool,
     permission_denied: bool,
+    skipped: SkippedFiles,
 }
 
 impl Collector {
+    fn skip(&mut self, skipped: SkippedFile) {
+        if skipped.reason == SkipReason::PermissionDenied {
+            self.permission_denied = true;
+        } else {
+            self.skipped.add(skipped);
+        }
+    }
+
     fn add(&mut self, spec: &ContentSpec, item: ScannedFile) {
         if spec.summary {
             if self.files.len() == spec.max_results {
@@ -339,6 +484,8 @@ impl Collector {
                 || discovery.truncated,
             budget_exceeded: discovery.budget_exceeded || timed_out,
             permission_denied: self.permission_denied || discovery.permission_denied,
+            skipped: self.skipped,
+            reached_file_limit: discovery.truncated && !discovery.budget_exceeded,
         }
     }
 }
@@ -389,6 +536,7 @@ pub(super) async fn scan_files(
         stop: AtomicBool::new(false),
         reused: AtomicUsize::new(0),
         indexed: AtomicUsize::new(0),
+        large_bytes_left: AtomicU64::new(MAX_LARGE_FILE_BYTES_PER_SCAN),
     });
     if use_index {
         content_index::load_saved(&scan.files.root);
@@ -446,7 +594,7 @@ pub(super) async fn scan_files(
                 }
                 match hit {
                     Ok(item) => collector.add(spec, item),
-                    Err(PermissionDenied) => collector.permission_denied = true,
+                    Err(skipped) => collector.skip(skipped),
                 }
                 if collector.cap_reached {
                     scan.finish_query(query);

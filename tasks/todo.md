@@ -112,3 +112,13 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 - [x] Preserve delta tracking, range validation, and spill output across the base merge.
 - [x] Verify review findings and run the repository gate on each updated branch.
 - [ ] Confirm remote checks and review status for each published head.
+
+## Search and telemetry accuracy (2026-12-26)
+
+- [x] `AGYF-01` A content search reads files up to 32 MiB. Every answer names the files that it did not search, with the reason.
+- [x] `AGYF-02` A background update that changes the tool list, rules or skill waits until 24 hours after the last update. Other updates and `agy-fast update` do not wait.
+- [x] `AGYF-03` A missing directory gets the directory with the same path as its suggestion, not files of a similar name.
+- [x] `AGYF-04` Rejected arguments are recorded as `protocol_error`, not as `timeout`.
+- [x] `AGYF-05` A failed call records no saved round trips, except when only a check failed.
+- [x] `AGYF-06` The release archive contains every file that an update installs, `SKILL.md` included.
+- [ ] `V2` The replay of live searches has no wrong `(no matches)`, `./scripts/check.sh` passes, and the PR checks are green.

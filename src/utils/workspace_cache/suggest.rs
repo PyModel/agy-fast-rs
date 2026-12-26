@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 
 use crate::utils::fs_utils::{
     DEFAULT_IGNORE_DIRS, WalkOptions, relative_path, resolve_path, to_posix_path, walk_files_sync,
@@ -11,6 +12,20 @@ const GENERIC_TOKENS: &[&str] = &[
     "index", "main", "test", "tests", "spec", "types", "utils", "util", "common", "helper",
     "helpers",
 ];
+
+const AGENTS_DIR: &str = ".agents";
+/// The walker lists `.agents` first, and in some repositories it alone uses up a whole walk.
+static IGNORED_WITH_AGENTS_DIR: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    DEFAULT_IGNORE_DIRS
+        .iter()
+        .copied()
+        .chain([AGENTS_DIR])
+        .map(str::to_owned)
+        .collect()
+});
+
+const SAME_NAME_SCORE: i64 = 2000;
+const SAME_STEM_SCORE: i64 = 1850;
 
 fn strip_ext(name: &str) -> &str {
     match name.rfind('.') {
@@ -109,14 +124,14 @@ fn score_basename_similarity(query_base: &str, cand_base: &str) -> i64 {
     let ql = query_base.to_lowercase();
     let cl = cand_base.to_lowercase();
     if ql == cl {
-        return 2000;
+        return SAME_NAME_SCORE;
     }
     let q_stem = strip_ext(&ql);
     let c_stem = strip_ext(&cl);
     let q_ext = ext_of(&ql);
     let c_ext = ext_of(&cl);
     if utf16_len(q_stem) >= 2 && q_stem == c_stem {
-        return 1850;
+        return SAME_STEM_SCORE;
     }
     let mut best = -1i64;
     let max_len = utf16_len(&ql).max(utf16_len(&cl));
@@ -203,20 +218,106 @@ fn score_basename_similarity(query_base: &str, cand_base: &str) -> i64 {
     best
 }
 
-/// Scores `file_rel` as a correction of `target_rel`. Returns `None` when they are not alike.
-fn score_candidate(target_rel: &str, file_rel: &str) -> Option<i64> {
+/// A file or a directory of the workspace that a missing path could mean.
+struct Candidate {
+    rel: String,
+    is_dir: bool,
+}
+
+/// Lists the files below `root`, and with `include_dirs` also the directories that hold them.
+/// `prefix` is the path of `root` in the workspace.
+fn list_candidates(
+    root: &Path,
+    prefix: &str,
+    ignore_dirs: Option<&HashSet<String>>,
+    include_hidden: bool,
+    include_dirs: bool,
+) -> Vec<Candidate> {
+    let index = walk_files_sync(
+        root,
+        &WalkOptions {
+            max_files: 20_000,
+            max_dirs: Some(5_000),
+            include_hidden,
+            ignore_dirs,
+            respect_gitignore: true,
+            require_git_for_gitignore: true,
+            timeout_ms: Some(40),
+            ..WalkOptions::default()
+        },
+    );
+    index.record_reuse();
+    let mut dirs: HashSet<&str> = HashSet::new();
+    if include_dirs {
+        for file in &index.files {
+            let mut rest = file.as_str();
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                if !dirs.insert(parent) {
+                    break;
+                }
+                rest = parent;
+            }
+        }
+    }
+    let in_workspace = |rel: &str| {
+        if prefix.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{prefix}/{rel}")
+        }
+    };
+    let dirs = dirs.into_iter().map(|rel| (rel, true));
+    let files = index.files.iter().map(|rel| (rel.as_str(), false));
+    dirs.chain(files)
+        .map(|(rel, is_dir)| Candidate {
+            rel: in_workspace(rel),
+            is_dir,
+        })
+        .collect()
+}
+
+fn merge_best(best: &mut HashMap<String, i64>, scored: Vec<(String, i64)>) {
+    for (path, score) in scored {
+        best.entry(path)
+            .and_modify(|e| *e = (*e).max(score))
+            .or_insert(score);
+    }
+}
+
+/// Whether a path without a file extension, which usually names a directory, could mean this
+/// file: `src/lib` can mean `src/lib.rs`, but not `docs/library.md`.
+fn may_name_file(target_base: &str, cand_base: &str) -> bool {
+    !ext_of(target_base).is_empty()
+        || ext_of(cand_base).is_empty()
+        || strip_ext(cand_base).eq_ignore_ascii_case(target_base)
+}
+
+/// Scores `candidate` as a correction of `target_rel`. Returns `None` when they are not alike.
+///
+/// `likely_only` leaves out files that a path without an extension rarely means.
+fn score_candidate(target_rel: &str, candidate: &Candidate, likely_only: bool) -> Option<i64> {
+    let file_rel = candidate.rel.as_str();
     if file_rel == target_rel || file_rel.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
         return None;
     }
     let (query_dir, target_base) = target_rel.rsplit_once('/').unwrap_or(("", target_rel));
     let (cand_dir, cand_base) = file_rel.rsplit_once('/').unwrap_or(("", file_rel));
+    if likely_only && !candidate.is_dir && !may_name_file(target_base, cand_base) {
+        return None;
+    }
     let base_score = score_basename_similarity(target_base, cand_base);
     if base_score < 0 {
         return (target_rel.contains('/') && utf16_len(target_rel) >= 6)
             .then(|| fuzzy_score_path(target_rel, file_rel))
             .filter(|&score| score >= 1030);
     }
-    let dir_bonus = if query_dir.is_empty() || cand_dir.is_empty() {
+    let has_whole_target = file_rel
+        .strip_suffix(target_rel)
+        .is_some_and(|parent| parent.ends_with('/'));
+    let dir_bonus = if has_whole_target {
+        // The path is right, but relative to another directory.
+        240
+    } else if query_dir.is_empty() || cand_dir.is_empty() {
         0
     } else if query_dir.eq_ignore_ascii_case(cand_dir) {
         220
@@ -230,12 +331,21 @@ fn score_candidate(target_rel: &str, file_rel: &str) -> Option<i64> {
     Some(base_score + dir_bonus)
 }
 
-/// Scores every file on several threads. The order of the result is not significant.
-fn score_candidates(target_rel: &str, files: &[String]) -> Vec<(String, i64)> {
-    let score = |files: &[String]| -> Vec<(String, i64)> {
+/// Scores every candidate on several threads. The order of the result is not significant.
+fn score_candidates(
+    target_rel: &str,
+    files: &[Candidate],
+    likely_only: bool,
+) -> Vec<(String, i64)> {
+    let score = |files: &[Candidate]| -> Vec<(String, i64)> {
         files
             .iter()
-            .filter_map(|file| Some((file.clone(), score_candidate(target_rel, file)?)))
+            .filter_map(|file| {
+                Some((
+                    file.rel.clone(),
+                    score_candidate(target_rel, file, likely_only)?,
+                ))
+            })
             .collect()
     };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
@@ -339,23 +449,25 @@ pub(crate) fn suggest_similar_paths_sync(
         }
     }
 
-    let index = walk_files_sync(
-        &resolved_cwd,
-        &WalkOptions {
-            max_files: 4_000,
-            max_dirs: Some(600),
-            include_hidden,
-            timeout_ms: Some(40),
-            ..WalkOptions::default()
-        },
-    );
-    index.record_reuse();
     let mut merged: HashMap<String, i64> = tier1.into_iter().collect();
-    for (file, score) in score_candidates(&rel_posix, &index.files) {
-        merged
-            .entry(file)
-            .and_modify(|e| *e = (*e).max(score))
-            .or_insert(score);
+    let in_agents_dir = rel_posix.split('/').any(|s| s == AGENTS_DIR);
+    let ignored = (!in_agents_dir).then_some(&*IGNORED_WITH_AGENTS_DIR);
+    let nearby = list_candidates(&resolved_cwd, "", ignored, include_hidden, allow_dirs);
+    // A caller that does not take directories always means a file.
+    merge_best(
+        &mut merged,
+        score_candidates(&rel_posix, &nearby, allow_dirs),
+    );
+    if merged.is_empty() && allow_dirs {
+        merge_best(&mut merged, score_candidates(&rel_posix, &nearby, false));
+    }
+    if merged.is_empty() && !in_agents_dir {
+        // Agent files are rarely what a project path means, so only the same name counts there.
+        let agents_root = resolved_cwd.join(AGENTS_DIR);
+        let agents = list_candidates(&agents_root, AGENTS_DIR, None, false, allow_dirs);
+        let mut same_name = score_candidates(&rel_posix, &agents, allow_dirs);
+        same_name.retain(|(_, score)| *score >= SAME_STEM_SCORE);
+        merge_best(&mut merged, same_name);
     }
     let mut list: Vec<(String, i64)> = merged.into_iter().collect();
     list.sort_by(|a, b| {

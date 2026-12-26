@@ -118,7 +118,7 @@ pub(crate) fn walk_content_files_for_query_sync(
     let walked = walk_files_sync(
         search_root,
         &WalkOptions {
-            max_files: 8000,
+            max_files: super::MAX_WALK_FILES,
             include_hidden,
             ignore_dirs: ignore_dirs.as_ref(),
             file_filter: Some(&matches),
