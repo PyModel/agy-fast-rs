@@ -312,3 +312,76 @@ fn a_file_name_does_not_change_the_error_code() {
         assert_eq!(code.as_deref(), Some(expect), "{text}");
     }
 }
+
+/// Rejected arguments never ran. Field names in the message, such as `timeoutSec`, are no timeout.
+#[test]
+fn rejected_arguments_are_no_timeout() {
+    use agy_fast::utils::telemetry::classify_error;
+
+    let head = "Validation failed (0 files modified):\n- ";
+    for (detail, expect) in [
+        (
+            "'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+            "protocol_error",
+        ),
+        (
+            "src/rollback.rs: must specify either non-empty 'hunks' or 'create'",
+            "protocol_error",
+        ),
+        (
+            "../deadline.rs: refusing to write outside workspace cwd (/w).",
+            "outside_cwd",
+        ),
+        (
+            "'verify.cwd' escapes workspace cwd (/w): ../timeout.",
+            "outside_cwd",
+        ),
+    ] {
+        let (code, _) = classify_error(
+            "apply_edits",
+            &format!("{head}{detail}"),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(code.as_deref(), Some(expect), "{detail}");
+    }
+}
+
+#[test]
+fn only_a_call_that_gave_an_answer_saves_round_trips() {
+    use std::sync::atomic::Ordering;
+
+    let saved = |is_error: bool, checks_failed: u32, rolled_back: bool| {
+        let stats = CallStats::default();
+        stats
+            .rollback_triggered
+            .store(rolled_back, Ordering::Relaxed);
+        stats.checks_failed.store(checks_failed, Ordering::Relaxed);
+        build_event(
+            TelemetrySurface::Mcp,
+            "run_checks",
+            Path::new("/w"),
+            1,
+            5,
+            1,
+            1,
+            "output",
+            is_error,
+            &stats,
+        )
+        .round_trips_saved
+    };
+    assert_eq!(saved(false, 0, false), 4);
+    assert_eq!(saved(true, 1, false), 4, "a failed check is an answer");
+    assert_eq!(
+        saved(true, 0, false),
+        0,
+        "a failed call has to be made again"
+    );
+    assert_eq!(
+        saved(true, 1, true),
+        0,
+        "a rolled back edit has to be made again"
+    );
+}

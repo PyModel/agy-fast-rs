@@ -406,6 +406,15 @@ fn is_apply_edits_hunk_miss(diag_lower: &str) -> bool {
         || diag_lower.contains("overlapping")
 }
 
+/// The words with which `arg_validation` reports arguments that the host damaged.
+const HOST_CORRUPTION_MARKER: &str = "nested argument serialization corruption";
+
+fn is_outside_cwd_error(diag_lower: &str) -> bool {
+    diag_lower.contains("outside workspace cwd")
+        || diag_lower.contains("refusing to write outside")
+        || diag_lower.contains("escapes workspace cwd")
+}
+
 fn is_symlink_blocked_error(diag_lower: &str) -> bool {
     diag_lower.contains("refusing to follow symlink")
         || diag_lower.contains("dangling symlink")
@@ -454,9 +463,16 @@ pub fn classify_error(
         && lower.starts_with("atomic edit aborted")
         && lower.contains(" hunk #")
         && !lower.contains("expectedrev mismatch");
-    let code = if corrupted_args {
+    // Rejected arguments never ran, so words such as `timeoutSec` in the message name a field. The
+    // two path rules are the only rejections with a code of their own.
+    let is_rejected_input = lower.starts_with("validation failed");
+    let code = if corrupted_args || lower.contains(HOST_CORRUPTION_MARKER) {
         "corrupted_host_args"
-    } else if is_cli_parse_error {
+    } else if is_rejected_input && is_outside_cwd_error(&lower) {
+        "outside_cwd"
+    } else if is_rejected_input && is_symlink_blocked_error(&lower) {
+        "symlink_blocked"
+    } else if is_cli_parse_error || is_rejected_input {
         "protocol_error"
     } else if is_write_failure {
         "rollback_triggered"
@@ -476,8 +492,7 @@ pub fn classify_error(
         "rev_mismatch"
     } else if rollback_triggered || lower.contains("rolled back") || lower.contains("rollback") {
         "rollback_triggered"
-    } else if lower.contains("outside workspace cwd") || lower.contains("refusing to write outside")
-    {
+    } else if is_outside_cwd_error(&lower) {
         "outside_cwd"
     } else if is_symlink_blocked_error(&lower) {
         "symlink_blocked"
