@@ -409,3 +409,161 @@ fn concurrent_replacement_is_stamped_with_opened_handle_metadata_not_pre_open_pr
     );
     Ok(())
 }
+
+#[test]
+fn incremental_tail_update_mutates_retained_state_in_place_without_cloning() -> std::io::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let sess = tmp.path().join("sess-in-place");
+    fs::create_dir_all(&sess)?;
+    let tx = sess.join("transcript.jsonl");
+
+    // 45 steps -> Vec capacity is 64 (strictly > 45), so appending 1 step mutates the existing
+    // Vec buffer at the exact same address iff `Arc::try_unwrap` succeeds without cloning.
+    let mut body = String::new();
+    for i in 0..45usize {
+        let _ = writeln!(
+            body,
+            "{{\"step_index\":{i},\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+             \"created_at\":\"2026-12-25T10:{:02}:00.000Z\",\"input_tokens\":100,\
+             \"cache_read_tokens\":500,\"output_tokens\":10}}",
+            i % 60
+        );
+    }
+    fs::write(&tx, &body)?;
+    let t1 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
+    let t2 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_200);
+    fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(t1)?;
+
+    let roots = vec![tmp.path().to_path_buf()];
+    let clock1 = u128::try_from(system_time_to_epoch_ns(t1))
+        .unwrap_or(0)
+        .saturating_add(5_000_000_000);
+    let mut cache = TranscriptCorpusCache::new();
+    let win = DashboardTimeWindow::default();
+    let _ = cache.refresh_corpus_with_clock(&roots, win, None, &|| clock1);
+
+    let Some((ptr_before, has_spare)) = cache.incremental_steps_buf_ptr_and_spare(&tx) else {
+        return Err(std::io::Error::other("missing retained incremental state"));
+    };
+    assert!(
+        has_spare,
+        "test fixture requires spare Vec capacity so in-place push does not reallocate"
+    );
+
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&tx)?;
+        f.write_all(
+            b"{\"step_index\":45,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\
+              \"created_at\":\"2026-12-25T11:00:00.000Z\",\"input_tokens\":250,\
+              \"cache_read_tokens\":500,\"output_tokens\":10}\n",
+        )?;
+    }
+    fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(t2)?;
+    let clock2 = u128::try_from(system_time_to_epoch_ns(t2))
+        .unwrap_or(0)
+        .saturating_add(5_000_000_000);
+    let r2 = cache.refresh_corpus_with_clock(&roots, win, None, &|| clock2);
+    assert_eq!(cache.incremental_stats().incremental_hits, 1);
+    assert_eq!(r2.sessions[0].turns.len(), 46);
+
+    let Some((ptr_after, _)) = cache.incremental_steps_buf_ptr_and_spare(&tx) else {
+        return Err(std::io::Error::other("missing updated incremental state"));
+    };
+    assert_eq!(
+        ptr_after, ptr_before,
+        "worker must move Arc<IncrementalFileState> with strong_count == 1 so Arc::try_unwrap mutates in place"
+    );
+    Ok(())
+}
+
+#[test]
+fn refresh_windows_batch_marks_sibling_changed_when_earlier_window_replaces_entry_unchanged()
+-> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let sess = tmp.path().join("sess-sibling-changed");
+    fs::create_dir_all(&sess)?;
+    let tx = sess.join("transcript.jsonl");
+
+    // Anchor at 2026-12-20T00:00:00Z: W_1d starts 2026-12-19, W_7d starts 2026-12-13.
+    let now_ms = 1_797_724_800_000_i64;
+    let w_1d = DashboardTimeWindow {
+        since_ms: Some(now_ms - 86_400_000),
+        until_ms: None,
+        days: Some(1),
+    };
+    let w_7d = DashboardTimeWindow {
+        since_ms: Some(now_ms - 7 * 86_400_000),
+        until_ms: None,
+        days: Some(7),
+    };
+
+    // Initially 3 days old (2026-12-17): inside W_7d, outside W_1d.
+    let step_3d = concat!(
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-17T00:00:00Z\",\"input_tokens\":100,",
+        "\"cache_read_tokens\":0,\"output_tokens\":10}\n"
+    );
+    let t1 = UNIX_EPOCH + std::time::Duration::from_secs(1_797_724_000);
+    let t2 = UNIX_EPOCH + std::time::Duration::from_secs(1_797_724_100);
+    fs::write(&tx, step_3d)?;
+    fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(t1)?;
+
+    let roots = vec![tmp.path().to_path_buf()];
+    let clock1 = u128::try_from(system_time_to_epoch_ns(t1))
+        .unwrap_or(0)
+        .saturating_add(5_000_000_000);
+    let mut cache = TranscriptCorpusCache::new();
+    // Warm W_7d then W_1d so both windows start at the exact same settled corpus_generation
+    // (steady state after an idle watcher tick): W_7d has [S0], W_1d has [].
+    let r_init_7d = cache.refresh_corpus_with_clock(&roots, w_7d, None, &|| clock1);
+    let r_init_1d = cache.refresh_corpus_with_clock(&roots, w_1d, None, &|| clock1);
+    assert_eq!(r_init_7d.sessions.len(), 1);
+    assert_eq!(r_init_1d.sessions.len(), 0);
+    let synced_gen = cache.generation();
+
+    // Rewrite to a 10-day-old step (2026-12-10, outside both W_1d and W_7d).
+    // W_1d stays Empty (unchanged), replaces the cache entry, and bumps corpus_generation.
+    // W_7d hits the freshly replaced entry as Empty (dropping its session) and MUST report changed.
+    let step_10d = concat!(
+        "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-10T00:00:00Z\",\"input_tokens\":100,",
+        "\"cache_read_tokens\":0,\"output_tokens\":10,\"extra\":\"pad\"}\n"
+    );
+    fs::write(&tx, step_10d)?;
+    fs::File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(t2)?;
+    let clock2 = u128::try_from(system_time_to_epoch_ns(t2))
+        .unwrap_or(0)
+        .saturating_add(5_000_000_000);
+
+    let batch2 =
+        cache.refresh_windows_batch(&roots, &[(w_1d, synced_gen), (w_7d, synced_gen)], &|| {
+            clock2
+        });
+    let Some((r2_1d, _)) = batch2[0].as_ref() else {
+        return Err(std::io::Error::other("batch2 w_1d missing"));
+    };
+    let Some((r2_7d, _)) = batch2[1].as_ref() else {
+        return Err(std::io::Error::other("batch2 w_7d missing"));
+    };
+    assert_eq!(r2_1d.sessions.len(), 0);
+    assert!(!r2_1d.changed);
+    assert_eq!(r2_7d.sessions.len(), 0);
+    assert!(
+        r2_7d.changed,
+        "W_7d dropped its session after W_1d replaced the entry and must report changed == true"
+    );
+    Ok(())
+}

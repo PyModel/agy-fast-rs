@@ -100,6 +100,14 @@ impl IncrementalFileState {
         self.dropped_any_step || self.trailing.as_ref().is_some_and(|t| t.dropped_for_window)
     }
 
+    #[cfg(test)]
+    pub(crate) fn steps_buf_ptr_and_spare(&self) -> (usize, bool) {
+        (
+            self.steps.as_ptr() as usize,
+            self.steps.capacity() > self.steps.len(),
+        )
+    }
+
     pub(crate) fn matches_meta(
         &self,
         file_len: u64,

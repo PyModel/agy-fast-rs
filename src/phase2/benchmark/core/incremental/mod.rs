@@ -134,6 +134,13 @@ impl IncrementalTranscriptCache {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn steps_buf_ptr_and_spare(&self, path: &Path) -> Option<(usize, bool)> {
+        self.entries
+            .get(path)
+            .map(|e| e.state.steps_buf_ptr_and_spare())
+    }
+
     #[must_use]
     pub fn should_track(&self, path: &Path, mtime_ns: Option<i128>, now_ns: u128) -> bool {
         self.entries.contains_key(path) || age_within_ns(now_ns, mtime_ns, ACTIVE_FILE_WINDOW)

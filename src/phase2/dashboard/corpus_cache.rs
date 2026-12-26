@@ -16,9 +16,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
@@ -143,6 +142,11 @@ impl TranscriptCorpusCache {
         self.incremental.stats()
     }
 
+    #[cfg(test)]
+    fn incremental_steps_buf_ptr_and_spare(&self, path: &Path) -> Option<(usize, bool)> {
+        self.incremental.steps_buf_ptr_and_spare(path)
+    }
+
     fn next_refresh_epoch(&mut self) -> u64 {
         self.refresh_epoch = self.refresh_epoch.wrapping_add(1).max(1);
         self.refresh_epoch
@@ -252,7 +256,6 @@ impl TranscriptCorpusCache {
 
         self.last_walk_skipped.clone_from(&probed.walk_skipped);
         let epoch = self.next_refresh_epoch();
-        let batch_start_gen = self.corpus_generation;
         let mut batch_changed = probed.evicted;
         let mut any_parse_skipped = false;
         let mut materialized_any = false;
@@ -262,6 +265,7 @@ impl TranscriptCorpusCache {
                 out.push(None);
                 continue;
             }
+            let gen_before_win = self.corpus_generation;
             let mut result = self.materialize_window(
                 &probed,
                 window,
@@ -272,7 +276,7 @@ impl TranscriptCorpusCache {
                 now_ns,
             );
             let this_changed = result.changed;
-            if batch_changed || win_gen != batch_start_gen {
+            if batch_changed || win_gen != gen_before_win {
                 result.changed = true;
             }
             batch_changed |= this_changed;
@@ -569,7 +573,13 @@ impl TranscriptCorpusCache {
 
         while !to_parse.is_empty() {
             let chunk_len = to_parse.len().min(PARSE_BATCH_SIZE);
-            let chunk: Vec<ParseCandidate> = to_parse.drain(..chunk_len).collect();
+            // Move each `ParseCandidate` out of `chunk` via uncontended per-slot `Mutex<Option<_>>`
+            // so `existing_inc` enters workers with `Arc::strong_count == 1` (`Arc::try_unwrap`
+            // mutates in place with zero cloning) and discarded states drop immediately.
+            let chunk: Vec<Mutex<Option<ParseCandidate>>> = to_parse
+                .drain(..chunk_len)
+                .map(|c| Mutex::new(Some(c)))
+                .collect();
             let worker_count = workers.min(chunk.len());
             let next_idx = AtomicUsize::new(0);
             // Bound in-flight `IncrementalFileState` objects to ~2× worker count by draining live
@@ -584,13 +594,17 @@ impl TranscriptCorpusCache {
                     scope.spawn(move || {
                         loop {
                             let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(cand) = chunk_ref.get(i) else {
+                            let Some(slot) = chunk_ref.get(i) else {
                                 break;
                             };
+                            let Some(mut cand) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                                continue;
+                            };
+                            let existing_inc = cand.existing_inc.take();
                             let read_ns = now_ns();
                             let out = load_or_update_transcript_file(
                                 &cand.file_str,
-                                cand.existing_inc.clone(),
+                                existing_inc,
                                 IncrementalLoadOptions {
                                     since_ms: window.since_ms,
                                     until_ms: window.until_ms,
@@ -743,10 +757,10 @@ impl TranscriptCorpusCache {
     }
 }
 
-fn build_parse_slot(cand: &ParseCandidate, out: IncrementalLoadOutput) -> ParseSlot {
+fn build_parse_slot(cand: ParseCandidate, out: IncrementalLoadOutput) -> ParseSlot {
     match out.analyzed.outcome {
         AnalyzedFileOutcome::Skipped(skipped) => ParseSlot::Skipped {
-            path: cand.path.clone(),
+            path: cand.path,
             skipped,
             used_incremental: out.used_incremental,
             bytes_read: out.bytes_read,
@@ -760,7 +774,7 @@ fn build_parse_slot(cand: &ParseCandidate, out: IncrementalLoadOutput) -> ParseS
             };
             ParseSlot::Cached {
                 idx: cand.idx,
-                path: cand.path.clone(),
+                path: cand.path,
                 file_len: out.file_len,
                 mtime_ns: out.mtime_ns,
                 file_id: out.file_id,
