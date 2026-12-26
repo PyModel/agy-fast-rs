@@ -1,200 +1,27 @@
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
-
-use memchr::memmem;
-use serde::Deserialize;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::analyze::analyze_single_session;
-use super::cli_parse::extract_agy_fast_tool_name;
 use super::discover::collect_transcript_files;
 use super::ledger::{
     AnalyzedSession, SessionBenchAccum, build_usage_split_from_analyzed,
     classify_transcript_surface, merge_session_bench, redact_session_id,
 };
 use super::session_identity::{IdentityScan, TimeWindow};
+use super::transcript_slim::{
+    ParsedJsonlLine, ParsedStepLine, PlannerSlimTracker, StepHeader, parse_transcript_jsonl_line,
+    parse_transcript_line_with_slim,
+};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
-    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
+    TranscriptStep, UsageSplitMetrics, parse_time_ms,
 };
 
 pub(super) const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
-const CREATED_AT_KEY: &[u8] = b"\"created_at\":\"";
-
-pub(super) enum ParsedStepLine {
-    Empty,
-    Full(Box<TranscriptStep>),
-    SlimGeneric(Box<TranscriptStep>),
-    Malformed,
-}
-
-/// Tracks whether the most recent `PLANNER_RESPONSE` invoked `agy-fast` or spawned a subagent,
-/// deciding when subsequent `GENERIC` tool-result lines can take the low-allocation slim parser.
-///
-/// When constructed via [`Self::for_multi_window`] (for incremental states reused across arbitrary
-/// future `[since_ms, until_ms]` windows), clearing active flags on a `USER_INPUT` or subsequent
-/// `PLANNER_RESPONSE` is permitted only while timestamps stay monotonic (`t_planner <= t_sep <= t_generic`).
-/// Because time windows are convex intervals, monotonic timestamps guarantee every window containing
-/// both a planner call and a following `GENERIC` step also contains any timestamped boundary between
-/// them. Any missing boundary timestamp or out-of-order timestamp fails closed to full parsing.
-#[derive(Debug, Clone)]
-pub(super) struct PlannerSlimTracker {
-    multi_window: bool,
-    last_planner_had_agy_fast: bool,
-    last_planner_had_spawn: bool,
-    last_planner_had_calls: bool,
-    ever_had_special_planner: bool,
-    max_seen_ts_ms: Option<i64>,
-    monotonic_timestamps: bool,
-}
-
-impl PlannerSlimTracker {
-    pub(super) const fn for_single_window() -> Self {
-        Self {
-            multi_window: false,
-            last_planner_had_agy_fast: false,
-            last_planner_had_spawn: false,
-            last_planner_had_calls: false,
-            ever_had_special_planner: false,
-            max_seen_ts_ms: None,
-            monotonic_timestamps: true,
-        }
-    }
-
-    pub(super) const fn for_multi_window() -> Self {
-        Self {
-            multi_window: true,
-            last_planner_had_agy_fast: false,
-            last_planner_had_spawn: false,
-            last_planner_had_calls: false,
-            ever_had_special_planner: false,
-            max_seen_ts_ms: None,
-            monotonic_timestamps: true,
-        }
-    }
-
-    pub(super) const fn can_attempt_slim_generic(&self) -> bool {
-        if self.last_planner_had_agy_fast || self.last_planner_had_spawn {
-            return false;
-        }
-        if self.multi_window && self.ever_had_special_planner && !self.monotonic_timestamps {
-            return false;
-        }
-        true
-    }
-
-    fn record_timestamp(&mut self, ts: Option<i64>) -> bool {
-        if let Some(t) = ts {
-            if self.max_seen_ts_ms.is_some_and(|max_t| t < max_t) {
-                self.monotonic_timestamps = false;
-                return false;
-            }
-            self.max_seen_ts_ms = Some(self.max_seen_ts_ms.map_or(t, |m| m.max(t)));
-        }
-        true
-    }
-
-    fn accept_slim_generic(&mut self, slim: &SlimGenericStep) -> bool {
-        if !self.multi_window {
-            return true;
-        }
-        let ts = parse_time_ms(slim.created_at.as_deref());
-        let ordered = self.record_timestamp(ts);
-        ordered || !self.ever_had_special_planner
-    }
-
-    /// Update tracker state for a parsed step.
-    pub(super) fn observe(&mut self, step: &TranscriptStep) {
-        let ts = parse_time_ms(step.created_at.as_deref());
-        if self.multi_window {
-            let _ = self.record_timestamp(ts);
-        }
-        let can_clear = !self.multi_window || (ts.is_some() && self.monotonic_timestamps);
-        match step.step_type.as_deref() {
-            Some("USER_INPUT") => {
-                if can_clear {
-                    self.last_planner_had_agy_fast = false;
-                    self.last_planner_had_spawn = false;
-                    self.last_planner_had_calls = false;
-                }
-            }
-            Some("SYSTEM_MESSAGE") if !self.last_planner_had_calls => {
-                if can_clear {
-                    self.last_planner_had_agy_fast = false;
-                    self.last_planner_had_spawn = false;
-                }
-            }
-            Some("PLANNER_RESPONSE") => {
-                let calls = step.tool_calls.as_deref().unwrap_or(&[]);
-                let has_calls = !calls.is_empty();
-                let has_agy_fast = calls
-                    .iter()
-                    .any(|c| extract_agy_fast_tool_name(c).is_some());
-                let has_spawn = calls
-                    .iter()
-                    .any(|c| matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm")));
-                if has_agy_fast || has_spawn {
-                    self.ever_had_special_planner = true;
-                }
-                if can_clear {
-                    self.last_planner_had_calls = has_calls;
-                    self.last_planner_had_agy_fast = has_agy_fast;
-                    self.last_planner_had_spawn = has_spawn;
-                } else {
-                    self.last_planner_had_calls |= has_calls;
-                    self.last_planner_had_agy_fast |= has_agy_fast;
-                    self.last_planner_had_spawn |= has_spawn;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(super) fn parse_transcript_line_with_slim(
-    raw_line: &str,
-    has_valid_step: bool,
-    tracker: &mut PlannerSlimTracker,
-) -> ParsedStepLine {
-    if has_valid_step
-        && tracker.can_attempt_slim_generic()
-        && memmem::find(raw_line.as_bytes(), b"\"GENERIC\"").is_some()
-        && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(raw_line)
-        && slim.step_type.as_deref() == Some("GENERIC")
-        && tracker.accept_slim_generic(&slim)
-    {
-        return ParsedStepLine::SlimGeneric(Box::new(slim.into_transcript_step()));
-    }
-    match parse_transcript_jsonl_line(raw_line) {
-        ParsedJsonlLine::Empty => ParsedStepLine::Empty,
-        ParsedJsonlLine::Step(step) => ParsedStepLine::Full(step),
-        ParsedJsonlLine::Malformed => ParsedStepLine::Malformed,
-    }
-}
-
-enum ParsedJsonlLine {
-    Empty,
-    Step(Box<TranscriptStep>),
-    Malformed,
-}
-
-fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
-        return ParsedJsonlLine::Empty;
-    }
-    if !trimmed.starts_with('{') {
-        return ParsedJsonlLine::Malformed;
-    }
-    match serde_json::from_str::<TranscriptStep>(trimmed) {
-        Ok(step) => ParsedJsonlLine::Step(Box::new(step)),
-        Err(_) => ParsedJsonlLine::Malformed,
-    }
-}
 
 fn observe_parsed_line(
     line: &str,
@@ -325,54 +152,17 @@ pub(super) fn load_transcript_jsonl_file_detailed(
     ))
 }
 
-/// The two fields that decide whether a line matters to a bounded window.
-#[derive(Deserialize)]
-pub(super) struct StepHeader<'a> {
-    #[serde(rename = "type", borrow, default)]
-    pub(super) step_type: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    pub(super) created_at: Option<Cow<'a, str>>,
-}
-
 struct WindowedTranscript {
     session: LoadedSession,
     /// At least one line was a valid step, inside the window or not.
     has_valid_step: bool,
+    /// At least one valid step was excluded by the requested time window.
+    dropped_any_step: bool,
+    /// Minimum and maximum `created_at` ms across every valid step in the file when all valid
+    /// steps carried absolute ISO-8601 timestamps.
+    file_span_ms: Option<(i64, i64)>,
     malformed: u64,
     bytes_read: u64,
-}
-
-/// Minimal fields needed for non-`agy-fast` `GENERIC` steps so `serde_json` skips large tool
-/// result bodies without heap allocations while still validating JSON syntax.
-#[derive(Deserialize)]
-#[serde(default)]
-#[derive(Default)]
-struct SlimGenericStep {
-    step_index: Option<serde_json::Value>,
-    id: Option<serde_json::Value>,
-    call_id: Option<serde_json::Value>,
-    tool_call_id: Option<serde_json::Value>,
-    #[serde(rename = "type")]
-    step_type: Option<String>,
-    status: Option<String>,
-    created_at: Option<String>,
-    media: Option<Vec<TranscriptMedia>>,
-}
-
-impl SlimGenericStep {
-    fn into_transcript_step(self) -> TranscriptStep {
-        TranscriptStep {
-            step_index: self.step_index,
-            id: self.id,
-            call_id: self.call_id,
-            tool_call_id: self.tool_call_id,
-            step_type: self.step_type,
-            status: self.status,
-            created_at: self.created_at,
-            media: self.media,
-            ..TranscriptStep::default()
-        }
-    }
 }
 
 /// Loads the steps inside `window` from an already-opened [`File`].
@@ -387,6 +177,21 @@ fn load_windowed_transcript_from_file(
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
     let mut has_valid_step = false;
+    let mut dropped_any_step = false;
+    let mut all_steps_dated = true;
+    let mut file_min_ts_ms: Option<i64> = None;
+    let mut file_max_ts_ms: Option<i64> = None;
+    let mut observe_step_ts = |raw: Option<&str>, kept: bool| {
+        if !kept {
+            dropped_any_step = true;
+        }
+        if let Some(ms) = parse_time_ms(raw) {
+            file_min_ts_ms = Some(file_min_ts_ms.map_or(ms, |cur| cur.min(ms)));
+            file_max_ts_ms = Some(file_max_ts_ms.map_or(ms, |cur| cur.max(ms)));
+        } else {
+            all_steps_dated = false;
+        }
+    };
     let mut tracker = PlannerSlimTracker::for_single_window();
     let (malformed, bytes_read) = for_each_transcript_line_from_file(file, |maybe_line| {
         let Some(line) = maybe_line else {
@@ -399,11 +204,14 @@ fn load_windowed_transcript_from_file(
             && !IdentityScan::is_relevant(header.step_type.as_deref())
             && !window.contains(header.created_at.as_deref())
         {
+            observe_step_ts(header.created_at.as_deref(), false);
             return true;
         }
         match parse_transcript_line_with_slim(line, has_valid_step, &mut tracker) {
             ParsedStepLine::SlimGeneric(step) => {
-                if window.contains(step.created_at.as_deref()) {
+                let in_window = window.contains(step.created_at.as_deref());
+                observe_step_ts(step.created_at.as_deref(), in_window);
+                if in_window {
                     steps.push(*step);
                 }
                 true
@@ -411,7 +219,9 @@ fn load_windowed_transcript_from_file(
             ParsedStepLine::Full(step) => {
                 has_valid_step = true;
                 scan.observe(&step);
-                if window.contains(step.created_at.as_deref()) {
+                let in_window = window.contains(step.created_at.as_deref());
+                observe_step_ts(step.created_at.as_deref(), in_window);
+                if in_window {
                     tracker.observe(&step);
                     steps.push(*step);
                 }
@@ -424,28 +234,52 @@ fn load_windowed_transcript_from_file(
             ParsedStepLine::Empty => true,
         }
     })?;
+    let file_span_ms = if all_steps_dated {
+        file_min_ts_ms.zip(file_max_ts_ms)
+    } else {
+        None
+    };
     Ok(WindowedTranscript {
         session: LoadedSession {
             steps,
             identity: scan.finish(),
         },
         has_valid_step,
+        dropped_any_step,
+        file_span_ms,
         malformed,
         bytes_read,
     })
 }
 
+fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(err) => {
+            // Floor pre-epoch sub-millisecond timestamps toward -infinity so `modified < since_ms`
+            // matches `t < since_ms` exactly for every integer millisecond `since_ms`.
+            let secs = err.duration().as_secs();
+            let subsec_nanos = err.duration().subsec_nanos();
+            let millis_ceil = secs
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(subsec_nanos.div_ceil(1_000_000)));
+            i64::try_from(millis_ceil).map_or(i64::MIN, |m| -m)
+        }
+    }
+}
+
 /// Whether an already-opened transcript can hold steps at or after `since_ms`.
 ///
-/// Transcripts are append-only, so one is skipped only when both independent clocks agree:
-/// the file was last written before the window, and so was every step in its tail. Anything
-/// unreadable or without a timestamp in the tail counts as a possible match.
+/// Transcripts are append-only with absolute ISO-8601 step timestamps, so one is skipped only
+/// when both independent clocks agree: the file was last written before `since_ms`, and every
+/// complete JSONL step in its tail also precedes `since_ms`. Reuses [`StepHeader`] via
+/// `serde_json` so whitespace, Unicode escapes in keys/values, and nested `content` objects
+/// follow full RFC 8259 semantics without heap-allocating skipped fields. Any unreadable file,
+/// malformed tail line, oversized final line, or tail with no dated step defers to the full
+/// streaming parser.
 pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, since_ms: i64) -> bool {
     let mut written_before = || -> io::Result<bool> {
-        let modified = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let modified = system_time_to_epoch_ms(meta.modified()?);
         if modified >= since_ms {
             return Ok(false);
         }
@@ -455,12 +289,29 @@ pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, sinc
         file.by_ref()
             .take(TRANSCRIPT_TAIL_BYTES)
             .read_to_end(&mut tail)?;
+        let complete_tail = if tail_start > 0 {
+            let Some(first_nl) = memchr::memchr(b'\n', &tail) else {
+                return Ok(false);
+            };
+            tail.get(first_nl + 1..).unwrap_or_default()
+        } else {
+            tail.as_slice()
+        };
         let mut newest = None;
-        for at in memmem::find_iter(&tail, CREATED_AT_KEY) {
-            let value = tail.get(at + CREATED_AT_KEY.len()..).unwrap_or_default();
-            let end = memchr::memchr(b'"', value).unwrap_or(0);
-            let stamp = std::str::from_utf8(value.get(..end).unwrap_or_default()).ok();
-            newest = newest.max(parse_time_ms(stamp));
+        for raw_line in complete_tail.split(|&b| b == b'\n') {
+            let line = raw_line.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(header) = serde_json::from_slice::<StepHeader<'_>>(line) else {
+                return Ok(false);
+            };
+            if let Some(ms) = parse_time_ms(header.created_at.as_deref()) {
+                if ms >= since_ms {
+                    return Ok(false);
+                }
+                newest = newest.max(Some(ms));
+            }
         }
         Ok(newest.is_some_and(|ms| ms < since_ms))
     };
@@ -551,9 +402,19 @@ fn sort_files_by_recent_mtime(
     with_mtime.into_iter().map(|(f, _)| f).collect()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LoadSpanMeta {
+    file_span_ms: Option<(i64, i64)>,
+    covers_whole_file: bool,
+    fast_skipped_before_since: bool,
+}
+
 enum LoadedOutcome {
-    Session(LoadedSession),
-    Empty,
+    Session {
+        session: LoadedSession,
+        meta: LoadSpanMeta,
+    },
+    Empty(LoadSpanMeta),
     Skipped(SkippedTranscriptFile),
 }
 
@@ -580,15 +441,26 @@ fn finalize_windowed_transcript(
             bytes_read,
         );
     }
+    let meta = LoadSpanMeta {
+        file_span_ms: loaded.file_span_ms,
+        covers_whole_file: !loaded.dropped_any_step,
+        fast_skipped_before_since: false,
+    };
     if !loaded
         .session
         .steps
         .iter()
         .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
     {
-        return (LoadedOutcome::Empty, bytes_read);
+        return (LoadedOutcome::Empty(meta), bytes_read);
     }
-    (LoadedOutcome::Session(loaded.session), bytes_read)
+    (
+        LoadedOutcome::Session {
+            session: loaded.session,
+            meta,
+        },
+        bytes_read,
+    )
 }
 
 fn load_single_transcript_file_from_handle(
@@ -601,7 +473,13 @@ fn load_single_transcript_file_from_handle(
         .since_ms
         .is_some_and(|since| !may_reach_window_handle(&mut handle, meta, since))
     {
-        return (LoadedOutcome::Empty, 0);
+        return (
+            LoadedOutcome::Empty(LoadSpanMeta {
+                fast_skipped_before_since: true,
+                ..LoadSpanMeta::default()
+            }),
+            0,
+        );
     }
     finalize_windowed_transcript(file, load_windowed_transcript_from_file(handle, window))
 }
@@ -640,9 +518,9 @@ pub fn load_sessions_from_files(
                 break;
             }
             match load_single_transcript_file(file, window) {
-                LoadedOutcome::Session(s) => sessions.push(s),
+                LoadedOutcome::Session { session, .. } => sessions.push(session),
                 LoadedOutcome::Skipped(sk) => options.skipped_files.push(sk),
-                LoadedOutcome::Empty => {}
+                LoadedOutcome::Empty(_) => {}
             }
         }
         return Ok(sessions);
@@ -699,9 +577,9 @@ pub fn load_sessions_from_files(
             }
             let outcome = slot.into_inner().ok().flatten();
             match outcome {
-                Some(LoadedOutcome::Session(s)) => sessions.push(s),
+                Some(LoadedOutcome::Session { session, .. }) => sessions.push(session),
                 Some(LoadedOutcome::Skipped(sk)) => options.skipped_files.push(sk),
-                Some(LoadedOutcome::Empty) | None => {}
+                Some(LoadedOutcome::Empty(_)) | None => {}
             }
         }
         offset = end;
@@ -717,35 +595,101 @@ pub enum AnalyzedFileOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-fn into_analyzed_outcome(file: &str, loaded: LoadedOutcome) -> AnalyzedFileOutcome {
+/// Single-pass transcript analysis bundled with whole-file timestamp span metadata so a shared
+/// corpus cache can reuse parsed sessions across arbitrary query windows without re-reading disk.
+#[derive(Debug, Clone)]
+pub(crate) struct AnalyzedFileWithSpan {
+    pub outcome: AnalyzedFileOutcome,
+    /// Whole-file `[min_ts, max_ts]` across all valid steps when every step has an absolute timestamp.
+    pub file_span_ms: Option<(i64, i64)>,
+    /// Minimum timestamp across kept steps when bounded and all kept steps are dated.
+    pub kept_min_ts_ms: Option<i64>,
+    /// `true` when zero valid steps were filtered out by `[since_ms, until_ms]`.
+    pub covers_whole_file: bool,
+    /// `true` when `may_reach_window_handle` skipped reading the file because it precedes `since_ms`.
+    pub fast_skipped_before_since: bool,
+}
+
+fn into_analyzed_with_span(
+    file: &str,
+    window: TimeWindow,
+    loaded: LoadedOutcome,
+) -> AnalyzedFileWithSpan {
     match loaded {
-        LoadedOutcome::Session(session) => {
+        LoadedOutcome::Session { session, meta } => {
+            let kept_min_ts_ms = if window.is_unbounded() {
+                None
+            } else {
+                let mut min_ts: Option<i64> = None;
+                let mut all_dated = true;
+                for step in &session.steps {
+                    if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
+                        min_ts = Some(min_ts.map_or(ms, |cur| cur.min(ms)));
+                    } else {
+                        all_dated = false;
+                        break;
+                    }
+                }
+                if all_dated { min_ts } else { None }
+            };
             let path = Path::new(file);
             let surface = classify_transcript_surface(path);
             let session_id = redact_session_id(path);
-            AnalyzedFileOutcome::Session(Box::new(analyze_single_session(
-                &session,
-                &surface,
-                &session_id,
-            )))
+            AnalyzedFileWithSpan {
+                outcome: AnalyzedFileOutcome::Session(Box::new(analyze_single_session(
+                    &session,
+                    &surface,
+                    &session_id,
+                ))),
+                file_span_ms: meta.file_span_ms,
+                kept_min_ts_ms,
+                covers_whole_file: meta.covers_whole_file,
+                fast_skipped_before_since: meta.fast_skipped_before_since,
+            }
         }
-        LoadedOutcome::Empty => AnalyzedFileOutcome::Empty,
-        LoadedOutcome::Skipped(sk) => AnalyzedFileOutcome::Skipped(sk),
+        LoadedOutcome::Empty(meta) => AnalyzedFileWithSpan {
+            outcome: AnalyzedFileOutcome::Empty,
+            file_span_ms: meta.file_span_ms,
+            kept_min_ts_ms: None,
+            covers_whole_file: meta.covers_whole_file,
+            fast_skipped_before_since: meta.fast_skipped_before_since,
+        },
+        LoadedOutcome::Skipped(sk) => AnalyzedFileWithSpan {
+            outcome: AnalyzedFileOutcome::Skipped(sk),
+            file_span_ms: None,
+            kept_min_ts_ms: None,
+            covers_whole_file: false,
+            fast_skipped_before_since: false,
+        },
     }
 }
 
 /// Load a single already-opened transcript file within `[since_ms, until_ms]`, returning both the
-/// analyzed outcome and exact byte count read without reopening the path or retaining raw steps.
-pub(super) fn load_single_analyzed_file_from_handle(
+/// span-annotated analyzed outcome and exact byte count read without reopening the path or
+/// retaining raw steps.
+pub(super) fn load_single_analyzed_file_with_span_from_handle(
     handle: File,
     meta: &fs::Metadata,
     file: &str,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
-) -> (AnalyzedFileOutcome, u64) {
+) -> (AnalyzedFileWithSpan, u64) {
     let window = TimeWindow { since_ms, until_ms };
     let (loaded, bytes_read) = load_single_transcript_file_from_handle(handle, meta, file, window);
-    (into_analyzed_outcome(file, loaded), bytes_read)
+    (into_analyzed_with_span(file, window, loaded), bytes_read)
+}
+
+/// Like [`load_single_analyzed_file`], also returning whole-file timestamp span evidence for
+/// cross-window and monotonic cache reuse.
+#[must_use]
+pub(crate) fn load_single_analyzed_file_with_span(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> AnalyzedFileWithSpan {
+    let window = TimeWindow { since_ms, until_ms };
+    let (loaded, _) = load_single_transcript_file_counted(file, window);
+    into_analyzed_with_span(file, window, loaded)
 }
 
 /// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
@@ -756,9 +700,7 @@ pub fn load_single_analyzed_file(
     since_ms: Option<i64>,
     until_ms: Option<i64>,
 ) -> AnalyzedFileOutcome {
-    let window = TimeWindow { since_ms, until_ms };
-    let (loaded, _) = load_single_transcript_file_counted(file, window);
-    into_analyzed_outcome(file, loaded)
+    load_single_analyzed_file_with_span(file, since_ms, until_ms).outcome
 }
 
 fn load_analyzed_sessions(

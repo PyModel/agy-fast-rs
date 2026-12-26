@@ -18,6 +18,7 @@ mod markdown;
 mod session_identity;
 mod shell;
 mod transcript;
+mod transcript_slim;
 mod types;
 
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
@@ -28,15 +29,16 @@ pub(crate) use cli_parse::{
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
 pub(crate) use incremental::{
-    IncrementalFileState, IncrementalLoadOptions, RACY_WINDOW, TickFileKey, TickParsedCache,
-    file_identity, load_or_update_transcript_file,
+    IncrementalFileState, IncrementalLoadOptions, IncrementalLoadOutput, RACY_WINDOW,
+    age_at_least_ns, age_within_ns, file_identity, load_or_update_transcript_file,
+    system_time_to_epoch_ns,
 };
 pub use incremental::{IncrementalParseStats, IncrementalTranscriptCache};
 pub use ledger::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, ModelTransitionRecord, SessionBenchAccum,
     SubagentSpawnRecord, TurnTokenRecord, build_usage_split_from_analyzed,
     build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,
-    filter_session_bench_for_model, merge_session_bench, redact_session_id,
+    filter_session_bench_for_model, intern_model_str, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
 pub use session_identity::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};

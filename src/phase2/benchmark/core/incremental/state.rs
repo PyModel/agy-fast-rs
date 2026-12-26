@@ -6,7 +6,6 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,21 +14,28 @@ use super::super::analyze::analyze_session_steps;
 use super::super::ledger::{classify_transcript_surface, redact_session_id};
 use super::super::session_identity::{IdentityScan, TimeWindow};
 use super::super::transcript::{
-    AnalyzedFileOutcome, ParsedStepLine, PlannerSlimTracker, StepHeader,
-    TRANSCRIPT_READ_BUFFER_BYTES, drain_until_newline_counted,
-    load_single_analyzed_file_from_handle, make_skipped_entry, may_reach_window_handle,
-    parse_transcript_line_with_slim,
+    AnalyzedFileOutcome, AnalyzedFileWithSpan, TRANSCRIPT_READ_BUFFER_BYTES,
+    drain_until_newline_counted, load_single_analyzed_file_with_span_from_handle,
+    make_skipped_entry, may_reach_window_handle,
+};
+use super::super::transcript_slim::{
+    ParsedStepLine, PlannerSlimTracker, StepHeader, parse_transcript_line_with_slim,
 };
 use super::super::types::{
     MAX_TRANSCRIPT_LINE_BYTES, SessionIdentity, SkippedTranscriptFile, TranscriptMedia,
-    TranscriptStep, TranscriptToolCall,
+    TranscriptStep, TranscriptToolCall, parse_time_ms,
 };
-use super::{FINGERPRINT_WINDOW_BYTES, MAX_ENTRY_ESTIMATED_BYTES, RACY_WINDOW, file_identity};
+use super::{
+    FINGERPRINT_WINDOW_BYTES, MAX_ENTRY_ESTIMATED_BYTES, RACY_WINDOW, age_at_least_ns,
+    file_identity, system_time_to_epoch_ns,
+};
 
 #[derive(Debug, Clone)]
 struct TrailingLineState {
     step: Option<TranscriptStep>,
     valid_step: bool,
+    step_ts_ms: Option<i64>,
+    dropped_for_window: bool,
     malformed: u64,
     identity: SessionIdentity,
     estimated_bytes: usize,
@@ -40,9 +46,9 @@ struct TrailingLineState {
 pub(crate) struct IncrementalFileState {
     file_id: (u64, u64),
     file_len: u64,
-    mtime_ns: u128,
+    mtime_ns: Option<i128>,
     /// True when the last parse/verification occurred at least `RACY_WINDOW` after `mtime_ns`
-    /// (or when `opts.read_ns` is `None` in unit tests).
+    /// (or when `opts.read_ns` is `None` in unit tests) and the file size was stable during read.
     settled: bool,
     committed_offset: u64,
     header_hash: [u8; 32],
@@ -50,27 +56,23 @@ pub(crate) struct IncrementalFileState {
     scan: IdentityScan,
     steps: Vec<TranscriptStep>,
     has_valid_step: bool,
+    all_committed_dated: bool,
+    committed_min_ts_ms: Option<i64>,
+    committed_max_ts_ms: Option<i64>,
+    dropped_any_step: bool,
     malformed: u64,
     tracker: PlannerSlimTracker,
     trailing: Option<TrailingLineState>,
     estimated_bytes: usize,
     budget_exceeded: bool,
-    pub(super) last_touched: Instant,
-}
-
-fn mtime_ns_from_metadata(meta: &std::fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos())
 }
 
 impl IncrementalFileState {
-    fn empty(file_id: (u64, u64), now: Instant) -> Self {
+    fn empty(file_id: (u64, u64)) -> Self {
         Self {
             file_id,
             file_len: 0,
-            mtime_ns: 0,
+            mtime_ns: None,
             settled: false,
             committed_offset: 0,
             header_hash: [0u8; 32],
@@ -78,13 +80,33 @@ impl IncrementalFileState {
             scan: IdentityScan::default(),
             steps: Vec::new(),
             has_valid_step: false,
+            all_committed_dated: true,
+            committed_min_ts_ms: None,
+            committed_max_ts_ms: None,
+            dropped_any_step: false,
             malformed: 0,
             tracker: PlannerSlimTracker::for_multi_window(),
             trailing: None,
             estimated_bytes: 0,
             budget_exceeded: false,
-            last_touched: now,
         }
+    }
+
+    pub(crate) const fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    pub(crate) fn has_dropped_steps(&self) -> bool {
+        self.dropped_any_step || self.trailing.as_ref().is_some_and(|t| t.dropped_for_window)
+    }
+
+    pub(crate) fn matches_meta(
+        &self,
+        file_len: u64,
+        mtime_ns: Option<i128>,
+        file_id: (u64, u64),
+    ) -> bool {
+        self.file_len == file_len && self.mtime_ns == mtime_ns && self.file_id == file_id
     }
 
     pub(super) fn effective_estimated_bytes(&self) -> usize {
@@ -110,18 +132,50 @@ impl IncrementalFileState {
         }
     }
 
+    fn observe_committed_ts(&mut self, raw: Option<&str>) {
+        if let Some(ms) = parse_time_ms(raw) {
+            self.committed_min_ts_ms = Some(self.committed_min_ts_ms.map_or(ms, |cur| cur.min(ms)));
+            self.committed_max_ts_ms = Some(self.committed_max_ts_ms.map_or(ms, |cur| cur.max(ms)));
+        } else {
+            self.all_committed_dated = false;
+        }
+    }
+
+    fn effective_file_span_ms(&self) -> Option<(i64, i64)> {
+        if !self.all_committed_dated {
+            return None;
+        }
+        let mut min_ts = self.committed_min_ts_ms;
+        let mut max_ts = self.committed_max_ts_ms;
+        if let Some(t) = &self.trailing
+            && t.valid_step
+        {
+            let ms = t.step_ts_ms?;
+            min_ts = Some(min_ts.map_or(ms, |cur| cur.min(ms)));
+            max_ts = Some(max_ts.map_or(ms, |cur| cur.max(ms)));
+        }
+        min_ts.zip(max_ts)
+    }
+
     fn push_committed_step(&mut self, step: TranscriptStep, window: TimeWindow) {
+        self.observe_committed_ts(step.created_at.as_deref());
         let step_bytes = estimate_step_bytes(&step);
         self.estimated_bytes = self.estimated_bytes.saturating_add(step_bytes);
         if !self.budget_exceeded && self.effective_estimated_bytes() > MAX_ENTRY_ESTIMATED_BYTES {
             self.budget_exceeded = true;
             if !window.is_unbounded() {
+                let before = self.steps.len();
                 self.steps
                     .retain(|s| window.contains(s.created_at.as_deref()));
+                if self.steps.len() < before {
+                    self.dropped_any_step = true;
+                }
             }
         }
         if !self.budget_exceeded || window.contains(step.created_at.as_deref()) {
             self.steps.push(step);
+        } else {
+            self.dropped_any_step = true;
         }
     }
 
@@ -138,6 +192,8 @@ impl IncrementalFileState {
             && !IdentityScan::is_relevant(header.step_type.as_deref())
             && !window.contains(header.created_at.as_deref())
         {
+            self.observe_committed_ts(header.created_at.as_deref());
+            self.dropped_any_step = true;
             return;
         }
         match parse_transcript_line_with_slim(line, self.has_valid_step, &mut self.tracker) {
@@ -167,6 +223,8 @@ impl IncrementalFileState {
             self.trailing = Some(TrailingLineState {
                 step: None,
                 valid_step: false,
+                step_ts_ms: None,
+                dropped_for_window: false,
                 malformed: 1,
                 identity,
                 estimated_bytes: id_bytes,
@@ -189,6 +247,8 @@ impl IncrementalFileState {
                 self.trailing = Some(TrailingLineState {
                     step: None,
                     valid_step: false,
+                    step_ts_ms: None,
+                    dropped_for_window: false,
                     malformed: 1,
                     identity,
                     estimated_bytes: id_bytes,
@@ -216,60 +276,102 @@ impl IncrementalFileState {
         if projected_bytes > MAX_ENTRY_ESTIMATED_BYTES {
             self.budget_exceeded = true;
         }
-        let keep_step = !self.budget_exceeded || window.contains(step.created_at.as_deref());
+        let step_ts_ms = parse_time_ms(step.created_at.as_deref());
+        let in_window = window.contains(step.created_at.as_deref());
+        let keep_step = !self.budget_exceeded || in_window;
         self.trailing = Some(TrailingLineState {
             step: keep_step.then_some(step),
             valid_step: true,
+            step_ts_ms,
+            dropped_for_window: !keep_step,
             malformed: 0,
             identity,
             estimated_bytes: trailing_bytes,
         });
     }
 
-    pub(crate) fn analyze_for_window(
+    pub(crate) fn analyze_for_window_with_span(
         &self,
         file: &str,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
-    ) -> AnalyzedFileOutcome {
+    ) -> AnalyzedFileWithSpan {
         let has_valid = self.effective_has_valid_step();
         let malformed = self.effective_malformed();
         if !has_valid && malformed > 0 {
             let suffix = if malformed == 1 { "" } else { "s" };
-            return AnalyzedFileOutcome::Skipped(SkippedTranscriptFile {
-                path: file.to_owned(),
-                reason: format!(
-                    "corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"
-                ),
-                code: None,
-            });
+            return AnalyzedFileWithSpan {
+                outcome: AnalyzedFileOutcome::Skipped(SkippedTranscriptFile {
+                    path: file.to_owned(),
+                    reason: format!(
+                        "corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"
+                    ),
+                    code: None,
+                }),
+                file_span_ms: None,
+                kept_min_ts_ms: None,
+                covers_whole_file: false,
+                fast_skipped_before_since: false,
+            };
         }
 
         let window = TimeWindow { since_ms, until_ms };
         let trailing_step = self.trailing.as_ref().and_then(|t| t.step.as_ref());
-        let step_refs: Vec<&TranscriptStep> = self
-            .steps
-            .iter()
-            .chain(trailing_step)
-            .filter(|s| window.contains(s.created_at.as_deref()))
-            .collect();
+        let mut dropped_any_in_window =
+            self.dropped_any_step || self.trailing.as_ref().is_some_and(|t| t.dropped_for_window);
+        let mut step_refs = Vec::new();
+        let mut kept_min_ts_ms: Option<i64> = None;
+        let mut all_kept_dated = true;
+        for step in self.steps.iter().chain(trailing_step) {
+            if window.contains(step.created_at.as_deref()) {
+                if !window.is_unbounded() {
+                    if let Some(ms) = parse_time_ms(step.created_at.as_deref()) {
+                        kept_min_ts_ms = Some(kept_min_ts_ms.map_or(ms, |cur| cur.min(ms)));
+                    } else {
+                        all_kept_dated = false;
+                    }
+                }
+                step_refs.push(step);
+            } else {
+                dropped_any_in_window = true;
+            }
+        }
+        let file_span_ms = self.effective_file_span_ms();
+        let covers_whole_file = !dropped_any_in_window;
+
         if !step_refs
             .iter()
             .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
         {
-            return AnalyzedFileOutcome::Empty;
+            return AnalyzedFileWithSpan {
+                outcome: AnalyzedFileOutcome::Empty,
+                file_span_ms,
+                kept_min_ts_ms: None,
+                covers_whole_file,
+                fast_skipped_before_since: false,
+            };
         }
 
         let identity = self.effective_identity();
         let path = Path::new(file);
         let surface = classify_transcript_surface(path);
         let session_id = redact_session_id(path);
-        AnalyzedFileOutcome::Session(Box::new(analyze_session_steps(
-            &step_refs,
-            &identity,
-            &surface,
-            &session_id,
-        )))
+        AnalyzedFileWithSpan {
+            outcome: AnalyzedFileOutcome::Session(Box::new(analyze_session_steps(
+                &step_refs,
+                &identity,
+                &surface,
+                &session_id,
+            ))),
+            file_span_ms,
+            kept_min_ts_ms: if window.is_unbounded() || !all_kept_dated {
+                None
+            } else {
+                kept_min_ts_ms
+            },
+            covers_whole_file,
+            fast_skipped_before_since: false,
+        }
     }
 }
 
@@ -484,20 +586,42 @@ fn parse_from_offset(
 pub(crate) struct IncrementalLoadOptions {
     pub(crate) since_ms: Option<i64>,
     pub(crate) until_ms: Option<i64>,
-    pub(crate) track_for_incremental: bool,
     pub(crate) keep_state_if_parsed: bool,
     /// Wall-clock timestamp captured immediately before reading disk (`None` in direct unit tests
     /// that do not simulate the `RACY_WINDOW` settle check).
     pub(crate) read_ns: Option<u128>,
 }
 
-/// Outcome of loading or incrementally updating one transcript file.
+/// Outcome of loading or incrementally updating one transcript file, bound to the exact
+/// opened-handle metadata `(file_len, mtime_ns, file_id)` that was read.
 pub(crate) struct IncrementalLoadOutput {
     pub(crate) state: Option<Arc<IncrementalFileState>>,
-    pub(crate) outcome: AnalyzedFileOutcome,
+    pub(crate) analyzed: AnalyzedFileWithSpan,
+    pub(crate) file_len: u64,
+    pub(crate) mtime_ns: Option<i128>,
+    pub(crate) file_id: (u64, u64),
     pub(crate) used_incremental: bool,
     pub(crate) bytes_read: u64,
     pub(crate) settled: bool,
+}
+
+fn skipped_output(file: &str, err: &io::Error) -> IncrementalLoadOutput {
+    IncrementalLoadOutput {
+        state: None,
+        analyzed: AnalyzedFileWithSpan {
+            outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, err)),
+            file_span_ms: None,
+            kept_min_ts_ms: None,
+            covers_whole_file: false,
+            fast_skipped_before_since: false,
+        },
+        file_len: 0,
+        mtime_ns: None,
+        file_id: (0, 0),
+        used_incremental: false,
+        bytes_read: 0,
+        settled: false,
+    }
 }
 
 fn finish_loaded_state(
@@ -508,13 +632,19 @@ fn finish_loaded_state(
     bytes_read: u64,
 ) -> IncrementalLoadOutput {
     let settled = state.settled;
-    let outcome = state.analyze_for_window(file, opts.since_ms, opts.until_ms);
+    let file_len = state.file_len;
+    let mtime_ns = state.mtime_ns;
+    let file_id = state.file_id;
+    let analyzed = state.analyze_for_window_with_span(file, opts.since_ms, opts.until_ms);
     let keep = opts.keep_state_if_parsed
         && !state.budget_exceeded
         && state.effective_estimated_bytes() <= MAX_ENTRY_ESTIMATED_BYTES;
     IncrementalLoadOutput {
         state: keep.then(|| Arc::new(state)),
-        outcome,
+        analyzed,
+        file_len,
+        mtime_ns,
+        file_id,
         used_incremental,
         bytes_read,
         settled,
@@ -537,49 +667,23 @@ pub(crate) fn load_or_update_transcript_file(
     let path = Path::new(file);
     let mut handle = match File::open(path) {
         Ok(f) => f,
-        Err(err) => {
-            return IncrementalLoadOutput {
-                state: None,
-                outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
-                used_incremental: false,
-                bytes_read: 0,
-                settled: false,
-            };
-        }
+        Err(err) => return skipped_output(file, &err),
     };
     let meta = match handle.metadata() {
         Ok(m) => m,
-        Err(err) => {
-            return IncrementalLoadOutput {
-                state: None,
-                outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
-                used_incremental: false,
-                bytes_read: 0,
-                settled: false,
-            };
-        }
+        Err(err) => return skipped_output(file, &err),
     };
     if !meta.is_file() {
         let err = io::Error::other("transcript path is not a regular file");
-        return IncrementalLoadOutput {
-            state: None,
-            outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
-            used_incremental: false,
-            bytes_read: 0,
-            settled: false,
-        };
+        return skipped_output(file, &err);
     }
 
     let file_len = meta.len();
-    let mtime_ns = mtime_ns_from_metadata(&meta);
-    let read_settled = opts.read_ns.is_none_or(|read_ns| {
-        mtime_ns > 0
-            && read_ns
-                .checked_sub(mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos())
-    });
+    let mtime_ns = meta.modified().ok().map(system_time_to_epoch_ns);
+    let read_settled = opts
+        .read_ns
+        .is_none_or(|read_ns| age_at_least_ns(read_ns, mtime_ns, RACY_WINDOW));
     let file_id = file_identity(&meta);
-    let now = Instant::now();
     let window = TimeWindow {
         since_ms: opts.since_ms,
         until_ms: opts.until_ms,
@@ -594,7 +698,7 @@ pub(crate) fn load_or_update_transcript_file(
         && prev_arc.file_id == file_id
         && file_len >= prev_arc.file_len
         && file_len >= prev_arc.committed_offset
-        && (file_len > prev_arc.file_len || (mtime_ns > 0 && prev_arc.mtime_ns == mtime_ns))
+        && (file_len > prev_arc.file_len || (mtime_ns.is_some() && prev_arc.mtime_ns == mtime_ns))
         && let Ok(true) = verify_prefix_and_tail(
             &mut handle,
             prev_arc.committed_offset,
@@ -606,19 +710,13 @@ pub(crate) fn load_or_update_transcript_file(
         let start = prev.committed_offset;
         return match parse_from_offset(&mut handle, start, &mut prev, window) {
             Ok(bytes_read) => {
-                prev.file_len = start.saturating_add(bytes_read);
+                let actual_len = start.saturating_add(bytes_read);
+                prev.file_len = actual_len;
                 prev.mtime_ns = mtime_ns;
-                prev.settled = read_settled;
-                prev.last_touched = now;
+                prev.settled = read_settled && actual_len == file_len;
                 finish_loaded_state(file, opts, prev, true, bytes_read)
             }
-            Err(err) => IncrementalLoadOutput {
-                state: None,
-                outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
-                used_incremental: false,
-                bytes_read: 0,
-                settled: false,
-            },
+            Err(err) => skipped_output(file, &err),
         };
     }
 
@@ -626,53 +724,66 @@ pub(crate) fn load_or_update_transcript_file(
     // so historical scans neither reopen the path (avoiding TOCTOU) nor retain out-of-window
     // payloads or compute header/tail SHA-256 hashes.
     if !opts.keep_state_if_parsed {
-        let (outcome, bytes_read) = load_single_analyzed_file_from_handle(
+        let (analyzed, bytes_read) = load_single_analyzed_file_with_span_from_handle(
             handle,
             &meta,
             file,
             opts.since_ms,
             opts.until_ms,
         );
+        let actual_len = if analyzed.fast_skipped_before_since {
+            file_len
+        } else {
+            bytes_read
+        };
+        let settled =
+            read_settled && (analyzed.fast_skipped_before_since || bytes_read == file_len);
         return IncrementalLoadOutput {
             state: None,
-            outcome,
+            analyzed,
+            file_len: actual_len,
+            mtime_ns,
+            file_id,
             used_incremental: false,
             bytes_read,
-            settled: read_settled,
+            settled,
         };
     }
 
-    // If this file is not active/tracked and cannot reach `since_ms`, skip without reading it.
-    if !opts.track_for_incremental
-        && opts
-            .since_ms
-            .is_some_and(|since| !may_reach_window_handle(&mut handle, &meta, since))
+    // If both mtime and tail step timestamps precede `since_ms`, skip without reading from byte 0.
+    // Active files written at or after `since_ms` short-circuit on `meta.modified()` with zero I/O.
+    if opts
+        .since_ms
+        .is_some_and(|since| !may_reach_window_handle(&mut handle, &meta, since))
     {
         return IncrementalLoadOutput {
             state: None,
-            outcome: AnalyzedFileOutcome::Empty,
+            analyzed: AnalyzedFileWithSpan {
+                outcome: AnalyzedFileOutcome::Empty,
+                file_span_ms: None,
+                kept_min_ts_ms: None,
+                covers_whole_file: false,
+                fast_skipped_before_since: true,
+            },
+            file_len,
+            mtime_ns,
+            file_id,
             used_incremental: false,
             bytes_read: 0,
             settled: read_settled,
         };
     }
 
-    // Full byte-0 parse for an active or tick-shared transcript (sheds out-of-window steps
-    // mid-stream if estimated memory ever crosses `MAX_ENTRY_ESTIMATED_BYTES`).
-    let mut fresh = IncrementalFileState::empty(file_id, now);
+    // Full byte-0 parse for an active transcript (sheds out-of-window steps mid-stream if
+    // estimated memory ever crosses `MAX_ENTRY_ESTIMATED_BYTES`).
+    let mut fresh = IncrementalFileState::empty(file_id);
     match parse_from_offset(&mut handle, 0, &mut fresh, window) {
         Ok(bytes_read) => {
             fresh.file_len = bytes_read;
             fresh.mtime_ns = mtime_ns;
-            fresh.settled = read_settled;
+            fresh.settled = read_settled && bytes_read == file_len;
             finish_loaded_state(file, opts, fresh, false, bytes_read)
         }
-        Err(err) => IncrementalLoadOutput {
-            state: None,
-            outcome: AnalyzedFileOutcome::Skipped(make_skipped_entry(file, &err)),
-            used_incremental: false,
-            bytes_read: 0,
-            settled: false,
-        },
+        Err(err) => skipped_output(file, &err),
     }
 }

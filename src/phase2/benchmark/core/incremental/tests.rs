@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use super::super::transcript::{AnalyzedFileOutcome, load_single_analyzed_file_with_span};
 use super::*;
 use crate::phase2::benchmark::core::types::MAX_TRANSCRIPT_LINE_BYTES;
 use crate::phase2::benchmark::{load_single_analyzed_file, parse_time_ms};
@@ -16,7 +17,6 @@ fn default_load_opts() -> IncrementalLoadOptions {
     IncrementalLoadOptions {
         since_ms: None,
         until_ms: None,
-        track_for_incremental: true,
         keep_state_if_parsed: true,
         read_ns: None,
     }
@@ -216,8 +216,8 @@ fn incremental_cache_enforces_entry_cap_and_idle_eviction() -> Result<(), Box<dy
 }
 
 #[test]
-fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn std::error::Error>>
-{
+fn incremental_state_analyzes_multiple_windows_with_span_parity_and_respects_budget()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("transcript.jsonl");
     let file_str = path.to_string_lossy().into_owned();
@@ -228,61 +228,29 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
     );
     fs::write(&path, &body)?;
     let meta = fs::metadata(&path)?;
-    let key = TickFileKey {
-        path,
-        file_len: meta.len(),
-        mtime_ns: 42,
-        file_id: file_identity(&meta),
-    };
 
     let out = load_or_update_transcript_file(&file_str, None, default_load_opts());
+    assert_eq!(out.file_len, meta.len());
+    assert_eq!(out.file_id, file_identity(&meta));
     let state = out.state.ok_or("expected retained incremental state")?;
-    let mut tick = TickParsedCache::default();
-    tick.insert(key.clone(), 9_999, out.settled, state);
+    assert!(state.is_settled());
+    assert!(state.matches_meta(out.file_len, out.mtime_ns, out.file_id));
 
-    // Second window (last 24h) filters the already-parsed state without re-reading disk or
-    // retaining cloned per-window outcomes in tick memory.
-    let since_1d = parse_time_ms(Some("2026-12-24T10:00:00.000Z"));
-    let hit_1d = tick.lookup(&key, &file_str, since_1d, None);
-    assert!(hit_1d.is_some());
-    if let Some(hit) = hit_1d {
-        assert_eq!(hit.read_ns, 9_999);
-        assert!(hit.settled);
-        assert_outcomes_equal(
-            &hit.outcome,
-            &load_single_analyzed_file(&file_str, since_1d, None),
-        );
+    for since in [
+        None,
+        parse_time_ms(Some("2026-12-24T10:00:00.000Z")),
+        parse_time_ms(Some("2026-11-25T10:00:00.000Z")),
+        parse_time_ms(Some("2026-12-26T00:00:00.000Z")),
+    ] {
+        let got = state.analyze_for_window_with_span(&file_str, since, None);
+        let cold = load_single_analyzed_file_with_span(&file_str, since, None);
+        assert_outcomes_equal(&got.outcome, &cold.outcome);
+        assert_eq!(got.file_span_ms, cold.file_span_ms);
+        assert_eq!(got.kept_min_ts_ms, cold.kept_min_ts_ms);
+        assert_eq!(got.covers_whole_file, cold.covers_whole_file);
     }
 
-    // Third window (30d) analyzes the same shared state cleanly without growing tick entries.
-    let since_30d = parse_time_ms(Some("2026-11-25T10:00:00.000Z"));
-    let hit_30d = tick.lookup(&key, &file_str, since_30d, None);
-    assert!(hit_30d.is_some());
-    assert_eq!(tick.by_file.len(), 1);
-    if let Some(hit) = hit_30d {
-        assert_eq!(hit.read_ns, 9_999);
-        assert!(hit.settled);
-        assert_outcomes_equal(
-            &hit.outcome,
-            &load_single_analyzed_file(&file_str, since_30d, None),
-        );
-    }
-
-    // Entries whose state exceeds remaining MAX_TICK_STATE_BYTES must be rejected cleanly.
-    let mut full_tick = TickParsedCache {
-        by_file: HashMap::new(),
-        retained_state_bytes: MAX_TICK_STATE_BYTES,
-    };
-    let out2 = load_or_update_transcript_file(&file_str, None, default_load_opts());
-    let state2 = out2.state.ok_or("expected retained incremental state")?;
-    full_tick.insert(key.clone(), 9_999, out2.settled, state2);
-    assert!(
-        full_tick.lookup(&key, &file_str, None, None).is_none(),
-        "over-budget tick insert must not retain an entry"
-    );
-
-    // Even zero-step / malformed-only states charge struct overhead so they cannot bypass
-    // MAX_TICK_STATE_BYTES when the cache is already at budget.
+    // Even zero-step / malformed-only states charge struct overhead against total cache budget.
     let empty_path = dir.path().join("empty.jsonl");
     fs::write(&empty_path, "not-json\n")?;
     let empty_str = empty_path.to_string_lossy().into_owned();
@@ -291,19 +259,10 @@ fn tick_parsed_cache_shares_single_parse_across_windows() -> Result<(), Box<dyn 
         .state
         .ok_or("expected retained state for small malformed file")?;
     assert!(empty_state.effective_estimated_bytes() >= std::mem::size_of::<IncrementalFileState>());
-    let empty_key = TickFileKey {
-        path: empty_path,
-        file_len: 9,
-        mtime_ns: 1_000,
-        file_id: (0, 0),
-    };
-    full_tick.insert(empty_key.clone(), 9_999, empty_out.settled, empty_state);
-    assert!(
-        full_tick
-            .lookup(&empty_key, &empty_str, None, None)
-            .is_none(),
-        "zero-step state must not bypass MAX_TICK_STATE_BYTES"
-    );
+    let mut cache = IncrementalTranscriptCache::new();
+    cache.put(empty_path, empty_state);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.total_estimated_bytes >= std::mem::size_of::<IncrementalFileState>());
     Ok(())
 }
 
@@ -342,7 +301,7 @@ fn oversized_nested_tool_call_args_respects_entry_memory_cap()
         "transcript with >4 MiB nested tool_calls[].args must not be retained in incremental state"
     );
     assert_outcomes_equal(
-        &out.outcome,
+        &out.analyzed.outcome,
         &load_single_analyzed_file(&file_str, None, None),
     );
     Ok(())
@@ -454,7 +413,7 @@ fn oversized_media_and_trailing_step_respect_entry_memory_cap()
         "transcript with >4 MiB media[].uri must not be retained in incremental state"
     );
     assert_outcomes_equal(
-        &out_media.outcome,
+        &out_media.analyzed.outcome,
         &load_single_analyzed_file(&media_str, None, None),
     );
 
@@ -480,7 +439,7 @@ fn oversized_media_and_trailing_step_respect_entry_memory_cap()
         "committed + uncommitted trailing step >4 MiB must not be retained in incremental state"
     );
     assert_outcomes_equal(
-        &out_trailing.outcome,
+        &out_trailing.analyzed.outcome,
         &load_single_analyzed_file(&trailing_str, None, None),
     );
     Ok(())

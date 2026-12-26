@@ -17,7 +17,7 @@ use super::cli_parse::{
 };
 use super::ledger::{
     AnalyzedSession, ModelTransitionRecord, SessionBenchAccum, SubagentSpawnRecord,
-    TurnTokenRecord, agy_fast_tool_index, merge_session_bench,
+    TurnTokenRecord, agy_fast_tool_index, intern_model_str, merge_session_bench,
 };
 use super::shell::is_readonly_search_shell;
 use super::types::{
@@ -72,8 +72,11 @@ pub(super) fn analyze_session_steps(
     let primary = analyze_session_inner(steps, identity, session_id, None);
     let mut distinct_models: Vec<String> = Vec::new();
     for t in &primary.turns {
-        if !distinct_models.iter().any(|m| m == &t.model) {
-            distinct_models.push(t.model.clone());
+        if !distinct_models
+            .iter()
+            .any(|m| m.as_str() == t.model.as_ref())
+        {
+            distinct_models.push(t.model.as_ref().to_owned());
         }
     }
     let model_benches = if distinct_models.len() > 1 {
@@ -760,7 +763,7 @@ fn analyze_session_inner(
 
         turns.push(TurnTokenRecord {
             ts_ms: t_planner,
-            model: cur_model.unwrap_or_else(|| "(unknown)".to_owned()),
+            model: intern_model_str(cur_model.as_deref().unwrap_or("(unknown)")),
             input_tokens: in_tok,
             cache_read_tokens: cache_tok,
             output_tokens: out_tok,

@@ -1,130 +1,98 @@
-//! Incremental mtime/size transcript corpus cache for fast warm dashboard refreshes.
+//! Unified span-aware transcript corpus cache for fast multi-window dashboard refreshes.
+//!
+//! Stores each transcript file once keyed by path + `(len, mtime_ns, dev/ino)` and records its
+//! whole-file fixed timestamp span `[min_ts, max_ts]` plus bounded straddling slices. Any query
+//! window covering or disjoint from a settled file's span reuses its `Arc<AnalyzedSession>` or
+//! `Empty` outcome directly across `1d`, `7d`, `30d`, `all`, custom ranges, and minute rollovers.
+//!
+//! For recently active transcripts growing on disk, pairs the span cache with a bounded, verified
+//! append-only [`IncrementalTranscriptCache`] so each watcher poll reads and parses only newly
+//! appended tail bytes, while binding published cache entries to the exact opened-handle metadata
+//! read by the worker.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::{
     AnalyzedFileOutcome, AnalyzedSession, IncrementalFileState, IncrementalLoadOptions,
-    IncrementalTranscriptCache, RACY_WINDOW, SkippedTranscriptFile, TickFileKey, TickParsedCache,
-    collect_transcript_files_with_real_paths, file_identity, is_brain_child_dir_skipped,
-    load_or_update_transcript_file,
+    IncrementalLoadOutput, IncrementalParseStats, IncrementalTranscriptCache,
+    SkippedTranscriptFile, file_identity, load_or_update_transcript_file,
 };
-use crate::utils::fs_utils::resolve_path;
+pub(crate) use crate::phase2::benchmark::{
+    RACY_WINDOW, age_at_least_ns, age_within_ns, system_time_to_epoch_ns,
+};
 
 use super::DashboardTimeWindow;
 use super::ledger_types::ScanProgress;
 
+mod discovery;
+mod entry;
+use discovery::{CorpusDiscoveryCache, DiscoveredCorpus};
+use entry::{CachedOutcome, CachedTranscriptEntry, ParsedRecord};
+
 const PARSE_BATCH_SIZE: usize = 256;
 /// Cap cold-scan parse workers so multi-dozen-MB transcripts do not fragment heap arenas.
 const MAX_PARSE_WORKERS: usize = 6;
-/// Periodic safety resync for cached `brain/` root listings.
-const BRAIN_FULL_WALK_INTERVAL: Duration = Duration::from_secs(60);
-/// Newly created session subdirectories without a transcript yet are probed until this age.
-const PENDING_SESSION_WINDOW: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    file_len: u64,
-    mtime_ns: u128,
-    file_id: (u64, u64),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum CachedOutcome {
-    Session(Box<AnalyzedSession>),
-    Empty,
-}
-
-/// Shared incremental and per-tick caches borrowed across cached dashboard windows during a refresh.
-pub(crate) struct SharedRefreshCaches<'a> {
-    pub(crate) incremental: &'a mut IncrementalTranscriptCache,
-    pub(crate) tick: Option<&'a mut TickParsedCache>,
-}
-
-struct ParseJob {
-    cand: ParseCandidate,
-    existing: Option<Arc<IncrementalFileState>>,
-    track_for_incremental: bool,
-}
-
-struct ParseWorkerResult {
-    cand: ParseCandidate,
-    read_ns: u128,
-    settled: bool,
-    track_for_incremental: bool,
-    used_incremental: bool,
-    bytes_read: u64,
-    state: Option<Arc<IncrementalFileState>>,
-    outcome: AnalyzedFileOutcome,
+enum ParseSlot {
+    Cached {
+        idx: usize,
+        path: PathBuf,
+        file_len: u64,
+        mtime_ns: Option<i128>,
+        file_id: (u64, u64),
+        parsed: ParsedRecord,
+        state: Option<Arc<IncrementalFileState>>,
+        track_for_incremental: bool,
+        used_incremental: bool,
+        bytes_read: u64,
+    },
+    Skipped {
+        path: PathBuf,
+        skipped: SkippedTranscriptFile,
+        used_incremental: bool,
+        bytes_read: u64,
+    },
 }
 
 struct ParseCandidate {
+    idx: usize,
     path: PathBuf,
     file_str: String,
-    stamp: FileStamp,
+    file_len: u64,
+    existing_inc: Option<Arc<IncrementalFileState>>,
+    track_for_incremental: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedTranscriptEntry {
-    stamp: FileStamp,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-    /// True only when the file was read at least `RACY_WINDOW` after its mtime.
-    settled: bool,
-    outcome: CachedOutcome,
+enum ProbedFile {
+    Ready {
+        path: PathBuf,
+        file_str: String,
+        file_len: u64,
+        mtime_ns: Option<i128>,
+        file_id: (u64, u64),
+    },
+    Unreadable {
+        path: PathBuf,
+        file_str: String,
+    },
 }
 
-struct OutcomeRecordMeta {
-    path: PathBuf,
-    stamp: FileStamp,
-    read_ns: u128,
-    read_settled: bool,
-}
-
-fn record_analyzed_outcome(
-    entries: &mut HashMap<PathBuf, CachedTranscriptEntry>,
-    fresh_skipped: &mut Vec<SkippedTranscriptFile>,
-    any_cached_update: &mut bool,
-    meta: OutcomeRecordMeta,
-    window: DashboardTimeWindow,
-    outcome: AnalyzedFileOutcome,
-) {
-    let cached_outcome = match outcome {
-        AnalyzedFileOutcome::Skipped(sk) => {
-            if entries.remove(&meta.path).is_some() {
-                *any_cached_update = true;
-            }
-            fresh_skipped.push(sk);
-            return;
-        }
-        AnalyzedFileOutcome::Session(s) => CachedOutcome::Session(s),
-        AnalyzedFileOutcome::Empty => CachedOutcome::Empty,
-    };
-    let entry = CachedTranscriptEntry {
-        stamp: meta.stamp,
-        since_ms: window.since_ms,
-        until_ms: window.until_ms,
-        settled: meta.read_settled
-            && meta.stamp.mtime_ns > 0
-            && meta
-                .read_ns
-                .checked_sub(meta.stamp.mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos()),
-        outcome: cached_outcome,
-    };
-    let same = entries
-        .get(&meta.path)
-        .is_some_and(|old| old.outcome == entry.outcome);
-    *any_cached_update |= !same;
-    entries.insert(meta.path, entry);
+struct ProbedCorpus {
+    files: Vec<ProbedFile>,
+    total_files: usize,
+    walk_skipped: Vec<SkippedTranscriptFile>,
+    walk_ms: f64,
+    discovery_stale: bool,
+    evicted: bool,
 }
 
 fn matches_expected_canonical(path: &Path, expected_real: &Path) -> bool {
@@ -134,7 +102,7 @@ fn matches_expected_canonical(path: &Path, expected_real: &Path) -> bool {
 /// Result returned from an incremental corpus scan/refresh pass.
 #[derive(Debug, Clone)]
 pub struct CorpusRefreshResult {
-    pub sessions: Vec<AnalyzedSession>,
+    pub sessions: Vec<Arc<AnalyzedSession>>,
     pub skipped_files: Vec<SkippedTranscriptFile>,
     pub progress: ScanProgress,
     pub walk_ms: f64,
@@ -142,281 +110,22 @@ pub struct CorpusRefreshResult {
     pub changed: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CachedBrainRoot {
-    dir_mtime_ns: u128,
-    settled: bool,
-    files: Vec<(String, PathBuf)>,
-    walk_skipped: Vec<SkippedTranscriptFile>,
-    probe_skipped: HashMap<PathBuf, Vec<SkippedTranscriptFile>>,
-    pending_session_dirs: Vec<PathBuf>,
-    last_full_walk: Instant,
-}
-
-/// Result of discovering transcript files across configured roots.
-#[derive(Debug, Clone)]
-pub(crate) struct DiscoveredCorpus {
-    pub files: Vec<String>,
-    pub expected_real: Vec<PathBuf>,
-    pub skipped: Vec<SkippedTranscriptFile>,
-    pub walk_ms: f64,
-    pub used_cache: bool,
-}
-
-/// Caches `brain/` directory listings keyed by root directory mtime so live refreshes avoid
-/// walking thousands of unchanged session folders every few seconds.
-#[derive(Debug, Default)]
-pub(crate) struct CorpusDiscoveryCache {
-    brain_roots: HashMap<PathBuf, CachedBrainRoot>,
-}
-
-impl CorpusDiscoveryCache {
-    pub(crate) fn invalidate(&mut self) {
-        self.brain_roots.clear();
-    }
-
-    pub(crate) fn discover(&mut self, roots: &[PathBuf], now_ns: u128) -> DiscoveredCorpus {
-        let walk_start = Instant::now();
-        if roots.is_empty() {
-            return DiscoveredCorpus {
-                files: Vec::new(),
-                expected_real: Vec::new(),
-                skipped: Vec::new(),
-                walk_ms: duration_ms(walk_start),
-                used_cache: false,
-            };
-        }
-
-        let mut seen_real_files: HashSet<PathBuf> = HashSet::new();
-        let mut seen_skipped: HashSet<(String, Option<String>, String)> = HashSet::new();
-        let mut file_pairs: Vec<(String, PathBuf)> = Vec::new();
-        let mut skipped: Vec<SkippedTranscriptFile> = Vec::new();
-        let mut used_cache = false;
-
-        for root in roots {
-            let (root_files, root_skipped, hit) = if root.file_name() == Some(OsStr::new("brain")) {
-                self.discover_brain_root(root, now_ns)
-            } else {
-                let mut root_skipped = Vec::new();
-                let root_str = root.to_string_lossy().into_owned();
-                let found =
-                    collect_transcript_files_with_real_paths(&[root_str], &mut root_skipped);
-                (found, root_skipped, false)
-            };
-            used_cache |= hit;
-            for (file, real_path) in root_files {
-                if seen_real_files.insert(real_path.clone()) {
-                    file_pairs.push((file, real_path));
-                }
-            }
-            for sk in root_skipped {
-                if seen_skipped.insert((sk.path.clone(), sk.code.clone(), sk.reason.clone())) {
-                    skipped.push(sk);
-                }
-            }
-        }
-
-        file_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        let (files, expected_real): (Vec<String>, Vec<PathBuf>) = file_pairs.into_iter().unzip();
-        DiscoveredCorpus {
-            files,
-            expected_real,
-            skipped,
-            walk_ms: duration_ms(walk_start),
-            used_cache,
-        }
-    }
-
-    fn discover_brain_root(
-        &mut self,
-        root: &Path,
-        now_ns: u128,
-    ) -> (Vec<(String, PathBuf)>, Vec<SkippedTranscriptFile>, bool) {
-        let resolved_root = resolve_path(&root.to_string_lossy(), None);
-        let Ok(meta) = fs::metadata(&resolved_root) else {
-            self.brain_roots.remove(&resolved_root);
-            let mut skipped = Vec::new();
-            let root_str = resolved_root.to_string_lossy().into_owned();
-            let found = collect_transcript_files_with_real_paths(&[root_str], &mut skipped);
-            return (found, skipped, false);
-        };
-        if !meta.is_dir() {
-            self.brain_roots.remove(&resolved_root);
-            let mut skipped = Vec::new();
-            let root_str = resolved_root.to_string_lossy().into_owned();
-            let found = collect_transcript_files_with_real_paths(&[root_str], &mut skipped);
-            return (found, skipped, false);
-        }
-
-        let dir_mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-
-        if let Some(cached) = self.brain_roots.get_mut(&resolved_root)
-            && cached.settled
-            && dir_mtime_ns > 0
-            && cached.dir_mtime_ns == dir_mtime_ns
-            && cached.last_full_walk.elapsed() < BRAIN_FULL_WALK_INTERVAL
-        {
-            if !cached.pending_session_dirs.is_empty() {
-                let mut seen_real: HashSet<PathBuf> =
-                    cached.files.iter().map(|(_, rp)| rp.clone()).collect();
-                let mut still_pending = Vec::new();
-                let mut added_any = false;
-                for pdir in cached.pending_session_dirs.drain(..) {
-                    let pdir_str = pdir.to_string_lossy().into_owned();
-                    let mut probe_skipped = Vec::new();
-                    let found =
-                        collect_transcript_files_with_real_paths(&[pdir_str], &mut probe_skipped);
-                    // Replace any prior full-walk errors under `pdir` with this probe's current errors.
-                    cached
-                        .walk_skipped
-                        .retain(|sk| !Path::new(&sk.path).starts_with(&pdir));
-                    let had_probe_error = !probe_skipped.is_empty();
-                    if had_probe_error {
-                        cached.probe_skipped.insert(pdir.clone(), probe_skipped);
-                    } else {
-                        cached.probe_skipped.remove(&pdir);
-                    }
-                    for (file, real_path) in &found {
-                        if seen_real.insert(real_path.clone()) {
-                            cached.files.push((file.clone(), real_path.clone()));
-                            added_any = true;
-                        }
-                    }
-                    if (found.is_empty() || had_probe_error) && is_recent_dir(&pdir, now_ns) {
-                        still_pending.push(pdir);
-                    }
-                }
-                if added_any {
-                    cached.files.sort_by(|a, b| a.0.cmp(&b.0));
-                }
-                cached.pending_session_dirs = still_pending;
-            }
-            let mut combined_skipped = cached.walk_skipped.clone();
-            for list in cached.probe_skipped.values() {
-                for sk in list {
-                    if !combined_skipped.contains(sk) {
-                        combined_skipped.push(sk.clone());
-                    }
-                }
-            }
-            return (cached.files.clone(), combined_skipped, true);
-        }
-
-        let mut root_skipped = Vec::new();
-        let root_str = resolved_root.to_string_lossy().into_owned();
-        let root_files = collect_transcript_files_with_real_paths(&[root_str], &mut root_skipped);
-        let pending_session_dirs =
-            collect_pending_session_dirs(&resolved_root, &root_files, now_ns);
-        let settled = dir_mtime_ns > 0
-            && now_ns
-                .checked_sub(dir_mtime_ns)
-                .is_some_and(|age| age >= RACY_WINDOW.as_nanos());
-        self.brain_roots.insert(
-            resolved_root,
-            CachedBrainRoot {
-                dir_mtime_ns,
-                settled,
-                files: root_files.clone(),
-                walk_skipped: root_skipped.clone(),
-                probe_skipped: HashMap::new(),
-                pending_session_dirs,
-                last_full_walk: Instant::now(),
-            },
-        );
-        (root_files, root_skipped, false)
-    }
-}
-
-fn is_recent_dir(dir: &Path, now_ns: u128) -> bool {
-    let Ok(meta) = fs::metadata(dir) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return false;
-    }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    now_ns
-        .checked_sub(mtime_ns)
-        .is_none_or(|age| age <= PENDING_SESSION_WINDOW.as_nanos())
-}
-
-fn collect_pending_session_dirs(
-    root: &Path,
-    found_files: &[(String, PathBuf)],
-    now_ns: u128,
-) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let represented: HashSet<std::ffi::OsString> = found_files
-        .iter()
-        .filter_map(|(f, _)| {
-            Path::new(f)
-                .strip_prefix(root)
-                .ok()
-                .and_then(|rel| rel.components().next())
-                .map(|c| c.as_os_str().to_os_string())
-        })
-        .collect();
-    let root_canon = fs::canonicalize(root).ok();
-    let mut dir_entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
-    let mut has_system_generated_child = false;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let os_name = entry.file_name();
-        let path = entry.path();
-        if ft.is_dir() {
-            if os_name == OsStr::new(".system_generated") {
-                has_system_generated_child = true;
-            }
-            dir_entries.push((os_name, path));
-        } else if ft.is_symlink()
-            && os_name == OsStr::new(".system_generated")
-            && let Some(ref rc) = root_canon
-            && fs::canonicalize(&path).is_ok_and(|real| {
-                real.starts_with(rc) && fs::metadata(&real).is_ok_and(|m| m.is_dir())
-            })
-        {
-            has_system_generated_child = true;
-            dir_entries.push((os_name, path));
-        }
-    }
-    let mut pending = Vec::new();
-    for (os_name, path) in dir_entries {
-        let name = os_name.to_string_lossy();
-        if is_brain_child_dir_skipped(&name)
-            || (has_system_generated_child && name != ".system_generated")
-            || represented.contains(&os_name)
-        {
-            continue;
-        }
-        if is_recent_dir(&path, now_ns) {
-            pending.push(path);
-        }
-    }
-    pending
-}
-
-/// Stateful mtime + size cache avoiding re-parsing unchanged Antigravity transcripts.
+/// Stateful mtime + size + span + append-only incremental cache avoiding re-parsing unchanged
+/// Antigravity transcripts across all active dashboard windows.
 ///
-/// Files read less than `RACY_WINDOW` after their mtime are parsed again on the next refresh.
+/// Files read less than `RACY_WINDOW` after their mtime stay unsettled and are parsed again on
+/// the next refresh (while sharing one parse across sibling windows within the same watcher batch).
 /// Transient read failures (`Skipped`) are never cached so subsequent refreshes retry them.
 #[derive(Debug, Default)]
 pub struct TranscriptCorpusCache {
     entries: HashMap<PathBuf, CachedTranscriptEntry>,
-    last_skipped: Vec<SkippedTranscriptFile>,
-    discovery: CorpusDiscoveryCache,
     incremental: IncrementalTranscriptCache,
+    last_skipped: Vec<SkippedTranscriptFile>,
+    last_walk_skipped: Vec<SkippedTranscriptFile>,
+    had_parse_skipped: bool,
+    discovery: CorpusDiscoveryCache,
+    refresh_epoch: u64,
+    corpus_generation: u64,
 }
 
 impl TranscriptCorpusCache {
@@ -425,9 +134,18 @@ impl TranscriptCorpusCache {
         Self::default()
     }
 
+    pub(crate) const fn generation(&self) -> u64 {
+        self.corpus_generation
+    }
+
     #[must_use]
-    pub const fn incremental_stats(&self) -> crate::phase2::benchmark::IncrementalParseStats {
+    pub const fn incremental_stats(&self) -> IncrementalParseStats {
         self.incremental.stats()
+    }
+
+    fn next_refresh_epoch(&mut self) -> u64 {
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1).max(1);
+        self.refresh_epoch
     }
 
     #[inline(never)]
@@ -437,24 +155,40 @@ impl TranscriptCorpusCache {
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
     ) -> CorpusRefreshResult {
-        self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns, None)
+        self.refresh_corpus_with_clock(roots, window, progress_cb, &system_now_ns)
     }
 
-    #[inline(never)]
-    pub(crate) fn refresh_corpus_shared(
-        &mut self,
-        roots: &[PathBuf],
-        window: DashboardTimeWindow,
-        progress_cb: Option<&dyn Fn(ScanProgress)>,
-        external_incremental: Option<&mut IncrementalTranscriptCache>,
-    ) -> CorpusRefreshResult {
-        self.refresh_corpus_with_clock(
-            roots,
-            window,
-            progress_cb,
-            &system_now_ns,
-            external_incremental,
-        )
+    /// Discover and stat all files once, invalidating and re-probing before any parse if a
+    /// cached `brain/` listing turned stale (deleted, replaced, or redirected).
+    fn discover_and_probe(&mut self, roots: &[PathBuf], now_ns: u128) -> ProbedCorpus {
+        let discovered = self.discovery.discover(roots, now_ns);
+        let probed = self.probe_discovered(&discovered);
+        if probed.discovery_stale {
+            self.discovery.invalidate();
+            let fresh = self.discovery.discover(roots, now_ns);
+            let mut retry = self.probe_discovered(&fresh);
+            retry.evicted |= probed.evicted;
+            return retry;
+        }
+        probed
+    }
+
+    fn has_dirty_files(&self, probed: &ProbedCorpus) -> bool {
+        probed.evicted
+            || self.had_parse_skipped
+            || probed.walk_skipped != self.last_walk_skipped
+            || probed.files.iter().any(|pf| match pf {
+                ProbedFile::Unreadable { .. } => true,
+                ProbedFile::Ready {
+                    path,
+                    file_len,
+                    mtime_ns,
+                    file_id,
+                    ..
+                } => !self.entries.get(path).is_some_and(|entry| {
+                    entry.matches_meta(*file_len, *mtime_ns, *file_id) && entry.is_settled()
+                }),
+            })
     }
 
     /// `now_ns` reads the wall clock (nanoseconds since the Unix epoch) just
@@ -465,98 +199,125 @@ impl TranscriptCorpusCache {
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
         now_ns: &(dyn Fn() -> u128 + Sync),
-        mut external_incremental: Option<&mut IncrementalTranscriptCache>,
     ) -> CorpusRefreshResult {
-        let discovered = self.discovery.discover(roots, now_ns());
-        let shared = external_incremental
-            .as_deref_mut()
-            .map(|incremental| SharedRefreshCaches {
-                incremental,
-                tick: None,
-            });
-        let (result, discovery_stale) = self.refresh_from_discovered_shared(
-            &discovered,
+        self.incremental.evict_idle();
+        let probe_now_ns = now_ns();
+        let probed = self.discover_and_probe(roots, probe_now_ns);
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let result = self.materialize_window(
+            &probed,
             window,
+            None,
             progress_cb,
             true,
+            probe_now_ns,
             now_ns,
-            shared,
         );
-        if discovery_stale {
-            self.discovery.invalidate();
-            let fresh = self.discovery.discover(roots, now_ns());
-            let shared_retry = external_incremental.map(|incremental| SharedRefreshCaches {
-                incremental,
-                tick: None,
-            });
-            let (mut retry, _) = self.refresh_from_discovered_shared(
-                &fresh,
-                window,
-                progress_cb,
-                true,
-                now_ns,
-                shared_retry,
-            );
-            retry.changed |= result.changed;
-            return retry;
-        }
+        self.had_parse_skipped = result.skipped_files.len() > probed.walk_skipped.len();
         result
     }
 
-    /// Refresh this window from a pre-discovered file listing.
+    /// Refresh a batch of active dashboard windows in one shared pass:
+    /// - ONE directory discovery (with automatic `discovery_stale` invalidation and retry)
+    /// - ONE `fs::metadata` stat pass across all discovered files
+    /// - ONE parse per modified or unsettled file (using verified tail-only incremental reads for
+    ///   growing active files), shared across all windows via a batch epoch
     ///
-    /// When `build_sessions_if_unchanged` is `false` and nothing changed, `sessions` is returned
-    /// empty so idle watcher polls avoid deep-cloning every cached `AnalyzedSession`.
-    /// The returned boolean is `true` when a cached listing contained a deleted file and should
-    /// be invalidated.
-    #[cfg(test)]
+    /// Returns a `Vec<Option<(CorpusRefreshResult, u64)>>` parallel to `windows`, pairing each
+    /// materialized window with `self.corpus_generation` captured right after that window ran
+    /// (so an earlier window is never stamped with a later sibling's generation bump). Entries are
+    /// `None` when no file metadata/state changed and the window already matches `self.generation()`.
     #[inline(never)]
-    pub(crate) fn refresh_from_discovered(
+    pub(crate) fn refresh_windows_batch(
         &mut self,
-        discovered: &DiscoveredCorpus,
-        window: DashboardTimeWindow,
-        progress_cb: Option<&dyn Fn(ScanProgress)>,
-        build_sessions_if_unchanged: bool,
+        roots: &[PathBuf],
+        windows: &[(DashboardTimeWindow, u64)],
         now_ns: &(dyn Fn() -> u128 + Sync),
-    ) -> (CorpusRefreshResult, bool) {
-        self.refresh_from_discovered_shared(
-            discovered,
-            window,
-            progress_cb,
-            build_sessions_if_unchanged,
-            now_ns,
-            None,
-        )
+    ) -> Vec<Option<(CorpusRefreshResult, u64)>> {
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        self.incremental.evict_idle();
+        let probe_now_ns = now_ns();
+        let probed = self.discover_and_probe(roots, probe_now_ns);
+        let any_file_dirty = self.has_dirty_files(&probed);
+
+        if !any_file_dirty
+            && windows
+                .iter()
+                .all(|(_, win_gen)| *win_gen == self.corpus_generation)
+        {
+            return vec![None; windows.len()];
+        }
+
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let epoch = self.next_refresh_epoch();
+        let batch_start_gen = self.corpus_generation;
+        let mut batch_changed = probed.evicted;
+        let mut any_parse_skipped = false;
+        let mut materialized_any = false;
+        let mut out = Vec::with_capacity(windows.len());
+        for &(window, win_gen) in windows {
+            if !any_file_dirty && win_gen == self.corpus_generation {
+                out.push(None);
+                continue;
+            }
+            let mut result = self.materialize_window(
+                &probed,
+                window,
+                Some(epoch),
+                None,
+                true,
+                probe_now_ns,
+                now_ns,
+            );
+            let this_changed = result.changed;
+            if batch_changed || win_gen != batch_start_gen {
+                result.changed = true;
+            }
+            batch_changed |= this_changed;
+            materialized_any = true;
+            any_parse_skipped |= result.skipped_files.len() > probed.walk_skipped.len();
+            out.push(Some((result, self.corpus_generation)));
+        }
+        if materialized_any {
+            self.had_parse_skipped = any_parse_skipped;
+        }
+        out
     }
 
-    /// Refresh this window from a pre-discovered file listing, optionally sharing incremental
-    /// append-only parse state and an ephemeral per-tick parsed snapshot cache across windows.
-    #[inline(never)]
-    pub(crate) fn refresh_from_discovered_shared(
+    #[cfg(test)]
+    fn refresh_from_discovered(
         &mut self,
         discovered: &DiscoveredCorpus,
         window: DashboardTimeWindow,
         progress_cb: Option<&dyn Fn(ScanProgress)>,
         build_sessions_if_unchanged: bool,
         now_ns: &(dyn Fn() -> u128 + Sync),
-        shared: Option<SharedRefreshCaches<'_>>,
     ) -> (CorpusRefreshResult, bool) {
-        let walk_ms = discovered.walk_ms;
-        let files = &discovered.files;
-        let walk_skipped = discovered.skipped.clone();
-        let (inc, mut tick_cache) = match shared {
-            Some(s) => (s.incremental, s.tick),
-            None => (&mut self.incremental, None),
-        };
+        self.incremental.evict_idle();
+        let probe_now_ns = now_ns();
+        let probed = self.probe_discovered(discovered);
+        let discovery_stale = probed.discovery_stale;
+        self.last_walk_skipped.clone_from(&probed.walk_skipped);
+        let result = self.materialize_window(
+            &probed,
+            window,
+            None,
+            progress_cb,
+            build_sessions_if_unchanged,
+            probe_now_ns,
+            now_ns,
+        );
+        self.had_parse_skipped |= result.skipped_files.len() > probed.walk_skipped.len();
+        (result, discovery_stale)
+    }
 
-        let total_files = files.len();
-        let mut to_parse: Vec<ParseCandidate> = Vec::new();
-        let mut files_cached = 0usize;
-        let mut shared_parsed_count = 0usize;
+    fn probe_discovered(&mut self, discovered: &DiscoveredCorpus) -> ProbedCorpus {
+        let files = &discovered.files;
+        let mut probed_files = Vec::with_capacity(files.len());
         let mut discovery_stale = false;
         let mut rejected_escaped = false;
-        let mut any_cached_update = false;
-        let mut fresh_skipped: Vec<SkippedTranscriptFile> = Vec::new();
 
         for (idx, file) in files.iter().enumerate() {
             let path = PathBuf::from(file);
@@ -564,19 +325,13 @@ impl TranscriptCorpusCache {
             let meta = match fs::metadata(&path) {
                 Ok(m) => m,
                 Err(err) => {
-                    inc.remove(&path);
                     if discovered.used_cache && err.kind() == ErrorKind::NotFound {
                         discovery_stale = true;
                         continue;
                     }
-                    to_parse.push(ParseCandidate {
+                    probed_files.push(ProbedFile::Unreadable {
                         path,
                         file_str: file.clone(),
-                        stamp: FileStamp {
-                            file_len: 0,
-                            mtime_ns: 0,
-                            file_id: (0, 0),
-                        },
                     });
                     continue;
                 }
@@ -584,198 +339,267 @@ impl TranscriptCorpusCache {
             // Never pass a non-regular file (such as a FIFO) to blocking `File::open`.
             if !meta.is_file() {
                 discovery_stale = true;
-                inc.remove(&path);
+                self.incremental.remove(&path);
                 rejected_escaped |= self.entries.remove(&path).is_some();
                 continue;
             }
-            let stamp = FileStamp {
-                file_len: meta.len(),
-                mtime_ns: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos()),
-                file_id: file_identity(&meta),
-            };
+            let file_len = meta.len();
+            let mtime_ns = meta.modified().ok().map(system_time_to_epoch_ns);
+            let file_id = file_identity(&meta);
+
+            let meta_matches_cached = self
+                .entries
+                .get(&path)
+                .is_some_and(|hit| hit.matches_meta(file_len, mtime_ns, file_id));
 
             // On non-Unix platforms without `(dev, ino)` identity, verify the cached canonical
             // target even when length and mtime match so a redirected link cannot escape or alias.
-            if cfg!(not(unix))
-                && discovered.used_cache
+            // On Unix, verify whenever metadata/inode changed or the path is not yet cached.
+            if discovered.used_cache
+                && (cfg!(not(unix)) || !meta_matches_cached)
                 && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
             {
                 discovery_stale = true;
-                inc.remove(&path);
+                self.incremental.remove(&path);
                 rejected_escaped |= self.entries.remove(&path).is_some();
                 continue;
             }
 
-            if let Some(hit) = self.entries.get(&path)
-                && hit.settled
-                && hit.stamp == stamp
-                && hit.since_ms == window.since_ms
-                && hit.until_ms == window.until_ms
-            {
-                files_cached += 1;
-            } else {
-                if discovered.used_cache
-                    && expected_real.is_some_and(|exp| !matches_expected_canonical(&path, exp))
-                {
-                    discovery_stale = true;
-                    inc.remove(&path);
-                    rejected_escaped |= self.entries.remove(&path).is_some();
-                    continue;
-                }
-                if let Some(tc) = tick_cache.as_deref()
-                    && let Some(shared_hit) = tc.lookup(
-                        &TickFileKey {
-                            path: path.clone(),
-                            file_len: stamp.file_len,
-                            mtime_ns: stamp.mtime_ns,
-                            file_id: stamp.file_id,
-                        },
-                        file,
-                        window.since_ms,
-                        window.until_ms,
-                    )
-                {
-                    inc.record_tick_shared_hit();
-                    shared_parsed_count += 1;
-                    record_analyzed_outcome(
-                        &mut self.entries,
-                        &mut fresh_skipped,
-                        &mut any_cached_update,
-                        OutcomeRecordMeta {
-                            path,
-                            stamp,
-                            read_ns: shared_hit.read_ns,
-                            read_settled: shared_hit.settled,
-                        },
-                        window,
-                        shared_hit.outcome,
-                    );
-                    continue;
-                }
-                to_parse.push(ParseCandidate {
-                    path,
-                    file_str: file.clone(),
-                    stamp,
-                });
-            }
+            probed_files.push(ProbedFile::Ready {
+                path,
+                file_str: file.clone(),
+                file_len,
+                mtime_ns,
+                file_id,
+            });
         }
 
         let prev_len = self.entries.len();
+        let incremental = &mut self.incremental;
         self.entries.retain(|k, _| {
-            let present = k
+            let keep = k
                 .to_str()
                 .is_some_and(|s| files.binary_search_by(|f| f.as_str().cmp(s)).is_ok());
-            if !present {
-                inc.remove(k);
+            if !keep {
+                incremental.remove(k);
             }
-            present
+            keep
         });
         let evicted = rejected_escaped || self.entries.len() != prev_len;
-        let files_parsed = to_parse.len() + shared_parsed_count;
-        let (mut large, small): (Vec<_>, Vec<_>) = to_parse
-            .into_iter()
-            .partition(|c| c.stamp.file_len >= 262_144);
+        if evicted {
+            self.corpus_generation = self.corpus_generation.saturating_add(1);
+        }
+
+        ProbedCorpus {
+            files: probed_files,
+            total_files: files.len(),
+            walk_skipped: discovered.skipped.clone(),
+            walk_ms: discovered.walk_ms,
+            discovery_stale,
+            evicted,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal window materialization keeps single-pass probe/epoch/clock parameters explicit"
+    )]
+    #[inline(never)]
+    fn materialize_window(
+        &mut self,
+        probed: &ProbedCorpus,
+        window: DashboardTimeWindow,
+        reuse_epoch: Option<u64>,
+        progress_cb: Option<&dyn Fn(ScanProgress)>,
+        build_sessions_if_unchanged: bool,
+        probe_now_ns: u128,
+        now_ns: &(dyn Fn() -> u128 + Sync),
+    ) -> CorpusRefreshResult {
+        let total_files = probed.total_files;
+        let mut resolved: Vec<Option<CachedOutcome>> = vec![None; probed.files.len()];
+        let mut in_memory_reanalyze: Vec<(usize, PathBuf, String, Arc<IncrementalFileState>)> =
+            Vec::new();
+        let mut to_parse: Vec<ParseCandidate> = Vec::new();
+        let mut files_cached = 0usize;
+
+        for (idx, pf) in probed.files.iter().enumerate() {
+            match pf {
+                ProbedFile::Unreadable { path, file_str } => {
+                    self.incremental.remove(path);
+                    to_parse.push(ParseCandidate {
+                        idx,
+                        path: path.clone(),
+                        file_str: file_str.clone(),
+                        file_len: 0,
+                        existing_inc: None,
+                        track_for_incremental: false,
+                    });
+                }
+                ProbedFile::Ready {
+                    path,
+                    file_str,
+                    file_len,
+                    mtime_ns,
+                    file_id,
+                } => {
+                    if let Some(hit) = self.entries.get(path)
+                        && hit.matches_meta(*file_len, *mtime_ns, *file_id)
+                        && let Some(outcome) = hit.resolve_for_window(window, reuse_epoch)
+                    {
+                        files_cached += 1;
+                        resolved[idx] = Some(outcome);
+                    } else if self.entries.get(path).is_some_and(|hit| {
+                        hit.is_settled() && hit.matches_meta(*file_len, *mtime_ns, *file_id)
+                    }) && let Some(inc) = self
+                        .incremental
+                        .get_settled_complete_touched(path, *file_len, *mtime_ns, *file_id)
+                    {
+                        in_memory_reanalyze.push((idx, path.clone(), file_str.clone(), inc));
+                    } else {
+                        let track_for_incremental =
+                            self.incremental.should_track(path, *mtime_ns, probe_now_ns);
+                        let existing_inc = self.incremental.take(path);
+                        to_parse.push(ParseCandidate {
+                            idx,
+                            path: path.clone(),
+                            file_str: file_str.clone(),
+                            file_len: *file_len,
+                            existing_inc,
+                            track_for_incremental,
+                        });
+                    }
+                }
+            }
+        }
+
+        let files_parsed = to_parse.len() + in_memory_reanalyze.len();
+        let (mut large, small): (Vec<_>, Vec<_>) =
+            to_parse.into_iter().partition(|c| c.file_len >= 262_144);
         large.extend(small);
-        let to_parse = large;
+        let mut to_parse = large;
 
         let parse_start = Instant::now();
         let mut bytes_parsed = 0u64;
-        let mut scanned_files = files_cached + shared_parsed_count;
+        let mut scanned_files = files_cached;
+        let mut any_cached_update = false;
+        let mut fresh_skipped: Vec<SkippedTranscriptFile> = Vec::new();
 
         if let Some(cb) = progress_cb {
             cb(ScanProgress {
-                phase: if to_parse.is_empty() {
-                    "ready".to_owned()
-                } else {
+                phase: if files_parsed > 0 {
                     "scanning".to_owned()
+                } else {
+                    "ready".to_owned()
                 },
                 scanned_files,
                 total_files,
                 files_cached,
-                files_parsed: shared_parsed_count,
+                files_parsed: 0,
                 bytes_parsed: 0,
-                done: to_parse.is_empty(),
+                done: files_parsed == 0,
             });
         }
 
         let workers =
             std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, MAX_PARSE_WORKERS));
-        let mut parsed_so_far = shared_parsed_count;
-        let mut remaining_parse = to_parse.into_iter();
+        let mut parsed_so_far = 0usize;
+        let write_epoch = reuse_epoch.unwrap_or(0);
 
-        loop {
-            let clock_now = now_ns();
-            let chunk: Vec<ParseJob> = remaining_parse
-                .by_ref()
-                .take(PARSE_BATCH_SIZE)
-                .map(|cand| {
-                    let existing = inc.take(&cand.path);
-                    let track_for_incremental = existing.is_some()
-                        || inc.should_track(&cand.path, cand.stamp.mtime_ns, clock_now);
-                    ParseJob {
-                        cand,
-                        existing,
-                        track_for_incremental,
+        // Re-slice settled active transcripts directly from retained incremental state without
+        // re-opening disk or running 16 KiB SHA-256 verification for straddling windows.
+        for (idx, path, file_str, inc) in in_memory_reanalyze {
+            let analyzed =
+                inc.analyze_for_window_with_span(&file_str, window.since_ms, window.until_ms);
+            match analyzed.outcome {
+                AnalyzedFileOutcome::Skipped(skipped) => {
+                    self.incremental.remove(&path);
+                    if self.entries.remove(&path).is_some() {
+                        any_cached_update = true;
+                        self.corpus_generation = self.corpus_generation.saturating_add(1);
                     }
-                })
-                .collect();
-            if chunk.is_empty() {
-                break;
+                    fresh_skipped.push(skipped);
+                }
+                other => {
+                    let outcome = match other {
+                        AnalyzedFileOutcome::Session(s) => CachedOutcome::Session(Arc::from(s)),
+                        AnalyzedFileOutcome::Empty | AnalyzedFileOutcome::Skipped(_) => {
+                            CachedOutcome::Empty
+                        }
+                    };
+                    let parsed = ParsedRecord {
+                        outcome,
+                        file_span_ms: analyzed.file_span_ms,
+                        kept_min_ts_ms: analyzed.kept_min_ts_ms,
+                        covers_whole_file: analyzed.covers_whole_file,
+                        fast_skipped_before_since: analyzed.fast_skipped_before_since,
+                        settled: true,
+                    };
+                    let prev_outcome = self
+                        .entries
+                        .get(&path)
+                        .and_then(|old| old.resolve_for_window_unchecked(window));
+                    let same = prev_outcome.as_ref() == Some(&parsed.outcome);
+                    any_cached_update |= !same;
+                    if !same {
+                        self.corpus_generation = self.corpus_generation.saturating_add(1);
+                    }
+                    resolved[idx] = Some(parsed.outcome.clone());
+                    if let Some(existing) = self.entries.get_mut(&path) {
+                        existing.record_parse(window, parsed, write_epoch);
+                    }
+                }
             }
-            let chunk_len = chunk.len();
-            let mut chunk_slots: Vec<Mutex<Option<ParseJob>>> =
-                chunk.into_iter().map(|job| Mutex::new(Some(job))).collect();
+            parsed_so_far += 1;
+            scanned_files += 1;
+        }
+        if to_parse.is_empty()
+            && parsed_so_far > 0
+            && let Some(cb) = progress_cb
+        {
+            cb(ScanProgress {
+                phase: "ready".to_owned(),
+                scanned_files,
+                total_files,
+                files_cached,
+                files_parsed: parsed_so_far,
+                bytes_parsed,
+                done: true,
+            });
+        }
+
+        while !to_parse.is_empty() {
+            let chunk_len = to_parse.len().min(PARSE_BATCH_SIZE);
+            let chunk: Vec<ParseCandidate> = to_parse.drain(..chunk_len).collect();
+            let worker_count = workers.min(chunk.len());
             let next_idx = AtomicUsize::new(0);
-            let worker_count = workers.min(chunk_len);
-            let tick_budget_open =
-                AtomicBool::new(tick_cache.as_ref().is_some_and(|tc| tc.has_state_budget()));
-            let (tx, rx) = mpsc::sync_channel::<ParseWorkerResult>(worker_count);
-            let mut chunk_bytes = 0u64;
+            // Bound in-flight `IncrementalFileState` objects to ~2× worker count by draining live
+            // on the owner thread instead of buffering an entire 256-file chunk in a `Vec`.
+            let (tx, rx) = mpsc::sync_channel::<ParseSlot>(worker_count.saturating_mul(2).max(2));
+            let chunk_ref = &chunk;
 
             std::thread::scope(|scope| {
                 for _ in 0..worker_count {
                     let tx = tx.clone();
-                    let chunk_slots_ref = &chunk_slots;
-                    let next_idx_ref = &next_idx;
-                    let tick_budget_ref = &tick_budget_open;
+                    let next_idx = &next_idx;
                     scope.spawn(move || {
                         loop {
-                            let i = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                            let Some(job_slot) = chunk_slots_ref.get(i) else {
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(cand) = chunk_ref.get(i) else {
                                 break;
                             };
-                            let Some(job) = job_slot.lock().ok().and_then(|mut g| g.take()) else {
-                                continue;
-                            };
                             let read_ns = now_ns();
-                            let keep_state = job.track_for_incremental
-                                || tick_budget_ref.load(Ordering::Relaxed);
                             let out = load_or_update_transcript_file(
-                                &job.cand.file_str,
-                                job.existing,
+                                &cand.file_str,
+                                cand.existing_inc.clone(),
                                 IncrementalLoadOptions {
                                     since_ms: window.since_ms,
                                     until_ms: window.until_ms,
-                                    track_for_incremental: job.track_for_incremental,
-                                    keep_state_if_parsed: keep_state,
+                                    keep_state_if_parsed: cand.track_for_incremental,
                                     read_ns: Some(read_ns),
                                 },
                             );
-                            let worker_res = ParseWorkerResult {
-                                cand: job.cand,
-                                read_ns,
-                                settled: out.settled,
-                                track_for_incremental: job.track_for_incremental,
-                                used_incremental: out.used_incremental,
-                                bytes_read: out.bytes_read,
-                                state: out.state,
-                                outcome: out.outcome,
-                            };
-                            if tx.send(worker_res).is_err() {
+                            let slot_val = build_parse_slot(cand, out);
+                            if tx.send(slot_val).is_err() {
                                 break;
                             }
                         }
@@ -783,54 +607,79 @@ impl TranscriptCorpusCache {
                 }
                 drop(tx);
 
-                // Drain worker results as they finish so incremental (16 MiB) and tick-cache
-                // (32 MiB) budgets apply live instead of buffering up to 256 states per chunk.
-                for res in rx {
-                    chunk_bytes = chunk_bytes.saturating_add(res.bytes_read);
-                    inc.record_load(res.used_incremental, res.bytes_read);
-                    if let Some(tc) = tick_cache.as_deref_mut() {
-                        if let Some(ref st) = res.state {
-                            tc.insert(
-                                TickFileKey {
-                                    path: res.cand.path.clone(),
-                                    file_len: res.cand.stamp.file_len,
-                                    mtime_ns: res.cand.stamp.mtime_ns,
-                                    file_id: res.cand.stamp.file_id,
-                                },
-                                res.read_ns,
-                                res.settled,
-                                Arc::clone(st),
-                            );
+                for slot in rx {
+                    match slot {
+                        ParseSlot::Cached {
+                            idx,
+                            path,
+                            file_len,
+                            mtime_ns,
+                            file_id,
+                            parsed,
+                            state,
+                            track_for_incremental,
+                            used_incremental,
+                            bytes_read,
+                        } => {
+                            self.incremental.record_load(used_incremental, bytes_read);
+                            if let Some(st) = state
+                                && track_for_incremental
+                            {
+                                self.incremental.put(path.clone(), st);
+                            }
+                            bytes_parsed = bytes_parsed.saturating_add(bytes_read);
+                            let prev_outcome = self
+                                .entries
+                                .get(&path)
+                                .and_then(|old| old.resolve_for_window_unchecked(window));
+                            let same = prev_outcome.as_ref() == Some(&parsed.outcome);
+                            // Only preserve previously learned span/slices when actual opened-handle
+                            // metadata matches AND the previous read was trustworthy (settled or
+                            // same batch epoch), so a torn read or concurrent replacement is always
+                            // isolated cleanly under the exact version the worker read.
+                            let can_merge = self.entries.get(&path).is_some_and(|old| {
+                                old.matches_meta(file_len, mtime_ns, file_id)
+                                    && old.can_trust(reuse_epoch)
+                            });
+                            any_cached_update |= !same;
+                            // Bump corpus_generation whenever either this window's outcome changed
+                            // OR the entry was replaced due to new file metadata / unsettled re-read,
+                            // so sibling active windows re-check on the next watcher batch even if
+                            // this window saw an identical outcome.
+                            if !same || !can_merge {
+                                self.corpus_generation = self.corpus_generation.saturating_add(1);
+                            }
+                            resolved[idx] = Some(parsed.outcome.clone());
+
+                            if can_merge && let Some(existing) = self.entries.get_mut(&path) {
+                                existing.record_parse(window, parsed, write_epoch);
+                            } else {
+                                let mut fresh =
+                                    CachedTranscriptEntry::new(file_len, mtime_ns, file_id);
+                                fresh.record_parse(window, parsed, write_epoch);
+                                self.entries.insert(path, fresh);
+                            }
                         }
-                        if !tc.has_state_budget() {
-                            tick_budget_open.store(false, Ordering::Relaxed);
+                        ParseSlot::Skipped {
+                            path,
+                            skipped,
+                            used_incremental,
+                            bytes_read,
+                        } => {
+                            self.incremental.record_load(used_incremental, bytes_read);
+                            self.incremental.remove(&path);
+                            bytes_parsed = bytes_parsed.saturating_add(bytes_read);
+                            if self.entries.remove(&path).is_some() {
+                                any_cached_update = true;
+                                self.corpus_generation = self.corpus_generation.saturating_add(1);
+                            }
+                            fresh_skipped.push(skipped);
                         }
                     }
-                    if res.track_for_incremental
-                        && let Some(st) = res.state
-                    {
-                        inc.put(res.cand.path.clone(), st);
-                    }
-                    record_analyzed_outcome(
-                        &mut self.entries,
-                        &mut fresh_skipped,
-                        &mut any_cached_update,
-                        OutcomeRecordMeta {
-                            path: res.cand.path,
-                            stamp: res.cand.stamp,
-                            read_ns: res.read_ns,
-                            read_settled: res.settled,
-                        },
-                        window,
-                        res.outcome,
-                    );
+                    parsed_so_far += 1;
+                    scanned_files += 1;
                 }
             });
-            chunk_slots.clear();
-
-            parsed_so_far += chunk_len;
-            scanned_files += chunk_len;
-            bytes_parsed = bytes_parsed.saturating_add(chunk_bytes);
 
             if let Some(cb) = progress_cb {
                 cb(ScanProgress {
@@ -848,10 +697,9 @@ impl TranscriptCorpusCache {
                 });
             }
         }
-        inc.evict_idle();
 
         let parse_ms = duration_ms(parse_start);
-        let mut skipped_files = walk_skipped;
+        let mut skipped_files = probed.walk_skipped.clone();
         skipped_files.extend(fresh_skipped);
         skipped_files.sort_unstable_by(|a, b| {
             a.path
@@ -859,16 +707,18 @@ impl TranscriptCorpusCache {
                 .then_with(|| a.code.cmp(&b.code))
                 .then_with(|| a.reason.cmp(&b.reason))
         });
-        let changed = evicted || any_cached_update || skipped_files != self.last_skipped;
-        self.last_skipped.clone_from(&skipped_files);
+        let skipped_changed = skipped_files != self.last_skipped;
+        if skipped_changed {
+            self.last_skipped.clone_from(&skipped_files);
+            self.corpus_generation = self.corpus_generation.saturating_add(1);
+        }
+        let changed = probed.evicted || any_cached_update || skipped_changed;
 
         let mut sessions = Vec::new();
         if changed || build_sessions_if_unchanged {
-            for file in files {
-                if let Some(entry) = self.entries.get(std::path::Path::new(file))
-                    && let CachedOutcome::Session(s) = &entry.outcome
-                {
-                    sessions.push((**s).clone());
+            for item in resolved {
+                if let Some(CachedOutcome::Session(s)) = item {
+                    sessions.push(s);
                 }
             }
         }
@@ -882,17 +732,52 @@ impl TranscriptCorpusCache {
             bytes_parsed,
             done: true,
         };
-        (
-            CorpusRefreshResult {
-                sessions,
-                skipped_files,
-                progress,
-                walk_ms,
-                parse_ms,
-                changed,
-            },
-            discovery_stale,
-        )
+        CorpusRefreshResult {
+            sessions,
+            skipped_files,
+            progress,
+            walk_ms: probed.walk_ms,
+            parse_ms,
+            changed,
+        }
+    }
+}
+
+fn build_parse_slot(cand: &ParseCandidate, out: IncrementalLoadOutput) -> ParseSlot {
+    match out.analyzed.outcome {
+        AnalyzedFileOutcome::Skipped(skipped) => ParseSlot::Skipped {
+            path: cand.path.clone(),
+            skipped,
+            used_incremental: out.used_incremental,
+            bytes_read: out.bytes_read,
+        },
+        other => {
+            let outcome = match other {
+                AnalyzedFileOutcome::Session(s) => CachedOutcome::Session(Arc::from(s)),
+                AnalyzedFileOutcome::Empty | AnalyzedFileOutcome::Skipped(_) => {
+                    CachedOutcome::Empty
+                }
+            };
+            ParseSlot::Cached {
+                idx: cand.idx,
+                path: cand.path.clone(),
+                file_len: out.file_len,
+                mtime_ns: out.mtime_ns,
+                file_id: out.file_id,
+                parsed: ParsedRecord {
+                    outcome,
+                    file_span_ms: out.analyzed.file_span_ms,
+                    kept_min_ts_ms: out.analyzed.kept_min_ts_ms,
+                    covers_whole_file: out.analyzed.covers_whole_file,
+                    fast_skipped_before_since: out.analyzed.fast_skipped_before_since,
+                    settled: out.settled,
+                },
+                state: out.state,
+                track_for_incremental: cand.track_for_incremental,
+                used_incremental: out.used_incremental,
+                bytes_read: out.bytes_read,
+            }
+        }
     }
 }
 
@@ -902,10 +787,12 @@ pub(crate) fn system_now_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-fn duration_ms(start: Instant) -> f64 {
+pub(super) fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
     (raw * 10.0).round() / 10.0
 }
 
+#[cfg(test)]
+mod incremental_tests;
 #[cfg(test)]
 mod tests;

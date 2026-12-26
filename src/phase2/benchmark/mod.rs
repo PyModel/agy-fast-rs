@@ -23,15 +23,16 @@ pub use self::core::{
     classify_transcript_surface, collect_transcript_files, evaluate_benchmark_diagnostics,
     filter_session_bench_for_model, filter_steps_by_time, format_compare_markdown,
     format_diagnostics_markdown, format_metrics_markdown, format_usage_split_markdown,
-    load_sessions_from_files, load_single_analyzed_file, load_transcript_jsonl,
+    intern_model_str, load_sessions_from_files, load_single_analyzed_file, load_transcript_jsonl,
     load_transcript_jsonl_file, merge_session_bench, parse_time_ms, parse_transcript_jsonl,
     parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
 };
 pub(crate) use self::core::{
-    IncrementalFileState, IncrementalLoadOptions, RACY_WINDOW, TickFileKey, TickParsedCache,
-    collect_transcript_files_with_real_paths, file_identity, is_brain_child_dir_skipped,
-    load_or_update_transcript_file,
+    IncrementalFileState, IncrementalLoadOptions, IncrementalLoadOutput, RACY_WINDOW,
+    age_at_least_ns, age_within_ns, collect_transcript_files_with_real_paths, file_identity,
+    is_brain_child_dir_skipped, load_or_update_transcript_file, system_time_to_epoch_ns,
 };
+pub(crate) use self::time_filter::parse_iso_timestamp_ms;
 pub use self::time_filter::{
     AnalyzeZeroSessionHintOptions, EnvMap, MAX_DAYS_VALUE, MAX_RELATIVE_TIME_VALUE,
     ParseTimeFilterOptions, SurfaceBrainDirsResult, SurfacesZeroSessionHintOptions,

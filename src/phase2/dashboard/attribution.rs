@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::phase2::benchmark::{
@@ -14,11 +14,13 @@ use crate::utils::telemetry::{
     ReasoningEffort, canonical_model_label, model_matches_filter, parse_model_id,
 };
 
-use super::ledger::{TokenAccum, insert_unique_str, push_check};
+use super::ledger::{TokenAccum, insert_unique_str};
 
 use super::ledger_types::{
-    EffortTokenStats, InheritancePatternRow, ModelTokenStats, ModelTransitionRow,
-    OrchestratorSummary, SubagentInheritanceSummary, TokenTotals,
+    ConservationCheck, EffortTokenStats, InheritancePatternRow, ModelTokenStats,
+    ModelTransitionRow, OrchestratorSummary, SessionKindTokenStats, SessionLedgerRow,
+    SubagentInheritanceSummary, SurfaceTokenStats, TimeBucketStats, TokenSavingsLedger,
+    TokenTotals,
 };
 
 #[derive(Default)]
@@ -290,8 +292,8 @@ fn primary_model_of(session: &AnalyzedSession) -> Cow<'_, str> {
 
 /// Join parent `invoke_subagent`/`swarm(add)` edges against child sessions in the window
 /// to verify actual model/effort inheritance and Orchestrator executor-step downgrades.
-pub(super) fn build_subagent_inheritance_summary(
-    all_sessions: &[AnalyzedSession],
+pub(super) fn build_subagent_inheritance_summary<S: Borrow<AnalyzedSession>>(
+    all_sessions: &[S],
     filtered_sessions: &[&AnalyzedSession],
     model_filter: Option<&str>,
 ) -> SubagentInheritanceSummary {
@@ -299,7 +301,8 @@ pub(super) fn build_subagent_inheritance_summary(
     // silently overwrite an earlier one and alter reported lineage on refresh.
     let mut child_by_id: HashMap<&str, Option<&AnalyzedSession>> =
         HashMap::with_capacity(all_sessions.len());
-    for s in all_sessions {
+    for raw in all_sessions {
+        let s = raw.borrow();
         child_by_id
             .entry(s.session_id.as_str())
             .and_modify(|slot| *slot = None)
@@ -431,17 +434,144 @@ pub(super) fn build_subagent_inheritance_summary(
     }
 }
 
-pub(super) struct AttributionConservationInputs<'a> {
+pub(super) struct ConservationInputs<'a> {
     pub totals: &'a TokenTotals,
     pub metrics: &'a BenchmarkMetrics,
     pub telem: &'a TelemetrySummary,
     pub by_model: &'a [ModelTokenStats],
     pub by_effort: &'a [EffortTokenStats],
+    pub by_surface: &'a [SurfaceTokenStats],
+    pub by_kind: &'a [SessionKindTokenStats],
     pub subagent_inheritance: &'a SubagentInheritanceSummary,
+    pub sessions: &'a [SessionLedgerRow],
+    pub series: &'a [TimeBucketStats],
+    pub savings: &'a TokenSavingsLedger,
+}
+
+#[inline(never)]
+fn push_check(checks: &mut Vec<String>, drift_count: &mut usize, name: &str, lhs: u64, rhs: u64) {
+    if lhs == rhs {
+        checks.push(format!("ok:{name}"));
+    } else {
+        *drift_count += 1;
+        checks.push(format!("DRIFT:{name}:{lhs}!={rhs}"));
+    }
+}
+
+/// Run all 30 exact-conservation checks across token totals, breakdowns, time series, savings,
+/// and attribution tables.
+pub(super) fn verify_conservation(inp: &ConservationInputs<'_>) -> ConservationCheck {
+    let totals = inp.totals;
+    let telem = inp.telem;
+    let mut drift_count = 0usize;
+    let mut checks = Vec::with_capacity(30);
+
+    let (mut m_tok, mut m_turns) = (0u64, 0u64);
+    for m in inp.by_model {
+        m_tok = m_tok.saturating_add(m.total_tokens);
+        m_turns = m_turns.saturating_add(m.llm_turns);
+    }
+    let (mut sf_sess, mut sf_tok) = (0u64, 0u64);
+    for s in inp.by_surface {
+        sf_sess = sf_sess.saturating_add(s.sessions);
+        sf_tok = sf_tok.saturating_add(s.total_tokens);
+    }
+    let (mut k_sess, mut k_tok) = (0u64, 0u64);
+    for k in inp.by_kind {
+        k_sess = k_sess.saturating_add(k.sessions);
+        k_tok = k_tok.saturating_add(k.total_tokens);
+    }
+    let (mut row_tok, mut row_turns) = (0u64, 0u64);
+    for s in inp.sessions {
+        row_tok = row_tok.saturating_add(s.total_tokens);
+        row_turns = row_turns.saturating_add(s.llm_turns);
+    }
+    let (mut ts_tok, mut ts_calls, mut ts_saved, mut ts_rt, mut ts_surf, mut ts_tool) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    for b in inp.series {
+        ts_tok = ts_tok.saturating_add(b.total_tokens);
+        ts_calls = ts_calls.saturating_add(b.telemetry_calls);
+        ts_saved = ts_saved.saturating_add(b.telemetry_tokens_saved);
+        ts_rt = ts_rt.saturating_add(b.telemetry_round_trips_saved);
+        for &v in b.by_surface.values() {
+            ts_surf = ts_surf.saturating_add(v);
+        }
+        for &v in b.by_tool_saved.values() {
+            ts_tool = ts_tool.saturating_add(v);
+        }
+    }
+
+    let pairs = [
+        (
+            "totals.total_tokens",
+            totals.total_tokens,
+            totals
+                .input_tokens
+                .saturating_add(totals.cache_read_tokens)
+                .saturating_add(totals.output_tokens),
+        ),
+        (
+            "measured_direct.tokens_saved",
+            inp.savings.measured_direct.tokens_saved,
+            telem.tokens_saved,
+        ),
+        ("by_model.total_tokens", m_tok, totals.total_tokens),
+        ("by_model.llm_turns", m_turns, totals.llm_turns),
+        ("by_surface.sessions", sf_sess, totals.sessions),
+        ("by_surface.total_tokens", sf_tok, totals.total_tokens),
+        ("by_kind.sessions", k_sess, totals.sessions),
+        ("by_kind.total_tokens", k_tok, totals.total_tokens),
+        ("sessions.total_tokens", row_tok, totals.total_tokens),
+        ("sessions.llm_turns", row_turns, totals.llm_turns),
+        ("time_series.total_tokens", ts_tok, totals.total_tokens),
+        ("time_series.telemetry_calls", ts_calls, telem.calls),
+        (
+            "time_series.telemetry_tokens_saved",
+            ts_saved,
+            telem.tokens_saved,
+        ),
+        (
+            "time_series.telemetry_round_trips_saved",
+            ts_rt,
+            telem.round_trips_saved,
+        ),
+        ("time_series.by_surface", ts_surf, totals.total_tokens),
+        ("time_series.by_tool_saved", ts_tool, telem.tokens_saved),
+    ];
+    for (name, lhs, rhs) in pairs {
+        push_check(&mut checks, &mut drift_count, name, lhs, rhs);
+    }
+    append_attribution_conservation_checks(
+        &mut checks,
+        &mut drift_count,
+        &AttributionConservationInputs {
+            totals,
+            metrics: inp.metrics,
+            telem,
+            by_model: inp.by_model,
+            by_effort: inp.by_effort,
+            subagent_inheritance: inp.subagent_inheritance,
+        },
+    );
+
+    ConservationCheck {
+        ok: drift_count == 0,
+        drift_count,
+        checks,
+    }
+}
+
+struct AttributionConservationInputs<'a> {
+    totals: &'a TokenTotals,
+    metrics: &'a BenchmarkMetrics,
+    telem: &'a TelemetrySummary,
+    by_model: &'a [ModelTokenStats],
+    by_effort: &'a [EffortTokenStats],
+    subagent_inheritance: &'a SubagentInheritanceSummary,
 }
 
 /// Append the 14 model/effort/Orchestrator/inheritance/telemetry-attribution conservation checks.
-pub(super) fn append_attribution_conservation_checks(
+fn append_attribution_conservation_checks(
     checks: &mut Vec<String>,
     drift_count: &mut usize,
     inp: &AttributionConservationInputs<'_>,

@@ -791,6 +791,17 @@ fn stale_default_relative_window_refreshes_on_explicit_days_query()
         "expected since near {expected_since}, got {got_since}"
     );
 
+    // Bare `/api/snapshot` without `?days=` must also resolve to the live rolling window
+    // so startup and explicit `?days=7` viewers never diverge or ping-pong the shared slot.
+    let (st_bare, _, body_bare) = http_request(addr, "GET", "/api/snapshot?sync=1", &[])?;
+    assert!(st_bare.contains("200"), "unexpected status: {st_bare}");
+    let snap_bare: DashboardSnapshot = serde_json::from_str(&body_bare)?;
+    let got_bare_since = snap_bare.window.since_ms.ok_or("missing bare since_ms")?;
+    assert!(
+        (got_bare_since - got_since).abs() <= 60_000,
+        "bare /api/snapshot ({got_bare_since}) must match ?days=7 ({got_since})"
+    );
+
     server.shutdown();
     Ok(())
 }

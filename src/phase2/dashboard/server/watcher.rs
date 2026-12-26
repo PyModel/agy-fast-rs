@@ -1,35 +1,31 @@
-//! Background watcher: polls telemetry stores and transcript corpora and
-//! publishes changed snapshots to the shared dashboard state.
+//! Background watcher: polls telemetry stores and the shared transcript corpus cache,
+//! publishing changed window snapshots to the shared dashboard state.
 
 use std::fs;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use crate::phase2::benchmark::TickParsedCache;
-use crate::phase2::dashboard::corpus_cache::{
-    CorpusDiscoveryCache, SharedRefreshCaches, system_now_ns,
-};
+use crate::phase2::dashboard::corpus_cache::{system_now_ns, system_time_to_epoch_ns};
 use crate::phase2::telemetry::TelemetrySource;
 use crate::utils::telemetry::is_telemetry_segment_name;
 
+use super::cache::{snap_from_refresh, window_snapshot_unchanged};
 use super::{
-    CachedWindowSnapshot, CorpusCachePool, REDISCOVER_EVERY_TICKS, ScanProgress,
-    SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS, WindowKey, snap_from_refresh, upsert_window,
+    REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS,
 };
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TelemetryFingerprint {
     file_count: usize,
     total_bytes: u64,
-    max_mtime_ns: u128,
+    max_mtime_ns: Option<i128>,
 }
 
 pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> TelemetryFingerprint {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut max_mtime_ns = 0u128;
+    let mut max_mtime_ns: Option<i128> = None;
     for src in sources {
         let dir = &src.paths.telemetry_dir;
         let Ok(entries) = fs::read_dir(dir) else {
@@ -48,11 +44,7 @@ pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Tele
             }
             file_count += 1;
             total_bytes = total_bytes.saturating_add(meta.len());
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
+            let mtime = meta.modified().ok().map(system_time_to_epoch_ns);
             max_mtime_ns = max_mtime_ns.max(mtime);
         }
     }
@@ -69,7 +61,6 @@ pub(super) fn run_watcher_loop(
     mut last_fp: TelemetryFingerprint,
 ) {
     let mut sources = state.active_telemetry_sources();
-    let mut discovery_cache = CorpusDiscoveryCache::default();
     let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
     let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
     let mut last_rediscover = Instant::now();
@@ -104,91 +95,78 @@ pub(super) fn run_watcher_loop(
             && state.transcript_ready.load(Ordering::Acquire)
         {
             last_transcript = Instant::now();
-            if let Ok(mut pool) = state.corpus_caches.lock() {
-                let CorpusCachePool {
-                    windows: caches,
-                    incremental: incremental_cache,
-                } = &mut *pool;
-                let init_key = (state.initial_window.since_ms, state.initial_window.until_ms);
-                let mut discovered =
-                    discovery_cache.discover(&state.transcript_roots, system_now_ns());
-                let mut updates: Vec<(WindowKey, Arc<CachedWindowSnapshot>)> = Vec::new();
-                let mut init_progress: Option<ScanProgress> = None;
-                let mut pass1_changed: Vec<WindowKey> = Vec::new();
-                let mut any_stale = false;
-                let mut tick_cache = TickParsedCache::default();
-                for (key, entry) in caches.iter_mut() {
-                    let (result, needs_rescan) = entry.cache.refresh_from_discovered_shared(
-                        &discovered,
-                        entry.window,
-                        None,
-                        false,
-                        &system_now_ns,
-                        Some(SharedRefreshCaches {
-                            incremental: incremental_cache,
-                            tick: Some(&mut tick_cache),
-                        }),
-                    );
-                    any_stale |= needs_rescan;
-                    if result.changed {
-                        pass1_changed.push(*key);
-                        if *key == init_key {
-                            init_progress = Some(result.progress.clone());
-                        }
-                        updates.push((
-                            *key,
-                            snap_from_refresh(result, Arc::clone(&entry.last_used)),
-                        ));
-                    }
-                }
-                if any_stale {
-                    discovery_cache.invalidate();
-                    tick_cache.clear();
-                    discovered = discovery_cache.discover(&state.transcript_roots, system_now_ns());
-                    updates.clear();
-                    init_progress = None;
-                    for (key, entry) in caches.iter_mut() {
-                        let had_pass1 = pass1_changed.contains(key);
-                        let (result, _) = entry.cache.refresh_from_discovered_shared(
-                            &discovered,
-                            entry.window,
-                            None,
-                            had_pass1,
-                            &system_now_ns,
-                            Some(SharedRefreshCaches {
-                                incremental: incremental_cache,
-                                tick: Some(&mut tick_cache),
-                            }),
-                        );
-                        if result.changed || had_pass1 {
-                            if *key == init_key {
-                                init_progress = Some(result.progress.clone());
-                            }
-                            updates.push((
-                                *key,
-                                snap_from_refresh(result, Arc::clone(&entry.last_used)),
-                            ));
-                        }
-                    }
-                }
-                drop(tick_cache);
-                incremental_cache.evict_idle();
-                if !updates.is_empty() {
-                    if let Ok(mut list) = state.windows.write() {
-                        for (key, snap) in updates {
-                            upsert_window(&mut list, key, snap);
-                        }
-                    }
-                    if let Some(prog) = init_progress
-                        && let Ok(mut g) = state.scan_progress.write()
-                    {
-                        *g = prog;
-                    }
-                    state.transcript_version.fetch_add(1, Ordering::AcqRel);
-                    state.bump_notify();
+            poll_transcripts_once(state);
+        }
+    }
+}
+
+fn poll_transcripts_once(state: &SharedDashboardState) {
+    let active = state
+        .windows
+        .read()
+        .ok()
+        .map(|store| store.active_views())
+        .unwrap_or_default();
+    if active.is_empty() {
+        return;
+    }
+
+    let query_windows: Vec<_> = active
+        .iter()
+        .map(|(_, snap)| (snap.window, snap.corpus_gen.load(Ordering::Relaxed)))
+        .collect();
+
+    let batch = {
+        let Ok(mut corpus) = state.corpus.lock() else {
+            return;
+        };
+        corpus.refresh_windows_batch(&state.transcript_roots, &query_windows, &system_now_ns)
+    };
+
+    let init_key = state.init_key;
+    let mut updates = Vec::new();
+    for ((key, prev_snap), maybe_result) in active.into_iter().zip(batch) {
+        let Some((result, win_gen)) = maybe_result else {
+            continue;
+        };
+        if window_snapshot_unchanged(&prev_snap, &result.sessions, &result.skipped_files) {
+            prev_snap.corpus_gen.store(win_gen, Ordering::Relaxed);
+            continue;
+        }
+        let prev_last_used = prev_snap.last_used.load(Ordering::Relaxed);
+        let next_snap = snap_from_refresh(prev_snap.window, result, win_gen, prev_last_used);
+        updates.push((key, prev_snap, next_snap));
+    }
+
+    if updates.is_empty() {
+        return;
+    }
+
+    let mut applied_any = false;
+    let mut init_progress: Option<ScanProgress> = None;
+    if let Ok(mut store) = state.windows.write() {
+        for (key, prev_snap, next_snap) in updates {
+            let progress = if key == init_key {
+                Some(next_snap.progress.clone())
+            } else {
+                None
+            };
+            if store.replace_if_current(key, &prev_snap, next_snap) {
+                applied_any = true;
+                if let Some(prog) = progress {
+                    init_progress = Some(prog);
                 }
             }
         }
+    }
+
+    if applied_any {
+        if let Some(prog) = init_progress
+            && let Ok(mut g) = state.scan_progress.write()
+        {
+            *g = prog;
+        }
+        state.publish_transcript_version();
     }
 }
 
