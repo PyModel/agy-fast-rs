@@ -30,6 +30,8 @@ pub(super) struct ContentSpec {
     filter: Option<CompiledContentFilter>,
     plan: ScanPlan,
     stop: AtomicBool,
+    /// The query used up the time for one large file, so it passes over the others.
+    is_slow: AtomicBool,
 }
 
 impl ContentSpec {
@@ -60,6 +62,7 @@ impl ContentSpec {
             filter,
             plan: build_scan_plan(query, per_file_cap, context_lines)?,
             stop: AtomicBool::new(false),
+            is_slow: AtomicBool::new(false),
         })
     }
 }
@@ -367,9 +370,7 @@ impl Scan {
             let file_end = if large_file_turn.is_some() {
                 // The queries share the time for this file, so the ones that are always fast go first.
                 wanted.sort_by_key(|&query| {
-                    self.specs
-                        .get(query)
-                        .is_none_or(|spec| spec.plan.literal_finder.is_none())
+                    self.specs.get(query).is_none_or(|spec| !spec.plan.is_text)
                 });
                 self.large_file_end()
             } else {
@@ -384,6 +385,11 @@ impl Scan {
                 if (unchanged && !admitted(&query)) || spec.stop.load(Ordering::Relaxed) {
                     continue;
                 }
+                if large_file_turn.is_some() && spec.is_slow.load(Ordering::Relaxed) {
+                    out.hits
+                        .extend(skip(vec![query], SkipReason::LargeFileLimit));
+                    continue;
+                }
                 let display = self.files.display(idx);
                 match scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over) {
                     Ok(Some(hit)) => out.hits.push((query, Ok(hit))),
@@ -393,7 +399,7 @@ impl Scan {
                             out.timed_out = true;
                             break 'files;
                         }
-                        self.large_bytes_left.store(0, Ordering::Relaxed);
+                        spec.is_slow.store(true, Ordering::Relaxed);
                         out.hits
                             .extend(skip(vec![query], SkipReason::LargeFileLimit));
                     }

@@ -464,7 +464,13 @@ pub(crate) fn suggest_similar_paths_sync(
     if merged.is_empty() && !in_agents_dir {
         // Agent files are rarely what a project path means, so only the same name counts there.
         let agents_root = resolved_cwd.join(AGENTS_DIR);
-        let agents = list_candidates(&agents_root, AGENTS_DIR, None, false, allow_dirs);
+        // A link can lead out of the workspace, and other walks do not follow links either.
+        let is_real_dir = std::fs::symlink_metadata(&agents_root).is_ok_and(|meta| meta.is_dir());
+        let agents = if is_real_dir {
+            list_candidates(&agents_root, AGENTS_DIR, None, false, allow_dirs)
+        } else {
+            Vec::new()
+        };
         let mut same_name = score_candidates(&rel_posix, &agents, allow_dirs);
         same_name.retain(|(_, score)| *score >= SAME_STEM_SCORE);
         merge_best(&mut merged, same_name);

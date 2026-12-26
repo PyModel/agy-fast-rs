@@ -9,7 +9,9 @@ use std::process::Command;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::installer::{NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules};
+use super::installer::{
+    NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules, tool_profile_tools_or_default,
+};
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
     EnvMap, HttpClient, InstallKind, PROMPT_HOLD, RemoteVersionInfo, SKIPPED_BY_USER,
@@ -17,6 +19,8 @@ use super::updater::{
     hold_update_state, merge_known_tag_commits, percent_encode_component, ver_eq,
     write_update_state,
 };
+
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_NATIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -37,6 +41,7 @@ const RUNTIME_BUNDLE_FILES: &[&str] = &[
 
 /// The files whose text agy puts into the prompt of a session, together with the tool list.
 const PROMPT_FILES: &[&str] = &["rules/AGENTS.md", "skills/token-dashboard/SKILL.md"];
+const MAX_PROMPT_FILE_BYTES: u64 = 1024 * 1024;
 
 mod archive;
 use archive::extract_archive;
@@ -243,17 +248,44 @@ fn probe_tools(target: &Path, env: &EnvMap) -> Option<Vec<Value>> {
 /// Whether the staged release gives agy another prompt text than the installed plugin, which
 /// makes every open session send its whole context again.
 ///
+/// `enabled` names the tools that the settings of the user offer to agy.
+///
 /// An installed plugin that lost a file or does not start needs the release, so it gives `false`.
-fn changes_prompt(stage: &Path, staged_tools: &[Value], live: &Path, env: &EnvMap) -> bool {
+/// So does a file or a server that is a link, which the update then refuses to replace.
+fn changes_prompt(
+    stage: &Path,
+    staged_tools: &[Value],
+    live: &Path,
+    enabled: &[&str],
+    env: &EnvMap,
+) -> bool {
+    let read = |root: &Path, rel: &str| {
+        read_regular_file_nofollow_bounded(&root.join(rel), MAX_PROMPT_FILE_BYTES, false).ok()
+    };
     let mut has_other_file = false;
     for rel in PROMPT_FILES {
-        let Ok(installed) = fs::read(live.join(rel)) else {
+        let Some(installed) = read(live, rel) else {
             return false;
         };
-        has_other_file |= !fs::read(stage.join(rel)).is_ok_and(|staged| staged == installed);
+        has_other_file |= read(stage, rel).as_ref() != Some(&installed);
     }
-    probe_tools(&live.join("bin").join(NATIVE_BIN_NAME), env)
-        .is_some_and(|tools| has_other_file || tools != staged_tools)
+    let server = live.join("bin").join(NATIVE_BIN_NAME);
+    if !fs::symlink_metadata(&server).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    probe_tools(&server, env)
+        .is_some_and(|tools| has_other_file || !are_same_tools(&tools, staged_tools, enabled))
+}
+
+fn are_same_tools(installed: &[Value], staged: &[Value], enabled: &[&str]) -> bool {
+    let is_offered = |tool: &&Value| {
+        let name = tool.get("name").and_then(Value::as_str);
+        name.is_some_and(|name| enabled.contains(&name))
+    };
+    installed
+        .iter()
+        .filter(is_offered)
+        .eq(staged.iter().filter(is_offered))
 }
 
 pub(crate) struct NativeUpdateContext<'a> {
@@ -408,7 +440,13 @@ pub(crate) fn apply_native_release_update(
     };
     if ctx.hold_prompt_changes
         && let Some(version) = &ctx.remote.version
-        && changes_prompt(&stage, &staged_tools, ctx.plugin_dir, ctx.env)
+        && changes_prompt(
+            &stage,
+            &staged_tools,
+            ctx.plugin_dir,
+            tool_profile_tools_or_default(live.tool_profile.as_str()),
+            ctx.env,
+        )
     {
         return leave_available(ctx, version, PROMPT_HOLD);
     }
@@ -568,6 +606,51 @@ mod tests {
             fs::write(top.join(nested), "nested")?;
             assert_eq!(find(rel), Some(top.join(nested)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_tool_that_the_user_has_changes_the_prompt() {
+        let tools = |edit: &str| {
+            vec![
+                serde_json::json!({"name": "batch_search", "description": "search"}),
+                serde_json::json!({"name": "apply_edits", "description": edit}),
+            ]
+        };
+        let (installed, staged) = (tools("old"), tools("new"));
+        for (profile, is_same) in [("readonly", true), ("minimal", false), ("full", false)] {
+            let enabled = tool_profile_tools_or_default(profile);
+            assert_eq!(
+                are_same_tools(&installed, &staged, enabled),
+                is_same,
+                "{profile}"
+            );
+        }
+    }
+
+    /// The update refuses to replace a linked server, so the check must not start it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_server_is_not_started() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let live = tmp.path().join("live");
+        for rel in PROMPT_FILES {
+            let path = live.join(rel);
+            fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            fs::write(path, "installed")?;
+        }
+        let marker = tmp.path().join("started");
+        let script = tmp.path().join("script");
+        fs::write(&script, format!("#!/bin/sh\n: > '{}'\n", marker.display()))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(live.join("bin"))?;
+        std::os::unix::fs::symlink(&script, live.join("bin").join(NATIVE_BIN_NAME))?;
+
+        let stage = tmp.path().join("stage");
+        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!marker.exists());
         Ok(())
     }
 

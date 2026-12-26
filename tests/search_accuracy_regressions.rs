@@ -177,17 +177,26 @@ async fn a_slow_large_file_does_not_hold_back_the_rest() -> TestResult {
 async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
     let tmp = tempfile::tempdir()?;
     write_sql(&tmp.path().join("dump.sql"), 24 * MIB, "needle\n")?;
+    write_sql(&tmp.path().join("later.sql"), 3 * MIB, "needle\n")?;
     let mut args = Map::new();
     args.insert(
         "queries".to_owned(),
         json!([
             {"type": "regex", "pattern": r"(\w|\s){20,200}ZZZ\d"},
             {"type": "text", "pattern": "needle"},
+            {"type": "text", "pattern": "NEEDLE", "caseSensitive": false},
         ]),
     );
     let text = run_batch_search(&args, tmp.path()).await.text;
-    let quick = text.split("## Query 2").nth(1).ok_or("no second answer")?;
-    assert!(quick.contains(": needle"), "{text}");
+    let quick: Vec<&str> = text.split("## Query ").skip(2).collect();
+    assert_eq!(quick.len(), 2, "{text}");
+    for answer in quick {
+        assert!(
+            answer.contains("dump.sql") && answer.contains("later.sql"),
+            "{text}"
+        );
+        assert!(!answer.contains("warning"), "{text}");
+    }
     Ok(())
 }
 
@@ -281,5 +290,45 @@ async fn a_missing_directory_gets_the_directory_with_the_same_path() -> TestResu
         "{text}"
     );
     assert!(!text.contains("INTEGRATION.md"), "{text}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_agents_folder_gives_no_suggestions() -> TestResult {
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("PRIVATE.md"), "x\n")?;
+    let tmp = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(".agents"))?;
+    let query = json!({"type": "text", "pattern": "x", "path": "missing/PRIVATE.md"});
+    let text = search(tmp.path(), query).await;
+    assert!(text.contains("does not exist"), "{text}");
+    assert!(!text.contains(".agents"), "{text}");
+    Ok(())
+}
+
+/// Twenty queries share one answer, so the long file names of a warning do not always fit.
+#[tokio::test]
+async fn a_warning_that_does_not_fit_gets_a_short_form() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend("text".encode_utf16().flat_map(u16::to_le_bytes));
+    for n in 0..3 {
+        let name = format!("{n}{}.txt", "long_name_".repeat(20));
+        fs::write(tmp.path().join(name), &utf16)?;
+    }
+    let source: Vec<String> = (0..60)
+        .map(|n| format!("fn needle_{n}() {{ needle(); }}"))
+        .collect();
+    let source = source.join("\n");
+    fs::write(tmp.path().join("source.rs"), source)?;
+    let query = json!({"type": "symbol", "pattern": "needle"});
+    let mut args = Map::new();
+    args.insert("queries".to_owned(), Value::Array(vec![query; 20]));
+    let text = run_batch_search(&args, tmp.path()).await.text;
+    assert!(text.contains("some files were not searched"), "{text}");
+    for answer in text.split("## Query ").skip(1) {
+        assert!(answer.contains("not searched"), "{answer}");
+    }
     Ok(())
 }

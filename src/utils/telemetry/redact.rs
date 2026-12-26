@@ -466,7 +466,13 @@ pub fn classify_error(
     // Rejected arguments never ran, so words such as `timeoutSec` in the message name a field. The
     // two path rules are the only rejections with a code of their own.
     let is_rejected_input = lower.starts_with("validation failed");
-    let code = if corrupted_args || lower.contains(HOST_CORRUPTION_MARKER) {
+    // Only the headline counts, because the lines after it name files.
+    let is_host_corruption = is_rejected_input
+        && lower
+            .lines()
+            .next()
+            .is_some_and(|headline| headline.contains(HOST_CORRUPTION_MARKER));
+    let code = if corrupted_args || is_host_corruption {
         "corrupted_host_args"
     } else if is_rejected_input && is_outside_cwd_error(&lower) {
         "outside_cwd"

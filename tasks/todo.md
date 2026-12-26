@@ -115,7 +115,7 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 
 ## Search and telemetry accuracy (2026-12-26)
 
-- [x] `AGYF-01` A content search reads files up to 32 MiB. Every answer names the files that it did not search, with the reason.
+- [x] `AGYF-01` A content search reads files up to 32 MiB. Every answer says that it did not search all files, names up to three of them with the reason and counts the rest.
 - [x] `AGYF-02` A background update that changes the tool list, rules or skill waits until 24 hours after the last update. Other updates and `agy-fast update` do not wait.
 - [x] `AGYF-03` A missing directory gets the directory with the same path as its suggestion, not files of a similar name.
 - [x] `AGYF-04` Rejected arguments are recorded as `protocol_error`, not as `timeout`.

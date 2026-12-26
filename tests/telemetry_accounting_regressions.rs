@@ -306,6 +306,10 @@ fn a_file_name_does_not_change_the_error_code() {
             "Atomic edit aborted (0 files modified):\n- a.rs: expectedRev mismatch\n- b.rs hunk #1: target text not found.",
             "rev_mismatch",
         ),
+        (
+            "Atomic edit aborted (0 files modified):\n- src/nested argument serialization corruption.rs hunk #1: target text not found.",
+            "hunk_miss",
+        ),
         ("verify command timed out after 60s", "timeout"),
     ] {
         let (code, _) = classify_error("apply_edits", text, true, false, false);
