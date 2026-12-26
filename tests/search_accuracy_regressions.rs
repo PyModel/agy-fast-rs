@@ -172,6 +172,25 @@ async fn a_slow_large_file_does_not_hold_back_the_rest() -> TestResult {
     Ok(())
 }
 
+/// The queries of one call share the time for a large file, in any order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    write_sql(&tmp.path().join("dump.sql"), 24 * MIB, "needle\n")?;
+    let mut args = Map::new();
+    args.insert(
+        "queries".to_owned(),
+        json!([
+            {"type": "regex", "pattern": r"(\w|\s){20,200}ZZZ\d"},
+            {"type": "text", "pattern": "needle"},
+        ]),
+    );
+    let text = run_batch_search(&args, tmp.path()).await.text;
+    let quick = text.split("## Query 2").nth(1).ok_or("no second answer")?;
+    assert!(quick.contains(": needle"), "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_folder_with_too_many_files_gets_a_warning() -> TestResult {
     let tmp = tempfile::tempdir()?;

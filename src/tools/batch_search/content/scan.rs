@@ -264,7 +264,7 @@ pub(super) struct ScanPlan {
     whole_file_regex: Option<Regex>,
     regex_has_dollar: bool,
     context_lines: usize,
-    literal_finder: Option<memmem::Finder<'static>>,
+    pub(super) literal_finder: Option<memmem::Finder<'static>>,
     can_raw_fmatch_fast_path: bool,
     pattern_is_ascii: bool,
     can_text_ci_precheck: bool,

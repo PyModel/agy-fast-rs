@@ -288,7 +288,7 @@ impl Scan {
                 break;
             }
             let known = known.get(n).and_then(Option::as_ref);
-            let wanted: Vec<usize> = self
+            let mut wanted: Vec<usize> = self
                 .specs
                 .iter()
                 .enumerate()
@@ -365,6 +365,12 @@ impl Scan {
                 continue;
             };
             let file_end = if large_file_turn.is_some() {
+                // The queries share the time for this file, so the ones that are always fast go first.
+                wanted.sort_by_key(|&query| {
+                    self.specs
+                        .get(query)
+                        .is_none_or(|spec| spec.plan.literal_finder.is_none())
+                });
                 self.large_file_end()
             } else {
                 self.deadline
