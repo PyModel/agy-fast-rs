@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::path::Path;
 
+use jiff::Timestamp;
+
 use crate::phase2::native_update;
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 
@@ -19,11 +21,27 @@ use super::state::{
 };
 use super::types::{
     AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
-    UpdateRunStatus, UpdateStatePatch,
+    UpdateRunStatus, UpdateState, UpdateStatePatch,
 };
 use super::{current_env, get_updater_paths, now_epoch_ms, now_iso};
 
 pub(crate) const SKIPPED_BY_USER: &str = "skipped by user";
+/// Why a release that changes the prompt waits. The next background check knows it by this text.
+pub(crate) const PROMPT_HOLD: &str = "it changes the agent prompt, so it waits until a day after the last update to keep the prompt cache of open sessions";
+const PROMPT_HOLD_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Whether the last update is less than a day ago. Each update that changes the prompt makes all
+/// open sessions send their whole context again, so background updates may do it once a day.
+fn updated_recently(state: &UpdateState, now: Timestamp) -> bool {
+    state
+        .last_applied_at
+        .as_deref()
+        .and_then(|at| at.trim().parse::<Timestamp>().ok())
+        .is_some_and(|at| {
+            let age = now.as_millisecond().saturating_sub(at.as_millisecond());
+            (0..PROMPT_HOLD_MS).contains(&age)
+        })
+}
 
 /// Holds the lock file open. The system releases the lock when the process ends, also after a kill.
 pub(crate) struct UpdateLockGuard {
@@ -272,8 +290,15 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 .version
                 .as_deref()
                 .is_some_and(|v| prev.skipped_version.as_deref() == Some(v));
+        let unattended = opts.background && !opts.force;
+        let is_hold_time = updated_recently(&prev, Timestamp::now());
+        // An earlier check downloaded this release and found that it has to wait.
+        let is_held = is_hold_time
+            && prev.available_reason.as_deref() == Some(PROMPT_HOLD)
+            && prev.available_version == remote.version;
         let notify_only = opts.check_only
             || skipped_bg
+            || (unattended && is_held)
             || (opts.background && settings.mode == AutoUpdateMode::Notify)
             || matches!(
                 kind,
@@ -290,6 +315,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 {
                     Some("notify mode")
                 }
+                InstallKind::Copied | InstallKind::GitClone if is_held => Some(PROMPT_HOLD),
                 InstallKind::Copied | InstallKind::GitClone => None,
             };
             change_update_state(env, Some(&plugin_dir), |saved| {
@@ -353,7 +379,8 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     updated_known_tags: tags,
                     compare_url: cmp_url,
                     explicit_checksums: opts.checksums_text.as_deref(),
-                    obey_skip: opts.background && !opts.force,
+                    obey_skip: unattended,
+                    hold_prompt_changes: unattended && is_hold_time,
                     timeout_ms,
                     timestamp: &ts,
                     env,

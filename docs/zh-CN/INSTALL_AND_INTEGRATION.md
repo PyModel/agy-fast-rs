@@ -164,6 +164,8 @@ agy-fast update --check
 
 `SessionStart` 时的后台更新检查默认为 `notify` 模式，不会自动应用更新，除非您用 `agy-fast config --auto-update auto` 主动开启。
 
+如果更新改变了插件的工具列表、规则或技能，每个已打开的 `agy` 会话的提示词都会随之改变。这些会话会失去提示词缓存，并重新发送全部上下文。因此在 `auto` 模式下，这类更新会等到上次更新 24 小时之后才安装。其他更新立即安装，而 `agy-fast update` 从不等待。
+
 对于 `main` 通道更新或链接/源码安装，请通过重新安装经校验的发布版来升级（如果使用自定义 shim 目录，请传入 `--bin-shim-dir <dir>`）：
 
 ```sh

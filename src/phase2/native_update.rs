@@ -12,9 +12,10 @@ use sha2::{Digest, Sha256};
 use super::installer::{NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules};
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
-    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, SKIPPED_BY_USER, UpdateRunResult,
-    UpdateRunStatus, UpdateStatePatch, change_update_state, constant_time_eq, hold_update_state,
-    merge_known_tag_commits, percent_encode_component, ver_eq, write_update_state,
+    EnvMap, HttpClient, InstallKind, PROMPT_HOLD, RemoteVersionInfo, SKIPPED_BY_USER,
+    UpdateRunResult, UpdateRunStatus, UpdateStatePatch, change_update_state, constant_time_eq,
+    hold_update_state, merge_known_tag_commits, percent_encode_component, ver_eq,
+    write_update_state,
 };
 
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -25,12 +26,17 @@ const RULES_DEFAULT_BACKUP_REL: &str = "scripts/.rules-default.md";
 const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "rules/AGENTS.md",
     "assets/logo.svg",
+    "assets/logo-light.svg",
+    "assets/logo-dark.svg",
     "README.md",
     "skills/token-dashboard/SKILL.md",
     "mcp_config.json",
     "hooks.json",
     "plugin.json",
 ];
+
+/// The files whose text agy puts into the prompt of a session, together with the tool list.
+const PROMPT_FILES: &[&str] = &["rules/AGENTS.md", "skills/token-dashboard/SKILL.md"];
 
 mod archive;
 use archive::extract_archive;
@@ -175,6 +181,8 @@ fn find_runtime_asset(root: &Path, canon_root: &Path, binary: &Path, rel: &str) 
         "README.md" => (bundle::PLUGIN_README_SOURCE_REL, "plugin-readme.md"),
         "rules/AGENTS.md" => (rel, "AGENTS.md"),
         "assets/logo.svg" => (rel, "logo.svg"),
+        "assets/logo-light.svg" => (rel, "logo-light.svg"),
+        "assets/logo-dark.svg" => (rel, "logo-dark.svg"),
         _ => return find_safe_extracted_file(root, canon_root, rel, 0),
     };
     find_safe_extracted_file(root, canon_root, nested, 0)
@@ -200,7 +208,8 @@ fn copy_staged_file(src: &Path, dst: &Path, executable: bool) -> Result<(), Stri
     Ok(())
 }
 
-fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
+/// Starts the MCP server `target` and returns its tool list, or `None` when it does not work.
+fn probe_tools(target: &Path, env: &EnvMap) -> Option<Vec<Value>> {
     let mut cmd = Command::new(target);
     cmd.env_clear()
         .envs(env.iter().filter(|(k, _)| {
@@ -215,23 +224,36 @@ fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         "\n",
     );
-    agy_cli::spawn_and_capture(
+    let cap = agy_cli::spawn_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         agy_cli::PROBE_TIMEOUT,
         "updater smoke",
     )
-    .is_ok_and(|cap| {
-        cap.status.success()
-            && String::from_utf8_lossy(&cap.stdout).lines().any(|line| {
-                serde_json::from_str::<Value>(line.trim()).is_ok_and(|v| {
-                    v.get("id").and_then(Value::as_i64) == Some(2)
-                        && v.pointer("/result/tools")
-                            .and_then(Value::as_array)
-                            .is_some_and(|t| t.len() >= 4)
-                })
-            })
-    })
+    .ok()
+    .filter(|cap| cap.status.success())?;
+    String::from_utf8_lossy(&cap.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|reply| reply.get("id").and_then(Value::as_i64) == Some(2))
+        .find_map(|reply| reply.pointer("/result/tools")?.as_array().cloned())
+        .filter(|tools| tools.len() >= 4)
+}
+
+/// Whether the staged release gives agy another prompt text than the installed plugin, which
+/// makes every open session send its whole context again.
+///
+/// An installed plugin that lost a file or does not start needs the release, so it gives `false`.
+fn changes_prompt(stage: &Path, staged_tools: &[Value], live: &Path, env: &EnvMap) -> bool {
+    let mut has_other_file = false;
+    for rel in PROMPT_FILES {
+        let Ok(installed) = fs::read(live.join(rel)) else {
+            return false;
+        };
+        has_other_file |= !fs::read(stage.join(rel)).is_ok_and(|staged| staged == installed);
+    }
+    probe_tools(&live.join("bin").join(NATIVE_BIN_NAME), env)
+        .is_some_and(|tools| has_other_file || tools != staged_tools)
 }
 
 pub(crate) struct NativeUpdateContext<'a> {
@@ -246,22 +268,26 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub explicit_checksums: Option<&'a str>,
     /// Nobody asked for this update, so a release that the user skips must not be installed.
     pub obey_skip: bool,
+    /// The last update is recent, so a release that changes the prompt of open sessions waits.
+    pub hold_prompt_changes: bool,
     pub timeout_ms: u64,
     pub timestamp: &'a str,
     pub env: &'a EnvMap,
     pub client: &'a dyn HttpClient,
 }
 
-fn skipped_meanwhile(
+/// Leaves the installed plugin as it is and records why the release was not installed.
+fn leave_available(
     ctx: &NativeUpdateContext<'_>,
     version: &str,
+    reason: &str,
 ) -> Result<UpdateRunResult, String> {
     let patch = UpdateStatePatch::for_check(
         ctx.timestamp,
         Some(version.to_owned()),
         ctx.remote,
         ctx.updated_known_tags.clone(),
-        Some((ctx.install_kind, Some(SKIPPED_BY_USER))),
+        Some((ctx.install_kind, Some(reason))),
         false,
     );
     write_update_state(patch, ctx.env, Some(ctx.plugin_dir))?;
@@ -273,7 +299,7 @@ fn skipped_meanwhile(
         ctx.compare_url.clone(),
         ctx.install_kind,
         format!(
-            "Update available: v{} -> v{version} ({SKIPPED_BY_USER}).",
+            "Update available: v{} -> v{version} ({reason}).",
             ctx.current_version
         ),
     ))
@@ -374,11 +400,17 @@ pub(crate) fn apply_native_release_update(
     )?;
     let _ =
         rules::apply_rules_profile_to_copied_plugin_dir(&stage, live.rules_profile.as_str(), None)?;
-    if !smoke_check_staged_bin(&staged_bin, ctx.env) {
+    let Some(staged_tools) = probe_tools(&staged_bin, ctx.env) else {
         return Err(format!(
             "Staged native binary from release '{}' failed MCP smoke check (initialize + tools/list).",
             ctx.remote.git_ref
         ));
+    };
+    if ctx.hold_prompt_changes
+        && let Some(version) = &ctx.remote.version
+        && changes_prompt(&stage, &staged_tools, ctx.plugin_dir, ctx.env)
+    {
+        return leave_available(ctx, version, PROMPT_HOLD);
     }
 
     let mut rels: Vec<&str> = RUNTIME_BUNDLE_FILES
@@ -416,7 +448,7 @@ pub(crate) fn apply_native_release_update(
             && ver_eq(skipped, version)
         {
             drop(turn);
-            return skipped_meanwhile(ctx, version);
+            return leave_available(ctx, version, SKIPPED_BY_USER);
         }
         Some(turn)
     } else {
@@ -512,13 +544,22 @@ mod tests {
         fs::write(top.join("plugin.json"), "{}")?;
         assert_eq!(find("plugin.json"), Some(top.join("plugin.json")));
         fs::write(top.join("README.md"), "<img src=\"assets/banners/x.png\"/>")?;
+        let skill = "skills/token-dashboard/SKILL.md";
         fs::write(top.join("SKILL.md"), "unrelated")?;
-        assert!(find("skills/token-dashboard/SKILL.md").is_none());
+        assert!(find(skill).is_none());
+        fs::create_dir_all(top.join("skills/token-dashboard"))?;
+        fs::write(top.join(skill), "packaged")?;
+        assert_eq!(find(skill), Some(top.join(skill)));
 
         for (rel, nested, flat) in [
             ("README.md", "assets/plugin-readme.md", "plugin-readme.md"),
             ("rules/AGENTS.md", "rules/AGENTS.md", "AGENTS.md"),
             ("assets/logo.svg", "assets/logo.svg", "logo.svg"),
+            (
+                "assets/logo-dark.svg",
+                "assets/logo-dark.svg",
+                "logo-dark.svg",
+            ),
         ] {
             fs::write(ext.join(flat), "outside the package")?;
             assert!(find(rel).is_none(), "{rel}");
@@ -526,6 +567,34 @@ mod tests {
             assert_eq!(find(rel), Some(top.join(flat)));
             fs::write(top.join(nested), "nested")?;
             assert_eq!(find(rel), Some(top.join(nested)));
+        }
+        Ok(())
+    }
+
+    /// An update keeps the old copy of a file that the release archive does not contain.
+    #[test]
+    fn the_release_archive_contains_every_file_that_an_update_installs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = include_str!("../../dist-workspace.toml");
+        let include = config
+            .lines()
+            .find_map(|line| line.strip_prefix("include = "))
+            .ok_or("no include list")?;
+        let packed: Vec<String> = serde_json::from_str(include)?;
+        for rel in RUNTIME_BUNDLE_FILES {
+            let source = match *rel {
+                "README.md" => bundle::PLUGIN_README_SOURCE_REL,
+                rel => rel,
+            };
+            assert!(
+                packed
+                    .iter()
+                    .any(|entry| Path::new(source).starts_with(entry)),
+                "{source} is not in the include list of dist-workspace.toml"
+            );
+        }
+        for rel in bundle::EXTRA_BUNDLE_ASSETS {
+            assert!(RUNTIME_BUNDLE_FILES.contains(rel), "{rel} is not updated");
         }
         Ok(())
     }
