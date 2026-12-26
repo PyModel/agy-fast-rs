@@ -5,11 +5,11 @@ use super::scan::read_large_binary;
 use super::{
     Arc, AtomicBool, AtomicUsize, BTreeMap, CompiledContentFilter, ContentSearchResult,
     FileContents, FileMatches, Instant, JoinSet, LazyDecodedBuffer, MAX_CONTENT_FILE_BYTES,
-    MAX_CONTEXT_LINES, MAX_LARGE_FILE_BYTES_PER_SCAN, MAX_LARGE_FILE_TIME, MAX_ORDINARY_FILE_BYTES,
-    Ordering, OutputMode, Path, PathBuf, ReadFile, ScanPlan, ScannedFile, SearchQuery,
-    SharedWalkResult, SkipReason, SkippedFile, SkippedFiles, TextFileEncoding, build_file_matches,
-    build_scan_plan, clamp_usize_opt, cmp_utf16, read_scannable_file, relative_file,
-    scan_file_bytes,
+    MAX_CONTEXT_LINES, MAX_LARGE_FILE_BYTES_PER_SCAN, MAX_LARGE_FILE_MICROS,
+    MAX_ORDINARY_FILE_BYTES, Ordering, OutputMode, Path, PathBuf, ReadFile, ScanPlan, ScannedFile,
+    SearchQuery, SharedWalkResult, SkipReason, SkippedFile, SkippedFiles, TextFileEncoding,
+    build_file_matches, build_scan_plan, clamp_usize_opt, cmp_utf16, read_scannable_file,
+    relative_file, scan_file_bytes,
 };
 use crate::tools::batch_search::fit::{DEFAULT_TEXT_MATCHES, MAX_LOCATED_MATCHES};
 use crate::utils::telemetry::{TelemetryCacheKind, record_cache_event};
@@ -18,6 +18,7 @@ use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
 use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 const FILES_PER_BATCH: usize = 64;
 
@@ -30,8 +31,8 @@ pub(super) struct ContentSpec {
     filter: Option<CompiledContentFilter>,
     plan: ScanPlan,
     stop: AtomicBool,
-    /// The query used up the time for one large file, so it passes over the others.
-    is_slow: AtomicBool,
+    /// The time that the query may still spend on large files that it does not name.
+    large_file_micros: AtomicU64,
 }
 
 impl ContentSpec {
@@ -62,7 +63,7 @@ impl ContentSpec {
             filter,
             plan: build_scan_plan(query, per_file_cap, context_lines)?,
             stop: AtomicBool::new(false),
-            is_slow: AtomicBool::new(false),
+            large_file_micros: AtomicU64::new(MAX_LARGE_FILE_MICROS),
         })
     }
 }
@@ -225,13 +226,14 @@ impl Scan {
         self.stop.load(Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 
-    /// When the work on one more large file has to end. A file that the query names may use the
-    /// whole call. Among other files, a slow one must not take the time of the rest.
-    fn large_file_end(&self) -> Instant {
+    /// When a wait for the large files of other searches has to end. A search of one named file
+    /// may wait for the whole call. Other searches also have small files to report.
+    fn large_file_wait_end(&self) -> Instant {
         if self.files.is_named {
             self.deadline
         } else {
-            self.deadline.min(Instant::now() + MAX_LARGE_FILE_TIME)
+            let limit = Duration::from_micros(MAX_LARGE_FILE_MICROS);
+            self.deadline.min(Instant::now() + limit)
         }
     }
 
@@ -264,7 +266,7 @@ impl Scan {
         if self.is_over() {
             return Err(SkipReason::LargeFileLimit);
         }
-        let Some(turn) = LargeFileTurn::wait(lane, self.large_file_end()) else {
+        let Some(turn) = LargeFileTurn::wait(lane, self.large_file_wait_end()) else {
             self.large_bytes_left.store(0, Ordering::Relaxed);
             return Err(SkipReason::LargeFileLimit);
         };
@@ -386,19 +388,31 @@ impl Scan {
                 if (unchanged && !admitted(&query)) || spec.stop.load(Ordering::Relaxed) {
                     continue;
                 }
-                if is_large && spec.is_slow.load(Ordering::Relaxed) {
+                // Only the worker that has the turn for large files changes this time.
+                let time_left =
+                    Duration::from_micros(spec.large_file_micros.load(Ordering::Relaxed));
+                let is_limited = is_large && !self.files.is_named;
+                if is_limited && time_left.is_zero() {
                     out.hits
                         .extend(skip(vec![query], SkipReason::LargeFileLimit));
                     continue;
                 }
-                let end = if is_large {
-                    self.large_file_end()
+                let start = Instant::now();
+                let end = if is_limited {
+                    self.deadline.min(start + time_left)
                 } else {
                     self.deadline
                 };
                 let is_over = || self.is_over() || Instant::now() >= end;
                 let display = self.files.display(idx);
-                match scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over) {
+                let scanned =
+                    scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over);
+                if is_limited {
+                    let left = time_left.saturating_sub(start.elapsed()).as_micros();
+                    let left = u64::try_from(left).unwrap_or(u64::MAX);
+                    spec.large_file_micros.store(left, Ordering::Relaxed);
+                }
+                match scanned {
                     Ok(Some(hit)) => out.hits.push((query, Ok(hit))),
                     Ok(None) => {}
                     Err(SkipReason::LargeFileLimit) => {
@@ -406,7 +420,6 @@ impl Scan {
                             out.timed_out = true;
                             break 'files;
                         }
-                        spec.is_slow.store(true, Ordering::Relaxed);
                         out.hits
                             .extend(skip(vec![query], SkipReason::LargeFileLimit));
                     }
