@@ -10,7 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::installer::{
-    NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules, tool_profile_tools_or_default,
+    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, mcp_config, rules,
+    tool_profile_tools_or_default,
 };
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
@@ -269,8 +270,11 @@ fn changes_prompt(
         };
         has_other_file |= read(stage, rel).as_ref() != Some(&installed);
     }
-    let server = live.join("bin").join(NATIVE_BIN_NAME);
-    if !fs::symlink_metadata(&server).is_ok_and(|meta| meta.is_file()) {
+    let Ok(root) = fs::canonicalize(live) else {
+        return false;
+    };
+    let server = root.join("bin").join(NATIVE_BIN_NAME);
+    if !fs::canonicalize(&server).is_ok_and(|real| real == server) {
         return false;
     }
     probe_tools(&server, env)
@@ -278,9 +282,11 @@ fn changes_prompt(
 }
 
 fn are_same_tools(installed: &[Value], staged: &[Value], enabled: &[&str]) -> bool {
+    // The full profile also offers a tool that this version does not know yet.
+    let is_full = enabled == TOOL_PROFILE_FULL;
     let is_offered = |tool: &&Value| {
         let name = tool.get("name").and_then(Value::as_str);
-        name.is_some_and(|name| enabled.contains(&name))
+        is_full || name.is_some_and(|name| enabled.contains(&name))
     };
     installed
         .iter()
@@ -626,6 +632,17 @@ mod tests {
                 "{profile}"
             );
         }
+
+        let mut extended = installed.clone();
+        extended.push(serde_json::json!({"name": "new_tool"}));
+        for (profile, is_same) in [("readonly", true), ("full", false)] {
+            let enabled = tool_profile_tools_or_default(profile);
+            assert_eq!(
+                are_same_tools(&installed, &extended, enabled),
+                is_same,
+                "{profile}"
+            );
+        }
     }
 
     /// The update refuses to replace a linked server, so the check must not start it.
@@ -645,12 +662,21 @@ mod tests {
         let script = tmp.path().join("script");
         fs::write(&script, format!("#!/bin/sh\n: > '{}'\n", marker.display()))?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
-        fs::create_dir(live.join("bin"))?;
-        std::os::unix::fs::symlink(&script, live.join("bin").join(NATIVE_BIN_NAME))?;
-
         let stage = tmp.path().join("stage");
+        let bin = live.join("bin");
+
+        fs::create_dir(&bin)?;
+        std::os::unix::fs::symlink(&script, bin.join(NATIVE_BIN_NAME))?;
         assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
-        assert!(!marker.exists());
+        assert!(!marker.exists(), "linked file");
+
+        fs::remove_dir_all(&bin)?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::copy(&script, outside.join(NATIVE_BIN_NAME))?;
+        std::os::unix::fs::symlink(&outside, &bin)?;
+        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!marker.exists(), "linked folder");
         Ok(())
     }
 

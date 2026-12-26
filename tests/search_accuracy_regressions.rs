@@ -200,6 +200,26 @@ async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
     Ok(())
 }
 
+/// A query that got no time for one file still searches the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_had_to_wait_is_not_slow() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    write_sql(&tmp.path().join("a.sql"), 24 * MIB, "")?;
+    write_sql(&tmp.path().join("b.sql"), 3 * MIB, "needle\n")?;
+    let mut args = Map::new();
+    args.insert(
+        "queries".to_owned(),
+        json!([
+            {"type": "regex", "pattern": r"(\w|\s){20,200}ZZZ\d"},
+            {"type": "regex", "pattern": "need[a-z]+"},
+        ]),
+    );
+    let text = run_batch_search(&args, tmp.path()).await.text;
+    let quick = text.split("## Query 2").nth(1).ok_or("no second answer")?;
+    assert!(quick.contains(": needle"), "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_folder_with_too_many_files_gets_a_warning() -> TestResult {
     let tmp = tempfile::tempdir()?;

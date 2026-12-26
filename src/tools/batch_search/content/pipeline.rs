@@ -385,7 +385,10 @@ impl Scan {
                 if (unchanged && !admitted(&query)) || spec.stop.load(Ordering::Relaxed) {
                     continue;
                 }
-                if large_file_turn.is_some() && spec.is_slow.load(Ordering::Relaxed) {
+                // A query that other queries left no time for is not slow itself.
+                let has_no_time =
+                    spec.is_slow.load(Ordering::Relaxed) || Instant::now() >= file_end;
+                if large_file_turn.is_some() && !self.is_over() && has_no_time {
                     out.hits
                         .extend(skip(vec![query], SkipReason::LargeFileLimit));
                     continue;
