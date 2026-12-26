@@ -9,8 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Bug Fixes
 
-* **dashboard:** stop rolling cache thrashing, share sessions, and harden attribution ([#93](https://github.com/PyModel/agy-fast-rs/issues/93)) ([2b86809](https://github.com/PyModel/agy-fast-rs/commit/2b86809760197ec3c69e8195ff0362c31a93c5bd))
-* incremental dashboard caching, search fit, glob depth, and hook cwd ([#94](https://github.com/PyModel/agy-fast-rs/issues/94)) ([0df18ca](https://github.com/PyModel/agy-fast-rs/commit/0df18ca09d400a56ad98a2c32065023ccbce0e12))
+* **dashboard:** stop rolling cache thrashing, share sessions, and harden attribution ([#93](https://github.com/PyModel/agy-fast-rs/issues/93)) ([2b86809](https://github.com/PyModel/agy-fast-rs/commit/2b86809760197ec3c69e8195ff0362c31a93c5bd)) by @elkaix
+* incremental dashboard caching, search fit, glob depth, and hook cwd ([#94](https://github.com/PyModel/agy-fast-rs/issues/94)) ([0df18ca](https://github.com/PyModel/agy-fast-rs/commit/0df18ca09d400a56ad98a2c32065023ccbce0e12)) by @elkaix
 
 ## [0.12.0](https://github.com/PyModel/agy-fast-rs/compare/v0.11.0...v0.12.0) (2026-12-25)
 
