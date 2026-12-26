@@ -19,7 +19,7 @@ use crate::phase2::benchmark::core::{
     EnvHomeOverride, EnvVarState, HookDirOperand, extract_guaranteed_agy_fast_cli_invocation,
 };
 use crate::runtime::cli_runner::HookCliCwdSource;
-use crate::utils::fs_utils::{expand_home, normalize_lexical, resolve_path};
+use crate::utils::fs_utils::{normalize_lexical, resolve_path};
 use crate::utils::session_workspace::{is_full_absolute_path, strip_verbatim_prefix_path};
 use crate::utils::utf16::js_trim;
 
@@ -204,27 +204,39 @@ impl EffectiveWorkspace {
         };
     }
 
-    /// Applies `run_command`'s `Cwd` parameter (expanding `~`, guarding Windows partial-root
-    /// operands, and tracking validated logical path alongside physical OS `chdir` resolution for
-    /// a subsequent shell `cd`).
+    /// Applies `run_command`'s `Cwd` parameter (expanding `~` only against an absolute
+    /// `HOME`/`USERPROFILE`, guarding Windows partial-root operands, and tracking validated logical
+    /// path alongside physical OS `chdir` resolution for a subsequent shell `cd`).
     fn apply_host_cwd(&mut self, dir: &str) {
+        self.apply_host_cwd_with_home(dir, &EnvHomeOverride::default());
+    }
+
+    fn apply_host_cwd_with_home(&mut self, dir: &str, env_home: &EnvHomeOverride) {
         if is_windows_partial_root(dir, Path::new(dir)) {
             self.state = DirState::Uncertain;
             return;
         }
-        let target = expand_home(dir);
-        let target_lossy = target.to_string_lossy();
-        if is_windows_partial_root(&target_lossy, &target) {
-            self.state = DirState::Uncertain;
-            return;
-        }
-        let joined = if is_full_absolute_path(&target_lossy) {
-            target
+        let joined = if let Some(tilde) = parse_tilde_path(dir) {
+            match resolve_env_home_for_child(env_home) {
+                ChildHome::Absolute(home) => match tilde {
+                    TildePath::HomeOnly => home,
+                    TildePath::Subpath(rest) => home.join(rest),
+                },
+                ChildHome::Relative(_) | ChildHome::None | ChildHome::Ambiguous => {
+                    self.state = DirState::Uncertain;
+                    return;
+                }
+            }
         } else {
-            let DirState::Known { physical, .. } = &self.state else {
-                return;
-            };
-            physical.join(target)
+            let target = PathBuf::from(dir);
+            if is_full_absolute_path(dir) {
+                target
+            } else {
+                let DirState::Known { physical, .. } = &self.state else {
+                    return;
+                };
+                physical.join(target)
+            }
         };
         let next_phys = canonicalize_or_lexical(&joined);
         let next_logical = canonical_if_same_physical(&joined, &next_phys);
@@ -639,6 +651,17 @@ mod tests {
         for home_env in [&rel_home, &empty_home, &unset_home] {
             let mut ws = EffectiveWorkspace::new(&session);
             ws.apply_mcp_cwd_with_home(Some("~/nested"), home_env);
+            assert_eq!(ws.finish(), session_phys);
+        }
+
+        // `run_command` host `Cwd: "~/nested"` mirrors the same absolute-home boundary.
+        let mut ws = EffectiveWorkspace::new(&session);
+        ws.apply_host_cwd_with_home("~/nested", &abs_home);
+        assert_eq!(ws.finish(), home_nested_phys);
+
+        for home_env in [&rel_home, &empty_home, &unset_home] {
+            let mut ws = EffectiveWorkspace::new(&session);
+            ws.apply_host_cwd_with_home("~/nested", home_env);
             assert_eq!(ws.finish(), session_phys);
         }
         Ok(())

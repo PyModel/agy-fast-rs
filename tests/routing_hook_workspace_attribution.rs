@@ -447,3 +447,131 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
 
     Ok(())
 }
+
+#[test]
+fn routing_hook_guards_non_absolute_host_tilde_cwd_and_unix_env_unset_escapes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws_session = home.join("workspace_session");
+    let ws_target = ws_session.join("target_repo");
+    let telem_dir = home.join("isolated_telemetry");
+    fs::create_dir_all(&ws_target)?;
+    fs::create_dir_all(&telem_dir)?;
+
+    let conv = "c0ffee00-0000-4000-8000-0000000000a5";
+    let telem_str = telem_dir.to_string_lossy().into_owned();
+    let ws_session_hash = hash_workspace(&ws_session);
+    let ws_target_hash = hash_workspace(&ws_target);
+
+    let host_cwd_payload = |id: &str, host_cwd: &str| {
+        json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "cwd": ws_session.to_string_lossy(),
+            "modelName": "gemini-4-neon-xhigh",
+            "toolCall": {
+                "id": id,
+                "name": "run_command",
+                "args": {
+                    "Cwd": host_cwd,
+                    "CommandLine": "agy-fast-mcp --cli search --text foo"
+                }
+            }
+        })
+    };
+
+    // 1. Control: absolute HOME/USERPROFILE expands `run_command` `Cwd: "~/..."` cleanly.
+    post_hook_with_env(
+        &home,
+        &host_cwd_payload("h1", "~/workspace_session/target_repo"),
+        &[("AGY_FAST_TELEMETRY_DIR", &telem_str)],
+    )?;
+
+    // 2. Relative HOME/USERPROFILE: `run_command` `Cwd: "~/..."` must stay Uncertain (`ws_session`)
+    // rather than joining `rel_home/workspace_session/target_repo` under `ws_session`.
+    post_hook_with_env(
+        &home,
+        &host_cwd_payload("h2", "~/workspace_session/target_repo"),
+        &[
+            ("HOME", "rel_home"),
+            ("USERPROFILE", "rel_home"),
+            ("AGY_FAST_TELEMETRY_DIR", &telem_str),
+        ],
+    )?;
+
+    // 3. Empty HOME/USERPROFILE: `run_command` `Cwd: "~/..."` must stay Uncertain (`ws_session`)
+    // rather than joining literal `~/workspace_session/target_repo` under `ws_session`.
+    post_hook_with_env(
+        &home,
+        &host_cwd_payload("h3", "~/workspace_session/target_repo"),
+        &[
+            ("HOME", ""),
+            ("USERPROFILE", ""),
+            ("AGY_FAST_TELEMETRY_DIR", &telem_str),
+        ],
+    )?;
+
+    #[cfg(unix)]
+    {
+        let cli_payload = |id: &str, cmd: &str| {
+            json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "cwd": ws_session.to_string_lossy(),
+                "modelName": "gemini-4-neon-xhigh",
+                "toolCall": {
+                    "id": id,
+                    "name": "run_command",
+                    "args": { "CommandLine": cmd }
+                }
+            })
+        };
+
+        // 4. Unix unquoted backslash in `env -u HO\ME` unescapes to `HOME` in POSIX shells, so
+        // `~` expansion must fail closed to `ws_session`.
+        post_hook_with_env(
+            &home,
+            &cli_payload(
+                "h4",
+                r#"env -u HO\ME agy-fast-mcp --cli search --cwd "~/workspace_session/target_repo" --text foo"#,
+            ),
+            &[("AGY_FAST_TELEMETRY_DIR", &telem_str)],
+        )?;
+
+        // 5. Control: double-quoted `env -u "HO\ME"` stays literal `HO\ME` (does not unset `HOME`),
+        // so `~/workspace_session/target_repo` resolves cleanly to `ws_target`.
+        post_hook_with_env(
+            &home,
+            &cli_payload(
+                "h5",
+                r#"env -u "HO\ME" agy-fast-mcp --cli search --cwd "~/workspace_session/target_repo" --text foo"#,
+            ),
+            &[("AGY_FAST_TELEMETRY_DIR", &telem_str)],
+        )?;
+    }
+
+    let attr_file = telem_dir.join("hook-attributions.jsonl");
+    let raw = fs::read_to_string(&attr_file)?;
+    let events: Vec<TelemetryEvent> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let expected: Vec<&str> = if cfg!(unix) {
+        vec![
+            &ws_target_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_target_hash,
+        ]
+    } else {
+        vec![&ws_target_hash, &ws_session_hash, &ws_session_hash]
+    };
+    assert_eq!(events.len(), expected.len(), "unexpected events: {raw}");
+    for (idx, (ev, exp_ws)) in events.iter().zip(expected).enumerate() {
+        assert_eq!(ev.tool, HOOK_ATTRIBUTION_TOOL, "case {}", idx + 1);
+        assert_eq!(ev.ws, exp_ws, "case {} hashed wrong workspace", idx + 1);
+    }
+    Ok(())
+}

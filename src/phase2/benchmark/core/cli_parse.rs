@@ -68,7 +68,16 @@ impl EnvHomeOverride {
         self.userprofile = EnvVarState::Unset;
     }
 
-    fn unset_key(&mut self, key: &str) {
+    fn unset_key(&mut self, key: &str, ambiguous: bool) {
+        if ambiguous {
+            let unescaped: String = key.chars().filter(|&c| c != '\\').collect();
+            match unescaped.as_str() {
+                "HOME" => self.home = EnvVarState::Ambiguous,
+                "USERPROFILE" => self.userprofile = EnvVarState::Ambiguous,
+                _ => {}
+            }
+            return;
+        }
         match key {
             "HOME" => self.home = EnvVarState::Unset,
             "USERPROFILE" => self.userprofile = EnvVarState::Unset,
@@ -352,7 +361,10 @@ fn parse_agy_fast_cli_tokens(
                             // `env` wrappers compose their directory changes in order.
                             wrapper_chdir = Some(hook_dir_operand(arg_tok));
                         } else if source == CliSource::Hook {
-                            env_home.unset_key(&arg_tok.value);
+                            env_home.unset_key(
+                                &arg_tok.value,
+                                !cfg!(windows) && arg_tok.has_unquoted_backslash,
+                            );
                         }
                     }
                     idx += 2;
