@@ -16,14 +16,11 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::phase2::benchmark::core::{
-    EnvHomeOverride, EnvVarState, extract_guaranteed_agy_fast_cli_invocation,
+    EnvHomeOverride, EnvVarState, HookDirOperand, extract_guaranteed_agy_fast_cli_invocation,
 };
 use crate::runtime::cli_runner::HookCliCwdSource;
 use crate::utils::fs_utils::{expand_home, normalize_lexical, resolve_path};
-use crate::utils::mcp_cwd::is_explicit_absolute_or_home_path;
-use crate::utils::session_workspace::{
-    is_full_absolute_path, resolve_tilde_path, strip_verbatim_prefix_path,
-};
+use crate::utils::session_workspace::{is_full_absolute_path, strip_verbatim_prefix_path};
 use crate::utils::utf16::js_trim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +63,33 @@ fn canonical_if_same_physical(candidate: &Path, physical: &Path) -> PathBuf {
 }
 
 fn is_windows_partial_root(raw: &str, target: &Path) -> bool {
-    cfg!(windows) && (target.has_root() || raw.as_bytes().get(1) == Some(&b':'))
+    cfg!(windows)
+        && !is_full_absolute_path(raw)
+        && (target.has_root() || raw.as_bytes().get(1) == Some(&b':'))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TildePath<'a> {
+    HomeOnly,
+    Subpath(&'a str),
+}
+
+fn parse_tilde_path(trimmed: &str) -> Option<TildePath<'_>> {
+    if trimmed == "~" {
+        Some(TildePath::HomeOnly)
+    } else {
+        trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+            .map(TildePath::Subpath)
+    }
+}
+
+fn join_tilde(home: PathBuf, tilde: TildePath<'_>) -> PathBuf {
+    match tilde {
+        TildePath::HomeOnly => home,
+        TildePath::Subpath(rest) => normalize_lexical(&home.join(rest)),
+    }
 }
 
 /// True when POSIX `cd <raw>` consults `CDPATH`: non-absolute operand whose first path component
@@ -105,6 +128,8 @@ enum ChildHome {
     Relative(PathBuf),
     /// Home is unset or explicitly empty (`HOME=` / `env -i`), so `~` stays a literal path.
     None,
+    /// Home assignment contained a shell-ambiguous unquoted backslash on Unix.
+    Ambiguous,
 }
 
 fn resolve_env_home_for_child(env_home: &EnvHomeOverride) -> ChildHome {
@@ -126,6 +151,7 @@ fn resolve_env_home_for_child(env_home: &EnvHomeOverride) -> ChildHome {
             EnvVarState::Set(val) => Some(std::ffi::OsString::from(val)),
             EnvVarState::Inherited => std::env::var_os(key),
             EnvVarState::Unset => None,
+            EnvVarState::Ambiguous => return ChildHome::Ambiguous,
         };
         if let Some(val) = raw {
             if val.is_empty() {
@@ -178,16 +204,26 @@ impl EffectiveWorkspace {
         };
     }
 
-    /// Applies `run_command`'s `Cwd` parameter (expanding `~` and tracking validated logical
-    /// path alongside physical OS `chdir` resolution for a subsequent shell `cd`).
+    /// Applies `run_command`'s `Cwd` parameter (expanding `~`, guarding Windows partial-root
+    /// operands, and tracking validated logical path alongside physical OS `chdir` resolution for
+    /// a subsequent shell `cd`).
     fn apply_host_cwd(&mut self, dir: &str) {
-        let DirState::Known { physical, .. } = &self.state else {
+        if is_windows_partial_root(dir, Path::new(dir)) {
+            self.state = DirState::Uncertain;
             return;
-        };
+        }
         let target = expand_home(dir);
-        let joined = if target.is_absolute() {
+        let target_lossy = target.to_string_lossy();
+        if is_windows_partial_root(&target_lossy, &target) {
+            self.state = DirState::Uncertain;
+            return;
+        }
+        let joined = if is_full_absolute_path(&target_lossy) {
             target
         } else {
+            let DirState::Known { physical, .. } = &self.state else {
+                return;
+            };
             physical.join(target)
         };
         let next_phys = canonicalize_or_lexical(&joined);
@@ -199,9 +235,14 @@ impl EffectiveWorkspace {
     }
 
     /// Applies a literal shell `cd <raw>` operand (no tilde expansion; logical `..` resolution;
-    /// falls back to [`DirState::Uncertain`] on `CDPATH`, missing local targets, Windows
-    /// drive/root-relative paths, or symlink-`PWD` divergence).
-    fn apply_shell_cd(&mut self, raw: &str, cdpath_active: bool) {
+    /// falls back to [`DirState::Uncertain`] on `CDPATH`, shell-ambiguous unquoted backslashes on
+    /// Unix, missing local targets, Windows drive/root-relative paths, or symlink-`PWD`
+    /// divergence).
+    fn apply_shell_cd(&mut self, operand: &HookDirOperand, cdpath_active: bool) {
+        let HookDirOperand::Literal(raw) = operand else {
+            self.state = DirState::Uncertain;
+            return;
+        };
         if cdpath_active && is_cdpath_candidate(raw) {
             self.state = DirState::Uncertain;
             return;
@@ -245,7 +286,11 @@ impl EffectiveWorkspace {
     /// Applies an `env -C <raw>` operand using physical OS `chdir` semantics (literal operand
     /// without tilde expansion; canonicalizes before lexical normalization so `symlink/..`
     /// resolves against the symlink's physical parent, matching kernel `chdir`).
-    fn apply_env_chdir(&mut self, raw: &str) {
+    fn apply_env_chdir(&mut self, operand: &HookDirOperand) {
+        let HookDirOperand::Literal(raw) = operand else {
+            self.state = DirState::Uncertain;
+            return;
+        };
         let target = PathBuf::from(raw);
         if is_full_absolute_path(raw) {
             self.set_known_same(canonicalize_or_lexical(&target));
@@ -265,36 +310,27 @@ impl EffectiveWorkspace {
     fn apply_cli_cwd_source(&mut self, source: &HookCliCwdSource, env_home: &EnvHomeOverride) {
         match source {
             HookCliCwdSource::LaunchDir => {}
-            HookCliCwdSource::InputFile => {
+            HookCliCwdSource::InputFile | HookCliCwdSource::Ambiguous => {
                 // External `--file`/`--from-file` without `--cwd` may specify `"cwd"` inside the
-                // file; stay on the session workspace rather than guessing the launch directory
-                // or performing a TOCTOU disk read of an arbitrary caller file.
+                // file, and an unquoted backslash in `--cwd` on Unix is unescaped by the shell;
+                // stay on the session workspace rather than guessing.
                 self.state = DirState::Uncertain;
             }
             HookCliCwdSource::Explicit(raw) => {
                 let trimmed = js_trim(raw);
-                if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-                    let suffix = if trimmed == "~" {
-                        None
-                    } else {
-                        trimmed.get(2..)
-                    };
+                if let Some(tilde) = parse_tilde_path(trimmed) {
                     match resolve_env_home_for_child(env_home) {
                         ChildHome::Absolute(home) => {
-                            let p = match suffix {
-                                None => home,
-                                Some(rest) => normalize_lexical(&home.join(rest)),
-                            };
-                            self.set_known_same(p);
+                            self.set_known_same(join_tilde(home, tilde));
                         }
                         ChildHome::Relative(rel_home) => {
+                            if is_windows_partial_root(&rel_home.to_string_lossy(), &rel_home) {
+                                self.state = DirState::Uncertain;
+                                return;
+                            }
                             if let DirState::Known { physical, .. } = &self.state {
                                 let home = normalize_lexical(&physical.join(rel_home));
-                                let p = match suffix {
-                                    None => home,
-                                    Some(rest) => normalize_lexical(&home.join(rest)),
-                                };
-                                self.set_known_same(p);
+                                self.set_known_same(join_tilde(home, tilde));
                             }
                         }
                         ChildHome::None => {
@@ -303,11 +339,18 @@ impl EffectiveWorkspace {
                                 self.set_known_same(p);
                             }
                         }
+                        ChildHome::Ambiguous => {
+                            self.state = DirState::Uncertain;
+                        }
                     }
                     return;
                 }
                 if is_full_absolute_path(trimmed) {
                     self.set_known_same(resolve_path(trimmed, None));
+                    return;
+                }
+                if is_windows_partial_root(trimmed, Path::new(trimmed)) {
+                    self.state = DirState::Uncertain;
                     return;
                 }
                 if let DirState::Known { physical, .. } = &self.state {
@@ -317,11 +360,11 @@ impl EffectiveWorkspace {
         }
     }
 
-    /// Applies an MCP tool's `cwd` argument. Only explicit absolute or `~` values override the
-    /// session workspace; relative MCP `cwd` values are resolved by the MCP server against its
-    /// `roots/list` directory (invisible to `PostToolUse`), so they transition to
-    /// [`DirState::Uncertain`] and fall back to the physical session workspace.
-    fn apply_mcp_cwd(&mut self, raw_cwd: Option<&str>) {
+    /// Applies an MCP tool's `cwd` argument. Only explicit full-absolute paths or `~` paths with
+    /// an absolute `HOME`/`USERPROFILE` override the session workspace; relative MCP `cwd` values
+    /// (resolved against MCP `roots/list`), Windows partial roots, and `~` with unset/empty/
+    /// relative home transition to [`DirState::Uncertain`] and fall back to `session_physical`.
+    fn apply_mcp_cwd_with_home(&mut self, raw_cwd: Option<&str>, env_home: &EnvHomeOverride) {
         let Some(raw) = raw_cwd else {
             return;
         };
@@ -329,13 +372,26 @@ impl EffectiveWorkspace {
         if trimmed.is_empty() {
             return;
         }
-        if is_explicit_absolute_or_home_path(trimmed)
-            && let Some(resolved) = resolve_tilde_path(raw, None, None)
-        {
-            self.set_known_same(resolved);
+        if let Some(tilde) = parse_tilde_path(trimmed) {
+            match resolve_env_home_for_child(env_home) {
+                ChildHome::Absolute(home) => {
+                    self.set_known_same(join_tilde(home, tilde));
+                }
+                ChildHome::Relative(_) | ChildHome::None | ChildHome::Ambiguous => {
+                    self.state = DirState::Uncertain;
+                }
+            }
+            return;
+        }
+        if is_full_absolute_path(trimmed) {
+            self.set_known_same(resolve_path(trimmed, None));
         } else {
             self.state = DirState::Uncertain;
         }
+    }
+
+    fn apply_mcp_cwd(&mut self, raw_cwd: Option<&str>) {
+        self.apply_mcp_cwd_with_home(raw_cwd, &EnvHomeOverride::default());
     }
 
     fn finish(self) -> PathBuf {
@@ -505,7 +561,7 @@ mod tests {
 
         // Bare relative `cd` with active CDPATH -> Uncertain -> falls back to session_phys.
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("target".to_owned()), true);
         ws.apply_cli_cwd_source(
             &HookCliCwdSource::Explicit("nested".to_owned()),
             &EnvHomeOverride::default(),
@@ -514,12 +570,12 @@ mod tests {
 
         // Dot-prefixed `./target` bypasses CDPATH even when CDPATH is active.
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("./target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("./target".to_owned()), true);
         assert_eq!(ws.finish(), target_phys);
 
         // Explicit absolute `--cwd` re-anchors after an Uncertain `cd`.
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("target".to_owned()), true);
         ws.apply_cli_cwd_source(
             &HookCliCwdSource::Explicit(other_phys.to_string_lossy().into_owned()),
             &EnvHomeOverride::default(),
@@ -532,7 +588,7 @@ mod tests {
             userprofile: EnvVarState::Set(other_phys.to_string_lossy().into_owned()),
         };
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("target".to_owned()), true);
         ws.apply_cli_cwd_source(
             &HookCliCwdSource::Explicit("~/nested".to_owned()),
             &abs_home,
@@ -545,7 +601,7 @@ mod tests {
             userprofile: EnvVarState::Set("rel_home".to_owned()),
         };
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("target".to_owned()), true);
         ws.apply_cli_cwd_source(
             &HookCliCwdSource::Explicit("~/nested".to_owned()),
             &rel_home,
@@ -557,7 +613,7 @@ mod tests {
             userprofile: EnvVarState::Set(String::new()),
         };
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("target", true);
+        ws.apply_shell_cd(&HookDirOperand::Literal("target".to_owned()), true);
         ws.apply_cli_cwd_source(
             &HookCliCwdSource::Explicit("~/nested".to_owned()),
             &empty_home,
@@ -566,9 +622,25 @@ mod tests {
 
         // InputFile without `--cwd` resets to Uncertain -> falls back to session_phys.
         let mut ws = EffectiveWorkspace::new(&session);
-        ws.apply_shell_cd("./target", false);
+        ws.apply_shell_cd(&HookDirOperand::Literal("./target".to_owned()), false);
         ws.apply_cli_cwd_source(&HookCliCwdSource::InputFile, &EnvHomeOverride::default());
         assert_eq!(ws.finish(), session_phys);
+
+        // MCP `~/nested` with absolute HOME resolves; empty, unset, or relative HOME falls back
+        // to `session_phys` instead of leaking hook `current_dir()`.
+        let mut ws = EffectiveWorkspace::new(&session);
+        ws.apply_mcp_cwd_with_home(Some("~/nested"), &abs_home);
+        assert_eq!(ws.finish(), home_nested_phys);
+
+        let unset_home = EnvHomeOverride {
+            home: EnvVarState::Unset,
+            userprofile: EnvVarState::Unset,
+        };
+        for home_env in [&rel_home, &empty_home, &unset_home] {
+            let mut ws = EffectiveWorkspace::new(&session);
+            ws.apply_mcp_cwd_with_home(Some("~/nested"), home_env);
+            assert_eq!(ws.finish(), session_phys);
+        }
         Ok(())
     }
 }

@@ -467,16 +467,6 @@ pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, sinc
     !written_before().unwrap_or(false)
 }
 
-fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
-    let Ok(mut file) = File::open(file_path) else {
-        return true;
-    };
-    let Ok(meta) = file.metadata() else {
-        return true;
-    };
-    may_reach_window_handle(&mut file, &meta, since_ms)
-}
-
 /// Load a transcript JSONL file into a [`LoadedSession`], preserving whole-session
 /// [`super::SessionIdentity`] (including `startup_model` uncertainty when invalid UTF-8,
 /// oversized, or malformed lines precede the first `PLANNER_RESPONSE`).
@@ -617,15 +607,15 @@ fn load_single_transcript_file_from_handle(
 }
 
 fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (LoadedOutcome, u64) {
-    let path = Path::new(file);
-    if window
-        .since_ms
-        .is_some_and(|since| !may_reach_window(path, since))
-    {
-        return (LoadedOutcome::Empty, 0);
-    }
-    let loaded = File::open(path).and_then(|f| load_windowed_transcript_from_file(f, window));
-    finalize_windowed_transcript(file, loaded)
+    let handle = match File::open(file) {
+        Ok(f) => f,
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
+    };
+    let meta = match handle.metadata() {
+        Ok(m) => m,
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
+    };
+    load_single_transcript_file_from_handle(handle, &meta, file, window)
 }
 
 fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {

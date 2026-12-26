@@ -258,8 +258,8 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
 
     #[cfg(unix)]
     {
-        // On Unix `\` is a literal filename character, so `cd ".\sub"` consults `CDPATH` and must
-        // fall back to `ws_session` even when `<ws_session>/.\sub` exists locally.
+        // 12. On Unix `\` is a literal filename character, so `cd ".\sub"` consults `CDPATH` and
+        // must fall back to `ws_session` even when `<ws_session>/.\sub` exists locally.
         let literal_backslash_dir = ws_session.join(r".\sub");
         fs::create_dir_all(&literal_backslash_dir)?;
         post_hook_with_env(
@@ -325,18 +325,115 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
             &[],
         )?;
 
+        // Shell-ambiguous unquoted backslashes on Unix vs double-quoted literal POSIX filenames:
+        // With both `subdir` and literal `sub\dir` under `ws_session`, POSIX unescapes unquoted
+        // `sub\dir` to `subdir`, whereas `"sub\dir"` stays literal `sub\dir`.
+        let ws_subdir = ws_session.join("subdir");
+        let ws_literal_bs = ws_session.join(r"sub\dir");
+        fs::create_dir_all(&ws_subdir)?;
+        fs::create_dir_all(&ws_literal_bs)?;
+        let ws_literal_bs_hash = hash_workspace(&ws_literal_bs);
+
+        // 16. Unquoted `cd sub\dir` is shell-ambiguous on Unix -> falls back to `ws_session`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b11",
+                r"cd sub\dir && agy-fast-mcp --cli search --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 17. Double-quoted `cd "sub\dir"` preserves literal backslash -> resolves to `sub\dir`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b12",
+                r#"cd "sub\dir" && agy-fast-mcp --cli search --text foo"#.to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 18. Unquoted `env -C sub\dir` -> falls back to `ws_session`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b13",
+                r"env -C sub\dir agy-fast-mcp --cli search --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 19. Double-quoted `env -C "sub\dir"` -> resolves to literal `sub\dir`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b14",
+                r#"env -C "sub\dir" agy-fast-mcp --cli search --text foo"#.to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 20. Unquoted `--cwd sub\dir` -> falls back to `ws_session`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b15",
+                r"agy-fast-mcp --cli search --cwd sub\dir --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 21. Unquoted `--cwd=sub\dir` -> falls back to `ws_session`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b16",
+                r"agy-fast-mcp --cli search --cwd=sub\dir --text foo".to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 22. Double-quoted `--cwd "sub\dir"` -> resolves to literal `sub\dir`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b17",
+                r#"agy-fast-mcp --cli search --cwd "sub\dir" --text foo"#.to_owned(),
+            ),
+            &[],
+        )?;
+
+        // 23. Double-quoted `--cwd="sub\dir"` -> resolves to literal `sub\dir`.
+        post_hook_with_env(
+            &home,
+            &base_payload(
+                "b18",
+                r#"agy-fast-mcp --cli search --cwd="sub\dir" --text foo"#.to_owned(),
+            ),
+            &[],
+        )?;
+
         let updated = fs::read_to_string(&attr_file)?;
         let all_events: Vec<TelemetryEvent> = updated
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
-        assert_eq!(all_events.len(), 15, "expected 15 total events: {updated}");
-        let expected_unix: [&str; 4] = [
+        assert_eq!(all_events.len(), 23, "expected 23 total events: {updated}");
+        let expected_unix: [&str; 12] = [
             &ws_session_hash,
             &ws_target_hash,
             &ws_nested_hash,
             &ws_nested_hash,
+            &ws_session_hash,
+            &ws_literal_bs_hash,
+            &ws_session_hash,
+            &ws_literal_bs_hash,
+            &ws_session_hash,
+            &ws_session_hash,
+            &ws_literal_bs_hash,
+            &ws_literal_bs_hash,
         ];
         for (offset, (ev, exp_ws)) in all_events.iter().skip(11).zip(expected_unix).enumerate() {
             assert_eq!(

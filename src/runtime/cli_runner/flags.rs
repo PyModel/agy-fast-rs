@@ -502,9 +502,12 @@ pub(super) struct PendingHunk {
 pub(super) struct ParsedCliOptions {
     pub(super) show_help: bool,
     pub(super) cwd: Option<String>,
+    pub(super) cwd_arg_index: Option<usize>,
     pub(super) max_chars: Option<i64>,
     pub(super) json_raw: Option<String>,
+    pub(super) json_arg_index: Option<usize>,
     pub(super) json_b64_raw: Option<String>,
+    pub(super) json_b64_arg_index: Option<usize>,
     pub(super) input_file: Option<String>,
     pub(super) explicit_stdin: bool,
     pub(super) positionals: Vec<String>,

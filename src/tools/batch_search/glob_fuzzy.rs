@@ -155,10 +155,9 @@ pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
 fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
     // Case 1: Simple alternation (`a|b|c`) accidentally passed to a glob query (skip full regex
     // patterns such as `^[^/]+\.(ts|tsx)$` so they get the direct glob-syntax hint instead).
-    if let Some(raw_terms) = pipe_alternation_terms(pattern) {
-        let terms: Vec<String> = raw_terms.into_iter().map(str::to_string).collect();
+    if let Some(terms) = pipe_alternation_terms(pattern) {
         let mut matchers: Vec<GlobMatcher> = Vec::new();
-        for term in &terms {
+        for &term in &terms {
             if (has_glob_meta(term) || term.contains(['/', '\\']))
                 && let Ok(re) = glob_to_regex(term)
             {

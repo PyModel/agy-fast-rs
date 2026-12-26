@@ -23,7 +23,7 @@ mod types;
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
 pub(crate) use cli_parse::{
-    EnvHomeOverride, EnvVarState, extract_guaranteed_agy_fast_cli_invocation,
+    EnvHomeOverride, EnvVarState, HookDirOperand, extract_guaranteed_agy_fast_cli_invocation,
 };
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
