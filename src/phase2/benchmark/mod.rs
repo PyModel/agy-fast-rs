@@ -14,22 +14,23 @@ mod time_filter;
 pub use self::cli::run_benchmark_cli;
 pub use self::core::{
     AGY_FAST_TOOL_ORDER, AnalyzeOptions, AnalyzedFileOutcome, AnalyzedSession, BenchmarkDiagnostic,
-    BenchmarkMetrics, CacheMissAttribution, CompareLabels, LoadedSession, ModelTransitionRecord,
-    SessionBenchAccum, SessionKind, SkippedTranscriptFile, SubagentSpawnRecord, TranscriptStep,
-    TranscriptToolCall, TurnTokenRecord, UsageSplitBucket, UsageSplitMetrics, analyze_paths,
-    analyze_paths_by_usage, analyze_single_session, analyze_transcript_sessions,
-    build_usage_split_from_analyzed, build_usage_split_from_benches, build_usage_split_from_refs,
-    classify_session_kind, classify_transcript_surface, collect_transcript_files,
-    evaluate_benchmark_diagnostics, filter_session_bench_for_model, filter_steps_by_time,
-    format_compare_markdown, format_diagnostics_markdown, format_metrics_markdown,
-    format_usage_split_markdown, intern_model_str, load_sessions_from_files,
-    load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
-    merge_session_bench, parse_time_ms, parse_transcript_jsonl, parse_transcript_jsonl_file,
-    redact_session_id, session_uses_agy_fast,
+    BenchmarkMetrics, CacheMissAttribution, CompareLabels, IncrementalParseStats,
+    IncrementalTranscriptCache, LoadedSession, ModelTransitionRecord, SessionBenchAccum,
+    SessionKind, SkippedTranscriptFile, SubagentSpawnRecord, TranscriptStep, TranscriptToolCall,
+    TurnTokenRecord, UsageSplitBucket, UsageSplitMetrics, analyze_paths, analyze_paths_by_usage,
+    analyze_single_session, analyze_transcript_sessions, build_usage_split_from_analyzed,
+    build_usage_split_from_benches, build_usage_split_from_refs, classify_session_kind,
+    classify_transcript_surface, collect_transcript_files, evaluate_benchmark_diagnostics,
+    filter_session_bench_for_model, filter_steps_by_time, format_compare_markdown,
+    format_diagnostics_markdown, format_metrics_markdown, format_usage_split_markdown,
+    intern_model_str, load_sessions_from_files, load_single_analyzed_file, load_transcript_jsonl,
+    load_transcript_jsonl_file, merge_session_bench, parse_time_ms, parse_transcript_jsonl,
+    parse_transcript_jsonl_file, redact_session_id, session_uses_agy_fast,
 };
 pub(crate) use self::core::{
-    AnalyzedFileWithSpan, collect_transcript_files_with_real_paths, is_brain_child_dir_skipped,
-    load_single_analyzed_file_with_span,
+    IncrementalFileState, IncrementalLoadOptions, IncrementalLoadOutput, RACY_WINDOW,
+    age_at_least_ns, age_within_ns, collect_transcript_files_with_real_paths, file_identity,
+    is_brain_child_dir_skipped, load_or_update_transcript_file, system_time_to_epoch_ns,
 };
 pub(crate) use self::time_filter::parse_iso_timestamp_ms;
 pub use self::time_filter::{

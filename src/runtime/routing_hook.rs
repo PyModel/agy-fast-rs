@@ -9,6 +9,7 @@
 //! (`context_notice`). Every path fails open with `{}`: a hint must never stop or slow a turn.
 
 mod prune;
+mod workspace;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,9 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::phase2::benchmark::core::{
-    count_readonly_searches, extract_guaranteed_agy_fast_cli_tool, is_agy_fast_cli_command,
-};
+use crate::phase2::benchmark::core::{count_readonly_searches, is_agy_fast_cli_command};
 use crate::runtime::context_notice;
 use crate::runtime::mcp_server_core::default_plugin_root;
 use crate::runtime::session_start::StdinPayloadRead;
@@ -34,6 +33,7 @@ use crate::utils::session_workspace::is_subagent_session;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
 
 pub(super) use prune::finish_sweep;
+use workspace::{ObservedAgyFastCall, observed_agy_fast_call, workspace_of};
 
 /// Overrides the saved `routingReminders` preference (`on`/`off`).
 pub const ROUTING_REMINDERS_ENV: &str = "AGY_FAST_ROUTING_REMINDERS";
@@ -317,66 +317,7 @@ fn reminder_text(searches: usize, cli: &str) -> String {
     )
 }
 
-fn workspace_of(payload: &Value) -> PathBuf {
-    payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn canonical_agy_fast_tool(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("mcp_agy-fast_fast_")
-        .or_else(|| trimmed.strip_prefix("mcp_agy-fast_"))
-        .unwrap_or(trimmed);
-    match stripped {
-        "batch_search" => Some("batch_search"),
-        "apply_edits" => Some("apply_edits"),
-        "read_slices" => Some("read_slices"),
-        "quick_outline" => Some("quick_outline"),
-        "run_checks" => Some("run_checks"),
-        _ => None,
-    }
-}
-
-fn observed_agy_fast_tool(tool_call: &Value) -> Option<&'static str> {
-    let args = tool_call.get("args");
-    match tool_call.get("name").and_then(Value::as_str) {
-        Some("run_command") => {
-            let cmd = args
-                .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
-                .and_then(Value::as_str)?;
-            extract_guaranteed_agy_fast_cli_tool(cmd)
-        }
-        Some("mcp_tool" | "call_mcp_tool") => {
-            let obj = args.and_then(Value::as_object)?;
-            if !is_agy_fast_mcp_call_args(obj) {
-                return None;
-            }
-            let mut saw_explicit_key = false;
-            for key in ["ToolName", "toolName", "tool_name"] {
-                if let Some(name) = obj.get(key).and_then(Value::as_str) {
-                    saw_explicit_key = true;
-                    if let Some(tool) = canonical_agy_fast_tool(name) {
-                        return Some(tool);
-                    }
-                }
-            }
-            if !saw_explicit_key && let Some(name) = obj.get("name").and_then(Value::as_str) {
-                return canonical_agy_fast_tool(name);
-            }
-            None
-        }
-        Some(name) if name.starts_with("mcp_agy-fast_") => canonical_agy_fast_tool(name),
-        _ => None,
-    }
-}
-
-fn emit_hook_tool_attribution(payload: &Value, observed_tool: &str) {
+fn emit_hook_tool_attribution(payload: &Value, observed: &ObservedAgyFastCall) {
     if !crate::utils::telemetry::is_telemetry_enabled(None) {
         return;
     }
@@ -388,8 +329,8 @@ fn emit_hook_tool_attribution(payload: &Value, observed_tool: &str) {
         return;
     };
     let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
-        &workspace_of(payload),
-        observed_tool,
+        &observed.workspace,
+        observed.tool,
         &attr,
     );
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
@@ -573,10 +514,11 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
                 return EMPTY.into();
             }
             if !attribution_failed(payload)
-                && let Some(observed_tool) =
-                    payload.get("toolCall").and_then(observed_agy_fast_tool)
+                && let Some(observed) = payload
+                    .get("toolCall")
+                    .and_then(|call| observed_agy_fast_call(call, &workspace_of(payload)))
             {
-                emit_hook_tool_attribution(payload, observed_tool);
+                emit_hook_tool_attribution(payload, &observed);
             }
             let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
                 Observed::Search => Some(SEARCH),

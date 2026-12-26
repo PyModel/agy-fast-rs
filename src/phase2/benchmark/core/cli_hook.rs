@@ -24,6 +24,7 @@ struct HookTokenBuilder {
     value: String,
     starts_quoted: bool,
     has_unquoted_glob: bool,
+    has_unquoted_backslash: bool,
     has_literal_dot: bool,
     starts_with_safe_glob_anchor: bool,
     has_outside_dquote_comma: bool,
@@ -38,6 +39,7 @@ impl HookTokenBuilder {
             value: String::new(),
             starts_quoted,
             has_unquoted_glob: false,
+            has_unquoted_backslash: false,
             has_literal_dot: false,
             starts_with_safe_glob_anchor: false,
             has_outside_dquote_comma: false,
@@ -236,6 +238,7 @@ impl HookTokenBuilder {
             return None;
         }
         self.after_delim = false;
+        self.has_unquoted_backslash = true;
         self.value.push('\\');
         *i += 1;
         Some(())
@@ -289,6 +292,7 @@ impl HookTokenBuilder {
             value: self.value,
             starts_quoted: self.starts_quoted,
             has_unquoted_glob: self.has_unquoted_glob,
+            has_unquoted_backslash: self.has_unquoted_backslash,
             has_outside_dquote_comma: self.has_outside_dquote_comma,
             outside_dquote_eq_count: self.outside_dquote_eq_count,
             split_piece_starts_with_dash: self.split_piece_starts_with_dash,

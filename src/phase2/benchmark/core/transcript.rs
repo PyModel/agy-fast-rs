@@ -1,48 +1,27 @@
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use memchr::memmem;
-use serde::Deserialize;
-
 use super::analyze::analyze_single_session;
-use super::cli_parse::extract_agy_fast_tool_name;
 use super::discover::collect_transcript_files;
 use super::ledger::{
     AnalyzedSession, SessionBenchAccum, build_usage_split_from_analyzed,
     classify_transcript_surface, merge_session_bench, redact_session_id,
 };
 use super::session_identity::{IdentityScan, TimeWindow};
+use super::transcript_slim::{
+    ParsedJsonlLine, ParsedStepLine, PlannerSlimTracker, StepHeader, parse_transcript_jsonl_line,
+    parse_transcript_line_with_slim,
+};
 use super::types::{
     AnalyzeOptions, BenchmarkMetrics, DEFAULT_TRANSCRIPT_READ_CONCURRENCY, LoadedSession,
     MAX_TRANSCRIPT_LINE_BYTES, MAX_TRANSCRIPT_READ_CONCURRENCY, SkippedTranscriptFile,
-    TranscriptMedia, TranscriptStep, UsageSplitMetrics, parse_time_ms,
+    TranscriptStep, UsageSplitMetrics, parse_time_ms,
 };
 
-const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
+pub(super) const TRANSCRIPT_READ_BUFFER_BYTES: usize = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES: u64 = 64 * 1024;
-
-enum ParsedJsonlLine {
-    Empty,
-    Step(Box<TranscriptStep>),
-    Malformed,
-}
-
-fn parse_transcript_jsonl_line(raw_line: &str) -> ParsedJsonlLine {
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
-        return ParsedJsonlLine::Empty;
-    }
-    if !trimmed.starts_with('{') {
-        return ParsedJsonlLine::Malformed;
-    }
-    match serde_json::from_str::<TranscriptStep>(trimmed) {
-        Ok(step) => ParsedJsonlLine::Step(Box::new(step)),
-        Err(_) => ParsedJsonlLine::Malformed,
-    }
-}
 
 fn observe_parsed_line(
     line: &str,
@@ -88,10 +67,11 @@ pub fn parse_transcript_jsonl(content: &str) -> Vec<TranscriptStep> {
     load_transcript_jsonl(content).steps
 }
 
-fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
+pub(super) fn drain_until_newline_counted<R: BufRead>(reader: &mut R) -> io::Result<(u64, bool)> {
+    let mut drained = 0u64;
     loop {
         let (consume_len, found) = match reader.fill_buf() {
-            Ok([]) => return Ok(()),
+            Ok([]) => return Ok((drained, false)),
             Ok(available) => available
                 .iter()
                 .position(|&b| b == b'\n')
@@ -100,30 +80,35 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
             Err(err) => return Err(err),
         };
         reader.consume(consume_len);
+        drained = drained.saturating_add(u64::try_from(consume_len).unwrap_or(u64::MAX));
         if found {
-            return Ok(());
+            return Ok((drained, true));
         }
     }
 }
 
 /// Calls `on_line` for every line (`Some(line)` when readable UTF-8 within the size cap, or
-/// `None` for oversized/non-UTF-8 lines) and returns the malformed-line count.
-fn for_each_transcript_line(
-    file_path: &Path,
+/// `None` for oversized/non-UTF-8 lines) and returns `(malformed_count, bytes_read)`.
+fn for_each_transcript_line_from_file(
+    mut file: File,
     mut on_line: impl FnMut(Option<&str>) -> bool,
-) -> io::Result<u64> {
-    let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, File::open(file_path)?);
+) -> io::Result<(u64, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, file);
     let mut malformed = 0u64;
+    let mut total_read = 0u64;
     let mut buf = Vec::new();
     let max_read = u64::try_from(MAX_TRANSCRIPT_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     loop {
         buf.clear();
         let bytes_read = reader.by_ref().take(max_read).read_until(b'\n', &mut buf)?;
         if bytes_read == 0 {
-            return Ok(malformed);
+            return Ok((malformed, total_read));
         }
+        total_read = total_read.saturating_add(u64::try_from(bytes_read).unwrap_or(u64::MAX));
         if buf.len() > MAX_TRANSCRIPT_LINE_BYTES && !buf.ends_with(b"\n") {
-            drain_until_newline(&mut reader)?;
+            let (drained, _) = drain_until_newline_counted(&mut reader)?;
+            total_read = total_read.saturating_add(drained);
             let _ = on_line(None);
             malformed += 1;
             continue;
@@ -139,12 +124,19 @@ fn for_each_transcript_line(
     }
 }
 
+fn for_each_transcript_line(
+    file_path: &Path,
+    on_line: impl FnMut(Option<&str>) -> bool,
+) -> io::Result<(u64, u64)> {
+    for_each_transcript_line_from_file(File::open(file_path)?, on_line)
+}
+
 pub(super) fn load_transcript_jsonl_file_detailed(
     file_path: &Path,
 ) -> io::Result<(LoadedSession, u64)> {
     let mut steps = Vec::new();
     let mut scan = IdentityScan::default();
-    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+    let (malformed, _) = for_each_transcript_line(file_path, |maybe_line| {
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
             return false;
@@ -160,15 +152,6 @@ pub(super) fn load_transcript_jsonl_file_detailed(
     ))
 }
 
-/// The two fields that decide whether a line matters to a bounded window.
-#[derive(Deserialize)]
-struct StepHeader<'a> {
-    #[serde(rename = "type", borrow, default)]
-    step_type: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    created_at: Option<Cow<'a, str>>,
-}
-
 struct WindowedTranscript {
     session: LoadedSession,
     /// At least one line was a valid step, inside the window or not.
@@ -179,48 +162,16 @@ struct WindowedTranscript {
     /// steps carried absolute ISO-8601 timestamps.
     file_span_ms: Option<(i64, i64)>,
     malformed: u64,
+    bytes_read: u64,
 }
 
-/// Minimal fields needed for non-`agy-fast` `GENERIC` steps so `serde_json` skips large tool
-/// result bodies without heap allocations while still validating JSON syntax.
-#[derive(Deserialize)]
-#[serde(default)]
-#[derive(Default)]
-struct SlimGenericStep {
-    step_index: Option<serde_json::Value>,
-    id: Option<serde_json::Value>,
-    call_id: Option<serde_json::Value>,
-    tool_call_id: Option<serde_json::Value>,
-    #[serde(rename = "type")]
-    step_type: Option<String>,
-    status: Option<String>,
-    created_at: Option<String>,
-    media: Option<Vec<TranscriptMedia>>,
-}
-
-impl SlimGenericStep {
-    fn into_transcript_step(self) -> TranscriptStep {
-        TranscriptStep {
-            step_index: self.step_index,
-            id: self.id,
-            call_id: self.call_id,
-            tool_call_id: self.tool_call_id,
-            step_type: self.step_type,
-            status: self.status,
-            created_at: self.created_at,
-            media: self.media,
-            ..TranscriptStep::default()
-        }
-    }
-}
-
-/// Loads the steps inside `window`.
+/// Loads the steps inside `window` from an already-opened [`File`].
 ///
 /// Most bytes are tool results, so a line outside the window is decoded in full only when
 /// it can affect the session identity, and `GENERIC` replies to non-`agy-fast` turns drop
 /// their body strings immediately.
-fn load_windowed_transcript(
-    file_path: &Path,
+fn load_windowed_transcript_from_file(
+    file: File,
     window: TimeWindow,
 ) -> io::Result<WindowedTranscript> {
     let mut steps = Vec::new();
@@ -230,9 +181,6 @@ fn load_windowed_transcript(
     let mut all_steps_dated = true;
     let mut file_min_ts_ms: Option<i64> = None;
     let mut file_max_ts_ms: Option<i64> = None;
-    let mut last_planner_had_agy_fast = false;
-    let mut last_planner_had_spawn = false;
-    let mut last_planner_had_calls = false;
     let mut observe_step_ts = |raw: Option<&str>, kept: bool| {
         if !kept {
             dropped_any_step = true;
@@ -244,7 +192,8 @@ fn load_windowed_transcript(
             all_steps_dated = false;
         }
     };
-    let malformed = for_each_transcript_line(file_path, |maybe_line| {
+    let mut tracker = PlannerSlimTracker::for_single_window();
+    let (malformed, bytes_read) = for_each_transcript_line_from_file(file, |maybe_line| {
         let Some(line) = maybe_line else {
             scan.observe_unparsed_line();
             return false;
@@ -258,59 +207,31 @@ fn load_windowed_transcript(
             observe_step_ts(header.created_at.as_deref(), false);
             return true;
         }
-        if has_valid_step
-            && !last_planner_had_agy_fast
-            && !last_planner_had_spawn
-            && memmem::find(line.as_bytes(), b"\"GENERIC\"").is_some()
-            && let Ok(slim) = serde_json::from_str::<SlimGenericStep>(line)
-            && slim.step_type.as_deref() == Some("GENERIC")
-        {
-            let step = slim.into_transcript_step();
-            let in_window = window.contains(step.created_at.as_deref());
-            observe_step_ts(step.created_at.as_deref(), in_window);
-            if in_window {
-                steps.push(step);
+        match parse_transcript_line_with_slim(line, has_valid_step, &mut tracker) {
+            ParsedStepLine::SlimGeneric(step) => {
+                let in_window = window.contains(step.created_at.as_deref());
+                observe_step_ts(step.created_at.as_deref(), in_window);
+                if in_window {
+                    steps.push(*step);
+                }
+                true
             }
-            return true;
-        }
-        match parse_transcript_jsonl_line(line) {
-            ParsedJsonlLine::Step(step) => {
+            ParsedStepLine::Full(step) => {
                 has_valid_step = true;
                 scan.observe(&step);
                 let in_window = window.contains(step.created_at.as_deref());
                 observe_step_ts(step.created_at.as_deref(), in_window);
                 if in_window {
-                    match step.step_type.as_deref() {
-                        Some("USER_INPUT") => {
-                            last_planner_had_agy_fast = false;
-                            last_planner_had_spawn = false;
-                            last_planner_had_calls = false;
-                        }
-                        Some("SYSTEM_MESSAGE") if !last_planner_had_calls => {
-                            last_planner_had_agy_fast = false;
-                            last_planner_had_spawn = false;
-                        }
-                        Some("PLANNER_RESPONSE") => {
-                            let calls = step.tool_calls.as_deref().unwrap_or(&[]);
-                            last_planner_had_calls = !calls.is_empty();
-                            last_planner_had_agy_fast = calls
-                                .iter()
-                                .any(|c| extract_agy_fast_tool_name(c).is_some());
-                            last_planner_had_spawn = calls.iter().any(|c| {
-                                matches!(c.name.as_deref(), Some("invoke_subagent" | "swarm"))
-                            });
-                        }
-                        _ => {}
-                    }
+                    tracker.observe(&step);
                     steps.push(*step);
                 }
                 true
             }
-            ParsedJsonlLine::Malformed => {
+            ParsedStepLine::Malformed => {
                 scan.observe_unparsed_line();
                 false
             }
-            ParsedJsonlLine::Empty => true,
+            ParsedStepLine::Empty => true,
         }
     })?;
     let file_span_ms = if all_steps_dated {
@@ -327,6 +248,7 @@ fn load_windowed_transcript(
         dropped_any_step,
         file_span_ms,
         malformed,
+        bytes_read,
     })
 }
 
@@ -346,7 +268,7 @@ fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
     }
 }
 
-/// Whether a transcript can hold steps at or after `since_ms`.
+/// Whether an already-opened transcript can hold steps at or after `since_ms`.
 ///
 /// Transcripts are append-only with absolute ISO-8601 step timestamps, so one is skipped only
 /// when both independent clocks agree: the file was last written before `since_ms`, and every
@@ -355,10 +277,8 @@ fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
 /// follow full RFC 8259 semantics without heap-allocating skipped fields. Any unreadable file,
 /// malformed tail line, oversized final line, or tail with no dated step defers to the full
 /// streaming parser.
-fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
-    let written_before = || -> io::Result<bool> {
-        let mut file = File::open(file_path)?;
-        let meta = file.metadata()?;
+pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, since_ms: i64) -> bool {
+    let mut written_before = || -> io::Result<bool> {
         let modified = system_time_to_epoch_ms(meta.modified()?);
         if modified >= since_ms {
             return Ok(false);
@@ -366,7 +286,9 @@ fn may_reach_window(file_path: &Path, since_ms: i64) -> bool {
         let tail_start = meta.len().saturating_sub(TRANSCRIPT_TAIL_BYTES);
         file.seek(SeekFrom::Start(tail_start))?;
         let mut tail = Vec::new();
-        file.take(TRANSCRIPT_TAIL_BYTES).read_to_end(&mut tail)?;
+        file.by_ref()
+            .take(TRANSCRIPT_TAIL_BYTES)
+            .read_to_end(&mut tail)?;
         let complete_tail = if tail_start > 0 {
             let Some(first_nl) = memchr::memchr(b'\n', &tail) else {
                 return Ok(false);
@@ -496,29 +418,28 @@ enum LoadedOutcome {
     Skipped(SkippedTranscriptFile),
 }
 
-fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
-    let path = Path::new(file);
-    if window
-        .since_ms
-        .is_some_and(|since| !may_reach_window(path, since))
-    {
-        return LoadedOutcome::Empty(LoadSpanMeta {
-            fast_skipped_before_since: true,
-            ..LoadSpanMeta::default()
-        });
-    }
-    let loaded = match load_windowed_transcript(path, window) {
+fn finalize_windowed_transcript(
+    file: &str,
+    loaded: io::Result<WindowedTranscript>,
+) -> (LoadedOutcome, u64) {
+    let loaded = match loaded {
         Ok(res) => res,
-        Err(err) => return LoadedOutcome::Skipped(make_skipped_entry(file, &err)),
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
     };
+    let bytes_read = loaded.bytes_read;
     if !loaded.has_valid_step && loaded.malformed > 0 {
         let malformed = loaded.malformed;
         let suffix = if malformed == 1 { "" } else { "s" };
-        return LoadedOutcome::Skipped(SkippedTranscriptFile {
-            path: file.to_string(),
-            reason: format!("corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"),
-            code: None,
-        });
+        return (
+            LoadedOutcome::Skipped(SkippedTranscriptFile {
+                path: file.to_string(),
+                reason: format!(
+                    "corrupted JSONL (0 valid steps, {malformed} malformed line{suffix})"
+                ),
+                code: None,
+            }),
+            bytes_read,
+        );
     }
     let meta = LoadSpanMeta {
         file_span_ms: loaded.file_span_ms,
@@ -531,12 +452,52 @@ fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome 
         .iter()
         .any(|s| s.step_type.as_deref() == Some("PLANNER_RESPONSE"))
     {
-        return LoadedOutcome::Empty(meta);
+        return (LoadedOutcome::Empty(meta), bytes_read);
     }
-    LoadedOutcome::Session {
-        session: loaded.session,
-        meta,
+    (
+        LoadedOutcome::Session {
+            session: loaded.session,
+            meta,
+        },
+        bytes_read,
+    )
+}
+
+fn load_single_transcript_file_from_handle(
+    mut handle: File,
+    meta: &fs::Metadata,
+    file: &str,
+    window: TimeWindow,
+) -> (LoadedOutcome, u64) {
+    if window
+        .since_ms
+        .is_some_and(|since| !may_reach_window_handle(&mut handle, meta, since))
+    {
+        return (
+            LoadedOutcome::Empty(LoadSpanMeta {
+                fast_skipped_before_since: true,
+                ..LoadSpanMeta::default()
+            }),
+            0,
+        );
     }
+    finalize_windowed_transcript(file, load_windowed_transcript_from_file(handle, window))
+}
+
+fn load_single_transcript_file_counted(file: &str, window: TimeWindow) -> (LoadedOutcome, u64) {
+    let handle = match File::open(file) {
+        Ok(f) => f,
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
+    };
+    let meta = match handle.metadata() {
+        Ok(m) => m,
+        Err(err) => return (LoadedOutcome::Skipped(make_skipped_entry(file, &err)), 0),
+    };
+    load_single_transcript_file_from_handle(handle, &meta, file, window)
+}
+
+fn load_single_transcript_file(file: &str, window: TimeWindow) -> LoadedOutcome {
+    load_single_transcript_file_counted(file, window).0
 }
 
 pub fn load_sessions_from_files(
@@ -645,31 +606,16 @@ pub(crate) struct AnalyzedFileWithSpan {
     pub kept_min_ts_ms: Option<i64>,
     /// `true` when zero valid steps were filtered out by `[since_ms, until_ms]`.
     pub covers_whole_file: bool,
-    /// `true` when `may_reach_window` skipped reading the file because it precedes `since_ms`.
+    /// `true` when `may_reach_window_handle` skipped reading the file because it precedes `since_ms`.
     pub fast_skipped_before_since: bool,
 }
 
-/// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
-/// drop the raw [`LoadedSession`] before returning.
-#[must_use]
-pub fn load_single_analyzed_file(
+fn into_analyzed_with_span(
     file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-) -> AnalyzedFileOutcome {
-    load_single_analyzed_file_with_span(file, since_ms, until_ms).outcome
-}
-
-/// Like [`load_single_analyzed_file`], also returning whole-file timestamp span evidence for
-/// cross-window and monotonic cache reuse.
-#[must_use]
-pub(crate) fn load_single_analyzed_file_with_span(
-    file: &str,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
+    window: TimeWindow,
+    loaded: LoadedOutcome,
 ) -> AnalyzedFileWithSpan {
-    let window = TimeWindow { since_ms, until_ms };
-    match load_single_transcript_file(file, window) {
+    match loaded {
         LoadedOutcome::Session { session, meta } => {
             let kept_min_ts_ms = if window.is_unbounded() {
                 None
@@ -716,6 +662,45 @@ pub(crate) fn load_single_analyzed_file_with_span(
             fast_skipped_before_since: false,
         },
     }
+}
+
+/// Load a single already-opened transcript file within `[since_ms, until_ms]`, returning both the
+/// span-annotated analyzed outcome and exact byte count read without reopening the path or
+/// retaining raw steps.
+pub(super) fn load_single_analyzed_file_with_span_from_handle(
+    handle: File,
+    meta: &fs::Metadata,
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> (AnalyzedFileWithSpan, u64) {
+    let window = TimeWindow { since_ms, until_ms };
+    let (loaded, bytes_read) = load_single_transcript_file_from_handle(handle, meta, file, window);
+    (into_analyzed_with_span(file, window, loaded), bytes_read)
+}
+
+/// Like [`load_single_analyzed_file`], also returning whole-file timestamp span evidence for
+/// cross-window and monotonic cache reuse.
+#[must_use]
+pub(crate) fn load_single_analyzed_file_with_span(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> AnalyzedFileWithSpan {
+    let window = TimeWindow { since_ms, until_ms };
+    let (loaded, _) = load_single_transcript_file_counted(file, window);
+    into_analyzed_with_span(file, window, loaded)
+}
+
+/// Load a single transcript file within `[since_ms, until_ms]`, analyze it immediately, and
+/// drop the raw [`LoadedSession`] before returning.
+#[must_use]
+pub fn load_single_analyzed_file(
+    file: &str,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+) -> AnalyzedFileOutcome {
+    load_single_analyzed_file_with_span(file, since_ms, until_ms).outcome
 }
 
 fn load_analyzed_sessions(

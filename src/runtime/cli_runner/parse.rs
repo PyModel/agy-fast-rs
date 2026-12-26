@@ -89,6 +89,7 @@ pub(super) fn parse_tool_flags(
             }
             "--cwd" => {
                 opts.cwd = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                opts.cwd_arg_index = Some(i);
                 i += 1;
                 continue;
             }
@@ -103,6 +104,7 @@ pub(super) fn parse_tool_flags(
                     return Err("Cannot pass '--json' more than once.".to_owned());
                 }
                 opts.json_raw = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                opts.json_arg_index = Some(i);
                 i += 1;
                 continue;
             }
@@ -111,6 +113,7 @@ pub(super) fn parse_tool_flags(
                     return Err("Cannot pass '--json-b64' more than once.".to_owned());
                 }
                 opts.json_b64_raw = Some(consume_value(raw_args, &mut i, arg, inline_value)?);
+                opts.json_b64_arg_index = Some(i);
                 i += 1;
                 continue;
             }

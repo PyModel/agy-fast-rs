@@ -1,3 +1,20 @@
+# Live Session Defect Fixes (`fix/live-session-defects`)
+
+Branch: `fix/live-session-defects` (merged with `origin/main` `2b86809` / PR `#93`).
+
+## Acceptance Criteria
+
+- [x] `F1` Dashboard avoids full byte-0 re-parses of growing active JSONL transcripts via a verified append-only `IncrementalTranscriptCache` (header+tail SHA-256 verification, partial trailing line overlay, bounded LRU + idle eviction, opened-handle metadata binding, live bounded `mpsc::sync_channel` worker drain) integrated into `origin/main`'s unified span-aware `TranscriptCorpusCache`.
+- [x] `F2` `batch_search` budget allocator (`src/tools/batch_search/fit.rs`) stops starving smaller match queries to `0` text matches when large queries in the same batch overflow or crowd out match text, preserving the `9,600`-byte inline cap and complete-before-detail invariant where appropriate.
+- [x] `F3` `batch_search` `glob` supports Windows `.\` prefix in `match_basename`, caps `WalkOptions.max_depth` for positive non-basename non-`**` patterns (so `./*.{ts,tsx}` scans only depth 0 instead of walking nested subtrees), documents `./*` top-level syntax in the `batch_search` tool description, and returns an actionable hint when regex syntax (e.g. `^[^/]+\.(ts|tsx)$`) matches 0 files.
+- [x] `F4` `routing-hook` extracts the tool call's effective target `cwd` (from `call_mcp_tool` `Arguments.cwd`, direct `mcp_agy-fast_*` `args.cwd`, or guaranteed `--cli` `run_command` `Cwd` / `cd` / `env -C` / `--cwd`) through `EffectiveWorkspace` when emitting `hook-attributions.jsonl`, failing closed on opaque `--file`/`--from-file`, `CDPATH`, missing local `cd`, symlink-`PWD` divergence, non-absolute `~` home, Windows partial roots, and Unix shell-ambiguous unquoted backslashes.
+- [x] `F5` `quick_outline` truncation footer adapts its batch-size tip to `total_files` so callers who already passed `<= 8` files are never told to `"batch <=5-8 files"`.
+- [x] `F6` `format_rule_limit_notice_with_limit` removes the stale `Antigravity Desktop v2.34-v2.36 / CLI v1.5.x` version pin in favor of timeless `Antigravity Desktop / CLI` wording.
+- [x] `F7` `skills/token-dashboard/SKILL.md` clarifies how to open `http://127.0.0.1:4878/` across OSes (and return the URL if launch is blocked) to prevent Plan Mode / browser-tool hesitation.
+- [x] `V1` Regression tests reproduce and prove every fix (including equivalence tests for incremental vs full transcript parsing and opened-handle TOCTOU stamping), all maintained source files stay `<= 1,000` lines, full `./scripts/check.sh` + release build pass, and live before/after benchmarks confirm improvements.
+
+---
+
 # Live v0.12.0 Dashboard Cache, Memory & Attribution Fixes
 
 Branch: `fix/dashboard-cache-memory-and-attribution` (base: `origin/main` `2a135c4`).

@@ -142,8 +142,11 @@ impl ExecutedQuerySection {
     }
 }
 
-/// Splits `total` between sections. A section first gets what its complete answer needs. The rest
-/// goes to the sections that want to show more.
+/// Splits `total` between sections. When every section's complete answer fits, each section first
+/// gets what its complete answer needs and any remaining budget goes to the sections that want to
+/// show more. When even the complete answers overflow `total` (so truncation and disk spill are
+/// unavoidable), water-fill directly against `wanted` so smaller queries keep their match text
+/// snippets instead of being starved to bare line numbers by an overflowing sibling.
 fn allocate(wanted: &[usize], complete: &[Option<usize>], total: usize) -> Vec<usize> {
     let fair = total / wanted.len().max(1);
     let floors: Vec<usize> = wanted
@@ -152,8 +155,8 @@ fn allocate(wanted: &[usize], complete: &[Option<usize>], total: usize) -> Vec<u
         .map(|(&wanted, complete)| complete.unwrap_or(fair).min(wanted))
         .collect();
     let needed: usize = floors.iter().sum();
-    if needed >= total {
-        return compute_water_fill_budgets(&floors, total);
+    if needed > total {
+        return compute_water_fill_budgets(wanted, total);
     }
     let extra: Vec<usize> = wanted
         .iter()
@@ -270,10 +273,32 @@ mod tests {
             allocate(&[900, 2_000, 900], &[Some(50), Some(700), Some(50)], 1_000),
             [116, 767, 117]
         );
-        // Small needs are met first when not every need fits.
+        // Exact-fit complete answers stay complete with zero spill.
+        assert_eq!(
+            allocate(&[900, 2_000], &[Some(100), Some(900)], 1_000),
+            [100, 900]
+        );
+        // When complete answers overflow total (spill is guaranteed), water-fill against wanted
+        // so smaller queries keep detail instead of being starved to bare line numbers.
         assert_eq!(
             allocate(&[900, 2_000], &[Some(100), Some(1_500)], 1_000),
-            [100, 900]
+            [500, 500]
+        );
+        assert_eq!(
+            allocate(
+                &[400, 20_000, 600],
+                &[Some(120), Some(12_000), Some(150)],
+                1_500
+            ),
+            [400, 550, 550]
+        );
+        assert_eq!(
+            allocate(
+                &[400, 20_000, 500],
+                &[Some(120), Some(12_000), Some(150)],
+                1_500
+            ),
+            [400, 600, 500]
         );
         // A section that cannot shrink gets a fair share.
         assert_eq!(allocate(&[5_000, 80], &[None, None], 1_000), [920, 80]);

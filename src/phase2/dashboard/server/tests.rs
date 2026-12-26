@@ -317,3 +317,118 @@ fn startup_sync_request_does_not_double_bump_transcript_version()
     server.shutdown();
     Ok(())
 }
+
+#[test]
+fn startup_scan_secondary_window_and_append_share_single_incremental_corpus_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write as _;
+
+    let brain = tempfile::tempdir()?;
+    let sess = brain.path().join("sess-shared-inc");
+    fs::create_dir_all(&sess)?;
+    let tx = sess.join("transcript.jsonl");
+    fs::write(
+        &tx,
+        concat!(
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+            "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":500,",
+            "\"cache_read_tokens\":1000,\"output_tokens\":25}\n"
+        ),
+    )?;
+    // Set mtime past the 2 s RACY_WINDOW (still well inside the 15 min active window) so the
+    // startup scan produces a settled incremental state reusable on subsequent appends.
+    let settled_active_mtime = SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .ok_or("system clock before UNIX_EPOCH")?;
+    File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(settled_active_mtime)?;
+
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow::default(),
+        sources: DashboardDataSources {
+            telemetry_sources: Some(Vec::new()),
+            transcript_roots: Some(vec![brain.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 500,
+    })?;
+
+    if let Some(h) = server.scan_handle.take() {
+        let _ = h.join();
+    }
+    assert!(server.state.transcript_ready.load(Ordering::Acquire));
+
+    // Secondary window reuses the unified span cache directly with zero extra disk parses.
+    let secondary = DashboardQueryFilter {
+        window: DashboardTimeWindow {
+            since_ms: Some(1_700_000_000_000),
+            until_ms: None,
+            days: Some(7),
+        },
+        ..DashboardQueryFilter::default()
+    };
+    let sec_json = server.state.build_snapshot_json(&secondary, true)?;
+    let sec_snap: DashboardSnapshot = serde_json::from_str(&sec_json)?;
+    assert_eq!(sec_snap.scan_progress.files_parsed, 0);
+    assert_eq!(sec_snap.scan_progress.files_cached, 1);
+
+    // Appending a new turn hits the verified O(delta) tail-only incremental path once and
+    // shares the updated `Arc<AnalyzedSession>` across both active windows.
+    let appended = concat!(
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+        "\"created_at\":\"2026-12-25T10:05:00.000Z\",\"input_tokens\":750,",
+        "\"cache_read_tokens\":2000,\"output_tokens\":30}\n"
+    );
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&tx)?;
+        f.write_all(appended.as_bytes())?;
+    }
+    let settled_append_mtime = SystemTime::now()
+        .checked_sub(Duration::from_secs(5))
+        .ok_or("system clock before UNIX_EPOCH")?;
+    File::options()
+        .write(true)
+        .open(&tx)?
+        .set_modified(settled_append_mtime)?;
+
+    let batch = {
+        let mut corpus = server
+            .state
+            .corpus
+            .lock()
+            .map_err(|_| "corpus mutex poisoned")?;
+        let gen0 = corpus.generation();
+        let res = corpus.refresh_windows_batch(
+            &server.state.transcript_roots,
+            &[
+                (DashboardTimeWindow::default(), gen0),
+                (secondary.window, gen0),
+            ],
+            &crate::phase2::dashboard::corpus_cache::system_now_ns,
+        );
+        let stats = corpus.incremental_stats();
+        assert_eq!(stats.full_parses, 1, "append must not re-parse from byte 0");
+        assert_eq!(
+            stats.incremental_hits, 1,
+            "append must take verified tail-only incremental path once across both windows"
+        );
+        assert_eq!(
+            stats.bytes_read_incremental,
+            u64::try_from(appended.len()).unwrap_or(0)
+        );
+        res
+    };
+    let Some((all_res, _)) = batch[0].as_ref() else {
+        return Err("all-time window must be materialized after append".into());
+    };
+    let Some((sec_res, _)) = batch[1].as_ref() else {
+        return Err("7d window must be materialized after append".into());
+    };
+    assert!(Arc::ptr_eq(&all_res.sessions[0], &sec_res.sessions[0]));
+    assert_eq!(all_res.sessions[0].bench.total_input_tokens, 1_250);
+    server.shutdown();
+    Ok(())
+}

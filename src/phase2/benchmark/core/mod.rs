@@ -12,18 +12,28 @@ mod cli_hook;
 mod cli_ops;
 mod cli_parse;
 mod discover;
+mod incremental;
 mod ledger;
 mod markdown;
 mod session_identity;
 mod shell;
 mod transcript;
+mod transcript_slim;
 mod types;
 
 pub use analyze::{analyze_single_session, analyze_transcript_sessions};
 pub use analyze_helpers::{evaluate_benchmark_diagnostics, format_diagnostics_markdown};
-pub(crate) use cli_parse::extract_guaranteed_agy_fast_cli_tool;
+pub(crate) use cli_parse::{
+    EnvHomeOverride, EnvVarState, HookDirOperand, extract_guaranteed_agy_fast_cli_invocation,
+};
 pub use discover::collect_transcript_files;
 pub(crate) use discover::{collect_transcript_files_with_real_paths, is_brain_child_dir_skipped};
+pub(crate) use incremental::{
+    IncrementalFileState, IncrementalLoadOptions, IncrementalLoadOutput, RACY_WINDOW,
+    age_at_least_ns, age_within_ns, file_identity, load_or_update_transcript_file,
+    system_time_to_epoch_ns,
+};
+pub use incremental::{IncrementalParseStats, IncrementalTranscriptCache};
 pub use ledger::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, ModelTransitionRecord, SessionBenchAccum,
     SubagentSpawnRecord, TurnTokenRecord, build_usage_split_from_analyzed,
@@ -44,7 +54,6 @@ pub use transcript::{
     load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
     parse_transcript_jsonl, parse_transcript_jsonl_file,
 };
-pub(crate) use transcript::{AnalyzedFileWithSpan, load_single_analyzed_file_with_span};
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
     LoadedSession, SessionIdentity, SessionKind, SkippedTranscriptFile, TranscriptMedia,

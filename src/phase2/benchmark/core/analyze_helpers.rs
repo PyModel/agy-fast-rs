@@ -177,7 +177,7 @@ pub(super) struct SpawnPairingContext<'a> {
 
 pub(super) fn evaluate_turn_results_and_timing(
     step: &TranscriptStep,
-    following_steps: &[TranscriptStep],
+    following_steps: &[&TranscriptStep],
     calls: &[TranscriptToolCall],
     agy_calls_this_turn: &[(usize, &TranscriptToolCall, &'static str)],
     spawn_ctx: Option<SpawnPairingContext<'_>>,
@@ -208,7 +208,7 @@ pub(super) fn evaluate_turn_results_and_timing(
     let mut next_planner_ms: Option<i64> = None;
     let mut saw_error_before_next_planner = false;
 
-    for nxt in following_steps {
+    for &nxt in following_steps {
         let nst = nxt.step_type.as_deref().unwrap_or("");
         if nst == "USER_INPUT" || (nst == "SYSTEM_MESSAGE" && calls.is_empty()) {
             break;

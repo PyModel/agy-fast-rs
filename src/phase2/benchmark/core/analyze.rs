@@ -22,9 +22,10 @@ use super::ledger::{
 use super::shell::is_readonly_search_shell;
 use super::types::{
     BLOCKING_TOOLS, BenchmarkMetrics, CacheMissAttribution, LoadedSession, PLAN_MODE_NOTICE_RE,
-    PLAN_MODE_TOOLS, SessionKind, TranscriptToolCall, UI_PROGRESS_TOOLS, get_call_args,
-    get_command_string, get_target_path, has_network_disconnect_error, non_neg_f64_to_u64,
-    parse_time_ms, re_is_match, u64_to_f64, value_as_non_empty_str, value_to_non_neg_f64,
+    PLAN_MODE_TOOLS, SessionIdentity, SessionKind, TranscriptStep, TranscriptToolCall,
+    UI_PROGRESS_TOOLS, get_call_args, get_command_string, get_target_path,
+    has_network_disconnect_error, non_neg_f64_to_u64, parse_time_ms, re_is_match, u64_to_f64,
+    value_as_non_empty_str, value_to_non_neg_f64,
 };
 
 /// Analyze one loaded session into its additive benchmark monoid plus per-turn token records.
@@ -34,19 +35,31 @@ pub fn analyze_single_session(
     surface: &str,
     session_id: &str,
 ) -> AnalyzedSession {
-    let session_kind = session.identity.kind;
-    if session.steps.is_empty() {
+    let step_refs: Vec<&TranscriptStep> = session.steps.iter().collect();
+    analyze_session_steps(&step_refs, &session.identity, surface, session_id)
+}
+
+/// Zero-clone internal entry point shared by [`analyze_single_session`] and incremental window
+/// projections so cached `TranscriptStep` payloads are never deep-cloned per dashboard window.
+pub(super) fn analyze_session_steps(
+    steps: &[&TranscriptStep],
+    identity: &SessionIdentity,
+    surface: &str,
+    session_id: &str,
+) -> AnalyzedSession {
+    let session_kind = identity.kind;
+    if steps.is_empty() {
         return AnalyzedSession {
             session_id: session_id.to_owned(),
             surface: surface.to_owned(),
             kind: session_kind,
             uses_agy_fast: false,
-            startup_model: session.identity.startup_model.clone(),
+            startup_model: identity.startup_model.clone(),
             first_ts_ms: None,
             last_ts_ms: None,
             bench: SessionBenchAccum {
                 kind: session_kind,
-                has_startup_snapshot: session.identity.has_startup_snapshot,
+                has_startup_snapshot: identity.has_startup_snapshot,
                 ..SessionBenchAccum::default()
             },
             model_benches: Vec::new(),
@@ -56,7 +69,7 @@ pub fn analyze_single_session(
         };
     }
 
-    let primary = analyze_session_inner(session, session_id, None);
+    let primary = analyze_session_inner(steps, identity, session_id, None);
     let mut distinct_models: Vec<String> = Vec::new();
     for t in &primary.turns {
         if !distinct_models
@@ -70,7 +83,7 @@ pub fn analyze_single_session(
         distinct_models
             .into_iter()
             .map(|m| {
-                let pass = analyze_session_inner(session, session_id, Some(&m));
+                let pass = analyze_session_inner(steps, identity, session_id, Some(&m));
                 (m, pass.bench)
             })
             .collect()
@@ -84,7 +97,7 @@ pub fn analyze_single_session(
         surface: surface.to_owned(),
         kind: session_kind,
         uses_agy_fast,
-        startup_model: session.identity.startup_model.clone(),
+        startup_model: identity.startup_model.clone(),
         first_ts_ms: primary.first_ts_ms,
         last_ts_ms: primary.last_ts_ms,
         bench: primary.bench,
@@ -106,15 +119,15 @@ struct SessionAnalysisPass {
 
 #[inline(never)]
 fn analyze_session_inner(
-    session: &LoadedSession,
+    steps: &[&TranscriptStep],
+    identity: &SessionIdentity,
     session_id: &str,
     model_filter: Option<&str>,
 ) -> SessionAnalysisPass {
-    let steps = &session.steps;
-    let session_kind = session.identity.kind;
+    let session_kind = identity.kind;
     let mut acc = SessionBenchAccum {
         kind: session_kind,
-        has_startup_snapshot: session.identity.has_startup_snapshot,
+        has_startup_snapshot: identity.has_startup_snapshot,
         ..SessionBenchAccum::default()
     };
     let mut turns: Vec<TurnTokenRecord> = Vec::new();
@@ -158,7 +171,7 @@ fn analyze_session_inner(
         *streak = 0;
     };
 
-    for (i, step) in steps.iter().enumerate() {
+    for (i, &step) in steps.iter().enumerate() {
         let st = step.step_type.as_deref().unwrap_or("");
         if let Some(media) = &step.media
             && !media.is_empty()

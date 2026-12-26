@@ -139,6 +139,7 @@ pub(crate) struct HookArgMeta<'a> {
     pub(crate) value: &'a str,
     pub(crate) starts_quoted: bool,
     pub(crate) has_unquoted_glob: bool,
+    pub(crate) has_unquoted_backslash: bool,
     pub(crate) has_outside_dquote_comma: bool,
     pub(crate) outside_dquote_eq_count: usize,
     pub(crate) split_piece_starts_with_dash: bool,
@@ -224,32 +225,102 @@ pub(crate) fn hook_args_could_skip_execution(
     expecting_value || (has_ambiguous_split && has_any_help_token)
 }
 
-/// Returns `true` when the real `--cli` front-door would exit with help or abort during pure
-/// in-memory pre-execution validation (flag/type parse error, invalid inline JSON/Base64,
-/// conflicting input sources, empty `--cwd`, `--stdin` without shell pipe/redirect, or missing
-/// required shorthand arguments) before executing `tool`.
-pub(crate) fn cli_args_abort_before_tool_exec(
+/// How a guaranteed `--cli` invocation determines its effective working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookCliCwdSource {
+    /// Uses the process launch directory (no `--cwd`, inline JSON `"cwd"`, or `--file`).
+    LaunchDir,
+    /// Uses an explicit `--cwd` flag or inline `--json`/`--json-b64` `"cwd"` string.
+    Explicit(String),
+    /// Uses `--file`/`--from-file` without `--cwd`: the external request file may override
+    /// `"cwd"` outside the `PostToolUse` payload.
+    InputFile,
+    /// Uses an explicit `--cwd` / inline payload token containing an unquoted backslash on Unix,
+    /// where POSIX shells unescape `\` instead of preserving it literally.
+    Ambiguous,
+}
+
+/// Pre-execution result for guaranteed `routing-hook` `--cli` commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookCliExecCheck {
+    Aborts,
+    Runs { cwd_source: HookCliCwdSource },
+}
+
+pub(super) fn trimmed_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(js_trim).filter(|s| !s.is_empty())
+}
+
+pub(super) fn extract_json_cwd(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    trimmed_non_empty(map.get("cwd").and_then(Value::as_str))
+}
+
+/// Validates guaranteed-hook CLI arguments (returning [`HookCliExecCheck::Aborts`] if the real
+/// `--cli` front-door would exit with help or abort during pure in-memory pre-execution
+/// validation) and returns how the command resolves its working directory (`--cwd`, else
+/// `--file`/`--from-file` opaque input, else inline `--json`/`--json-b64` `"cwd"`, else launch
+/// directory), matching `exec.rs`'s precedence.
+pub(crate) fn check_guaranteed_cli_exec(
     tool: CliCanonicalTool,
     invoked_as_pack: bool,
     args: &[String],
-) -> bool {
+    arg_meta: &[HookArgMeta<'_>],
+) -> HookCliExecCheck {
     let Ok(opts) = parse::parse_tool_flags(tool, args) else {
-        return true;
+        return HookCliExecCheck::Aborts;
     };
     if opts.show_help || opts.cwd.as_deref().is_some_and(|c| js_trim(c).is_empty()) {
-        return true;
+        return HookCliExecCheck::Aborts;
     }
     let Ok(json_input) = payload::validate_inline_json_input(tool, &opts) else {
-        return true;
+        return HookCliExecCheck::Aborts;
     };
+    let arg_has_unix_unquoted_bs = |idx: Option<usize>| -> bool {
+        !cfg!(windows)
+            && idx
+                .and_then(|i| arg_meta.get(i))
+                .is_some_and(|meta| meta.has_unquoted_backslash)
+    };
+    let cli_cwd = trimmed_non_empty(opts.cwd.as_deref()).map(str::to_owned);
+    let cli_cwd_ambiguous = cli_cwd.is_some() && arg_has_unix_unquoted_bs(opts.cwd_arg_index);
+    let json_cwd = json_input
+        .as_ref()
+        .and_then(extract_json_cwd)
+        .map(str::to_owned);
+    let json_cwd_ambiguous = json_cwd.is_some()
+        && (arg_has_unix_unquoted_bs(opts.json_arg_index)
+            || arg_has_unix_unquoted_bs(opts.json_b64_arg_index));
     if opts.input_file.is_some() {
-        return false;
+        let cwd_source = if cli_cwd_ambiguous {
+            HookCliCwdSource::Ambiguous
+        } else {
+            cli_cwd.map_or(HookCliCwdSource::InputFile, HookCliCwdSource::Explicit)
+        };
+        return HookCliExecCheck::Runs { cwd_source };
     }
     if opts.explicit_stdin {
         // Hook mode rejects pipes and input redirections, so `--stdin` cannot receive a payload.
-        return true;
+        return HookCliExecCheck::Aborts;
     }
-    payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err()
+    if payload::build_tool_payload(tool, invoked_as_pack, opts, json_input).is_err() {
+        return HookCliExecCheck::Aborts;
+    }
+    let cwd_source = if let Some(cwd) = cli_cwd {
+        if cli_cwd_ambiguous {
+            HookCliCwdSource::Ambiguous
+        } else {
+            HookCliCwdSource::Explicit(cwd)
+        }
+    } else if let Some(cwd) = json_cwd {
+        if json_cwd_ambiguous {
+            HookCliCwdSource::Ambiguous
+        } else {
+            HookCliCwdSource::Explicit(cwd)
+        }
+    } else {
+        HookCliCwdSource::LaunchDir
+    };
+    HookCliExecCheck::Runs { cwd_source }
 }
 
 pub(super) fn unknown_command_hint(cmd: &str) -> Option<&'static str> {

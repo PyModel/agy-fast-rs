@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::runtime::cli_runner::{HookArgMeta, hook_args_could_skip_execution};
+use crate::runtime::cli_runner::{HookArgMeta, HookCliCwdSource, hook_args_could_skip_execution};
 
 use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
@@ -12,15 +12,109 @@ pub(super) struct CliSegmentToken {
     pub(super) value: String,
     pub(super) starts_quoted: bool,
     pub(super) has_unquoted_glob: bool,
+    pub(super) has_unquoted_backslash: bool,
     pub(super) has_outside_dquote_comma: bool,
     pub(super) outside_dquote_eq_count: usize,
     pub(super) split_piece_starts_with_dash: bool,
+}
+
+/// Directory operand extracted from a literal `cd` or `env -C` segment for `routing-hook`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookDirOperand {
+    /// Unambiguous literal path across the active platform's shell escaping rules.
+    Literal(String),
+    /// Unquoted backslash on Unix where POSIX shells unescape `\` instead of preserving it.
+    Ambiguous,
+}
+
+fn hook_dir_operand(tok: &CliSegmentToken) -> HookDirOperand {
+    if !cfg!(windows) && tok.has_unquoted_backslash {
+        HookDirOperand::Ambiguous
+    } else {
+        HookDirOperand::Literal(tok.value.clone())
+    }
 }
 
 pub(super) struct AgyFastCliInvocation {
     pub(super) tool: &'static str,
     pub(super) args: Vec<String>,
     pub(super) invoked_as_pack: bool,
+    pub(super) env_chdirs: Vec<HookDirOperand>,
+    pub(super) env_home: EnvHomeOverride,
+    pub(super) cwd_source: HookCliCwdSource,
+}
+
+/// Effective `HOME` / `USERPROFILE` state produced by leading `env` wrapper options and assignments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum EnvVarState {
+    #[default]
+    Inherited,
+    Unset,
+    Set(String),
+    /// Assignment contained an unquoted backslash on Unix, so POSIX unescaping alters its value.
+    Ambiguous,
+}
+
+/// Tracks whether leading `env` wrappers modified the child process's home directory variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvHomeOverride {
+    pub(crate) home: EnvVarState,
+    pub(crate) userprofile: EnvVarState,
+}
+
+impl EnvHomeOverride {
+    fn clear_all(&mut self) {
+        self.home = EnvVarState::Unset;
+        self.userprofile = EnvVarState::Unset;
+    }
+
+    fn unset_key(&mut self, key: &str, ambiguous: bool) {
+        if ambiguous {
+            let unescaped: String = key.chars().filter(|&c| c != '\\').collect();
+            match unescaped.as_str() {
+                "HOME" => self.home = EnvVarState::Ambiguous,
+                "USERPROFILE" => self.userprofile = EnvVarState::Ambiguous,
+                _ => {}
+            }
+            return;
+        }
+        match key {
+            "HOME" => self.home = EnvVarState::Unset,
+            "USERPROFILE" => self.userprofile = EnvVarState::Unset,
+            _ => {}
+        }
+    }
+
+    fn assign_token(&mut self, token: &str, ambiguous: bool) {
+        let Some((key, val)) = token.split_once('=') else {
+            return;
+        };
+        // Preserve empty assignments (`HOME=`, `USERPROFILE=`) as `Set("")` rather than `Unset`:
+        // `fs_utils::home_dir()` treats a present-but-empty primary variable as no home without
+        // falling back to the secondary variable.
+        let state = if ambiguous {
+            EnvVarState::Ambiguous
+        } else {
+            EnvVarState::Set(val.to_owned())
+        };
+        match key {
+            "HOME" => self.home = state,
+            "USERPROFILE" => self.userprofile = state,
+            _ => {}
+        }
+    }
+}
+
+/// Verified literal `agy-fast --cli` invocation parsed for `routing-hook` attribution,
+/// including any directory changes (`cd <dir> &&`, `env -C/--chdir <dir>`, `--cwd` / JSON `"cwd"`)
+/// and `env` wrapper `HOME` / `USERPROFILE` overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuaranteedCliInvocation {
+    pub(crate) tool: &'static str,
+    pub(crate) cd_dir: Option<HookDirOperand>,
+    pub(crate) env_chdirs: Vec<HookDirOperand>,
+    pub(crate) env_home: EnvHomeOverride,
+    pub(crate) cwd_source: HookCliCwdSource,
 }
 
 fn split_unquoted_shell_segments(cmd: &str) -> Vec<String> {
@@ -175,6 +269,7 @@ fn tokenize_cli_segment(seg: &str) -> Vec<CliSegmentToken> {
                 value,
                 starts_quoted,
                 has_unquoted_glob: false,
+                has_unquoted_backslash: false,
                 has_outside_dquote_comma: false,
                 outside_dquote_eq_count: 0,
                 split_piece_starts_with_dash: false,
@@ -218,17 +313,21 @@ fn parse_agy_fast_cli_tokens(
     }
     let mut idx = 0usize;
     let mut saw_env_wrapper = false;
+    let mut env_chdirs = Vec::new();
+    let mut env_home = EnvHomeOverride::default();
     while let Some(t) = tokens.get(idx) {
         if !t.starts_quoted
             && (source == CliSource::Transcript || saw_env_wrapper)
             && re_is_match(&ENV_ASSIGN_TOKEN_RE, &t.value)
         {
-            if source == CliSource::Hook
-                && (t.has_outside_dquote_comma
+            if source == CliSource::Hook {
+                if t.has_outside_dquote_comma
                     || t.outside_dquote_eq_count != 1
-                    || t.split_piece_starts_with_dash)
-            {
-                return None;
+                    || t.split_piece_starts_with_dash
+                {
+                    return None;
+                }
+                env_home.assign_token(&t.value, !cfg!(windows) && t.has_unquoted_backslash);
             }
             idx += 1;
             continue;
@@ -236,6 +335,7 @@ fn parse_agy_fast_cli_tokens(
         if !t.starts_quoted && t.value == "env" {
             saw_env_wrapper = true;
             idx += 1;
+            let mut wrapper_chdir: Option<HookDirOperand> = None;
             while let Some(f) = tokens.get(idx)
                 && !f.starts_quoted
                 && f.value.starts_with('-')
@@ -255,6 +355,18 @@ fn parse_agy_fast_cli_tokens(
                     {
                         return None;
                     }
+                    if let Some(arg_tok) = tokens.get(idx + 1) {
+                        if matches!(f.value.as_str(), "-C" | "--chdir") {
+                            // One `env` wrapper applies only its last `-C`/`--chdir` flag; nested
+                            // `env` wrappers compose their directory changes in order.
+                            wrapper_chdir = Some(hook_dir_operand(arg_tok));
+                        } else if source == CliSource::Hook {
+                            env_home.unset_key(
+                                &arg_tok.value,
+                                !cfg!(windows) && arg_tok.has_unquoted_backslash,
+                            );
+                        }
+                    }
                     idx += 2;
                 } else if wrapper_exits(&f.value)
                     || (source == CliSource::Hook
@@ -263,8 +375,16 @@ fn parse_agy_fast_cli_tokens(
                     // A wrapper may exit successfully without running its operand (e.g. --help).
                     return None;
                 } else {
+                    if source == CliSource::Hook
+                        && matches!(f.value.as_str(), "-" | "-i" | "--ignore-environment")
+                    {
+                        env_home.clear_all();
+                    }
                     idx += 1;
                 }
+            }
+            if let Some(dir) = wrapper_chdir {
+                env_chdirs.push(dir);
             }
             continue;
         }
@@ -353,6 +473,7 @@ fn parse_agy_fast_cli_tokens(
     let invoked_as_pack = crate::runtime::cli_runner::is_pack_alias(subcmd);
     let arg_tokens = tokens.get(cli_flag_idx + 2..)?;
     let args: Vec<_> = arg_tokens.iter().map(|tok| tok.value.clone()).collect();
+    let mut cwd_source = HookCliCwdSource::LaunchDir;
     if source == CliSource::Hook {
         if tokens.get(..=cli_flag_idx + 1).is_none_or(|prefix| {
             prefix.iter().enumerate().any(|(pos, tok)| {
@@ -370,20 +491,27 @@ fn parse_agy_fast_cli_tokens(
                 value: tok.value.as_str(),
                 starts_quoted: tok.starts_quoted,
                 has_unquoted_glob: tok.has_unquoted_glob,
+                has_unquoted_backslash: tok.has_unquoted_backslash,
                 has_outside_dquote_comma: tok.has_outside_dquote_comma,
                 outside_dquote_eq_count: tok.outside_dquote_eq_count,
                 split_piece_starts_with_dash: tok.split_piece_starts_with_dash,
             })
             .collect();
-        if hook_args_could_skip_execution(tool, &arg_meta)
-            || crate::runtime::cli_runner::cli_args_abort_before_tool_exec(
-                tool,
-                invoked_as_pack,
-                &args,
-            )
-        {
+        if hook_args_could_skip_execution(tool, &arg_meta) {
             return None;
         }
+        let crate::runtime::cli_runner::HookCliExecCheck::Runs {
+            cwd_source: resolved_source,
+        } = crate::runtime::cli_runner::check_guaranteed_cli_exec(
+            tool,
+            invoked_as_pack,
+            &args,
+            &arg_meta,
+        )
+        else {
+            return None;
+        };
+        cwd_source = resolved_source;
     } else if crate::runtime::cli_runner::requests_tool_help(tool, &args) {
         return None;
     }
@@ -391,6 +519,9 @@ fn parse_agy_fast_cli_tokens(
         tool: tool.as_str(),
         args,
         invoked_as_pack,
+        env_chdirs,
+        env_home,
+        cwd_source,
     })
 }
 
@@ -409,20 +540,32 @@ pub(super) fn extract_agy_fast_cli_invocation(cmd: &str) -> Option<AgyFastCliInv
     None
 }
 
-/// Extract an `agy-fast --cli` tool name ONLY when the command is a printable-ASCII direct
-/// literal invocation — optionally preceded by a single literal `cd <dir> &&` — with no shell
-/// expansions, redirections, control characters, Unicode quote/separator ambiguity, arbitrary
-/// chained commands, or help/skip flags, guaranteeing that exit code 0 proves the CLI executed
-/// across POSIX `sh`, `bash`, `zsh`, PowerShell, and Windows `cmd.exe`.
+/// Extract an `agy-fast --cli` tool invocation (and any `cd` / `env -C` / `--cwd` overrides)
+/// ONLY when the command is a printable-ASCII direct literal invocation — optionally preceded by
+/// a single literal `cd <dir> &&` — with no shell expansions, redirections, control characters,
+/// Unicode quote/separator ambiguity, arbitrary chained commands, or help/skip flags, guaranteeing
+/// that exit code 0 proves the CLI executed across POSIX `sh`, `bash`, `zsh`, PowerShell, and
+/// Windows `cmd.exe`.
 #[must_use]
-pub(crate) fn extract_guaranteed_agy_fast_cli_tool(cmd: &str) -> Option<&'static str> {
+pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
+    cmd: &str,
+) -> Option<GuaranteedCliInvocation> {
     let segments = tokenize_guaranteed_hook_segments(cmd)?;
-    let cli_segment = match segments.as_slice() {
-        [only] => only,
-        [first, second] if is_safe_hook_cd_segment(first) => second,
+    let (cd_dir, cli_segment) = match segments.as_slice() {
+        [only] => (None, only),
+        [first, second] if is_safe_hook_cd_segment(first) => {
+            (first.get(1).map(hook_dir_operand), second)
+        }
         _ => return None,
     };
-    parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook).map(|inv| inv.tool)
+    let inv = parse_agy_fast_cli_tokens(cli_segment, CliSource::Hook)?;
+    Some(GuaranteedCliInvocation {
+        tool: inv.tool,
+        cd_dir,
+        env_chdirs: inv.env_chdirs,
+        env_home: inv.env_home,
+        cwd_source: inv.cwd_source,
+    })
 }
 
 fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {

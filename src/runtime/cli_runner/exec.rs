@@ -12,8 +12,9 @@ use super::flags::ParsedCliOptions;
 use super::parse::parse_tool_flags;
 use super::payload::{build_tool_payload, validate_inline_json_input, validate_json_cwd};
 use super::{
-    CliCanonicalTool, MAX_CLI_STDIN_BYTES, format_cli_usage, parse_json_payload, read_stdin_text,
-    resolve_cli_tool_alias, should_cli_exit_non_zero, unknown_command_hint,
+    CliCanonicalTool, MAX_CLI_STDIN_BYTES, extract_json_cwd, format_cli_usage, parse_json_payload,
+    read_stdin_text, resolve_cli_tool_alias, should_cli_exit_non_zero, trimmed_non_empty,
+    unknown_command_hint,
 };
 
 async fn read_input_file_payload(
@@ -380,12 +381,8 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
         ));
     }
     let default_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cli_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let cli_cwd =
+        trimmed_non_empty(opts.cwd.as_deref()).map(|c| resolve_path(c, Some(&default_cwd)));
     if !matches!(
         tool,
         CliCanonicalTool::QuickOutline | CliCanonicalTool::ReadSlices
@@ -404,10 +401,7 @@ pub(crate) fn try_run_sync_cli_with_meta(args: &[String]) -> Option<CliRunOutcom
     };
     let json_cwd = json_input
         .as_ref()
-        .and_then(|m| m.get("cwd"))
-        .and_then(Value::as_str)
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
+        .and_then(extract_json_cwd)
         .map(|c| resolve_path(c, Some(&default_cwd)));
     let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     match run_sync_outline_or_slice(tool, invoked_as_pack, opts, json_input, &effective_cwd) {
@@ -464,12 +458,8 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
     {
         return fail_with_stderr("Error: '--cwd' must be a non-empty directory path.", None);
     }
-    let cli_cwd = opts
-        .cwd
-        .as_deref()
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-        .map(|c| resolve_path(c, Some(&default_cwd)));
+    let cli_cwd =
+        trimmed_non_empty(opts.cwd.as_deref()).map(|c| resolve_path(c, Some(&default_cwd)));
 
     let json_input_res: Result<Option<Map<String, Value>>, String> = async {
         if let Some(map) = validate_inline_json_input(tool, &opts)? {
@@ -505,10 +495,7 @@ pub(crate) async fn run_agy_fast_cli_with_meta(args: &[String]) -> CliRunOutcome
 
     let json_cwd = json_input
         .as_ref()
-        .and_then(|m| m.get("cwd"))
-        .and_then(Value::as_str)
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
+        .and_then(extract_json_cwd)
         .map(|c| resolve_path(c, Some(&default_cwd)));
     let effective_cwd = cli_cwd.or(json_cwd).unwrap_or(default_cwd);
     let effective_cwd_str = effective_cwd.to_string_lossy().into_owned();

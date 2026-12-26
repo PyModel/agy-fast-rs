@@ -24,6 +24,7 @@ const MAX_GLOB_FILES: usize = 2_000;
 const DEFAULT_REQUESTED_FILES: usize = 80;
 const OUT_OF_BUDGET: &str =
     "(no files matched before scan budget reached — narrow 'path' or 'glob')";
+const REGEX_GLOB_HINT: &str = "(no files matched; hint: glob uses *, **, {a,b}, and ./pattern for top-level only — not regex syntax)";
 
 type GlobMatcher = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -43,70 +44,160 @@ fn is_bare_keyword(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
-    if !pattern.contains('{') && pattern.contains('|') {
-        let count = pattern
-            .split('|')
-            .filter(|p| !js_trim(p).is_empty())
-            .count();
-        if count >= 2 {
-            return true;
+fn has_regex_shorthand_escape(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            continue;
+        }
+        if matches!(chars.peek(), Some('d' | 'w' | 's' | 'b')) {
+            let _ = chars.next();
+            // Treat `\d`/`\w`/`\s`/`\b` as regex only when followed by unambiguous regex syntax:
+            // `+`, `)`, `]`, `$`, or a numeric `{n}`/`{n,m}` quantifier — never valid Windows path
+            // segments or globs such as `.\src\*.ts`, `.\s*.ts`, `src\d?.rs`, or `src\s{a,b}.ts`.
+            match chars.peek().copied() {
+                Some('+' | ')' | ']' | '$') => return true,
+                Some('{') => {
+                    let _ = chars.next();
+                    if chars.peek().is_some_and(char::is_ascii_digit) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    is_bare_keyword(pattern)
+    false
+}
+
+/// True when `|` appears inside balanced parentheses (e.g. `*.(ts|tsx)` or `^[^/]+\.(ts|tsx)$`),
+/// while allowing literal parenthesized path segments separated by top-level `|` (e.g. Next.js
+/// route groups `app/(auth)/*.tsx|app/(public)/*.tsx`).
+fn has_parenthesized_alternation(pattern: &str) -> bool {
+    let mut depth = 0usize;
+    let mut saw_pipe_at_depth: Vec<bool> = Vec::new();
+    for ch in pattern.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                saw_pipe_at_depth.push(false);
+            }
+            '|' if depth > 0 => {
+                if let Some(last) = saw_pipe_at_depth.last_mut() {
+                    *last = true;
+                }
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if saw_pipe_at_depth.pop().unwrap_or(false) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn looks_like_regex_glob_pattern(pattern: &str) -> bool {
+    if pattern.starts_with('^') || pattern.ends_with('$') {
+        return true;
+    }
+    // Exclude `\?`, `\+`, and `\(` because on Windows `\` is a path separator before valid
+    // glob/framework segments such as `src\?.rs`, `src\routes\+page.svelte`, and `app\(auth)`.
+    if [".+", ".*\\.", "]+", ")+", "\\)"]
+        .iter()
+        .any(|tok| pattern.contains(tok))
+    {
+        return true;
+    }
+    has_regex_shorthand_escape(pattern) || has_parenthesized_alternation(pattern)
+}
+
+fn empty_glob_message(pattern: &str, is_negated: bool) -> &'static str {
+    if !is_negated && looks_like_regex_glob_pattern(pattern) {
+        REGEX_GLOB_HINT
+    } else {
+        "(no files matched)"
+    }
+}
+
+fn glob_walk_max_depth(effective_pattern: &str, is_negated: bool, match_basename: bool) -> usize {
+    let default_depth = WalkOptions::default().max_depth;
+    if is_negated || match_basename {
+        return default_depth;
+    }
+    let trimmed = effective_pattern.trim().replace('\\', "/");
+    let normalized = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    // Any `**` or character class (e.g. `[.-0]` or `[/]`) can match across directory separators.
+    if normalized.contains("**") || normalized.contains('[') {
+        return default_depth;
+    }
+    normalized.matches('/').count().min(default_depth)
+}
+
+fn pipe_alternation_terms(pattern: &str) -> Option<Vec<&str>> {
+    if pattern.contains('{') || !pattern.contains('|') || looks_like_regex_glob_pattern(pattern) {
+        return None;
+    }
+    let terms: Vec<&str> = pattern
+        .split('|')
+        .map(js_trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    (terms.len() >= 2).then_some(terms)
+}
+
+pub(crate) fn has_glob_fallback_candidate(pattern: &str) -> bool {
+    pipe_alternation_terms(pattern).is_some() || is_bare_keyword(pattern)
 }
 
 fn build_glob_fallback_plan(pattern: &str) -> Option<GlobFallbackPlan> {
-    // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
-    if !pattern.contains('{') && pattern.contains('|') {
-        let terms: Vec<String> = pattern
-            .split('|')
-            .map(js_trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect();
-        if terms.len() >= 2 {
-            let mut matchers: Vec<GlobMatcher> = Vec::new();
-            for term in &terms {
-                if has_glob_meta(term)
-                    && let Ok(re) = glob_to_regex(term)
-                {
-                    let match_base = !term.contains('/');
-                    matchers.push(Arc::new(move |rel_posix: &str, base: &str| {
-                        re.is_match(rel_posix) || (match_base && re.is_match(base))
-                    }));
-                    continue;
-                }
-                let needle = term.to_lowercase();
-                matchers.push(Arc::new(move |rel_posix: &str, _base: &str| {
-                    rel_posix.to_lowercase().contains(&needle)
+    // Case 1: Simple alternation (`a|b|c`) accidentally passed to a glob query (skip full regex
+    // patterns such as `^[^/]+\.(ts|tsx)$` so they get the direct glob-syntax hint instead).
+    if let Some(terms) = pipe_alternation_terms(pattern) {
+        let mut matchers: Vec<GlobMatcher> = Vec::new();
+        for &term in &terms {
+            if (has_glob_meta(term) || term.contains(['/', '\\']))
+                && let Ok(re) = glob_to_regex(term)
+            {
+                let match_base = !term.contains(['/', '\\']);
+                matchers.push(Arc::new(move |full_rel: &str, rel_posix: &str| {
+                    glob_matches_candidate(&re, match_base, full_rel, rel_posix)
                 }));
+                continue;
             }
-            let all_bare = terms.iter().all(|t| !has_glob_meta(t) && !t.contains('/'));
-            let joined = terms.join(",");
-            let label = if all_bare {
-                format!("**/*{{{joined}}}*")
-            } else {
-                format!("{{{joined}}}")
-            };
-            return Some(GlobFallbackPlan {
-                match_fn: Arc::new(move |rel_posix: &str, base: &str| {
-                    matchers.iter().any(|fn_ref| fn_ref(rel_posix, base))
-                }),
-                matched_note: format!(
-                    "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
-                ),
-                empty_message: "(no files matched; hint: glob uses * and {a,b}, not regex |)"
-                    .to_string(),
-            });
+            let needle = term.to_lowercase();
+            matchers.push(Arc::new(move |_full_rel: &str, rel_posix: &str| {
+                rel_posix.to_lowercase().contains(&needle)
+            }));
         }
+        let all_bare = terms
+            .iter()
+            .all(|t| !has_glob_meta(t) && !t.contains(['/', '\\']));
+        let joined = terms.join(",");
+        let label = if all_bare {
+            format!("**/*{{{joined}}}*")
+        } else {
+            format!("{{{joined}}}")
+        };
+        return Some(GlobFallbackPlan {
+            match_fn: Arc::new(move |full_rel: &str, rel_posix: &str| {
+                matchers.iter().any(|fn_ref| fn_ref(full_rel, rel_posix))
+            }),
+            matched_note: format!(
+                "[note: exact glob matched 0 files; auto-expanded regex '|' to \"{label}\" (glob uses * and {{a,b}}, not |)]"
+            ),
+            empty_message: "(no files matched; hint: glob uses * and {a,b}, not regex |)"
+                .to_string(),
+        });
     }
 
     // Case 2: Bare keyword without glob wildcards, slashes, or extension dot (e.g. "proxy")
     if is_bare_keyword(pattern) {
         let needle = pattern.to_lowercase();
         return Some(GlobFallbackPlan {
-            match_fn: Arc::new(move |rel_posix: &str, _base: &str| {
+            match_fn: Arc::new(move |_full_rel: &str, rel_posix: &str| {
                 rel_posix.to_lowercase().contains(&needle)
             }),
             matched_note: format!(
@@ -275,7 +366,8 @@ pub(super) async fn run_glob_query(
     let matcher = glob_to_regex(effective_pattern)?;
     let type_globs = resolve_file_type_globs(query.file_type.as_deref())?;
     let matches_type = FileTypeMatcher::new(type_globs.as_deref())?;
-    let match_basename = !effective_pattern.contains('/');
+    let match_basename = !effective_pattern.contains(['/', '\\']);
+    let max_depth = glob_walk_max_depth(effective_pattern, is_negated, match_basename);
     let include_hidden = should_include_hidden(search_root, base_cwd, &[Some(pattern)]);
 
     if is_file_target {
@@ -283,22 +375,21 @@ pub(super) async fn run_glob_query(
             return Ok(PathListing::empty(header, "(no files matched)"));
         }
         let rel = relative_file(base_cwd, search_root);
-        let base = search_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&rel);
         let hit = glob_matches_candidate(&matcher, match_basename, &rel, &rel);
         if if is_negated { !hit } else { hit } {
             return Ok(PathListing::single(header, rel));
         }
         if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
-            return Ok(if (fallback.match_fn)(&rel, base) {
+            return Ok(if (fallback.match_fn)(&rel, &rel) {
                 PathListing::single(format!("{header}\n{}", fallback.matched_note), rel)
             } else {
                 PathListing::empty(header, &fallback.empty_message)
             });
         }
-        return Ok(PathListing::empty(header, "(no files matched)"));
+        return Ok(PathListing::empty(
+            header,
+            empty_glob_message(effective_pattern, is_negated),
+        ));
     }
 
     let walk_remaining_ms = budget.effective_walk_timeout_ms();
@@ -323,16 +414,17 @@ pub(super) async fn run_glob_query(
     } else {
         rel_prefix
     };
+    let rel_prefix_primary = rel_prefix.clone();
 
     let walked = tokio::task::spawn_blocking(move || {
         let filter = move |rel_posix: &str| -> bool {
             if !mt_clone.matches_rel(rel_posix) {
                 return false;
             }
-            let full_rel = if rel_prefix.is_empty() {
+            let full_rel = if rel_prefix_primary.is_empty() {
                 rel_posix.to_string()
             } else {
-                format!("{rel_prefix}/{rel_posix}")
+                format!("{rel_prefix_primary}/{rel_posix}")
             };
             let hit = glob_matches_candidate(&matcher, match_basename, &full_rel, rel_posix);
             if is_negated { !hit } else { hit }
@@ -344,6 +436,7 @@ pub(super) async fn run_glob_query(
             &root_owned,
             &WalkOptions {
                 max_files: MAX_GLOB_FILES,
+                max_depth,
                 include_hidden,
                 timeout_ms: Some(walk_remaining_ms),
                 max_dirs: Some(max_dirs),
@@ -396,8 +489,12 @@ pub(super) async fn run_glob_query(
                 if !mt_clone.matches_rel(rel_posix) {
                     return false;
                 }
-                let base = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
-                fb_match(rel_posix, base)
+                let full_rel = if rel_prefix.is_empty() {
+                    rel_posix.to_string()
+                } else {
+                    format!("{rel_prefix}/{rel_posix}")
+                };
+                fb_match(&full_rel, rel_posix)
             };
             let unignore = move |dir_name: &str, _rel: &str| -> bool {
                 glob_targets_dir(&pat_for_unignore, dir_name)
@@ -442,7 +539,10 @@ pub(super) async fn run_glob_query(
         return Ok(PathListing::empty(header, &fallback.empty_message));
     }
 
-    Ok(PathListing::empty(header, "(no files matched)"))
+    Ok(PathListing::empty(
+        header,
+        empty_glob_message(effective_pattern, is_negated),
+    ))
 }
 
 pub(crate) async fn run_fuzzy_query(
@@ -467,7 +567,7 @@ pub(crate) async fn run_fuzzy_query(
         Some(g) => Some(glob_to_regex(g)?),
         None => None,
     };
-    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains('/'));
+    let raw_glob_has_slash = raw_glob.is_some_and(|g| g.contains(['/', '\\']));
     let raw_glob_owned = raw_glob.map(str::to_string);
     let matches_candidate = Arc::new(move |rel_posix: &str| -> bool {
         if !matches_type.matches_rel(rel_posix) {

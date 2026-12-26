@@ -11,7 +11,7 @@ use super::types::{
 const STARTUP_SNAPSHOT_MARKER: &str = "[agy-fast startup snapshot]";
 
 /// Accumulates the facts that identify a session, one step at a time.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct IdentityScan {
     has_user_request: bool,
     has_swarm_worker_tool: bool,
@@ -81,6 +81,10 @@ impl IdentityScan {
             }
             _ => {}
         }
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.startup_model.as_ref().map_or(0, String::len)
     }
 
     pub(super) fn finish(&self) -> SessionIdentity {
