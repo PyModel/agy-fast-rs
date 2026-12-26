@@ -17,7 +17,7 @@ use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile};
 use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
 use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 const FILES_PER_BATCH: usize = 64;
 
@@ -169,20 +169,27 @@ struct Scan {
     reused: AtomicUsize,
     indexed: AtomicUsize,
     large_bytes_left: AtomicU64,
+    /// Lets the workers of this scan take their large files one after the other. Without it, they
+    /// would use up the time to wait for other searches on each other.
+    large_file_lane: Mutex<()>,
 }
 
 /// The matches of each query, or the files it could not search.
 type BatchHits = Vec<(usize, Result<ScannedFile, SkippedFile>)>;
 
 /// Held while a large file is in memory. One at a time bounds the memory of all searches together.
-struct LargeFileTurn;
+///
+/// The fields drop after the turn is released.
+struct LargeFileTurn<'a> {
+    _lane: MutexGuard<'a, ()>,
+}
 
 static LARGE_FILE_IN_MEMORY: Mutex<bool> = Mutex::new(false);
 static LARGE_FILE_DONE: Condvar = Condvar::new();
 
-impl LargeFileTurn {
+impl<'a> LargeFileTurn<'a> {
     /// `None` means that other searches kept the turn until `end`.
-    fn wait(end: Instant) -> Option<Self> {
+    fn wait(lane: MutexGuard<'a, ()>, end: Instant) -> Option<Self> {
         let in_memory = LARGE_FILE_IN_MEMORY
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -194,11 +201,11 @@ impl LargeFileTurn {
             return None;
         }
         *in_memory = true;
-        Some(Self)
+        Some(Self { _lane: lane })
     }
 }
 
-impl Drop for LargeFileTurn {
+impl Drop for LargeFileTurn<'_> {
     fn drop(&mut self) {
         *LARGE_FILE_IN_MEMORY
             .lock()
@@ -234,7 +241,7 @@ impl Scan {
         &self,
         path: &Path,
         known: Option<FileStamp>,
-    ) -> Result<(ReadFile, Option<LargeFileTurn>), SkipReason> {
+    ) -> Result<(ReadFile, Option<LargeFileTurn<'_>>), SkipReason> {
         let use_index = !self.conditions.is_empty();
         match read_scannable_file(path, known, use_index, MAX_ORDINARY_FILE_BYTES) {
             Err(SkipReason::TooLarge) => {}
@@ -248,16 +255,19 @@ impl Scan {
         if bytes > MAX_CONTENT_FILE_BYTES {
             return Err(SkipReason::TooLarge);
         }
-        if self.large_bytes_left.load(Ordering::Relaxed) < bytes {
+        let lane = self
+            .large_file_lane
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let left = self.large_bytes_left.load(Ordering::Relaxed);
+        let left = left.checked_sub(bytes).ok_or(SkipReason::LargeFileLimit)?;
+        if self.is_over() {
             return Err(SkipReason::LargeFileLimit);
         }
-        let Some(turn) = LargeFileTurn::wait(self.large_file_end()) else {
+        let Some(turn) = LargeFileTurn::wait(lane, self.large_file_end()) else {
             self.large_bytes_left.store(0, Ordering::Relaxed);
             return Err(SkipReason::LargeFileLimit);
         };
-        // Other workers of this scan may have used the budget during the wait.
-        let left = self.large_bytes_left.load(Ordering::Relaxed);
-        let left = left.checked_sub(bytes).ok_or(SkipReason::LargeFileLimit)?;
         self.large_bytes_left.store(left, Ordering::Relaxed);
         let read = read_scannable_file(path, None, false, MAX_CONTENT_FILE_BYTES)?;
         Ok((read, Some(turn)))
@@ -291,7 +301,7 @@ impl Scan {
                 break;
             }
             let known = known.get(n).and_then(Option::as_ref);
-            let mut wanted: Vec<usize> = self
+            let wanted: Vec<usize> = self
                 .specs
                 .iter()
                 .enumerate()
@@ -367,16 +377,7 @@ impl Scan {
             let Some(buf) = text else {
                 continue;
             };
-            let file_end = if large_file_turn.is_some() {
-                // The queries share the time for this file, so the ones that are always fast go first.
-                wanted.sort_by_key(|&query| {
-                    self.specs.get(query).is_none_or(|spec| !spec.plan.is_text)
-                });
-                self.large_file_end()
-            } else {
-                self.deadline
-            };
-            let is_over = || self.is_over() || Instant::now() >= file_end;
+            let is_large = large_file_turn.is_some();
             let mut decoded = LazyDecodedBuffer::Unloaded;
             for query in wanted {
                 let Some(spec) = self.specs.get(query) else {
@@ -385,14 +386,17 @@ impl Scan {
                 if (unchanged && !admitted(&query)) || spec.stop.load(Ordering::Relaxed) {
                     continue;
                 }
-                // A query that other queries left no time for is not slow itself.
-                let has_no_time =
-                    spec.is_slow.load(Ordering::Relaxed) || Instant::now() >= file_end;
-                if large_file_turn.is_some() && !self.is_over() && has_no_time {
+                if is_large && spec.is_slow.load(Ordering::Relaxed) {
                     out.hits
                         .extend(skip(vec![query], SkipReason::LargeFileLimit));
                     continue;
                 }
+                let end = if is_large {
+                    self.large_file_end()
+                } else {
+                    self.deadline
+                };
+                let is_over = || self.is_over() || Instant::now() >= end;
                 let display = self.files.display(idx);
                 match scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over) {
                     Ok(Some(hit)) => out.hits.push((query, Ok(hit))),
@@ -552,6 +556,7 @@ pub(super) async fn scan_files(
         reused: AtomicUsize::new(0),
         indexed: AtomicUsize::new(0),
         large_bytes_left: AtomicU64::new(MAX_LARGE_FILE_BYTES_PER_SCAN),
+        large_file_lane: Mutex::new(()),
     });
     if use_index {
         content_index::load_saved(&scan.files.root);

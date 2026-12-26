@@ -29,7 +29,8 @@ const MAX_ORDINARY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// How much one scan reads from files above the ordinary size, so that a folder of large data
 /// files cannot use up the time for the source files next to it.
 const MAX_LARGE_FILE_BYTES_PER_SCAN: u64 = 128 * 1024 * 1024;
-/// How long a scan waits for or works on one large file that the query does not name.
+/// How long a query works on one large file that it does not name, and how long a scan waits for
+/// the large files of other searches.
 const MAX_LARGE_FILE_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 /// The most files that one search lists.
 const MAX_WALK_FILES: usize = 8000;

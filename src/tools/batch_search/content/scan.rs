@@ -264,8 +264,6 @@ pub(super) struct ScanPlan {
     whole_file_regex: Option<Regex>,
     regex_has_dollar: bool,
     context_lines: usize,
-    /// The pattern is plain text, which every file can be searched for quickly.
-    pub(super) is_text: bool,
     literal_finder: Option<memmem::Finder<'static>>,
     can_raw_fmatch_fast_path: bool,
     pattern_is_ascii: bool,
@@ -337,7 +335,6 @@ pub(super) fn build_scan_plan(
         whole_file_regex,
         regex_has_dollar,
         context_lines,
-        is_text: query.query_type == SearchQueryType::Text,
         literal_finder,
         can_raw_fmatch_fast_path,
         pattern_is_ascii,

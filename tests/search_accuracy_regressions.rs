@@ -172,7 +172,7 @@ async fn a_slow_large_file_does_not_hold_back_the_rest() -> TestResult {
     Ok(())
 }
 
-/// The queries of one call share the time for a large file, in any order.
+/// Each query of a call has its own time for a large file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -200,7 +200,7 @@ async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
     Ok(())
 }
 
-/// A query that got no time for one file still searches the next one.
+/// A slow query before it does not make a quick one skip files.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_that_had_to_wait_is_not_slow() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -217,6 +217,33 @@ async fn a_query_that_had_to_wait_is_not_slow() -> TestResult {
     let text = run_batch_search(&args, tmp.path()).await.text;
     let quick = text.split("## Query 2").nth(1).ok_or("no second answer")?;
     assert!(quick.contains(": needle"), "{text}");
+    Ok(())
+}
+
+/// Several workers of one scan can each have a large file, and none may give up its file for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_files_far_apart_do_not_compete() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    for n in 0..6 {
+        write_sql(&tmp.path().join(format!("{n}.sql")), 5 * MIB, "needle\n")?;
+        for small in 0..70 {
+            fs::write(tmp.path().join(format!("{n}_{small}.txt")), "x\n")?;
+        }
+    }
+    let mut args = Map::new();
+    args.insert(
+        "queries".to_owned(),
+        json!([
+            {"type": "regex", "pattern": r"(\w|\s){20,200}ZZZ\d"},
+            {"type": "text", "pattern": "needle", "outputMode": "count"},
+        ]),
+    );
+    let text = run_batch_search(&args, tmp.path()).await.text;
+    let quick = text.split("## Query 2").nth(1).ok_or("no second answer")?;
+    for n in 0..6 {
+        assert!(quick.contains(&format!("{n}.sql")), "{text}");
+    }
+    assert!(!quick.contains("warning"), "{text}");
     Ok(())
 }
 
