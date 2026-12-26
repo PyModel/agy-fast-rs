@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::phase2::benchmark::{
     MAX_DAYS_VALUE, ParseTimeFilterOptions, discover_local_brain_dirs, parse_positive_int,
@@ -16,10 +16,10 @@ use crate::utils::telemetry::is_telemetry_enabled;
 use super::export::write_offline_export_file;
 use super::ledger::{
     DashboardSnapshot, StageTimings, TranscriptCorpusCache, TranscriptStatus,
-    build_dashboard_snapshot, serialize_snapshot_compact,
+    build_dashboard_snapshot_shared, serialize_snapshot_compact,
 };
 use super::server::{DashboardServer, DashboardServerConfig};
-use super::{DashboardDataSources, DashboardQueryFilter, DashboardTimeWindow};
+use super::{DashboardDataSources, DashboardQueryFilter, DashboardTimeWindow, now_epoch_ms_i64};
 
 fn print_dashboard_help() {
     println!(
@@ -71,14 +71,6 @@ fn take_arg<'a>(
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("missing value after {flag}"))
-}
-
-fn now_epoch_ms_i64() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
@@ -159,29 +151,32 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
 }
 
 fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, String> {
-    let now_ms = now_epoch_ms_i64();
-    let (days, since_ms) = if parsed.has_days {
+    let window = if parsed.has_days {
         let d = parsed.days.unwrap_or(7);
-        let delta = i64::try_from(d)
+        i64::try_from(d)
             .ok()
             .and_then(|v| v.checked_mul(86_400_000))
             .ok_or_else(|| "window overflow".to_owned())?;
-        (Some(d), Some(now_ms.saturating_sub(delta)))
+        DashboardTimeWindow::rolling_days_now(d, parsed.until_ms)
     } else if parsed.has_since {
-        (None, parsed.since_ms)
+        DashboardTimeWindow {
+            since_ms: parsed.since_ms,
+            until_ms: parsed.until_ms,
+            days: None,
+        }
     } else {
-        (None, None)
+        DashboardTimeWindow {
+            since_ms: None,
+            until_ms: parsed.until_ms,
+            days: None,
+        }
     };
-    if let (Some(s), Some(u)) = (since_ms, parsed.until_ms)
+    if let (Some(s), Some(u)) = (window.since_ms, window.until_ms)
         && s > u
     {
         return Err("--since must be earlier than or equal to --until".to_owned());
     }
-    Ok(DashboardTimeWindow {
-        since_ms,
-        until_ms: parsed.until_ms,
-        days,
-    })
+    Ok(window)
 }
 
 fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
@@ -202,7 +197,7 @@ fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
         ..DashboardQueryFilter::default()
     };
 
-    build_dashboard_snapshot(
+    build_dashboard_snapshot_shared(
         &stores,
         enabled,
         &telemetry_dir_display,
@@ -311,12 +306,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
 
     let server_window =
         if window.days.is_none() && window.since_ms.is_none() && window.until_ms.is_none() {
-            let now_ms = now_epoch_ms_i64();
-            DashboardTimeWindow {
-                since_ms: Some(now_ms.saturating_sub(7 * 86_400_000)),
-                until_ms: None,
-                days: Some(7),
-            }
+            DashboardTimeWindow::rolling_days_now(7, None)
         } else {
             window
         };

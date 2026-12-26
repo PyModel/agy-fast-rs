@@ -188,6 +188,22 @@ pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64>
         return now_ms.checked_sub(delta);
     }
 
+    parse_iso_timestamp_ms(trimmed, end_of_day)
+}
+
+/// Parse an absolute ISO-8601 date (`YYYY-MM-DD`) or date-time string into Unix epoch
+/// milliseconds without accepting relative clock-dependent expressions (`"now"`, `"today"`,
+/// `"yesterday"`, `"<N>[mhdw]"`).
+#[must_use]
+pub(crate) fn parse_iso_timestamp_ms(raw: &str, end_of_day_if_date_only: bool) -> Option<i64> {
+    if has_unsafe_control_chars(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TIME_FILTER_LENGTH {
+        return None;
+    }
+
     let iso_caps = ISO_DATE_PREFIX_RE.as_ref()?.captures(trimmed)?;
     let year = iso_caps.get(1)?.as_str().parse::<i32>().ok()?;
     let month = iso_caps.get(2)?.as_str().parse::<u32>().ok()?;
@@ -203,7 +219,7 @@ pub fn parse_time_filter(raw: &str, opts: ParseTimeFilterOptions) -> Option<i64>
     .ok()?;
 
     let Some(time_part) = iso_caps.get(4).map(|m| m.as_str()) else {
-        let dt = if end_of_day {
+        let dt = if end_of_day_if_date_only {
             date.at(23, 59, 59, 999_000_000)
         } else {
             date.at(0, 0, 0, 0)

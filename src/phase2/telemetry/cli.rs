@@ -96,6 +96,7 @@ pub fn format_summary_markdown(
     }
     if summary.calls == 0 {
         out.push_str("No matching telemetry events recorded yet.\n");
+        append_attribution_markdown(&mut out, &summary.attribution);
         return out;
     }
 
@@ -159,6 +160,8 @@ pub fn format_summary_markdown(
         );
     }
 
+    append_attribution_markdown(&mut out, &summary.attribution);
+
     if !summary.error_counts.is_empty() {
         out.push_str("\n## Error Breakdown\n");
         for (code, count) in &summary.error_counts {
@@ -171,6 +174,93 @@ pub fn format_summary_markdown(
         out.push_str(&format_recommendations_markdown(recs));
     }
     out
+}
+
+fn md_code_span(raw: &str) -> String {
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    if cleaned.is_empty() {
+        return "`(empty)`".to_owned();
+    }
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = cleaned.starts_with('`')
+        || cleaned.ends_with('`')
+        || (cleaned.starts_with(' ')
+            && cleaned.ends_with(' ')
+            && cleaned.bytes().any(|b| b != b' '));
+    if needs_pad {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
+fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttributionSummary) {
+    if attr.attributed_calls == 0 && attr.hook_attributed_calls == 0 {
+        return;
+    }
+    out.push_str("\n## Attribution\n");
+    if attr.attributed_calls > 0 || attr.unattributed_calls > 0 {
+        let _ = writeln!(
+            out,
+            "- **Direct:** {} attributed / {} unattributed ({} traced, {} session-correlated)",
+            attr.attributed_calls,
+            attr.unattributed_calls,
+            attr.traced_calls,
+            attr.session_correlated_calls,
+        );
+    }
+    if !attr.by_model.is_empty() {
+        let items: Vec<String> = attr
+            .by_model
+            .iter()
+            .take(8)
+            .map(|m| format!("{} ({})", md_code_span(&m.model), m.calls))
+            .collect();
+        let _ = writeln!(out, "- **By Model:** {}", items.join(", "));
+    }
+    if !attr.by_effort.is_empty() {
+        let items: Vec<String> = attr
+            .by_effort
+            .iter()
+            .map(|e| format!("{} ({})", md_code_span(&e.effort), e.calls))
+            .collect();
+        let _ = writeln!(out, "- **By Effort:** {}", items.join(", "));
+    }
+    if attr.hook_attributed_calls > 0 {
+        let items: Vec<String> = attr
+            .by_hook_tool
+            .iter()
+            .take(8)
+            .map(|h| {
+                format!(
+                    "{} / {} ({})",
+                    md_code_span(&h.tool),
+                    md_code_span(&h.model),
+                    h.calls
+                )
+            })
+            .collect();
+        let suffix = if items.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", items.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "- **Hook Tool Calls:** {}{suffix}",
+            attr.hook_attributed_calls
+        );
+    }
 }
 
 /// CLI entrypoint for `agy-fast telemetry`.

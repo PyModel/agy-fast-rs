@@ -16,6 +16,7 @@ mod ledger_types;
 pub mod server;
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::phase2::benchmark::SessionKind;
 use crate::phase2::telemetry::TelemetrySource;
@@ -38,12 +39,44 @@ pub(crate) const EMBED_INDEX_HTML: &str = include_str!("assets/index.html");
 pub(crate) const EMBED_STYLE_CSS: &str = include_str!("assets/style.css");
 pub(crate) const EMBED_APP_JS: &str = include_str!("assets/app.js");
 
+/// Current wall-clock time as whole milliseconds since Unix epoch (saturating to `0` if pre-epoch).
+#[must_use]
+pub(crate) fn now_epoch_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 /// Resolved time window shared by telemetry events and Antigravity transcript steps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DashboardTimeWindow {
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
     pub days: Option<u64>,
+}
+
+impl DashboardTimeWindow {
+    /// Resolve a rolling `--days N` / `?days=N` window quantized to whole minutes at `now_ms`.
+    #[must_use]
+    pub(crate) fn rolling_days_at(days: u64, now_ms: i64, until_ms: Option<i64>) -> Self {
+        let bucketed_now = now_ms - now_ms.rem_euclid(60_000);
+        let delta = i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400_000);
+        Self {
+            since_ms: Some(bucketed_now.saturating_sub(delta)),
+            until_ms,
+            days: Some(days),
+        }
+    }
+
+    /// Resolve a rolling `--days N` / `?days=N` window quantized to whole minutes at current time.
+    #[must_use]
+    pub(crate) fn rolling_days_now(days: u64, until_ms: Option<i64>) -> Self {
+        Self::rolling_days_at(days, now_epoch_ms_i64(), until_ms)
+    }
 }
 
 /// Interactive filter criteria applied across telemetry and transcript ledger views.

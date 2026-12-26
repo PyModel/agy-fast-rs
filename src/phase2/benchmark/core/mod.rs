@@ -28,7 +28,7 @@ pub use ledger::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, ModelTransitionRecord, SessionBenchAccum,
     SubagentSpawnRecord, TurnTokenRecord, build_usage_split_from_analyzed,
     build_usage_split_from_benches, build_usage_split_from_refs, classify_transcript_surface,
-    filter_session_bench_for_model, merge_session_bench, redact_session_id,
+    filter_session_bench_for_model, intern_model_str, merge_session_bench, redact_session_id,
 };
 pub use markdown::{format_compare_markdown, format_metrics_markdown, format_usage_split_markdown};
 pub use session_identity::{classify_session_kind, filter_steps_by_time, session_uses_agy_fast};
@@ -44,6 +44,7 @@ pub use transcript::{
     load_single_analyzed_file, load_transcript_jsonl, load_transcript_jsonl_file,
     parse_transcript_jsonl, parse_transcript_jsonl_file,
 };
+pub(crate) use transcript::{AnalyzedFileWithSpan, load_single_analyzed_file_with_span};
 pub use types::{
     AnalyzeOptions, BenchmarkDiagnostic, BenchmarkMetrics, CacheMissAttribution, CompareLabels,
     LoadedSession, SessionIdentity, SessionKind, SkippedTranscriptFile, TranscriptMedia,

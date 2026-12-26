@@ -1,3 +1,21 @@
+# Live v0.12.0 Dashboard Cache, Memory & Attribution Fixes
+
+Branch: `fix/dashboard-cache-memory-and-attribution` (base: `origin/main` `2a135c4`).
+
+## Acceptance Criteria
+
+- [x] `D1` Dashboard caches relative `?days=N` windows by typed `WindowCacheKey` (`RelativeDays { days, until_ms }` vs `FixedBounds { since_ms, until_ms }`), updates rolling `since_ms` in place without evicting slots or bumping `transcript_version` when nothing changed, includes `since_ms`/`until_ms` in `SnapshotCacheKey`, and reuses settled `TranscriptCorpusCache` entries monotonically when `since_ms` advances (`Empty` entries and `Session` entries whose minimum kept step timestamp is `>= new_since_ms`).
+- [x] `D2` `TranscriptCorpusCache`, `CorpusRefreshResult`, and `CachedWindowSnapshot` share `Arc<AnalyzedSession>` instead of deep-cloning every session on refresh; `build_dashboard_snapshot_shared` accepts `&[Arc<AnalyzedSession>]` while preserving `build_dashboard_snapshot`'s public signature; `TurnTokenRecord.model` uses bounded interned `Arc<str>` with wire-identical JSON serialization.
+- [x] `D3` `aggregate_events` sanitizes `hook_attributions` models with `sanitize_model_name`, canonicalizes `observed_tool` against canonical `agy-fast` tool aliases (`unknown` fallback), and keys `attr_by_model` and `hook_tool_map` by `canonical_model_label`.
+- [x] `D4` `format_summary_markdown` renders a concise `## Attribution` section when direct or hook attribution counts are non-zero while leaving zero-attribution output unchanged.
+- [x] `V4` Regression tests cover `D1`–`D4`, every maintained `.rs` file stays `<= 1,000` lines, `./scripts/check.sh` and release build pass, and live corpus benchmark verifies cache hit rate and memory reduction.
+- [x] `R-CR1` Address CodeRabbit PR #93 findings: notify SSE waiters on changed shared-slot refreshes (`server.rs`), exclude clock-dependent relative timestamps from monotonic reuse (`transcript.rs` / `corpus_cache.rs`), escape CommonMark code spans in attribution Markdown (`telemetry/cli.rs`), resolve CLI tool aliases in `TelemetryFilter::matches_tool` (`telemetry/mod.rs`), keep bare `/api/snapshot` aligned with rolling `?days=N` (`http.rs`), and join `scan_handle` before sampling `notify_seq` in tests (`server/tests.rs`).
+- [x] `U1` Replace per-window duplicated `TranscriptCorpusCache` instances (`corpus_caches: Mutex<Vec<...>>`) with one unified, file-level, span-aware `TranscriptCorpusCache` (`discovery.rs` submodule, `AnalyzedFileWithSpan`, whole-file `[min_ts, max_ts]` + bounded straddling slices + same-tick unsettled epoch sharing), encapsulate `WindowViewStore` + `SnapshotJsonCache` in `server/cache.rs`, unify rolling-day resolution via `DashboardTimeWindow::rolling_days_at`, simplify `watcher.rs` to one shared discovery/stat/parse batch, fix all 5 independent-review findings (`F1`–`F5`), and verify with `./scripts/check.sh`, live corpus benchmark, and CI on PR #93.
+- [x] `R-CR2` Restrict transcript step `parse_time_ms` to absolute ISO-8601 timestamps via `parse_iso_timestamp_ms` (keeping relative CLI/API expressions in `parse_time_filter`), harden `may_reach_window` for whitespace, JSON-escaped values, nested escaped keys, and pre-epoch mtimes (`PRRT_kwDOWYpxzM7I-Z30`), and preserve distinct pre-1970 mtimes in `TranscriptCorpusCache` (`Option<i128>`).
+- [x] `U2` Replace the hand-rolled byte JSON lexer in `may_reach_window` with RFC 8259 `serde_json::from_slice::<StepHeader>` tail parsing, make `CachedTranscriptEntry` invalid states unrepresentable by removing redundant `always_empty`, unify stale-discovery re-probing and signed `Option<i128>` mtime handling across `corpus_cache` / `discovery` / `watcher`, make `WindowViewStore` and zero-copy `Arc<str>` `SnapshotJsonCache` enforce their own invariants, eliminate the startup scan double-bump race, and centralize `now_epoch_ms_i64` / `DashboardTimeWindow::rolling_days_now`.
+
+---
+
 # Live Telemetry & Reliability Fixes (`B-live-deep-20261224-1855`)
 
 Branch: `fix/live-telemetry-and-reliability` (base: `origin/main` `d3f3c75`).
