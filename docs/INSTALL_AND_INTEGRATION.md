@@ -164,6 +164,8 @@ An older updater can install the new binary but leave the previous `README.md` i
 
 Background `SessionStart` update checks default to `notify` mode and do not apply updates automatically unless you opt in with `agy-fast config --auto-update auto`.
 
+An update that changes the tool list, the rules or the skill of the plugin changes the prompt of every open `agy` session. Each of these sessions then loses its prompt cache and sends its whole context again. In `auto` mode, such an update therefore waits until 24 hours after the last update. Other updates install at once, and `agy-fast update` never waits.
+
 For `main`-channel updates or linked/source installs, upgrade by reinstalling a verified release (pass `--bin-shim-dir <dir>` if you use a custom shim directory):
 
 ```sh

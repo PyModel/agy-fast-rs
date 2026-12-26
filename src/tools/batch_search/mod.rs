@@ -29,7 +29,7 @@ use crate::utils::utf16::{js_trim, utf16_len};
 use crate::utils::workspace_cache::{SharedWalkResult, format_did_you_mean_suffix_sync};
 
 use self::content::{
-    ContentSearchResult, MAX_CONTEXT_LINES, PERMISSION_DENIED_WARNING, format_matched_file_header,
+    ContentSearchResult, MAX_CONTEXT_LINES, format_matched_file_header,
     is_fusable_directory_content_query, run_content_search_in_process,
     run_fused_content_searches_in_process, should_include_hidden,
 };
@@ -275,24 +275,31 @@ impl ExecutedQuerySection {
     }
 
     /// Adds a warning that follows the answer, also when the answer has to shrink.
-    fn with_warning(mut self, warning: &'static str) -> Self {
+    fn with_warning(mut self, warning: String) -> Self {
+        /// Stands in for a warning that does not fit.
+        const SHORT_WARNING: &str = "\n[warning: some files were not searched]";
         if warning.is_empty() {
             return self;
         }
-        self.text.push_str(warning);
+        self.text.push_str(&warning);
         self.body = match self.body {
             SectionBody::Custom(fit) => SectionBody::Custom(Box::new(move |chars, bytes| {
-                let room = (
-                    chars.saturating_sub(utf16_len(warning)),
-                    bytes.saturating_sub(warning.len()),
-                );
-                if room.0 == 0 || room.1 == 0 {
-                    return fit(chars, bytes);
+                for warning in [warning.as_str(), SHORT_WARNING] {
+                    let room = (
+                        chars.saturating_sub(utf16_len(warning)),
+                        bytes.saturating_sub(warning.len()),
+                    );
+                    if room.0 > 0
+                        && room.1 > 0
+                        && let Some(fitted) = fit(room.0, room.1)
+                    {
+                        return Some(format!("{fitted}{warning}"));
+                    }
                 }
-                fit(room.0, room.1).map(|fitted| format!("{fitted}{warning}"))
+                fit(chars, bytes)
             })),
             SectionBody::Blocks(mut section) => {
-                section.footer.push_str(warning);
+                section.footer.push_str(&warning);
                 SectionBody::Blocks(section)
             }
             body => body,

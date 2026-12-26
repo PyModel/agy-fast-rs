@@ -9,13 +9,19 @@ use std::process::Command;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::installer::{NATIVE_BIN_NAME, agy_cli, bundle, mcp_config, rules};
+use super::installer::{
+    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, mcp_config, rules,
+    tool_profile_tools_or_default,
+};
 pub use super::updater::parse_archive_checksums;
 use super::updater::{
-    EnvMap, HttpClient, InstallKind, RemoteVersionInfo, SKIPPED_BY_USER, UpdateRunResult,
-    UpdateRunStatus, UpdateStatePatch, change_update_state, constant_time_eq, hold_update_state,
-    merge_known_tag_commits, percent_encode_component, ver_eq, write_update_state,
+    EnvMap, HttpClient, InstallKind, PROMPT_HOLD, RemoteVersionInfo, SKIPPED_BY_USER,
+    UpdateRunResult, UpdateRunStatus, UpdateStatePatch, change_update_state, constant_time_eq,
+    hold_update_state, merge_known_tag_commits, percent_encode_component, ver_eq,
+    write_update_state,
 };
+
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
 pub const MAX_NATIVE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_NATIVE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -25,12 +31,18 @@ const RULES_DEFAULT_BACKUP_REL: &str = "scripts/.rules-default.md";
 const RUNTIME_BUNDLE_FILES: &[&str] = &[
     "rules/AGENTS.md",
     "assets/logo.svg",
+    "assets/logo-light.svg",
+    "assets/logo-dark.svg",
     "README.md",
     "skills/token-dashboard/SKILL.md",
     "mcp_config.json",
     "hooks.json",
     "plugin.json",
 ];
+
+/// The files whose text agy puts into the prompt of a session, together with the tool list.
+const PROMPT_FILES: &[&str] = &["rules/AGENTS.md", "skills/token-dashboard/SKILL.md"];
+const MAX_PROMPT_FILE_BYTES: u64 = 1024 * 1024;
 
 mod archive;
 use archive::extract_archive;
@@ -175,6 +187,8 @@ fn find_runtime_asset(root: &Path, canon_root: &Path, binary: &Path, rel: &str) 
         "README.md" => (bundle::PLUGIN_README_SOURCE_REL, "plugin-readme.md"),
         "rules/AGENTS.md" => (rel, "AGENTS.md"),
         "assets/logo.svg" => (rel, "logo.svg"),
+        "assets/logo-light.svg" => (rel, "logo-light.svg"),
+        "assets/logo-dark.svg" => (rel, "logo-dark.svg"),
         _ => return find_safe_extracted_file(root, canon_root, rel, 0),
     };
     find_safe_extracted_file(root, canon_root, nested, 0)
@@ -200,7 +214,8 @@ fn copy_staged_file(src: &Path, dst: &Path, executable: bool) -> Result<(), Stri
     Ok(())
 }
 
-fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
+/// Starts the MCP server `target` and returns its tool list, or `None` when it does not work.
+fn probe_tools(target: &Path, env: &EnvMap) -> Option<Vec<Value>> {
     let mut cmd = Command::new(target);
     cmd.env_clear()
         .envs(env.iter().filter(|(k, _)| {
@@ -215,23 +230,68 @@ fn smoke_check_staged_bin(target: &Path, env: &EnvMap) -> bool {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         "\n",
     );
-    agy_cli::spawn_and_capture(
+    let cap = agy_cli::spawn_and_capture(
         &mut cmd,
         Some(payload.as_bytes()),
         agy_cli::PROBE_TIMEOUT,
         "updater smoke",
     )
-    .is_ok_and(|cap| {
-        cap.status.success()
-            && String::from_utf8_lossy(&cap.stdout).lines().any(|line| {
-                serde_json::from_str::<Value>(line.trim()).is_ok_and(|v| {
-                    v.get("id").and_then(Value::as_i64) == Some(2)
-                        && v.pointer("/result/tools")
-                            .and_then(Value::as_array)
-                            .is_some_and(|t| t.len() >= 4)
-                })
-            })
-    })
+    .ok()
+    .filter(|cap| cap.status.success())?;
+    String::from_utf8_lossy(&cap.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|reply| reply.get("id").and_then(Value::as_i64) == Some(2))
+        .find_map(|reply| reply.pointer("/result/tools")?.as_array().cloned())
+        .filter(|tools| tools.len() >= 4)
+}
+
+/// Whether the staged release gives agy another prompt text than the installed plugin, which
+/// makes every open session send its whole context again.
+///
+/// `enabled` names the tools that the settings of the user offer to agy.
+///
+/// An installed plugin that lost a file or does not start needs the release, so it gives `false`.
+/// So does a file or a server that is a link, which the update then refuses to replace.
+fn changes_prompt(
+    stage: &Path,
+    staged_tools: &[Value],
+    live: &Path,
+    enabled: &[&str],
+    env: &EnvMap,
+) -> bool {
+    let read = |root: &Path, rel: &str| {
+        read_regular_file_nofollow_bounded(&root.join(rel), MAX_PROMPT_FILE_BYTES, false).ok()
+    };
+    let mut has_other_file = false;
+    for rel in PROMPT_FILES {
+        let Some(installed) = read(live, rel) else {
+            return false;
+        };
+        has_other_file |= read(stage, rel).as_ref() != Some(&installed);
+    }
+    let Ok(root) = fs::canonicalize(live) else {
+        return false;
+    };
+    let server = root.join("bin").join(NATIVE_BIN_NAME);
+    if !fs::canonicalize(&server).is_ok_and(|real| real == server) {
+        return false;
+    }
+    probe_tools(&server, env)
+        .is_some_and(|tools| has_other_file || !are_same_tools(&tools, staged_tools, enabled))
+}
+
+fn are_same_tools(installed: &[Value], staged: &[Value], enabled: &[&str]) -> bool {
+    // The full profile also offers a tool that this version does not know yet.
+    let is_full = enabled == TOOL_PROFILE_FULL;
+    let is_offered = |tool: &&Value| {
+        let name = tool.get("name").and_then(Value::as_str);
+        is_full || name.is_some_and(|name| enabled.contains(&name))
+    };
+    installed
+        .iter()
+        .filter(is_offered)
+        .eq(staged.iter().filter(is_offered))
 }
 
 pub(crate) struct NativeUpdateContext<'a> {
@@ -246,22 +306,26 @@ pub(crate) struct NativeUpdateContext<'a> {
     pub explicit_checksums: Option<&'a str>,
     /// Nobody asked for this update, so a release that the user skips must not be installed.
     pub obey_skip: bool,
+    /// The last update is recent, so a release that changes the prompt of open sessions waits.
+    pub hold_prompt_changes: bool,
     pub timeout_ms: u64,
     pub timestamp: &'a str,
     pub env: &'a EnvMap,
     pub client: &'a dyn HttpClient,
 }
 
-fn skipped_meanwhile(
+/// Leaves the installed plugin as it is and records why the release was not installed.
+fn leave_available(
     ctx: &NativeUpdateContext<'_>,
     version: &str,
+    reason: &str,
 ) -> Result<UpdateRunResult, String> {
     let patch = UpdateStatePatch::for_check(
         ctx.timestamp,
         Some(version.to_owned()),
         ctx.remote,
         ctx.updated_known_tags.clone(),
-        Some((ctx.install_kind, Some(SKIPPED_BY_USER))),
+        Some((ctx.install_kind, Some(reason))),
         false,
     );
     write_update_state(patch, ctx.env, Some(ctx.plugin_dir))?;
@@ -273,7 +337,7 @@ fn skipped_meanwhile(
         ctx.compare_url.clone(),
         ctx.install_kind,
         format!(
-            "Update available: v{} -> v{version} ({SKIPPED_BY_USER}).",
+            "Update available: v{} -> v{version} ({reason}).",
             ctx.current_version
         ),
     ))
@@ -374,11 +438,23 @@ pub(crate) fn apply_native_release_update(
     )?;
     let _ =
         rules::apply_rules_profile_to_copied_plugin_dir(&stage, live.rules_profile.as_str(), None)?;
-    if !smoke_check_staged_bin(&staged_bin, ctx.env) {
+    let Some(staged_tools) = probe_tools(&staged_bin, ctx.env) else {
         return Err(format!(
             "Staged native binary from release '{}' failed MCP smoke check (initialize + tools/list).",
             ctx.remote.git_ref
         ));
+    };
+    if ctx.hold_prompt_changes
+        && let Some(version) = &ctx.remote.version
+        && changes_prompt(
+            &stage,
+            &staged_tools,
+            ctx.plugin_dir,
+            tool_profile_tools_or_default(live.tool_profile.as_str()),
+            ctx.env,
+        )
+    {
+        return leave_available(ctx, version, PROMPT_HOLD);
     }
 
     let mut rels: Vec<&str> = RUNTIME_BUNDLE_FILES
@@ -416,7 +492,7 @@ pub(crate) fn apply_native_release_update(
             && ver_eq(skipped, version)
         {
             drop(turn);
-            return skipped_meanwhile(ctx, version);
+            return leave_available(ctx, version, SKIPPED_BY_USER);
         }
         Some(turn)
     } else {
@@ -512,13 +588,22 @@ mod tests {
         fs::write(top.join("plugin.json"), "{}")?;
         assert_eq!(find("plugin.json"), Some(top.join("plugin.json")));
         fs::write(top.join("README.md"), "<img src=\"assets/banners/x.png\"/>")?;
+        let skill = "skills/token-dashboard/SKILL.md";
         fs::write(top.join("SKILL.md"), "unrelated")?;
-        assert!(find("skills/token-dashboard/SKILL.md").is_none());
+        assert!(find(skill).is_none());
+        fs::create_dir_all(top.join("skills/token-dashboard"))?;
+        fs::write(top.join(skill), "packaged")?;
+        assert_eq!(find(skill), Some(top.join(skill)));
 
         for (rel, nested, flat) in [
             ("README.md", "assets/plugin-readme.md", "plugin-readme.md"),
             ("rules/AGENTS.md", "rules/AGENTS.md", "AGENTS.md"),
             ("assets/logo.svg", "assets/logo.svg", "logo.svg"),
+            (
+                "assets/logo-dark.svg",
+                "assets/logo-dark.svg",
+                "logo-dark.svg",
+            ),
         ] {
             fs::write(ext.join(flat), "outside the package")?;
             assert!(find(rel).is_none(), "{rel}");
@@ -526,6 +611,99 @@ mod tests {
             assert_eq!(find(rel), Some(top.join(flat)));
             fs::write(top.join(nested), "nested")?;
             assert_eq!(find(rel), Some(top.join(nested)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_tool_that_the_user_has_changes_the_prompt() {
+        let tools = |edit: &str| {
+            vec![
+                serde_json::json!({"name": "batch_search", "description": "search"}),
+                serde_json::json!({"name": "apply_edits", "description": edit}),
+            ]
+        };
+        let (installed, staged) = (tools("old"), tools("new"));
+        for (profile, is_same) in [("readonly", true), ("minimal", false), ("full", false)] {
+            let enabled = tool_profile_tools_or_default(profile);
+            assert_eq!(
+                are_same_tools(&installed, &staged, enabled),
+                is_same,
+                "{profile}"
+            );
+        }
+
+        let mut extended = installed.clone();
+        extended.push(serde_json::json!({"name": "new_tool"}));
+        for (profile, is_same) in [("readonly", true), ("full", false)] {
+            let enabled = tool_profile_tools_or_default(profile);
+            assert_eq!(
+                are_same_tools(&installed, &extended, enabled),
+                is_same,
+                "{profile}"
+            );
+        }
+    }
+
+    /// The update refuses to replace a linked server, so the check must not start it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_server_is_not_started() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let live = tmp.path().join("live");
+        for rel in PROMPT_FILES {
+            let path = live.join(rel);
+            fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            fs::write(path, "installed")?;
+        }
+        let marker = tmp.path().join("started");
+        let script = tmp.path().join("script");
+        fs::write(&script, format!("#!/bin/sh\n: > '{}'\n", marker.display()))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let stage = tmp.path().join("stage");
+        let bin = live.join("bin");
+
+        fs::create_dir(&bin)?;
+        std::os::unix::fs::symlink(&script, bin.join(NATIVE_BIN_NAME))?;
+        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!marker.exists(), "linked file");
+
+        fs::remove_dir_all(&bin)?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::copy(&script, outside.join(NATIVE_BIN_NAME))?;
+        std::os::unix::fs::symlink(&outside, &bin)?;
+        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!marker.exists(), "linked folder");
+        Ok(())
+    }
+
+    /// An update keeps the old copy of a file that the release archive does not contain.
+    #[test]
+    fn the_release_archive_contains_every_file_that_an_update_installs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = include_str!("../../dist-workspace.toml");
+        let include = config
+            .lines()
+            .find_map(|line| line.strip_prefix("include = "))
+            .ok_or("no include list")?;
+        let packed: Vec<String> = serde_json::from_str(include)?;
+        for rel in RUNTIME_BUNDLE_FILES {
+            let source = match *rel {
+                "README.md" => bundle::PLUGIN_README_SOURCE_REL,
+                rel => rel,
+            };
+            assert!(
+                packed
+                    .iter()
+                    .any(|entry| Path::new(source).starts_with(entry)),
+                "{source} is not in the include list of dist-workspace.toml"
+            );
+        }
+        for rel in bundle::EXTRA_BUNDLE_ASSETS {
+            assert!(RUNTIME_BUNDLE_FILES.contains(rel), "{rel} is not updated");
         }
         Ok(())
     }

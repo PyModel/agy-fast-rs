@@ -721,27 +721,34 @@ fn extract_any_module_specifiers(content: &str) -> Vec<String> {
     specs.into_keys().collect()
 }
 
+/// Why an import list can lack entries.
+pub(super) const SCAN_BUDGET_GAP: &str = "scan budget reached";
+
 pub(super) fn find_local_imports_sync(
     target_abs: &Path,
     cwd: &Path,
     deadline: StdInstant,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, Option<&'static str>) {
     let ws = ImportWorkspace::new(cwd);
     let mut complete = true;
     if StdInstant::now() >= deadline {
-        return (Vec::new(), false);
+        return (Vec::new(), Some(SCAN_BUDGET_GAP));
     }
     let Some(canon_target) = std::fs::canonicalize(target_abs)
         .ok()
         .filter(|p| is_inside_dir(&ws.canon_cwd, p))
     else {
-        return (Vec::new(), complete);
+        return (Vec::new(), None);
     };
-    let Ok(buf) = read_regular_file_nofollow_bounded(&canon_target, MAX_FILE_BYTES, false) else {
-        return (Vec::new(), complete);
+    let buf = match read_regular_file_nofollow_bounded(&canon_target, MAX_FILE_BYTES, false) {
+        Ok(buf) => buf,
+        Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+            return (Vec::new(), Some("the file is too large"));
+        }
+        Err(_) => return (Vec::new(), Some("the file cannot be read")),
     };
     if is_likely_binary(&buf) {
-        return (Vec::new(), complete);
+        return (Vec::new(), None);
     }
     let content = String::from_utf8_lossy(&buf);
     let ext = target_abs
@@ -887,5 +894,5 @@ pub(super) fn find_local_imports_sync(
 
     let mut list: Vec<String> = resolved.into_iter().collect();
     list.sort_by(|a, b| cmp_utf16(a, b));
-    (list, complete)
+    (list, (!complete).then_some(SCAN_BUDGET_GAP))
 }

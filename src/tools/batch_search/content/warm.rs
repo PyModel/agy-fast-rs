@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use super::{QueryBudgetContext, read_scannable_file, walk_content_files_sync};
+use super::{
+    MAX_ORDINARY_FILE_BYTES, QueryBudgetContext, read_scannable_file, walk_content_files_sync,
+};
 use crate::tools::batch_search::{DEFAULT_WALK_MAX_DIRS, DEFAULT_WALK_TIMEOUT_MS};
 use crate::utils::arg_validation::{ParsedArrayResult, parse_maybe_json_array};
 use crate::utils::fs_utils::resolve_path;
@@ -133,7 +135,7 @@ fn index_workspace(root: &Path, max_read_bytes: usize) {
             }
             if known.is_none()
                 && let Some(key) = path.to_str()
-                && let Ok(read) = read_scannable_file(path, None, true)
+                && let Ok(read) = read_scannable_file(path, None, true, MAX_ORDINARY_FILE_BYTES)
             {
                 read_bytes += read.bytes;
                 fresh.extend(read.fresh.map(|file| (key.to_owned(), file)));

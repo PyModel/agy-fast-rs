@@ -18,7 +18,7 @@ const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
 pub(crate) const PLUGIN_README_SOURCE_REL: &str = "assets/plugin-readme.md";
 const EMBEDDED_PLUGIN_README_MD: &[u8] = include_bytes!("../../../assets/plugin-readme.md");
 pub(crate) const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/logo.svg");
-const EXTRA_BUNDLE_ASSETS: &[&str] = &[
+pub(crate) const EXTRA_BUNDLE_ASSETS: &[&str] = &[
     "assets/logo-light.svg",
     "assets/logo-dark.svg",
     "skills/token-dashboard/SKILL.md",

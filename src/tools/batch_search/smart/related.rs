@@ -11,13 +11,14 @@ use crate::utils::utf16::{cmp_utf16, js_trim, utf16_len};
 use crate::utils::workspace_cache::format_did_you_mean_suffix_sync;
 
 use super::super::content::{
-    FileMatches, run_content_search_in_process, run_fused_content_searches_in_process,
+    ContentSearchResult, FileMatches, run_content_search_in_process,
+    run_fused_content_searches_in_process,
 };
 use super::super::git::non_interactive_git_env;
 use super::super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType};
 use super::imports::{
-    ImportWorkspace, extract_relative_specifiers, find_ancestor_manifest, find_local_imports_sync,
-    resolve_local_import_sync,
+    ImportWorkspace, SCAN_BUDGET_GAP, extract_relative_specifiers, find_ancestor_manifest,
+    find_local_imports_sync, resolve_local_import_sync,
 };
 use super::{
     COCHANGE_LOCKFILES, IMPORT_LINE_RE, PY_FROM_LINE_RE, QUOTED_ANY_RE, QUOTED_REL_RE,
@@ -163,17 +164,33 @@ async fn find_reverse_importers(
     base_cwd: &Path,
     search_root: &Path,
     budget: &QueryBudgetContext,
-) -> Vec<String> {
+) -> (Vec<String>, String) {
     let needle = reverse_importer_needle(rel_target);
     if needle.is_empty() {
-        return Vec::new();
+        return (Vec::new(), String::new());
     }
     let query = build_reverse_importer_query(needle);
-    let files = match run_content_search_in_process(&query, search_root, base_cwd, budget).await {
-        Ok(res) => res.files,
-        Err(_) => return Vec::new(),
-    };
-    filter_reverse_importers(files, target_abs, rel_target, cwd, needle).await
+    let found = run_content_search_in_process(&query, search_root, base_cwd, budget).await;
+    let (files, note) = split_importer_search(found);
+    let importers = filter_reverse_importers(files, target_abs, rel_target, cwd, needle).await;
+    (importers, note)
+}
+
+/// Returns the matches of an importer search and a note on what the search does not cover.
+fn split_importer_search(found: Result<ContentSearchResult, String>) -> (Vec<FileMatches>, String) {
+    match found {
+        Ok(found) => {
+            let mut note = found.unsearched_note();
+            if found.budget_exceeded {
+                note.push_str("\n... [importer scan incomplete - scan budget reached]");
+            }
+            (found.files, note)
+        }
+        Err(err) => (
+            Vec::new(),
+            format!("\n[warning: importers not searched: {err}]"),
+        ),
+    }
 }
 
 fn find_matching_tests_sync(rel_target: &str, cwd: &Path) -> Vec<String> {
@@ -526,9 +543,8 @@ async fn resolve_related_target(
 
 fn render_related_section(
     header: String,
-    imports: Vec<String>,
-    imports_complete: bool,
-    imported_by: Vec<String>,
+    (imports, imports_gap): (Vec<String>, Option<&'static str>),
+    (imported_by, importers_note): (Vec<String>, String),
     tests: Vec<String>,
     co_changes: Vec<String>,
 ) -> RenderedSmartSection {
@@ -545,8 +561,8 @@ fn render_related_section(
             let mut out = vec![header.clone()];
             for (i, (label, items)) in secs.iter().enumerate() {
                 if items.is_empty() {
-                    if i == 0 && !imports_complete {
-                        out.push(format!("{label} (incomplete - scan budget reached)"));
+                    if let (0, Some(gap)) = (i, imports_gap) {
+                        out.push(format!("{label} (incomplete - {gap})"));
                     } else {
                         out.push(format!("{label} (none)"));
                     }
@@ -557,16 +573,14 @@ fn render_related_section(
                 for item in items.iter().take(take_n) {
                     out.push(format!("  {item}"));
                 }
-                if i == 0 && !imports_complete {
-                    out.push(String::from(
-                        "  ... (import scan incomplete - scan budget reached)",
-                    ));
+                if let (0, Some(gap)) = (i, imports_gap) {
+                    out.push(format!("  ... (import scan incomplete - {gap})"));
                 }
                 if items.len() > take_n {
                     out.push(format!("  ... (+{} more)", items.len() - take_n));
                 }
             }
-            out.join("\n")
+            format!("{}{importers_note}", out.join("\n"))
         };
 
         let all_cnts: Vec<usize> = secs.iter().map(|(_, items)| items.len()).collect();
@@ -645,12 +659,11 @@ pub(crate) async fn run_related_query(
         tests_fut,
         find_git_cochanges(&resolved.rel_target, &resolved.cwd, remaining_ms),
     );
-    let (imports, imports_complete) = imports_res.unwrap_or((Vec::new(), false));
+    let imports = imports_res.unwrap_or((Vec::new(), Some(SCAN_BUDGET_GAP)));
     let tests = tests_res.unwrap_or_default();
     Ok(render_related_section(
         header,
         imports,
-        imports_complete,
         imported_by,
         tests,
         co_changes,
@@ -743,18 +756,17 @@ pub(crate) async fn run_related_queries_fused(
     let local_results = local_res.unwrap_or_default();
 
     for (i, (pos, idx, header, target)) in resolved_items.into_iter().enumerate() {
-        let ((imports, imports_complete), tests) = local_results
+        let (imports, tests) = local_results
             .get(i)
             .cloned()
-            .unwrap_or(((Vec::new(), false), Vec::new()));
+            .unwrap_or(((Vec::new(), Some(SCAN_BUDGET_GAP)), Vec::new()));
         let co_changes = all_cochanges.get(i).cloned().unwrap_or_default();
-        let files = query_slots
+        let (files, note) = query_slots
             .get(i)
             .copied()
             .flatten()
             .and_then(|s| raw_reverse.get_mut(s))
-            .and_then(|r| std::mem::replace(r, Err(String::new())).ok())
-            .map(|res| res.files)
+            .map(|r| split_importer_search(std::mem::replace(r, Err(String::new()))))
             .unwrap_or_default();
         let needle = reverse_importer_needle(&target.rel_target);
         let imported_by = filter_reverse_importers(
@@ -771,8 +783,7 @@ pub(crate) async fn run_related_queries_fused(
                 Ok(render_related_section(
                     header,
                     imports,
-                    imports_complete,
-                    imported_by,
+                    (imported_by, note),
                     tests,
                     co_changes,
                 )),

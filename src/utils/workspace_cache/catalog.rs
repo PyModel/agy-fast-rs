@@ -45,7 +45,7 @@ impl Catalog {
         // Four slots bound storage across workspaces. Collisions are cache misses.
         let slot = root_hash[0] % 4;
         Some(Self {
-            path: dir.join(format!("v2-{slot}.bin")),
+            path: dir.join(format!("v3-{slot}.bin")),
             root_hash,
         })
     }

@@ -652,6 +652,14 @@ pub fn build_event(
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed);
+    // A failed check is an answer. Any other failed call and any rolled back edit has to be made
+    // again, so it saved nothing.
+    let checks_failed = stats.checks_failed.load(Ordering::Relaxed);
+    let round_trips_saved = if rollback_triggered || (is_error && checks_failed == 0) {
+        0
+    } else {
+        batch_size.saturating_sub(1)
+    };
     let (error_code, error_summary) = classify_error(
         tool,
         output_text,
@@ -669,7 +677,7 @@ pub fn build_event(
         total_us,
         verify_us,
         batch_size: batch_size.max(1),
-        round_trips_saved: batch_size.saturating_sub(1),
+        round_trips_saved,
         input_bytes,
         raw_bytes,
         emitted_bytes,
@@ -687,7 +695,7 @@ pub fn build_event(
         wire_clamped,
         drift_recovered,
         rollback_triggered,
-        checks_failed: stats.checks_failed.load(Ordering::Relaxed),
+        checks_failed,
         ok: !is_error,
         error_code,
         error_summary,

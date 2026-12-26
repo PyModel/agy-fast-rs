@@ -126,7 +126,7 @@ pub fn snapshot_local_rule_files(
                         });
                         continue;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
                         skipped.push(SkippedLocalRule {
                             name,
                             bytes: None,

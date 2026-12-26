@@ -1,9 +1,12 @@
 use super::super::dedup::has_generated_header;
+use crate::utils::fs_utils::read_regular_file_prefix;
+
 use super::{
-    BTreeMap, DecodeTextBufferOptions, DecodedTextBuffer, FileMatches, MAX_CONTENT_FILE_BYTES,
+    BTreeMap, DecodeTextBufferOptions, DecodedTextBuffer, FileMatches, MAX_ORDINARY_FILE_BYTES,
     MatchedLineInfo, OutputMode, Path, REGEX_UNSAFE_WHOLE_FILE_RE, Regex, RegexBuilder, SearchLine,
-    SearchQuery, SearchQueryType, TextFileEncoding, analyze_rg_identity_escapes,
-    decode_text_buffer, is_likely_binary, memmem, read_regular_file_bounded, utf16_len,
+    SearchQuery, SearchQueryType, SkipReason, TextFileEncoding, analyze_rg_identity_escapes,
+    decode_text_buffer, detect_utf16_bom, is_likely_binary, memmem, read_regular_file_bounded,
+    utf16_len,
 };
 use crate::utils::trigram::{FileStamp, GramFilter, GramQuery, IndexedContents, IndexedFile};
 
@@ -55,11 +58,19 @@ fn excerpt(content: &str, matched: &[MatchedLineInfo], around: usize) -> BTreeMa
     lines
 }
 
-fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
+/// `None` means that `is_over` ended the scan.
+fn multiline_match_spans(
+    content: &str,
+    regex: &Regex,
+    is_over: &dyn Fn() -> bool,
+) -> Option<Vec<(usize, usize)>> {
     let mut spans = Vec::new();
     let mut previous_end: Option<usize> = None;
     let bytes = content.as_bytes();
     for m in regex.find_iter(content) {
+        if is_over() {
+            return None;
+        }
         let start = m.start();
         let end = m.end();
         if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
@@ -77,17 +88,21 @@ fn multiline_match_spans(content: &str, regex: &Regex) -> Vec<(usize, usize)> {
         previous_end = Some(end);
         spans.push((start, end));
     }
-    spans
+    Some(spans)
 }
 
-fn multiline_match_lines(content: &str, regex: &Regex, limit: usize) -> Vec<MatchedLineInfo> {
+fn multiline_match_lines(
+    content: &str,
+    spans: Vec<(usize, usize)>,
+    limit: usize,
+) -> Vec<MatchedLineInfo> {
     let mut results: Vec<MatchedLineInfo> = Vec::new();
     let bytes = content.as_bytes();
     let mut line = 0usize;
     let mut line_start = 0usize;
     let mut next_break = memchr::memchr(b'\n', bytes);
 
-    for (start, raw_end) in multiline_match_spans(content, regex) {
+    for (start, raw_end) in spans {
         let end = if raw_end > start { raw_end - 1 } else { start };
         while let Some(nb) = next_break {
             if nb >= start {
@@ -331,11 +346,16 @@ pub(super) fn build_scan_plan(
     })
 }
 
+pub(super) enum FileContents {
+    Text(Vec<u8>),
+    Binary,
+    /// Deleted after the search listed it.
+    Gone,
+}
+
 /// One file read for scanning.
-#[derive(Default)]
 pub(super) struct ReadFile {
-    /// Absent for files that a text search skips: binary, oversized, or no longer there.
-    pub(super) text: Option<Vec<u8>>,
+    pub(super) contents: FileContents,
     /// The file is still the version that the index describes.
     pub(super) unchanged: bool,
     /// An index entry for a version that the index does not describe yet.
@@ -344,28 +364,53 @@ pub(super) struct ReadFile {
     pub(super) bytes: usize,
 }
 
-#[derive(Debug)]
-pub(super) struct PermissionDenied;
+/// Looks at the start of a large file. `None` means that it is text, which needs a full read.
+pub(super) fn read_large_binary(abs_file: &Path) -> Result<Option<ReadFile>, SkipReason> {
+    let head = read_regular_file_prefix(abs_file, 8192).map_err(|_| SkipReason::Unreadable)?;
+    if detect_utf16_bom(&head).is_some() {
+        return Err(SkipReason::Encoding);
+    }
+    Ok(is_likely_binary(&head).then_some(ReadFile {
+        contents: FileContents::Binary,
+        unchanged: false,
+        fresh: None,
+        bytes: head.len(),
+    }))
+}
 
-/// Reads `abs_file`. `known` is the version that the index describes, if any.
+/// Reads `abs_file` when it has at most `max_bytes`. `known` is the version that the index
+/// describes, if any.
 pub(super) fn read_scannable_file(
     abs_file: &Path,
     known: Option<FileStamp>,
     index: bool,
-) -> Result<ReadFile, PermissionDenied> {
-    let opened = std::time::SystemTime::now();
-    let (buf, _, meta) = match read_regular_file_bounded(abs_file, MAX_CONTENT_FILE_BYTES) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(PermissionDenied);
-        }
-        Err(_) => return Ok(ReadFile::default()),
-    };
-    let is_binary = is_likely_binary(&buf);
+    max_bytes: u64,
+) -> Result<ReadFile, SkipReason> {
+    use std::io::ErrorKind;
+
     let mut read = ReadFile {
-        bytes: buf.len(),
-        ..ReadFile::default()
+        contents: FileContents::Gone,
+        unchanged: false,
+        fresh: None,
+        bytes: 0,
     };
+    let opened = std::time::SystemTime::now();
+    let (buf, _, meta) = match read_regular_file_bounded(abs_file, max_bytes) {
+        Ok(data) => data,
+        Err(err) => {
+            return match err.kind() {
+                ErrorKind::NotFound => Ok(read),
+                ErrorKind::PermissionDenied => Err(SkipReason::PermissionDenied),
+                ErrorKind::FileTooLarge => Err(SkipReason::TooLarge),
+                _ => Err(SkipReason::Unreadable),
+            };
+        }
+    };
+    if detect_utf16_bom(&buf).is_some() {
+        return Err(SkipReason::Encoding);
+    }
+    let is_binary = is_likely_binary(&buf);
+    read.bytes = buf.len();
     // The stamp predates the read, so a write during the read or a replacement of the path leaves
     // an entry that no longer matches the file.
     if index && let Some(stamp) = FileStamp::from_metadata(&meta, opened) {
@@ -383,7 +428,11 @@ pub(super) fn read_scannable_file(
             });
         }
     }
-    read.text = (!is_binary).then_some(buf);
+    read.contents = if is_binary {
+        FileContents::Binary
+    } else {
+        FileContents::Text(buf)
+    };
     Ok(read)
 }
 
@@ -398,8 +447,8 @@ fn an_overwrite_that_restores_the_modified_time_is_read_as_a_new_version() -> st
         std::fs::File::open(&file)?.set_modified(modified)
     };
     let read = |known| {
-        read_scannable_file(&file, known, true)
-            .map_err(|_| std::io::Error::other("permission denied"))
+        read_scannable_file(&file, known, true, 1024)
+            .map_err(|reason| std::io::Error::other(format!("{reason:?}")))
     };
     let stamp_of = |read: ReadFile| read.fresh.and_then(|fresh| fresh.stamp);
 
@@ -417,7 +466,7 @@ fn an_overwrite_that_restores_the_modified_time_is_read_as_a_new_version() -> st
     write("foo")?;
     let changed = read(settled)?;
     assert!(!changed.unchanged && changed.fresh.is_some());
-    assert_eq!(changed.text.as_deref(), Some(b"foo".as_slice()));
+    assert!(matches!(changed.contents, FileContents::Text(text) if text == b"foo"));
     Ok(())
 }
 
@@ -450,18 +499,24 @@ impl LazyDecodedBuffer {
     }
 }
 
+/// After this many matches with little text between them, a scan checks every line by itself.
+const MAX_CLOSE_MATCHES: u32 = 8;
+const CLOSE_BYTES: usize = 4096;
+
+/// Scans one file. When `is_over` ends the scan, the result is `SkipReason::LargeFileLimit`.
 pub(super) fn scan_file_bytes(
     abs_file: &Path,
     rel_file: String,
     buf: &[u8],
     decoded_slot: &mut LazyDecodedBuffer,
     plan: &ScanPlan,
-) -> Option<ScannedFile> {
+    is_over: &dyn Fn() -> bool,
+) -> Result<Option<ScannedFile>, SkipReason> {
     if let Some(ref finder) = plan.literal_finder
         && finder.find(buf).is_none()
         && (plan.pattern_is_ascii || std::str::from_utf8(buf).is_ok())
     {
-        return None;
+        return Ok(None);
     }
 
     // Ultra-fast path for FilesWithMatches + safe single-line literal text:
@@ -473,7 +528,7 @@ pub(super) fn scan_file_bytes(
         && let Ok(raw_utf8) = std::str::from_utf8(buf)
     {
         let is_generated_header = has_generated_header(&rel_file, raw_utf8);
-        return Some(ScannedFile {
+        return Ok(Some(ScannedFile {
             rel_file,
             lines: BTreeMap::new(),
             matched_lines: vec![MatchedLineInfo {
@@ -485,30 +540,42 @@ pub(super) fn scan_file_bytes(
             file_truncated: false,
             encoding: TextFileEncoding::Utf8,
             is_generated_header,
-        });
+        }));
     }
 
-    let decoded = decoded_slot.get_or_decode(abs_file, buf)?;
+    let decoded = decoded_slot
+        .get_or_decode(abs_file, buf)
+        .ok_or(SkipReason::Encoding)?;
     let content = &decoded.content;
     // A match within one line is also a match at the same place in the whole file, so the next match
     // in the file is never after the next matching line.
-    let whole_file_regex = if plan.can_text_ci_precheck {
+    // One search of a large file can take many seconds and cannot be interrupted, but a scan of its
+    // lines can.
+    let is_large = buf.len() as u64 > MAX_ORDINARY_FILE_BYTES;
+    let whole_file_regex = if is_large {
+        None
+    } else if plan.can_text_ci_precheck {
         Some(&plan.regex)
     } else {
         plan.whole_file_regex
             .as_ref()
             .filter(|_| !plan.regex_has_dollar || memchr::memchr(b'\r', buf).is_none())
     };
-    // A match that crosses a line can reach far ahead, so each further search could read to the
-    // end of the file again. After the first one, every line is checked by itself instead.
-    let crosses_lines = std::cell::Cell::new(false);
+    // A search of the whole file skips the text before the next match. It can also read to the end
+    // of the file each time, when a match crosses a line or could have become longer. So after a
+    // match that crosses a line, or a few matches close together, every line is checked by itself.
+    let close_matches = std::cell::Cell::new(0u32);
     let next_match = |from: usize| match (&plan.literal_finder, whole_file_regex) {
         (Some(finder), _) => finder
             .find(content.as_bytes().get(from..)?)
             .map(|at| from + at),
-        (None, Some(regex)) if !crosses_lines.get() => {
+        (None, Some(regex)) if close_matches.get() < MAX_CLOSE_MATCHES => {
             let found = regex.find_at(content, from)?;
-            crosses_lines.set(memchr::memchr(b'\n', found.as_str().as_bytes()).is_some());
+            if memchr::memchr(b'\n', found.as_str().as_bytes()).is_some() {
+                close_matches.set(MAX_CLOSE_MATCHES);
+            } else if found.start() - from < CLOSE_BYTES {
+                close_matches.set(close_matches.get() + 1);
+            }
             Some(found.start())
         }
         (None, _) => Some(from),
@@ -523,15 +590,17 @@ pub(super) fn scan_file_bytes(
     let mut file_truncated = false;
 
     if plan.multiline && summary {
-        for _ in multiline_match_spans(content, &plan.regex) {
-            count += 1;
-            if plan.output_mode == OutputMode::FilesWithMatches {
-                break;
-            }
+        count = multiline_match_spans(content, &plan.regex, is_over)
+            .ok_or(SkipReason::LargeFileLimit)?
+            .len();
+        if plan.output_mode == OutputMode::FilesWithMatches {
+            count = count.min(1);
         }
     } else if plan.multiline {
         let cap = plan.per_file_cap.max(1);
-        matched_lines = multiline_match_lines(content, &plan.regex, cap.saturating_add(1));
+        let spans = multiline_match_spans(content, &plan.regex, is_over)
+            .ok_or(SkipReason::LargeFileLimit)?;
+        matched_lines = multiline_match_lines(content, spans, cap.saturating_add(1));
         if matched_lines.len() > cap {
             matched_lines.truncate(cap);
             file_truncated = true;
@@ -539,6 +608,9 @@ pub(super) fn scan_file_bytes(
         count = matched_lines.len();
     } else if summary {
         for (_, line) in candidate_lines(content, next_match) {
+            if is_over() {
+                return Err(SkipReason::LargeFileLimit);
+            }
             let matched = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).is_some()
             } else {
@@ -553,6 +625,9 @@ pub(super) fn scan_file_bytes(
         }
     } else {
         for (idx, line) in candidate_lines(content, next_match) {
+            if is_over() {
+                return Err(SkipReason::LargeFileLimit);
+            }
             let hit: Option<(usize, usize)> = if let Some(ref f) = plan.literal_finder {
                 f.find(line.as_bytes()).map(|start| {
                     let end = start + f.needle().len();
@@ -579,10 +654,10 @@ pub(super) fn scan_file_bytes(
     }
 
     if count == 0 {
-        return None;
+        return Ok(None);
     }
     let is_generated_header = has_generated_header(&rel_file, content);
-    Some(ScannedFile {
+    Ok(Some(ScannedFile {
         rel_file,
         lines: if summary {
             BTreeMap::new()
@@ -594,7 +669,7 @@ pub(super) fn scan_file_bytes(
         file_truncated,
         encoding: decoded.encoding,
         is_generated_header,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -690,11 +765,13 @@ mod tests {
                     text.as_bytes(),
                     &mut LazyDecodedBuffer::Unloaded,
                     plan,
+                    &|| false,
                 )
+                .map_err(|reason| TestCaseError::fail(format!("{reason:?}")))
             };
             let full = plan(false)?;
             let want = expected(&text, &full.regex, cap, context);
-            let got = run(&full).map(|file| {
+            let got = run(&full)?.map(|file| {
                 let shown = build_file_matches(
                     file.rel_file,
                     &file.lines,
@@ -715,7 +792,7 @@ mod tests {
                 want.clone().map(|(lines, _, truncated)| (lines, truncated)),
                 "{:?} {} {:?}", text, kind, pattern
             );
-            let counted = run(&plan(true)?).map(|file| file.count);
+            let counted = run(&plan(true)?)?.map(|file| file.count);
             prop_assert_eq!(counted, want.map(|(_, count, _)| count), "{:?} {:?}", text, pattern);
         }
     }

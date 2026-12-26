@@ -436,6 +436,93 @@ fn a_background_update_does_not_install_what_the_user_skips_during_the_download(
     assert_eq!(state.last_applied_version, None);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum UpdateKind {
+    Background,
+    Asked,
+    CheckOnly,
+}
+
+/// Runs an update of v0.1.0 to v0.9.9, `hours` after the last update.
+fn update_after(
+    tmp: &Path,
+    hours: i64,
+    kind: UpdateKind,
+    assets: &[(&str, &str)],
+) -> Result<(UpdateRunResult, String), Box<dyn std::error::Error>> {
+    let plugin_dir = tmp.join("plugin");
+    let mut env = offline_updater_env(tmp);
+    env.insert("AGY_FAST_AUTO_UPDATE".to_string(), "auto".to_string());
+    if !plugin_dir.exists() {
+        seed_native_plugin_install(&plugin_dir, "0.1.0");
+    }
+    let at = jiff::Timestamp::now().as_millisecond() - hours * 3_600_000;
+    write_update_state(
+        UpdateStatePatch {
+            last_applied_at: Some(Some(jiff::Timestamp::from_millisecond(at)?.to_string())),
+            ..UpdateStatePatch::default()
+        },
+        &env,
+        Some(&plugin_dir),
+    )?;
+    let mut client = mock_release(tmp, assets);
+    if assets.is_empty() {
+        client.byte_routes.clear();
+    }
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin_dir.clone(),
+        background: kind == UpdateKind::Background,
+        check_only: kind == UpdateKind::CheckOnly,
+        channel: Some(UpdateChannel::Release),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    let manifest = fs::read_to_string(plugin_dir.join("plugin.json"))?;
+    Ok((res, manifest))
+}
+
+/// Changed rules or tools make every open session send its whole context again.
+#[test]
+fn a_background_update_that_changes_the_prompt_waits_a_day_after_the_last_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (res, manifest) = update_after(tmp.path(), 1, UpdateKind::Background, RELEASE_ASSETS)?;
+    assert_eq!(res.status, UpdateRunStatus::Available, "{res:?}");
+    assert!(res.message.contains("prompt cache"), "{}", res.message);
+    assert!(manifest.contains("\"0.1.0\""), "installed: {manifest}");
+
+    // The release cannot be downloaded here, so these checks must know that it has to wait.
+    for kind in [UpdateKind::CheckOnly, UpdateKind::Background] {
+        let (res, _) = update_after(tmp.path(), 2, kind, &[])?;
+        assert_eq!(res.status, UpdateRunStatus::Available, "{res:?}");
+        assert!(res.message.contains("prompt cache"), "{}", res.message);
+    }
+
+    let (res, manifest) = update_after(tmp.path(), 25, UpdateKind::Background, RELEASE_ASSETS)?;
+    assert_eq!(res.status, UpdateRunStatus::Updated, "{res:?}");
+    assert!(manifest.contains("\"0.9.9\""), "installed: {manifest}");
+    Ok(())
+}
+
+#[test]
+fn an_update_that_the_user_asks_for_does_not_wait() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (res, _) = update_after(tmp.path(), 1, UpdateKind::Asked, RELEASE_ASSETS)?;
+    assert_eq!(res.status, UpdateRunStatus::Updated, "{res:?}");
+    Ok(())
+}
+
+#[test]
+fn a_background_update_with_the_same_prompt_does_not_wait() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let same_prompt = &[("plugin-readme.md", RELEASE_OVERVIEW)];
+    let (res, _) = update_after(tmp.path(), 1, UpdateKind::Background, same_prompt)?;
+    assert_eq!(res.status, UpdateRunStatus::Updated, "{res:?}");
+    Ok(())
+}
+
 #[test]
 fn a_check_removes_only_a_skip_that_has_no_more_use() {
     // Installed version, skipped version, and whether the skip stays when v0.9.9 is the latest.
