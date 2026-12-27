@@ -31,7 +31,7 @@ const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scannin
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; void s.transcripts.totals; void s.telemetry.summary; void s.savings.measuredDirect; shown = s.version; log.rendered++; /* render window */ /* render status */ };
-let missingApi = false, snapshot404Once = false, snapshotError = null, snapshotBody = null, calSnapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0;
+let missingApi = false, snapshotStatusOnce = 0, snapshotError = null, snapshotBody = null, calSnapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0;
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
@@ -50,8 +50,8 @@ const fetch = async (url, {signal}) => {
   urls.push(url);
   const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
   const isCal = days === "all" && S.win !== "all";
-  const snap404 = !isCal && snapshot404Once, snapErr = isCal ? calSnapshotError : snapshotError, snapBody = !isCal ? snapshotBody : null;
-  if (snap404) snapshot404Once = false;
+  const snapStatus = !isCal ? snapshotStatusOnce : 0, snapErr = isCal ? calSnapshotError : snapshotError, snapBody = !isCal ? snapshotBody : null;
+  if (snapStatus) snapshotStatusOnce = 0;
   const window = days ? {days: days === "all" ? null : Number(days)} : defaultWindow;
   const data = {version, filter: params.get("tool"), window, telemetry: {}, transcripts: {}, savings: {}, ...(scanningSnapshot ? {transcriptStatus: "scanning", scanProgress: {done: false, totalFiles: 10, scannedFiles: 3}} : {})}, fails = failing;
   if (isCal) {
@@ -73,7 +73,7 @@ const fetch = async (url, {signal}) => {
   });
   if (bodyLatency) return {ok: true, json: () => wait(bodyLatency)};
   const result = await wait(isCal ? calendarLatency : latency);
-  if (snap404) return {ok: false, status: 404};
+  if (snapStatus) return {ok: false, status: snapStatus};
   if (snapErr) return {ok: true, status: 200, json: async () => { throw snapErr; }};
   if (snapBody !== null) return {ok: true, status: 200, json: async () => snapBody};
   return {ok: true, json: async () => result};
@@ -173,14 +173,27 @@ SCENARIOS = {
     "foreign_json_snapshot": "await start(); S.snap = null; snapshotBody = {ok: true}; healthService = null;"
     " S.f.tool = 'b'; go(); await advance(5000);"
     " return {snapStayedNull: S.snap === null, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
-    "corrupt_snapshot_backs_off": "await start(); snapshotError = new SyntaxError('bad json'); change(); await advance(2000);"
+    "corrupt_snapshot_backs_off": "await start(); snapshotError = new SyntaxError('bad json'); change(); await advance(250);"
+    " const firstAttemptFetches = log.starts.length; await advance(1750);"
     " const keptTrying = S.es !== null && log.errors >= 1; snapshotError = null; version = 'fixed'; await advance(12000);"
-    " return {keptTrying, current: current(), idle: await idle()};",
-    "cal_corrupt_keeps_verified": "await start(); calSnapshotError = new SyntaxError('bad cal'); S.f.tool = 'b'; go(); connect(); await advance(500);"
-    " const stayedVerified = S.verified === 1; stream.listeners.progress({data: JSON.stringify({done: false})});"
-    " const progressAccepted = !scanBar.hidden; calSnapshotError = null; await advance(5000);"
-    " return {stayedVerified, progressAccepted, calendar: calendarCurrent(), idle: await idle()};",
-    "stale_snapshot_404_across_reconnect": "await start(); latency = 1000; snapshot404Once = true; change(); await advance(300);"
+    " return {firstAttemptFetches, keptTrying, current: current(), idle: await idle()};",
+    "cal_corrupt_keeps_verified": "await start(); const calBefore = log.calendars.length; healthLatency = 200; calSnapshotError = new SyntaxError('bad cal');"
+    " S.f.tool = 'b'; go(); connect(); await advance(150);"
+    " const verifiedDuringProbe = S.verified === 1 && S.healthGen === 0;"
+    " stream.listeners.progress({data: JSON.stringify({done: false})}); const progressDuringProbe = !scanBar.hidden;"
+    " await advance(200); const firstAttemptCalFetches = log.calendars.length - calBefore;"
+    " const stayedVerified = S.verified === 1 && S.healthGen === 0;"
+    " calSnapshotError = null; healthLatency = 0; await advance(5000);"
+    " return {verifiedDuringProbe, progressDuringProbe, firstAttemptCalFetches, stayedVerified, calendar: calendarCurrent(), idle: await idle()};",
+    "cal_corrupt_transient_health_keeps_verified": "await start(); calSnapshotError = new SyntaxError('bad cal'); healthStatus = 503;"
+    " S.f.tool = 'b'; go(); connect(); await advance(300);"
+    " const stayedVerified = S.verified === 1 && S.healthGen === 0;"
+    " calSnapshotError = null; healthStatus = 200; await advance(5000);"
+    " return {stayedVerified, calendar: calendarCurrent(), idle: await idle()};",
+    "stale_snapshot_404_across_reconnect": "await start(); latency = 1000; snapshotStatusOnce = 404; change(); await advance(300);"
+    " loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
+    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_snapshot_503_across_reconnect": "await start(); latency = 1000; snapshotStatusOnce = 503; change(); await advance(300);"
     " loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
     "stale_transport_across_reconnect": "await start(); latency = 1000; failing = true; change(); await advance(300);"
@@ -189,9 +202,19 @@ SCENARIOS = {
     "stale_health_404_across_reconnect": "await start(); healthLatency = 500; healthStatus = 404; loseStream(); connect(); await advance(200);"
     " healthStatus = 200; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_health_503_across_reconnect": "await start(); healthLatency = 500; healthStatus = 503; loseStream(); connect(); await advance(200);"
+    " healthStatus = 200; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
+    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_health_transport_across_reconnect": "await start(); healthLatency = 500; healthError = new TypeError('terminated'); loseStream(); connect(); await advance(200);"
+    " healthError = null; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
+    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
     "stale_health_mismatch_across_reconnect": "await start(); healthLatency = 500; healthService = null; loseStream(); connect(); await advance(200);"
     " healthService = 'agy-fast'; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "flapping_stream_caps_retries": "await start(); healthLatency = 100; loseStream(); connect(); await advance(150);"
+    " for (let i = 0; i < 12; i++) { await advance(80); loseStream(); connect(); }"
+    " const backedOff = log.errors >= 1 && S.es !== null; healthLatency = 0; version = 'settled'; await advance(5000);"
+    " return {backedOff, current: current(), idle: await idle()};",
     "interrupted_health": "await start(); healthError = new TypeError('terminated'); loseStream();"
     " version = 'after restart'; connect(); await advance(1500); const keptTrying = S.es !== null;"
     " healthError = null; await advance(5000); return {keptTrying, current: current(), idle: await idle()};",
@@ -312,10 +335,17 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_each_reconnect_refreshes(self) -> None:
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
-        self.check("stale_snapshot_404_across_reconnect", errors=0, stopped=False, current=True, idle=True)
-        self.check("stale_transport_across_reconnect", errors=0, stopped=False, current=True, idle=True)
-        self.check("stale_health_404_across_reconnect", errors=0, stopped=False, current=True, idle=True)
-        self.check("stale_health_mismatch_across_reconnect", errors=0, stopped=False, current=True, idle=True)
+        for scenario in (
+            "stale_snapshot_404_across_reconnect",
+            "stale_snapshot_503_across_reconnect",
+            "stale_transport_across_reconnect",
+            "stale_health_404_across_reconnect",
+            "stale_health_503_across_reconnect",
+            "stale_health_transport_across_reconnect",
+            "stale_health_mismatch_across_reconnect",
+        ):
+            with self.subTest(scenario=scenario):
+                self.check(scenario, errors=0, stopped=False, current=True, idle=True)
 
     def test_closed_stream_preserves_pending_work_and_reconnects(self) -> None:
         self.check("stream_full", finished=True, retried=True, fresh=True, idle=True)
@@ -422,14 +452,23 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("backoff_with_events", waits=steps)
         self.check("recovers", fresh=True, wait=500)
         self.check("interrupted_health", keptTrying=True, current=True, idle=True)
-        self.check("corrupt_snapshot_backs_off", keptTrying=True, current=True, idle=True)
+        self.check("corrupt_snapshot_backs_off", firstAttemptFetches=1, keptTrying=True, current=True, idle=True)
         self.check(
             "cal_corrupt_keeps_verified",
+            verifiedDuringProbe=True,
+            progressDuringProbe=True,
+            firstAttemptCalFetches=1,
             stayedVerified=True,
-            progressAccepted=True,
             calendar=True,
             idle=True,
         )
+        self.check(
+            "cal_corrupt_transient_health_keeps_verified",
+            stayedVerified=True,
+            calendar=True,
+            idle=True,
+        )
+        self.check("flapping_stream_caps_retries", backedOff=True, current=True, idle=True)
         self.check(
             "fetch_error_hides_scan_bar",
             wasVisible=True,
