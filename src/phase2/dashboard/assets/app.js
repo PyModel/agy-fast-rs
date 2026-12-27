@@ -672,8 +672,8 @@
     },
     rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};showWindow(s.window);const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal((S.win||S.defaultWin)==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;syncStatus(s)},
     getSnap=async(q,signal)=>{
+      let verifiedGen=-1;
       const stale={},
-      isObj=x=>!!x&&typeof x==="object"&&!Array.isArray(x),
       isSnap=s=>isObj(s)&&isObj(s.window)&&isObj(s.telemetry)&&isObj(s.transcripts)&&isObj(s.savings),
       isHealth=h=>isObj(h)&&h.ok===true&&h.service==="agy-fast",
       isStale=gen=>!signal.aborted&&gen!==S.healthGen,
@@ -681,39 +681,42 @@
         let r;
         try{r=await fetch(url,{cache:"no-store",signal})}
         catch(e){if(isStale(gen))return stale;throw e}
-        if(r.status===404){if(isStale(gen))return stale;if(!signal.aborted)stopLive();throw new Error("HTTP 404")}
-        if(!r.ok){if(isStale(gen))return stale;throw new Error("HTTP "+r.status)}
+        if(signal.aborted)throw new Error("Aborted");
+        if(r.status===404){if(gen!==S.healthGen)return stale;stopLive();throw new Error("HTTP 404")}
+        if(!r.ok){if(gen!==S.healthGen)return stale;throw new Error("HTTP "+r.status)}
         let j;
         try{j=await r.json()}
         catch(e){
-          if(e instanceof SyntaxError||e?.name==="SyntaxError")j=null;
-          else if(isStale(gen))return stale;
-          else throw e;
+          if(signal.aborted)throw e;
+          if(e instanceof SyntaxError||e?.name==="SyntaxError")return null;
+          if(gen!==S.healthGen)return stale;
+          throw e;
         }
         if(signal.aborted)throw new Error("Aborted");
         return j;
       },
-      verifyHealth=async gen=>{
+      verifyHealth=async(gen,commit)=>{
         const h=await readJson("/api/health",gen);
-        if(h===stale||isStale(gen))return 0;
+        if(signal.aborted)throw new Error("Aborted");
+        if(h===stale||gen!==S.healthGen)return 0;
         if(!isHealth(h)){stopLive();throw new Error("Incompatible dashboard server")}
+        if(commit){S.verified=1;verifiedGen=gen}
         return 1;
       };
-      let verifiedGen=-1;
       for(let tries=0;tries<8;tries++){
-        if(!S.verified){
-          const gen=S.healthGen;
-          if(!await verifyHealth(gen))continue;
-          S.verified=1;verifiedGen=gen;
-        }
+        if(!S.verified&&!await verifyHealth(S.healthGen,1))continue;
+        if(signal.aborted)throw new Error("Aborted");
+        if(!S.verified)continue;
         const gen=S.healthGen,s=await readJson("/api/snapshot"+(q?"?"+q:""),gen);
+        if(signal.aborted)throw new Error("Aborted");
         if(s===stale)continue;
         if(isSnap(s))return s;
-        if(isStale(gen))continue;
-        if(verifiedGen===gen||await verifyHealth(gen))throw new Error("Invalid snapshot JSON");
+        if(gen!==S.healthGen)continue;
+        if(verifiedGen===gen||await verifyHealth(gen,0))throw new Error("Invalid snapshot JSON");
       }
       throw new Error("Stream reconnecting");
     },
+    isObj=x=>!!x&&typeof x==="object"&&!Array.isArray(x),
     // Only a user selection may set S.win. Adding days to a request discards the server's
     // original --since and --until, even when the number of days matches a preset.
     showWindow=w=>{
@@ -816,7 +819,7 @@
       if(S.streamLost)unverify();
       closeStream();
       const q=qs(),es=S.es=new EventSource("/api/events"+(q?"?"+q:""));
-      on(es,"progress",e=>{if(S.es!==es||!liveConnected()||!S.snap||S.feedErr)return;try{const p=JSON.parse(e.data);if(!p||typeof p!=="object"||Array.isArray(p))return;pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
+      on(es,"progress",e=>{if(S.es!==es||!liveConnected()||!S.snap||S.feedErr)return;try{const p=JSON.parse(e.data);if(!isObj(p))return;pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
       // The server sends this for each connection too. So a reconnect also refreshes the page when a
       // new server process reports the same version numbers as the old one.
       on(es,"versions",()=>{if(S.es===es)feed.mark()});

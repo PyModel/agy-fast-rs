@@ -31,11 +31,11 @@ const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scannin
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; void s.transcripts.totals; void s.telemetry.summary; void s.savings.measuredDirect; shown = s.version; log.rendered++; /* render window */ /* render status */ };
-let missingApi = false, snapshotStatusOnce = 0, snapshotError = null, snapshotBody = null, calSnapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0;
+let missingApi = false, snapshotStatusOnce = 0, snapshotError = null, snapshotBody = null, calSnapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0, healthQueue = [];
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
-    const fails = failing, status = healthStatus, okField = healthOk, svc = healthService, err = healthError;
+    const fails = failing, status = healthStatus, okField = healthOk, svc = healthService, err = healthError, queued = healthQueue.length ? healthQueue.shift() : null;
     if (signal.aborted) throw new Error("aborted");
     if (healthLatency) await new Promise((resolve, reject) => {
       const timer = setTimeout(() => signal.aborted ? reject(new Error("aborted")) : resolve(), healthLatency);
@@ -45,6 +45,7 @@ const fetch = async (url, {signal}) => {
     if (fails) throw new Error("no reply");
     if (status !== 200) return {ok: false, status};
     if (err) return {ok: true, status: 200, json: async () => { throw err; }};
+    if (queued !== null) return {ok: true, status: 200, json: async () => queued};
     return {ok: true, status: 200, json: async () => (svc ? {ok: okField, service: svc} : {ok: okField})};
   }
   urls.push(url);
@@ -219,17 +220,21 @@ SCENARIOS = {
     " stream.listeners.progress({data: JSON.stringify({done: false, totalFiles: 10, scannedFiles: 5})});"
     " const stayedHidden = !!scanBar.hidden && log.liveUiUpdates === 0 && !!errorBanner; failing = false; await advance(2000);"
     " return {hiddenOnError, stayedHidden, restoredOnRecovery: !scanBar.hidden && !errorBanner, idle: await idle()};",
-    "progress_ignored_without_snapshot_or_non_object": "await start(); snapshotError = new SyntaxError('bad'); healthStatus = 503; S.f.tool = 'b'; go(); await advance(100);"
-    " log.liveUiUpdates = 0; foreignPush(); stream.listeners.progress({data: '[]'}); stream.listeners.progress({data: 'false'});"
-    " const blocked = !!scanBar.hidden && log.liveUiUpdates === 0 && S.snap === null;"
-    " snapshotError = null; healthStatus = 200; await advance(3000); log.liveUiUpdates = 0;"
-    " stream.listeners.progress({data: '[]'}); stream.listeners.progress({data: 'false'});"
+    "concurrent_stop_during_health_keeps_unverified": "await start(); loseStream(); healthLatency = 50;"
+    " healthQueue = [{ok: true, service: 'agy-fast'}, {ok: false, service: 'other'}];"
+    " log.rendered = log.errors = log.liveUiUpdates = 0; feed.start(); calFeed.start(); await advance(500);"
+    " return {verified: S.verified, live: !!liveConnected(), rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "progress_ignored_without_snapshot_or_non_object": "await start(); latency = 500; S.f.tool = 'b'; go(); await advance(100);"
+    " log.liveUiUpdates = 0; foreignPush();"
+    " const blockedWhileLoading = S.verified === 1 && S.feedErr === 0 && S.snap === null && !!scanBar.hidden && log.liveUiUpdates === 0;"
+    " latency = 20; await advance(1000); log.liveUiUpdates = 0;"
+    " stream.listeners.progress({data: '[]'}); stream.listeners.progress({data: 'false'}); stream.listeners.progress({data: 'null'}); stream.listeners.progress({data: '123'});"
     " const badPayloadsIgnored = !!scanBar.hidden && log.liveUiUpdates === 0;"
-    " return {blocked, badPayloadsIgnored, current: current(), idle: await idle()};",
+    " return {blockedWhileLoading, badPayloadsIgnored, current: current(), idle: await idle()};",
     "flapping_stream_caps_retries": "await start(); healthLatency = 100; loseStream(); connect(); await advance(150);"
     " for (let i = 0; i < 12; i++) { await advance(80); loseStream(); connect(); }"
-    " const backedOff = log.errors >= 1 && S.es !== null; healthLatency = 0; version = 'settled'; await advance(5000);"
-    " return {backedOff, current: current(), idle: await idle()};",
+    " const capped = log.errors >= 1 && S.es !== null; healthLatency = 0; version = 'settled'; await advance(5000);"
+    " return {capped, current: current(), idle: await idle()};",
     "interrupted_health": "await start(); healthError = new TypeError('terminated'); loseStream();"
     " version = 'after restart'; connect(); await advance(1500); const keptTrying = S.es !== null;"
     " healthError = null; await advance(5000); return {keptTrying, current: current(), idle: await idle()};",
@@ -446,6 +451,15 @@ class DashboardRefreshTests(unittest.TestCase):
             idle=True,
         )
         self.check(
+            "concurrent_stop_during_health_keeps_unverified",
+            verified=0,
+            live=False,
+            rendered=0,
+            errors=1,
+            stopped=True,
+            idle=True,
+        )
+        self.check(
             "stop_without_disconnect_hides_scan_bar",
             wasVisible=True,
             hiddenAfterStop=True,
@@ -484,7 +498,7 @@ class DashboardRefreshTests(unittest.TestCase):
             calendar=True,
             idle=True,
         )
-        self.check("flapping_stream_caps_retries", backedOff=True, current=True, idle=True)
+        self.check("flapping_stream_caps_retries", capped=True, current=True, idle=True)
         self.check(
             "progress_ignored_during_fetch_error",
             hiddenOnError=True,
@@ -494,7 +508,7 @@ class DashboardRefreshTests(unittest.TestCase):
         )
         self.check(
             "progress_ignored_without_snapshot_or_non_object",
-            blocked=True,
+            blockedWhileLoading=True,
             badPayloadsIgnored=True,
             current=True,
             idle=True,
