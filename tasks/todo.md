@@ -1,3 +1,15 @@
+# Workflow trigger guards and tracker cleanup
+
+Branch `fix/workflow-pr-title-guards` from `5544fae`. Prevent duplicate `PR Title` check runs on non-title PR edits, harden PR title and release workflow scripts, and reconcile completed tracker checkboxes. Scope ends at the PR and its checks.
+
+- [x] F01. Skip `jobs.pr-title` in `.github/workflows/pr-title.yml` on `pull_request: edited` events unless `title` changed (`github.event.changes.title != null`), drop unused `contents: read` job permission, use locale-independent ASCII lowercase scope matching, reject control characters/newlines and whitespace-only subjects, and percent-encode workflow-command delimiters in `::error::` output.
+- [x] F02. Require `github.event.workflow_run.conclusion == 'success'` on `Release` `workflow_run` events in `.github/workflows/docs.yml` (matching `post-release.yml` and `homebrew-tap.yml`), and escape `` `pymodel-release-bot` `` backticks in `.github/workflows/release-please.yml` (`SC2006`).
+- [x] F03. Add fail-before-fix offline workflow, bash-validator, and CodeRabbit contract tests in `scripts/test_workflow_configs.py` and `scripts/test_release_scripts.py`, and check off the two verified-merged items from PRs `#79`–`#84` and `#96` in `tasks/todo.md`.
+- [x] F04. Add schema-v2-verified `.coderabbit.yaml` (`review_status: false`, `auto_pause_after_reviewed_commits: 25`, `review_progress: true`, `commit_status: true`, `auto_approvals.enabled: false`, `REVIEW.md`/`CONTRIBUTING.md`/`SECURITY.md`/`docs/ARCHITECTURE.md` guidelines, skip filters, and `"No AI attribution"` check).
+- [x] V01. Pass CodeRabbit schema-v2 validation, `yamllint -d default --strict`, `./scripts/check.sh`, `actionlint`, and two-axis `/code-review`.
+
+Track hosted PR checks, CodeRabbit status, and body-edit skip verification on the PR.
+
 # Telemetry schema simplification and dashboard health verification
 
 Branch `fix/telemetry-clean-start` from `d262865`. Simplify local telemetry to one clean schema without `v2` naming or backward-compatibility shims. Scope ends at the PR and its checks.
@@ -163,7 +175,7 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 
 - [x] Preserve delta tracking, range validation, and spill output across the base merge.
 - [x] Verify review findings and run the repository gate on each updated branch.
-- [ ] Confirm remote checks and review status for each published head.
+- [x] Confirm remote checks and review status for each published head.
 
 ## Search and telemetry accuracy (2026-12-26)
 
@@ -173,4 +185,4 @@ Branch: `fix/session-perf-and-robustness` (PR #65).
 - [x] `AGYF-04` Rejected arguments are recorded as `protocol_error`, not as `timeout`.
 - [x] `AGYF-05` A failed call records no saved round trips, except when only a check failed.
 - [x] `AGYF-06` The release archive contains every file that an update installs, `SKILL.md` included.
-- [ ] `V2` The replay of live searches has no wrong `(no matches)`, `./scripts/check.sh` passes, and the PR checks are green.
+- [x] `V2` The replay of live searches has no wrong `(no matches)`, `./scripts/check.sh` passes, and the PR checks are green.

@@ -128,7 +128,7 @@ jobs:
         run: |
           {
             echo "### Release Please Summary"
-            echo "- **Bot token (`pymodel-release-bot`):** ${USED_BOT:-false}"
+            echo "- **Bot token (\`pymodel-release-bot\`):** ${USED_BOT:-false}"
             echo "- **Release PR updated/created:** ${PRS_CREATED:-false}"
             echo "- **Draft release created:** ${RELEASE_CREATED:-false}"
             if [[ -n "${TAG_NAME:-}" ]]; then
