@@ -164,6 +164,47 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn dashboard_reuse_requires_the_current_api_and_default_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (initial_window, reusable) in [
+        (DashboardServerConfig::default().initial_window, true),
+        (DashboardTimeWindow::default(), false),
+        (
+            DashboardTimeWindow {
+                days: Some(7),
+                until_ms: Some(1),
+                since_ms: None,
+            },
+            false,
+        ),
+    ] {
+        let mut server = DashboardServer::start(DashboardServerConfig {
+            port: Some(0),
+            initial_window,
+            sources: DashboardDataSources {
+                telemetry_sources: Some(Vec::new()),
+                transcript_roots: Some(Vec::new()),
+                telemetry_enabled: Some(true),
+            },
+            ..DashboardServerConfig::default()
+        })?;
+        let addr = server.addr();
+        let (status, _, body) = http_request(addr, "GET", "/api/health", &[])?;
+        assert!(status.contains("200"));
+        let health: Value = serde_json::from_str(&body)?;
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["dashboardApi"], "agy-fast/v2");
+        assert_eq!(health["defaultWindow"], reusable);
+        for path in ["/api/snapshot", "/api/events"] {
+            let (st, _, _) = http_request(addr, "HEAD", path, &[])?;
+            assert!(st.contains("404"), "{path} returned {st}");
+        }
+        server.shutdown();
+    }
+    Ok(())
+}
+
+#[test]
 fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std::error::Error>> {
     let telem_root = tempfile::tempdir()?;
     let brain_root = tempfile::tempdir()?;
@@ -189,7 +230,7 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
         initial_bytes < 256,
         "expected compact SSE versions payload, got {initial_bytes} B"
     );
-    let (status, _, body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+    let (status, _, body) = http_request(server.addr(), "GET", "/api/v2/snapshot", &[])?;
     assert!(status.contains("200"), "unexpected status: {status}");
     let initial: DashboardSnapshot = serde_json::from_str(&body)?;
     assert_eq!(initial.telemetry.summary.calls, 0);
@@ -222,7 +263,7 @@ fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std:
         };
         latencies.push(started.elapsed());
         last_tv = next_ver.telemetry_version;
-        let (st, _, snap_body) = http_request(server.addr(), "GET", "/api/snapshot", &[])?;
+        let (st, _, snap_body) = http_request(server.addr(), "GET", "/api/v2/snapshot", &[])?;
         assert!(st.contains("200"), "unexpected status: {st}");
         let updated: DashboardSnapshot = serde_json::from_str(&snap_body)?;
         assert_eq!(updated.telemetry.summary.calls, k);
@@ -291,7 +332,7 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
     assert!(st.contains("403"), "expected 403 for bad Origin, got {st}");
     let (st, _, _) = http_request(addr, "GET", "/", &[("Sec-Fetch-Site", "cross-site")])?;
     assert!(st.contains("403"), "expected 403 for cross-site, got {st}");
-    let (st, _, _) = http_request(addr, "POST", "/api/snapshot", &[])?;
+    let (st, _, _) = http_request(addr, "POST", "/api/v2/snapshot", &[])?;
     assert!(st.contains("405"), "expected 405 for POST, got {st}");
     let (st, _, _) = http_request(addr, "GET", "/../../etc/passwd", &[])?;
     assert!(st.contains("404"), "expected 404 for traversal, got {st}");
@@ -315,7 +356,7 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
         );
     }
 
-    for path in ["/", "/app.css", "/app.js", "/api/snapshot?sync=1"] {
+    for path in ["/", "/app.css", "/app.js", "/api/v2/snapshot?sync=1"] {
         let (st, head, body) = http_request(addr, "GET", path, &[])?;
         assert!(st.contains("200"), "{path} returned {st}");
         let lower_head = head.to_ascii_lowercase();
@@ -349,7 +390,7 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
             !body.contains("/Users/alice/"),
             "raw user path leaked in {path}"
         );
-        if path == "/api/snapshot?sync=1" {
+        if path == "/api/v2/snapshot?sync=1" {
             let snap: DashboardSnapshot = serde_json::from_str(&body)?;
             let rt = snap.runtime.ok_or("missing runtime metadata on snapshot")?;
             assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));
@@ -359,8 +400,8 @@ fn security_headers_host_origin_checks_zero_urls_redaction_and_readonly()
         }
     }
     for surf_q in [
-        "/api/snapshot?sync=1&surface=mcp",
-        "/api/snapshot?sync=1&surface=Desktop%202.0",
+        "/api/v2/snapshot?sync=1&surface=mcp",
+        "/api/v2/snapshot?sync=1&surface=Desktop%202.0",
     ] {
         let (st, _, body) = http_request(addr, "GET", surf_q, &[])?;
         assert!(st.contains("200"), "{surf_q} returned {st}");
@@ -652,7 +693,7 @@ fn transient_skipped_file_retried_and_telemetry_read_errors_reported()
             },
             poll_interval_ms: 50,
         })?;
-        let (st, _, body) = http_request(server.addr(), "GET", "/api/snapshot?sync=1", &[])?;
+        let (st, _, body) = http_request(server.addr(), "GET", "/api/v2/snapshot?sync=1", &[])?;
         server.shutdown();
         fs::set_permissions(&seg_path, fs::Permissions::from_mode(0o644))?;
         assert!(st.contains("200"), "unexpected status: {st}");
@@ -706,7 +747,7 @@ fn non_initial_cached_window_refreshes_and_window_cache_stays_bounded()
     let addr = server.addr();
 
     // Load a non-initial window (`since=2026-12-18`) and check initial totals.
-    let q = "/api/snapshot?sync=1&since=2026-12-18T00:00:00Z";
+    let q = "/api/v2/snapshot?sync=1&since=2026-12-18T00:00:00Z";
     let (st, _, body1) = http_request(addr, "GET", q, &[])?;
     assert!(st.contains("200"), "unexpected status: {st}");
     let snap1: DashboardSnapshot = serde_json::from_str(&body1)?;
@@ -742,7 +783,7 @@ fn non_initial_cached_window_refreshes_and_window_cache_stays_bounded()
 
     // Request more distinct windows than MAX_CACHED_WINDOWS (4) and ensure all still serve 200.
     for day in 10..=16 {
-        let wq = format!("/api/snapshot?sync=1&since=2026-12-{day:02}T00:00:00Z");
+        let wq = format!("/api/v2/snapshot?sync=1&since=2026-12-{day:02}T00:00:00Z");
         let (wst, _, wbody) = http_request(addr, "GET", &wq, &[])?;
         assert!(wst.contains("200"), "{wq} returned {wst}");
         let wsnap: DashboardSnapshot = serde_json::from_str(&wbody)?;
@@ -784,7 +825,7 @@ fn stale_default_relative_window_refreshes_on_explicit_days_query()
     })?;
     let addr = server.addr();
 
-    let (st, _, body) = http_request(addr, "GET", "/api/snapshot?sync=1&days=7", &[])?;
+    let (st, _, body) = http_request(addr, "GET", "/api/v2/snapshot?sync=1&days=7", &[])?;
     assert!(st.contains("200"), "unexpected status: {st}");
     let snap: DashboardSnapshot = serde_json::from_str(&body)?;
     let got_since = snap.window.since_ms.ok_or("missing since_ms")?;
@@ -798,15 +839,15 @@ fn stale_default_relative_window_refreshes_on_explicit_days_query()
         "expected since near {expected_since}, got {got_since}"
     );
 
-    // Bare `/api/snapshot` without `?days=` must also resolve to the live rolling window
+    // Bare `/api/v2/snapshot` without `?days=` must also resolve to the live rolling window
     // so startup and explicit `?days=7` viewers never diverge or ping-pong the shared slot.
-    let (st_bare, _, body_bare) = http_request(addr, "GET", "/api/snapshot?sync=1", &[])?;
+    let (st_bare, _, body_bare) = http_request(addr, "GET", "/api/v2/snapshot?sync=1", &[])?;
     assert!(st_bare.contains("200"), "unexpected status: {st_bare}");
     let snap_bare: DashboardSnapshot = serde_json::from_str(&body_bare)?;
     let got_bare_since = snap_bare.window.since_ms.ok_or("missing bare since_ms")?;
     assert!(
         (got_bare_since - got_since).abs() <= 60_000,
-        "bare /api/snapshot ({got_bare_since}) must match ?days=7 ({got_since})"
+        "bare /api/v2/snapshot ({got_bare_since}) must match ?days=7 ({got_since})"
     );
 
     server.shutdown();
@@ -870,7 +911,7 @@ fn concurrent_polling_never_poisons_cached_snapshot_on_refresh()
     })?;
     let addr = server.addr();
 
-    let q = "/api/snapshot?sync=1&since=2026-12-18T00:00:00Z";
+    let q = "/api/v2/snapshot?sync=1&since=2026-12-18T00:00:00Z";
     let base_tokens = 1000 + filler_count * 10;
     let (st, _, body0) = http_request(addr, "GET", q, &[])?;
     assert!(st.contains("200"), "unexpected status: {st}");

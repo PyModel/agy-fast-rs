@@ -517,14 +517,12 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
             .map(|ms| u64::try_from(ms).unwrap_or(0)),
         ..crate::phase2::telemetry::TelemetryFilter::default()
     };
-    let recs = suggest::generate_tuning_recommendations_for_window(
-        metrics.as_ref(),
-        None,
-        &telemetry_filter,
-    );
+    let (recs, coverage) =
+        suggest::recommendations_with_coverage(metrics.as_ref(), None, &telemetry_filter);
     if as_json {
         let payload = serde_json::json!({
             "sessionsAnalyzed": sessions_analyzed,
+            "telemetryCoverage": coverage,
             "recommendations": recs,
         });
         match serde_json::to_string_pretty(&payload) {
@@ -534,12 +532,18 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
                 return 1;
             }
         }
-    } else if sessions_analyzed == 0 {
-        println!(
-            "# agy-fast Tuning Advisor\n\nNo matching sessions analyzed. Pass an explicit transcript path, use --local, or adjust --days / --since / --until (or run `agy-fast doctor --tune` for live config checks)."
-        );
     } else {
-        print!("{}", suggest::format_recommendations_markdown(&recs));
+        if sessions_analyzed == 0 && recs.is_empty() {
+            println!("# agy-fast Tuning Advisor");
+        } else {
+            print!("{}", suggest::format_recommendations_markdown(&recs));
+        }
+        if sessions_analyzed == 0 {
+            println!(
+                "\nNo matching sessions analyzed. Pass an explicit transcript path, use --local, or adjust --days / --since / --until (or run `agy-fast doctor --tune` for live config checks)."
+            );
+        }
+        println!("\n{coverage}");
     }
     0
 }

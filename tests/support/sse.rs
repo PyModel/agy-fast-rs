@@ -6,7 +6,7 @@ pub fn connect(addr: SocketAddr) -> std::io::Result<BufReader<TcpStream>> {
     let mut stream = TcpStream::connect(addr)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     let req = format!(
-        "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+        "GET /api/v2/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
         addr.port()
     );
     stream.write_all(req.as_bytes())?;

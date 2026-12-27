@@ -208,7 +208,7 @@ struct CachedSerializedJson {
     last_used: AtomicU64,
 }
 
-/// Bounded LRU cache of zero-copy (`Arc<str>`) serialized unfiltered `/api/snapshot` JSON payloads.
+/// Bounded LRU cache of zero-copy (`Arc<str>`) serialized unfiltered `/api/v2/snapshot` JSON payloads.
 pub(super) struct SnapshotJsonCache {
     initial_key: WindowCacheKey,
     max_windows: usize,

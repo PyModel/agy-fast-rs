@@ -672,7 +672,8 @@
     },
     rTab=s=>({tools:rTools,models:rModels,sessions:rSess,diagnostics:rDiag})[S.tab](s),sTab=t=>{S.tab=t;Q(".tab-btn").forEach(x=>{const o=x.dataset.tab===t;x.classList.toggle("on",o);sa(x,"aria-selected",o+"")});["tools","models","sessions","diagnostics"].forEach((n,i)=>$("p"+i).hidden=n!==t);if(S.snap)rTab(S.snap)},ren=s=>{S.snap=s;$("btn-export-json").disabled=0;const t=s.transcripts.totals||{},u=s.telemetry.summary||{},m=s.savings.measuredDirect||{},d=s.savings.modeledTurnElimination||{},av=s.availableFilters||{};showWindow(s.window);const cf=d.confidence||"unavailable",cfl=cf[0].toUpperCase()+cf.slice(1),tg=s.timings||{},pr=s.scanProgress||{},wl=(s.window&&s.window.label)||"Window";for(const[k,v]of Object.entries({wb:wl,wb2:wl,kt:fc(t.totalTokens),kts:`${fi(t.sessions)} sess · ${fi(t.llmTurns)} turns`,kh:Math.round(N(t.cacheHitRate)*100)+"%",khs:`${fc(t.cacheReadTokens)} hit · ${fc(t.inputTokens)} in`,km:fi(m.tokensSaved),kmm:`${fi(u.calls)} calls · ${fx(m.compressionRatio)} · ${fi(m.roundTripsSaved)} RT · ${f1(m.concurrencySavedMs)}ms`,kmf:"Measured: "+(m.formula||""),koc:cfl,ko:`${fc(d.uncachedInputTokensFloor)} – ${fc(d.totalContextTokensCeiling)}`,kom:`${fi(d.avoidedTurnsEstimate)} avoided · ${f2(d.withTurnsPer10Ops)} vs ${f2(d.withoutTurnsPer10Ops)}/10`,kof:"Modeled: "+(d.formula||""),kan:s.savings.accountingNote||"",ftm:`t ${f1(tg.telemetryMs)} w ${f1(tg.walkMs)} p ${f1(tg.parseMs)} a ${f1(tg.aggregateMs)}ms · ${fi(pr.filesCached)}c/${fi(pr.filesParsed)}p`}))T(k,v);ps("fm",av.models,S.f.model,"All models");ps("fs",av.hostSurfaces,S.f.hostSurface,"All");ps("ft",av.tools,S.f.tool,"All tools");syncDd();rBreak(t);S.cMap=rUsage(s);rCal((S.win||S.defaultWin)==="all"||S.off?s:S.cal||s,S.cMap);rTab(s);pg(s.scanProgress,s.transcriptStatus);const cn=s.conservation||{},cb=$("fc"),te=N(s.telemetry.telemetryReadErrors),sk=N(s.transcripts.skippedFilesCount),p2=[];if(te>0)p2.push(fi(te)+" err");if(sk>0)p2.push(fi(sk)+" skip");cb.className="pl mn "+(!cn.ok?"r":p2.length?"a":"g");cb.textContent=(cn.ok?`Conservation: 0 drift (${fi((cn.checks||[]).length)})`:`Drift: ${fi(cn.driftCount)}`)+(p2.length?` · Partial (${p2.join(",")})`:"");updateDot(s);const hTxt=S.off?"Offline":location.host||"127.0.0.1";T("host",hTxt);const ep0=q1(D,".ep");if(ep0)ep0.title=S.off?"Offline export":"Loopback: "+hTxt;st(S.off?"offline":s.transcriptStatus==="scanning"?"scanning":"live",S.off?"Offline export":s.transcriptStatus==="scanning"?"Scanning":"Live · SSE")},
     getSnap=async(q,signal)=>{
-      const r=await fetch("/api/snapshot"+(q?"?"+q:""),{cache:"no-store",signal});
+      const r=await fetch("/api/v2/snapshot"+(q?"?"+q:""),{cache:"no-store",signal});
+      if(r.status===404&&!signal.aborted)stopLive();
       if(!r.ok)throw new Error("HTTP "+r.status);
       return r.json();
     },
@@ -749,21 +750,30 @@
       if(k===S.calKey){calFeed.mark();return}
       S.calKey=k;calFeed.start();
     },
+    stopLive=()=>{
+      S.es?.close();S.es=null;
+      feed.cancel();clearCal();
+      st("error","Disconnected");
+      er("Live updates stopped. Reload the dashboard from the running plugin.");
+    },
     con=()=>{
       if(typeof EventSource==="undefined")return;
       if(S.es)S.es.close();
-      const q=qs(),es=S.es=new EventSource("/api/events"+(q?"?"+q:""));
+      const q=qs(),es=S.es=new EventSource("/api/v2/events"+(q?"?"+q:""));
       on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
       // The server sends this for each connection too. So a reconnect also refreshes the page when a
       // new server process reports the same version numbers as the old one.
-      // Older servers send full snapshots instead. Treat both events as a change notification.
-      for(const event of ["versions","snapshot"])on(es,event,()=>{if(S.es===es)feed.mark()});
+      on(es,"versions",()=>{if(S.es===es)feed.mark()});
       es.onopen=()=>{
         if(S.es!==es)return;
         feed.wake();
         if(S.snap){er("");const sc=S.snap.transcriptStatus==="scanning";st(sc?"scanning":"live",sc?"Scanning":"Live")}
       };
-      es.onerror=()=>{if(S.es===es)st("error","Reconnecting…")};
+      es.onerror=()=>{
+        if(S.es!==es)return;
+        if(es.readyState===EventSource.CLOSED)stopLive();
+        else st("error","Reconnecting…");
+      };
     },
     go=()=>{
       if(S.off)return;

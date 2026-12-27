@@ -472,7 +472,7 @@ impl DashboardServer {
 
         // Capture fingerprint before preload so events appended during preload trigger a reload.
         let initial_fp = compute_telemetry_fingerprint(&telem_sources);
-        // Preload NDJSON telemetry synchronously so initial `/` and `/api/snapshot` respond in < 50 ms.
+        // Preload NDJSON telemetry synchronously so initial `/` and `/api/v2/snapshot` respond in < 50 ms.
         let (initial_stores, initial_ms) = state.read_telemetry_now();
         if let Ok(mut g) = state.telemetry_stores.write() {
             *g = initial_stores;
@@ -764,12 +764,16 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
             let _ = write_simple_response(&mut stream, "200 OK", ct, body, head_only);
         }
         "/api/health" => {
-            let body = format!(
-                "{{\"ok\":true,\"transcriptReady\":{},\"telemetryVersion\":{},\"transcriptVersion\":{}}}",
-                state.transcript_ready.load(Ordering::Acquire),
-                state.telemetry_version.load(Ordering::Acquire),
-                state.transcript_version.load(Ordering::Acquire),
-            );
+            let window = state.initial_window;
+            let body = serde_json::json!({
+                "ok": true,
+                "dashboardApi": "agy-fast/v2",
+                "defaultWindow": window.days == Some(7) && window.until_ms.is_none(),
+                "transcriptReady": state.transcript_ready.load(Ordering::Acquire),
+                "telemetryVersion": state.telemetry_version.load(Ordering::Acquire),
+                "transcriptVersion": state.transcript_version.load(Ordering::Acquire),
+            })
+            .to_string();
             let _ = write_simple_response(
                 &mut stream,
                 "200 OK",
@@ -778,7 +782,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
                 head_only,
             );
         }
-        "/api/snapshot" => {
+        "/api/v2/snapshot" => {
             let (filter, sync) = match parse_query_filter(&req.query, state.initial_window) {
                 Ok(parsed) => parsed,
                 Err(msg) => {
@@ -806,10 +810,12 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
                 }
             }
         }
-        "/api/events" if !head_only => match parse_query_filter(&req.query, state.initial_window) {
-            Ok((filter, _)) => handle_sse(stream, state, filter.window),
-            Err(msg) => write_json_error(&mut stream, &msg, false),
-        },
+        "/api/v2/events" if !head_only => {
+            match parse_query_filter(&req.query, state.initial_window) {
+                Ok((filter, _)) => handle_sse(stream, state, filter.window),
+                Err(msg) => write_json_error(&mut stream, &msg, false),
+            }
+        }
         _ => {
             respond_text(&mut stream, "404 Not Found", b"Not Found", head_only);
         }

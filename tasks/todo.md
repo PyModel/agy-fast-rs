@@ -4,10 +4,13 @@ Branch `fix/telemetry-clean-start` from `d262865`. Start each local store empty 
 
 - [x] F01. Isolate new calls, losses and hook observations from earlier writers, reads, pruning, rotations and dashboard updates.
 - [x] F02. Validate the schema, hook transport and record size. Remove historical error and latency inference. Preserve measured verification time and failure accounting.
-- [x] V01. Two temporary profiles passed mixed writes, restarts and pruning in both directions. Chromium verified the cutoff, clear, reload and restore. The local gate passed 784 Rust tests and 83 Python tests.
+- [x] V01. Two temporary profiles passed mixed writes, restarts and pruning in both directions. Chromium verified the cutoff, clear, reload and restore. The local gate passed 786 Rust tests and 83 Python tests.
 - D01. Prefix both streams and their locks. A suffix overlaps old rotation patterns. There is no import, deletion or first-run flag.
 - D02. Scope the error cutoff to the same generation. Keep other dashboard preferences and transcript history separate.
 - D03. Use recorded errors and measured net latency. A shortened summary or compressed response cannot prove the cause or duration.
+- [x] F03. Require a matching dashboard API and a default window before reuse. Version both live endpoints. Stop refresh on a server change and ask for a reload.
+- [x] F04. Report telemetry coverage in tuning advice. Do not infer health from an empty recommendation list.
+- D04. Keep live requests on one API generation. Reject incompatible responses before rendering data or applying a browser cutoff.
 - V02. Record the release replay and hosted results on the PR for the tested commit.
 
 # Telemetry integrity and edit diagnostics

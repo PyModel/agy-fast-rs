@@ -308,7 +308,7 @@ pub(super) fn parse_query_filter(
     } else if let Some(d) = default_window.days
         && default_window.until_ms.is_none()
     {
-        // Keep bare `/api/snapshot` aligned with explicit `?days=N` so open tabs never
+        // Keep bare `/api/v2/snapshot` aligned with explicit `?days=N` so open tabs never
         // drift to stale launch-time bounds or ping-pong the shared RelativeDays cache slot.
         resolve_relative_days_window(d, None, default_window)
     } else {

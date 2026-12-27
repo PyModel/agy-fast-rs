@@ -148,11 +148,11 @@ A cache hit is a search, outline or slice that reused an index or a parsed file 
 
 On wide screens, use the menu button beside the logo to collapse the sidebar to icons or expand it. On narrow screens (`920 px` or less), the menu starts closed; use the menu button to open or close the navigation, or select a section to close it.
 
-In **Diagnostics → Errors**, **Clear old errors** hides errors through the newest listed timestamp across all filters. **Show all errors** restores them. The dashboard remembers the cutoff in this browser for the same address and port. New errors, skipped files and read failures still light the Diagnostics dot (and the menu button while the narrow menu is closed). Counts, telemetry files and exports stay intact. In an offline report, clearing lasts until you reload the page.
+In **Diagnostics → Errors**, **Clear old errors** hides errors through the newest listed timestamp across all filters. **Show all errors** restores them. The browser remembers the cutoff for this telemetry generation, address and port. Live tabs use `/api/v2/snapshot` and `/api/v2/events`. If the server changes generations, reopen the dashboard from the running plugin. New errors, skipped files and read failures still light the Diagnostics dot (and the menu button while the narrow menu is closed). Counts, telemetry files and exports stay intact. In an offline report, clearing lasts until you reload the page.
 
 Use the bug icon on any error row or **Report issue** in the **Errors** header to draft a GitHub bug report locally. The composer lets you review and edit the title, Markdown body, and optional context before anything leaves `127.0.0.1`, warns if the draft contains path-like, email-like, or credential-like text, links to similar GitHub issues, copies Markdown with offline fallback, and switches to a short prefill URL when a draft exceeds the GitHub URL budget. It stays open during live SSE refreshes and works identically in offline `--export` reports without mutating local telemetry.
 
-Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a running default-window server, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
+Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a default-window server that identifies itself as `agy-fast/v2` at `/api/health`, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
@@ -213,6 +213,8 @@ Generate local, evidence-backed configuration recommendations from Antigravity t
 agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
+
+`benchmark suggest --json` reports `telemetryCoverage.status` as `analyzed`, `partial`, `noCalls`, `disabled` or `readError`. Analyzed and partial results include the number of matching calls. A new store can have no calls even when transcripts contain sessions. An empty recommendation list does not establish that telemetry checks passed.
 
 ## MCP Protocol Capabilities
 

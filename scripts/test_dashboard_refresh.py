@@ -29,7 +29,9 @@ const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.er
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ };
+let missingApi = false;
 const fetch = async (url, {signal}) => {
+  if (missingApi) return {ok: false, status: 404};
   urls.push(url);
   const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
   const isCal = days === "all" && S.win !== "all";
@@ -56,7 +58,7 @@ const fetch = async (url, {signal}) => {
   const result = await wait(isCal ? calendarLatency : latency);
   return {ok: true, json: async () => result};
 };
-class EventSource { constructor(url) { events.push(url); this.listeners = {}; stream = this; } close() {} }
+class EventSource { static CLOSED = 2; constructor(url) { events.push(url); this.listeners = {}; stream = this; } close() {} }
 const settle = async () => { for (let i = 0; i < 20; i++) await null; };
 const advance = async ms => {
   const end = now + ms;
@@ -92,9 +94,11 @@ SCENARIOS = {
     " return {fetches: log.starts.length, current: current()};",
     "reconnect_during_fetch": "await start(); latency = 1000; change(); await advance(300); stream.onerror(); version = 'other data'; connect();"
     " await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
-    "legacy_reconnect": "await start(); stream.onerror(); version++; stream.onopen(); stream.listeners.snapshot?.({data: '{}'});"
-    " await advance(500); const fresh = current(); version++; stream.listeners.snapshot?.({data: '{}'}); await advance(500);"
-    " return {fresh, current: current(), fetches: log.starts.length};",
+    "old_daemon": "await start(); missingApi = true; change(); await advance(5000);"
+    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "old_stream": "await start(); latency = 1000; change(); await advance(300);"
+    " stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(5000);"
+    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
     "hidden_initial": "hide(true); go(); connect(); await advance(1000); const pages = log.starts.length, calendars = log.calendars.length;"
     " hide(false); await advance(1000); return {pages, calendars, shown: log.starts.length, current: current(), calendar: calendarCurrent()};",
     "hidden": "await start(); hide(true); for (let i = 0; i < 7; i++) { change(); await advance(300); } connect(); await advance(3000);"
@@ -199,8 +203,10 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
 
-    def test_legacy_server_snapshot_events_request_refresh(self) -> None:
-        self.check("legacy_reconnect", fresh=True, current=True, fetches=2)
+    def test_incompatible_server_stops_updates_and_discards_inflight_responses(self) -> None:
+        for scenario in ("old_daemon", "old_stream"):
+            with self.subTest(scenario=scenario):
+                self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)
 
     def test_an_initially_hidden_page_defers_both_requests(self) -> None:
         self.check("hidden_initial", pages=0, calendars=0, shown=1, current=True, calendar=True)
@@ -260,10 +266,10 @@ class DashboardRefreshTests(unittest.TestCase):
                 scenario = SCENARIOS["custom_window"].replace("WINDOW", json.dumps(window))
                 self.check(
                     "custom_window", scenario=scenario, selection="", selected="30d",
-                    urls=["/api/snapshot", "/api/snapshot?days=all", "/api/snapshot",
-                          "/api/snapshot?tool=b", "/api/snapshot?days=all&tool=b", "/api/snapshot?tool=b",
-                          "/api/snapshot?days=30&tool=b"],
-                    events=["/api/events", "/api/events?tool=b", "/api/events?days=30&tool=b"],
+                    urls=["/api/v2/snapshot", "/api/v2/snapshot?days=all", "/api/v2/snapshot",
+                          "/api/v2/snapshot?tool=b", "/api/v2/snapshot?days=all&tool=b", "/api/v2/snapshot?tool=b",
+                          "/api/v2/snapshot?days=30&tool=b"],
+                    events=["/api/v2/events", "/api/v2/events?tool=b", "/api/v2/events?days=30&tool=b"],
                 )
 
     def test_empty_export_stays_offline(self) -> None:
