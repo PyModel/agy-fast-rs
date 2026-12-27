@@ -459,12 +459,7 @@ pub fn classify_error(
     let is_write_failure = is_edit
         && (lower.starts_with("write failed (changes rolled back)")
             || lower.starts_with("write failed (rollback incomplete"));
-    let is_hunk_miss = is_edit
-        && lower.starts_with("atomic edit aborted")
-        && lower.contains(" hunk #")
-        && !lower.contains("expectedrev mismatch");
-    // Rejected arguments never ran, so words such as `timeoutSec` in the message name a field. The
-    // two path rules are the only rejections with a code of their own.
+    // Rejected arguments never ran. Words such as `timeoutSec` name a field.
     let is_rejected_input = lower.starts_with("validation failed");
     // Only the headline counts, because the lines after it name files.
     let is_host_corruption = is_rejected_input
@@ -474,16 +469,16 @@ pub fn classify_error(
             .is_some_and(|headline| headline.contains(HOST_CORRUPTION_MARKER));
     let code = if corrupted_args || is_host_corruption {
         "corrupted_host_args"
-    } else if is_rejected_input && is_outside_cwd_error(&lower) {
+    } else if rollback_triggered || is_write_failure {
+        "rollback_triggered"
+    } else if let Some(code) = super::diagnostics::known_failure(tool, &lower) {
+        code
+    } else if is_rejected_input && !is_edit && is_outside_cwd_error(&lower) {
         "outside_cwd"
-    } else if is_rejected_input && is_symlink_blocked_error(&lower) {
+    } else if is_rejected_input && !is_edit && is_symlink_blocked_error(&lower) {
         "symlink_blocked"
     } else if is_cli_parse_error || is_rejected_input {
         "protocol_error"
-    } else if is_write_failure {
-        "rollback_triggered"
-    } else if is_hunk_miss {
-        "hunk_miss"
     } else if lower.contains("corrupted")
         || lower.contains("boolean/null")
         || lower.contains("json array string")
@@ -496,7 +491,7 @@ pub fn classify_error(
         "timeout"
     } else if lower.contains("expectedrev mismatch") {
         "rev_mismatch"
-    } else if rollback_triggered || lower.contains("rolled back") || lower.contains("rollback") {
+    } else if lower.contains("rolled back") || lower.contains("rollback") {
         "rollback_triggered"
     } else if is_outside_cwd_error(&lower) {
         "outside_cwd"
@@ -523,6 +518,10 @@ pub fn classify_error(
     } else {
         "tool_error"
     };
+    diagnostic(code, output_text)
+}
+
+pub(super) fn diagnostic(code: &str, output_text: &str) -> (Option<String>, Option<String>) {
     let summary = sanitize_diagnostic_summary(output_text);
     (
         Some(code.to_owned()),

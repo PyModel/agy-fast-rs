@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use super::planning::PlanFailure;
 use crate::utils::utf16::{js_trim, slice_safe_chars, utf16_len};
 
 const MAX_NEARBY_LINES: usize = 26;
@@ -58,7 +59,6 @@ pub(super) struct PlannedHunks {
     pub(super) applied_matches: usize,
     pub(super) spans: Vec<MatchSpan>,
     pub(super) shifted_hunks: Vec<String>,
-    pub(super) errors: Vec<String>,
 }
 
 pub(super) fn compute_line_starts(text: &str) -> Vec<usize> {
@@ -216,7 +216,7 @@ pub(super) fn plan_hunks_for_content(
     normalized_content: &str,
     hunks: &[NormalizedHunk],
     display_path: &str,
-) -> PlannedHunks {
+) -> Result<PlannedHunks, (PlanFailure, Vec<String>)> {
     let mut line_starts = compute_line_starts(normalized_content);
     if !normalized_content.is_empty()
         && line_starts.last().copied() == Some(normalized_content.len())
@@ -226,30 +226,27 @@ pub(super) fn plan_hunks_for_content(
 
     let mut spans: Vec<MatchSpan> = Vec::new();
     let mut shifted_hunks: Vec<String> = Vec::new();
+    let mut failure = PlanFailure::HunkMiss;
     let mut errors: Vec<String> = Vec::new();
     let mut cached_file_lines: Option<Vec<&str>> = None;
     let mut cached_trimmed_lines: Option<Vec<&str>> = None;
 
     for (idx, hunk) in hunks.iter().enumerate() {
-        let Some(target_str) = hunk.target.as_ref().and_then(Value::as_str) else {
-            errors.push(format!(
-                "{display_path} hunk #{}: 'target' must be a non-empty string",
-                idx + 1
-            ));
+        let mut invalid = |message: &str| {
+            failure = PlanFailure::InvalidHunk;
+            errors.push(format!("{display_path} hunk #{}: {message}", idx + 1));
+        };
+        let Some(target_str) = hunk
+            .target
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            invalid("'target' must be a non-empty string");
             continue;
         };
-        if target_str.is_empty() {
-            errors.push(format!(
-                "{display_path} hunk #{}: 'target' must be a non-empty string",
-                idx + 1
-            ));
-            continue;
-        }
         let Some(replacement_str) = hunk.replacement.as_ref().and_then(Value::as_str) else {
-            errors.push(format!(
-                "{display_path} hunk #{}: 'replacement' must be a string",
-                idx + 1
-            ));
+            invalid("'replacement' must be a string");
             continue;
         };
 
@@ -259,14 +256,14 @@ pub(super) fn plan_hunks_for_content(
         let parsed_start = match parse_positive_line_bound(hunk.start_line.as_ref(), "startLine") {
             Ok(v) => v,
             Err(msg) => {
-                errors.push(format!("{display_path} hunk #{}: {msg}", idx + 1));
+                invalid(&msg);
                 continue;
             }
         };
         let parsed_end = match parse_positive_line_bound(hunk.end_line.as_ref(), "endLine") {
             Ok(v) => v,
             Err(msg) => {
-                errors.push(format!("{display_path} hunk #{}: {msg}", idx + 1));
+                invalid(&msg);
                 continue;
             }
         };
@@ -278,7 +275,7 @@ pub(super) fn plan_hunks_for_content(
         ) {
             Ok(w) => w,
             Err(msg) => {
-                errors.push(format!("{display_path} hunk #{}: {msg}", idx + 1));
+                invalid(&msg);
                 continue;
             }
         };
@@ -552,6 +549,7 @@ pub(super) fn plan_hunks_for_content(
                         has_overlapping_match(normalized_content, &norm_target, off, window_end)
                     })));
         if is_ambiguous {
+            failure = failure.max(PlanFailure::Ambiguous);
             let lines = found_offsets
                 .iter()
                 .take(10)
@@ -584,13 +582,7 @@ pub(super) fn plan_hunks_for_content(
     }
 
     if !errors.is_empty() {
-        return PlannedHunks {
-            new_normalized: normalized_content.to_string(),
-            applied_matches: 0,
-            spans: Vec::new(),
-            shifted_hunks: Vec::new(),
-            errors,
-        };
+        return Err((failure, errors));
     }
 
     spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
@@ -608,13 +600,7 @@ pub(super) fn plan_hunks_for_content(
     }
 
     if !errors.is_empty() {
-        return PlannedHunks {
-            new_normalized: normalized_content.to_string(),
-            applied_matches: 0,
-            spans: Vec::new(),
-            shifted_hunks: Vec::new(),
-            errors,
-        };
+        return Err((failure, errors));
     }
 
     let mut out = String::with_capacity(normalized_content.len());
@@ -630,13 +616,12 @@ pub(super) fn plan_hunks_for_content(
         out.push_str(tail);
     }
 
-    PlannedHunks {
+    Ok(PlannedHunks {
         new_normalized: out,
         applied_matches: spans.len(),
         spans,
         shifted_hunks,
-        errors: Vec::new(),
-    }
+    })
 }
 
 struct NormToRawCursor<'a> {

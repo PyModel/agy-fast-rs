@@ -29,6 +29,7 @@ use agy_fast::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySource, aggregate_events,
 };
 use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_server};
+use agy_fast::utils::telemetry::TelemetrySurface::{Cli, Mcp};
 use agy_fast::utils::telemetry::{
     ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, ReasoningEffort,
     TelemetryPaths, TraceContext, flush_background, hash_session_key, parse_model_id,
@@ -542,16 +543,21 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
     assert_eq!(summary.attribution.unattributed_calls, 1);
     assert_eq!(summary.attribution.traced_calls, 1);
     assert_eq!(summary.attribution.hook_attributed_calls, 3);
-    assert_eq!(
-        summary
-            .attribution
-            .by_hook_tool
-            .iter()
-            .map(|h| h.calls)
-            .sum::<u64>(),
-        3
-    );
+    let observations = &summary.attribution.by_hook_tool;
+    assert_eq!(observations.iter().map(|h| h.calls).sum::<u64>(), 3);
 
+    for (surface, expected, direct) in [(Mcp, 2, 0), (Cli, 1, 2)] {
+        let scoped = aggregate_events(
+            &read,
+            &TelemetryFilter {
+                surface: Some(surface),
+                ..TelemetryFilter::default()
+            },
+        );
+        assert_eq!(scoped.calls, direct);
+        assert_eq!(scoped.attribution.hook_attributed_calls, expected);
+        assert_eq!(scoped.attribution.hook_session_correlated_calls, expected);
+    }
     // Ensure TraceContext handles percent-encoded baggage cleanly.
     let mut meta = serde_json::Map::new();
     meta.insert(

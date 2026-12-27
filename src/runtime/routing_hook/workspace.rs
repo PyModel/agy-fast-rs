@@ -21,10 +21,12 @@ use crate::phase2::benchmark::core::{
 use crate::runtime::cli_runner::HookCliCwdSource;
 use crate::utils::fs_utils::{normalize_lexical, resolve_path};
 use crate::utils::session_workspace::{is_full_absolute_path, strip_verbatim_prefix_path};
+use crate::utils::telemetry::TelemetrySurface;
 use crate::utils::utf16::js_trim;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ObservedAgyFastCall {
+    pub(super) surface: TelemetrySurface,
     pub(super) tool: &'static str,
     pub(super) workspace: PathBuf,
 }
@@ -493,6 +495,7 @@ pub(super) fn observed_agy_fast_call(
             }
             ws.apply_cli_cwd_source(&inv.cwd_source, &inv.env_home);
             Some(ObservedAgyFastCall {
+                surface: TelemetrySurface::Cli,
                 tool: inv.tool,
                 workspace: ws.finish(),
             })
@@ -522,13 +525,21 @@ pub(super) fn observed_agy_fast_call(
             let tool = matched_tool?;
             let inner = extract_mcp_arguments_map(obj);
             let workspace = workspace_from_mcp_args(inner.as_ref(), base_workspace);
-            Some(ObservedAgyFastCall { tool, workspace })
+            Some(ObservedAgyFastCall {
+                tool,
+                workspace,
+                surface: TelemetrySurface::Mcp,
+            })
         }
         Some(name) if name.starts_with("mcp_agy-fast_") => {
             let tool = canonical_agy_fast_tool(name)?;
             let workspace =
                 workspace_from_mcp_args(args.and_then(Value::as_object), base_workspace);
-            Some(ObservedAgyFastCall { tool, workspace })
+            Some(ObservedAgyFastCall {
+                tool,
+                workspace,
+                surface: TelemetrySurface::Mcp,
+            })
         }
         _ => None,
     }

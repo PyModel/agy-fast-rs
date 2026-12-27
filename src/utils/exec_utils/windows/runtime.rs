@@ -277,6 +277,17 @@ pub async fn resolve_explicit_windows_powershell_exec_path(
         .0
 }
 
+fn script_write_failure(shell: &str, err: &std::io::Error, start: Instant) -> ExecResult {
+    let msg = format!("Failed to write temporary {shell} script: {err}");
+    // No child started. An exit code would count this as an executed check.
+    ExecResult {
+        duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        stderr: msg.clone(),
+        error: Some(msg),
+        ..ExecResult::default()
+    }
+}
+
 /// Runs a PowerShell script directly (`-Command`, `-EncodedCommand`, or temp UTF-8 BOM `.ps1`).
 #[cfg(windows)]
 pub(crate) async fn run_powershell_script(
@@ -318,16 +329,7 @@ pub(crate) async fn run_powershell_script(
         });
     let temp_path = match temp_res {
         Ok(tp) => tp,
-        Err(err) => {
-            let msg = format!("Failed to write temporary PowerShell script: {err}");
-            return ExecResult {
-                exit_code: Some(1),
-                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                stderr: msg.clone(),
-                error: Some(msg),
-                ..ExecResult::default()
-            };
-        }
+        Err(err) => return script_write_failure("PowerShell", &err, start),
     };
     if !base_flags.iter().any(|f| is_execution_policy_flag(f)) {
         base_flags.push("-ExecutionPolicy".to_owned());
@@ -364,16 +366,7 @@ pub async fn run_windows_multiline_cmd_batch(command: &str, opts: &ExecOptions) 
         });
     let temp_path = match temp_res {
         Ok(tp) => tp,
-        Err(err) => {
-            let msg = format!("Failed to write temporary Windows cmd script: {err}");
-            return ExecResult {
-                exit_code: Some(1),
-                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                stderr: msg.clone(),
-                error: Some(msg),
-                ..ExecResult::default()
-            };
-        }
+        Err(err) => return script_write_failure("Windows cmd", &err, start),
     };
     let cmd_exe = resolve_windows_comspec(opts.env.as_ref());
     let args = vec![

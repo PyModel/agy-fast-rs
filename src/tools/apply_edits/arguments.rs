@@ -1,4 +1,6 @@
-use super::{McpToolResult, OwnedCorruptedItem, Value, format_owned_corrupted, js_trim};
+use super::{
+    McpToolResult, OwnedCorruptedItem, Value, VerifySpec, format_owned_corrupted, js_trim,
+};
 use crate::utils::arg_validation::describe_value_type;
 
 pub(super) fn create_type_error(create: &Value) -> Option<String> {
@@ -18,7 +20,7 @@ pub(super) fn corrupted_edits_error(items: &[OwnedCorruptedItem]) -> McpToolResu
             "Validation failed (0 files modified)",
             "apply_edits",
             items,
-            "fall back to built-in edit_file / write_file for this batch only. Use apply_edits again for the next batch.",
+            "use edit_file / write_file for this batch. For future call_mcp_tool edits, encode the entire edits list as a JSON array string.",
         ),
         is_error: true,
     }
@@ -38,4 +40,36 @@ pub(super) fn parse_optional_f64(v: Option<&Value>) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+pub(super) fn parse_verify(raw: Option<&Value>) -> Result<Option<VerifySpec>, &'static str> {
+    let (command, cwd, timeout_sec) = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if js_trim(s).is_empty() => return Ok(None),
+        Some(Value::String(s)) => (s.as_str(), None, None),
+        Some(Value::Object(obj)) => {
+            let command = obj
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|cmd| !js_trim(cmd).is_empty())
+                .ok_or("'verify.command' must be a non-empty string.")?;
+            let cwd = match obj.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => return Err("'verify.cwd' must be a string."),
+            };
+            (command, cwd, parse_optional_f64(obj.get("timeoutSec")))
+        }
+        _ => {
+            return Err(
+                "'verify' must be a command string or { command, cwd?, timeoutSec? } object. To skip verification, omit 'verify'.",
+            );
+        }
+    };
+    super::super::validate_shell_command(command)?;
+    Ok(Some(VerifySpec {
+        command: command.to_owned(),
+        cwd,
+        timeout_sec,
+    }))
 }

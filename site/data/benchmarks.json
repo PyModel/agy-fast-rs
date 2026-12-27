@@ -94,28 +94,28 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.11.0-17-gfa53eef-dirty"
+      "version": "0.12.2-6-g1b0e545-dirty"
     },
-    "binaryBytes": 10632096,
-    "binaryMb": 10.14,
+    "binaryBytes": 11083648,
+    "binaryMb": 10.57,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,
-        "rawBytes": 144613,
-        "rawEstTokens": 36154,
-        "batchedBytes": 9558,
-        "batchedEstTokens": 2390,
-        "reductionRatio": 15.13,
-        "tokensSavedPct": 93.4
+        "rawBytes": 148235,
+        "rawEstTokens": 37059,
+        "batchedBytes": 9371,
+        "batchedEstTokens": 2343,
+        "reductionRatio": 15.82,
+        "tokensSavedPct": 93.7
       },
       "readSlices2Symbols": {
         "fileCount": 2,
-        "rawBytes": 45814,
-        "rawEstTokens": 11454,
+        "rawBytes": 49094,
+        "rawEstTokens": 12274,
         "batchedBytes": 6039,
         "batchedEstTokens": 1510,
-        "reductionRatio": 7.59,
-        "tokensSavedPct": 86.8
+        "reductionRatio": 8.13,
+        "tokensSavedPct": 87.7
       },
       "batchSearchRoundTrips": {
         "queriesInOneCall": 5,
@@ -126,34 +126,34 @@
     "inlineResponseCapBytes": 9600,
     "schemas": {
       "fullStandard": {
-        "bytes": 6077,
-        "estTokens": 1520,
+        "bytes": 6188,
+        "estTokens": 1547,
         "toolCount": 5
       },
       "fullMinimalCompat": {
-        "bytes": 5522,
-        "estTokens": 1381,
+        "bytes": 5633,
+        "estTokens": 1409,
         "toolCount": 5
       },
       "minimalProfile": {
-        "bytes": 4001,
-        "estTokens": 1001,
+        "bytes": 4112,
+        "estTokens": 1028,
         "toolCount": 3
       },
       "readonlyProfile": {
-        "bytes": 3483,
-        "estTokens": 871,
+        "bytes": 3498,
+        "estTokens": 875,
         "toolCount": 3
       }
     },
     "rules": {
       "default": {
-        "bytes": 1452,
-        "estTokens": 363
+        "bytes": 1468,
+        "estTokens": 367
       },
       "compact": {
-        "bytes": 1198,
-        "estTokens": 300
+        "bytes": 1161,
+        "estTokens": 291
       }
     }
   },

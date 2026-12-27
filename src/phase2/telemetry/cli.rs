@@ -12,9 +12,9 @@ use crate::utils::telemetry::{
 };
 
 use super::{
-    SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, discover_telemetry_sources,
-    evaluate_telemetry_decisions_with_context, merge_source_events, read_all_sources,
-    summarize_sources,
+    SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, aggregate_with_samples,
+    discover_telemetry_sources, evaluate_telemetry_decisions_with_context, merge_source_events,
+    read_all_sources, summarize_sources,
 };
 
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
@@ -205,7 +205,10 @@ fn md_code_span(raw: &str) -> String {
 }
 
 fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttributionSummary) {
-    if attr.attributed_calls == 0 && attr.hook_attributed_calls == 0 {
+    if attr.attributed_calls == 0
+        && attr.hook_attributed_calls == 0
+        && attr.hook_session_correlated_calls == 0
+    {
         return;
     }
     out.push_str("\n## Attribution\n");
@@ -235,6 +238,13 @@ fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttribut
             .map(|e| format!("{} ({})", md_code_span(&e.effort), e.calls))
             .collect();
         let _ = writeln!(out, "- **By Effort:** {}", items.join(", "));
+    }
+    if attr.hook_session_correlated_calls > 0 {
+        let _ = writeln!(
+            out,
+            "- Session keys on {} hook observations",
+            attr.hook_session_correlated_calls
+        );
     }
     if attr.hook_attributed_calls > 0 {
         let items: Vec<String> = attr
@@ -282,7 +292,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let mut json_mode = false;
     let mut limit = 20usize;
     let mut prune_all = false;
-    let mut prune_days: Option<u64> = None;
+    let mut max_age_ms: Option<u64> = None;
 
     while idx < args.len() {
         let arg = args[idx].as_str();
@@ -295,9 +305,28 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 json_mode = true;
                 idx += 1;
             }
-            "--all" => {
+            "--all" if subcmd == "prune" && !prune_all && max_age_ms.is_none() => {
                 prune_all = true;
                 idx += 1;
+            }
+            "--days" if subcmd == "prune" && !prune_all && max_age_ms.is_none() => {
+                let Some(age_ms) = args
+                    .get(idx + 1)
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+                    .and_then(|n| n.checked_mul(MS_PER_DAY))
+                else {
+                    eprintln!("Error: --days needs a positive, representable number of days.");
+                    return 1;
+                };
+                max_age_ms = Some(age_ms);
+                idx += 2;
+            }
+            _ if subcmd == "prune" => {
+                eprintln!(
+                    "Error: prune accepts only one of --days <N> or --all, plus optional --json."
+                );
+                return 1;
             }
             "--since" | "--until" | "--days" | "--tool" | "--surface" | "--limit" => {
                 let Some(val) = args.get(idx + 1) else {
@@ -330,7 +359,6 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                     }
                     "--days" => match val.trim().parse::<u64>() {
                         Ok(days) if days > 0 => {
-                            prune_days = Some(days);
                             let now = crate::utils::telemetry::storage::now_epoch_ms();
                             filter.since_ms =
                                 Some(now.saturating_sub(days.saturating_mul(MS_PER_DAY)));
@@ -366,6 +394,12 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         }
     }
 
+    if let (Some(start), Some(end)) = (filter.since_ms, filter.until_ms)
+        && start > end
+    {
+        eprintln!("Error: --since must not be later than --until.");
+        return 1;
+    }
     let Some(paths) = resolve_telemetry_paths(None) else {
         eprintln!("Error: unable to resolve local telemetry directory.");
         return 1;
@@ -373,14 +407,28 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let enabled = is_telemetry_enabled(None);
 
     if subcmd == "prune" {
-        let max_age_ms = prune_days.map(|d| d.saturating_mul(MS_PER_DAY));
+        // Empty overrides are unset for ordinary reads, but pruning must never
+        // widen an explicitly selected store to every profile on the machine.
+        if ["AGY_FAST_TELEMETRY_DIR", "AGY_FAST_CACHE_DIR"]
+            .into_iter()
+            .find_map(std::env::var_os)
+            .is_some_and(|raw| {
+                raw.to_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+            })
+        {
+            eprintln!("Error: invalid telemetry store override. No files removed.");
+            return 1;
+        }
         let mut report = PruneReport::default();
         for source in discover_telemetry_sources() {
             let r = prune_telemetry(&source.paths, max_age_ms, prune_all);
             report.removed_files += r.removed_files;
-            report.freed_bytes += r.freed_bytes;
+            report.freed_bytes = report.freed_bytes.saturating_add(r.freed_bytes);
             report.remaining_files += r.remaining_files;
-            report.remaining_bytes += r.remaining_bytes;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(r.remaining_bytes);
+            report.read_errors += r.read_errors;
+            report.failed_removals += r.failed_removals;
         }
         if json_mode {
             if let Ok(s) = serde_json::to_string_pretty(&report) {
@@ -395,10 +443,28 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 report.remaining_bytes,
             );
         }
+        if report.read_errors > 0 || report.failed_removals > 0 {
+            eprintln!(
+                "Error: incomplete prune ({} read errors, {} failed removals). Counts cover verified files only.",
+                report.read_errors, report.failed_removals
+            );
+            return 1;
+        }
         return 0;
     }
 
-    let stores = read_all_sources();
+    let mut stores = read_all_sources();
+    let read_errors: usize = stores.iter().map(|s| s.read.read_errors).sum();
+    let status = u8::from(read_errors > 0);
+    if read_errors > 0 {
+        eprintln!(
+            "Error: incomplete telemetry ({read_errors} read errors). Only complete stores are included. Check local store access."
+        );
+        stores.retain(|s| s.read.read_errors == 0);
+        if !stores.iter().any(|s| s.read.files_read > 0) {
+            return status;
+        }
+    }
     let read = merge_source_events(&stores);
     if subcmd == "export" {
         for ev in read.events.iter().filter(|e| filter.matches(e)) {
@@ -406,13 +472,18 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 println!("{line}");
             }
         }
-        return 0;
+        return status;
     }
 
     if subcmd == "tail" {
-        let matched: Vec<_> = read.events.iter().filter(|e| filter.matches(e)).collect();
-        let start = matched.len().saturating_sub(limit);
-        let slice = matched.get(start..).unwrap_or(&[]);
+        let mut slice: Vec<_> = read
+            .events
+            .iter()
+            .rev()
+            .filter(|e| filter.matches(e))
+            .take(limit)
+            .collect();
+        slice.reverse();
         if json_mode {
             if let Ok(s) = serde_json::to_string_pretty(&slice) {
                 println!("{s}");
@@ -439,15 +510,20 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 );
             }
         }
-        return 0;
+        return status;
     }
 
-    let summary = aggregate_events(&read, &filter);
+    let summary = match subcmd {
+        "errors" => aggregate_with_samples(&read, &filter, limit, 0),
+        "slow" => aggregate_with_samples(&read, &filter, 0, limit),
+        _ => aggregate_events(&read, &filter),
+    };
     match subcmd {
         "errors" => {
-            let errs: Vec<_> = summary.recent_errors.iter().take(limit).collect();
+            let errs = &summary.recent_errors;
             if json_mode {
                 let payload = json!({
+                    "readErrors": read_errors,
                     "errors": summary.errors,
                     "errorCounts": summary.error_counts,
                     "recentErrors": errs,
@@ -477,7 +553,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         "slow" => {
-            let slow: Vec<_> = summary.slowest.iter().take(limit).collect();
+            let slow = &summary.slowest;
             if json_mode {
                 if let Ok(s) = serde_json::to_string_pretty(&slow) {
                     println!("{s}");
@@ -505,14 +581,19 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         _ => {
-            let recs = evaluate_telemetry_decisions_with_context(
-                &summary,
-                &HostTuning::from_local_config().decision_context(""),
-            );
+            let recs = if read_errors == 0 {
+                evaluate_telemetry_decisions_with_context(
+                    &summary,
+                    &HostTuning::from_local_config().decision_context(""),
+                )
+            } else {
+                Vec::new()
+            };
             let sources = summarize_sources(&stores, &filter);
             if json_mode {
                 let payload = json!({
                     "enabled": enabled,
+                    "readErrors": read_errors,
                     "telemetryDir": paths.telemetry_dir.display().to_string(),
                     "sources": sources,
                     "summary": summary,
@@ -535,5 +616,5 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
     }
-    0
+    status
 }

@@ -19,8 +19,8 @@ pub(crate) use comments::strip_comments_preserving_strings;
 pub(super) use enclosing::build_enclosing_section;
 pub(crate) use enclosing::{EnclosingSectionOpts, SymbolModeOpts};
 pub(crate) use impact::run_impact_query;
-pub(crate) use ranked::run_bm25_query;
-pub(crate) use related::{run_related_queries_fused, run_related_query};
+pub(super) use ranked::run_bm25_query;
+pub(super) use related::{run_related_queries_fused, run_related_query};
 pub(crate) use symbol::{SymbolSectionOpts, build_symbol_section};
 
 pub const MAX_ENCLOSING_FILES: usize = 20;

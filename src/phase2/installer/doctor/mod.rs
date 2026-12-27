@@ -116,7 +116,7 @@ fn inspect_telemetry_status_and_summary(
     };
     let sources = summarize_sources(&stores, &window);
     let merged = merge_source_events(&stores);
-    let summary = if include_summary && enabled && !merged.events.is_empty() {
+    let summary = if include_summary && merged.read_errors == 0 && !merged.events.is_empty() {
         let agg = aggregate_events(&merged, &window);
         (agg.calls > 0 || !agg.by_tool.is_empty()).then_some(agg)
     } else {
@@ -134,7 +134,7 @@ fn inspect_telemetry_status_and_summary(
     };
     let status = json!({
         "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
-        "windowHours": 24,
+        "windowHours": 24, "readErrors": merged.read_errors + usize::from(enabled && paths.is_none()),
         "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
         "droppedEvents": dropped_event_count(merged.events.iter().chain(&merged.gap_markers).filter(|ev| window.matches(ev))), "corruptLines": merged.corrupt_lines, "sources": sources,
     });
@@ -705,6 +705,12 @@ pub(crate) fn run_doctor_with_agy_probe(
     }
 
     let (telemetry, telemetry_summary) = inspect_telemetry_status_and_summary(now_ms, opts.tune);
+    if telemetry["readErrors"].as_u64().is_some_and(|n| n > 0) {
+        warnings.push(
+            "Telemetry is incomplete. Check local store access before using these counts."
+                .to_owned(),
+        );
+    }
     let mut report = json!({
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
         "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver, &repair), "ripgrep": explicit_rg.is_some() || has_rg,

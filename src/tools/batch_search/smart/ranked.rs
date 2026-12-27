@@ -21,7 +21,7 @@ use crate::utils::fs_utils::{relative_path, to_posix_path};
 use crate::utils::utf16::{js_trim, slice_safe_chars, utf16_len};
 use crate::utils::workspace_cache::norm_cache_path;
 
-use super::RenderedSmartSection;
+use super::super::ExecutedQuerySection;
 
 const DEFAULT_BM25_MAX_RESULTS: usize = 10;
 const MAX_BM25_RESULTS: usize = 200;
@@ -51,14 +51,14 @@ struct Bm25ExecCtx<'a> {
 }
 
 /// Executes a `batch_search` query with `type: "bm25"`.
-pub(crate) async fn run_bm25_query(
+pub(in super::super) async fn run_bm25_query(
     header: String,
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
     is_single_file: bool,
     budget: &QueryBudgetContext,
-) -> Result<RenderedSmartSection, String> {
+) -> Result<ExecutedQuerySection, String> {
     let trimmed_pattern = js_trim(&query.pattern);
     if trimmed_pattern.is_empty() {
         return Err("BM25 'pattern' must be a non-empty search query".to_owned());
@@ -107,19 +107,16 @@ pub(crate) async fn run_bm25_query(
 }
 
 async fn await_bm25_worker(
-    mut worker: tokio::task::JoinHandle<RenderedSmartSection>,
+    mut worker: tokio::task::JoinHandle<ExecutedQuerySection>,
     deadline: Instant,
     header: &str,
-) -> Result<RenderedSmartSection, String> {
+) -> Result<ExecutedQuerySection, String> {
     if let Ok(result) = tokio::time::timeout_at(deadline.into(), &mut worker).await {
         return result.map_err(|err| format!("BM25 search task failed: {err}"));
     }
     // Abort queued work. Running workers also check the deadline cooperatively.
     worker.abort();
-    Ok(RenderedSmartSection {
-        text: format!("{header}\n{BUDGET_MESSAGE}"),
-        custom_fit: None,
-    })
+    Ok(ExecutedQuerySection::fixed(format!("{header}\n{BUDGET_MESSAGE}")).empty_scan(true))
 }
 
 fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> Bm25Corpus {
@@ -188,8 +185,16 @@ fn collect_bm25_corpus(ctx: &Bm25ExecCtx<'_>) -> Bm25Corpus {
     out
 }
 
-fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> RenderedSmartSection {
+fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> ExecutedQuerySection {
     let corpus = collect_bm25_corpus(ctx);
+    // A directory search excludes binaries, but a named binary was the entire query.
+    if ctx.is_single_file && corpus.skipped_binary {
+        return ExecutedQuerySection::fixed(format!(
+            "{}\n[warning: file not searched (binary)]",
+            ctx.header
+        ))
+        .empty_scan(true);
+    }
     let mut budget_exceeded = corpus.budget_exceeded;
 
     // Score all positive hits before output-mode aggregation, dedup, and noisy grouping so
@@ -262,10 +267,9 @@ fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> RenderedSmartSection {
             "(no matches)"
         };
         let extra = build_empty_notes(corpus.skipped_candidates, corpus.permission_denied);
-        return RenderedSmartSection {
-            text: format!("{}\n{msg}{extra}", ctx.header),
-            custom_fit: None,
-        };
+        return ExecutedQuerySection::fixed(format!("{}\n{msg}{extra}", ctx.header)).empty_scan(
+            budget_exceeded || corpus.skipped_candidates > 0 || corpus.permission_denied,
+        );
     }
 
     let (items, omitted_by_limit) = format_bm25_items(
@@ -325,10 +329,7 @@ fn execute_bm25_sync(ctx: &Bm25ExecCtx<'_>) -> RenderedSmartSection {
         },
     );
 
-    RenderedSmartSection {
-        text: full_text,
-        custom_fit: Some(custom_fit),
-    }
+    ExecutedQuerySection::with_custom_fit(full_text, Some(custom_fit))
 }
 
 fn build_empty_notes(skipped_candidates: usize, permission_denied: bool) -> String {
@@ -578,7 +579,7 @@ mod corpus_tests {
 
     #[tokio::test]
     async fn pending_worker_cannot_hold_a_batch_after_its_deadline() -> Result<(), String> {
-        let worker = tokio::spawn(std::future::pending::<RenderedSmartSection>());
+        let worker = tokio::spawn(std::future::pending::<ExecutedQuerySection>());
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             await_bm25_worker(worker, Instant::now(), "query"),

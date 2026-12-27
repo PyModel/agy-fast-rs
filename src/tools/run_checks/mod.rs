@@ -197,6 +197,7 @@ async fn parse_run_checks_args(
         }
     };
 
+    crate::utils::telemetry::record_batch_size(raw_commands.len());
     if raw_commands.is_empty() {
         return Err(McpToolResult {
             text: with_validation_example(
@@ -279,27 +280,13 @@ async fn parse_run_checks_args(
         Some(c) => resolve_path(c, Some(default_cwd)),
         None => resolve_path(&default_cwd.to_string_lossy(), None),
     };
-    match tokio::fs::metadata(&base_cwd).await {
-        Ok(st) if st.is_dir() => {}
-        Ok(_) => {
-            return Err(McpToolResult {
-                text: format!(
-                    "Error: cwd is not a directory: {}",
-                    scrub_secrets(&base_cwd.to_string_lossy())
-                ),
-                is_error: true,
-            });
-        }
-        Err(_) => {
-            return Err(McpToolResult {
-                text: format!(
-                    "Error: cwd does not exist: {}",
-                    scrub_secrets(&base_cwd.to_string_lossy())
-                ),
-                is_error: true,
-            });
-        }
-    }
+    let cwd_error = |message: String| McpToolResult {
+        text: format!("Error: {message}"),
+        is_error: true,
+    };
+    super::check_cwd(&base_cwd, "cwd")
+        .await
+        .map_err(cwd_error)?;
 
     let fail_fast = match args.get("failFast") {
         None | Some(Value::Null) => false,
@@ -374,6 +361,11 @@ async fn parse_run_checks_args(
             });
         };
 
+        super::validate_shell_command(cmd_raw).map_err(|reason| McpToolResult {
+            text: format!("Validation failed: commands[{i}] {reason}"),
+            is_error: true,
+        })?;
+
         let trimmed_spec_cwd = match spec.cwd.as_ref() {
             None | Some(Value::Null) => "",
             Some(Value::String(s)) => js_trim(s),
@@ -388,27 +380,10 @@ async fn parse_run_checks_args(
             base_cwd.clone()
         } else {
             let resolved = resolve_path(trimmed_spec_cwd, Some(&base_cwd));
-            match tokio::fs::metadata(&resolved).await {
-                Ok(st) if st.is_dir() => resolved,
-                Ok(_) => {
-                    return Err(McpToolResult {
-                        text: format!(
-                            "Error: commands[{i}].cwd is not a directory: {}",
-                            scrub_secrets(&resolved.to_string_lossy())
-                        ),
-                        is_error: true,
-                    });
-                }
-                Err(_) => {
-                    return Err(McpToolResult {
-                        text: format!(
-                            "Error: commands[{i}].cwd does not exist: {}",
-                            scrub_secrets(&resolved.to_string_lossy())
-                        ),
-                        is_error: true,
-                    });
-                }
-            }
+            super::check_cwd(&resolved, &format!("commands[{i}].cwd"))
+                .await
+                .map_err(cwd_error)?;
+            resolved
         };
 
         let cmd_timeout_sec = clamp_usize_opt(
@@ -445,15 +420,6 @@ async fn parse_run_checks_args(
     })
 }
 
-fn count_failed_check_outcomes(outcomes: &[CheckRunOutcome]) -> usize {
-    outcomes
-        .iter()
-        .filter(|o| {
-            o.result.is_some() && !o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast
-        })
-        .count()
-}
-
 /// Runs 1–12 shell check commands concurrently with tiered compact/full budgeting and spill.
 pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
     let parsed = match parse_run_checks_args(args, default_cwd).await {
@@ -469,8 +435,6 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         safe_budget_ms,
     )
     .await;
-    let failed_checks = count_failed_check_outcomes(&batch.outcomes);
-    crate::utils::telemetry::record_checks_failed(u32::try_from(failed_checks).unwrap_or(u32::MAX));
 
     let separator = "\n\n";
     let prep = prepare_check_render(
@@ -562,6 +526,59 @@ mod tests {
     }
 
     #[test]
+    fn process_outcomes_distinguish_timeouts_and_signals_from_launch_failures() {
+        use crate::utils::telemetry::{
+            CallStats, SyncCallStatsGuard, TelemetrySurface, build_event,
+        };
+        let launch = ExecResult {
+            error: Some("spawn error".to_owned()),
+            ..ExecResult::default()
+        };
+        let timeout = ExecResult {
+            timed_out: true,
+            ..ExecResult::default()
+        };
+        let signal = ExecResult {
+            signal: Some("SIGTERM".to_owned()),
+            ..ExecResult::default()
+        };
+        for (results, surface_error, code, trips) in [
+            ([launch.clone(), launch.clone()], false, "tool_error", 0),
+            ([launch, timeout.clone()], true, "timeout", 0),
+            ([signal.clone(), timeout], true, "timeout", 1),
+            ([signal, sample_exec(Some(1))], true, "non_zero_exit", 1),
+        ] {
+            let outcomes = results.map(|result| CheckRunOutcome {
+                spec: sample_spec("check"),
+                result: Some(result),
+                duration_us: 1,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            });
+            let stats = std::sync::Arc::new(CallStats::default());
+            let _guard = SyncCallStatsGuard::enter(std::sync::Arc::clone(&stats));
+            let prep = prepare_check_render(&outcomes, false, 1000, 10, 1000);
+            let event = build_event(
+                TelemetrySurface::Mcp,
+                "run_checks",
+                Path::new("."),
+                10,
+                2,
+                0,
+                0,
+                &prep.summary_header,
+                surface_error,
+                &stats,
+            );
+            assert!(!event.ok);
+            assert_eq!(event.error_code.as_deref(), Some(code));
+            assert_eq!(event.checks_failed, 2);
+            assert_eq!(event.round_trips_saved, trips);
+        }
+    }
+
+    #[test]
     fn count_failed_check_outcomes_excludes_not_run_passed_skipped_and_cancelled() {
         let outcomes = vec![
             // Passed
@@ -610,6 +627,23 @@ mod tests {
                 cancelled_by_fail_fast: false,
             },
         ];
-        assert_eq!(count_failed_check_outcomes(&outcomes), 1);
+        let stats = std::sync::Arc::new(crate::utils::telemetry::CallStats::default());
+        let _guard =
+            crate::utils::telemetry::SyncCallStatsGuard::enter(std::sync::Arc::clone(&stats));
+        let prep = prepare_check_render(&outcomes, false, 1000, 10, 1000);
+        let event = crate::utils::telemetry::build_event(
+            crate::utils::telemetry::TelemetrySurface::Mcp,
+            "run_checks",
+            Path::new("."),
+            1,
+            5,
+            0,
+            0,
+            &prep.summary_header,
+            false,
+            &stats,
+        );
+        assert_eq!(event.checks_failed, 1);
+        assert_eq!(event.round_trips_saved, 1);
     }
 }

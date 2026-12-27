@@ -13,6 +13,11 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const MIB: usize = 1024 * 1024;
 
+// Cargo's test harness runs these in one process. Keep independent fixtures
+// from consuming the process-wide large-file slot during another test's scan.
+// Concurrent queries and searches within each test still share the real slot.
+static LARGE_FILE_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn search(cwd: &Path, query: Value) -> String {
     let mut args = Map::new();
     args.insert("queries".to_owned(), Value::Array(vec![query]));
@@ -29,6 +34,7 @@ fn write_sql(path: &Path, bytes: usize, tail: &str) -> std::io::Result<()> {
 
 #[tokio::test]
 async fn every_query_type_finds_a_match_at_the_end_of_a_large_file() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     write_sql(
         &tmp.path().join("baseline.sql"),
@@ -119,6 +125,7 @@ async fn a_long_list_of_unsearched_files_is_counted() -> TestResult {
 /// Many large files must neither fill the memory nor use up the time of the call silently.
 #[tokio::test]
 async fn a_scan_reads_a_bounded_amount_from_large_files() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     for n in 0..6 {
         write_sql(&tmp.path().join(format!("dump{n}.sql")), 24 * MIB, "")?;
@@ -133,6 +140,7 @@ async fn a_scan_reads_a_bounded_amount_from_large_files() -> TestResult {
 /// Binaries need no search, so they must not use up the limit for large files.
 #[tokio::test]
 async fn large_binaries_do_not_hide_a_large_text_file() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     for n in 0..6 {
         let file = fs::File::create(tmp.path().join(format!("a{n}.dat")))?;
@@ -148,6 +156,7 @@ async fn large_binaries_do_not_hide_a_large_text_file() -> TestResult {
 /// A slow pattern on one large file must not take the time of the other files and searches.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_large_file_does_not_hold_back_the_rest() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     write_sql(&tmp.path().join("dump.sql"), 24 * MIB, "")?;
     fs::write(tmp.path().join("source.rs"), "fn needle() {}\n")?;
@@ -175,6 +184,7 @@ async fn a_slow_large_file_does_not_hold_back_the_rest() -> TestResult {
 /// Each query of a call has its own time for a large file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     write_sql(&tmp.path().join("dump.sql"), 24 * MIB, "needle\n")?;
     write_sql(&tmp.path().join("later.sql"), 3 * MIB, "needle\n")?;
@@ -203,6 +213,7 @@ async fn a_slow_query_does_not_hide_the_match_of_a_quick_one() -> TestResult {
 /// A slow query before it does not make a quick one skip files.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_that_had_to_wait_is_not_slow() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     write_sql(&tmp.path().join("a.sql"), 24 * MIB, "")?;
     write_sql(&tmp.path().join("b.sql"), 3 * MIB, "needle\n")?;
@@ -223,6 +234,7 @@ async fn a_query_that_had_to_wait_is_not_slow() -> TestResult {
 /// Several workers of one scan can each have a large file, and none may give up its file for that.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_files_far_apart_do_not_compete() -> TestResult {
+    let _fixture = LARGE_FILE_FIXTURE.lock().await;
     let tmp = tempfile::tempdir()?;
     for n in 0..6 {
         write_sql(&tmp.path().join(format!("{n}.sql")), 5 * MIB, "needle\n")?;

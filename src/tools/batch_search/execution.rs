@@ -304,7 +304,7 @@ pub(super) async fn render_content_query_section(
     };
     let unsearched_note = res.unsearched_note();
 
-    if res.files.is_empty() && (summary_mode || !is_symbol || !unsearched_note.is_empty()) {
+    if res.files.is_empty() && (summary_mode || !is_symbol || res.incomplete()) {
         let body = if res.budget_exceeded {
             "(no matches before scan budget reached — narrow 'path' or 'glob')"
         } else if unsearched_note.is_empty() {
@@ -312,7 +312,8 @@ pub(super) async fn render_content_query_section(
         } else {
             "(no matches in the files that were searched)"
         };
-        return ExecutedQuerySection::fixed(format!("{header}\n{body}{unsearched_note}"));
+        return ExecutedQuerySection::fixed(format!("{header}\n{body}{unsearched_note}"))
+            .empty_scan(res.incomplete());
     }
 
     if summary_mode {
@@ -506,12 +507,13 @@ pub(super) async fn execute_parsed_query(
             )
             .await
             {
-                Ok(listing) => listing.into(),
+                Ok(section) => section,
                 Err(msg) => runtime_err(&header, &msg),
             }
         }
         SearchQueryType::Fuzzy => {
             match run_fuzzy_query(
+                header.clone(),
                 &query,
                 &search_root,
                 base_cwd,
@@ -520,7 +522,7 @@ pub(super) async fn execute_parsed_query(
             )
             .await
             {
-                Ok(out) => ExecutedQuerySection::fixed(format!("{header}\n{out}")),
+                Ok(section) => section,
                 Err(msg) => runtime_err(&header, &msg),
             }
         }
@@ -533,9 +535,7 @@ pub(super) async fn execute_parsed_query(
             match run_related_query(header.clone(), &query.pattern, base_cwd, rel_root, budget)
                 .await
             {
-                Ok(related) => {
-                    ExecutedQuerySection::with_custom_fit(related.text, related.custom_fit)
-                }
+                Ok(section) => section,
                 Err(msg) => runtime_err(&header, &msg),
             }
         }
@@ -550,7 +550,7 @@ pub(super) async fn execute_parsed_query(
             )
             .await
             {
-                Ok(ranked) => ExecutedQuerySection::with_custom_fit(ranked.text, ranked.custom_fit),
+                Ok(section) => section,
                 Err(msg) => runtime_err(&header, &msg),
             }
         }
@@ -576,4 +576,34 @@ pub(super) async fn execute_parsed_query(
             render_content_query_section(header, &query, &meta, base_cwd, budget, res).await
         }
     }
+}
+
+#[tokio::test]
+async fn expired_search_budget_never_counts_as_an_answer() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let budget = QueryBudgetContext {
+        call_deadline: std::time::Instant::now(),
+        walk_timeout_ms: 1000,
+        walk_max_dirs: 100,
+        dir_cache: None,
+        ignore_cache: None,
+        walk_cache: None,
+    };
+    std::fs::write(root.path().join("absent"), "isolated")?;
+    for kind in [
+        "text", "regex", "symbol", "glob", "fuzzy", "bm25", "impact", "related",
+    ] {
+        let args = serde_json::json!({"type":kind, "pattern":"absent"});
+        let query = parse_raw_query(args.as_object().ok_or("missing query")?, 0, root.path())?;
+        let section = execute_parsed_query(query, root.path(), &budget).await;
+        let expected = if kind == "impact" {
+            "exceeded the call deadline"
+        } else {
+            "budget reached"
+        };
+        assert!(section.text.contains(expected), "{}", section.text);
+        assert!(section.outcome == super::QueryOutcome::Failed, "{kind}");
+    }
+    Ok(())
 }

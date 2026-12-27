@@ -312,7 +312,6 @@ mod racy_cache_tests {
     #[test]
     fn racy_mtime_verifies_content_hash_and_evicts_on_same_size_overwrite()
     -> Result<(), Box<dyn std::error::Error>> {
-        clear_workspace_caches();
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("mod.rs");
         let v1 = b"pub fn alpha_one() -> i32 { 1 }\n";

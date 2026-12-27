@@ -15,15 +15,17 @@ use super::super::content::{
     run_fused_content_searches_in_process,
 };
 use super::super::git::non_interactive_git_env;
-use super::super::{OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType};
+use super::super::{
+    ExecutedQuerySection, OutputMode, QueryBudgetContext, SearchQuery, SearchQueryType,
+};
 use super::imports::{
     ImportWorkspace, SCAN_BUDGET_GAP, extract_relative_specifiers, find_ancestor_manifest,
     find_local_imports_sync, resolve_local_import_sync,
 };
 use super::{
     COCHANGE_LOCKFILES, IMPORT_LINE_RE, PY_FROM_LINE_RE, QUOTED_ANY_RE, QUOTED_REL_RE,
-    RenderedSmartSection, STRIP_SRC_PREFIX_RE, is_comment_line, is_inside_dir, posix_basename,
-    posix_dirname, posix_extname,
+    STRIP_SRC_PREFIX_RE, is_comment_line, is_inside_dir, posix_basename, posix_dirname,
+    posix_extname,
 };
 
 fn reverse_importer_needle(rel_target: &str) -> &str {
@@ -164,10 +166,10 @@ async fn find_reverse_importers(
     base_cwd: &Path,
     search_root: &Path,
     budget: &QueryBudgetContext,
-) -> (Vec<String>, String) {
+) -> (Vec<String>, Option<String>) {
     let needle = reverse_importer_needle(rel_target);
     if needle.is_empty() {
-        return (Vec::new(), String::new());
+        return (Vec::new(), None);
     }
     let query = build_reverse_importer_query(needle);
     let found = run_content_search_in_process(&query, search_root, base_cwd, budget).await;
@@ -177,18 +179,23 @@ async fn find_reverse_importers(
 }
 
 /// Returns the matches of an importer search and a note on what the search does not cover.
-fn split_importer_search(found: Result<ContentSearchResult, String>) -> (Vec<FileMatches>, String) {
+fn split_importer_search(
+    found: Result<ContentSearchResult, String>,
+) -> (Vec<FileMatches>, Option<String>) {
     match found {
+        Ok(found) if !found.incomplete() && !found.truncated => (found.files, None),
         Ok(found) => {
             let mut note = found.unsearched_note();
             if found.budget_exceeded {
                 note.push_str("\n... [importer scan incomplete - scan budget reached]");
+            } else if found.truncated && !found.reached_file_limit {
+                note.push_str("\n... [importer scan incomplete - match limit reached]");
             }
-            (found.files, note)
+            (found.files, Some(note))
         }
         Err(err) => (
             Vec::new(),
-            format!("\n[warning: importers not searched: {err}]"),
+            Some(format!("\n[warning: importers not searched: {err}]")),
         ),
     }
 }
@@ -544,10 +551,10 @@ async fn resolve_related_target(
 fn render_related_section(
     header: String,
     (imports, imports_gap): (Vec<String>, Option<&'static str>),
-    (imported_by, importers_note): (Vec<String>, String),
+    (imported_by, importers_note): (Vec<String>, Option<String>),
     tests: Vec<String>,
     co_changes: Vec<String>,
-) -> RenderedSmartSection {
+) -> ExecutedQuerySection {
     let secs: Vec<(&'static str, Vec<String>)> = vec![
         ("Imports:", imports),
         ("Imported by:", imported_by),
@@ -555,6 +562,9 @@ fn render_related_section(
         ("Git co-change:", co_changes),
     ];
 
+    let incomplete_empty = (imports_gap.is_some() || importers_note.is_some())
+        && secs.iter().all(|(_, items)| items.is_empty());
+    let importers_note = importers_note.unwrap_or_default();
     let render_fn = move |cb: usize, bb: usize| -> Option<String> {
         let bounded = cb < usize::MAX || bb < usize::MAX;
         let fmt = |cnts: &[usize]| -> String {
@@ -620,19 +630,17 @@ fn render_related_section(
     };
 
     let text = render_fn(usize::MAX, usize::MAX).unwrap_or_default();
-    RenderedSmartSection {
-        text,
-        custom_fit: Some(Box::new(render_fn)),
-    }
+    ExecutedQuerySection::with_custom_fit(text, Some(Box::new(render_fn)))
+        .empty_scan(incomplete_empty)
 }
 
-pub(crate) async fn run_related_query(
+pub(in super::super) async fn run_related_query(
     header: String,
     pattern: &str,
     base_cwd: &Path,
     search_root: &Path,
     budget: &QueryBudgetContext,
-) -> Result<RenderedSmartSection, String> {
+) -> Result<ExecutedQuerySection, String> {
     let resolved = resolve_related_target(pattern, base_cwd).await?;
     let remaining_ms = budget.remaining_ms();
     let imports_deadline = StdInstant::now() + Duration::from_millis(remaining_ms);
@@ -672,13 +680,13 @@ pub(crate) async fn run_related_query(
 
 /// Fuses multiple `related` queries sharing one directory `search_root` so their
 /// reverse-importer text scans share a single file walk and single file read pass.
-pub(crate) async fn run_related_queries_fused(
+pub(in super::super) async fn run_related_queries_fused(
     entries: Vec<(usize, String, String)>,
     base_cwd: &Path,
     search_root: &Path,
     budget: &QueryBudgetContext,
-) -> Vec<(usize, Result<RenderedSmartSection, String>)> {
-    let mut out: Vec<Option<(usize, Result<RenderedSmartSection, String>)>> =
+) -> Vec<(usize, Result<ExecutedQuerySection, String>)> {
+    let mut out: Vec<Option<(usize, Result<ExecutedQuerySection, String>)>> =
         (0..entries.len()).map(|_| None).collect();
     let mut resolved_items: Vec<(usize, usize, String, ResolvedRelatedTarget)> = Vec::new();
     let mut reverse_queries: Vec<SearchQuery> = Vec::new();

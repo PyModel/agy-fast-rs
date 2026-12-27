@@ -432,3 +432,38 @@ fn startup_scan_secondary_window_and_append_share_single_incremental_corpus_cach
     server.shutdown();
     Ok(())
 }
+
+#[test]
+fn reject_inverted_ranges_after_resolving_relative_and_fixed_bounds() {
+    let default = DashboardTimeWindow::default();
+    for query in [
+        "days=1&until=2000-01-01",
+        "since=2000-01-02&until=2000-01-01",
+    ] {
+        assert!(parse_query_filter(query, default).is_err(), "{query}");
+    }
+    let inclusive = "since=2000-01-01T00:00:00Z&until=2000-01-01T00:00:00Z";
+    assert!(parse_query_filter(inclusive, default).is_ok());
+}
+
+#[test]
+fn live_expiry_follows_the_minute_bucket_without_file_changes() {
+    let now = 1_797_681_600_000;
+    let mut rolling = DashboardTimeWindow::rolling_days_at(1, now, None);
+    let mut fixed = DashboardTimeWindow {
+        days: None,
+        ..rolling
+    };
+    let mut bounded = DashboardTimeWindow {
+        until_ms: Some(now),
+        ..rolling
+    };
+    assert!(!advance_live_window(&mut rolling, now + 59_999));
+    assert!(advance_live_window(&mut rolling, now + 60_000));
+    assert_eq!(rolling.since_ms, Some(now - 86_400_000 + 60_000));
+    assert!(!advance_live_window(&mut rolling, now + 60_001));
+    assert!(advance_live_window(&mut rolling, now + 5 * 60_000));
+    assert!(advance_live_window(&mut rolling, now));
+    assert!(!advance_live_window(&mut fixed, now + 60_000));
+    assert!(!advance_live_window(&mut bounded, now + 60_000));
+}

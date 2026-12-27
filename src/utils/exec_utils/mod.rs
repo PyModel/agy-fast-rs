@@ -72,3 +72,10 @@ pub struct ExecResult {
     pub error: Option<String>,
     pub duration_ms: u64,
 }
+
+impl ExecResult {
+    /// A spawn or wait failure can return diagnostics without a process outcome.
+    pub(crate) fn has_process_outcome(&self) -> bool {
+        !self.aborted && (self.timed_out || self.exit_code.is_some() || self.signal.is_some())
+    }
+}

@@ -322,17 +322,18 @@ fn emit_hook_tool_attribution(payload: &Value, observed: &ObservedAgyFastCall) {
         return;
     }
     let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
-    if attr.model.is_none() && attr.trace_id.is_none() {
+    if attr.model.is_none() && attr.trace_id.is_none() && attr.session_key.is_none() {
         return;
     }
     let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
         return;
     };
-    let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
+    let mut ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
         &observed.workspace,
         observed.tool,
         &attr,
     );
+    ev.observed_surface = Some(observed.surface);
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 

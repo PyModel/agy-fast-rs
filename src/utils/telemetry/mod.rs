@@ -6,6 +6,7 @@
 //! strictly fail-open execution.
 
 pub mod attribution;
+mod diagnostics;
 pub mod redact;
 pub mod storage;
 pub mod writer;
@@ -42,7 +43,8 @@ pub use writer::{
 };
 
 /// Current NDJSON telemetry event schema version.
-pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
+/// Version 2 records producer outcomes. Never infer their cause from a shortened summary.
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 2;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 
@@ -188,6 +190,9 @@ pub struct TelemetryEvent {
     /// Observed canonical `agy-fast` tool name on `PostToolUse` hook attribution markers (`tool == "hook_attribution"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_tool: Option<String>,
+    /// Transport observed by the hook. Legacy markers carry no transport evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_surface: Option<TelemetrySurface>,
 }
 
 /// Tool name of a gap marker: written once at shutdown by a server that lost events after its
@@ -198,7 +203,42 @@ pub const GAP_MARKER_TOOL: &str = "telemetry_gap";
 /// Readers keep these out of `calls` and latency stats so MCP/CLI calls are never double-counted.
 pub const HOOK_ATTRIBUTION_TOOL: &str = "hook_attribution";
 
+fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool {
+    !rollback_triggered && (ok || checks_failed > 0)
+}
+
 impl TelemetryEvent {
+    /// Enforce savings invariants even when a stored event is inconsistent.
+    /// Only v1 writers need diagnostic recovery from abbreviated messages.
+    fn normalize_stored_event(&mut self) {
+        if !(1..=TELEMETRY_SCHEMA_VERSION).contains(&self.v) {
+            return;
+        }
+        if !usable_result(self.ok, self.rollback_triggered, self.checks_failed) {
+            self.tokens_saved = 0;
+            self.round_trips_saved = 0;
+        }
+        if self.v != 1 || self.ok {
+            return;
+        }
+        let Some(summary) = self.error_summary.as_deref() else {
+            return;
+        };
+        if self.tool == "apply_edits"
+            && summary.starts_with("Validation failed (0 files modified):")
+            && matches!(self.error_code.as_deref(), Some("tool_error" | "timeout"))
+        {
+            self.error_code = classify_error(&self.tool, summary, true, false, false).0;
+        } else if matches!(
+            self.error_code.as_deref(),
+            Some("tool_error" | "timeout" | "protocol_error" | "hunk_miss")
+        ) && let Some(code) =
+            diagnostics::known_failure(&self.tool, &summary.to_ascii_lowercase())
+        {
+            self.error_code = Some(code.to_owned());
+        }
+    }
+
     pub(crate) fn tool_name(&self) -> &str {
         self.surface
             .tool_replacement(&self.tool)
@@ -245,6 +285,7 @@ impl TelemetryEvent {
             root_session_key: None,
             trace_id: None,
             observed_tool: None,
+            observed_surface: None,
         }
     }
 
@@ -289,6 +330,7 @@ impl TelemetryEvent {
             root_session_key: None,
             trace_id: None,
             observed_tool: Some(observed_tool.to_owned()),
+            observed_surface: None,
         };
         ev.apply_attribution(attr);
         ev
@@ -333,6 +375,12 @@ pub(crate) const fn default_batch_size() -> u32 {
 /// altering public tool signatures.
 #[derive(Debug, Default)]
 pub struct CallStats {
+    decoded_batch_size: AtomicU32,
+    unanswered: AtomicU32,
+    all_queries_rejected: AtomicBool,
+    check_failure: std::sync::OnceLock<&'static str>,
+    edit_failure: std::sync::OnceLock<&'static str>,
+    external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub emitted_bytes: AtomicU64,
     pub spilled_bytes: AtomicU64,
@@ -576,46 +624,86 @@ pub fn estimate_json_map_bytes(map: &Map<String, Value>) -> u64 {
         .saturating_add(2)
 }
 
-/// Extract batch operation count from MCP tool arguments.
+/// Count the input actually consumed, including a BOM or whitespace removed by the parser.
+pub(crate) fn record_external_input(bytes: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .external_input_bytes
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Use the tool's decoded arguments. Re-parsing JSON strings here would duplicate both
+/// the allocation and the tool-specific rules for shorthand, aliases and validation.
+pub(crate) fn record_batch_size(size: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .decoded_batch_size
+            .store(u32::try_from(size).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_unanswered(count: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .unanswered
+            .store(u32::try_from(count).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+// The CLI fails when every query fails at runtime. MCP returns per-query
+// diagnostics. Neither surface's status alone identifies a schema rejection.
+pub(crate) fn record_search_outcome(unanswered: usize, all_rejected: bool) {
+    if let Some(stats) = current_call_stats() {
+        stats.unanswered.store(
+            u32::try_from(unanswered).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        stats
+            .all_queries_rejected
+            .store(all_rejected, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_edit_failure(code: &'static str) {
+    if let Some(stats) = current_call_stats() {
+        let _ = stats.edit_failure.set(code);
+    }
+}
+
+pub(crate) fn record_check_failures(count: usize, timed_out: bool, unavailable: bool) {
+    if count == 0 {
+        return;
+    }
+    record_checks_failed(u32::try_from(count).unwrap_or(u32::MAX));
+    if let Some(stats) = current_call_stats() {
+        let code = if timed_out {
+            "timeout"
+        } else if unavailable {
+            "tool_error"
+        } else {
+            "non_zero_exit"
+        };
+        let _ = stats.check_failure.set(code);
+    }
+}
+
+/// Native array fallback for requests rejected before the tool decodes its arguments.
 #[must_use]
 pub fn extract_batch_size(tool: &str, args: &Map<String, Value>) -> u32 {
-    let count = match tool {
-        "batch_search" => args
-            .get("queries")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "quick_outline" => args
-            .get("paths")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "apply_edits" => match args.get("edits") {
-            Some(Value::Array(arr)) => arr.len(),
-            Some(Value::String(raw)) => {
-                serde_json::from_str::<Vec<Value>>(raw).map_or(1, |arr| arr.len().max(1))
-            }
-            _ => 1,
-        },
-        "run_checks" => args
-            .get("commands")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "read_slices" => {
-            let mut n = 0usize;
-            for key in ["slices", "lineRanges", "symbols", "outlines"] {
-                match args.get(key) {
-                    Some(Value::Array(arr)) => n = n.saturating_add(arr.len()),
-                    Some(Value::String(raw)) if key == "slices" => {
-                        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) {
-                            n = n.saturating_add(arr.len());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            n.max(1)
-        }
-        _ => 1,
+    let fields: &[&str] = match tool {
+        "batch_search" => &["queries"],
+        "quick_outline" => &["paths"],
+        "apply_edits" => &["edits"],
+        "run_checks" => &["commands"],
+        "read_slices" => &["slices", "lineRanges", "symbols", "outlines"],
+        _ => &[],
     };
+    let count: usize = fields
+        .iter()
+        .filter_map(|&key| args.get(key)?.as_array())
+        .map(Vec::len)
+        .sum();
     u32::try_from(count.max(1)).unwrap_or(u32::MAX)
 }
 
@@ -638,6 +726,19 @@ pub fn build_event(
     stats: &CallStats,
 ) -> TelemetryEvent {
     let tool = surface.tool_replacement(tool).unwrap_or(tool);
+    let batch_size = match stats.decoded_batch_size.load(Ordering::Relaxed) {
+        0 => batch_size.max(1),
+        size => size,
+    };
+    let answered = batch_size.saturating_sub(stats.unanswered.load(Ordering::Relaxed));
+    let unanswered_batch = answered == 0
+        && matches!(
+            tool,
+            "read_slices" | "quick_outline" | "batch_search" | "run_checks"
+        );
+    let is_error = is_error || unanswered_batch;
+    let input_bytes =
+        input_bytes.saturating_add(stats.external_input_bytes.load(Ordering::Relaxed));
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
@@ -647,26 +748,51 @@ pub fn build_event(
     let verify_us = stats.verify_us.load(Ordering::Relaxed).min(total_us);
     let tokens_in = estimate_tokens_from_bytes(input_bytes);
     let tokens_out = estimate_tokens_from_bytes(emitted_bytes);
-    let tokens_saved = estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes));
     let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed);
-    // A failed check is an answer. Any other failed call and any rolled back edit has to be made
-    // again, so it saved nothing.
+    // A failed command can answer a check. A batch with no process outcomes cannot.
     let checks_failed = stats.checks_failed.load(Ordering::Relaxed);
-    let round_trips_saved = if rollback_triggered || (is_error && checks_failed == 0) {
-        0
+    let usable = answered > 0 && usable_result(!is_error, rollback_triggered, checks_failed);
+    let round_trips_saved = if usable {
+        answered.saturating_sub(1)
     } else {
-        batch_size.saturating_sub(1)
+        0
     };
-    let (error_code, error_summary) = classify_error(
-        tool,
-        output_text,
-        is_error,
-        corrupted_args,
-        rollback_triggered,
-    );
+    let tokens_saved = if usable {
+        estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes))
+    } else {
+        0
+    };
+    let (error_code, error_summary) = if unanswered_batch {
+        let code = if stats.all_queries_rejected.load(Ordering::Relaxed) {
+            "protocol_error"
+        } else {
+            "tool_error"
+        };
+        redact::diagnostic(code, output_text)
+    } else if is_error
+        && tool == "apply_edits"
+        && let Some(code) = stats.edit_failure.get()
+    {
+        redact::diagnostic(code, output_text)
+    } else if is_error && checks_failed > 0 && !rollback_triggered {
+        let code = stats
+            .check_failure
+            .get()
+            .copied()
+            .unwrap_or("non_zero_exit");
+        redact::diagnostic(code, output_text)
+    } else {
+        classify_error(
+            tool,
+            output_text,
+            is_error,
+            corrupted_args,
+            rollback_triggered,
+        )
+    };
 
     TelemetryEvent {
         v: TELEMETRY_SCHEMA_VERSION,
@@ -676,7 +802,7 @@ pub fn build_event(
         ws: hash_workspace(cwd),
         total_us,
         verify_us,
-        batch_size: batch_size.max(1),
+        batch_size,
         round_trips_saved,
         input_bytes,
         raw_bytes,
@@ -706,6 +832,7 @@ pub fn build_event(
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     }
 }
 
@@ -757,12 +884,13 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
     {
         return false;
     }
-    let Some(paths) = resolve_telemetry_paths(env) else {
-        return false;
-    };
-    let cfg_path = paths.cache_dir.join("config.json");
-    if let Ok(bytes) =
-        read_regular_file_nofollow_bounded(&cfg_path, TELEMETRY_CONFIG_MAX_BYTES, false)
+    // Store availability is separate from opt-out. Writers still require resolved paths.
+    if let Some(paths) = resolve_telemetry_paths(env)
+        && let Ok(bytes) = read_regular_file_nofollow_bounded(
+            &paths.cache_dir.join("config.json"),
+            TELEMETRY_CONFIG_MAX_BYTES,
+            false,
+        )
         && let Ok(text) = std::str::from_utf8(&bytes)
         && let Ok(val) =
             serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))

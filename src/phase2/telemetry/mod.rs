@@ -4,7 +4,8 @@ pub mod cli;
 pub mod decisions;
 pub mod sources;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,7 @@ impl TelemetryFilter {
         }
         if let Some(surface) = self.surface
             && ev.surface != surface
+            && !(ev.is_hook_attribution() && ev.observed_surface == Some(surface))
         {
             return false;
         }
@@ -210,6 +212,9 @@ pub struct TelemetryAttributionSummary {
     pub traced_calls: u64,
     pub session_correlated_calls: u64,
     pub hook_attributed_calls: u64,
+    /// Observed calls with a host session key, independent of direct request attribution.
+    #[serde(default)]
+    pub hook_session_correlated_calls: u64,
     pub by_model: Vec<TelemetryModelStats>,
     pub by_effort: Vec<TelemetryEffortStats>,
     pub by_hook_tool: Vec<TelemetryHookToolStats>,
@@ -362,11 +367,34 @@ struct ToolAccum {
 /// Aggregate filtered telemetry events into per-tool stats, error taxonomy, and slow samples.
 #[must_use]
 pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> TelemetrySummary {
+    aggregate_with_samples(read, filter, 25, 20)
+}
+
+// Only keep indices for the requested samples. Break ties by source position so
+// equal timestamps and durations retain the stable order of the original stream.
+type SampleRank = (Reverse<u64>, Reverse<u64>, usize);
+
+fn keep_sample(samples: &mut BinaryHeap<SampleRank>, limit: usize, rank: SampleRank) {
+    if samples.len() < limit {
+        samples.push(rank);
+    } else if let Some(mut worst) = samples.peek_mut()
+        && rank < *worst
+    {
+        *worst = rank;
+    }
+}
+
+fn aggregate_with_samples(
+    read: &ReadEventsResult,
+    filter: &TelemetryFilter,
+    error_limit: usize,
+    slow_limit: usize,
+) -> TelemetrySummary {
     let mut tools: BTreeMap<String, ToolAccum> = BTreeMap::new();
     let mut by_surface: BTreeMap<String, u64> = BTreeMap::new();
     let mut error_counts: BTreeMap<String, u64> = BTreeMap::new();
-    let mut error_events = Vec::new();
-    let mut all_slow: Vec<SlowSample> = Vec::new();
+    let mut error_events = BinaryHeap::new();
+    let mut slow_events = BinaryHeap::new();
 
     let mut calls = 0u64;
     let mut errors = 0u64;
@@ -394,7 +422,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     let mut attr_by_model: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut attr_by_effort: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
-    for ev in &read.events {
+    for (index, ev) in read.events.iter().enumerate() {
         if !filter.matches(ev) {
             continue;
         }
@@ -470,20 +498,18 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             if code == "corrupted_host_args" {
                 corrupted_arg_tools.insert(tool.to_owned());
             }
-            error_events.push((ev, tool, code));
+            keep_sample(
+                &mut error_events,
+                error_limit,
+                (Reverse(0), Reverse(ev.ts_ms), index),
+            );
         }
 
-        all_slow.push(SlowSample {
-            ts_ms: ev.ts_ms,
-            surface: ev.surface,
-            tool: tool.to_owned(),
-            ws: ev.ws.clone(),
-            total_us: ev.total_us,
-            verify_us: ev.verify_us,
-            batch_size: ev.batch_size,
-            emitted_bytes: ev.emitted_bytes,
-            ok: ev.ok,
-        });
+        keep_sample(
+            &mut slow_events,
+            slow_limit,
+            (Reverse(ev.total_us), Reverse(ev.ts_ms), index),
+        );
 
         let acc = tools.entry(tool.to_owned()).or_default();
         acc.calls += 1;
@@ -608,17 +634,17 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         .collect();
     by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.tool.cmp(&b.tool)));
 
-    error_events.sort_by_key(|(ev, _, _)| std::cmp::Reverse(ev.ts_ms));
     let recent_errors = error_events
+        .into_sorted_vec()
         .into_iter()
-        .take(25)
-        .map(|(ev, tool, code)| ErrorSample {
+        .map(|(_, _, index)| &read.events[index])
+        .map(|ev| ErrorSample {
             ts_ms: ev.ts_ms,
             surface: ev.surface,
-            tool: tool.to_owned(),
+            tool: ev.tool_name().to_owned(),
             ws: ev.ws.clone(),
             total_us: ev.total_us,
-            error_code: code.to_owned(),
+            error_code: ev.error_code.as_deref().unwrap_or("tool_error").to_owned(),
             error_summary: ev
                 .error_summary
                 .as_deref()
@@ -632,12 +658,22 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         })
         .collect();
 
-    all_slow.sort_by(|a, b| {
-        b.total_us
-            .cmp(&a.total_us)
-            .then_with(|| b.ts_ms.cmp(&a.ts_ms))
-    });
-    all_slow.truncate(20);
+    let slowest = slow_events
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, index)| &read.events[index])
+        .map(|ev| SlowSample {
+            ts_ms: ev.ts_ms,
+            surface: ev.surface,
+            tool: ev.tool_name().to_owned(),
+            ws: ev.ws.clone(),
+            total_us: ev.total_us,
+            verify_us: ev.verify_us,
+            batch_size: ev.batch_size,
+            emitted_bytes: ev.emitted_bytes,
+            ok: ev.ok,
+        })
+        .collect();
 
     let cache_total = cache_hits_total.saturating_add(cache_misses_total);
     let cache_hit_rate =
@@ -649,6 +685,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
     };
 
     let mut hook_attributed_calls = 0u64;
+    let mut hook_session_correlated_calls = 0;
     let mut hook_tool_map: BTreeMap<(String, String), u64> = BTreeMap::new();
     for ev in &read.hook_attributions {
         let observed_tool = ev
@@ -658,6 +695,13 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
             .map_or("unknown", crate::runtime::CliCanonicalTool::as_str);
         if !filter.matches_tool(ev, observed_tool) {
             continue;
+        }
+        if ev
+            .session_key
+            .as_deref()
+            .is_some_and(|key| key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            hook_session_correlated_calls += 1;
         }
         let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) else {
             continue;
@@ -720,6 +764,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         traced_calls,
         session_correlated_calls,
         hook_attributed_calls,
+        hook_session_correlated_calls,
         by_model: attr_models,
         by_effort: attr_efforts,
         by_hook_tool,
@@ -757,7 +802,7 @@ pub fn aggregate_events(read: &ReadEventsResult, filter: &TelemetryFilter) -> Te
         by_surface,
         error_counts,
         recent_errors,
-        slowest: all_slow,
+        slowest,
         attribution,
         corrupted_args_quiet_until: corrupted_args_quiet_until(&read.events, filter),
         corrupted_arg_tools,

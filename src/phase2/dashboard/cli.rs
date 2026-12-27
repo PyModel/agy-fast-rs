@@ -171,12 +171,7 @@ fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, Stri
             days: None,
         }
     };
-    if let (Some(s), Some(u)) = (window.since_ms, window.until_ms)
-        && s > u
-    {
-        return Err("--since must be earlier than or equal to --until".to_owned());
-    }
-    Ok(window)
+    window.validate()
 }
 
 fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {

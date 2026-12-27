@@ -63,10 +63,18 @@ pub(super) struct LoadedFile {
     pub(super) content_rev: String,
     pub(super) lines: Vec<String>,
     pub(super) total_lines: usize,
-    pub(super) raw_bytes: usize,
+    raw_bytes: usize,
     pub(super) encoding: TextFileEncoding,
     pub(super) fingerprint: FileFingerprint,
     pub(super) content_hash: [u8; 32],
+}
+
+impl LoadedFile {
+    /// Only a section that yielded an answer earns credit, once per shared preload.
+    pub(super) fn record_served_bytes(&mut self) {
+        let bytes = std::mem::take(&mut self.raw_bytes);
+        crate::utils::telemetry::record_raw_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
+    }
 }
 
 fn read_text_file_bounded_single_open(
@@ -255,13 +263,12 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
     } else {
         plan.max_slice_end
     };
-    let loaded = read_text_file_bounded_single_open(
+    let mut loaded = read_text_file_bounded_single_open(
         &plan.abs_path,
         DEFAULT_MAX_FILE_BYTES,
         stop_after,
         plan.needs_revision,
     )?;
-    crate::utils::telemetry::record_raw_bytes(u64::try_from(loaded.raw_bytes).unwrap_or(u64::MAX));
     let symbols = if plan.needs_symbols {
         let abs_str = plan.abs_path.to_string_lossy();
         let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
@@ -304,6 +311,7 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
                     Some(loaded.content_hash),
                 );
             }
+            loaded.record_served_bytes();
             return Ok(PreloadedFile::CachedSkeleton(built));
         }
         Some(extracted)

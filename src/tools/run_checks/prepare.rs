@@ -36,16 +36,40 @@ pub(super) fn prepare_check_render(
     wall_ms: u64,
     safe_budget_ms: u64,
 ) -> PreparedCheckRender {
-    let passed_count = outcomes.iter().filter(|o| o.passed).count();
-    let skipped_count = outcomes.iter().filter(|o| o.skipped_by_fail_fast).count();
-    let cancelled_count = outcomes.iter().filter(|o| o.cancelled_by_fail_fast).count();
-    let not_run_count = outcomes
-        .iter()
-        .filter(|o| o.result.is_none() && !o.skipped_by_fail_fast)
-        .count();
-    let failed_count = outcomes
-        .len()
-        .saturating_sub(passed_count + skipped_count + cancelled_count + not_run_count);
+    let mut passed_count = 0;
+    let mut failed_count = 0;
+    let mut skipped_count = 0;
+    let mut cancelled_count = 0;
+    let mut not_run_count = 0;
+    let mut raw_total_output_bytes = 0;
+    let mut timed_out = false;
+    let mut unavailable = 0;
+    for outcome in outcomes {
+        if outcome.skipped_by_fail_fast {
+            skipped_count += 1;
+        } else if outcome.cancelled_by_fail_fast {
+            cancelled_count += 1;
+        } else if let Some(result) = &outcome.result {
+            raw_total_output_bytes += result.stdout.len() + result.stderr.len();
+            if outcome.passed {
+                passed_count += 1;
+            } else {
+                failed_count += 1;
+                timed_out |= result.timed_out;
+                unavailable += usize::from(!result.has_process_outcome());
+            }
+        } else {
+            not_run_count += 1;
+        }
+    }
+
+    crate::utils::telemetry::record_check_failures(failed_count, timed_out, unavailable > 0);
+    crate::utils::telemetry::record_unanswered(
+        skipped_count + cancelled_count + not_run_count + unavailable,
+    );
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
+    );
 
     let mut counts = vec![format!("{passed_count}/{} passed", outcomes.len())];
     if failed_count > 0 {
@@ -68,22 +92,7 @@ pub(super) fn prepare_check_render(
     }
     let summary_header = format!("Checks: {} (wall: {wall_ms}ms)", counts.join(", "));
 
-    let raw_total_output_bytes: usize = outcomes
-        .iter()
-        .map(|o| {
-            o.result
-                .as_ref()
-                .map_or(0, |r| r.stdout.len() + r.stderr.len())
-        })
-        .sum();
-    crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
-    );
-
-    let all_passed_cleanly = !outcomes.is_empty()
-        && outcomes
-            .iter()
-            .all(|o| o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast);
+    let all_passed_cleanly = !outcomes.is_empty() && passed_count == outcomes.len();
 
     let full_prepared = is_full_mode.then(|| build_full_prepared(outcomes));
 

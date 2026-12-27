@@ -85,6 +85,7 @@ fn sample_apply_edits_event(total_us: u64, verify_us: u64) -> TelemetryEvent {
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     }
 }
 

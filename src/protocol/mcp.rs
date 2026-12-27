@@ -159,12 +159,18 @@ struct PendingRoots {
     timer: JoinHandle<()>,
 }
 
+type ReplyObserver = Box<dyn FnOnce(&str, &str, bool) + Send>;
 type Delivery = Box<dyn FnOnce() + Send>;
 tokio::task_local! {
     static ON_DELIVERY: std::cell::Cell<Option<Delivery>>;
     static REQUEST_TRACE_CONTEXT: TraceContext;
-    /// ID of the request that the running tool answers. It uses part of the reply limit.
-    static REPLY_ID: Value;
+    static ON_REPLY: std::cell::Cell<Option<ReplyObserver>>;
+}
+
+/// Observe original and final inline text after framing, before I/O.
+/// Delivery callbacks remain reserved for complete, flushed replies.
+pub(crate) fn on_reply(callback: impl FnOnce(&str, &str, bool) + Send + 'static) {
+    ON_REPLY.with(|slot| slot.set(Some(Box::new(callback))));
 }
 
 /// A tool may defer state changes until its entire result survives framing and flush.
@@ -870,5 +876,4 @@ mod framing;
 mod tests;
 use framing::{FrameBuffer, FramingState, drain_buffer, send_frame, starts_with_ignore_ascii_case};
 mod dispatch;
-pub(crate) use dispatch::reply_will_be_cut;
 use dispatch::{execute_tool_call, prepare_message};

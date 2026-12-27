@@ -164,6 +164,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
 
+    crate::utils::telemetry::record_batch_size(raw_edits.len());
     if raw_edits.is_empty() {
         return corrupted_edits_error(&[OwnedCorruptedItem {
             label: "edits".to_string(),
@@ -233,6 +234,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                         label: format!("edits[{i}].hunks"),
                         value: Some(rh.clone()),
                         expected: "an array of hunk objects",
+                    });
+                    continue;
+                }
+                ParsedArrayResult::Ok(items) if items.is_empty() && normalized_create.is_none() => {
+                    corrupted_items.push(OwnedCorruptedItem {
+                        label: format!("edits[{i}].hunks"),
+                        value: Some(Value::Array(items)),
+                        expected: "a non-empty array of hunk objects",
                     });
                     continue;
                 }
@@ -310,65 +319,18 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         return corrupted_edits_error(&corrupted_items);
     }
 
-    // Validate optional verify spec up front
-    let mut validated_verify: Option<VerifySpec> = None;
-    if let Some(raw_verify) = args.get("verify").filter(|v| !v.is_null()) {
-        if let Some(cmd) = raw_verify.as_str() {
-            if !js_trim(cmd).is_empty() {
-                validated_verify = Some(VerifySpec {
-                    command: cmd.to_string(),
-                    cwd: None,
-                    timeout_sec: None,
-                });
-            }
-        } else if let Some(v_obj) = raw_verify.as_object() {
-            let Some(cmd) = v_obj.get("command").and_then(Value::as_str) else {
-                return McpToolResult {
-                    text: with_validation_example(
-                        "Validation failed (0 files modified):\n- 'verify.command' must be a non-empty string.",
-                        EXAMPLE_APPLY_EDITS,
-                    ),
-                    is_error: true,
-                };
-            };
-            if js_trim(cmd).is_empty() {
-                return McpToolResult {
-                    text: with_validation_example(
-                        "Validation failed (0 files modified):\n- 'verify.command' must be a non-empty string.",
-                        EXAMPLE_APPLY_EDITS,
-                    ),
-                    is_error: true,
-                };
-            }
-            let verify_cwd = match v_obj.get("cwd").filter(|v| !v.is_null()) {
-                None => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => {
-                    return McpToolResult {
-                        text: with_validation_example(
-                            "Validation failed (0 files modified):\n- 'verify.cwd' must be a string.",
-                            EXAMPLE_APPLY_EDITS,
-                        ),
-                        is_error: true,
-                    };
-                }
-            };
-            let timeout_sec = parse_optional_f64(v_obj.get("timeoutSec").filter(|v| !v.is_null()));
-            validated_verify = Some(VerifySpec {
-                command: cmd.to_string(),
-                cwd: verify_cwd,
-                timeout_sec,
-            });
-        } else {
+    let validated_verify = match arguments::parse_verify(args.get("verify")) {
+        Ok(spec) => spec,
+        Err(message) => {
             return McpToolResult {
                 text: with_validation_example(
-                    "Validation failed (0 files modified):\n- 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+                    &format!("Validation failed (0 files modified):\n- {message}"),
                     EXAMPLE_APPLY_EDITS,
                 ),
                 is_error: true,
             };
         }
-    }
+    };
 
     let include_diff = match args.get("diff").filter(|v| !v.is_null()) {
         None => false,
@@ -422,26 +384,12 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
         _ => resolve_path(&default_cwd.to_string_lossy(), None),
     };
-    match tokio::fs::metadata(&base_cwd).await {
-        Ok(st) if st.is_dir() => {}
-        Ok(_) => {
-            return McpToolResult {
-                text: format!(
-                    "Validation failed (0 files modified):\n- 'cwd' is not a directory: {}",
-                    base_cwd.display()
-                ),
-                is_error: true,
-            };
-        }
-        Err(_) => {
-            return McpToolResult {
-                text: format!(
-                    "Validation failed (0 files modified):\n- 'cwd' directory does not exist: {}",
-                    base_cwd.display()
-                ),
-                is_error: true,
-            };
-        }
+    let cwd_error = |message: String| McpToolResult {
+        text: format!("Validation failed (0 files modified):\n- {message}"),
+        is_error: true,
+    };
+    if let Err(message) = super::check_cwd(&base_cwd, "'cwd'").await {
+        return cwd_error(message);
     }
     let allow_outside_cwd = is_outside_cwd_write_allowed();
     let canonical_base_cwd = {
@@ -474,24 +422,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 is_error: true,
             };
         }
-        match tokio::fs::metadata(&resolved_verify_cwd).await {
-            Ok(st) if st.is_dir() => {}
-            Ok(_) => {
-                return McpToolResult {
-                    text: format!(
-                        "Validation failed (0 files modified):\n- 'verify.cwd' is not a directory: {v_cwd_str}"
-                    ),
-                    is_error: true,
-                };
-            }
-            Err(_) => {
-                return McpToolResult {
-                    text: format!(
-                        "Validation failed (0 files modified):\n- 'verify.cwd' directory not found: {v_cwd_str}"
-                    ),
-                    is_error: true,
-                };
-            }
+        if let Err(message) = super::check_cwd(&resolved_verify_cwd, "'verify.cwd'").await {
+            return cwd_error(message);
         }
     }
 
@@ -508,7 +440,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     })
     .await;
 
-    let (mut plans, errors, is_validation_err, total_merged_files) = match plan_res {
+    let (mut plans, errors, failure, total_merged_files) = match plan_res {
         Ok(tuple) => tuple,
         Err(err) => {
             return McpToolResult {
@@ -518,7 +450,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
 
-    if is_validation_err {
+    if matches!(failure, PlanFailure::InvalidBatch | PlanFailure::OutsideCwd) {
+        failure.record();
         let example_suffix = format!("\nExample: {example}");
         let formatted = format_error_bullets_within_bytes(
             "Validation failed (0 files modified):",
@@ -532,18 +465,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     }
 
     if !errors.is_empty() && (!best_effort || plans.is_empty()) {
+        failure.record();
         let heading = if best_effort {
             "Edit aborted (0 files modified):"
         } else {
             "Atomic edit aborted (0 files modified):"
         };
         let prefix = format!("{heading}\nRetry the full corrected batch.");
-        let has_schema_type_error = errors.iter().any(|e| {
-            e.contains("'target' must be")
-                || e.contains("'replacement' must be")
-                || e.contains("must be an object with 'target' and 'replacement'")
-        });
-        if has_schema_type_error {
+        if failure == PlanFailure::InvalidHunk {
             let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
             let formatted = format_error_bullets_within_bytes(
                 &prefix,
@@ -597,6 +526,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         let written_count = plans.len().saturating_sub(no_op_count);
 
         if best_effort && !errors.is_empty() {
+            failure.record();
             let total_files = total_merged_files;
             let failed_file_count = total_files.saturating_sub(plans.len()).max(1);
             let unchanged_suffix = if no_op_count > 0 {
@@ -732,7 +662,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
 
             let rolled_back = rollback && status != "PASS";
             if status != "PASS" {
-                crate::utils::telemetry::record_checks_failed(1);
+                crate::utils::telemetry::record_check_failures(
+                    1,
+                    res.timed_out,
+                    !res.has_process_outcome(),
+                );
             }
             if rolled_back {
                 crate::utils::telemetry::record_rollback_triggered();
@@ -974,7 +908,7 @@ use report::{
     format_best_effort_partial_result, format_error_bullets_within_bytes,
 };
 mod planning;
-use planning::plan_edits;
+use planning::{PlanFailure, plan_edits};
 
 mod arguments;
 use arguments::{corrupted_edits_error, create_type_error, parse_optional_f64};

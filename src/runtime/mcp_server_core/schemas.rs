@@ -22,7 +22,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     let edits_schema = if prefer_string_edits {
         json!({
             "type": "string",
-            "description": "JSON array string (1-50 files): [{\"path\",\"expectedRev\"?,\"hunks\"?:[{\"target\",\"replacement\",\"startLine\"?,\"endLine\"?,\"replaceAll\"?}],\"create\"?,\"overwrite\"?}]. Copy expectedRev from read_slices. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. Native arrays also work, but call_mcp_tool can turn long ones into []."
+            "description": "JSON array string (1-50 files): [{\"path\",\"expectedRev\"?,\"hunks\"?:[{\"target\",\"replacement\",\"startLine\"?,\"endLine\"?,\"replaceAll\"?}],\"create\"?,\"overwrite\"?}]. Copy expectedRev from read_slices. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. With call_mcp_tool encode the whole list as one JSON string to preserve hunks."
         })
     } else {
         json!({
@@ -57,7 +57,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     };
 
     let base_desc = format!(
-        "Atomic multi-file edits (1 entry/file, exact target, omit bounds if unique). bestEffort writes valid files; dryRun validates; diff shows +-2 lines; verify runs post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
+        "Atomic multi-file edits (1 entry/file, copy a unique current target or bound it by line). bestEffort writes valid files; dryRun validates; diff shows +-2 lines; verify runs post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
     );
     let description = if prefer_string_edits {
         base_desc
@@ -77,7 +77,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
                 "bestEffort": { "type": "boolean" },
                 "rollbackOnVerifyFail": { "type": "boolean", "description": "Restore unchanged writes if verify fails. True requires verify and excludes bestEffort." },
                 "diff": { "type": "boolean" },
-                "verify": { "type": "string" },
+                "verify": { "type": "string", "description": "Optional command. Omit to skip verification. Never pass a boolean." },
                 "verifyTimeoutSec": {
                     "type": "integer",
                     "minimum": 1,

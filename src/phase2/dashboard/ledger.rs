@@ -13,9 +13,9 @@ use jiff::tz::TimeZone;
 
 use crate::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry;
 use crate::phase2::benchmark::{
-    AnalyzedSession, BenchmarkMetrics, SessionBenchAccum, SessionKind, SkippedTranscriptFile,
-    TurnTokenRecord, UsageSplitMetrics, build_usage_split_from_benches,
-    filter_session_bench_for_model, merge_session_bench,
+    AnalyzedSession, SessionBenchAccum, SessionKind, SkippedTranscriptFile, TurnTokenRecord,
+    UsageSplitMetrics, build_usage_split_from_benches, filter_session_bench_for_model,
+    merge_session_bench,
 };
 use crate::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
@@ -45,8 +45,7 @@ const DAY_MS: i64 = 86_400_000;
 const HOURLY_SPAN_THRESHOLD_MS: i64 = 48 * HOUR_MS;
 
 const ACCOUNTING_NOTE: &str = "Measured Direct Savings (telemetry byte compression) and Modeled Turn-Elimination Savings (avoided LLM turns x measured context) use different provenance and are never merged into one total.";
-const MEASURED_FORMULA: &str =
-    "sum(ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4))";
+const MEASURED_FORMULA: &str = "sum(ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)) for usable results, including failed checks";
 
 fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;
@@ -242,36 +241,7 @@ fn rounded_avg_per_turn(total: u64, turns: u64) -> u64 {
         .unwrap_or(0)
 }
 
-fn u64_to_f64_disp(v: u64) -> f64 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "display calculation tolerates f64 precision for counts > 2^53"
-    )]
-    {
-        v as f64
-    }
-}
-
-fn non_neg_f64_to_u64_sat(v: f64) -> u64 {
-    if !v.is_finite() || v <= 0.0 {
-        return 0;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "non-negative finite value clamped below u64::MAX before conversion"
-    )]
-    {
-        v.round().min(u64_to_f64_disp(u64::MAX)) as u64
-    }
-}
-
-fn build_savings_ledger(
-    telem: &TelemetrySummary,
-    metrics: &BenchmarkMetrics,
-    split: &UsageSplitMetrics,
-    total_agy_fast_calls: u64,
-) -> TokenSavingsLedger {
+fn build_savings_ledger(telem: &TelemetrySummary, split: &UsageSplitMetrics) -> TokenSavingsLedger {
     let mut raw_bytes = 0u64;
     let mut emitted_bytes = 0u64;
     let mut spilled_bytes = 0u64;
@@ -311,58 +281,47 @@ fn build_savings_ledger(
 
     let with = &split.with_agy_fast;
     let without = &split.without_agy_fast;
-    let fast_calls: u64 = metrics
-        .agy_fast_tool_calls
-        .values()
-        .copied()
-        .sum::<u64>()
-        .max(total_agy_fast_calls);
-
-    let (basis, confidence, avoided_turns_estimate, formula) = if with.sessions > 0
-        && without.sessions > 0
-        && without.turns_per_10_logical_ops > with.turns_per_10_logical_ops
-        && with.total_logical_ops > 0
+    // A packed tool call need not eliminate a model turn. Compare only selected
+    // transcripts, using exact counts instead of the rounded display rates.
+    let (basis, confidence, avoided_turns_estimate, formula) = if [with, without]
+        .iter()
+        .all(|c| c.sessions > 0 && c.llm_turns > 0 && c.total_logical_ops > 0)
     {
-        let expected_turns =
-            (u64_to_f64_disp(with.total_logical_ops) / 10.0) * without.turns_per_10_logical_ops;
-        let avoided =
-            non_neg_f64_to_u64_sat((expected_turns - u64_to_f64_disp(with.llm_turns)).max(0.0));
+        let denominator = u128::from(without.total_logical_ops);
+        let expected_turns = (u128::from(with.total_logical_ops) * u128::from(without.llm_turns)
+            + denominator / 2)
+            / denominator;
+        let avoided = u64::try_from(expected_turns.saturating_sub(u128::from(with.llm_turns)))
+            .unwrap_or(u64::MAX);
         let conf = if with.sessions >= 10 && without.sessions >= 10 {
             "high"
         } else {
             "medium"
         };
         let desc = format!(
-            "avoided = max(0, ({} ops / 10) * {:.2} - {} turns) = {} turns; floor = avoided * avg_uncached_input, ceiling = avoided * avg_total_context",
-            with.total_logical_ops, without.turns_per_10_logical_ops, with.llm_turns, avoided
+            "avoided = max(0, round({} ops * {} turns / {} ops) - {} turns) = {} turns; floor = avoided * avg_uncached_input, ceiling = avoided * avg_total_context",
+            with.total_logical_ops,
+            without.llm_turns,
+            without.total_logical_ops,
+            with.llm_turns,
+            avoided
         );
         ("with_vs_without_cohort", conf, avoided, desc)
-    } else if metrics.agy_fast_logical_ops > fast_calls || telem.round_trips_saved > 0 {
-        let avoided = metrics
-            .agy_fast_logical_ops
-            .saturating_sub(fast_calls)
-            .max(telem.round_trips_saved);
-        let desc = format!(
-            "fallback without full cohort delta: avoided = max(agy_fast_ops {} - agy_fast_calls {}, telemetry_round_trips_saved {}) = {} turns",
-            metrics.agy_fast_logical_ops, fast_calls, telem.round_trips_saved, avoided
-        );
-        ("packing_round_trips_fallback", "low", avoided, desc)
     } else {
         (
             "insufficient_data",
             "unavailable",
             0,
-            "Insufficient cohort or batch-packing data in this window to estimate avoided turns."
+            "Estimating avoided turns requires turns and operations in both transcript cohorts."
                 .to_owned(),
         )
     };
 
-    let anchor = if with.llm_turns > 0 { with } else { metrics };
-    let avg_uncached = rounded_avg_per_turn(anchor.total_input_tokens, anchor.llm_turns);
-    let total_ctx = anchor
+    let avg_uncached = rounded_avg_per_turn(with.total_input_tokens, with.llm_turns);
+    let total_ctx = with
         .total_input_tokens
-        .saturating_add(anchor.total_cache_read_tokens);
-    let avg_ctx = rounded_avg_per_turn(total_ctx, anchor.llm_turns);
+        .saturating_add(with.total_cache_read_tokens);
+    let avg_ctx = rounded_avg_per_turn(total_ctx, with.llm_turns);
 
     let modeled_turn_elimination = ModeledTurnEliminationSavings {
         provenance: "modeled_from_turn_elimination".to_owned(),
@@ -510,14 +469,9 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         workspace: None,
     };
     let telem_summary = aggregate_events(&merged_telem, &telem_filter);
-    let sources: Vec<SourceSummaryView> = summarize_sources(telemetry_stores, &telem_filter)
+    let sources = summarize_sources(telemetry_stores, &telem_filter)
         .into_iter()
-        .zip(telemetry_stores.iter())
-        .map(|(s, raw)| {
-            let mut view = SourceSummaryView::from(s);
-            view.read_errors = raw.read.read_errors;
-            view
-        })
+        .map(SourceSummaryView::from)
         .collect();
 
     // Build unfiltered option values from the active time window corpus.
@@ -799,16 +753,11 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         avg_agy_fast_packing: metrics.avg_agy_fast_packing,
     };
 
-    let savings = build_savings_ledger(
-        &telem_summary,
-        &metrics,
-        &usage_split,
-        total_acc.agy_fast_calls,
-    );
+    let savings = build_savings_ledger(&telem_summary, &usage_split);
     let recommendations = generate_tuning_recommendations_with_telemetry(
         (transcript_status == TranscriptStatus::Ready).then_some(&metrics),
         None,
-        (!telem_summary.by_tool.is_empty() || telem_summary.calls > 0).then_some(&telem_summary),
+        (merged_telem.read_errors == 0 && telem_summary.calls > 0).then_some(&telem_summary),
     );
     let conservation = verify_conservation(&ConservationInputs {
         totals: &totals,
@@ -858,14 +807,10 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         telemetry: TelemetrySection {
             enabled: telemetry_enabled,
             telemetry_dir: sanitize_diagnostic_summary(telemetry_dir_display),
-            telemetry_read_errors: merged_telem.read_errors,
-            sources: sources
-                .into_iter()
-                .map(|mut s| {
-                    s.dir = sanitize_diagnostic_summary(&s.dir);
-                    s
-                })
-                .collect(),
+            // Discovery includes a default store even before its first write.
+            telemetry_read_errors: merged_telem.read_errors
+                + usize::from(telemetry_enabled && telemetry_stores.is_empty()),
+            sources,
             summary: telem_summary,
         },
         transcripts: TranscriptSection {
