@@ -35,14 +35,14 @@ let missingApi = false, snapshotStatusOnce = 0, snapshotError = null, snapshotBo
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
-    if (failing) throw new Error("no reply");
-    const status = healthStatus, okField = healthOk, svc = healthService, err = healthError;
+    const fails = failing, status = healthStatus, okField = healthOk, svc = healthService, err = healthError;
     if (signal.aborted) throw new Error("aborted");
     if (healthLatency) await new Promise((resolve, reject) => {
       const timer = setTimeout(() => signal.aborted ? reject(new Error("aborted")) : resolve(), healthLatency);
       signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, {once: true});
     });
     if (signal.aborted) throw new Error("aborted");
+    if (fails) throw new Error("no reply");
     if (status !== 200) return {ok: false, status};
     if (err) return {ok: true, status: 200, json: async () => { throw err; }};
     return {ok: true, status: 200, json: async () => (svc ? {ok: okField, service: svc} : {ok: okField})};
@@ -208,9 +208,24 @@ SCENARIOS = {
     "stale_health_transport_across_reconnect": "await start(); healthLatency = 500; healthError = new TypeError('terminated'); loseStream(); connect(); await advance(200);"
     " healthError = null; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_health_fetch_reject_across_reconnect": "await start(); healthLatency = 500; failing = true; loseStream(); connect(); await advance(200);"
+    " failing = false; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
+    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
     "stale_health_mismatch_across_reconnect": "await start(); healthLatency = 500; healthService = null; loseStream(); connect(); await advance(200);"
     " healthService = 'agy-fast'; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "progress_ignored_during_fetch_error": "scanningSnapshot = true; await start(); failing = true; change(); await advance(300);"
+    " const hiddenOnError = !!scanBar.hidden && !!errorBanner; log.liveUiUpdates = 0;"
+    " stream.listeners.progress({data: JSON.stringify({done: false, totalFiles: 10, scannedFiles: 5})});"
+    " const stayedHidden = !!scanBar.hidden && log.liveUiUpdates === 0 && !!errorBanner; failing = false; await advance(2000);"
+    " return {hiddenOnError, stayedHidden, restoredOnRecovery: !scanBar.hidden && !errorBanner, idle: await idle()};",
+    "progress_ignored_without_snapshot_or_non_object": "await start(); snapshotError = new SyntaxError('bad'); healthStatus = 503; S.f.tool = 'b'; go(); await advance(100);"
+    " log.liveUiUpdates = 0; foreignPush(); stream.listeners.progress({data: '[]'}); stream.listeners.progress({data: 'false'});"
+    " const blocked = !!scanBar.hidden && log.liveUiUpdates === 0 && S.snap === null;"
+    " snapshotError = null; healthStatus = 200; await advance(3000); log.liveUiUpdates = 0;"
+    " stream.listeners.progress({data: '[]'}); stream.listeners.progress({data: 'false'});"
+    " const badPayloadsIgnored = !!scanBar.hidden && log.liveUiUpdates === 0;"
+    " return {blocked, badPayloadsIgnored, current: current(), idle: await idle()};",
     "flapping_stream_caps_retries": "await start(); healthLatency = 100; loseStream(); connect(); await advance(150);"
     " for (let i = 0; i < 12; i++) { await advance(80); loseStream(); connect(); }"
     " const backedOff = log.errors >= 1 && S.es !== null; healthLatency = 0; version = 'settled'; await advance(5000);"
@@ -319,7 +334,7 @@ class DashboardRefreshTests(unittest.TestCase):
 
     def check(self, name: str, *, scenario: str | None = None, **expected: object) -> None:
         script = f"(async()=>{{{self.code}\nconst r=await(async()=>{{{scenario or SCENARIOS[name]}}})();console.log(JSON.stringify(r))}})()"
-        done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30, check=False)
+        done = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), expected, name)
 
@@ -342,6 +357,7 @@ class DashboardRefreshTests(unittest.TestCase):
             "stale_health_404_across_reconnect",
             "stale_health_503_across_reconnect",
             "stale_health_transport_across_reconnect",
+            "stale_health_fetch_reject_across_reconnect",
             "stale_health_mismatch_across_reconnect",
         ):
             with self.subTest(scenario=scenario):
@@ -469,6 +485,20 @@ class DashboardRefreshTests(unittest.TestCase):
             idle=True,
         )
         self.check("flapping_stream_caps_retries", backedOff=True, current=True, idle=True)
+        self.check(
+            "progress_ignored_during_fetch_error",
+            hiddenOnError=True,
+            stayedHidden=True,
+            restoredOnRecovery=True,
+            idle=True,
+        )
+        self.check(
+            "progress_ignored_without_snapshot_or_non_object",
+            blocked=True,
+            badPayloadsIgnored=True,
+            current=True,
+            idle=True,
+        )
         self.check(
             "fetch_error_hides_scan_bar",
             wasVisible=True,
