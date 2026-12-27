@@ -16,18 +16,18 @@ APP_JS = Path(__file__).resolve().parent.parent / "src/phase2/dashboard/assets/a
 HARNESS = r"""
 let now = 0, timers = [], nextId = 1, latency = 20, calendarLatency = 20, failing = false;
 let version = 1, shown = 0, running = 0, stream = null, visibility = null, calendar = null, embedded = null;
-const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0, liveUiUpdates: 0};
+const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0, liveUiUpdates: 0, health: 0};
 const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + Math.max(ms || 0, 0), f}), nextId++);
 const clearTimeout = id => { timers = timers.filter(t => t.id !== id); };
 const performance = {now: () => now}, D = {hidden: false}, node = {options: []}, FS = [], urls = [], events = [];
-let scanningSnapshot = false, errorBanner = "";
+let scanningSnapshot = false, errorBanner = "", statusKind = "", statusText = "";
 const scanBar = {_h: 1, get hidden() { return this._h; }, set hidden(v) { this._h = v ? 1 : 0; if (!this._h) log.liveUiUpdates++; }};
 const $ = id => id === "agy-fast-snapshot" ? embedded : id === "sb" ? scanBar : node;
 const LS = () => null, synT = () => {}, bind = () => {}, N = x => +x || 0, fi = n => "" + Math.round(N(n)), T = () => {}, sa = () => {};
 class Option { constructor(text, value) { this.text = text; this.value = value; } }
 const A = (node, option) => node.options.push(option);
 const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; };
-const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scanning") log.liveUiUpdates++; }, er = x => { errorBanner = x || ""; if (x) log.errors++; };
+const syncDd = () => {}, st = (kind, text) => { statusKind = kind; statusText = text || ""; if (kind === "live" || kind === "scanning") log.liveUiUpdates++; }, er = x => { errorBanner = x || ""; if (x) log.errors++; };
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; void s.transcripts.totals; void s.telemetry.summary; void s.savings.measuredDirect; shown = s.version; log.rendered++; /* render window */ /* render status */ };
@@ -35,6 +35,7 @@ let missingApi = false, snapshotStatusOnce = 0, snapshotError = null, snapshotBo
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
+    log.health++;
     const fails = failing, status = healthStatus, okField = healthOk, svc = healthService, err = healthError, queued = healthQueue.length ? healthQueue.shift() : null;
     if (signal.aborted) throw new Error("aborted");
     if (healthLatency) await new Promise((resolve, reject) => {
@@ -103,8 +104,25 @@ const current = () => shown === version && S.snap?.filter === (S.f.tool || null)
 const calendarCurrent = () => S.cal === calendar && calendar?.version === version && calendar.filter === (S.f.tool || null);
 const idle = async () => { const before = log.starts.length; await advance(120000); return log.starts.length === before && !timers.length; };
 const waits = () => log.starts.slice(1).map((t, i) => t - log.ends[i]);
-const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = log.liveUiUpdates = 0; };
+const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = log.liveUiUpdates = log.health = 0; };
 """
+
+
+def _stale_snapshot_scenario(setup: str, reset: str = "") -> str:
+    return (
+        f"await start(); latency = 1000; {setup}; change(); await advance(300);"
+        f" {reset}loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
+        " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};"
+    )
+
+
+def _stale_health_scenario(setup: str, reset: str) -> str:
+    return (
+        f"await start(); healthLatency = 500; {setup}; loseStream(); connect(); await advance(200);"
+        f" {reset}; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
+        " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};"
+    )
+
 
 SCENARIOS = {
     "quiet": "await start(); change(); await advance(30000); return {starts: log.starts, current: current()};",
@@ -175,9 +193,30 @@ SCENARIOS = {
     " S.f.tool = 'b'; go(); await advance(5000);"
     " return {snapStayedNull: S.snap === null, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "corrupt_snapshot_backs_off": "await start(); snapshotError = new SyntaxError('bad json'); change(); await advance(250);"
-    " const firstAttemptFetches = log.starts.length; await advance(1750);"
+    " const firstAttemptFetches = log.starts.length, firstAttemptHealth = log.health; await advance(1750);"
     " const keptTrying = S.es !== null && log.errors >= 1; snapshotError = null; version = 'fixed'; await advance(12000);"
-    " return {firstAttemptFetches, keptTrying, current: current(), idle: await idle()};",
+    " return {firstAttemptFetches, firstAttemptHealth, keptTrying, current: current(), idle: await idle()};",
+    "unverified_corrupt_snapshot_probes_health_once": "await start(); loseStream(); connect(); log.health = 0;"
+    " snapshotError = new SyntaxError('bad json'); feed.start(); await advance(100);"
+    " const healthChecks = log.health, snapshotFetches = log.starts.length, errors = log.errors, stopped = S.es === null;"
+    " snapshotError = null; version = 'fixed'; await advance(5000);"
+    " return {healthChecks, snapshotFetches, errors, stopped, current: current(), idle: await idle()};",
+    "filter_change_during_scan_hides_scan_bar": "scanningSnapshot = true; await start(); const wasVisible = !scanBar.hidden;"
+    " latency = 1000; log.liveUiUpdates = 0; S.f.tool = 'b'; go(); await advance(100);"
+    " const hiddenWhileConnecting = !!scanBar.hidden && statusKind === 'error' && statusText === 'Connecting…' && log.liveUiUpdates === 0;"
+    " stream.readyState = EventSource.OPEN; stream.onopen(); await advance(100);"
+    " const hiddenWhileLoadingOpen = !!scanBar.hidden && statusKind === 'error' && statusText === 'Connecting…' && log.liveUiUpdates === 0;"
+    " await advance(1000);"
+    " return {wasVisible, hiddenWhileConnecting, hiddenWhileLoadingOpen, restoredAfterSnap: !scanBar.hidden && statusKind === 'scanning', current: current(), idle: await idle()};",
+    "progress_done_restores_live_status": "scanningSnapshot = true; await start(); const wasScanning = !scanBar.hidden && statusKind === 'scanning';"
+    " stream.listeners.progress({data: JSON.stringify({done: true, totalFiles: 10, scannedFiles: 10})});"
+    " return {wasScanning, scanBarHidden: !!scanBar.hidden, statusKind, statusText, snapStatus: S.snap.transcriptStatus, idle: await idle()};",
+    "unverified_snapshot_preserves_error_banner": "await start(); failing = true; change(); await advance(300);"
+    " const hadBanner = !!errorBanner; failing = false; latency = 500; feed.start(); await advance(200);"
+    " loseStream(); await advance(400);"
+    " const preservedWhileUnverified = !!errorBanner && S.verified === 0 && !!scanBar.hidden;"
+    " connect(); await advance(1000);"
+    " return {hadBanner, preservedWhileUnverified, clearedAfterVerify: !errorBanner && S.verified === 1 && current(), idle: await idle()};",
     "cal_corrupt_keeps_verified": "await start(); const calBefore = log.calendars.length; healthLatency = 200; calSnapshotError = new SyntaxError('bad cal');"
     " S.f.tool = 'b'; go(); connect(); await advance(150);"
     " const verifiedDuringProbe = S.verified === 1 && S.healthGen === 0;"
@@ -191,30 +230,14 @@ SCENARIOS = {
     " const stayedVerified = S.verified === 1 && S.healthGen === 0;"
     " calSnapshotError = null; healthStatus = 200; await advance(5000);"
     " return {stayedVerified, calendar: calendarCurrent(), idle: await idle()};",
-    "stale_snapshot_404_across_reconnect": "await start(); latency = 1000; snapshotStatusOnce = 404; change(); await advance(300);"
-    " loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_snapshot_503_across_reconnect": "await start(); latency = 1000; snapshotStatusOnce = 503; change(); await advance(300);"
-    " loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_transport_across_reconnect": "await start(); latency = 1000; failing = true; change(); await advance(300);"
-    " failing = false; latency = 20; loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_health_404_across_reconnect": "await start(); healthLatency = 500; healthStatus = 404; loseStream(); connect(); await advance(200);"
-    " healthStatus = 200; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_health_503_across_reconnect": "await start(); healthLatency = 500; healthStatus = 503; loseStream(); connect(); await advance(200);"
-    " healthStatus = 200; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_health_transport_across_reconnect": "await start(); healthLatency = 500; healthError = new TypeError('terminated'); loseStream(); connect(); await advance(200);"
-    " healthError = null; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_health_fetch_reject_across_reconnect": "await start(); healthLatency = 500; failing = true; loseStream(); connect(); await advance(200);"
-    " failing = false; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
-    "stale_health_mismatch_across_reconnect": "await start(); healthLatency = 500; healthService = null; loseStream(); connect(); await advance(200);"
-    " healthService = 'agy-fast'; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
-    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_snapshot_404_across_reconnect": _stale_snapshot_scenario("snapshotStatusOnce = 404"),
+    "stale_snapshot_503_across_reconnect": _stale_snapshot_scenario("snapshotStatusOnce = 503"),
+    "stale_transport_across_reconnect": _stale_snapshot_scenario("failing = true", "failing = false; latency = 20; "),
+    "stale_health_404_across_reconnect": _stale_health_scenario("healthStatus = 404", "healthStatus = 200"),
+    "stale_health_503_across_reconnect": _stale_health_scenario("healthStatus = 503", "healthStatus = 200"),
+    "stale_health_transport_across_reconnect": _stale_health_scenario("healthError = new TypeError('terminated')", "healthError = null"),
+    "stale_health_fetch_reject_across_reconnect": _stale_health_scenario("failing = true", "failing = false"),
+    "stale_health_mismatch_across_reconnect": _stale_health_scenario("healthService = null", "healthService = 'agy-fast'"),
     "progress_ignored_during_fetch_error": "scanningSnapshot = true; await start(); failing = true; change(); await advance(300);"
     " const hiddenOnError = !!scanBar.hidden && !!errorBanner; log.liveUiUpdates = 0;"
     " stream.listeners.progress({data: JSON.stringify({done: false, totalFiles: 10, scannedFiles: 5})});"
@@ -494,7 +517,39 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("backoff_with_events", waits=steps)
         self.check("recovers", fresh=True, wait=500)
         self.check("interrupted_health", keptTrying=True, current=True, idle=True)
-        self.check("corrupt_snapshot_backs_off", firstAttemptFetches=1, keptTrying=True, current=True, idle=True)
+        self.check(
+            "corrupt_snapshot_backs_off",
+            firstAttemptFetches=1,
+            firstAttemptHealth=1,
+            keptTrying=True,
+            current=True,
+            idle=True,
+        )
+        self.check(
+            "unverified_corrupt_snapshot_probes_health_once",
+            healthChecks=1,
+            snapshotFetches=1,
+            errors=1,
+            stopped=False,
+            current=True,
+            idle=True,
+        )
+        self.check(
+            "unverified_snapshot_preserves_error_banner",
+            hadBanner=True,
+            preservedWhileUnverified=True,
+            clearedAfterVerify=True,
+            idle=True,
+        )
+        self.check(
+            "progress_done_restores_live_status",
+            wasScanning=True,
+            scanBarHidden=True,
+            statusKind="live",
+            statusText="Live · SSE",
+            snapStatus="ready",
+            idle=True,
+        )
         self.check(
             "cal_corrupt_keeps_verified",
             verifiedDuringProbe=True,
@@ -563,6 +618,15 @@ class DashboardRefreshTests(unittest.TestCase):
             verified=1,
             errors=0,
             stopped=False,
+            current=True,
+            idle=True,
+        )
+        self.check(
+            "filter_change_during_scan_hides_scan_bar",
+            wasVisible=True,
+            hiddenWhileConnecting=True,
+            hiddenWhileLoadingOpen=True,
+            restoredAfterSnap=True,
             current=True,
             idle=True,
         )

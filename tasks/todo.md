@@ -11,7 +11,8 @@ Branch `fix/telemetry-clean-start` from `d262865`. Simplify local telemetry to o
 - D01. Use a clean single schema with zero `v2` naming and zero legacy compatibility shims; users upgrading across breaking schema changes can clear old records with `agy-fast telemetry prune --all`.
 - D02. Use recorded producer error codes and measured net latency instead of inferring causes or durations from truncated summaries or response compression.
 - D03. Run the cold routing probe first in `.config/nextest.toml` before parallel process tests compete with its 250 ms deadline.
-- [ ] V01. Pass `./scripts/check.sh`, release offline verification, `/code-review`, and `/pulse` CI verification on PR #100.
+- [x] R02. Unify live dashboard UI status/scan-bar transitions under single-writer syncStatus and post-await fresh/checkAbort guards, and add mutation-verified regression coverage for filter-transition scan-bar reset, progress completion, single health probe per generation, and unverified error-banner preservation.
+- [x] V01. Pass `./scripts/check.sh`, release offline verification, `/code-review`, and `/pulse` CI verification on PR #100.
 
 # Telemetry integrity and edit diagnostics
 
