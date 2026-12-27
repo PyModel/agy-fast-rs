@@ -440,7 +440,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     })
     .await;
 
-    let (mut plans, errors, is_validation_err, total_merged_files) = match plan_res {
+    let (mut plans, errors, failure, total_merged_files) = match plan_res {
         Ok(tuple) => tuple,
         Err(err) => {
             return McpToolResult {
@@ -450,7 +450,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
 
-    if is_validation_err {
+    if matches!(failure, PlanFailure::InvalidBatch | PlanFailure::OutsideCwd) {
+        failure.record();
         let example_suffix = format!("\nExample: {example}");
         let formatted = format_error_bullets_within_bytes(
             "Validation failed (0 files modified):",
@@ -464,18 +465,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
     }
 
     if !errors.is_empty() && (!best_effort || plans.is_empty()) {
+        failure.record();
         let heading = if best_effort {
             "Edit aborted (0 files modified):"
         } else {
             "Atomic edit aborted (0 files modified):"
         };
         let prefix = format!("{heading}\nRetry the full corrected batch.");
-        let has_schema_type_error = errors.iter().any(|e| {
-            e.contains("'target' must be")
-                || e.contains("'replacement' must be")
-                || e.contains("must be an object with 'target' and 'replacement'")
-        });
-        if has_schema_type_error {
+        if failure == PlanFailure::InvalidHunk {
             let example_suffix = format!("\nExample: {EXAMPLE_APPLY_EDITS}");
             let formatted = format_error_bullets_within_bytes(
                 &prefix,
@@ -529,6 +526,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         let written_count = plans.len().saturating_sub(no_op_count);
 
         if best_effort && !errors.is_empty() {
+            failure.record();
             let total_files = total_merged_files;
             let failed_file_count = total_files.saturating_sub(plans.len()).max(1);
             let unchanged_suffix = if no_op_count > 0 {
@@ -909,7 +907,7 @@ use report::{
     format_best_effort_partial_result, format_error_bullets_within_bytes,
 };
 mod planning;
-use planning::plan_edits;
+use planning::{PlanFailure, plan_edits};
 
 mod arguments;
 use arguments::{corrupted_edits_error, create_type_error, parse_optional_f64};

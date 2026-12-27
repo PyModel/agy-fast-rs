@@ -92,6 +92,7 @@ pub(crate) struct Bm25Corpus {
     pub(crate) budget_exceeded: bool,
     pub(crate) permission_denied: bool,
     pub(crate) skipped_candidates: usize,
+    pub(crate) skipped_binary: bool,
 }
 
 impl Bm25Corpus {
@@ -114,7 +115,7 @@ impl Bm25Corpus {
             } => {
                 return self.admit(chunks, approx_bytes);
             }
-            Bm25LoadOutcome::BinaryOrEmpty => {}
+            Bm25LoadOutcome::Binary => self.skipped_binary = true,
             Bm25LoadOutcome::SkippedPermissionDenied => {
                 self.permission_denied = true;
             }

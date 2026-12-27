@@ -122,6 +122,8 @@ Antigravity can run shell commands in a sandbox that blocks writes below `~/.gem
 
 Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. If a store read fails, the telemetry CLI returns data only from completely read stores, warns on stderr and exits with status 1. It omits tuning advice for partial reports. The dashboard and doctor flag incomplete data. Malformed records count separately.
 
+New events use version 2. The edit planner records the cause before the summary is shortened. Readers still accept version 1 and correct recognizable old errors in memory. A complete search with zero hits counts as an answer. A skipped or interrupted search with zero hits earns no savings.
+
 Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Older versions read only the event stream. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).

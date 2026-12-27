@@ -16,7 +16,9 @@ use super::content::{
     FileTypeMatcher, glob_targets_dir, relative_file, resolve_file_type_globs,
     should_include_hidden,
 };
-use super::{ListedPath, PathListing, QueryBudgetContext, SearchQuery, clamp_usize_opt};
+use super::{
+    ExecutedQuerySection, ListedPath, PathListing, QueryBudgetContext, SearchQuery, clamp_usize_opt,
+};
 
 /// How many files a glob collects.
 const MAX_GLOB_FILES: usize = 2_000;
@@ -346,7 +348,10 @@ pub(super) async fn run_glob_query(
     base_cwd: &Path,
     is_file_target: bool,
     budget: &QueryBudgetContext,
-) -> Result<PathListing, String> {
+) -> Result<ExecutedQuerySection, String> {
+    let incomplete = |header| {
+        ExecutedQuerySection::from(PathListing::empty(header, OUT_OF_BUDGET)).empty_scan(true)
+    };
     let requested_max = query
         .max_results
         .as_ref()
@@ -372,29 +377,29 @@ pub(super) async fn run_glob_query(
 
     if is_file_target {
         if !matches_type.matches_path(search_root) {
-            return Ok(PathListing::empty(header, "(no files matched)"));
+            return Ok(PathListing::empty(header, "(no files matched)").into());
         }
         let rel = relative_file(base_cwd, search_root);
         let hit = glob_matches_candidate(&matcher, match_basename, &rel, &rel);
         if if is_negated { !hit } else { hit } {
-            return Ok(PathListing::single(header, rel));
+            return Ok(PathListing::single(header, rel).into());
         }
         if !is_negated && let Some(fallback) = build_glob_fallback_plan(pattern) {
             return Ok(if (fallback.match_fn)(&rel, &rel) {
                 PathListing::single(format!("{header}\n{}", fallback.matched_note), rel)
             } else {
                 PathListing::empty(header, &fallback.empty_message)
-            });
+            }
+            .into());
         }
-        return Ok(PathListing::empty(
-            header,
-            empty_glob_message(effective_pattern, is_negated),
-        ));
+        return Ok(
+            PathListing::empty(header, empty_glob_message(effective_pattern, is_negated)).into(),
+        );
     }
 
     let walk_remaining_ms = budget.effective_walk_timeout_ms();
     if walk_remaining_ms == 0 {
-        return Ok(PathListing::empty(header, OUT_OF_BUDGET));
+        return Ok(incomplete(header));
     }
 
     let pattern_owned = effective_pattern.to_string();
@@ -466,16 +471,17 @@ pub(super) async fn run_glob_query(
             requested_max,
             query.sort_by.as_deref(),
         )
-        .await);
+        .await
+        .into());
     }
     if walked.timed_out || walked.dirs_truncated {
-        return Ok(PathListing::empty(header, OUT_OF_BUDGET));
+        return Ok(incomplete(header));
     }
 
     if !is_negated && let Some(fallback) = build_glob_fallback_plan(&pattern_owned) {
         let fallback_remaining_ms = budget.effective_walk_timeout_ms();
         if fallback_remaining_ms == 0 {
-            return Ok(PathListing::empty(header, OUT_OF_BUDGET));
+            return Ok(incomplete(header));
         }
         let root_owned = search_root.to_path_buf();
         let cwd_owned = base_cwd.to_path_buf();
@@ -531,27 +537,40 @@ pub(super) async fn run_glob_query(
                 requested_max,
                 query.sort_by.as_deref(),
             )
-            .await);
+            .await
+            .into());
         }
         if fallback_walked.timed_out || fallback_walked.dirs_truncated {
-            return Ok(PathListing::empty(header, OUT_OF_BUDGET));
+            return Ok(incomplete(header));
         }
-        return Ok(PathListing::empty(header, &fallback.empty_message));
+        return Ok(
+            ExecutedQuerySection::from(PathListing::empty(header, &fallback.empty_message))
+                .empty_scan(
+                    walked.permission_denied_count > 0
+                        || fallback_walked.permission_denied_count > 0,
+                ),
+        );
     }
 
-    Ok(PathListing::empty(
+    Ok(ExecutedQuerySection::from(PathListing::empty(
         header,
         empty_glob_message(effective_pattern, is_negated),
     ))
+    .empty_scan(walked.permission_denied_count > 0))
 }
 
-pub(crate) async fn run_fuzzy_query(
+pub(super) async fn run_fuzzy_query(
+    header: String,
     query: &SearchQuery,
     search_root: &Path,
     base_cwd: &Path,
     is_file_target: bool,
     budget: &QueryBudgetContext,
-) -> Result<String, String> {
+) -> Result<ExecutedQuerySection, String> {
+    let section = |body: &str| ExecutedQuerySection::fixed(format!("{header}\n{body}"));
+    let incomplete = || {
+        section("(no files matched before scan budget reached — narrow 'path')").empty_scan(true)
+    };
     let pattern = js_trim(&query.pattern);
     if pattern.is_empty() {
         return Err("Fuzzy pattern must not be blank".to_string());
@@ -590,7 +609,7 @@ pub(crate) async fn run_fuzzy_query(
     let max_results = clamp_usize_opt(query.max_results.as_ref(), 1, 200, 30);
     let walk_remaining_ms = budget.effective_walk_timeout_ms();
     if !is_file_target && walk_remaining_ms == 0 {
-        return Ok("(no files matched before scan budget reached — narrow 'path')".to_string());
+        return Ok(incomplete());
     }
 
     let walked = if is_file_target {
@@ -660,14 +679,16 @@ pub(crate) async fn run_fuzzy_query(
     let budget_hit = walked.timed_out || walked.dirs_truncated;
     if ranked.matches.is_empty() {
         if budget_hit {
-            return Ok("(no files matched before scan budget reached — narrow 'path')".to_string());
+            return Ok(incomplete());
         }
-        return Ok(if walked.truncated {
+        let message = if walked.truncated {
             "(no files matched in first 8000 scanned files; narrow 'path' or 'fileType')"
-                .to_string()
         } else {
-            "(no files matched)".to_string()
-        });
+            "(no files matched)"
+        };
+        return Ok(
+            section(message).empty_scan(walked.truncated || walked.permission_denied_count > 0)
+        );
     }
 
     let body: Vec<&str> = ranked.matches.iter().map(|m| m.path.as_str()).collect();
@@ -684,5 +705,8 @@ pub(crate) async fn run_fuzzy_query(
     } else {
         String::new()
     };
-    Ok(format!("{}{footer}", body.join("\n")))
+    Ok(ExecutedQuerySection::fixed(format!(
+        "{header}\n{}{footer}",
+        body.join("\n")
+    )))
 }

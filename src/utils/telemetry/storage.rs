@@ -606,7 +606,7 @@ fn read_segment(
         if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
             tool.clone_into(&mut ev.tool);
         }
-        ev.normalize_legacy_event();
+        ev.normalize_stored_event();
         if ev.is_gap_marker() {
             result.gap_markers.push(ev);
         } else if ev.is_hook_attribution() {

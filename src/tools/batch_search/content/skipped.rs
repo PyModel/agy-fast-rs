@@ -56,9 +56,13 @@ impl SkippedFiles {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     /// The line that follows the answer. Empty when every file was searched.
     pub(crate) fn warning(&self) -> String {
-        if self.count == 0 {
+        if self.is_empty() {
             return String::new();
         }
         let mut out = format!("\n[warning: {} file(s) not searched: ", self.count);

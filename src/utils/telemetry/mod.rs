@@ -43,7 +43,8 @@ pub use writer::{
 };
 
 /// Current NDJSON telemetry event schema version.
-pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
+/// Version 2 records producer outcomes. Never infer their cause from a shortened summary.
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 2;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 
@@ -207,17 +208,17 @@ fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool
 }
 
 impl TelemetryEvent {
-    /// Older writers classified validation text as execution failures. Only revisit
-    /// diagnostic formats with an unambiguous producer and a known stale code.
-    fn normalize_legacy_event(&mut self) {
-        if self.v != 1 {
+    /// Enforce savings invariants even when a stored event is inconsistent.
+    /// Only v1 writers need diagnostic recovery from abbreviated messages.
+    fn normalize_stored_event(&mut self) {
+        if !(1..=TELEMETRY_SCHEMA_VERSION).contains(&self.v) {
             return;
         }
         if !usable_result(self.ok, self.rollback_triggered, self.checks_failed) {
             self.tokens_saved = 0;
             self.round_trips_saved = 0;
         }
-        if self.ok {
+        if self.v != 1 || self.ok {
             return;
         }
         let Some(summary) = self.error_summary.as_deref() else {
@@ -378,6 +379,7 @@ pub struct CallStats {
     unanswered: AtomicU32,
     all_queries_rejected: AtomicBool,
     check_timed_out: AtomicBool,
+    edit_failure: std::sync::OnceLock<&'static str>,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub emitted_bytes: AtomicU64,
@@ -663,6 +665,13 @@ pub(crate) fn record_search_outcome(unanswered: usize, all_rejected: bool) {
     }
 }
 
+pub(crate) fn record_edit_failure(code: &'static str) {
+    if let Some(stats) = current_call_stats() {
+        let _ = stats.edit_failure.set(code);
+    }
+}
+
+#[inline]
 pub(crate) fn record_check_timeout() {
     if let Some(stats) = current_call_stats() {
         stats.check_timed_out.store(true, Ordering::Relaxed);
@@ -750,6 +759,11 @@ pub fn build_event(
         } else {
             "tool_error"
         };
+        redact::diagnostic(code, output_text)
+    } else if is_error
+        && tool == "apply_edits"
+        && let Some(code) = stats.edit_failure.get()
+    {
         redact::diagnostic(code, output_text)
     } else if is_error && checks_failed > 0 && !rollback_triggered {
         let code = if stats.check_timed_out.load(Ordering::Relaxed) {

@@ -132,6 +132,13 @@ pub struct ContentSearchResult {
 }
 
 impl ContentSearchResult {
+    pub(super) fn incomplete(&self) -> bool {
+        self.budget_exceeded
+            || self.reached_file_limit
+            || self.permission_denied
+            || !self.skipped.is_empty()
+    }
+
     /// Names what the answer does not cover. Empty when every file was searched.
     pub(crate) fn unsearched_note(&self) -> String {
         let mut note = self.skipped.warning();

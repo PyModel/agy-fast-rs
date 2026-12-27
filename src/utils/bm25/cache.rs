@@ -9,8 +9,9 @@ use indexmap::IndexMap;
 
 use crate::tools::batch_search::dedup::has_generated_header;
 use crate::utils::fs_utils::{
-    DecodeTextBufferOptions, FileFingerprint, decode_text_buffer, fingerprint_from_meta,
-    open_regular_file_sync, read_regular_file_nofollow_bounded,
+    DecodeTextBufferOptions, FileFingerprint, decode_text_buffer, detect_utf16_bom,
+    fingerprint_from_meta, is_likely_binary, open_regular_file_sync,
+    read_regular_file_nofollow_bounded,
 };
 use crate::utils::workspace_cache::{
     content_sha256, fingerprint_matches, get_cached_outline_with_hash, is_racy_mtime, lock_recover,
@@ -30,7 +31,7 @@ pub(crate) enum Bm25LoadOutcome {
         chunks: Arc<[CachedBm25Chunk]>,
         approx_bytes: usize,
     },
-    BinaryOrEmpty,
+    Binary,
     SkippedOversized,
     SkippedSymlink,
     SkippedPermissionDenied,
@@ -195,7 +196,7 @@ fn promote_entry_lru(cache: &mut GlobalBm25Cache, root_key: &str, file_key: &str
 }
 
 /// Extract or reuse cached BM25 chunks for `(abs_path, rel_path)` under `root`,
-/// preserving the distinction between binary/empty files and skipped/unreadable candidates.
+/// preserving the distinction between binaries, searchable text and unreadable candidates.
 pub(crate) fn load_or_index_file_chunks_detailed(
     root: &Path,
     abs_path: &Path,
@@ -212,7 +213,7 @@ pub(crate) fn load_or_index_file_chunks_detailed(
         return Bm25LoadOutcome::SkippedSymlink;
     }
     if !meta.is_file() {
-        return Bm25LoadOutcome::BinaryOrEmpty;
+        return Bm25LoadOutcome::SkippedUnreadable;
     }
     if meta.len() > MAX_INDEXABLE_FILE_BYTES {
         return Bm25LoadOutcome::SkippedOversized;
@@ -285,7 +286,7 @@ fn load_or_index_in(
                 approx_bytes: out_bytes,
             }
         }
-        BuildFileOutcome::BinaryOrEmpty => Bm25LoadOutcome::BinaryOrEmpty,
+        BuildFileOutcome::Binary => Bm25LoadOutcome::Binary,
         BuildFileOutcome::Unreadable => Bm25LoadOutcome::SkippedUnreadable,
     }
 }
@@ -318,7 +319,7 @@ fn validated_hit(
 
 enum BuildFileOutcome {
     Built(CachedBm25File),
-    BinaryOrEmpty,
+    Binary,
     Unreadable,
 }
 
@@ -358,7 +359,9 @@ fn build_file_entry(
         },
     ) {
         Ok(decoded) => decoded,
-        Err(err) if err.starts_with("Binary file") => return BuildFileOutcome::BinaryOrEmpty,
+        Err(_) if detect_utf16_bom(bytes).is_none() && is_likely_binary(bytes) => {
+            return BuildFileOutcome::Binary;
+        }
         Err(_) => return BuildFileOutcome::Unreadable,
     };
     let lines: Vec<String> = decoded
@@ -366,9 +369,6 @@ fn build_file_entry(
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
         .collect();
-    if lines.is_empty() {
-        return BuildFileOutcome::BinaryOrEmpty;
-    }
 
     let content_hash = content_sha256(bytes);
     let symbols =

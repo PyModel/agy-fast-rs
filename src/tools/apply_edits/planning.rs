@@ -38,14 +38,42 @@ fn check_rev(item: &MergedFileEdit, text: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+// Prefer the most actionable cause across files, independent of input order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum PlanFailure {
+    Other,
+    Symlink,
+    HunkMiss,
+    Ambiguous,
+    InvalidHunk,
+    Revision,
+    InvalidBatch,
+    OutsideCwd,
+}
+
+impl PlanFailure {
+    pub(super) fn record(self) {
+        crate::utils::telemetry::record_edit_failure(match self {
+            Self::InvalidBatch | Self::InvalidHunk => "protocol_error",
+            Self::OutsideCwd => "outside_cwd",
+            Self::Revision => "rev_mismatch",
+            Self::Ambiguous => "hunk_ambiguous",
+            Self::HunkMiss => "hunk_miss",
+            Self::Symlink => "symlink_blocked",
+            Self::Other => "tool_error",
+        });
+    }
+}
+
 pub(super) fn plan_edits(
     normalized_edits: Vec<NormalizedFileEdit>,
     base_cwd_plan: &Path,
     canonical_base_cwd_plan: &Path,
     allow_outside_cwd: bool,
     include_diff: bool,
-) -> (Vec<PlannedWrite>, Vec<String>, bool, usize) {
+) -> (Vec<PlannedWrite>, Vec<String>, PlanFailure, usize) {
     let mut merged_by_path: IndexMap<PathBuf, MergedFileEdit> = IndexMap::new();
+    let mut failure = PlanFailure::InvalidBatch;
     let mut validation_errors: Vec<String> = Vec::new();
 
     for (i, entry) in normalized_edits.into_iter().enumerate() {
@@ -90,6 +118,7 @@ pub(super) fn plan_edits(
             && (!is_path_within_dir(&abs_path, base_cwd_plan)
                 || !is_path_within_dir(&write_target_path, canonical_base_cwd_plan))
         {
+            failure = PlanFailure::OutsideCwd;
             validation_errors.push(format!(
                     "{rel_path}: refusing to write outside workspace cwd ({}). Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace writes are intentional",
                     base_cwd_plan.display()
@@ -156,10 +185,11 @@ pub(super) fn plan_edits(
     }
 
     if !validation_errors.is_empty() {
-        return (Vec::new(), validation_errors, true, 0usize);
+        return (Vec::new(), validation_errors, failure, 0);
     }
 
     // Phase 1: validate and plan every file in memory
+    let mut failure = PlanFailure::Other;
     let mut plans: Vec<PlannedWrite> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for item in merged_by_path.values() {
@@ -202,6 +232,7 @@ pub(super) fn plan_edits(
                         Err(stat_err) if stat_err.kind() == ErrorKind::NotFound => {
                             exists = true;
                             if !item.overwrite {
+                                failure = failure.max(PlanFailure::Symlink);
                                 errors.push(format!(
                                         "{}: dangling symlink already exists (set overwrite: true to replace it)",
                                         item.rel_path
@@ -275,6 +306,7 @@ pub(super) fn plan_edits(
             });
             let original_text = decoded.as_ref().map(|text| text.content.as_str());
             if let Err(error) = check_rev(item, original_text) {
+                failure = PlanFailure::Revision;
                 errors.push(error);
                 continue;
             }
@@ -376,14 +408,19 @@ pub(super) fn plan_edits(
 
         let normalized_original = file_data.content.replace("\r\n", "\n");
         if let Err(error) = check_rev(item, Some(&file_data.content)) {
+            failure = PlanFailure::Revision;
             errors.push(error);
             continue;
         }
-        let planned = plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path);
-        if !planned.errors.is_empty() {
-            errors.extend(planned.errors);
-            continue;
-        }
+        let planned =
+            match plan_hunks_for_content(&normalized_original, &item.hunks, &item.rel_path) {
+                Ok(planned) => planned,
+                Err((cause, details)) => {
+                    failure = failure.max(cause);
+                    errors.extend(details);
+                    continue;
+                }
+            };
 
         let normalized_unchanged = planned.new_normalized == normalized_original;
         let mut new_content = String::new();
@@ -446,5 +483,5 @@ pub(super) fn plan_edits(
             diff_text,
         });
     }
-    (plans, errors, false, merged_by_path.len())
+    (plans, errors, failure, merged_by_path.len())
 }

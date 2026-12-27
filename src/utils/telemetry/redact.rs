@@ -473,9 +473,9 @@ pub fn classify_error(
         "rollback_triggered"
     } else if let Some(code) = super::diagnostics::known_failure(tool, &lower) {
         code
-    } else if is_rejected_input && is_outside_cwd_error(&lower) {
+    } else if is_rejected_input && !is_edit && is_outside_cwd_error(&lower) {
         "outside_cwd"
-    } else if is_rejected_input && is_symlink_blocked_error(&lower) {
+    } else if is_rejected_input && !is_edit && is_symlink_blocked_error(&lower) {
         "symlink_blocked"
     } else if is_cli_parse_error || is_rejected_input {
         "protocol_error"

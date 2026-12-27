@@ -15,6 +15,24 @@ fn read_old_error_codes_without_rewriting_history() -> TestResult {
     };
     let cases = [
         (
+            "read_slices",
+            "tool_error",
+            "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', 'symbols', or 'pack'.",
+            "protocol_error",
+        ),
+        (
+            "batch_search",
+            "tool_error",
+            "Error: 'queries' supports at most 20 queries per call.",
+            "protocol_error",
+        ),
+        (
+            "apply_edits",
+            "tool_error",
+            "Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in...",
+            "protocol_error",
+        ),
+        (
             "batch_search",
             "tool_error",
             "Error: cwd does not exist: <path>",
@@ -61,6 +79,24 @@ fn read_old_error_codes_without_rewriting_history() -> TestResult {
             "hunk_miss",
             "Partial dry-run (1/2 file(s) valid; 1 file(s) failed): - f hunk #1: target has overlapping matches.",
             "hunk_ambiguous",
+        ),
+        (
+            "apply_edits",
+            "timeout",
+            "Atomic edit aborted (0 files modified): - timeout.txt: hunk #1 and hunk #2 overlap near line 1. Combine them into one hunk using the current file text as the tar...",
+            "hunk_miss",
+        ),
+        (
+            "apply_edits",
+            "rev_mismatch",
+            "Atomic edit aborted (0 files modified): - a.txt hunk #1: target text not found.",
+            "rev_mismatch",
+        ),
+        (
+            "apply_edits",
+            "hunk_miss",
+            "Atomic edit aborted (0 files modified): - a.txt hunk #1: target mat...",
+            "hunk_miss",
         ),
         (
             "run_checks",
@@ -180,4 +216,59 @@ async fn best_effort_classifies_only_failed_hunks() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn edit_diagnostics_do_not_trust_words_in_paths() {
+    for (heading, detail, expected) in [
+        (
+            "Atomic edit aborted",
+            "a: expectedRev mismatch.txt hunk #1: target text not found.",
+            "hunk_miss",
+        ),
+        (
+            "Edit aborted",
+            "timeout.txt: expectedRev mismatch; re-read the file before retrying",
+            "rev_mismatch",
+        ),
+        (
+            "Atomic edit aborted",
+            "timeout.txt: hunk #2 and hunk #4 overlap near line 7. Combine them into one hunk.",
+            "hunk_miss",
+        ),
+        (
+            "Edit aborted",
+            "file: hunk #1 and hunk #2 overlap near line 1.",
+            "hunk_miss",
+        ),
+        (
+            "Validation failed",
+            "outside workspace cwd.txt hunk #1: 'replaceAll' must be a boolean",
+            "protocol_error",
+        ),
+        (
+            "Validation failed",
+            "symlinked.txt: must specify either non-empty 'hunks' or 'create'",
+            "protocol_error",
+        ),
+        (
+            "Validation failed",
+            "a: refusing to write outside workspace cwd (x).txt: 'overwrite' must be a boolean",
+            "protocol_error",
+        ),
+        (
+            "Validation failed",
+            "../x: refusing to write outside workspace cwd (/w).",
+            "outside_cwd",
+        ),
+        (
+            "Validation failed",
+            "'verify.cwd' escapes workspace cwd (/w): ../d",
+            "outside_cwd",
+        ),
+    ] {
+        let diagnostic = format!("{heading} (0 files modified):\n- {detail}");
+        let (code, _) = classify_error("apply_edits", &diagnostic, true, false, false);
+        assert_eq!(code.as_deref(), Some(expected), "{diagnostic}");
+    }
 }

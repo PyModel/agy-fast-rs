@@ -273,6 +273,14 @@ impl ExecutedQuerySection {
         }
     }
 
+    /// An empty result answers the query only when the scan covered its scope.
+    fn empty_scan(mut self, incomplete: bool) -> Self {
+        if incomplete {
+            self.outcome = QueryOutcome::Failed;
+        }
+        self
+    }
+
     fn with_custom_fit(text: String, custom_fit: Option<CustomFitFn>) -> Self {
         Self {
             text,
@@ -619,10 +627,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
                             .cloned()
                             .unwrap_or_else(|| format!("## Query {}", idx + 1));
                         let sec = match res {
-                            Ok(related) => ExecutedQuerySection::with_custom_fit(
-                                related.text,
-                                related.custom_fit,
-                            ),
+                            Ok(section) => section,
                             Err(msg) => runtime_err(&header, &msg),
                         };
                         (idx, sec)

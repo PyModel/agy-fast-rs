@@ -359,3 +359,147 @@ fn directory_failures_are_not_command_timeouts() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn incomplete_empty_searches_earn_no_credit_on_either_surface() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let corpus = home.join("corpus");
+    fs::create_dir(&corpus)?;
+    fs::write(corpus.join("image.bin"), [0, 1, 2, 3, 0, 0])?;
+    fs::write(corpus.join("wide.txt"), [0xff, 0xfe, b'a', 0])?;
+    fs::write(corpus.join("plain.txt"), "found\n")?;
+    fs::write(corpus.join("empty.txt"), "")?;
+    fs::write(corpus.join("linked.ts"), "")?;
+    fs::write(corpus.join("linked.test.ts"), "")?;
+    fs::create_dir(home.join("clean"))?;
+    fs::write(home.join("clean/solo.ts"), "")?;
+    let related = json!({"type":"related","pattern":"corpus/plain.txt","path":"corpus"});
+    let with_test = json!({"type":"related","pattern":"corpus/linked.ts","path":"corpus"});
+    let isolated = json!({"type":"related","pattern":"clean/solo.ts","path":"clean"});
+    let ranked_binary = json!({"type":"bm25","pattern":"absent","path":"corpus/image.bin"});
+    let ranked_empty = json!({"type":"bm25","pattern":"absent","path":"corpus/empty.txt"});
+    let ranked_dir = json!({"type":"bm25","pattern":"absent","path":"corpus"});
+    let binary_target = json!({"type":"text","pattern":"x","path":"corpus/image.bin"});
+    let incomplete = json!({"type":"symbol","pattern":"absent","path":"corpus"});
+    let hit = json!({"type":"regex","pattern":"found","path":"corpus"});
+    let miss = json!({"type":"text","pattern":"absent","path":"corpus/plain.txt"});
+    for (queries, answers) in [
+        (json!([related, related]), 0),
+        (json!([related, binary_target]), 0),
+        (json!([related, with_test, isolated]), 2),
+        (json!([ranked_binary, ranked_binary]), 0),
+        (json!([ranked_binary, ranked_empty, ranked_dir]), 2),
+        (json!([binary_target, binary_target]), 0),
+        (json!([incomplete, incomplete]), 0),
+        (json!([incomplete, hit]), 1),
+        (json!([binary_target, incomplete, hit, miss]), 2),
+    ] {
+        let args = json!({"cwd":home,"queries":queries});
+        let reply = invoke(home, "batch_search", &args)?;
+        assert_eq!(reply["result"]["isError"], false);
+        let mcp = last_event(home)?;
+        let out = binary(home)
+            .args(["--cli", "search", "--json", &args.to_string()])
+            .output_busy_retry()?;
+        assert!(out.status.success(), "{out:?}");
+        for event in [mcp, last_event(home)?] {
+            assert_eq!(event.ok, answers > 0, "{queries}");
+            assert_eq!(event.round_trips_saved, u32::saturating_sub(answers, 1));
+            if answers == 0 {
+                assert_eq!(event.error_code.as_deref(), Some("tool_error"));
+                assert_eq!(event.tokens_saved, 0);
+            }
+        }
+        assert!(reply.to_string().contains("not searched"), "{reply}");
+    }
+    Ok(())
+}
+
+#[test]
+fn edit_planner_outcomes_survive_short_summaries_and_reload() -> TestResult {
+    use agy_fast::utils::telemetry::{TelemetryPaths, read_events};
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let store = home.join("store");
+    let paths = TelemetryPaths {
+        cache_dir: home.to_path_buf(),
+        telemetry_dir: store.clone(),
+        strict_dirs: vec![store],
+    };
+    fs::write(home.join("timeout.txt"), "abca")?;
+    let miss = json!({"path":"timeout.txt","hunks":[{"target":"gone","replacement":"d"}]});
+    let ambiguous = json!({"path":"second.txt","hunks":[{"target":"a","replacement":"d"}]});
+    fs::write(home.join("second.txt"), "abca")?;
+    for (edits, expected) in [
+        (json!([{"path":"timeout.txt","create":"new"}]), "tool_error"),
+        (
+            json!([{"path":"outside workspace cwd.txt","hunks":[{"target":"x","replacement":"d","replaceAll":3}]}]),
+            "protocol_error",
+        ),
+        (
+            json!([{"path":"timeout.txt","hunks":[{"target":"ab","replacement":"d"},{"target":"bc","replacement":"e"}]}]),
+            "hunk_miss",
+        ),
+        (
+            json!([{"path":"timeout.txt","hunks":[{"target":"","replacement":"d"}]}]),
+            "protocol_error",
+        ),
+        (
+            json!([{"path":"timeout.txt","hunks":[{"target":"a","replacement":"d","startLine":0}]}]),
+            "protocol_error",
+        ),
+        (json!([miss, ambiguous]), "hunk_ambiguous"),
+        (json!([ambiguous, miss]), "hunk_ambiguous"),
+        (
+            json!([miss, {"path":"second.txt","expectedRev":"000000000000","hunks":[{"target":"a","replacement":"d"}]}]),
+            "rev_mismatch",
+        ),
+    ] {
+        let reply = invoke(home, "apply_edits", &json!({"cwd":home,"edits":edits}))?;
+        assert_eq!(reply["result"]["isError"], true);
+        let event = last_event(home)?;
+        assert_eq!(event.error_code.as_deref(), Some(expected), "{edits}");
+        let read = read_events(&paths);
+        assert_eq!(read.events.last(), Some(&event));
+        for name in ["timeout.txt", "second.txt"] {
+            assert_eq!(fs::read_to_string(home.join(name))?, "abca");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_and_over_limit_requests_are_protocol_errors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let target = home.join("untouched");
+    for (tool, mut args) in [
+        ("read_slices", json!({})),
+        ("quick_outline", json!({"paths":[]})),
+        ("read_slices", json!({"outlines":vec!["file";41]})),
+        ("quick_outline", json!({"paths":vec!["file";41]})),
+        (
+            "batch_search",
+            json!({"queries":vec![json!({"type":"text","pattern":"x"});21]}),
+        ),
+        ("run_checks", json!({"commands":vec!["echo unused";13]})),
+        (
+            "apply_edits",
+            json!({"edits":vec![json!({"path":"untouched","create":"unused"});51]}),
+        ),
+    ] {
+        args["cwd"] = json!(home);
+        let reply = invoke(home, tool, &args)?;
+        assert_eq!(reply["result"]["isError"], true, "{tool}");
+        let event = last_event(home)?;
+        assert_eq!(
+            event.error_code.as_deref(),
+            Some("protocol_error"),
+            "{tool}"
+        );
+        assert_eq!((event.tokens_saved, event.round_trips_saved), (0, 0));
+        assert!(!target.exists());
+    }
+    Ok(())
+}

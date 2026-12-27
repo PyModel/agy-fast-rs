@@ -13,7 +13,19 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - [x] R03. Address the hosted macOS timeout with bounded case-insensitive literal scans. Preserve the indexing slot on rejected acquisitions. Keep concurrent search tests within the original budget.
 - [x] R04. Reproduce both the rename gap and immediate replacement during rotation. Verify retained records appear once and repeated changes report an incomplete read.
 - [x] R05. Pulse review reproduced best-effort hunk misclassification, runtime search credit and command-directory timeouts. Verify CLI and MCP parity, including mixed batches and failed verification setup. Independent review confirmed all three corrections.
-- [x] V02. Full gate passed with 771 Rust and 83 Python tests. Reviewed the staged diff and verified 17 MCP requests against the release binary.
+- [x] R06. Reproduce filename collisions, overlapping hunks and incomplete search credit. Preserve the planner's result across storage and reload. Test named binary targets and valid empty files on CLI and MCP.
+- [x] R07. Verify incomplete related searches in both standalone and shared scans. Keep credit for useful partial results. Apply the failed-call savings invariant to both supported event versions. Independent review confirmed these fixes.
+- [x] R08. Empty read requests, oversized input arrays and missing workspace roots fail validation before execution. Check both stored summaries and live MCP replies.
+- [x] V02. The full gate passed with 776 Rust tests and 83 Python tests. Verified the release binary over MCP and CLI. Verified rolling expiry and date validation over HTTP and SSE.
+
+## Decisions and alternatives
+
+- D02. Record edit failures at the planner. Inferring them from the displayed message lets paths change the diagnosis. With several failures, use a stable priority across files instead of the first error.
+- D03. Write event version 2 with the existing fields. Reclassifying every version on read loses information after shortening. Repair recognizable version 1 summaries in memory and leave ambiguous history intact.
+- D04. Count usable hits and complete empty answers. Counting every successful transport reply overstates savings. Rejecting all partial results would discard useful hits.
+- D05. Distinguish named binary targets from empty text in the existing BM25 loader. A second read would cost I/O and could observe a different file.
+- D06. Reject invalid or ambiguous edits before changing files. Guessing targets or rebuilding lost arguments from log summaries risks a wrong write.
+- D07. Keep the entire gate. Run release measurements alongside it once the source is stable. The default budget measurement already builds the locked release binary. A second build command adds no evidence for an unchanged candidate.
 
 Track the hosted checks on the PR. No merge or installation.
 
