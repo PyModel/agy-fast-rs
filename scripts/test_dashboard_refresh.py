@@ -29,9 +29,13 @@ const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.er
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ };
-let missingApi = false;
+let missingApi = false, healthService = "agy-fast";
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
+  if (url === "/api/health") {
+    if (failing) throw new Error("no reply");
+    return {ok: true, status: 200, json: async () => (healthService ? {ok: true, service: healthService} : {ok: true})};
+  }
   urls.push(url);
   const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
   const isCal = days === "all" && S.win !== "all";
@@ -94,10 +98,12 @@ SCENARIOS = {
     " return {fetches: log.starts.length, current: current()};",
     "reconnect_during_fetch": "await start(); latency = 1000; change(); await advance(300); stream.onerror(); version = 'other data'; connect();"
     " await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
-    "old_daemon": "await start(); missingApi = true; change(); await advance(5000);"
+    "old_daemon": "await start(); healthService = null; stream.onerror(); connect(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
-    "old_stream": "await start(); missingApi = true; stream.readyState = EventSource.CLOSED;"
+    "old_stream": "await start(); healthService = null; stream.readyState = EventSource.CLOSED;"
     " stream.onerror(); await advance(5000);"
+    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "missing_snapshot": "await start(); missingApi = true; change(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
     "stream_full": "await start(); latency = 1000; change(); await advance(300); const first = stream;"
     " stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
@@ -221,7 +227,7 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("stream_retry", fresh=True, overlap=1)
 
     def test_incompatible_server_stops_updates(self) -> None:
-        for scenario in ("old_daemon", "old_stream"):
+        for scenario in ("old_daemon", "old_stream", "missing_snapshot"):
             with self.subTest(scenario=scenario):
                 self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)
 

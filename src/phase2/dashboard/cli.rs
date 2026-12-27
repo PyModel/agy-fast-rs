@@ -152,7 +152,7 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
 
 fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, String> {
     let window = if parsed.has_days {
-        let d = parsed.days.unwrap_or(7);
+        let d = parsed.days.unwrap_or(super::DEFAULT_LIVE_DAYS);
         i64::try_from(d)
             .ok()
             .and_then(|v| v.checked_mul(86_400_000))
@@ -301,7 +301,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
 
     let server_window =
         if window.days.is_none() && window.since_ms.is_none() && window.until_ms.is_none() {
-            DashboardTimeWindow::rolling_days_now(7, None)
+            DashboardTimeWindow::rolling_days_now(super::DEFAULT_LIVE_DAYS, None)
         } else {
             window
         };

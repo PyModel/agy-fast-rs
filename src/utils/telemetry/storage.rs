@@ -12,7 +12,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
-use super::{TelemetryEvent, usable_result};
+use super::TelemetryEvent;
 
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
@@ -604,16 +604,9 @@ fn read_segment(
             result.corrupt_lines += 1;
             continue;
         };
-        if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
-            tool.clone_into(&mut ev.tool);
-        }
-        if !ev.has_current_schema() || ev.is_hook_attribution() != hook_only {
+        if !ev.sanitize_stored_record(hook_only) {
             result.corrupt_lines += 1;
             continue;
-        }
-        if !usable_result(ev.ok, ev.rollback_triggered, ev.checks_failed) {
-            ev.tokens_saved = 0;
-            ev.round_trips_saved = 0;
         }
         if hook_only {
             result.hook_attributions.push(ev);

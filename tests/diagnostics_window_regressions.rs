@@ -167,8 +167,26 @@ fn benchmark_suggest_reports_telemetry_coverage_with_matching_transcript() -> Te
 
     fs::write(&active, "invalid\n")?;
     let (payload, md) = suggest("1", &telem_dir)?;
-    assert_eq!(payload["telemetryCoverage"]["status"], "readError");
-    assert!(md.contains("could not read"), "{md}");
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "partial", "calls": 0})
+    );
+    assert!(
+        md.contains("Partial telemetry coverage") && md.contains("No calls matched"),
+        "{md}"
+    );
+
+    event["ts_ms"] = json!(1_600_000_000_000_u64);
+    fs::write(&active, format!("invalid\n{event}\n"))?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "partial", "calls": 0})
+    );
+    assert!(
+        md.contains("Partial telemetry coverage") && md.contains("No calls matched"),
+        "{md}"
+    );
 
     let (payload, md) = suggest("1", &home.join("transcript.jsonl"))?;
     assert_eq!(payload["telemetryCoverage"]["status"], "readError");

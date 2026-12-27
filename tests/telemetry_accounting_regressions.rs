@@ -14,9 +14,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use agy_fast::utils::telemetry::{
-    ACTIVE_SEGMENT_NAME, CallStats, RotationPolicy, TelemetryEvent, TelemetryPaths,
-    TelemetrySurface, append_line_strict, build_event, close_background, enqueue_mcp_event,
-    flush_background, read_events, serialize_event_bounded,
+    ACTIVE_SEGMENT_NAME, CallStats, RotationPolicy, TELEMETRY_SCHEMA_VERSION, TelemetryEvent,
+    TelemetryPaths, TelemetrySurface, append_line_strict, build_event, close_background,
+    enqueue_mcp_event, flush_background, read_events, serialize_event_bounded,
 };
 use serde_json::Value;
 
@@ -168,7 +168,7 @@ fn d3_a_torn_tail_from_a_short_write_does_not_swallow_the_next_event() -> TestRe
     let mut f = fs::OpenOptions::new()
         .append(true)
         .open(dir.join(ACTIVE_SEGMENT_NAME))?;
-    f.write_all(br#"{"v":1,"ts_ms":17978"#)?;
+    write!(f, r#"{{"v":{TELEMETRY_SCHEMA_VERSION},"ts_ms":17978"#)?;
     drop(f);
 
     let next = serialize_event_bounded(&mcp_event("apply_edits", &home)).ok_or("serialize")?;

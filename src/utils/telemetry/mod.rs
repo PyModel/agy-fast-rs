@@ -43,7 +43,9 @@ pub use writer::{
 };
 
 /// Current NDJSON telemetry event schema version.
-pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
+/// Monotonically higher than legacy v1/v2 records so pre-upgrade lines in
+/// `events.jsonl` and `hook-attributions.jsonl` are rejected rather than misread.
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 3;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 
@@ -222,6 +224,20 @@ impl TelemetryEvent {
                     .is_some_and(|tool| !tool.trim().is_empty());
         }
         self.observed_tool.is_none() && self.observed_surface.is_none()
+    }
+
+    pub(super) fn sanitize_stored_record(&mut self, hook_only: bool) -> bool {
+        if let Some(tool) = self.surface.tool_replacement(&self.tool) {
+            tool.clone_into(&mut self.tool);
+        }
+        if !self.has_current_schema() || self.is_hook_attribution() != hook_only {
+            return false;
+        }
+        if !usable_result(self.ok, self.rollback_triggered, self.checks_failed) {
+            self.tokens_saved = 0;
+            self.round_trips_saved = 0;
+        }
+        true
     }
 
     pub(crate) fn tool_name(&self) -> &str {

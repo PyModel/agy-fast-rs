@@ -314,7 +314,15 @@ fn incompatible_records_report_corruption_until_pruned() -> TestResult {
     fs::create_dir(&store)?;
     let non_segment = store.join("notes.txt");
     fs::write(&non_segment, "keep me\n")?;
-    let bad_hook = r#"{"v":1,"ts_ms":1,"surface":"hook","tool":"hook_attribution","ws":"old","total_us":0,"ok":true,"observed_tool":"batch_search"}"#;
+    let legacy_v1 = r#"{"v":1,"ts_ms":1,"surface":"mcp","tool":"apply_edits","ws":"old","total_us":10,"ok":false,"error_code":"tool_error"}"#;
+    let legacy_v2 = r#"{"v":2,"ts_ms":2,"surface":"mcp","tool":"batch_search","ws":"old","total_us":10,"ok":true}"#;
+    fs::write(
+        store.join(ACTIVE_SEGMENT_NAME),
+        format!("{legacy_v1}\n{legacy_v2}\n"),
+    )?;
+    let bad_hook = format!(
+        r#"{{"v":{TELEMETRY_SCHEMA_VERSION},"ts_ms":1,"surface":"hook","tool":"hook_attribution","ws":"old","total_us":0,"ok":true,"observed_tool":"batch_search"}}"#
+    );
     fs::write(
         store.join(HOOK_ATTRIBUTION_SEGMENT_NAME),
         format!("{bad_hook}\n"),
@@ -326,8 +334,8 @@ fn incompatible_records_report_corruption_until_pruned() -> TestResult {
     };
     let before = summary()?;
     assert_eq!(before["calls"], 0);
-    assert_eq!(before["filesRead"], 1);
-    assert_eq!(before["corruptLines"], 1);
+    assert_eq!(before["filesRead"], 2);
+    assert_eq!(before["corruptLines"], 3);
     fs::write(root.join("sample.rs"), "fn example() {}\n")?;
     let out = agy(root)
         .args(["--cli", "slice", "sample.rs:1-1"])
@@ -336,7 +344,7 @@ fn incompatible_records_report_corruption_until_pruned() -> TestResult {
     let with_call = summary()?;
     assert_eq!(with_call["calls"], 1);
     assert_eq!(with_call["filesRead"], 2);
-    assert_eq!(with_call["corruptLines"], 1);
+    assert_eq!(with_call["corruptLines"], 3);
     let out = telemetry(root, &["prune", "--all", "--json"])?;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
@@ -358,7 +366,7 @@ fn unsupported_versions_never_enter_a_current_stream() -> TestResult {
     fs::create_dir(&store)?;
     let mut data = Vec::new();
     let mut event = TelemetryEvent::gap_marker("ws:test".to_owned(), 43);
-    for version in [0, TELEMETRY_SCHEMA_VERSION + 1, u8::MAX] {
+    for version in [0, 1, 2, TELEMETRY_SCHEMA_VERSION + 1, u8::MAX] {
         event.v = version;
         assert!(serialize_event_bounded(&event).is_none());
         writeln!(data, "{}", serde_json::to_string(&event)?)?;
@@ -373,7 +381,7 @@ fn unsupported_versions_never_enter_a_current_stream() -> TestResult {
     let report = telemetry(home.path(), &["summary", "--json"])?;
     assert!(report.status.success());
     let data: Value = serde_json::from_slice(&report.stdout)?;
-    assert_eq!(data["summary"]["corruptLines"], 3);
+    assert_eq!(data["summary"]["corruptLines"], 5);
     assert_eq!(data["summary"]["droppedEvents"], 43);
     Ok(())
 }

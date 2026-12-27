@@ -10,7 +10,9 @@ description: >-
 
 1. Use the binary bundled with this plugin. On Unix the user install is
    `"${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"`.
-   On Windows it is `%USERPROFILE%\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe`.
+   On Windows use `%GEMINI_HOME%\config\plugins\agy-fast\bin\agy-fast-mcp.exe`
+   when `GEMINI_HOME` is set, otherwise
+   `%USERPROFILE%\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe`.
    For a project install use the corresponding binary in
    `.agents/plugins/agy-fast/bin/`. If the bundled binary is unavailable,
    use `agy-fast` or `agy-fast-mcp` on `PATH`.
@@ -26,7 +28,9 @@ description: >-
    a free port if the default is busy. Accept only the printed URL of the form
    `http://127.0.0.1:<port>/` with a valid port. Verify its `/api/health` as in
    step 3. For a requested time window, allow `defaultWindow: false`.
-   On failure, report the error without opening or returning the URL.
+   On failure, terminate only the child process started in this step (never a
+   pre-existing listener) and report the error without opening or returning the
+   URL.
 5. Only after verification, open the URL in the default browser unless the
    user requested `--no-open`. Return the verified URL even if the browser
    cannot start. Keep telemetry and transcripts read-only. Never print raw

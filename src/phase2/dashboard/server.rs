@@ -63,7 +63,7 @@ impl Default for DashboardServerConfig {
             initial_window: DashboardTimeWindow {
                 since_ms: None,
                 until_ms: None,
-                days: Some(7),
+                days: Some(super::DEFAULT_LIVE_DAYS),
             },
             sources: DashboardDataSources::default(),
             poll_interval_ms: DEFAULT_POLL_MS,
@@ -764,11 +764,10 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
             let _ = write_simple_response(&mut stream, "200 OK", ct, body, head_only);
         }
         "/api/health" => {
-            let window = state.initial_window;
             let body = serde_json::json!({
                 "ok": true,
                 "service": "agy-fast",
-                "defaultWindow": window.days == Some(7) && window.until_ms.is_none(),
+                "defaultWindow": state.initial_window.is_default_live_window(),
                 "transcriptReady": state.transcript_ready.load(Ordering::Acquire),
                 "telemetryVersion": state.telemetry_version.load(Ordering::Acquire),
                 "transcriptVersion": state.transcript_version.load(Ordering::Acquire),

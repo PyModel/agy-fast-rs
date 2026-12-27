@@ -49,6 +49,9 @@ pub(crate) fn now_epoch_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
+/// Default rolling day span for live dashboard views when no explicit window is given.
+pub const DEFAULT_LIVE_DAYS: u64 = 7;
+
 /// Resolved time window shared by telemetry events and Antigravity transcript steps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DashboardTimeWindow {
@@ -79,6 +82,12 @@ impl DashboardTimeWindow {
             until_ms,
             days: Some(days),
         }
+    }
+
+    /// True when this window uses the default live 7-day rolling range with no upper bound.
+    #[must_use]
+    pub const fn is_default_live_window(self) -> bool {
+        matches!(self.days, Some(DEFAULT_LIVE_DAYS)) && self.until_ms.is_none()
     }
 
     /// Resolve a rolling `--days N` / `?days=N` window quantized to whole minutes at current time.

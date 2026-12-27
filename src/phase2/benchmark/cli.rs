@@ -533,17 +533,10 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
             }
         }
     } else {
-        if sessions_analyzed == 0 && recs.is_empty() {
-            println!("# agy-fast Tuning Advisor");
-        } else {
-            print!("{}", suggest::format_recommendations_markdown(&recs));
-        }
-        if sessions_analyzed == 0 {
-            println!(
-                "\nNo matching sessions analyzed. Pass an explicit transcript path, use --local, or adjust --days / --since / --until (or run `agy-fast doctor --tune` for live config checks)."
-            );
-        }
-        println!("\n{coverage}");
+        print!(
+            "{}",
+            suggest::format_suggest_report_markdown(&recs, sessions_analyzed, &coverage)
+        );
     }
     0
 }
