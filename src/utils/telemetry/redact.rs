@@ -459,12 +459,7 @@ pub fn classify_error(
     let is_write_failure = is_edit
         && (lower.starts_with("write failed (changes rolled back)")
             || lower.starts_with("write failed (rollback incomplete"));
-    let is_hunk_miss = is_edit
-        && lower.starts_with("atomic edit aborted")
-        && lower.contains(" hunk #")
-        && !lower.contains("expectedrev mismatch");
-    // Rejected arguments never ran, so words such as `timeoutSec` in the message name a field. The
-    // two path rules are the only rejections with a code of their own.
+    // Rejected arguments never ran. Words such as `timeoutSec` name a field.
     let is_rejected_input = lower.starts_with("validation failed");
     // Only the headline counts, because the lines after it name files.
     let is_host_corruption = is_rejected_input
@@ -474,34 +469,16 @@ pub fn classify_error(
             .is_some_and(|headline| headline.contains(HOST_CORRUPTION_MARKER));
     let code = if corrupted_args || is_host_corruption {
         "corrupted_host_args"
-    } else if lower.starts_with("error: cwd does not exist:") {
-        "cwd_not_found"
-    } else if lower.starts_with("error: cwd is not a directory:") {
-        "cwd_not_directory"
-    } else if lower.starts_with("error: cannot access cwd:") {
-        "cwd_inaccessible"
+    } else if rollback_triggered || is_write_failure {
+        "rollback_triggered"
+    } else if let Some(code) = super::diagnostics::known_failure(tool, &lower) {
+        code
     } else if is_rejected_input && is_outside_cwd_error(&lower) {
         "outside_cwd"
     } else if is_rejected_input && is_symlink_blocked_error(&lower) {
         "symlink_blocked"
     } else if is_cli_parse_error || is_rejected_input {
         "protocol_error"
-    } else if rollback_triggered || is_write_failure {
-        "rollback_triggered"
-    } else if is_hunk_miss {
-        if lower.lines().any(|line| {
-            line.rsplit_once(" hunk #")
-                .and_then(|(_, detail)| detail.split_once(": "))
-                .is_some_and(|(index, msg)| {
-                    index.parse::<usize>().is_ok()
-                        && (msg.starts_with("target matched ")
-                            || msg.starts_with("target has overlapping matches"))
-                })
-        }) {
-            "hunk_ambiguous"
-        } else {
-            "hunk_miss"
-        }
     } else if lower.contains("corrupted")
         || lower.contains("boolean/null")
         || lower.contains("json array string")

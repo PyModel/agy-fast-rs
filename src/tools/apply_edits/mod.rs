@@ -384,26 +384,12 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         Some(c) if !c.is_empty() => resolve_path(c, Some(default_cwd)),
         _ => resolve_path(&default_cwd.to_string_lossy(), None),
     };
-    match tokio::fs::metadata(&base_cwd).await {
-        Ok(st) if st.is_dir() => {}
-        Ok(_) => {
-            return McpToolResult {
-                text: format!(
-                    "Validation failed (0 files modified):\n- 'cwd' is not a directory: {}",
-                    base_cwd.display()
-                ),
-                is_error: true,
-            };
-        }
-        Err(_) => {
-            return McpToolResult {
-                text: format!(
-                    "Validation failed (0 files modified):\n- 'cwd' directory does not exist: {}",
-                    base_cwd.display()
-                ),
-                is_error: true,
-            };
-        }
+    let cwd_error = |message: String| McpToolResult {
+        text: format!("Validation failed (0 files modified):\n- {message}"),
+        is_error: true,
+    };
+    if let Err(message) = super::check_cwd(&base_cwd, "'cwd'").await {
+        return cwd_error(message);
     }
     let allow_outside_cwd = is_outside_cwd_write_allowed();
     let canonical_base_cwd = {
@@ -436,24 +422,8 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                 is_error: true,
             };
         }
-        match tokio::fs::metadata(&resolved_verify_cwd).await {
-            Ok(st) if st.is_dir() => {}
-            Ok(_) => {
-                return McpToolResult {
-                    text: format!(
-                        "Validation failed (0 files modified):\n- 'verify.cwd' is not a directory: {v_cwd_str}"
-                    ),
-                    is_error: true,
-                };
-            }
-            Err(_) => {
-                return McpToolResult {
-                    text: format!(
-                        "Validation failed (0 files modified):\n- 'verify.cwd' directory not found: {v_cwd_str}"
-                    ),
-                    is_error: true,
-                };
-            }
+        if let Err(message) = super::check_cwd(&resolved_verify_cwd, "'verify.cwd'").await {
+            return cwd_error(message);
         }
     }
 

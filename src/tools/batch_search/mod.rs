@@ -251,10 +251,17 @@ fn non_null_non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<
         .filter(|v| !v.is_null() && v.as_str() != Some(""))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryOutcome {
+    Answered,
+    Rejected,
+    Failed,
+}
+
 struct ExecutedQuerySection {
     text: String,
     body: SectionBody,
-    schema_error: bool,
+    outcome: QueryOutcome,
 }
 
 impl ExecutedQuerySection {
@@ -262,7 +269,7 @@ impl ExecutedQuerySection {
         Self {
             text,
             body: SectionBody::Fixed,
-            schema_error: false,
+            outcome: QueryOutcome::Answered,
         }
     }
 
@@ -270,7 +277,7 @@ impl ExecutedQuerySection {
         Self {
             text,
             body: custom_fit.map_or(SectionBody::Fixed, SectionBody::Custom),
-            schema_error: false,
+            outcome: QueryOutcome::Answered,
         }
     }
 
@@ -313,7 +320,7 @@ impl From<BlockSection> for ExecutedQuerySection {
         Self {
             text: section.wanted_text(),
             body: SectionBody::Blocks(section),
-            schema_error: false,
+            outcome: QueryOutcome::Answered,
         }
     }
 }
@@ -323,7 +330,7 @@ impl From<MatchSection> for ExecutedQuerySection {
         Self {
             text: section.wanted_text(),
             body: SectionBody::Matches(section),
-            schema_error: false,
+            outcome: QueryOutcome::Answered,
         }
     }
 }
@@ -334,7 +341,7 @@ impl From<PathListing> for ExecutedQuerySection {
         Self {
             text,
             body: SectionBody::Paths(section),
-            schema_error: false,
+            outcome: QueryOutcome::Answered,
         }
     }
 }
@@ -345,7 +352,10 @@ fn schema_err(header: &str, msg: &str) -> String {
 }
 
 fn runtime_err(header: &str, msg: &str) -> ExecutedQuerySection {
-    ExecutedQuerySection::fixed(format!("{header}\nERROR: {msg}"))
+    ExecutedQuerySection {
+        outcome: QueryOutcome::Failed,
+        ..ExecutedQuerySection::fixed(format!("{header}\nERROR: {msg}"))
+    }
 }
 
 /// Executes 1–20 search queries concurrently with dual UTF-16/UTF-8 budgeting and spill support.
@@ -458,28 +468,13 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         Some(c) => resolve_path(c, Some(default_cwd)),
         None => resolve_path(&default_cwd.to_string_lossy(), None),
     };
-    match tokio::fs::metadata(&base_cwd).await {
-        Ok(st) if st.is_dir() => {}
-        Ok(_) => {
-            return McpToolResult {
-                text: format!("Error: cwd is not a directory: {}", base_cwd.display()),
-                is_error: true,
-            };
-        }
-        Err(error) => {
-            let reason = match error.kind() {
-                std::io::ErrorKind::NotFound => "cwd does not exist",
-                std::io::ErrorKind::NotADirectory => "cwd is not a directory",
-                _ => "cannot access cwd",
-            };
-            return McpToolResult {
-                text: format!(
-                    "Error: {reason}: {} ({error}). Pass an existing absolute workspace directory as 'cwd'. Use 'path' for files and subdirectories.",
-                    base_cwd.display()
-                ),
-                is_error: true,
-            };
-        }
+    if let Err(message) = super::check_cwd(&base_cwd, "cwd").await {
+        return McpToolResult {
+            text: format!(
+                "Error: {message}. Pass an existing absolute workspace directory as 'cwd'. Use 'path' for files and subdirectories."
+            ),
+            is_error: true,
+        };
     }
 
     let max_chars = clamp_usize_opt(
@@ -536,7 +531,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
             Err(text) => {
                 if let Some(slot) = ordered_opt.get_mut(idx) {
                     *slot = Some(ExecutedQuerySection {
-                        schema_error: true,
+                        outcome: QueryOutcome::Rejected,
                         ..ExecutedQuerySection::fixed(text)
                     });
                 }
@@ -725,8 +720,12 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         .into_iter()
         .enumerate()
         .map(|(idx, slot)| {
-            slot.unwrap_or_else(|| {
-                ExecutedQuerySection::fixed(format!("## Query {}\nError: {fallback_err}", idx + 1))
+            slot.unwrap_or_else(|| ExecutedQuerySection {
+                outcome: QueryOutcome::Failed,
+                ..ExecutedQuerySection::fixed(format!(
+                    "## Query {}\nError: {fallback_err}",
+                    idx + 1
+                ))
             })
         })
         .collect();
@@ -735,14 +734,18 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         chars: max_chars,
         bytes: DEFAULT_INLINE_MAX_BYTES,
     };
-    let rejected = executed
+    // Runtime failures remain per-query diagnostics on the wire. Only answers
+    // (including valid empty searches) contribute to batching savings.
+    let unanswered = executed
         .iter()
-        .filter(|section| section.schema_error)
+        .filter(|s| s.outcome != QueryOutcome::Answered)
         .count();
-    crate::utils::telemetry::record_unanswered(rejected);
+    let all_rejected =
+        !executed.is_empty() && executed.iter().all(|s| s.outcome == QueryOutcome::Rejected);
+    crate::utils::telemetry::record_search_outcome(unanswered, all_rejected);
     McpToolResult {
         text: render_reply(&executed, limit).await,
-        is_error: !executed.is_empty() && rejected == executed.len(),
+        is_error: all_rejected,
     }
 }
 

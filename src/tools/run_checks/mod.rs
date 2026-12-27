@@ -280,27 +280,13 @@ async fn parse_run_checks_args(
         Some(c) => resolve_path(c, Some(default_cwd)),
         None => resolve_path(&default_cwd.to_string_lossy(), None),
     };
-    match tokio::fs::metadata(&base_cwd).await {
-        Ok(st) if st.is_dir() => {}
-        Ok(_) => {
-            return Err(McpToolResult {
-                text: format!(
-                    "Error: cwd is not a directory: {}",
-                    scrub_secrets(&base_cwd.to_string_lossy())
-                ),
-                is_error: true,
-            });
-        }
-        Err(_) => {
-            return Err(McpToolResult {
-                text: format!(
-                    "Error: cwd does not exist: {}",
-                    scrub_secrets(&base_cwd.to_string_lossy())
-                ),
-                is_error: true,
-            });
-        }
-    }
+    let cwd_error = |message: String| McpToolResult {
+        text: format!("Error: {message}"),
+        is_error: true,
+    };
+    super::check_cwd(&base_cwd, "cwd")
+        .await
+        .map_err(cwd_error)?;
 
     let fail_fast = match args.get("failFast") {
         None | Some(Value::Null) => false,
@@ -389,27 +375,10 @@ async fn parse_run_checks_args(
             base_cwd.clone()
         } else {
             let resolved = resolve_path(trimmed_spec_cwd, Some(&base_cwd));
-            match tokio::fs::metadata(&resolved).await {
-                Ok(st) if st.is_dir() => resolved,
-                Ok(_) => {
-                    return Err(McpToolResult {
-                        text: format!(
-                            "Error: commands[{i}].cwd is not a directory: {}",
-                            scrub_secrets(&resolved.to_string_lossy())
-                        ),
-                        is_error: true,
-                    });
-                }
-                Err(_) => {
-                    return Err(McpToolResult {
-                        text: format!(
-                            "Error: commands[{i}].cwd does not exist: {}",
-                            scrub_secrets(&resolved.to_string_lossy())
-                        ),
-                        is_error: true,
-                    });
-                }
-            }
+            super::check_cwd(&resolved, &format!("commands[{i}].cwd"))
+                .await
+                .map_err(cwd_error)?;
+            resolved
         };
 
         let cmd_timeout_sec = clamp_usize_opt(

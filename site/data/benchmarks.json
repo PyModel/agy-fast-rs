@@ -94,9 +94,9 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.12.2-2-ge264c7c-dirty"
+      "version": "0.12.2-3-g3f8cadc-dirty"
     },
-    "binaryBytes": 11083504,
+    "binaryBytes": 11083536,
     "binaryMb": 10.57,
     "contextCompression": {
       "quickOutline6RustFiles": {

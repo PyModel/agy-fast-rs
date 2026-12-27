@@ -6,6 +6,7 @@
 //! strictly fail-open execution.
 
 pub mod attribution;
+mod diagnostics;
 pub mod redact;
 pub mod storage;
 pub mod writer;
@@ -222,23 +223,18 @@ impl TelemetryEvent {
         let Some(summary) = self.error_summary.as_deref() else {
             return;
         };
-        let recognized = match (self.tool.as_str(), self.error_code.as_deref()) {
-            ("batch_search", Some("tool_error")) => {
-                summary.starts_with("Error: cwd does not exist:")
-                    || summary.starts_with("Error: cwd is not a directory:")
-            }
-            ("apply_edits", Some("timeout" | "tool_error")) => {
-                summary.starts_with("Validation failed (0 files modified):")
-            }
-            ("apply_edits", Some("hunk_miss")) => {
-                summary.starts_with("Atomic edit aborted (0 files modified):")
-                    && (summary.contains(": target matched ")
-                        || summary.contains(": target has overlapping matches"))
-            }
-            _ => false,
-        };
-        if recognized {
+        if self.tool == "apply_edits"
+            && summary.starts_with("Validation failed (0 files modified):")
+            && matches!(self.error_code.as_deref(), Some("tool_error" | "timeout"))
+        {
             self.error_code = classify_error(&self.tool, summary, true, false, false).0;
+        } else if matches!(
+            self.error_code.as_deref(),
+            Some("tool_error" | "timeout" | "protocol_error" | "hunk_miss")
+        ) && let Some(code) =
+            diagnostics::known_failure(&self.tool, &summary.to_ascii_lowercase())
+        {
+            self.error_code = Some(code.to_owned());
         }
     }
 
@@ -380,6 +376,7 @@ pub(crate) const fn default_batch_size() -> u32 {
 pub struct CallStats {
     decoded_batch_size: AtomicU32,
     unanswered: AtomicU32,
+    all_queries_rejected: AtomicBool,
     check_timed_out: AtomicBool,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
@@ -652,6 +649,20 @@ pub(crate) fn record_unanswered(count: usize) {
     }
 }
 
+// The CLI fails when every query fails at runtime. MCP returns per-query
+// diagnostics. Neither surface's status alone identifies a schema rejection.
+pub(crate) fn record_search_outcome(unanswered: usize, all_rejected: bool) {
+    if let Some(stats) = current_call_stats() {
+        stats.unanswered.store(
+            u32::try_from(unanswered).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        stats
+            .all_queries_rejected
+            .store(all_rejected, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn record_check_timeout() {
     if let Some(stats) = current_call_stats() {
         stats.check_timed_out.store(true, Ordering::Relaxed);
@@ -701,7 +712,8 @@ pub fn build_event(
         size => size,
     };
     let answered = batch_size.saturating_sub(stats.unanswered.load(Ordering::Relaxed));
-    let read_failed = answered == 0 && matches!(tool, "read_slices" | "quick_outline");
+    let read_failed =
+        answered == 0 && matches!(tool, "read_slices" | "quick_outline" | "batch_search");
     let is_error = is_error || read_failed;
     let input_bytes =
         input_bytes.saturating_add(stats.external_input_bytes.load(Ordering::Relaxed));
@@ -733,9 +745,12 @@ pub fn build_event(
         0
     };
     let (error_code, error_summary) = if read_failed {
-        redact::diagnostic("tool_error", output_text)
-    } else if is_error && answered == 0 && tool == "batch_search" {
-        redact::diagnostic("protocol_error", output_text)
+        let code = if stats.all_queries_rejected.load(Ordering::Relaxed) {
+            "protocol_error"
+        } else {
+            "tool_error"
+        };
+        redact::diagnostic(code, output_text)
     } else if is_error && checks_failed > 0 && !rollback_triggered {
         let code = if stats.check_timed_out.load(Ordering::Relaxed) {
             "timeout"

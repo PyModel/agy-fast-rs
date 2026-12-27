@@ -53,6 +53,30 @@ fn read_old_error_codes_without_rewriting_history() -> TestResult {
         (
             "apply_edits",
             "timeout",
+            "Edit aborted (0 files modified): - timeout.txt hunk #1: target matched 2 times.",
+            "hunk_ambiguous",
+        ),
+        (
+            "apply_edits",
+            "hunk_miss",
+            "Partial dry-run (1/2 file(s) valid; 1 file(s) failed): - f hunk #1: target has overlapping matches.",
+            "hunk_ambiguous",
+        ),
+        (
+            "run_checks",
+            "timeout",
+            "Error: commands[1].cwd does not exist: <path>",
+            "cwd_not_found",
+        ),
+        (
+            "apply_edits",
+            "protocol_error",
+            "Validation failed (0 files modified): - 'verify.cwd' directory not found: <path>",
+            "cwd_not_found",
+        ),
+        (
+            "apply_edits",
+            "timeout",
             "verify command timed out after 60s",
             "timeout",
         ),
@@ -130,6 +154,30 @@ async fn require_a_unique_current_target_before_writing() -> TestResult {
             Some(code)
         );
         assert_eq!(fs::read_to_string(&path)?, "same\nsame\n");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn best_effort_classifies_only_failed_hunks() -> TestResult {
+    for (partial, dry_run) in [(false, false), (true, false), (true, true)] {
+        for (target, expected) in [("same", "hunk_ambiguous"), ("gone", "hunk_miss")] {
+            let dir = tempfile::tempdir()?;
+            let original = dir.path().join("timeout.txt");
+            fs::write(&original, "same\nsame\n")?;
+            let mut edits =
+                vec![json!({"path":"timeout.txt","hunks":[{"target":target,"replacement":"new"}]})];
+            if partial {
+                edits.push(json!({"path":"valid.txt","create":"ok"}));
+            }
+            let args = json!({"edits":edits, "bestEffort":true, "dryRun":dry_run});
+            let result = run_apply_edits(args.as_object().ok_or("missing args")?, dir.path()).await;
+            assert!(result.is_error);
+            let (code, _) = classify_error("apply_edits", &result.text, true, false, false);
+            assert_eq!(code.as_deref(), Some(expected), "{}", result.text);
+            assert_eq!(fs::read_to_string(original)?, "same\nsame\n");
+            assert_eq!(dir.path().join("valid.txt").exists(), partial && !dry_run);
+        }
     }
     Ok(())
 }

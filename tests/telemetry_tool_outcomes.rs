@@ -25,23 +25,33 @@ fn last_event(home: &Path) -> Result<TelemetryEvent, Box<dyn std::error::Error>>
     Ok(serde_json::from_str(log.lines().last().ok_or("no event")?)?)
 }
 
-#[test]
-fn missing_symbols_fail_telemetry_even_in_a_successful_mcp_reply() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let home = tmp.path();
-    fs::write(home.join("large.rs"), "// unused data\n".repeat(2000))?;
-    let request = json!({
-        "jsonrpc":"2.0", "method":"tools/call", "id":1,
-        "params":{"name":"read_slices","arguments":{"cwd":home,
-            "symbols":["large.rs::missing","large.rs::absent"]}}
-    });
+fn invoke(
+    home: &Path,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let request = json!({"jsonrpc":"2.0","method":"tools/call","id":1,
+        "params":{"name":tool,"arguments":args}});
     let input = home.join("request.jsonl");
     fs::write(&input, format!("{request}\n"))?;
     let output = binary(home)
         .stdin(Stdio::from(fs::File::open(input)?))
         .output_busy_retry()?;
     assert!(output.status.success());
-    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn missing_symbols_fail_telemetry_even_in_a_successful_mcp_reply() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    fs::write(home.join("large.rs"), "// unused data\n".repeat(2000))?;
+    let reply = invoke(
+        home,
+        "read_slices",
+        &json!({"cwd":home,
+        "symbols":["large.rs::missing","large.rs::absent"]}),
+    )?;
     assert_eq!(reply["result"]["isError"], false);
     assert!(reply.to_string().contains("NOT FOUND"));
     let event = last_event(home)?;
@@ -266,6 +276,86 @@ fn verify_errors_use_the_command_result_and_rollback_state() -> TestResult {
         assert_eq!(event.error_code.as_deref(), Some(code), "{out:?}");
         assert_eq!(event.rollback_triggered, rollback);
         assert_eq!(tmp.path().join("timeout.txt").exists(), !rollback);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_answered_searches_save_round_trips() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    fs::write(home.join("valid.txt"), "one\n")?;
+    let missing = json!({"type":"text","pattern":"abc","path":"absent"});
+    let valid = json!({"type":"text","pattern":"no-match","path":"valid.txt"});
+    let rejected = json!({"type":"text","pattern":"abc","path":42});
+    for (queries, answers) in [
+        (json!([missing, missing]), 0),
+        (json!([missing, rejected]), 0),
+        (json!([missing, valid]), 1),
+        (json!([missing, valid, rejected, valid]), 2),
+    ] {
+        let reply = invoke(home, "batch_search", &json!({"cwd":home,"queries":queries}))?;
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(reply.to_string().contains("Path does not exist"));
+        let mcp = last_event(home)?;
+        let args = json!({"queries":queries});
+        let out = binary(home)
+            .args(["--cli", "search", "--json", &args.to_string()])
+            .output_busy_retry()?;
+        assert_eq!(out.status.success(), answers > 0, "{queries}");
+        for event in [mcp, last_event(home)?] {
+            assert_eq!(event.ok, answers > 0, "{queries}");
+            assert_eq!(
+                event.error_code.as_deref(),
+                (answers == 0).then_some("tool_error")
+            );
+            assert_eq!(event.round_trips_saved, u32::saturating_sub(answers, 1));
+            if answers == 0 {
+                assert_eq!(event.tokens_saved, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_failures_are_not_command_timeouts() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    fs::write(home.join("timeout.txt"), "file")?;
+    for (cwd, code) in [
+        ("timeout", "cwd_not_found"),
+        ("timeout.txt", "cwd_not_directory"),
+    ] {
+        for (name, args) in [
+            (
+                "run_checks",
+                json!({"cwd":home.join(cwd),"commands":[{"command":"unused"}]}),
+            ),
+            (
+                "batch_search",
+                json!({"cwd":home.join(cwd),"queries":[{"type":"text","pattern":"abc"}]}),
+            ),
+            (
+                "apply_edits",
+                json!({"cwd":home,"edits":[{"path":"untouched","create":"ok"}],"verify":{"command":"unused","cwd":cwd}}),
+            ),
+            (
+                "run_checks",
+                json!({"cwd":home,"commands":[{"command":"unused","cwd":cwd}]}),
+            ),
+            (
+                "apply_edits",
+                json!({"cwd":home.join(cwd),"edits":[{"path":"untouched","create":"ok"}]}),
+            ),
+        ] {
+            let reply = invoke(home, name, &args)?;
+            assert_eq!(reply["result"]["isError"], true);
+            let event = last_event(home)?;
+            assert_eq!(event.error_code.as_deref(), Some(code), "{reply}");
+            assert!(!home.join("untouched").exists());
+            assert_eq!(event.round_trips_saved, 0);
+        }
     }
     Ok(())
 }
