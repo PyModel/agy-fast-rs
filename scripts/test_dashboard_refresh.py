@@ -35,7 +35,10 @@ const fetch = async (url, {signal}) => {
   if (url === "/api/health") {
     if (failing) throw new Error("no reply");
     const svc = healthService, err = healthError;
-    if (healthLatency) await new Promise(resolve => setTimeout(resolve, healthLatency));
+    if (healthLatency) await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => signal.aborted ? reject(new Error("aborted")) : resolve(), healthLatency);
+      signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, {once: true});
+    });
     if (signal.aborted) throw new Error("aborted");
     if (err) return {ok: true, status: 200, json: async () => { throw err; }};
     return {ok: true, status: 200, json: async () => (svc ? {ok: true, service: svc} : {ok: true})};
@@ -82,6 +85,7 @@ const advance = async ms => {
   await settle();
 };
 const connect = () => { stream.onopen(); stream.listeners.versions({data: ""}); };
+const foreignPush = () => { stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); };
 const change = () => { version++; stream.listeners.versions({data: ""}); };
 const hide = hidden => { D.hidden = hidden; visibility(); };
 const current = () => shown === version && S.snap?.filter === (S.f.tool || null) && (!S.win || S.snap.window.days === ({"7d": 7, "30d": 30, all: null})[S.win]);
@@ -113,16 +117,26 @@ SCENARIOS = {
     " stream.onerror(); connect(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
     "foreign_sse_no_versions": "await start(); healthService = null; stream.onerror();"
-    " stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(5000);"
+    " foreignPush(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "foreign_after_closed_retry": "await start(); stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
     " const verifiedWhileClosed = S.verified === 1; healthService = null; log.rendered = log.liveUiUpdates = 0; await advance(10000);"
-    " stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(5000);"
+    " foreignPush(); await advance(5000);"
     " return {verifiedWhileClosed, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    "foreign_after_connecting_reverify": "await start(); change(); await advance(50); stream.onerror(); await advance(500);"
+    " const verifiedWhileConnecting = S.verified === 1; healthService = null; log.rendered = log.liveUiUpdates = 0;"
+    " foreignPush(); await advance(5000);"
+    " return {verifiedWhileConnecting, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    "foreign_filter_during_closed_retry": "await start(); stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
+    " const verifiedBeforeSwap = S.verified === 1; healthService = null; log.rendered = log.liveUiUpdates = 0;"
+    " S.f.tool = 'b'; go(); await advance(1000); await advance(15000);"
+    " return {verifiedBeforeSwap, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "stale_health_across_error": "await start(); stream.onerror(); healthLatency = 500; change(); await advance(200);"
-    " healthService = null; healthLatency = 0; stream.onerror(); await advance(500);"
-    " if (stream) { stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); } await advance(5000);"
-    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    " healthService = null; healthLatency = 200; stream.onerror(); const activeBefore = S.es === stream;"
+    " stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(400);"
+    " const activeAfterStale = S.es === stream && S.verified === 0;"
+    " stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(5000);"
+    " return {activeBefore, activeAfterStale, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "interrupted_health": "await start(); healthError = new TypeError('terminated'); stream.onerror();"
     " version = 'after restart'; connect(); await advance(1500); const keptTrying = S.es !== null;"
     " healthError = null; await advance(5000); return {keptTrying, current: current(), idle: await idle()};",
@@ -251,12 +265,38 @@ class DashboardRefreshTests(unittest.TestCase):
         for scenario in ("old_daemon", "old_stream", "missing_snapshot", "foreign_html_health"):
             with self.subTest(scenario=scenario):
                 self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)
-        for scenario in ("foreign_sse_no_versions", "stale_health_across_error"):
-            with self.subTest(scenario=scenario):
-                self.check(scenario, rendered=0, errors=1, stopped=True, liveUiUpdates=0, idle=True)
+        self.check("foreign_sse_no_versions", rendered=0, errors=1, stopped=True, liveUiUpdates=0, idle=True)
+        self.check(
+            "stale_health_across_error",
+            activeBefore=True,
+            activeAfterStale=True,
+            rendered=0,
+            errors=1,
+            stopped=True,
+            liveUiUpdates=0,
+            idle=True,
+        )
         self.check(
             "foreign_after_closed_retry",
             verifiedWhileClosed=True,
+            rendered=0,
+            errors=1,
+            stopped=True,
+            liveUiUpdates=0,
+            idle=True,
+        )
+        self.check(
+            "foreign_after_connecting_reverify",
+            verifiedWhileConnecting=True,
+            rendered=0,
+            errors=1,
+            stopped=True,
+            liveUiUpdates=0,
+            idle=True,
+        )
+        self.check(
+            "foreign_filter_during_closed_retry",
+            verifiedBeforeSwap=True,
             rendered=0,
             errors=1,
             stopped=True,
