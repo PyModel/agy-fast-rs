@@ -28,8 +28,8 @@ const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; 
 const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scanning") log.liveUiUpdates++; }, pg = () => { log.liveUiUpdates++; }, er = x => { if (x) log.errors++; };
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
-const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ };
-let missingApi = false, healthService = "agy-fast", healthError = null, healthLatency = 0;
+const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ st(!S.off && (!S.verified || (S.es && S.es.readyState !== EventSource.OPEN)) ? "error" : S.off ? "offline" : s.transcriptStatus === "scanning" ? "scanning" : "live"); };
+let missingApi = false, snapshot404Once = false, healthService = "agy-fast", healthError = null, healthLatency = 0;
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
@@ -46,6 +46,8 @@ const fetch = async (url, {signal}) => {
   urls.push(url);
   const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
   const isCal = days === "all" && S.win !== "all";
+  const snap404 = !isCal && snapshot404Once;
+  if (snap404) snapshot404Once = false;
   const window = days ? {days: days === "all" ? null : Number(days)} : defaultWindow;
   const data = {version, filter: params.get("tool"), window}, fails = failing;
   if (isCal) {
@@ -67,9 +69,10 @@ const fetch = async (url, {signal}) => {
   });
   if (bodyLatency) return {ok: true, json: () => wait(bodyLatency)};
   const result = await wait(isCal ? calendarLatency : latency);
+  if (snap404) return {ok: false, status: 404};
   return {ok: true, json: async () => result};
 };
-class EventSource { static CLOSED = 2; constructor(url) { events.push(url); this.listeners = {}; stream = this; } close() {} }
+class EventSource { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor(url) { events.push(url); this.listeners = {}; this.readyState = EventSource.CONNECTING; stream = this; } close() { this.readyState = EventSource.CLOSED; } }
 const settle = async () => { for (let i = 0; i < 20; i++) await null; };
 const advance = async ms => {
   const end = now + ms;
@@ -84,8 +87,8 @@ const advance = async ms => {
   now = end;
   await settle();
 };
-const connect = () => { stream.onopen(); stream.listeners.versions({data: ""}); };
-const foreignPush = () => { stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); };
+const connect = () => { stream.readyState = EventSource.OPEN; stream.onopen(); stream.listeners.versions({data: ""}); };
+const foreignPush = () => { stream.readyState = EventSource.OPEN; stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); };
 const change = () => { version++; stream.listeners.versions({data: ""}); };
 const hide = hidden => { D.hidden = hidden; visibility(); };
 const current = () => shown === version && S.snap?.filter === (S.f.tool || null) && (!S.win || S.snap.window.days === ({"7d": 7, "30d": 30, all: null})[S.win]);
@@ -129,14 +132,23 @@ SCENARIOS = {
     " return {verifiedWhileConnecting, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "foreign_filter_during_closed_retry": "await start(); stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
     " const verifiedBeforeSwap = S.verified === 1; healthService = null; log.rendered = log.liveUiUpdates = 0;"
-    " S.f.tool = 'b'; go(); await advance(1000); await advance(15000);"
+    " S.f.tool = 'b'; go(); await advance(16000);"
     " return {verifiedBeforeSwap, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "stale_health_across_error": "await start(); stream.onerror(); healthLatency = 500; change(); await advance(200);"
     " healthService = null; healthLatency = 200; stream.onerror(); const activeBefore = S.es === stream;"
-    " stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(400);"
+    " stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(500);"
     " const activeAfterStale = S.es === stream && S.verified === 0;"
     " stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(5000);"
     " return {activeBefore, activeAfterStale, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    "inflight_snapshot_unverified_open": "await start(); latency = 1000; change(); await advance(300);"
+    " healthService = null; healthLatency = 1000; stream.onerror(); log.rendered = log.liveUiUpdates = 0;"
+    " foreignPush(); await advance(900);"
+    " const statusStayedUnverified = log.rendered === 1 && log.liveUiUpdates === 0 && S.verified === 0;"
+    " await advance(5000);"
+    " return {statusStayedUnverified, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    "stale_snapshot_404_across_reconnect": "await start(); latency = 1000; snapshot404Once = true; change(); await advance(300);"
+    " stream.onerror(); version = 'after reconnect'; connect(); await advance(5000);"
+    " return {stopped: S.es === null, current: current(), idle: await idle()};",
     "interrupted_health": "await start(); healthError = new TypeError('terminated'); stream.onerror();"
     " version = 'after restart'; connect(); await advance(1500); const keptTrying = S.es !== null;"
     " healthError = null; await advance(5000); return {keptTrying, current: current(), idle: await idle()};",
@@ -255,6 +267,7 @@ class DashboardRefreshTests(unittest.TestCase):
     def test_each_reconnect_refreshes(self) -> None:
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
+        self.check("stale_snapshot_404_across_reconnect", stopped=False, current=True, idle=True)
 
     def test_closed_stream_preserves_pending_work_and_reconnects(self) -> None:
         self.check("stream_full", finished=True, retried=True, fresh=True, idle=True)
@@ -298,6 +311,14 @@ class DashboardRefreshTests(unittest.TestCase):
             "foreign_filter_during_closed_retry",
             verifiedBeforeSwap=True,
             rendered=0,
+            errors=1,
+            stopped=True,
+            liveUiUpdates=0,
+            idle=True,
+        )
+        self.check(
+            "inflight_snapshot_unverified_open",
+            statusStayedUnverified=True,
             errors=1,
             stopped=True,
             liveUiUpdates=0,
