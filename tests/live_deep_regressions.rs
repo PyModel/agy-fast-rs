@@ -467,7 +467,17 @@ fn s8_final_wire_limit_records_the_cut() -> TestResult {
         "{}",
         replies[0]
     );
-    let flags: Vec<bool> = read_telemetry_events(&home)
+    let recorded = read_telemetry_events(&home);
+    for (event, reply) in recorded.iter().zip(&replies) {
+        let parsed: Value = serde_json::from_str(reply)?;
+        let bytes = parsed["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing text")?
+            .len();
+        assert_eq!(event["emitted_bytes"], bytes);
+        assert_eq!(event["tokens_out"], bytes.div_ceil(4));
+    }
+    let flags: Vec<bool> = recorded
         .iter()
         .map(|e| e["wire_clamped"] == json!(true))
         .collect();

@@ -226,18 +226,10 @@ pub fn evaluate_telemetry_decisions_with_context(
     }
 
     if let Some(ae) = summary.by_tool.iter().find(|t| t.tool == "apply_edits") {
-        let hunk_errs = summary
-            .error_counts
-            .get("hunk_miss")
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(
-                summary
-                    .error_counts
-                    .get("rev_mismatch")
-                    .copied()
-                    .unwrap_or(0),
-            );
+        let hunk_errs = ["hunk_miss", "hunk_ambiguous", "rev_mismatch"]
+            .iter()
+            .filter_map(|code| summary.error_counts.get(*code).copied())
+            .fold(0u64, u64::saturating_add);
         if (ae.calls >= 4 && hunk_errs.saturating_mul(4) >= ae.calls)
             || (ae.calls >= 10 && hunk_errs.saturating_mul(10) >= ae.calls)
         {
@@ -245,11 +237,11 @@ pub fn evaluate_telemetry_decisions_with_context(
                 id: "telemetry-apply-edits-miss-rate".to_owned(),
                 severity: "warn".to_owned(),
                 evidence: format!(
-                    "apply_edits had {hunk_errs} hunk_miss/rev_mismatch failures across {} calls.",
+                    "apply_edits had {hunk_errs} missing, ambiguous or stale edit targets across {} calls.",
                     ae.calls
                 ),
                 command: "agy-fast telemetry errors --tool apply_edits".to_owned(),
-                rationale: "Read fresh slices before editing and omit startLine/endLine on unique target blocks to eliminate stale-offset retries.".to_owned(),
+                rationale: "Read fresh slices and copy a unique target. For repeated text, include surrounding lines or restrict startLine and endLine.".to_owned(),
             });
         }
         if ae.rollback_count >= 2 {

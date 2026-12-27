@@ -58,6 +58,15 @@ pub struct DashboardTimeWindow {
 }
 
 impl DashboardTimeWindow {
+    fn validate(self) -> Result<Self, String> {
+        if let (Some(since), Some(until)) = (self.since_ms, self.until_ms)
+            && since > until
+        {
+            return Err("since must be earlier than or equal to until".to_owned());
+        }
+        Ok(self)
+    }
+
     /// Resolve a rolling `--days N` / `?days=N` window quantized to whole minutes at `now_ms`.
     #[must_use]
     pub(crate) fn rolling_days_at(days: u64, now_ms: i64, until_ms: Option<i64>) -> Self {

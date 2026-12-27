@@ -197,6 +197,7 @@ async fn parse_run_checks_args(
         }
     };
 
+    crate::utils::telemetry::record_batch_size(raw_commands.len());
     if raw_commands.is_empty() {
         return Err(McpToolResult {
             text: with_validation_example(
@@ -445,15 +446,6 @@ async fn parse_run_checks_args(
     })
 }
 
-fn count_failed_check_outcomes(outcomes: &[CheckRunOutcome]) -> usize {
-    outcomes
-        .iter()
-        .filter(|o| {
-            o.result.is_some() && !o.passed && !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast
-        })
-        .count()
-}
-
 /// Runs 1–12 shell check commands concurrently with tiered compact/full budgeting and spill.
 pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToolResult {
     let parsed = match parse_run_checks_args(args, default_cwd).await {
@@ -469,8 +461,6 @@ pub async fn run_checks(args: &Map<String, Value>, default_cwd: &Path) -> McpToo
         safe_budget_ms,
     )
     .await;
-    let failed_checks = count_failed_check_outcomes(&batch.outcomes);
-    crate::utils::telemetry::record_checks_failed(u32::try_from(failed_checks).unwrap_or(u32::MAX));
 
     let separator = "\n\n";
     let prep = prepare_check_render(
@@ -610,6 +600,23 @@ mod tests {
                 cancelled_by_fail_fast: false,
             },
         ];
-        assert_eq!(count_failed_check_outcomes(&outcomes), 1);
+        let stats = std::sync::Arc::new(crate::utils::telemetry::CallStats::default());
+        let _guard =
+            crate::utils::telemetry::SyncCallStatsGuard::enter(std::sync::Arc::clone(&stats));
+        let prep = prepare_check_render(&outcomes, false, 1000, 10, 1000);
+        let event = crate::utils::telemetry::build_event(
+            crate::utils::telemetry::TelemetrySurface::Mcp,
+            "run_checks",
+            Path::new("."),
+            1,
+            5,
+            0,
+            0,
+            &prep.summary_header,
+            false,
+            &stats,
+        );
+        assert_eq!(event.checks_failed, 1);
+        assert_eq!(event.round_trips_saved, 1);
     }
 }

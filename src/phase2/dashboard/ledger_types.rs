@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::phase2::benchmark::suggest::TuningRecommendation;
 use crate::phase2::benchmark::{BenchmarkMetrics, SkippedTranscriptFile, UsageSplitMetrics};
 use crate::phase2::telemetry::{SourceSummary, TelemetrySummary};
+use crate::utils::telemetry::sanitize_diagnostic_summary;
 
 /// Progress state emitted during progressive initial or incremental transcript scans.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,10 +104,10 @@ impl From<SourceSummary> for SourceSummaryView {
     fn from(s: SourceSummary) -> Self {
         Self {
             label: s.label,
-            dir: s.dir,
+            dir: sanitize_diagnostic_summary(&s.dir),
             calls: s.calls,
             errors: s.errors,
-            read_errors: 0,
+            read_errors: s.read_errors,
             storage_bytes: s.storage_bytes,
         }
     }

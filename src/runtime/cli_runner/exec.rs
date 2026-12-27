@@ -71,6 +71,7 @@ async fn read_input_file_payload(
     let mut chunk = vec![0u8; 65_536];
     loop {
         let n = file.read(&mut chunk).await.map_err(|err| err.to_string())?;
+        crate::utils::telemetry::record_external_input(n);
         if n == 0 {
             break;
         }

@@ -365,6 +365,7 @@ proptest! {
                     root_session_key: None,
                     trace_id: None,
                     observed_tool: None,
+                    observed_surface: None,
                 }
             })
             .collect();
@@ -544,6 +545,7 @@ fn cli_and_dashboard_json_reconcile_with_zero_drift() -> Result<(), Box<dyn std:
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     };
     fs::write(
         telem_dir.join(ACTIVE_SEGMENT_NAME),
@@ -721,7 +723,13 @@ fn model_filter_aligns_metrics_usage_split_and_savings() -> Result<(), Box<dyn s
     );
     mixed.session_id = "mixed-1".to_owned();
 
-    let src = make_source_events(dir.path(), "s1", Vec::new());
+    let unrelated: TelemetryEvent = serde_json::from_value(json!({
+        "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": 1_797_700_000_000_u64,
+        "surface": "mcp", "tool": "batch_search", "model": "model-a",
+        "ws": "ws:0123456789ab", "total_us": 1_000, "ok": true,
+        "batch_size": 4, "round_trips_saved": 3
+    }))?;
+    let src = make_source_events(dir.path(), "s1", vec![unrelated]);
     let filter_b = DashboardQueryFilter {
         window: DashboardTimeWindow::default(),
         model: Some("model-b".to_owned()),
@@ -760,6 +768,7 @@ fn model_filter_aligns_metrics_usage_split_and_savings() -> Result<(), Box<dyn s
         !snap_b.transcripts.sessions[0].uses_agy_fast,
         "model-b view must not inherit uses_agy_fast from model-a turns"
     );
+    assert_eq!(snap_b.savings.measured_direct.round_trips_saved, 3);
     assert_eq!(snap_b.savings.modeled_turn_elimination.with_sessions, 0);
     assert_eq!(snap_b.savings.modeled_turn_elimination.without_sessions, 1);
     assert_eq!(
@@ -768,6 +777,100 @@ fn model_filter_aligns_metrics_usage_split_and_savings() -> Result<(), Box<dyn s
             .modeled_turn_elimination
             .avoided_turns_estimate,
         0
+    );
+    Ok(())
+}
+
+#[test]
+fn modeled_savings_require_comparable_transcript_cohorts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let with = build_synthetic_session(
+        1,
+        SessionKind::Main,
+        "CLI",
+        &[(None, "model-a", 100, 900, 50, true)],
+    );
+    let estimate = |sessions: &[AnalyzedSession]| {
+        build_dashboard_snapshot(
+            &[],
+            true,
+            "",
+            sessions,
+            &[],
+            &DashboardQueryFilter::default(),
+            StageTimings::default(),
+            TranscriptStatus::Ready,
+            ScanProgress::default(),
+        )
+        .savings
+        .modeled_turn_elimination
+    };
+    let single = estimate(std::slice::from_ref(&with));
+    assert_eq!(single.basis, "insufficient_data");
+    assert_eq!(single.avoided_turns_estimate, 0);
+    for (ops, basis, turns) in [
+        (0, "insufficient_data", 0),
+        (1, "with_vs_without_cohort", 1),
+        (2, "with_vs_without_cohort", 0),
+        (3, "with_vs_without_cohort", 0),
+    ] {
+        let reads = vec![json!({"name":"read_file","args":{}}); ops];
+        let step = serde_json::from_value(json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "model": "model-a",
+            "input_tokens": 200, "output_tokens": 20, "tool_calls": reads
+        }))?;
+        let without = analyze_single_session(&LoadedSession::new(vec![step]), "CLI", "sess-2");
+        let result = estimate(&[with.clone(), without]);
+        assert_eq!(result.basis, basis, "{ops} operations");
+        assert_eq!(result.avoided_turns_estimate, turns);
+        assert_eq!(result.uncached_input_tokens_floor, turns * 100);
+        assert_eq!(result.total_context_tokens_ceiling, turns * 1_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_telemetry_retains_counts_without_tuning_from_partial_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let event: TelemetryEvent = serde_json::from_value(json!({
+        "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": 1_797_700_000_000_u64,
+        "surface": "mcp", "tool": "batch_search", "ws": "ws:0123456789ab",
+        "total_us": 1_000, "ok": true, "batch_size": 1
+    }))?;
+    let healthy = make_source_events(dir.path(), "healthy", vec![event; 5]);
+    let mut unreadable = make_source_events(dir.path(), "unreadable", vec![]);
+    unreadable.read.read_errors = 2;
+    let snapshot = |stores: &[SourceEvents]| {
+        build_dashboard_snapshot(
+            stores,
+            true,
+            "",
+            &[],
+            &[],
+            &DashboardQueryFilter::default(),
+            StageTimings::default(),
+            TranscriptStatus::Ready,
+            ScanProgress::default(),
+        )
+    };
+    let complete = snapshot(std::slice::from_ref(&healthy));
+    assert!(
+        complete
+            .recommendations
+            .iter()
+            .any(|rec| rec.id == "telemetry-low-batch-search")
+    );
+    let partial = snapshot(&[healthy, unreadable]);
+    assert_eq!(partial.telemetry.telemetry_read_errors, 2);
+    assert_eq!(partial.telemetry.sources[0].read_errors, 0);
+    assert_eq!(partial.telemetry.sources[1].read_errors, 2);
+    assert_eq!(partial.telemetry.summary.calls, 5);
+    assert!(
+        partial
+            .recommendations
+            .iter()
+            .all(|rec| !rec.id.starts_with("telemetry-"))
     );
     Ok(())
 }

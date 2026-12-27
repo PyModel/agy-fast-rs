@@ -1,3 +1,20 @@
+# Telemetry integrity and edit diagnostics
+
+Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline verification and PR. Keep live stores and sessions unchanged.
+
+- [x] F01–F03, F13. Reject invalid prune requests before deletion. Surface storage failures. Return complete ordered samples up to the requested bound.
+- [x] F04, F08–F12. Account for answered operations, validated inputs and actual framed output. Classify structured errors before diagnostic text.
+- [x] F05, F07, F14. Use comparable transcript cohorts, validate ranges and expire idle rolling windows.
+- [x] F06. Keep direct context separate from observed calls. Preserve model and session evidence under surface filters without guessing joins.
+- [x] D01. Handle missing workspaces, collapsed edits, invalid verification and ambiguous or absent targets. Correct recognizable legacy labels on read. Never guess an edit or replay a write.
+- [x] V01. Reproduce with offline fixtures and compare read-only reports. Verify the final reply size, rolling expiry and no-write cases.
+- [x] R01. Independent review covered invalid overrides, mixed query batches, failed verification and reversed ranges. Each has a regression test.
+- [x] V02. Full gate passed with 763 Rust and 83 Python tests. Reviewed the staged diff and verified 11 MCP requests against the release binary.
+
+Track the hosted checks on the PR. No merge or installation.
+
+---
+
 # Live Session Defect Fixes (`fix/live-session-defects`)
 
 Branch: `fix/live-session-defects` (merged with `origin/main` `2b86809` / PR `#93`).

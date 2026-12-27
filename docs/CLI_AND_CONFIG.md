@@ -120,11 +120,19 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
+Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. A store read failure makes the telemetry CLI exit with status 1. The dashboard and doctor flag incomplete data. Malformed records count separately.
+
+Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
+
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Older versions read only the event stream. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
 
 `droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
 
 The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. Only `--tool telemetry_gap` selects `telemetry_gap` records; other tool names exclude them. The unfiltered total counts every loss that reached a record; the losses named above are not in it.
+
+New hook observations record the observed transport. Filtering by MCP or CLI includes those observations separately from direct calls. Older observations without transport remain available unfiltered or under hooks. `hookSessionCorrelatedCalls` counts observations with a hashed session key. A hook observation never adds a call or assigns its model to a concurrent request by timestamp.
+
+For `call_mcp_tool`, encode the entire `edits` list as one JSON array string. Omit `verify` unless providing a command. Empty hunk lists without `create` and damaged nested entries stop the batch before writes, even with `bestEffort`. For `hunk_miss`, read the current text again. For `hunk_ambiguous`, include unique context or set line bounds. For `cwd_not_found`, check the absolute workspace directory. Readers correct known legacy validation, workspace and ambiguous-match labels in memory without rewriting stored events.
 
 Every `session-start` run writes one `session_start` event. A run that reads its input and finds the workspace has `ok: true`, also when it has nothing to inject (`emitted_bytes` is then absent). A run that skips has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), `stdin_truncated` (the input exceeded the 4 MiB stdin cap), `invalid_json` (the input was not valid JSON), or `no_workspace` (no workspace path exists).
 
@@ -149,8 +157,8 @@ agy-fast dashboard --json [--days 7]
 ```
 
 Token savings are reported in two strictly separated channels and are never merged into one unlabeled total:
-- **Measured direct savings**: byte compression across telemetry events (`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`).
-- **Modeled turn-elimination savings**: avoided LLM turns anchored to With-vs-Without `agy-fast` turns per 10 logical ops, reported as an uncached-input floor to total-context ceiling.
+- **Measured direct savings**: byte compression for usable answers, including failing check results (`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`). Failed reads and rolled-back edits receive no credit.
+- **Modeled turn-elimination savings**: avoided LLM turns anchored to With-vs-Without `agy-fast` turns per 10 logical ops, reported as an uncached-input floor to total-context ceiling. Both selected groups need turns and logical operations. Missing evidence produces an unavailable estimate. A nonpositive improvement produces zero avoided turns. Batched operations measure tool round trips separately.
 
 ## Environment Variables
 

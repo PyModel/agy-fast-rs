@@ -43,6 +43,7 @@ pub struct SourceSummary {
     pub dir: String,
     pub calls: usize,
     pub errors: usize,
+    pub read_errors: usize,
     pub storage_bytes: u64,
     pub session_starts: usize,
     pub mcp_calls: usize,
@@ -67,7 +68,12 @@ fn paths_for_home(gemini_home: &Path) -> Option<TelemetryPaths> {
 pub fn discover_telemetry_sources() -> Vec<TelemetrySource> {
     let pinned = ["AGY_FAST_TELEMETRY_DIR", "AGY_FAST_CACHE_DIR"]
         .iter()
-        .any(|key| config::env_trimmed(key).is_some_and(|v| !v.is_empty()));
+        .any(|key| {
+            std::env::var_os(key).is_some_and(|v| {
+                v.to_str()
+                    .is_none_or(|s| !s.trim().is_empty() || s.chars().any(char::is_control))
+            })
+        });
     if pinned {
         return resolve_telemetry_paths(None)
             .map(|paths| TelemetrySource {
@@ -97,8 +103,11 @@ pub fn discover_telemetry_sources() -> Vec<TelemetrySource> {
         .filter_map(|(label, paths, keep_empty)| {
             let paths = paths?;
             let first = seen.insert(canonicalize_entry_compare_path(&paths.telemetry_dir));
-            (first && (keep_empty || paths.telemetry_dir.is_dir()))
-                .then_some(TelemetrySource { label, paths })
+            (first
+                && (keep_empty
+                    || !std::fs::symlink_metadata(&paths.telemetry_dir)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)))
+            .then_some(TelemetrySource { label, paths })
         })
         .collect()
 }
@@ -132,9 +141,11 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
         merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
         merged.read_errors += src.read.read_errors;
     }
-    if sources.len() > 1 {
-        merged.events.sort_by_key(|ev| ev.ts_ms);
-        merged.hook_attributions.sort_by_key(|ev| ev.ts_ms);
+    // Independent writers can append out of order even in a single store.
+    for stream in [&mut merged.events, &mut merged.hook_attributions] {
+        if !stream.is_sorted_by_key(|ev| ev.ts_ms) {
+            stream.sort_by_key(|ev| ev.ts_ms);
+        }
     }
     merged
 }
@@ -156,6 +167,7 @@ pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> 
                 dir: src.source.paths.telemetry_dir.display().to_string(),
                 calls: selected().count(),
                 errors: selected().filter(|ev| !ev.ok).count(),
+                read_errors: src.read.read_errors,
                 storage_bytes: src.read.total_bytes,
                 session_starts,
                 mcp_calls,

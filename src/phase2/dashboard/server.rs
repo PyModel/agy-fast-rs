@@ -629,7 +629,28 @@ fn bind_loopback(port: Option<u16>) -> Result<TcpListener, String> {
     }
 }
 
-fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState) {
+// The client fetches its snapshot on a versions event. A rolling window can
+// expire data without any file or version changes, even after system sleep.
+fn advance_live_window(window: &mut DashboardTimeWindow, now_ms: i64) -> bool {
+    let Some(days) = window.days else {
+        return false;
+    };
+    if window.until_ms.is_some() {
+        return false;
+    }
+    let next = DashboardTimeWindow::rolling_days_at(days, now_ms, None);
+    if *window == next {
+        return false;
+    }
+    *window = next;
+    true
+}
+
+fn handle_sse(
+    mut stream: TcpStream,
+    state: &SharedDashboardState,
+    mut window: DashboardTimeWindow,
+) {
     if state.active_sse.load(Ordering::Relaxed) >= MAX_SSE_CONNS {
         respond_text(
             &mut stream,
@@ -658,7 +679,8 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState) {
         if state.shutdown.load(Ordering::Acquire) {
             break;
         }
-        if next_seq == last_seq {
+        let rolled = advance_live_window(&mut window, super::now_epoch_ms_i64());
+        if next_seq == last_seq && !rolled {
             if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
                 break;
             }
@@ -666,7 +688,7 @@ fn handle_sse(mut stream: TcpStream, state: &SharedDashboardState) {
         }
         last_seq = next_seq;
         let versions = state.snapshot_versions();
-        if versions == last_versions {
+        if versions == last_versions && !rolled {
             let prog = state
                 .scan_progress
                 .read()
@@ -784,13 +806,10 @@ fn handle_connection(mut stream: TcpStream, state: &SharedDashboardState) {
                 }
             }
         }
-        "/api/events" if !head_only => {
-            if let Err(msg) = parse_query_filter(&req.query, state.initial_window) {
-                write_json_error(&mut stream, &msg, false);
-                return;
-            }
-            handle_sse(stream, state);
-        }
+        "/api/events" if !head_only => match parse_query_filter(&req.query, state.initial_window) {
+            Ok((filter, _)) => handle_sse(stream, state, filter.window),
+            Err(msg) => write_json_error(&mut stream, &msg, false),
+        },
         _ => {
             respond_text(&mut stream, "404 Not Found", b"Not Found", head_only);
         }

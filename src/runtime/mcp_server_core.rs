@@ -521,14 +521,6 @@ impl CwdResolver {
     }
 }
 
-fn record_final_cut(stats: &crate::utils::telemetry::CallStats, result: &McpToolResult) {
-    if crate::protocol::mcp::reply_will_be_cut(result) {
-        stats
-            .wire_clamped
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 fn make_tool_handler<F, Fut>(
     resolver: Arc<CwdResolver>,
     tool_name: AgyFastToolName,
@@ -543,82 +535,64 @@ where
         let resolver = Arc::clone(&resolver);
         let invoke = Arc::clone(&invoke);
         Box::pin(async move {
-            let telemetry_paths = resolver.telemetry_paths.clone();
-            let started = telemetry_paths.as_ref().map(|_| std::time::Instant::now());
-            let batch_size = telemetry_paths.as_ref().map_or(1, |_| {
-                crate::utils::telemetry::extract_batch_size(tool_name.as_str(), &args)
-            });
-            let input_bytes = telemetry_paths.as_ref().map_or(0, |_| {
-                crate::utils::telemetry::estimate_json_map_bytes(&args)
-            });
-            let trace_attr = crate::protocol::mcp::current_request_trace_context()
-                .map(|ctx| crate::utils::telemetry::EventAttribution::from_trace_context(&ctx));
-            match resolver.resolve(tool_name, args) {
-                Ok((resolved_args, effective_cwd)) => {
-                    if let (Some(paths), Some(started)) = (telemetry_paths, started) {
-                        let stats = Arc::new(crate::utils::telemetry::CallStats::default());
-                        let res = crate::utils::telemetry::scope_call_stats(
-                            Arc::clone(&stats),
-                            invoke(resolved_args, effective_cwd.clone()),
-                        )
-                        .await;
-                        record_final_cut(&stats, &res);
-                        let total_us =
-                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                        let emitted = u64::try_from(res.text.len()).unwrap_or(u64::MAX);
-                        let mut ev = crate::utils::telemetry::build_event(
-                            crate::utils::telemetry::TelemetrySurface::Mcp,
-                            tool_name.as_str(),
-                            &effective_cwd,
-                            total_us,
-                            batch_size,
-                            input_bytes,
-                            emitted,
-                            &res.text,
-                            res.is_error,
-                            &stats,
-                        );
-                        if let Some(ref attr) = trace_attr {
-                            ev.apply_attribution(attr);
-                        }
-                        crate::utils::telemetry::enqueue_mcp_event(ev, paths);
-                        Ok(res)
-                    } else {
-                        Ok(invoke(resolved_args, effective_cwd).await)
-                    }
-                }
-                Err(error) => {
-                    let result = McpToolResult {
-                        text: error,
+            use crate::utils::telemetry::{self, CallStats, EventAttribution, TelemetrySurface};
+            use std::sync::atomic::Ordering;
+
+            let Some(paths) = resolver.telemetry_paths.clone() else {
+                return Ok(match resolver.resolve(tool_name, args) {
+                    Ok((args, cwd)) => invoke(args, cwd).await,
+                    Err(text) => McpToolResult {
+                        text,
                         is_error: true,
-                    };
-                    if let (Some(paths), Some(started)) = (telemetry_paths, started) {
-                        let total_us =
-                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                        let emitted = u64::try_from(result.text.len()).unwrap_or(u64::MAX);
-                        let fallback_cwd = (resolver.process_cwd)();
-                        let stats = crate::utils::telemetry::CallStats::default();
-                        record_final_cut(&stats, &result);
-                        let mut ev = crate::utils::telemetry::build_event(
-                            crate::utils::telemetry::TelemetrySurface::Mcp,
-                            tool_name.as_str(),
-                            &fallback_cwd,
-                            total_us,
-                            batch_size,
-                            input_bytes,
-                            emitted,
-                            &result.text,
-                            true,
-                            &stats,
-                        );
-                        if let Some(ref attr) = trace_attr {
-                            ev.apply_attribution(attr);
-                        }
-                        crate::utils::telemetry::enqueue_mcp_event(ev, paths);
-                    }
-                    Ok(result)
+                    },
+                });
+            };
+            let started = std::time::Instant::now();
+            let batch_size = telemetry::extract_batch_size(tool_name.as_str(), &args);
+            let input_bytes = telemetry::estimate_json_map_bytes(&args);
+            let stats = Arc::new(CallStats::default());
+            let (result, cwd) = match resolver.resolve(tool_name, args) {
+                Ok((args, cwd)) => {
+                    let result =
+                        telemetry::scope_call_stats(Arc::clone(&stats), invoke(args, cwd.clone()))
+                            .await;
+                    (result, cwd)
                 }
-            }
+                Err(text) => (
+                    McpToolResult {
+                        text,
+                        is_error: true,
+                    },
+                    (resolver.process_cwd)(),
+                ),
+            };
+            let total_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let trace = crate::protocol::mcp::current_request_trace_context();
+            crate::protocol::mcp::on_reply(move |original, inline, is_error| {
+                if original != inline {
+                    stats.wire_clamped.store(true, Ordering::Relaxed);
+                    stats
+                        .raw_bytes
+                        .fetch_max(original.len() as u64, Ordering::Relaxed);
+                }
+                let mut event = telemetry::build_event(
+                    TelemetrySurface::Mcp,
+                    tool_name.as_str(),
+                    &cwd,
+                    total_us,
+                    batch_size,
+                    input_bytes,
+                    inline.len() as u64,
+                    original,
+                    is_error,
+                    &stats,
+                );
+                if let Some(ctx) = trace {
+                    event.apply_attribution(&EventAttribution::from_trace_context(&ctx));
+                }
+                telemetry::enqueue_mcp_event(event, paths);
+            });
+            Ok(result)
         })
     })
 }

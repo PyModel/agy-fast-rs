@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, is_owned_by_current_user, open_append_nofollow, random_hex_bytes,
-    resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
+    create_strict_dir_0700, is_owned_by_current_user, open_append_nofollow, open_regular_file_sync,
+    random_hex_bytes, resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
@@ -98,17 +98,8 @@ pub struct PruneReport {
     pub freed_bytes: u64,
     pub remaining_files: usize,
     pub remaining_bytes: u64,
-}
-
-fn env_get(env: Option<&HashMap<String, String>>, key: &str) -> Option<String> {
-    match env {
-        Some(map) => map.get(key).cloned(),
-        None => std::env::var(key).ok(),
-    }
-}
-
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    pub read_errors: usize,
+    pub failed_removals: usize,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -127,9 +118,20 @@ pub(crate) fn now_epoch_ms() -> u64 {
     reason = "matches spill/host_compat Option<&HashMap<String, String>> env API"
 )]
 pub fn resolve_telemetry_paths(env: Option<&HashMap<String, String>>) -> Option<TelemetryPaths> {
-    if let Some(raw) = env_get(env, "AGY_FAST_TELEMETRY_DIR") {
+    // An invalid override must not redirect a destructive operation to the default store.
+    let override_dir = match env {
+        Some(map) => map.get("AGY_FAST_TELEMETRY_DIR").cloned(),
+        None => std::env::var_os("AGY_FAST_TELEMETRY_DIR")
+            .map(std::ffi::OsString::into_string)
+            .transpose()
+            .ok()?,
+    };
+    if let Some(raw) = override_dir {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && !has_control_chars(trimmed) {
+        if raw.chars().any(char::is_control) {
+            return None;
+        }
+        if !trimmed.is_empty() {
             let telemetry_dir = resolve_path(trimmed, None);
             let cache_dir = telemetry_dir
                 .parent()
@@ -351,14 +353,16 @@ fn list_verified_segments_checked(
             }
         };
         if meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta) {
+            read_errors += 1;
             continue;
         }
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
+        let Ok(modified) = meta.modified() else {
+            // An unknown modification time does not establish that the segment expired.
+            read_errors += 1;
+            continue;
+        };
+        let age_from_epoch = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let mtime_ms = u64::try_from(age_from_epoch.as_millis()).unwrap_or(u64::MAX);
         out.push((
             SegmentMeta {
                 path,
@@ -466,12 +470,10 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
     // First remove expired rotated segments.
     if policy.max_age_ms > 0 {
         segments.retain(|seg| {
-            if !seg.is_active && now.saturating_sub(seg.mtime_ms) > policy.max_age_ms {
-                let _ = fs::remove_file(&seg.path);
-                false
-            } else {
-                true
-            }
+            seg.is_active
+                || now.saturating_sub(seg.mtime_ms) <= policy.max_age_ms
+                || fs::remove_file(&seg.path)
+                    .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
         });
     }
 
@@ -499,72 +501,99 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
     }
 }
 
+/// An absent store is normal before the first write. Other inspection failures mean
+/// the set of segments is incomplete, for both queries and retention.
+fn inspect_store(paths: &TelemetryPaths) -> (Vec<(SegmentMeta, bool)>, usize) {
+    let dir = &paths.telemetry_dir;
+    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return (Vec::new(), 0);
+    }
+    if !verify_real_dir_owned(dir) {
+        return (Vec::new(), 1);
+    }
+    let Ok(real_dir) = fs::canonicalize(dir) else {
+        return (Vec::new(), 1);
+    };
+    if !verify_real_dir_owned(&real_dir) {
+        return (Vec::new(), 1);
+    }
+    list_verified_segments_checked(&real_dir, None)
+}
+
 /// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
 #[must_use]
 pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
-    let mut result = ReadEventsResult::default();
-    match fs::symlink_metadata(&paths.telemetry_dir) {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return result,
-        Err(_) => {
-            result.read_errors += 1;
-            return result;
-        }
-    }
-    if !verify_real_dir_owned(&paths.telemetry_dir) {
-        result.read_errors += 1;
-        return result;
-    }
-    let Ok(real_dir) = fs::canonicalize(&paths.telemetry_dir) else {
-        result.read_errors += 1;
-        return result;
+    let (segments, read_errors) = inspect_store(paths);
+    let mut result = ReadEventsResult {
+        read_errors,
+        ..ReadEventsResult::default()
     };
-    if !verify_real_dir_owned(&real_dir) {
-        result.read_errors += 1;
-        return result;
-    }
-    let (segments, list_errors) = list_verified_segments_checked(&real_dir, None);
-    result.read_errors += list_errors;
     for (seg, hook_only) in segments {
-        let Ok(file) = fs::File::open(&seg.path) else {
+        if read_segment(&seg.path, hook_only, &mut result).is_err() {
             result.read_errors += 1;
-            continue;
-        };
-        result.files_read += 1;
-        result.total_bytes = result.total_bytes.saturating_add(seg.len);
-        let reader = BufReader::new(file);
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                result.corrupt_lines += 1;
-                continue;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.len() > MAX_EVENT_LINE_BYTES.saturating_mul(2) {
-                result.corrupt_lines += 1;
-                continue;
-            }
-            let Ok(mut ev) = serde_json::from_str::<TelemetryEvent>(trimmed) else {
-                result.corrupt_lines += 1;
-                continue;
-            };
-            if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
-                tool.clone_into(&mut ev.tool);
-            }
-            if ev.is_gap_marker() {
-                result.gap_markers.push(ev);
-            } else if ev.is_hook_attribution() {
-                result.hook_attributions.push(ev);
-            } else if !hook_only {
-                result.events.push(ev);
-            } else {
-                result.corrupt_lines += 1;
-            }
         }
     }
     result
+}
+
+fn read_segment(
+    path: &Path,
+    hook_only: bool,
+    result: &mut ReadEventsResult,
+) -> std::io::Result<()> {
+    let (file, meta) = open_regular_file_sync(path, true)?;
+    if !is_owned_by_current_user(&meta) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    result.files_read += 1;
+    result.total_bytes = result.total_bytes.saturating_add(meta.len());
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    // Keep the legacy double-size allowance plus CRLF, without buffering a corrupt
+    // line of arbitrary length or retrying a failed read indefinitely.
+    let limit = MAX_EVENT_LINE_BYTES * 2 + 2;
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() == limit && !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+            result.corrupt_lines += 1;
+            continue;
+        }
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_EVENT_LINE_BYTES.saturating_mul(2) {
+            result.corrupt_lines += 1;
+            continue;
+        }
+        let Ok(mut ev) = serde_json::from_slice::<TelemetryEvent>(trimmed) else {
+            result.corrupt_lines += 1;
+            continue;
+        };
+        if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
+            tool.clone_into(&mut ev.tool);
+        }
+        ev.normalize_legacy_event();
+        if ev.is_gap_marker() {
+            result.gap_markers.push(ev);
+        } else if ev.is_hook_attribution() {
+            result.hook_attributions.push(ev);
+        } else if !hook_only {
+            result.events.push(ev);
+        } else {
+            result.corrupt_lines += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Prune rotated or all telemetry files inside `paths`.
@@ -574,31 +603,29 @@ pub fn prune_telemetry(
     max_age_ms: Option<u64>,
     clear_all: bool,
 ) -> PruneReport {
-    let mut report = PruneReport::default();
-    if !verify_real_dir_owned(&paths.telemetry_dir) {
-        return report;
-    }
-    let Ok(real_dir) = fs::canonicalize(&paths.telemetry_dir) else {
-        return report;
+    let (segments, read_errors) = inspect_store(paths);
+    let mut report = PruneReport {
+        read_errors,
+        ..PruneReport::default()
     };
-    if !verify_real_dir_owned(&real_dir) {
-        return report;
-    }
     let now = now_epoch_ms();
     let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
-    let (segments, _) = list_verified_segments_checked(&real_dir, None);
     for (seg, _) in segments {
         let should_remove = clear_all
             || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
         if should_remove {
-            if fs::remove_file(&seg.path).is_ok() {
-                report.removed_files += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(seg.len);
+            match fs::remove_file(&seg.path) {
+                Ok(()) => {
+                    report.removed_files += 1;
+                    report.freed_bytes = report.freed_bytes.saturating_add(seg.len);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => report.failed_removals += 1,
             }
-        } else {
-            report.remaining_files += 1;
-            report.remaining_bytes = report.remaining_bytes.saturating_add(seg.len);
         }
+        report.remaining_files += 1;
+        report.remaining_bytes = report.remaining_bytes.saturating_add(seg.len);
     }
     report
 }

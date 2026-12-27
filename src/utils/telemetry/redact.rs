@@ -474,16 +474,34 @@ pub fn classify_error(
             .is_some_and(|headline| headline.contains(HOST_CORRUPTION_MARKER));
     let code = if corrupted_args || is_host_corruption {
         "corrupted_host_args"
+    } else if lower.starts_with("error: cwd does not exist:") {
+        "cwd_not_found"
+    } else if lower.starts_with("error: cwd is not a directory:") {
+        "cwd_not_directory"
+    } else if lower.starts_with("error: cannot access cwd:") {
+        "cwd_inaccessible"
     } else if is_rejected_input && is_outside_cwd_error(&lower) {
         "outside_cwd"
     } else if is_rejected_input && is_symlink_blocked_error(&lower) {
         "symlink_blocked"
     } else if is_cli_parse_error || is_rejected_input {
         "protocol_error"
-    } else if is_write_failure {
+    } else if rollback_triggered || is_write_failure {
         "rollback_triggered"
     } else if is_hunk_miss {
-        "hunk_miss"
+        if lower.lines().any(|line| {
+            line.rsplit_once(" hunk #")
+                .and_then(|(_, detail)| detail.split_once(": "))
+                .is_some_and(|(index, msg)| {
+                    index.parse::<usize>().is_ok()
+                        && (msg.starts_with("target matched ")
+                            || msg.starts_with("target has overlapping matches"))
+                })
+        }) {
+            "hunk_ambiguous"
+        } else {
+            "hunk_miss"
+        }
     } else if lower.contains("corrupted")
         || lower.contains("boolean/null")
         || lower.contains("json array string")
@@ -496,7 +514,7 @@ pub fn classify_error(
         "timeout"
     } else if lower.contains("expectedrev mismatch") {
         "rev_mismatch"
-    } else if rollback_triggered || lower.contains("rolled back") || lower.contains("rollback") {
+    } else if lower.contains("rolled back") || lower.contains("rollback") {
         "rollback_triggered"
     } else if is_outside_cwd_error(&lower) {
         "outside_cwd"
@@ -523,6 +541,10 @@ pub fn classify_error(
     } else {
         "tool_error"
     };
+    diagnostic(code, output_text)
+}
+
+pub(super) fn diagnostic(code: &str, output_text: &str) -> (Option<String>, Option<String>) {
     let summary = sanitize_diagnostic_summary(output_text);
     (
         Some(code.to_owned()),

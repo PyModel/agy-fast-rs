@@ -120,7 +120,7 @@ pub fn generate_tuning_recommendations_for_window(
 ) -> Vec<TuningRecommendation> {
     let live_telemetry = if crate::utils::telemetry::is_telemetry_enabled(None) {
         let read = merge_source_events(&read_all_sources());
-        if read.events.is_empty() {
+        if read.read_errors > 0 || read.events.is_empty() {
             None
         } else {
             let summary = aggregate_events(&read, telemetry_filter);

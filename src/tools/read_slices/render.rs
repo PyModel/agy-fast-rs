@@ -138,7 +138,7 @@ pub(super) fn render_slices(
         .into_iter()
         .filter_map(|p| plan_map.remove(&p))
         .collect();
-    let preloaded = preload_unique_files(plans);
+    let mut preloaded = preload_unique_files(plans);
 
     // Process outlines
     for raw_path in outlines {
@@ -149,7 +149,7 @@ pub(super) fn render_slices(
             OutlineMode::Outline => "Outline",
         };
 
-        match preloaded.get(&abs_path) {
+        match preloaded.get_mut(&abs_path) {
             Some(Ok(PreloadedFile::CachedOutline {
                 line_count,
                 encoding,
@@ -167,6 +167,7 @@ pub(super) fn render_slices(
                 section_entries.push(RenderedSection::from_built(built.clone()));
             }
             Some(Ok(PreloadedFile::Loaded { file, symbols })) => {
+                file.record_served_bytes();
                 let abs_str = abs_path.to_string_lossy();
                 let syms = symbols.as_deref().map_or_else(
                     || extract_symbols_from_lines(&abs_str, &file.lines),
@@ -294,7 +295,7 @@ pub(super) fn render_slices(
             continue;
         }
 
-        match preloaded.get(&abs_path) {
+        match preloaded.get_mut(&abs_path) {
             Some(Ok(PreloadedFile::Loaded { file: loaded, .. })) => {
                 let total_lines = loaded.total_lines;
                 let total_lines_i = i64::try_from(total_lines).unwrap_or(i64::MAX);
@@ -448,6 +449,7 @@ pub(super) fn render_slices(
                     blocks.join("\n")
                 );
                 if has_valid_range {
+                    loaded.record_served_bytes();
                     section_entries.push(RenderedSection::Static { full_text });
                 } else {
                     section_entries.push(RenderedSection::Error { full_text });
@@ -480,7 +482,7 @@ pub(super) fn render_slices(
         let abs_path = resolve_path(&req.path, Some(base_cwd));
         let rel_path = rel_display_path(base_cwd, &abs_path);
 
-        match preloaded.get(&abs_path) {
+        match preloaded.get_mut(&abs_path) {
             Some(Ok(PreloadedFile::Loaded {
                 file: loaded,
                 symbols,
@@ -649,6 +651,7 @@ pub(super) fn render_slices(
                     }
                 }
                 if has_symbol_hit {
+                    loaded.record_served_bytes();
                     section_entries.push(RenderedSection::Symbols {
                         full_text,
                         alternatives,
@@ -679,7 +682,10 @@ pub(super) fn render_slices(
         }
     }
 
-    let all_sections_failed = section_entries.iter().all(RenderedSection::is_error);
+    let failed = section_entries.iter().filter(|s| s.is_error()).count();
+    crate::utils::telemetry::record_batch_size(section_entries.len());
+    crate::utils::telemetry::record_unanswered(failed);
+    let all_sections_failed = failed == section_entries.len();
     let separator = "\n\n";
     let sep_count = section_entries.len().saturating_sub(1);
     let sep_chars = separator.len() * sep_count;

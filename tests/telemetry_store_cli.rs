@@ -1,0 +1,274 @@
+//! CLI contract for partial stores, retention and bounded invocation lists.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn agy(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"));
+    cmd.current_dir(home)
+        .env("PATH", "")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("GEMINI_HOME", home.join(".gemini"))
+        .env("AGY_FAST_TELEMETRY_DIR", home.join("store"))
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("AGY_FAST_AUTO_UPDATE", "off");
+    cmd
+}
+
+fn telemetry(home: &Path, args: &[&str]) -> std::io::Result<Output> {
+    agy(home).arg("telemetry").args(args).output_busy_retry()
+}
+
+fn fixture(home: &Path, count: u64) -> std::io::Result<()> {
+    let store = home.join("store");
+    fs::create_dir(&store)?;
+    // An async writer can append older events after newer ones.
+    let mut lines = Vec::new();
+    for i in (1..=count).rev() {
+        let event = json!({
+            "v":1, "ts_ms":i, "surface":"mcp", "tool":"batch_search",
+            "ws":"ws:0123456789ab", "total_us": (count + 1 - i) * 5, "batch_size":1,
+            "ok":false, "error_code":"tool_error",
+        });
+        writeln!(lines, "{event}")?;
+    }
+    fs::write(store.join("events.jsonl"), lines)
+}
+
+#[test]
+fn reject_ignored_or_conflicting_prune_options_before_touching_either_stream() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 1)?;
+    let store = home.path().join("store");
+    let active = store.join("events.jsonl");
+    let hook = store.join("hook-attributions.jsonl");
+    let rotated = store.join("events.older.jsonl");
+    fs::File::create(&rotated)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
+    fs::write(&hook, "marker\n")?;
+    for args in [
+        ["prune", "--all", "--days", "7"].as_slice(),
+        &["prune", "--days", "7", "--all"],
+        &["prune", "--days", "7", "--days", "1"],
+        &["prune", "--days", "18446744073709551615"],
+        &["prune", "--all", "--all"],
+        &["prune", "--all", "--tool", "batch_search"],
+        &["prune", "--surface", "mcp", "--all"],
+        &["prune", "--since", "1d"],
+        &["prune", "--until", "today"],
+        &["prune", "--limit", "1"],
+    ] {
+        let out = telemetry(home.path(), args)?;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(active.exists() && hook.exists() && rotated.exists());
+    }
+    let out = telemetry(home.path(), &["prune", "--days", "7", "--json"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!rotated.exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?["remainingFiles"],
+        2
+    );
+    let out = telemetry(home.path(), &["prune", "--all", "--json"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!active.exists() && !hook.exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_store_override_never_redirects_prune_to_the_default_store() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let cache = home.path().join("cache");
+    let fallback = cache.join("telemetry");
+    fs::create_dir_all(&fallback)?;
+    let sentinel = fallback.join("events.jsonl");
+    fs::write(&sentinel, "untouched")?;
+    for invalid in ["bad\nname", "   ", ""] {
+        let out = agy(home.path())
+            .env("AGY_FAST_CACHE_DIR", &cache)
+            .env("AGY_FAST_TELEMETRY_DIR", invalid)
+            .args(["telemetry", "prune", "--all"])
+            .output_busy_retry()?;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(fs::read_to_string(&sentinel)?, "untouched");
+    }
+    let out = agy(home.path())
+        .env_remove("AGY_FAST_TELEMETRY_DIR")
+        .env("AGY_FAST_CACHE_DIR", " ")
+        .args(["telemetry", "prune", "--all"])
+        .output_busy_retry()?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn unreadable_store_never_looks_empty_or_produces_a_partial_export() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fs::write(home.path().join("store"), "not a directory")?;
+    for subcmd in ["summary", "errors", "slow", "tail", "export", "prune"] {
+        let out = telemetry(home.path(), &[subcmd])?;
+        assert_eq!(out.status.code(), Some(1), "{subcmd}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("read errors"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("No telemetry"));
+    }
+    let doctor = agy(home.path())
+        .args(["doctor", "--json"])
+        .output_busy_retry()?;
+    let report: Value = serde_json::from_slice(&doctor.stdout)?;
+    assert_eq!(report["telemetry"]["readErrors"], 1);
+    assert_eq!(report["telemetry"]["sources"][0]["readErrors"], 1);
+    Ok(())
+}
+
+#[test]
+fn malformed_and_oversized_lines_do_not_hide_later_records() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 1)?;
+    let active = home.path().join("store/events.jsonl");
+    let mut bytes = vec![b'a'; 100_000];
+    bytes.extend_from_slice(b"\r\n\xff\n");
+    bytes.extend(fs::read(&active)?);
+    fs::write(active, bytes)?;
+    let out = telemetry(home.path(), &["summary", "--json"])?;
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["summary"]["corruptLines"], 2);
+    assert_eq!(report["summary"]["calls"], 1);
+    assert_eq!(report["sources"][0]["readErrors"], 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn one_unreadable_segment_invalidates_the_export() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 1)?;
+    let segment = home.path().join("store/events.older.jsonl");
+    fs::write(&segment, "unreadable")?;
+    fs::set_permissions(&segment, fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(&segment).is_err() {
+        let out = telemetry(home.path(), &["export"])?;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stdout, b"");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("read errors"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_deletion_counts_remaining_file_and_returns_failure() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 1)?;
+    let store = home.path().join("store");
+    let segment = store.join("events.jsonl");
+    let size = fs::metadata(&segment)?.len();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o500))?;
+    let out = telemetry(home.path(), &["prune", "--all", "--json"])?;
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+    if !segment.exists() {
+        // A privileged runner can delete files in a read-only directory.
+        assert!(out.status.success());
+        return Ok(());
+    }
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["failedRemovals"], 1);
+    assert_eq!(report["remainingFiles"], 1);
+    assert_eq!(report["remainingBytes"], size);
+    assert_eq!(report["removedFiles"], 0);
+    assert_eq!(report["freedBytes"], 0);
+    Ok(())
+}
+
+#[test]
+fn errors_and_slow_have_independent_limits_from_summary_samples() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 510)?;
+    let invoke = |args: &[&str]| -> Result<Value, Box<dyn std::error::Error>> {
+        let out = telemetry(home.path(), args)?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let summary = invoke(&["summary", "--json"])?;
+    assert_eq!(
+        summary["summary"]["recentErrors"]
+            .as_array()
+            .ok_or("errors")?
+            .len(),
+        25
+    );
+    assert_eq!(
+        summary["summary"]["slowest"]
+            .as_array()
+            .ok_or("slow")?
+            .len(),
+        20
+    );
+    for (limit, expected) in [("1", 1), ("30", 30), ("501", 500)] {
+        let errors = invoke(&["errors", "--limit", limit, "--json"])?;
+        let slow = invoke(&["slow", "--limit", limit, "--json"])?;
+        assert_eq!(errors["errors"], 510);
+        for rows in [&errors["recentErrors"], &slow] {
+            assert_eq!(rows.as_array().ok_or("samples")?.len(), expected);
+        }
+        assert_eq!(errors["recentErrors"][0]["tsMs"], 510);
+        assert_eq!(errors["recentErrors"][expected - 1]["tsMs"], 511 - expected);
+        assert_eq!(slow[0]["tsMs"], 1);
+        assert_eq!(slow[expected - 1]["tsMs"], expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_store_tail_uses_timestamps_not_append_order() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 30)?;
+    let out = telemetry(home.path(), &["tail", "--limit", "2", "--json"])?;
+    assert!(out.status.success(), "{out:?}");
+    let rows: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(rows[0]["ts_ms"], 29);
+    assert_eq!(rows[1]["ts_ms"], 30);
+    Ok(())
+}
+
+#[test]
+fn time_filters_allow_a_single_instant_but_reject_reversed_windows() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let end = "2026-01-01T00:00:00Z";
+    for (start, status) in [(end, 0), ("2026-01-01T00:00:01Z", 1)] {
+        let out = telemetry(
+            home.path(),
+            &["errors", "--since", start, "--until", end, "--json"],
+        )?;
+        assert_eq!(out.status.code(), Some(status), "{out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unresolved_store_is_visible_in_both_reports() -> TestResult {
+    let home = tempfile::tempdir()?;
+    for (command, key) in [
+        ("dashboard", "telemetryReadErrors"),
+        ("doctor", "readErrors"),
+    ] {
+        let out = agy(home.path())
+            .env("AGY_FAST_TELEMETRY_DIR", "bad\nname")
+            .args([command, "--json"])
+            .output_busy_retry()?;
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["telemetry"][key], 1, "{command}");
+    }
+    Ok(())
+}

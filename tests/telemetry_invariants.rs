@@ -71,6 +71,7 @@ fn sample_event(tool: &str, ok: bool, error_code: Option<&str>, total_us: u64) -
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     }
 }
 

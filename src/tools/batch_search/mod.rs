@@ -402,6 +402,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
 
     // Lazy `call_mcp_tool` hosts collapse nested objects to `[]`, so an empty array is host
     // corruption, as it already is for `apply_edits`.
+    crate::utils::telemetry::record_batch_size(raw_queries.len());
     if raw_queries.is_empty() {
         return McpToolResult {
             text: with_validation_example(
@@ -465,9 +466,17 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
                 is_error: true,
             };
         }
-        Err(_) => {
+        Err(error) => {
+            let reason = match error.kind() {
+                std::io::ErrorKind::NotFound => "cwd does not exist",
+                std::io::ErrorKind::NotADirectory => "cwd is not a directory",
+                _ => "cannot access cwd",
+            };
             return McpToolResult {
-                text: format!("Error: cwd does not exist: {}", base_cwd.display()),
+                text: format!(
+                    "Error: {reason}: {} ({error}). Pass an existing absolute workspace directory as 'cwd'. Use 'path' for files and subdirectories.",
+                    base_cwd.display()
+                ),
                 is_error: true,
             };
         }
@@ -726,9 +735,14 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         chars: max_chars,
         bytes: DEFAULT_INLINE_MAX_BYTES,
     };
+    let rejected = executed
+        .iter()
+        .filter(|section| section.schema_error)
+        .count();
+    crate::utils::telemetry::record_unanswered(rejected);
     McpToolResult {
         text: render_reply(&executed, limit).await,
-        is_error: !executed.is_empty() && executed.iter().all(|section| section.schema_error),
+        is_error: !executed.is_empty() && rejected == executed.len(),
     }
 }
 

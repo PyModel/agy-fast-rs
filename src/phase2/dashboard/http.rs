@@ -299,11 +299,6 @@ pub(super) fn parse_query_filter(
         if let Some(d) = days {
             resolve_relative_days_window(d, until_ms, default_window)
         } else {
-            if let (Some(s), Some(u)) = (since_ms, until_ms)
-                && s > u
-            {
-                return Err("since must be <= until".to_owned());
-            }
             DashboardTimeWindow {
                 since_ms,
                 until_ms,
@@ -322,7 +317,7 @@ pub(super) fn parse_query_filter(
 
     Ok((
         DashboardQueryFilter {
-            window,
+            window: window.validate()?,
             tool,
             telemetry_surface,
             host_surface,

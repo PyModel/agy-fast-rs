@@ -78,6 +78,7 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     }
 }
 
@@ -516,10 +517,15 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
     fs::create_dir_all(&telem_dir)?;
 
     let xss = "</script><script>alert(1)</script> ghp_ZZZZZZZZZZZZZZZZZZZZZZZZZZ";
-    let ev = make_event(1_797_700_000_000, 123, Some(xss));
+    let rejected = make_event(1_797_700_000_000, 42, Some(xss));
+    let served = make_event(1_797_700_000_001, 123, None);
     fs::write(
         telem_dir.join(ACTIVE_SEGMENT_NAME),
-        format!("{}\n", serde_json::to_string(&ev)?),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&rejected)?,
+            serde_json::to_string(&served)?
+        ),
     )?;
 
     let out_html = cache.path().join("report.html");
@@ -568,6 +574,7 @@ fn offline_html_export_is_self_contained_escaped_and_zero_url()
         + start;
     let snap: DashboardSnapshot = serde_json::from_str(&html[start..end])?;
     assert!(snap.conservation.ok);
+    assert_eq!(snap.telemetry.summary.errors, 1);
     assert_eq!(snap.telemetry.summary.tokens_saved, 123);
     let rt = snap.runtime.ok_or("missing offline runtime metadata")?;
     assert_eq!(rt.version, env!("CARGO_PKG_VERSION"));

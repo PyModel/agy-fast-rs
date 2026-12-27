@@ -417,6 +417,7 @@ pub(super) async fn read_stdin_text(explicit_stdin: bool) -> Result<String, Stri
             Ok(0) => break,
             Ok(n) => {
                 first_read = false;
+                crate::utils::telemetry::record_external_input(n);
                 if collected.len().saturating_add(n) > MAX_CLI_STDIN_BYTES {
                     return Err(format!(
                         "stdin payload exceeds {MAX_CLI_STDIN_BYTES} bytes limit"

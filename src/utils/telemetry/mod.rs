@@ -188,6 +188,9 @@ pub struct TelemetryEvent {
     /// Observed canonical `agy-fast` tool name on `PostToolUse` hook attribution markers (`tool == "hook_attribution"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_tool: Option<String>,
+    /// Transport observed by the hook. Legacy markers carry no transport evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_surface: Option<TelemetrySurface>,
 }
 
 /// Tool name of a gap marker: written once at shutdown by a server that lost events after its
@@ -198,7 +201,47 @@ pub const GAP_MARKER_TOOL: &str = "telemetry_gap";
 /// Readers keep these out of `calls` and latency stats so MCP/CLI calls are never double-counted.
 pub const HOOK_ATTRIBUTION_TOOL: &str = "hook_attribution";
 
+fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool {
+    !rollback_triggered && (ok || checks_failed > 0)
+}
+
 impl TelemetryEvent {
+    /// Older writers classified validation text as execution failures. Only revisit
+    /// diagnostic formats with an unambiguous producer and a known stale code.
+    fn normalize_legacy_event(&mut self) {
+        if self.v != 1 {
+            return;
+        }
+        if !usable_result(self.ok, self.rollback_triggered, self.checks_failed) {
+            self.tokens_saved = 0;
+            self.round_trips_saved = 0;
+        }
+        if self.ok {
+            return;
+        }
+        let Some(summary) = self.error_summary.as_deref() else {
+            return;
+        };
+        let recognized = match (self.tool.as_str(), self.error_code.as_deref()) {
+            ("batch_search", Some("tool_error")) => {
+                summary.starts_with("Error: cwd does not exist:")
+                    || summary.starts_with("Error: cwd is not a directory:")
+            }
+            ("apply_edits", Some("timeout" | "tool_error")) => {
+                summary.starts_with("Validation failed (0 files modified):")
+            }
+            ("apply_edits", Some("hunk_miss")) => {
+                summary.starts_with("Atomic edit aborted (0 files modified):")
+                    && (summary.contains(": target matched ")
+                        || summary.contains(": target has overlapping matches"))
+            }
+            _ => false,
+        };
+        if recognized {
+            self.error_code = classify_error(&self.tool, summary, true, false, false).0;
+        }
+    }
+
     pub(crate) fn tool_name(&self) -> &str {
         self.surface
             .tool_replacement(&self.tool)
@@ -245,6 +288,7 @@ impl TelemetryEvent {
             root_session_key: None,
             trace_id: None,
             observed_tool: None,
+            observed_surface: None,
         }
     }
 
@@ -289,6 +333,7 @@ impl TelemetryEvent {
             root_session_key: None,
             trace_id: None,
             observed_tool: Some(observed_tool.to_owned()),
+            observed_surface: None,
         };
         ev.apply_attribution(attr);
         ev
@@ -333,6 +378,10 @@ pub(crate) const fn default_batch_size() -> u32 {
 /// altering public tool signatures.
 #[derive(Debug, Default)]
 pub struct CallStats {
+    decoded_batch_size: AtomicU32,
+    unanswered: AtomicU32,
+    check_timed_out: AtomicBool,
+    external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub emitted_bytes: AtomicU64,
     pub spilled_bytes: AtomicU64,
@@ -576,46 +625,55 @@ pub fn estimate_json_map_bytes(map: &Map<String, Value>) -> u64 {
         .saturating_add(2)
 }
 
-/// Extract batch operation count from MCP tool arguments.
+/// Count the input actually consumed, including a BOM or whitespace removed by the parser.
+pub(crate) fn record_external_input(bytes: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .external_input_bytes
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
+/// Use the tool's decoded arguments. Re-parsing JSON strings here would duplicate both
+/// the allocation and the tool-specific rules for shorthand, aliases and validation.
+pub(crate) fn record_batch_size(size: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .decoded_batch_size
+            .store(u32::try_from(size).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_unanswered(count: usize) {
+    if let Some(stats) = current_call_stats() {
+        stats
+            .unanswered
+            .store(u32::try_from(count).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_check_timeout() {
+    if let Some(stats) = current_call_stats() {
+        stats.check_timed_out.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Native array fallback for requests rejected before the tool decodes its arguments.
 #[must_use]
 pub fn extract_batch_size(tool: &str, args: &Map<String, Value>) -> u32 {
-    let count = match tool {
-        "batch_search" => args
-            .get("queries")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "quick_outline" => args
-            .get("paths")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "apply_edits" => match args.get("edits") {
-            Some(Value::Array(arr)) => arr.len(),
-            Some(Value::String(raw)) => {
-                serde_json::from_str::<Vec<Value>>(raw).map_or(1, |arr| arr.len().max(1))
-            }
-            _ => 1,
-        },
-        "run_checks" => args
-            .get("commands")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len),
-        "read_slices" => {
-            let mut n = 0usize;
-            for key in ["slices", "lineRanges", "symbols", "outlines"] {
-                match args.get(key) {
-                    Some(Value::Array(arr)) => n = n.saturating_add(arr.len()),
-                    Some(Value::String(raw)) if key == "slices" => {
-                        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) {
-                            n = n.saturating_add(arr.len());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            n.max(1)
-        }
-        _ => 1,
+    let fields: &[&str] = match tool {
+        "batch_search" => &["queries"],
+        "quick_outline" => &["paths"],
+        "apply_edits" => &["edits"],
+        "run_checks" => &["commands"],
+        "read_slices" => &["slices", "lineRanges", "symbols", "outlines"],
+        _ => &[],
     };
+    let count: usize = fields
+        .iter()
+        .filter_map(|&key| args.get(key)?.as_array())
+        .map(Vec::len)
+        .sum();
     u32::try_from(count.max(1)).unwrap_or(u32::MAX)
 }
 
@@ -638,6 +696,15 @@ pub fn build_event(
     stats: &CallStats,
 ) -> TelemetryEvent {
     let tool = surface.tool_replacement(tool).unwrap_or(tool);
+    let batch_size = match stats.decoded_batch_size.load(Ordering::Relaxed) {
+        0 => batch_size.max(1),
+        size => size,
+    };
+    let answered = batch_size.saturating_sub(stats.unanswered.load(Ordering::Relaxed));
+    let read_failed = answered == 0 && matches!(tool, "read_slices" | "quick_outline");
+    let is_error = is_error || read_failed;
+    let input_bytes =
+        input_bytes.saturating_add(stats.external_input_bytes.load(Ordering::Relaxed));
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
@@ -647,7 +714,6 @@ pub fn build_event(
     let verify_us = stats.verify_us.load(Ordering::Relaxed).min(total_us);
     let tokens_in = estimate_tokens_from_bytes(input_bytes);
     let tokens_out = estimate_tokens_from_bytes(emitted_bytes);
-    let tokens_saved = estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes));
     let drift_recovered = stats.drift_recovered.load(Ordering::Relaxed);
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
@@ -655,18 +721,37 @@ pub fn build_event(
     // A failed check is an answer. Any other failed call and any rolled back edit has to be made
     // again, so it saved nothing.
     let checks_failed = stats.checks_failed.load(Ordering::Relaxed);
-    let round_trips_saved = if rollback_triggered || (is_error && checks_failed == 0) {
-        0
+    let usable = usable_result(!is_error, rollback_triggered, checks_failed);
+    let round_trips_saved = if usable {
+        answered.saturating_sub(1)
     } else {
-        batch_size.saturating_sub(1)
+        0
     };
-    let (error_code, error_summary) = classify_error(
-        tool,
-        output_text,
-        is_error,
-        corrupted_args,
-        rollback_triggered,
-    );
+    let tokens_saved = if usable {
+        estimate_tokens_from_bytes(raw_bytes.saturating_sub(emitted_bytes))
+    } else {
+        0
+    };
+    let (error_code, error_summary) = if read_failed {
+        redact::diagnostic("tool_error", output_text)
+    } else if is_error && answered == 0 && tool == "batch_search" {
+        redact::diagnostic("protocol_error", output_text)
+    } else if is_error && checks_failed > 0 && !rollback_triggered {
+        let code = if stats.check_timed_out.load(Ordering::Relaxed) {
+            "timeout"
+        } else {
+            "non_zero_exit"
+        };
+        redact::diagnostic(code, output_text)
+    } else {
+        classify_error(
+            tool,
+            output_text,
+            is_error,
+            corrupted_args,
+            rollback_triggered,
+        )
+    };
 
     TelemetryEvent {
         v: TELEMETRY_SCHEMA_VERSION,
@@ -676,7 +761,7 @@ pub fn build_event(
         ws: hash_workspace(cwd),
         total_us,
         verify_us,
-        batch_size: batch_size.max(1),
+        batch_size,
         round_trips_saved,
         input_bytes,
         raw_bytes,
@@ -706,6 +791,7 @@ pub fn build_event(
         root_session_key: None,
         trace_id: None,
         observed_tool: None,
+        observed_surface: None,
     }
 }
 

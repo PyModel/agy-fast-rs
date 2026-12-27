@@ -164,6 +164,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         }
     };
 
+    crate::utils::telemetry::record_batch_size(raw_edits.len());
     if raw_edits.is_empty() {
         return corrupted_edits_error(&[OwnedCorruptedItem {
             label: "edits".to_string(),
@@ -233,6 +234,14 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                         label: format!("edits[{i}].hunks"),
                         value: Some(rh.clone()),
                         expected: "an array of hunk objects",
+                    });
+                    continue;
+                }
+                ParsedArrayResult::Ok(items) if items.is_empty() && normalized_create.is_none() => {
+                    corrupted_items.push(OwnedCorruptedItem {
+                        label: format!("edits[{i}].hunks"),
+                        value: Some(Value::Array(items)),
+                        expected: "a non-empty array of hunk objects",
                     });
                     continue;
                 }
@@ -310,65 +319,18 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
         return corrupted_edits_error(&corrupted_items);
     }
 
-    // Validate optional verify spec up front
-    let mut validated_verify: Option<VerifySpec> = None;
-    if let Some(raw_verify) = args.get("verify").filter(|v| !v.is_null()) {
-        if let Some(cmd) = raw_verify.as_str() {
-            if !js_trim(cmd).is_empty() {
-                validated_verify = Some(VerifySpec {
-                    command: cmd.to_string(),
-                    cwd: None,
-                    timeout_sec: None,
-                });
-            }
-        } else if let Some(v_obj) = raw_verify.as_object() {
-            let Some(cmd) = v_obj.get("command").and_then(Value::as_str) else {
-                return McpToolResult {
-                    text: with_validation_example(
-                        "Validation failed (0 files modified):\n- 'verify.command' must be a non-empty string.",
-                        EXAMPLE_APPLY_EDITS,
-                    ),
-                    is_error: true,
-                };
-            };
-            if js_trim(cmd).is_empty() {
-                return McpToolResult {
-                    text: with_validation_example(
-                        "Validation failed (0 files modified):\n- 'verify.command' must be a non-empty string.",
-                        EXAMPLE_APPLY_EDITS,
-                    ),
-                    is_error: true,
-                };
-            }
-            let verify_cwd = match v_obj.get("cwd").filter(|v| !v.is_null()) {
-                None => None,
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(_) => {
-                    return McpToolResult {
-                        text: with_validation_example(
-                            "Validation failed (0 files modified):\n- 'verify.cwd' must be a string.",
-                            EXAMPLE_APPLY_EDITS,
-                        ),
-                        is_error: true,
-                    };
-                }
-            };
-            let timeout_sec = parse_optional_f64(v_obj.get("timeoutSec").filter(|v| !v.is_null()));
-            validated_verify = Some(VerifySpec {
-                command: cmd.to_string(),
-                cwd: verify_cwd,
-                timeout_sec,
-            });
-        } else {
+    let validated_verify = match arguments::parse_verify(args.get("verify")) {
+        Ok(spec) => spec,
+        Err(message) => {
             return McpToolResult {
                 text: with_validation_example(
-                    "Validation failed (0 files modified):\n- 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
+                    &format!("Validation failed (0 files modified):\n- {message}"),
                     EXAMPLE_APPLY_EDITS,
                 ),
                 is_error: true,
             };
         }
-    }
+    };
 
     let include_diff = match args.get("diff").filter(|v| !v.is_null()) {
         None => false,
@@ -733,6 +695,9 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
             let rolled_back = rollback && status != "PASS";
             if status != "PASS" {
                 crate::utils::telemetry::record_checks_failed(1);
+                if res.timed_out {
+                    crate::utils::telemetry::record_check_timeout();
+                }
             }
             if rolled_back {
                 crate::utils::telemetry::record_rollback_triggered();
