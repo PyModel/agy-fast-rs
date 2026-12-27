@@ -11,7 +11,8 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - [x] R01. Independent review covered invalid overrides, mixed query batches, failed verification and reversed ranges. Each has a regression test.
 - [x] R02. Record completed calls before blocking progress sends. Distinguish opt-out from invalid paths. Keep healthy profiles available on partial failure. Assert the injected store failure.
 - [x] R03. Address the hosted macOS timeout with bounded case-insensitive literal scans. Preserve the indexing slot on rejected acquisitions. Keep concurrent search tests within the original budget.
-- [x] V02. Full gate passed with 766 Rust and 83 Python tests. Reviewed the staged diff and verified 11 MCP requests against the release binary.
+- [x] R04. Reproduce both the rename gap and immediate replacement during rotation. Verify retained records appear once and repeated changes report an incomplete read.
+- [x] V02. Full gate passed with 768 Rust and 83 Python tests. Reviewed the staged diff and verified 11 MCP requests against the release binary.
 
 Track the hosted checks on the PR. No merge or installation.
 

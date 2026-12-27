@@ -94,7 +94,7 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.12.2-1-g88a28d2-dirty"
+      "version": "0.12.2-2-ge264c7c-dirty"
     },
     "binaryBytes": 11083504,
     "binaryMb": 10.57,

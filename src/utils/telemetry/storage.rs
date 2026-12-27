@@ -301,6 +301,8 @@ pub fn append_hook_attribution_strict(
     append_hook_attribution_to_verified_dir(&real_dir, line, policy)
 }
 
+type SegmentListing = (Vec<(SegmentMeta, bool)>, usize);
+
 struct SegmentMeta {
     path: PathBuf,
     is_active: bool,
@@ -323,7 +325,7 @@ fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<Segment
 fn list_verified_segments_checked(
     real_dir: &Path,
     only_stream: Option<SegmentStream>,
-) -> (Vec<(SegmentMeta, bool)>, usize) {
+) -> SegmentListing {
     let Ok(entries) = fs::read_dir(real_dir) else {
         return (Vec::new(), 1);
     };
@@ -503,7 +505,7 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
 
 /// An absent store is normal before the first write. Other inspection failures mean
 /// the set of segments is incomplete, for both queries and retention.
-fn inspect_store(paths: &TelemetryPaths) -> (Vec<(SegmentMeta, bool)>, usize) {
+fn inspect_store(paths: &TelemetryPaths) -> SegmentListing {
     let dir = &paths.telemetry_dir;
     if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return (Vec::new(), 0);
@@ -523,17 +525,39 @@ fn inspect_store(paths: &TelemetryPaths) -> (Vec<(SegmentMeta, bool)>, usize) {
 /// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
 #[must_use]
 pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
-    let (segments, read_errors) = inspect_store(paths);
-    let mut result = ReadEventsResult {
-        read_errors,
-        ..ReadEventsResult::default()
-    };
-    for (seg, hook_only) in segments {
-        if read_segment(&seg.path, hook_only, &mut result).is_err() {
-            result.read_errors += 1;
+    read_stable_segments(|| inspect_store(paths))
+}
+
+fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEventsResult {
+    let (mut segments, mut read_errors) = inspect();
+    // A rotation can replace the active path before open succeeds. Compare names
+    // across the read, ignoring normal appends. Discard the first pass on change
+    // so a renamed segment never contributes twice. Bound retries under churn.
+    for _ in 0..2 {
+        let mut result = ReadEventsResult {
+            read_errors,
+            ..ReadEventsResult::default()
+        };
+        for (seg, hook_only) in &segments {
+            if read_segment(&seg.path, *hook_only, &mut result).is_err() {
+                result.read_errors += 1;
+            }
         }
+        let (next, errors) = inspect();
+        if segments
+            .iter()
+            .map(|(s, _)| &s.path)
+            .eq(next.iter().map(|(s, _)| &s.path))
+        {
+            result.read_errors = result.read_errors.max(errors);
+            return result;
+        }
+        (segments, read_errors) = (next, errors);
     }
-    result
+    ReadEventsResult {
+        read_errors: read_errors.max(1),
+        ..ReadEventsResult::default()
+    }
 }
 
 fn read_segment(
@@ -635,6 +659,61 @@ mod tests {
     use std::io::{self, Write};
 
     use super::write_record;
+
+    #[test]
+    fn rotation_during_read_preserves_retained_segments() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{
+            ACTIVE_SEGMENT_NAME, TelemetryEvent, TelemetryPaths, inspect_store,
+            read_stable_segments,
+        };
+        for recreate in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let paths = TelemetryPaths {
+                cache_dir: dir.path().to_owned(),
+                telemetry_dir: dir.path().to_owned(),
+                strict_dirs: vec![dir.path().to_owned()],
+            };
+            let active = dir.path().join(ACTIVE_SEGMENT_NAME);
+            let markers =
+                [1, 2, 3].map(|n| TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), n));
+            std::fs::write(
+                dir.path().join("events.old.jsonl"),
+                serde_json::to_vec(&markers[0])?,
+            )?;
+            std::fs::write(&active, serde_json::to_vec(&markers[1])?)?;
+            let mut before_rotation = Some(inspect_store(&paths));
+            std::fs::rename(&active, dir.path().join("events.rotated.jsonl"))?;
+            if recreate {
+                std::fs::write(&active, serde_json::to_vec(&markers[2])?)?;
+            }
+            let read = read_stable_segments(|| {
+                before_rotation
+                    .take()
+                    .unwrap_or_else(|| inspect_store(&paths))
+            });
+            assert_eq!(read.read_errors, 0);
+            assert_eq!(read.files_read, 2 + usize::from(recreate));
+            assert_eq!(read.gap_markers, markers[..read.files_read]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn continued_rotation_stops_with_an_incomplete_read() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut attempts = 0;
+        let result = super::read_stable_segments(|| {
+            attempts += 1;
+            let file = dir.path().join(format!("events.{attempts}.jsonl"));
+            assert!(std::fs::write(file, "").is_ok());
+            super::list_verified_segments_checked(dir.path(), None)
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(result.read_errors, 1);
+        assert_eq!(result.files_read, 0);
+        Ok(())
+    }
 
     #[test]
     fn rejected_cli_names_cannot_mask_calls_as_gap_markers()
