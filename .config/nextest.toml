@@ -9,6 +9,13 @@
 # the job timeout. Slowest test seen: 130 s on a macOS Intel runner.
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
+# This test launches a cold version probe with the real 250 ms hook deadline.
+# Run it before the parallel process tests can consume that budget.
+[[profile.default.overrides]]
+filter = 'binary(=routing_hook) & test(=agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only)'
+threads-required = "num-test-threads"
+priority = 100
+
 [profile.ci]
 fail-fast = false
 # Retry a failed test up to 2 more times. A test that passes on a retry is

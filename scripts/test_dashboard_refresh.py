@@ -96,9 +96,21 @@ SCENARIOS = {
     " await advance(5000); return {fetches: log.starts.length, overlap: log.overlap, current: current()};",
     "old_daemon": "await start(); missingApi = true; change(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
-    "old_stream": "await start(); latency = 1000; change(); await advance(300);"
-    " stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(5000);"
+    "old_stream": "await start(); missingApi = true; stream.readyState = EventSource.CLOSED;"
+    " stream.onerror(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "stream_full": "await start(); latency = 1000; change(); await advance(300); const first = stream;"
+    " stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
+    " const finished = current() && log.rendered === 1 && log.overlap === 1;"
+    " await advance(12000); const retried = stream !== first && events.length === 2;"
+    " version++; connect(); await advance(2000);"
+    " return {finished, retried, fresh: current(), idle: await idle()};",
+    "stream_filter": "await start(); stream.readyState = EventSource.CLOSED; stream.onerror();"
+    " S.f.tool = 'b'; go(); connect(); await advance(15000);"
+    " return {events: events.length, fresh: current(), idle: await idle()};",
+    "stream_retry": "await start(); failing = true; change(); await advance(300);"
+    " stream.readyState = EventSource.CLOSED; stream.onerror(); failing = false; await advance(1500);"
+    " return {fresh: current(), overlap: log.overlap};",
     "hidden_initial": "hide(true); go(); connect(); await advance(1000); const pages = log.starts.length, calendars = log.calendars.length;"
     " hide(false); await advance(1000); return {pages, calendars, shown: log.starts.length, current: current(), calendar: calendarCurrent()};",
     "hidden": "await start(); hide(true); for (let i = 0; i < 7; i++) { change(); await advance(300); } connect(); await advance(3000);"
@@ -203,7 +215,12 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
 
-    def test_incompatible_server_stops_updates_and_discards_inflight_responses(self) -> None:
+    def test_closed_stream_preserves_pending_work_and_reconnects(self) -> None:
+        self.check("stream_full", finished=True, retried=True, fresh=True, idle=True)
+        self.check("stream_filter", events=2, fresh=True, idle=True)
+        self.check("stream_retry", fresh=True, overlap=1)
+
+    def test_incompatible_server_stops_updates(self) -> None:
         for scenario in ("old_daemon", "old_stream"):
             with self.subTest(scenario=scenario):
                 self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)

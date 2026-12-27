@@ -8,23 +8,26 @@ description: >-
 
 # AGY FAST Token Dashboard
 
-1. Find the binary: prefer `agy-fast` or `agy-fast-mcp` on `PATH`; else use
-   `"${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"` or
-   `.agents/plugins/agy-fast/bin/agy-fast-mcp` (Unix), or
-   `%USERPROFILE%\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe` or
-   `.agents\plugins\agy-fast\bin\agy-fast-mcp.exe` (Windows).
-2. If the user passes `--export <FILE>` or `--json`, run `<bin> dashboard <args>`
-   synchronously and report the file path or summary.
-3. For the live UI, reuse the default listener only when the user omitted
-   `--port`, `--days`, `--since` and `--until`. Fetch
-   `http://127.0.0.1:4878/api/health` with a short timeout and no redirects.
-   Require HTTP 200 and a JSON object with `ok: true`, `dashboardApi: "agy-fast/v2"`
-   and `defaultWindow: true`. If all match, open `http://127.0.0.1:4878/` in
-   the default browser unless `--no-open` was requested, and return the URL.
-   Otherwise launch `<bin> dashboard <args>` in the background. Leave any
-   existing listener alone. The binary chooses a free port if the default
-   is busy. Use the printed loopback URL and verify its `/api/health` as
-   above before returning it. For a requested time window, allow
-   `defaultWindow: false`. Report a failed check instead of reusing another server.
-4. Keep telemetry and transcript files read-only, bind loopback only, and never
-   print raw private paths or secrets.
+1. Use the binary bundled with this plugin. On Unix the user install is
+   `"${GEMINI_HOME:-$HOME/.gemini}/config/plugins/agy-fast/bin/agy-fast-mcp"`.
+   On Windows it is `%USERPROFILE%\.gemini\config\plugins\agy-fast\bin\agy-fast-mcp.exe`.
+   For a project install use the corresponding binary in
+   `.agents/plugins/agy-fast/bin/`. If the bundled binary is unavailable,
+   use `agy-fast` or `agy-fast-mcp` on `PATH`.
+2. For `--export <FILE>` or `--json`, run `<bin> dashboard <args>` synchronously
+   and report the file path or summary.
+3. For the live UI, check `http://127.0.0.1:4878/api/health` only if the user
+   omitted `--port`, `--days`, `--since` and `--until`. Use a short timeout and no
+   redirects. Reuse this listener only for HTTP 200 with a JSON object containing
+   `ok: true`, `dashboardApi: "agy-fast/v2"` and `defaultWindow: true`.
+4. If a new listener is needed, leave existing listeners alone. Launch
+   `<bin> dashboard --no-open <args>` in the background. Include `--no-open`
+   exactly once regardless of the user's browser preference. The binary chooses
+   a free port if the default is busy. Accept only the printed URL of the form
+   `http://127.0.0.1:<port>/` with a valid port. Verify its `/api/health` as in
+   step 3. For a requested time window, allow `defaultWindow: false`.
+   On failure, report the error without opening or returning the URL.
+5. Only after verification, open the URL in the default browser unless the
+   user requested `--no-open`. Return the verified URL even if the browser
+   cannot start. Keep telemetry and transcripts read-only. Never print raw
+   private paths or secrets.

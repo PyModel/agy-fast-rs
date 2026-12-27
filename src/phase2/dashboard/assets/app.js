@@ -730,7 +730,10 @@
     feed=refresher(async(current,signal)=>{
       try{
         const s=await getSnap(qs(),signal);
-        if(current()){er("");ren(s);syncCal()}
+        if(current()){
+          er("");ren(s);syncCal();
+          if(S.es&&S.es.readyState!==EventSource.OPEN)st("error","Connecting…");
+        }
       }catch(e){
         if(current()){er(e.message||e+"");st("error","Disconnected")}
         throw e;
@@ -750,15 +753,18 @@
       if(k===S.calKey){calFeed.mark();return}
       S.calKey=k;calFeed.start();
     },
-    stopLive=()=>{
+    closeStream=()=>{
+      clearTimeout(S.streamRetry);
       S.es?.close();S.es=null;
-      feed.cancel();clearCal();
+    },
+    stopLive=()=>{
+      closeStream();feed.cancel();clearCal();
       st("error","Disconnected");
       er("Live updates stopped. Reload the dashboard from the running plugin.");
     },
     con=()=>{
       if(typeof EventSource==="undefined")return;
-      if(S.es)S.es.close();
+      closeStream();
       const q=qs(),es=S.es=new EventSource("/api/v2/events"+(q?"?"+q:""));
       on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
       // The server sends this for each connection too. So a reconnect also refreshes the page when a
@@ -771,8 +777,14 @@
       };
       es.onerror=()=>{
         if(S.es!==es)return;
-        if(es.readyState===EventSource.CLOSED)stopLive();
-        else st("error","Reconnecting…");
+        st("error","Reconnecting…");
+        // A full subscriber pool returns 503. EventSource stops retrying then,
+        // but the versioned snapshot can still refresh or detect a server change.
+        if(es.readyState===EventSource.CLOSED){
+          feed.mark();
+          clearTimeout(S.streamRetry);
+          S.streamRetry=setTimeout(con,1e4);
+        }
       };
     },
     go=()=>{
