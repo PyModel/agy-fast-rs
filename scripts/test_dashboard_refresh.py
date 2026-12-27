@@ -220,10 +220,15 @@ SCENARIOS = {
     " stream.listeners.progress({data: JSON.stringify({done: false, totalFiles: 10, scannedFiles: 5})});"
     " const stayedHidden = !!scanBar.hidden && log.liveUiUpdates === 0 && !!errorBanner; failing = false; await advance(2000);"
     " return {hiddenOnError, stayedHidden, restoredOnRecovery: !scanBar.hidden && !errorBanner, idle: await idle()};",
-    "concurrent_stop_during_health_keeps_unverified": "await start(); loseStream(); healthLatency = 50;"
-    " healthQueue = [{ok: true, service: 'agy-fast'}, {ok: false, service: 'other'}];"
+    "concurrent_stop_during_health_keeps_unverified": "await start(); loseStream();"
+    " healthQueue = QUEUE;"
     " log.rendered = log.errors = log.liveUiUpdates = 0; feed.start(); calFeed.start(); await advance(500);"
     " return {verified: S.verified, live: !!liveConnected(), rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "aborted_health_does_not_stop_live": "await start(); loseStream(); connect();"
+    " log.rendered = log.errors = log.liveUiUpdates = 0;"
+    " healthQueue = [{ok: false, service: 'other'}, {ok: true, service: 'agy-fast'}];"
+    " calFeed.start(); await null; await null; S.win = 'all'; go(); connect(); await advance(2000);"
+    " return {verified: S.verified, errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
     "progress_ignored_without_snapshot_or_non_object": "await start(); latency = 500; S.f.tool = 'b'; go(); await advance(100);"
     " log.liveUiUpdates = 0; foreignPush();"
     " const blockedWhileLoading = S.verified === 1 && S.feedErr === 0 && S.snap === null && !!scanBar.hidden && log.liveUiUpdates === 0;"
@@ -450,15 +455,22 @@ class DashboardRefreshTests(unittest.TestCase):
             errors=1,
             idle=True,
         )
-        self.check(
-            "concurrent_stop_during_health_keeps_unverified",
-            verified=0,
-            live=False,
-            rendered=0,
-            errors=1,
-            stopped=True,
-            idle=True,
-        )
+        for queue in (
+            [{"ok": True, "service": "agy-fast"}, {"ok": False, "service": "other"}],
+            [{"ok": False, "service": "other"}, {"ok": True, "service": "agy-fast"}],
+        ):
+            with self.subTest(queue=queue):
+                scenario = SCENARIOS["concurrent_stop_during_health_keeps_unverified"].replace("QUEUE", json.dumps(queue))
+                self.check(
+                    "concurrent_stop_during_health_keeps_unverified",
+                    scenario=scenario,
+                    verified=0,
+                    live=False,
+                    rendered=0,
+                    errors=1,
+                    stopped=True,
+                    idle=True,
+                )
         self.check(
             "stop_without_disconnect_hides_scan_bar",
             wasVisible=True,
@@ -546,6 +558,14 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("new_filters", stale=0, current=True, idle=True)
         self.check("new_filters_after_event", overlap=1)
         self.check("old_failure", errors=0, fetches=2, current=True)
+        self.check(
+            "aborted_health_does_not_stop_live",
+            verified=1,
+            errors=0,
+            stopped=False,
+            current=True,
+            idle=True,
+        )
 
     def test_the_calendar_follows_the_data_at_most_once_a_minute(self) -> None:
         self.check("calendar", during=5, overlap=1, current=True, idle=True)
