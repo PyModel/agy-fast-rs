@@ -1,3 +1,19 @@
+# Telemetry schema simplification and dashboard health verification
+
+Branch `fix/telemetry-clean-start` from `d262865`. Simplify local telemetry to one clean schema without `v2` naming or backward-compatibility shims. Scope ends at the PR and its checks.
+
+- [x] F01. Keep canonical unversioned telemetry streams (`events.jsonl`, `hook-attributions.jsonl`, `.rotate.lock`, `.rotate-hook-attr.lock`) and dashboard cutoff key (`agy_fast_errors_through`).
+- [x] F02. Enforce strict single-schema validation (`TELEMETRY_SCHEMA_VERSION = 3`, rejecting legacy `v: 1` and `v: 2` records cleanly as `corruptLines`), hook transport (`observed_surface`), stream separation, and exact `MAX_EVENT_LINE_BYTES` framing. Remove historical error and latency inference while preserving measured verification time and failure accounting.
+- [x] F03. Serve canonical `/api/snapshot` and `/api/events`, expose `service: "agy-fast"` and `defaultWindow` on `/api/health`, verify `/api/health` identity in the browser UI on initial load and SSE reconnect, and verify the listener before opening the browser.
+- [x] F04. Report `telemetryCoverage` in `benchmark suggest` without inferring health from an empty recommendation list, reserving `readError` for unreadable stores and reporting `partial` (`calls: 0`) when malformed lines appear in a readable store with zero matching calls.
+- [x] F05. Start the bundled dashboard with `--no-open`, resolve `GEMINI_HOME` on both Unix and Windows in `skills/token-dashboard/SKILL.md`, stop the spawned child process if `/api/health` fails, verify `/api/health` before opening it, and retry a closed SSE stream without discarding pending snapshots.
+- [x] R01. Validate all findings from `spot-and-report`, CodeRabbit, and `/code-review`; fix all 8 confirmed issues (schema version bump, browser `/api/health` verification, Windows `GEMINI_HOME` + child cleanup, `Partial { calls: 0 }` coverage, `TelemetryEvent::sanitize_stored_record`, `DEFAULT_LIVE_DAYS` / `is_default_live_window`, shared `format_suggest_report_markdown`) and keep the 2 validated non-issues intact.
+- D01. Use a clean single schema with zero `v2` naming and zero legacy compatibility shims; users upgrading across breaking schema changes can clear old records with `agy-fast telemetry prune --all`.
+- D02. Use recorded producer error codes and measured net latency instead of inferring causes or durations from truncated summaries or response compression.
+- D03. Run the cold routing probe first in `.config/nextest.toml` before parallel process tests compete with its 250 ms deadline.
+- [x] R02. Unify live dashboard UI status/scan-bar transitions under single-writer syncStatus and post-await fresh/checkAbort guards, and add mutation-verified regression coverage for filter-transition scan-bar reset, progress completion, single health probe per generation, and unverified error-banner preservation.
+- [x] V01. Pass `./scripts/check.sh`, release offline verification, `/code-review`, and `/pulse` CI verification on PR #100.
+
 # Telemetry integrity and edit diagnostics
 
 Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline verification and PR. Keep live stores and sessions unchanged.

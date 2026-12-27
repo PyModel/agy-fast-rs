@@ -118,18 +118,68 @@ pub fn generate_tuning_recommendations_for_window(
     doctor_report: Option<&Value>,
     telemetry_filter: &TelemetryFilter,
 ) -> Vec<TuningRecommendation> {
-    let live_telemetry = if crate::utils::telemetry::is_telemetry_enabled(None) {
-        let read = merge_source_events(&read_all_sources());
-        if read.read_errors > 0 || read.events.is_empty() {
-            None
-        } else {
-            let summary = aggregate_events(&read, telemetry_filter);
-            (summary.calls > 0 || !summary.by_tool.is_empty()).then_some(summary)
+    recommendations_with_coverage(metrics, doctor_report, telemetry_filter).0
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(super) enum TelemetryCoverage {
+    Disabled,
+    ReadError,
+    NoCalls,
+    Analyzed { calls: u64 },
+    Partial { calls: u64 },
+}
+
+impl std::fmt::Display for TelemetryCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("Telemetry checks unavailable. Telemetry is disabled."),
+            Self::ReadError => f.write_str(
+                "Telemetry checks unavailable. The advisor could not read local telemetry.",
+            ),
+            Self::NoCalls => {
+                f.write_str("Telemetry checks unavailable. No calls matched the selected window.")
+            }
+            Self::Partial { calls: 0 } => f.write_str(
+                "Partial telemetry coverage. The advisor skipped malformed records. No calls matched the selected window.",
+            ),
+            Self::Partial { calls } => write!(
+                f,
+                "Partial telemetry coverage. The advisor skipped malformed records. Matching calls analyzed: {calls}."
+            ),
+            Self::Analyzed { calls } => write!(
+                f,
+                "Telemetry calls analyzed in the selected window: {calls}."
+            ),
         }
-    } else {
-        None
+    }
+}
+
+pub(super) fn recommendations_with_coverage(
+    metrics: Option<&BenchmarkMetrics>,
+    doctor_report: Option<&Value>,
+    telemetry_filter: &TelemetryFilter,
+) -> (Vec<TuningRecommendation>, TelemetryCoverage) {
+    let recommend =
+        |summary| generate_tuning_recommendations_with_telemetry(metrics, doctor_report, summary);
+    if !crate::utils::telemetry::is_telemetry_enabled(None) {
+        return (recommend(None), TelemetryCoverage::Disabled);
+    }
+    let read = {
+        let sources = read_all_sources();
+        if sources.is_empty() || sources.iter().any(|source| source.read.read_errors > 0) {
+            return (recommend(None), TelemetryCoverage::ReadError);
+        }
+        merge_source_events(&sources)
     };
-    generate_tuning_recommendations_with_telemetry(metrics, doctor_report, live_telemetry.as_ref())
+    let summary = aggregate_events(&read, telemetry_filter);
+    let coverage = match (summary.calls, read.corrupt_lines) {
+        (0, 0) => TelemetryCoverage::NoCalls,
+        (calls, 0) => TelemetryCoverage::Analyzed { calls },
+        (calls, _) => TelemetryCoverage::Partial { calls },
+    };
+    (recommend((summary.calls > 0).then_some(&summary)), coverage)
 }
 
 /// Pure variant of [`generate_tuning_recommendations`] accepting an explicit
@@ -370,15 +420,17 @@ pub fn generate_tuning_recommendations_with_telemetry(
     recs
 }
 
+const ADVISOR_HEADING: &str = "# agy-fast Tuning Advisor";
+
 /// Format tuning recommendations as a concise Markdown list.
 #[must_use]
 pub fn format_recommendations_markdown(recs: &[TuningRecommendation]) -> String {
     if recs.is_empty() {
-        return String::from(
-            "# agy-fast Tuning Advisor\n\nNo tuning issues detected. Your current configuration looks healthy.\n",
+        return format!(
+            "{ADVISOR_HEADING}\n\nNo tuning recommendations from the available data.\n"
         );
     }
-    let mut out = String::from("# agy-fast Tuning Advisor\n\n");
+    let mut out = format!("{ADVISOR_HEADING}\n\n");
     if recs.iter().any(|r| r.command.contains(" --target '")) {
         out.push_str("_Note: `--target '...'` commands use PowerShell literal quoting._\n\n");
     }
@@ -394,5 +446,24 @@ pub fn format_recommendations_markdown(recs: &[TuningRecommendation]) -> String 
             r.rationale
         );
     }
+    out
+}
+
+pub(super) fn format_suggest_report_markdown(
+    recs: &[TuningRecommendation],
+    sessions_analyzed: u64,
+    coverage: &TelemetryCoverage,
+) -> String {
+    let mut out = if sessions_analyzed == 0 && recs.is_empty() {
+        format!("{ADVISOR_HEADING}\n")
+    } else {
+        format_recommendations_markdown(recs)
+    };
+    if sessions_analyzed == 0 {
+        out.push_str(
+            "\nNo matching sessions analyzed. Pass an explicit transcript path, use --local, or adjust --days / --since / --until (or run `agy-fast doctor --tune` for live config checks).\n",
+        );
+    }
+    let _ = writeln!(out, "\n{coverage}");
     out
 }

@@ -341,43 +341,26 @@ pub fn evaluate_telemetry_decisions_with_context(
             recs.extend(slow_hook_recommendation(tool_stats));
             continue;
         }
-        // Exclude inline `verify` execution time (including pre-v0.8.0 inline-verify records) so
-        // slow user build/test suites inside `apply_edits(verify=...)` do not trigger false alerts.
-        let eval_p95_us = if tool_stats.has_alert_latency_stats {
-            tool_stats.alert_net_p95_us
-        } else if tool_stats.verify_us_total > 0 || tool_stats.net_p95_us > 0 {
-            tool_stats.net_p95_us
-        } else {
-            tool_stats.p95_us
-        };
-        let eval_calls = if tool_stats.has_alert_latency_stats {
-            tool_stats.alert_calls
-        } else {
-            tool_stats.calls
-        };
-        // When warm MCP calls exist and stay fast (< 500 ms p95), intentionally suppress slow-tool
-        // alerts driven by `--cli` latency: v1 telemetry records total CLI `total_us` without a
-        // separate cold-start/index-build field, so CLI-only slowness cannot be separated from
-        // process startup skew without a schema change.
+        // Cold CLI calls can skew the combined p95 even when warm MCP calls stay fast.
         let cli_only_latency_skew =
             tool_stats.mcp_calls >= 5 && tool_stats.mcp_net_p95_us < 500_000;
         if tool_stats.tool != "run_checks"
-            && eval_calls >= 5
+            && tool_stats.calls >= 5
             && !cli_only_latency_skew
-            && eval_p95_us >= 500_000
+            && tool_stats.net_p95_us >= 500_000
         {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "display-only p95 microsecond to millisecond conversion"
             )]
-            let p95_ms = (eval_p95_us as f64) / 1000.0;
+            let p95_ms = (tool_stats.net_p95_us as f64) / 1000.0;
             let latency_label = if tool_stats.verify_us_total > 0 {
                 "net p95 latency (excluding inline verify)"
             } else {
                 "p95 latency"
             };
             let rationale = if tool_stats.tool == "apply_edits" {
-                "Inspect slow inline verify commands (pre-v0.8.0 records without verify_us include verify time) or split large multi-file edit batches."
+                "Inspect slow file edits or split large multi-file edit batches."
             } else {
                 "Inspect slow workspace patterns, narrow target paths, or trim large generated directories from search walks."
             };
@@ -385,8 +368,8 @@ pub fn evaluate_telemetry_decisions_with_context(
                 id: format!("telemetry-slow-{}", tool_stats.tool),
                 severity: "info".to_owned(),
                 evidence: format!(
-                    "{} {latency_label} reached {p95_ms:.1} ms across {eval_calls} calls.",
-                    tool_stats.tool
+                    "{} {latency_label} reached {p95_ms:.1} ms across {} calls.",
+                    tool_stats.tool, tool_stats.calls
                 ),
                 command: format!("agy-fast telemetry slow --tool {}", tool_stats.tool),
                 rationale: rationale.to_owned(),
@@ -415,7 +398,7 @@ mod tests {
         error: Option<&str>,
     ) -> TelemetryEvent {
         serde_json::from_value(json!({
-            "v": 1, "ts_ms": hour * HOUR_MS, "surface": surface, "tool": tool, "ws": "ws:1",
+            "v": crate::utils::telemetry::TELEMETRY_SCHEMA_VERSION, "ts_ms": hour * HOUR_MS, "surface": surface, "tool": tool, "ws": "ws:1",
             "total_us": total_us, "batch_size": 3, "ok": error.is_none(), "error_code": error,
         }))
         .unwrap_or_else(|err| unreachable!("sample event: {err}"))

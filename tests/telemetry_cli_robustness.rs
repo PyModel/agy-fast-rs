@@ -17,7 +17,8 @@ use agy_fast::utils::host_compat::{
     HostSignals, HostSurface, ResolvedEditsFormat, resolve_host_compat,
 };
 use agy_fast::utils::telemetry::{
-    ReadEventsResult, TelemetryEvent, TelemetrySurface, classify_error, hash_workspace,
+    ACTIVE_SEGMENT_NAME, ReadEventsResult, TELEMETRY_SCHEMA_VERSION, TelemetryEvent,
+    TelemetrySurface, classify_error, hash_workspace,
 };
 use serde_json::Value;
 
@@ -58,7 +59,7 @@ fn read_telemetry_lines(home: &Path) -> Vec<Value> {
         .join("cache")
         .join("agy-fast")
         .join("telemetry")
-        .join("events.jsonl");
+        .join(ACTIVE_SEGMENT_NAME);
     fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
@@ -188,7 +189,7 @@ fn a1_and_a2_cli_telemetry_records_batch_size_cwd_errors_and_camel_case_aliases(
 fn a3_hook_wire_clamped_does_not_inflate_wire_clamped_total_or_spill_advice() {
     let hook_events: Vec<TelemetryEvent> = (0..4)
         .map(|i| TelemetryEvent {
-            v: 1,
+            v: TELEMETRY_SCHEMA_VERSION,
             ts_ms: 1_797_800_000_000 + i * 1000,
             surface: TelemetrySurface::Hook,
             tool: "session_start".to_owned(),
@@ -245,7 +246,7 @@ fn a3_hook_wire_clamped_does_not_inflate_wire_clamped_total_or_spill_advice() {
 fn a4_slow_apply_edits_uses_edit_specific_rationale() -> TestResult {
     let events: Vec<TelemetryEvent> = (0..6)
         .map(|i| TelemetryEvent {
-            v: 1,
+            v: TELEMETRY_SCHEMA_VERSION,
             ts_ms: 1_797_800_000_000 + i * 1000,
             surface: TelemetrySurface::Mcp,
             tool: "apply_edits".to_owned(),

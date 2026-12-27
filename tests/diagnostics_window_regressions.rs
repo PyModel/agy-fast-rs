@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agy_fast::utils::telemetry::{ACTIVE_SEGMENT_NAME, TELEMETRY_SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,7 +67,7 @@ fn write_telemetry_events(telem_dir: &Path, events: &[Value]) -> TestResult {
     for ev in events {
         let _ = writeln!(body, "{ev}");
     }
-    fs::write(telem_dir.join("events.jsonl"), body)?;
+    fs::write(telem_dir.join(ACTIVE_SEGMENT_NAME), body)?;
     Ok(())
 }
 
@@ -86,6 +87,114 @@ fn recommendation_ids(payload: &Value, key: &str) -> Result<Vec<String>, String>
 }
 
 #[test]
+fn benchmark_suggest_reports_telemetry_coverage_with_matching_transcript() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let telem_dir = home.join("telemetry");
+    fs::create_dir(&telem_dir)?;
+    fs::write(
+        home.join("transcript.jsonl"),
+        json!({
+            "step_index": 0, "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T01:00:00.000Z", "tool_calls": []
+        })
+        .to_string(),
+    )?;
+    let suggest =
+        |enabled: &str, dir: &Path| -> Result<(Value, String), Box<dyn std::error::Error>> {
+            let mut cmd = clean_bin_cmd(&home);
+            cmd.args([
+                "benchmark",
+                "suggest",
+                "transcript.jsonl",
+                "--since",
+                "2026-12-19",
+                "--until",
+                "2026-12-21",
+            ])
+            .env("AGY_FAST_TELEMETRY", enabled)
+            .env("AGY_FAST_TELEMETRY_DIR", dir);
+            let md = cmd.output()?;
+            let output = cmd.arg("--json").output()?;
+            assert!(
+                md.status.success() && output.status.success(),
+                "{md:?} {output:?}"
+            );
+            let payload: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(payload["sessionsAnalyzed"], 1, "{payload}");
+            assert_eq!(payload["recommendations"], json!([]), "{payload}");
+            Ok((payload, String::from_utf8(md.stdout)?))
+        };
+
+    // An empty telemetry store must report noCalls instead of claiming healthy telemetry.
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert!(!md.contains("looks healthy"), "{md} {payload}");
+    assert!(md.contains("Telemetry checks unavailable"), "{md}");
+    assert_eq!(payload["telemetryCoverage"]["status"], "noCalls");
+
+    let mut event = json!({"v": TELEMETRY_SCHEMA_VERSION, "ts_ms": 1_600_000_000_000_u64, "surface": "mcp", "tool": "apply_edits",
+        "ws": "ws:old", "total_us": 800_000, "batch_size": 2, "ok": true});
+    write_telemetry_events(&telem_dir, std::slice::from_ref(&event))?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(payload["telemetryCoverage"]["status"], "noCalls");
+    assert!(md.contains("No calls matched"), "{md}");
+
+    event["ts_ms"] = json!(1_797_724_800_000_u64);
+    write_telemetry_events(&telem_dir, std::slice::from_ref(&event))?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "analyzed", "calls": 1})
+    );
+    assert!(
+        md.contains("Telemetry calls analyzed in the selected window: 1."),
+        "{md}"
+    );
+    assert!(!md.contains("looks healthy"), "{md}");
+
+    let (payload, md) = suggest("0", &telem_dir)?;
+    assert_eq!(payload["telemetryCoverage"]["status"], "disabled");
+    assert!(md.contains("disabled"), "{md}");
+
+    let active = telem_dir.join(ACTIVE_SEGMENT_NAME);
+    fs::write(&active, format!("invalid\n{event}\n"))?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "partial", "calls": 1})
+    );
+    assert!(md.contains("Partial telemetry coverage"), "{md}");
+
+    fs::write(&active, "invalid\n")?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "partial", "calls": 0})
+    );
+    assert!(
+        md.contains("Partial telemetry coverage") && md.contains("No calls matched"),
+        "{md}"
+    );
+
+    event["ts_ms"] = json!(1_600_000_000_000_u64);
+    fs::write(&active, format!("invalid\n{event}\n"))?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status": "partial", "calls": 0})
+    );
+    assert!(
+        md.contains("Partial telemetry coverage") && md.contains("No calls matched"),
+        "{md}"
+    );
+
+    let (payload, md) = suggest("1", &home.join("transcript.jsonl"))?;
+    assert_eq!(payload["telemetryCoverage"]["status"], "readError");
+    assert!(md.contains("could not read"), "{md}");
+    Ok(())
+}
+
+#[test]
 fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;
@@ -99,13 +208,13 @@ fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestR
     let mut events = Vec::new();
     for i in 0..100u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + i, "surface": "mcp", "tool": "apply_edits",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + i, "surface": "mcp", "tool": "apply_edits",
             "ws": "ws:old", "total_us": 1000, "batch_size": 2, "ok": true
         }));
     }
     for i in 0..12u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + 200 + i, "surface": "cli", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + 200 + i, "surface": "cli", "tool": "quick_outline",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
@@ -114,14 +223,14 @@ fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestR
     for i in 0..10u64 {
         let is_err = i < 2;
         events.push(json!({
-            "v": 1, "ts_ms": recent_ts + i, "surface": "mcp", "tool": "apply_edits",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts + i, "surface": "mcp", "tool": "apply_edits",
             "ws": "ws:recent", "total_us": 1000, "batch_size": 2,
             "ok": !is_err, "error_code": is_err.then_some("hunk_miss")
         }));
     }
     for i in 0..12u64 {
         events.push(json!({
-            "v": 1, "ts_ms": recent_ts + 50 + i, "surface": "mcp", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts + 50 + i, "surface": "mcp", "tool": "quick_outline",
             "ws": "ws:recent", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
@@ -136,6 +245,10 @@ fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestR
         .output()?;
     assert!(out_1d.status.success(), "suggest 1d failed: {out_1d:?}");
     let json_1d: Value = serde_json::from_slice(&out_1d.stdout)?;
+    assert_eq!(
+        json_1d["telemetryCoverage"],
+        json!({"status": "analyzed", "calls": 22})
+    );
     let ids_1d = recommendation_ids(&json_1d, "recommendations")?;
     assert!(
         ids_1d
@@ -205,19 +318,19 @@ fn doctor_tune_uses_24h_telemetry_window_consistently() -> TestResult {
     let mut events = Vec::new();
     for i in 0..10u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + i, "surface": "cli", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + i, "surface": "cli", "tool": "quick_outline",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
     for i in 0..3u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + 50 + i, "surface": "mcp", "tool": "batch_search",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + 50 + i, "surface": "mcp", "tool": "batch_search",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1,
             "ok": false, "error_code": "timeout"
         }));
     }
     events.push(json!({
-        "v": 1, "ts_ms": recent_ts, "surface": "mcp", "tool": "batch_search",
+        "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts, "surface": "mcp", "tool": "batch_search",
         "ws": "ws:recent", "total_us": 1000, "batch_size": 2, "ok": true
     }));
     write_telemetry_events(&telem_dir, &events)?;

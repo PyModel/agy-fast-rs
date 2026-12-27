@@ -122,21 +122,21 @@ Antigravity can run shell commands in a sandbox that blocks writes below `~/.gem
 
 Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. If a store read fails, the telemetry CLI returns data only from completely read stores, warns on stderr and exits with status 1. It omits tuning advice for partial reports. The dashboard and doctor flag incomplete data. Malformed records count separately.
 
-New events use version 2. The edit planner records the cause before the summary is shortened. Readers still accept version 1 and correct recognizable old errors in memory. A complete search with zero hits counts as an answer. A skipped or interrupted search with zero hits earns no savings.
+The edit planner records the cause before the summary is shortened. A complete search with zero hits counts as an answer. A skipped or interrupted search with zero hits earns no savings.
 
 A command that exits, receives a signal or times out counts as a check result. Commands that cannot start, are cancelled or never run save no round trips. A NUL byte in a command rejects the request before any check or edit starts.
 
 Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 
-The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Older versions read only the event stream. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
+The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
 
 `droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
 
 The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. Only `--tool telemetry_gap` selects `telemetry_gap` records; other tool names exclude them. The unfiltered total counts every loss that reached a record; the losses named above are not in it.
 
-New hook observations record the observed transport. Filtering by MCP or CLI includes those observations separately from direct calls. Older observations without transport remain available unfiltered or under hooks. `hookSessionCorrelatedCalls` counts observations with a hashed session key. A hook observation never adds a call or assigns its model to a concurrent request by timestamp.
+Hook observations record the observed transport. Filtering by MCP or CLI includes those observations separately from direct calls. `hookSessionCorrelatedCalls` counts observations with a hashed session key. A hook observation never adds a call or assigns its model to a concurrent request by timestamp.
 
-For `call_mcp_tool`, encode the entire `edits` list as one JSON array string. Omit `verify` unless providing a command. Empty hunk lists without `create` and damaged nested entries stop the batch before writes, even with `bestEffort`. For `hunk_miss`, read the current text again. For `hunk_ambiguous`, include unique context or set line bounds. For `cwd_not_found`, check the absolute workspace directory. Readers correct known legacy validation, workspace and ambiguous-match labels in memory without rewriting stored events.
+For `call_mcp_tool`, encode the entire `edits` list as one JSON array string. Omit `verify` unless providing a command. Empty hunk lists without `create` and damaged nested entries stop the batch before writes, even with `bestEffort`. For `hunk_miss`, read the current text again. For `hunk_ambiguous`, include unique context or set line bounds. For `cwd_not_found`, check the absolute workspace directory. Reports use the recorded error code even when the summary is truncated.
 
 Every `session-start` run writes one `session_start` event. A run that reads its input and finds the workspace has `ok: true`, also when it has nothing to inject (`emitted_bytes` is then absent). A run that skips has `ok: false` and one of these error codes: `no_payload` (the host sent no input), `stdin_timeout` (the input arrived after 1.5 s), `stdin_truncated` (the input exceeded the 4 MiB stdin cap), `invalid_json` (the input was not valid JSON), or `no_workspace` (no workspace path exists).
 
@@ -148,11 +148,11 @@ A cache hit is a search, outline or slice that reused an index or a parsed file 
 
 On wide screens, use the menu button beside the logo to collapse the sidebar to icons or expand it. On narrow screens (`920 px` or less), the menu starts closed; use the menu button to open or close the navigation, or select a section to close it.
 
-In **Diagnostics → Errors**, **Clear old errors** hides errors through the newest listed timestamp across all filters. **Show all errors** restores them. The dashboard remembers the cutoff in this browser for the same address and port. New errors, skipped files and read failures still light the Diagnostics dot (and the menu button while the narrow menu is closed). Counts, telemetry files and exports stay intact. In an offline report, clearing lasts until you reload the page.
+In **Diagnostics → Errors**, **Clear old errors** hides errors through the newest listed timestamp across all filters. **Show all errors** restores them. The browser remembers the cutoff for the same address and port. Live tabs use `/api/snapshot` and `/api/events`. New errors, skipped files and read failures still light the Diagnostics dot (and the menu button while the narrow menu is closed). Counts, telemetry files and exports stay intact. In an offline report, clearing lasts until you reload the page.
 
 Use the bug icon on any error row or **Report issue** in the **Errors** header to draft a GitHub bug report locally. The composer lets you review and edit the title, Markdown body, and optional context before anything leaves `127.0.0.1`, warns if the draft contains path-like, email-like, or credential-like text, links to similar GitHub issues, copies Markdown with offline fallback, and switches to a short prefill URL when a draft exceeds the GitHub URL budget. It stays open during live SSE refreshes and works identically in offline `--export` reports without mutating local telemetry.
 
-Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a running default-window server, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
+Installed plugins also register the **`/token-dashboard`** slash command (`skills/token-dashboard/SKILL.md`) in Antigravity App, IDE, and `agy` CLI. Run `/token-dashboard` to reuse a default-window `agy-fast` server verified at `/api/health`, or pass flags such as `/token-dashboard --days 30` or `/token-dashboard --export report.html` to launch a local server with the requested flags.
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
@@ -213,6 +213,8 @@ Generate local, evidence-backed configuration recommendations from Antigravity t
 agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
+
+`benchmark suggest --json` reports `telemetryCoverage.status` as `analyzed`, `partial`, `noCalls`, `disabled` or `readError`. Analyzed and partial results include the number of matching calls. A store can have no matching calls even when transcripts contain sessions. An empty recommendation list does not establish that telemetry checks passed.
 
 ## MCP Protocol Capabilities
 

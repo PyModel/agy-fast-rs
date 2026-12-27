@@ -28,8 +28,8 @@ use agy_fast::utils::host_compat::{
 };
 use agy_fast::utils::snapshot::build_workspace_snapshot;
 use agy_fast::utils::telemetry::{
-    CallStats, ReadEventsResult, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, TelemetryPaths,
-    TelemetrySurface, build_event, classify_error, read_events, scope_call_stats,
+    ACTIVE_SEGMENT_NAME, CallStats, ReadEventsResult, TELEMETRY_SCHEMA_VERSION, TelemetryEvent,
+    TelemetryPaths, TelemetrySurface, build_event, classify_error, read_events, scope_call_stats,
 };
 use serde_json::{Map, json};
 
@@ -638,78 +638,53 @@ async fn o3_snapshot_extracts_cargo_crate_name_skips_evals_and_target_variants()
 }
 
 #[test]
-fn dashboard_recommendations_avoid_false_slow_and_contradictory_mitigated_alerts() -> TestResult {
-    // F11: pre-v0.8.0 inline-verify apply_edits records (verify_us=0, !wire_clamped,
-    // raw_bytes > emitted_bytes) must not trigger false slow-edit alerts, while genuinely slow
-    // non-verify edits still alert.
-    let mut legacy_verify: Vec<TelemetryEvent> = (0..6)
-        .map(|_| {
-            let mut ev = sample_apply_edits_event(3_500_000, 0);
-            ev.raw_bytes = 12_000;
-            ev.emitted_bytes = 420;
-            ev.wire_clamped = false;
-            ev
-        })
-        .collect();
-    for _ in 0..10 {
-        let mut fast = sample_apply_edits_event(12_000, 0);
-        fast.raw_bytes = 320;
-        fast.emitted_bytes = 320;
-        legacy_verify.push(fast);
+fn slow_edit_alerts_use_measured_latency_regardless_of_compression() -> TestResult {
+    let compressed = |verify_us| TelemetryEvent {
+        raw_bytes: 12_000,
+        emitted_bytes: 420,
+        tokens_out: 105,
+        tokens_saved: 2_895,
+        ..sample_apply_edits_event(3_500_000, verify_us)
+    };
+    let plain = |total_us| TelemetryEvent {
+        raw_bytes: 320,
+        emitted_bytes: 320,
+        tokens_out: 80,
+        tokens_saved: 0,
+        ..sample_apply_edits_event(total_us, 0)
+    };
+    let slow_alert = |events| {
+        let summary = aggregate_events(&read_result(events), &TelemetryFilter::default());
+        evaluate_telemetry_decisions(&summary, Some(true), "")
+            .into_iter()
+            .find(|r| r.id == "telemetry-slow-apply_edits")
+    };
+
+    for (verify_us, should_alert) in [(3_490_000, false), (0, true)] {
+        let mut edits = vec![compressed(verify_us); 6];
+        edits.extend(vec![plain(12_000); 10]);
+        assert_eq!(
+            slow_alert(edits).is_some(),
+            should_alert,
+            "verify_us={verify_us}"
+        );
     }
-    let summary_legacy = aggregate_events(&read_result(legacy_verify), &TelemetryFilter::default());
-    let recs_legacy = evaluate_telemetry_decisions(&summary_legacy, Some(true), "");
-    assert!(
-        !recs_legacy
-            .iter()
-            .any(|r| r.id == "telemetry-slow-apply_edits"),
-        "legacy pre-v0.8.0 inline-verify events must not trigger slow alert: {recs_legacy:?}"
-    );
 
-    // 4 legacy inline-verify events + 1 slow non-verify event -> only 1 alert sample (< 5) -> no alert.
-    let mut sparse_after_exclusion: Vec<TelemetryEvent> = (0..4)
-        .map(|_| {
-            let mut ev = sample_apply_edits_event(3_500_000, 0);
-            ev.raw_bytes = 12_000;
-            ev.emitted_bytes = 420;
-            ev.wire_clamped = false;
-            ev
-        })
-        .collect();
-    let mut single_slow = sample_apply_edits_event(900_000, 0);
-    single_slow.raw_bytes = 320;
-    single_slow.emitted_bytes = 320;
-    sparse_after_exclusion.push(single_slow);
-    let summary_sparse = aggregate_events(
-        &read_result(sparse_after_exclusion),
-        &TelemetryFilter::default(),
-    );
-    let recs_sparse = evaluate_telemetry_decisions(&summary_sparse, Some(true), "");
+    let mut edits = vec![compressed(0); 4];
+    assert!(slow_alert(edits.clone()).is_none());
+    edits.push(plain(900_000));
+    let alert = slow_alert(edits).ok_or("expected slow alert at five calls")?;
     assert!(
-        !recs_sparse
-            .iter()
-            .any(|r| r.id == "telemetry-slow-apply_edits"),
-        "fewer than 5 non-excluded alert samples must not fire slow alert: {recs_sparse:?}"
+        alert.evidence.contains("3500.0 ms across 5 calls"),
+        "{}",
+        alert.evidence
     );
+    assert!(slow_alert(vec![plain(900_000); 6]).is_some());
+    Ok(())
+}
 
-    let slow_non_verify: Vec<TelemetryEvent> = (0..6)
-        .map(|_| {
-            let mut ev = sample_apply_edits_event(900_000, 0);
-            ev.raw_bytes = 320;
-            ev.emitted_bytes = 320;
-            ev
-        })
-        .collect();
-    let summary_non_verify =
-        aggregate_events(&read_result(slow_non_verify), &TelemetryFilter::default());
-    let recs_non_verify = evaluate_telemetry_decisions(&summary_non_verify, Some(true), "");
-    assert!(
-        recs_non_verify
-            .iter()
-            .any(|r| r.id == "telemetry-slow-apply_edits"),
-        "genuinely slow non-verify apply_edits must still alert: {recs_non_verify:?}"
-    );
-
+#[test]
+fn dashboard_recommendations_avoid_false_slow_and_contradictory_mitigated_alerts() -> TestResult {
     // F9b: fast warm MCP batch_search + slow cold --cli calls must not fire a false slow alert.
     let mut mixed_search: Vec<TelemetryEvent> = Vec::new();
     for _ in 0..10 {
@@ -775,7 +750,7 @@ fn dashboard_recommendations_avoid_false_slow_and_contradictory_mitigated_alerts
         .env_remove("AGY_FAST_INDEX_DISK_CACHE")
         .output()?;
     assert!(out.status.success(), "cli search failed: {:?}", out.status);
-    let raw_events = fs::read_to_string(telem_dir.join("events.jsonl"))?;
+    let raw_events = fs::read_to_string(telem_dir.join(ACTIVE_SEGMENT_NAME))?;
     let search_ev: serde_json::Value = raw_events
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())

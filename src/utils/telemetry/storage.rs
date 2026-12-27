@@ -24,10 +24,9 @@ pub const DEFAULT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Hard single-line byte cap for any emitted NDJSON record.
 pub const MAX_EVENT_LINE_BYTES: usize = 2048;
 
+/// Active NDJSON segment for tool call events and gap markers.
 pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
-/// Separate active segment for `PostToolUse` `hook_attribution` observations so older readers
-/// (which only scan `events.jsonl` / `events.*.jsonl`) never miscount markers as tool calls
-/// across a rollback.
+/// Separate active NDJSON segment for `PostToolUse` `hook_attribution` observations.
 pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "hook-attributions.jsonl";
 
 #[derive(Clone, Copy)]
@@ -160,9 +159,7 @@ fn is_stream_segment_name(name: &str, stream: SegmentStream) -> bool {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")))
 }
 
-/// Return `true` when `name` is an active or rotated NDJSON segment for either primary events
-/// (`events.jsonl` / `events.*.jsonl`) or `PostToolUse` hook attribution markers
-/// (`hook-attributions.jsonl` / `hook-attributions.*.jsonl`).
+/// Match only the current schema's active and rotated event and attribution files.
 #[must_use]
 pub fn is_telemetry_segment_name(name: &str) -> bool {
     is_stream_segment_name(name, EVENTS_STREAM) || is_stream_segment_name(name, HOOK_ATTR_STREAM)
@@ -171,6 +168,9 @@ pub fn is_telemetry_segment_name(name: &str) -> bool {
 /// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).
 #[must_use]
 pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
+    if !event.has_current_schema() {
+        return None;
+    }
     let serialized = serde_json::to_string(event).ok()?;
     if serialized.len() <= MAX_EVENT_LINE_BYTES {
         return Some(serialized);
@@ -190,8 +190,7 @@ pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: Rotation
     append_line_to_stream(real_dir, line, policy, EVENTS_STREAM)
 }
 
-/// Append one serialized `hook_attribution` marker line into its isolated sibling segment so
-/// older telemetry readers on rollback never interpret markers as primary calls.
+/// Keep hook observations separate from tool calls.
 pub fn append_hook_attribution_to_verified_dir(
     real_dir: &Path,
     line: &str,
@@ -573,9 +572,8 @@ fn read_segment(
     result.total_bytes = result.total_bytes.saturating_add(meta.len());
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
-    // Keep the legacy double-size allowance plus CRLF, without buffering a corrupt
-    // line of arbitrary length or retrying a failed read indefinitely.
-    let limit = MAX_EVENT_LINE_BYTES * 2 + 2;
+    // Bound memory even for a corrupt line and allow CRLF framing.
+    let limit = MAX_EVENT_LINE_BYTES + 2;
     loop {
         line.clear();
         if reader
@@ -591,30 +589,31 @@ fn read_segment(
             result.corrupt_lines += 1;
             continue;
         }
-        let trimmed = line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() > MAX_EVENT_LINE_BYTES.saturating_mul(2) {
+        let record = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(&line);
+        if record.len() > MAX_EVENT_LINE_BYTES {
             result.corrupt_lines += 1;
             continue;
         }
-        let Ok(mut ev) = serde_json::from_slice::<TelemetryEvent>(trimmed) else {
+        if record.trim_ascii().is_empty() {
+            continue;
+        }
+        let Ok(mut ev) = serde_json::from_slice::<TelemetryEvent>(record) else {
             result.corrupt_lines += 1;
             continue;
         };
-        if let Some(tool) = ev.surface.tool_replacement(&ev.tool) {
-            tool.clone_into(&mut ev.tool);
-        }
-        ev.normalize_stored_event();
-        if ev.is_gap_marker() {
-            result.gap_markers.push(ev);
-        } else if ev.is_hook_attribution() {
-            result.hook_attributions.push(ev);
-        } else if !hook_only {
-            result.events.push(ev);
-        } else {
+        if !ev.sanitize_stored_record(hook_only) {
             result.corrupt_lines += 1;
+            continue;
+        }
+        if hook_only {
+            result.hook_attributions.push(ev);
+        } else if ev.is_gap_marker() {
+            result.gap_markers.push(ev);
+        } else {
+            result.events.push(ev);
         }
     }
     Ok(())

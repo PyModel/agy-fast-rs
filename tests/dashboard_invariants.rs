@@ -164,6 +164,49 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn dashboard_health_identifies_service_and_default_window() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (initial_window, reusable) in [
+        (DashboardServerConfig::default().initial_window, true),
+        (DashboardTimeWindow::default(), false),
+        (
+            DashboardTimeWindow {
+                days: Some(7),
+                until_ms: Some(1),
+                since_ms: None,
+            },
+            false,
+        ),
+    ] {
+        let mut server = DashboardServer::start(DashboardServerConfig {
+            port: Some(0),
+            initial_window,
+            sources: DashboardDataSources {
+                telemetry_sources: Some(Vec::new()),
+                transcript_roots: Some(Vec::new()),
+                telemetry_enabled: Some(true),
+            },
+            ..DashboardServerConfig::default()
+        })?;
+        let addr = server.addr();
+        let (status, _, body) = http_request(addr, "GET", "/api/health", &[])?;
+        assert!(status.contains("200"));
+        let health: Value = serde_json::from_str(&body)?;
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["service"], "agy-fast");
+        assert_eq!(health["defaultWindow"], reusable);
+        let (st_snap, _, _) = http_request(addr, "HEAD", "/api/snapshot", &[])?;
+        assert!(st_snap.contains("200"), "/api/snapshot returned {st_snap}");
+        for path in ["/api/events", "/api/unknown"] {
+            let (st, _, _) = http_request(addr, "HEAD", path, &[])?;
+            assert!(st.contains("404"), "{path} returned {st}");
+        }
+        server.shutdown();
+    }
+    Ok(())
+}
+
+#[test]
 fn live_sse_pushes_new_telemetry_events_under_200ms() -> Result<(), Box<dyn std::error::Error>> {
     let telem_root = tempfile::tempdir()?;
     let brain_root = tempfile::tempdir()?;

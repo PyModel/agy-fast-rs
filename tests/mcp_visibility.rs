@@ -13,7 +13,9 @@ use agy_fast::phase2::installer::hygiene::{
 use agy_fast::phase2::telemetry::{
     SourceEvents, TelemetryFilter, TelemetrySource, summarize_sources,
 };
-use agy_fast::utils::telemetry::{ReadEventsResult, TelemetryEvent, resolve_telemetry_paths};
+use agy_fast::utils::telemetry::{
+    ReadEventsResult, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, resolve_telemetry_paths,
+};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -186,7 +188,7 @@ fn events(counts: &[(&str, &str, usize)]) -> Result<Vec<TelemetryEvent>, serde_j
         .flat_map(|&(surface, tool, n)| std::iter::repeat_n((surface, tool), n))
         .map(|(surface, tool)| {
             serde_json::from_value(json!({
-                "v": 1, "ts_ms": 1_000, "surface": surface, "tool": tool, "ws": "w",
+                "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": 1_000, "surface": surface, "tool": tool, "ws": "w",
                 "total_us": 5, "ok": true
             }))
         })

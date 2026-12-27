@@ -122,17 +122,17 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。读取存储失败时，遥测 CLI 只返回完整读取的存储数据，在标准错误流中发出警告，并以状态码 1 退出。部分报告不提供调优建议。仪表盘和 doctor 会标明数据不完整。格式错误的记录单独计数。
 
-新事件使用第 2 版格式。编辑规划器会在摘要被截短前记录错误原因。读取器仍支持第 1 版，仅在内存中修正可识别的旧错误分类。搜索完成但没有匹配项时，仍计为有效回答。搜索被跳过或中断且没有匹配项时，不计入节省量。
+编辑规划器会在摘要被截短前记录错误原因。搜索完成但没有匹配项时，仍计为有效回答。搜索被跳过或中断且没有匹配项时，不计入节省量。
 
 命令退出、因信号终止或超时均计为检查结果。无法启动、被取消或未运行的命令不计入节省的往返次数。命令含有 NUL 字节时，工具会在执行任何检查或编辑之前拒绝整个请求。
 
 使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这两个选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 
-钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。旧版本仅读取事件流。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
+钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 
-新的钩子记录包含观测到的调用方式。按 MCP 或 CLI 筛选时，钩子记录与直接调用分开显示。旧记录没有此信息，可以在未筛选或按钩子筛选时查看。`hookSessionCorrelatedCalls` 统计带有会话哈希键的钩子记录。钩子记录不会增加调用次数，也不会根据时间戳为并发请求推断模型。
+钩子记录包含观测到的调用方式。按 MCP 或 CLI 筛选时，钩子记录与直接调用分开显示。`hookSessionCorrelatedCalls` 统计带有会话哈希键的钩子记录。钩子记录不会增加调用次数，也不会根据时间戳为并发请求推断模型。
 
-使用 `call_mcp_tool` 时，请将整个 `edits` 列表编码为一个 JSON 数组字符串。没有验证命令时请省略 `verify`。如果修改块列表为空且没有 `create`，或嵌套条目损坏，即使启用了 `bestEffort`，整批操作也会在写入前停止。遇到 `hunk_miss` 时请重新读取当前文本。遇到 `hunk_ambiguous` 时请增加唯一上下文或指定行范围。遇到 `cwd_not_found` 时请检查工作区绝对路径。读取时会在内存中纠正已知的旧版验证、工作区和多重匹配错误标签，保留原始事件。
+使用 `call_mcp_tool` 时，请将整个 `edits` 列表编码为一个 JSON 数组字符串。没有验证命令时请省略 `verify`。如果修改块列表为空且没有 `create`，或嵌套条目损坏，即使启用了 `bestEffort`，整批操作也会在写入前停止。遇到 `hunk_miss` 时请重新读取当前文本。遇到 `hunk_ambiguous` 时请增加唯一上下文或指定行范围。遇到 `cwd_not_found` 时请检查工作区绝对路径。即使摘要被截短，报告也会使用记录中的错误代码。
 
 `droppedEvents` 统计服务器无法记录的 MCP 调用，例如磁盘已满或遥测目录不可用。服务器会保留该计数，并随下一个事件写入（`dropped`）。如果之后没有事件，它会在关闭时写入一条 `telemetry_gap` 记录。这些记录不算调用。单次运行的 `--cli` 或钩子如果无法写入，则不计入。如果丢失的数量只由关闭时的记录承载，而该记录未能在约 200 毫秒内写入，或进程先被终止，这部分数量也会丢失。
 
@@ -148,11 +148,11 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 在宽屏上，点击标志旁的菜单按钮可将侧边栏折叠为图标或展开。在窄屏（`920 px` 及以下）上，菜单默认关闭；点击菜单按钮可打开或关闭导航，选择分区后菜单也会自动关闭。
 
-在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
+在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。实时页面使用 `/api/snapshot` 和 `/api/events`。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
 
 点击任意错误行末尾的臭虫图标，或点击 **Errors** 标题栏中的 **Report issue**，即可在本地起草 GitHub 问题报告。弹窗会在数据离开 `127.0.0.1` 之前让您审阅并编辑标题、Markdown 正文与可选上下文；若草稿中出现疑似路径、邮箱或凭据片段会发出提示，提供相似问题检索链接与离线可用的复制功能，并在链接超出 GitHub URL 长度预算时自动切换为短链接并提示粘贴。实时 SSE 刷新不会打断正在编辑的弹窗，且在离线 `--export` 报告中同样可用，不会修改任何本地遥测文件。
 
-已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用正在运行的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
+已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用在 `/api/health` 验证通过的默认时间窗口 `agy-fast` 服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
@@ -213,6 +213,8 @@ agy-fast-mcp benchmark analyze --local --days 7 --split-usage
 agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
+
+`benchmark suggest --json` 通过 `telemetryCoverage.status` 报告遥测覆盖情况，取值为 `analyzed`、`partial`、`noCalls`、`disabled` 或 `readError`。前两种状态还会显示匹配的调用次数。即使转录中已有会话，存储中也可能没有匹配的调用记录。建议列表为空不代表遥测检查已通过。
 
 ## MCP 协议能力
 

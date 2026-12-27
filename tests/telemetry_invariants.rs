@@ -376,7 +376,7 @@ async fn fail_open_on_unwritable_and_symlink_telemetry_dir_causes_zero_tool_erro
     );
     assert!(!out_str.contains("\"isError\":true"));
 
-    // Case 2: Symlink at events.jsonl must be refused without writing target.
+    // Case 2: Symlink at the active segment must be refused without writing target.
     let sym_root = tempfile::tempdir()?;
     let sym_paths = test_paths(sym_root.path());
     fs::create_dir_all(&sym_paths.telemetry_dir)?;

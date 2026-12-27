@@ -328,12 +328,12 @@ fn emit_hook_tool_attribution(payload: &Value, observed: &ObservedAgyFastCall) {
     let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
         return;
     };
-    let mut ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
+    let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
         &observed.workspace,
         observed.tool,
+        observed.surface,
         &attr,
     );
-    ev.observed_surface = Some(observed.surface);
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 

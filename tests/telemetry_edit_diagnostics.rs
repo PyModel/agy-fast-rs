@@ -1,11 +1,14 @@
 use agy_fast::tools::apply_edits::run_apply_edits;
-use agy_fast::utils::telemetry::{TelemetryPaths, classify_error, read_events};
+use agy_fast::utils::telemetry::{
+    ACTIVE_SEGMENT_NAME, TELEMETRY_SCHEMA_VERSION, TelemetryPaths, classify_error, read_events,
+};
 use serde_json::json;
 use std::fs;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn read_old_error_codes_without_rewriting_history() -> TestResult {
+fn stored_error_codes_are_authoritative_even_when_the_summary_suggests_another_cause() -> TestResult
+{
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().to_path_buf();
     let paths = TelemetryPaths {
@@ -18,120 +21,102 @@ fn read_old_error_codes_without_rewriting_history() -> TestResult {
             "read_slices",
             "tool_error",
             "Error: provide at least one entry in 'outlines', 'slices', 'lineRanges', 'symbols', or 'pack'.",
-            "protocol_error",
         ),
         (
             "batch_search",
             "tool_error",
             "Error: 'queries' supports at most 20 queries per call.",
-            "protocol_error",
         ),
         (
             "apply_edits",
             "tool_error",
             "Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in...",
-            "protocol_error",
         ),
         (
             "batch_search",
             "tool_error",
             "Error: cwd does not exist: <path>",
-            "cwd_not_found",
         ),
         (
             "apply_edits",
             "timeout",
             "Validation failed (0 files modified): - 'verify' must be a command string or { command, cwd?, timeoutSec? } object.",
-            "protocol_error",
         ),
         (
             "apply_edits",
             "tool_error",
             "Validation failed (0 files modified): - display.swift: must specify either non-empty 'hunks' or 'create'",
-            "protocol_error",
         ),
         (
             "apply_edits",
             "corrupted_host_args",
             "Validation failed (0 files modified): nested argument serialization corruption detected in call_mcp_tool.",
-            "corrupted_host_args",
         ),
         (
             "apply_edits",
             "hunk_miss",
             "Atomic edit aborted (0 files modified): - test.rs hunk #2: target text not found.",
-            "hunk_miss",
         ),
         (
             "apply_edits",
             "hunk_miss",
             "Atomic edit aborted (0 files modified): - test.rs hunk #3: target matched 2 times (lines: 228, 282). Narrow the line b...",
-            "hunk_ambiguous",
         ),
         (
             "apply_edits",
             "timeout",
             "Edit aborted (0 files modified): - timeout.txt hunk #1: target matched 2 times.",
-            "hunk_ambiguous",
         ),
         (
             "apply_edits",
             "hunk_miss",
             "Partial dry-run (1/2 file(s) valid; 1 file(s) failed): - f hunk #1: target has overlapping matches.",
-            "hunk_ambiguous",
         ),
         (
             "apply_edits",
             "timeout",
             "Atomic edit aborted (0 files modified): - timeout.txt: hunk #1 and hunk #2 overlap near line 1. Combine them into one hunk using the current file text as the tar...",
-            "hunk_miss",
         ),
         (
             "apply_edits",
             "rev_mismatch",
             "Atomic edit aborted (0 files modified): - a.txt hunk #1: target text not found.",
-            "rev_mismatch",
         ),
         (
             "apply_edits",
             "hunk_miss",
             "Atomic edit aborted (0 files modified): - a.txt hunk #1: target mat...",
-            "hunk_miss",
         ),
         (
             "run_checks",
             "timeout",
             "Error: commands[1].cwd does not exist: <path>",
-            "cwd_not_found",
         ),
         (
             "apply_edits",
             "protocol_error",
             "Validation failed (0 files modified): - 'verify.cwd' directory not found: <path>",
-            "cwd_not_found",
         ),
         (
             "apply_edits",
             "timeout",
             "verify command timed out after 60s",
-            "timeout",
         ),
         (
             "run_checks",
             "timeout",
             "Validation failed (0 files modified): - 'verify' must be a command string",
-            "timeout",
         ),
     ];
-    let file = dir.join("events.jsonl");
-    let fixture = cases.iter().map(|(tool,code,summary,_)| json!({
-        "v":1,"ts_ms":42,"surface":"mcp","tool":tool,"ws":"ws:0123456789ab","total_us":20,"ok":false,
+    let file = dir.join(ACTIVE_SEGMENT_NAME);
+    let fixture = cases.iter().map(|(tool,code,summary)| json!({
+        "v": TELEMETRY_SCHEMA_VERSION,"ts_ms":42,"surface":"mcp","tool":tool,"ws":"ws:0123456789ab","total_us":20,"ok":false,
         "error_code":code,"error_summary":summary,"tokens_saved":8,"round_trips_saved":2
     }).to_string()).collect::<Vec<_>>().join("\n");
     fs::write(&file, &fixture)?;
     let read = read_events(&paths);
     assert_eq!(read.events.len(), cases.len());
-    for (event, (_, _, _, expected)) in read.events.iter().zip(cases) {
+    for (event, (_, expected, _)) in read.events.iter().zip(cases) {
         assert_eq!(event.error_code.as_deref(), Some(expected));
         assert_eq!((event.tokens_saved, event.round_trips_saved), (0, 0));
     }

@@ -6,6 +6,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+use agy_fast::utils::telemetry::{
+    ACTIVE_SEGMENT_NAME, EventAttribution, HOOK_ATTRIBUTION_SEGMENT_NAME, MAX_EVENT_LINE_BYTES,
+    TELEMETRY_SCHEMA_VERSION, TelemetryEvent, TelemetrySurface, serialize_event_bounded,
+};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -34,13 +38,13 @@ fn fixture(home: &Path, count: u64) -> std::io::Result<()> {
     let mut lines = Vec::new();
     for i in (1..=count).rev() {
         let event = json!({
-            "v":1, "ts_ms":i, "surface":"mcp", "tool":"batch_search",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms":i, "surface":"mcp", "tool":"batch_search",
             "ws":"ws:0123456789ab", "total_us": (count + 1 - i) * 5, "batch_size":1,
             "ok":false, "error_code":"tool_error",
         });
         writeln!(lines, "{event}")?;
     }
-    fs::write(store.join("events.jsonl"), lines)
+    fs::write(store.join(ACTIVE_SEGMENT_NAME), lines)
 }
 
 #[test]
@@ -48,8 +52,8 @@ fn reject_ignored_or_conflicting_prune_options_before_touching_either_stream() -
     let home = tempfile::tempdir()?;
     fixture(home.path(), 1)?;
     let store = home.path().join("store");
-    let active = store.join("events.jsonl");
-    let hook = store.join("hook-attributions.jsonl");
+    let active = store.join(ACTIVE_SEGMENT_NAME);
+    let hook = store.join(HOOK_ATTRIBUTION_SEGMENT_NAME);
     let rotated = store.join("events.older.jsonl");
     fs::File::create(&rotated)?
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
@@ -89,7 +93,7 @@ fn invalid_store_override_never_redirects_prune_to_the_default_store() -> TestRe
     let cache = home.path().join("cache");
     let fallback = cache.join("telemetry");
     fs::create_dir_all(&fallback)?;
-    let sentinel = fallback.join("events.jsonl");
+    let sentinel = fallback.join(ACTIVE_SEGMENT_NAME);
     fs::write(&sentinel, "untouched")?;
     for invalid in ["bad\nname", "   ", ""] {
         let out = agy(home.path())
@@ -132,7 +136,7 @@ fn unreadable_store_never_looks_empty_or_produces_a_partial_export() -> TestResu
 fn malformed_and_oversized_lines_do_not_hide_later_records() -> TestResult {
     let home = tempfile::tempdir()?;
     fixture(home.path(), 1)?;
-    let active = home.path().join("store/events.jsonl");
+    let active = home.path().join("store").join(ACTIVE_SEGMENT_NAME);
     let mut bytes = vec![b'a'; 100_000];
     bytes.extend_from_slice(b"\r\n\xff\n");
     bytes.extend(fs::read(&active)?);
@@ -194,7 +198,7 @@ fn failed_deletion_counts_remaining_file_and_returns_failure() -> TestResult {
     let home = tempfile::tempdir()?;
     fixture(home.path(), 1)?;
     let store = home.path().join("store");
-    let segment = store.join("events.jsonl");
+    let segment = store.join(ACTIVE_SEGMENT_NAME);
     let size = fs::metadata(&segment)?.len();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o500))?;
     let out = telemetry(home.path(), &["prune", "--all", "--json"])?;
@@ -299,5 +303,150 @@ fn unresolved_store_is_visible_in_both_reports() -> TestResult {
             assert_eq!(report["telemetry"][key], errors, "{command} {flag:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn incompatible_records_report_corruption_until_pruned() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let store = root.join("store");
+    fs::create_dir(&store)?;
+    let non_segment = store.join("notes.txt");
+    fs::write(&non_segment, "keep me\n")?;
+    let legacy_v1 = r#"{"v":1,"ts_ms":1,"surface":"mcp","tool":"apply_edits","ws":"old","total_us":10,"ok":false,"error_code":"tool_error"}"#;
+    let legacy_v2 = r#"{"v":2,"ts_ms":2,"surface":"mcp","tool":"batch_search","ws":"old","total_us":10,"ok":true}"#;
+    fs::write(
+        store.join(ACTIVE_SEGMENT_NAME),
+        format!("{legacy_v1}\n{legacy_v2}\n"),
+    )?;
+    let bad_hook = format!(
+        r#"{{"v":{TELEMETRY_SCHEMA_VERSION},"ts_ms":1,"surface":"hook","tool":"hook_attribution","ws":"old","total_us":0,"ok":true,"observed_tool":"batch_search"}}"#
+    );
+    fs::write(
+        store.join(HOOK_ATTRIBUTION_SEGMENT_NAME),
+        format!("{bad_hook}\n"),
+    )?;
+    let summary = || -> Result<Value, Box<dyn std::error::Error>> {
+        let out = telemetry(root, &["summary", "--json"])?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(serde_json::from_slice::<Value>(&out.stdout)?["summary"].clone())
+    };
+    let before = summary()?;
+    assert_eq!(before["calls"], 0);
+    assert_eq!(before["filesRead"], 2);
+    assert_eq!(before["corruptLines"], 3);
+    fs::write(root.join("sample.rs"), "fn example() {}\n")?;
+    let out = agy(root)
+        .args(["--cli", "slice", "sample.rs:1-1"])
+        .output_busy_retry()?;
+    assert!(out.status.success(), "{out:?}");
+    let with_call = summary()?;
+    assert_eq!(with_call["calls"], 1);
+    assert_eq!(with_call["filesRead"], 2);
+    assert_eq!(with_call["corruptLines"], 3);
+    let out = telemetry(root, &["prune", "--all", "--json"])?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?["removedFiles"],
+        2
+    );
+    let after = summary()?;
+    assert_eq!(after["calls"], 0);
+    assert_eq!(after["filesRead"], 0);
+    assert_eq!(after["corruptLines"], 0);
+    assert_eq!(fs::read_to_string(&non_segment)?, "keep me\n");
+    Ok(())
+}
+
+#[test]
+fn unsupported_versions_never_enter_a_current_stream() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let store = home.path().join("store");
+    fs::create_dir(&store)?;
+    let mut data = Vec::new();
+    let mut event = TelemetryEvent::gap_marker("ws:test".to_owned(), 43);
+    for version in [0, 1, 2, TELEMETRY_SCHEMA_VERSION + 1, u8::MAX] {
+        event.v = version;
+        assert!(serialize_event_bounded(&event).is_none());
+        writeln!(data, "{}", serde_json::to_string(&event)?)?;
+    }
+    event.v = TELEMETRY_SCHEMA_VERSION;
+    writeln!(
+        data,
+        "{}",
+        serialize_event_bounded(&event).ok_or("missing event")?
+    )?;
+    fs::write(store.join(ACTIVE_SEGMENT_NAME), data)?;
+    let report = telemetry(home.path(), &["summary", "--json"])?;
+    assert!(report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(data["summary"]["corruptLines"], 5);
+    assert_eq!(data["summary"]["droppedEvents"], 43);
+    Ok(())
+}
+
+#[test]
+fn record_limit_excludes_only_line_endings_and_recovers_at_the_next_line() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let store = home.path().join("store");
+    fs::create_dir(&store)?;
+    let event = TelemetryEvent::gap_marker("ws:test".to_owned(), 7);
+    let line = serde_json::to_string(&event)?;
+    let padded = format!("{line:MAX_EVENT_LINE_BYTES$}");
+    fs::write(
+        store.join(ACTIVE_SEGMENT_NAME),
+        format!("{padded}\r\n{padded} \n{line}\n"),
+    )?;
+    let report = telemetry(home.path(), &["summary", "--json"])?;
+    assert!(report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(data["summary"]["corruptLines"], 1);
+    assert_eq!(data["summary"]["droppedEvents"], 14);
+    Ok(())
+}
+
+#[test]
+fn attribution_requires_a_real_hook_and_an_observed_transport() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = dir.path().join("store");
+    fs::create_dir(&store)?;
+    let mut data = Vec::new();
+    let marker = TelemetryEvent::hook_attribution(
+        dir.path(),
+        "read_slices",
+        TelemetrySurface::Cli,
+        &EventAttribution::default(),
+    );
+    let cli = Some(TelemetrySurface::Cli);
+    for (surface, transport, tool) in [
+        (TelemetrySurface::Hook, None, Some("read_slices")),
+        (
+            TelemetrySurface::Hook,
+            Some(TelemetrySurface::Hook),
+            Some("read_slices"),
+        ),
+        (TelemetrySurface::Mcp, cli, Some("read_slices")),
+        (TelemetrySurface::Hook, cli, None),
+        (TelemetrySurface::Hook, cli, Some(" ")),
+    ] {
+        let mut invalid = marker.clone();
+        invalid.surface = surface;
+        invalid.observed_surface = transport;
+        invalid.observed_tool = tool.map(str::to_owned);
+        assert!(serialize_event_bounded(&invalid).is_none());
+        writeln!(data, "{}", serde_json::to_string(&invalid)?)?;
+    }
+    writeln!(
+        data,
+        "{}",
+        serialize_event_bounded(&marker).ok_or("missing marker")?
+    )?;
+    fs::write(store.join(HOOK_ATTRIBUTION_SEGMENT_NAME), data)?;
+    let report = telemetry(dir.path(), &["summary", "--json"])?;
+    assert!(report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(data["summary"]["corruptLines"], 5);
+    assert_eq!(data["summary"]["calls"], 0);
     Ok(())
 }

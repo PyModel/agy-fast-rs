@@ -9,7 +9,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use agy_fast::utils::telemetry::{HOOK_ATTRIBUTION_TOOL, TelemetryEvent, hash_workspace};
+use agy_fast::utils::telemetry::{
+    HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, TelemetryEvent, hash_workspace,
+};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -225,7 +227,7 @@ fn routing_hook_fails_closed_on_opaque_input_file_cdpath_and_symlink_pwd() -> Te
         .join("cache")
         .join("agy-fast")
         .join("telemetry")
-        .join("hook-attributions.jsonl");
+        .join(HOOK_ATTRIBUTION_SEGMENT_NAME);
     let raw = fs::read_to_string(&attr_file)?;
     let events: Vec<TelemetryEvent> = raw
         .lines()
@@ -550,7 +552,7 @@ fn routing_hook_guards_non_absolute_host_tilde_cwd_and_unix_env_unset_escapes() 
         )?;
     }
 
-    let attr_file = telem_dir.join("hook-attributions.jsonl");
+    let attr_file = telem_dir.join(HOOK_ATTRIBUTION_SEGMENT_NAME);
     let raw = fs::read_to_string(&attr_file)?;
     let events: Vec<TelemetryEvent> = raw
         .lines()

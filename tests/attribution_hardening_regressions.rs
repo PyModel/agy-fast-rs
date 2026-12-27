@@ -680,7 +680,7 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
     assert_eq!(read_before.hook_attributions.len(), 0);
     assert_eq!(read_before.events.len(), 0);
 
-    // Direct successful literal && chain and trailing prose comment MUST emit into hook-attributions.jsonl:
+    // Successful literal && chains and trailing comments emit only hook markers.
     run_hook("cd sub && agy-fast-mcp --cli search --text x")?;
     run_hook("env -i FOO=1 agy-fast-mcp --cli search --text x")?;
     run_hook("npx -y agy-fast-mcp --cli search --text x")?;
@@ -895,22 +895,26 @@ fn unknown_model_turn_does_not_inherit_prior_handoff_or_effort_and_case_only_mod
 }
 
 #[test]
-fn hook_attribution_segment_rotation_pruning_and_legacy_mix_work_cleanly() -> TestResult {
-    assert!(is_telemetry_segment_name("events.jsonl"));
-    assert!(is_telemetry_segment_name("events.1700000000.abcdef.jsonl"));
-    assert!(is_telemetry_segment_name("hook-attributions.jsonl"));
-    assert!(is_telemetry_segment_name(
-        "hook-attributions.1700000000.abcdef.jsonl"
-    ));
-    assert!(!is_telemetry_segment_name(".rotate.lock"));
-    assert!(!is_telemetry_segment_name(".rotate-hook-attr.lock"));
-    assert!(!is_telemetry_segment_name("notes.txt"));
-
+fn attribution_streams_reject_misplaced_records_and_only_prune_current_files() -> TestResult {
     let dir = tempfile::tempdir()?;
     let paths = make_paths(dir.path());
     let default_policy = RotationPolicy::default();
-
-    // Seed events.jsonl with one normal event + one legacy hook_attribution record.
+    for name in [
+        ACTIVE_SEGMENT_NAME,
+        HOOK_ATTRIBUTION_SEGMENT_NAME,
+        "events.1700000000.abcdef.jsonl",
+        "hook-attributions.1700000000.abcdef.jsonl",
+    ] {
+        assert!(is_telemetry_segment_name(name), "{name}");
+    }
+    for non_segment in [".rotate.lock", ".rotate-hook-attr.lock"] {
+        assert!(!is_telemetry_segment_name(non_segment), "{non_segment}");
+    }
+    let ignored = [
+        "notes.txt",
+        "events.jsonl.bak",
+        "hook-attributions.jsonl.bak",
+    ];
     let normal = build_event(
         TelemetrySurface::Mcp,
         "batch_search",
@@ -926,63 +930,65 @@ fn hook_attribution_segment_rotation_pruning_and_legacy_mix_work_cleanly() -> Te
     let normal_line = serialize_event_bounded(&normal).ok_or("serialize normal")?;
     assert!(append_line_strict(&paths, &normal_line, default_policy));
 
-    let legacy_hook = TelemetryEvent::hook_attribution(
+    for name in ignored {
+        assert!(!is_telemetry_segment_name(name), "{name}");
+        std::fs::write(paths.telemetry_dir.join(name), &normal_line)?;
+    }
+
+    let marker = TelemetryEvent::hook_attribution(
         dir.path(),
-        "batch_search",
+        "quick_outline",
+        TelemetrySurface::Mcp,
         &EventAttribution {
-            model: Some("gemini-4-neon-xhigh".to_owned()),
+            model: Some("gemini-4-hydrogen-high".to_owned()),
             ..EventAttribution::default()
         },
     );
-    let legacy_line = serialize_event_bounded(&legacy_hook).ok_or("serialize legacy hook")?;
-    assert!(append_line_strict(&paths, &legacy_line, default_policy));
-
-    // Rotate hook-attributions.jsonl using a tiny byte cap so rotated sibling segments exist.
+    let line = serialize_event_bounded(&marker).ok_or("serialize marker")?;
     let small_policy = RotationPolicy {
-        max_segment_bytes: 180,
+        max_segment_bytes: u64::try_from(line.len())?,
         max_segments: 4,
         max_age_ms: 86_400_000,
     };
     for _ in 0..3 {
-        let marker = TelemetryEvent::hook_attribution(
-            dir.path(),
-            "quick_outline",
-            &EventAttribution {
-                model: Some("gemini-4-hydrogen-high".to_owned()),
-                ..EventAttribution::default()
-            },
-        );
-        let line = serialize_event_bounded(&marker).ok_or("serialize marker")?;
         assert!(append_hook_attribution_strict(&paths, &line, small_policy));
     }
-
-    let rotated_hook_files = std::fs::read_dir(&paths.telemetry_dir)?
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
+    let rotated = std::fs::read_dir(&paths.telemetry_dir)?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             name != HOOK_ATTRIBUTION_SEGMENT_NAME
                 && name.starts_with("hook-attributions.")
-                && Path::new(&name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                && is_telemetry_segment_name(&name)
         })
         .count();
-    assert!(
-        rotated_hook_files >= 1,
-        "expected rotated hook-attributions.*.jsonl segments"
-    );
+    assert_eq!(rotated, 3);
 
+    assert!(append_line_strict(&paths, &line, default_policy));
+    assert!(append_hook_attribution_strict(
+        &paths,
+        &normal_line,
+        default_policy
+    ));
     let read = read_events(&paths);
     assert_eq!(read.read_errors, 0);
-    assert_eq!(read.corrupt_lines, 0);
-    assert_eq!(read.events.len(), 1);
-    assert_eq!(read.hook_attributions.len(), 4);
+    assert_eq!(read.corrupt_lines, 2);
+    assert_eq!(read.events, [normal]);
+    assert_eq!(read.hook_attributions, vec![marker; 3]);
 
     let pruned = prune_telemetry(&paths, None, true);
     assert_eq!(pruned.remaining_files, 0);
-    assert!(pruned.removed_files >= 2);
+    assert_eq!(pruned.removed_files, 5);
     let after_prune = read_events(&paths);
+    assert_eq!(after_prune.files_read, 0);
     assert_eq!(after_prune.events.len(), 0);
     assert_eq!(after_prune.hook_attributions.len(), 0);
+    for name in ignored {
+        assert_eq!(
+            std::fs::read_to_string(paths.telemetry_dir.join(name))?,
+            normal_line
+        );
+    }
     Ok(())
 }

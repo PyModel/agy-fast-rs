@@ -100,8 +100,12 @@ fn d3_hook_attributions_sanitize_models_canonicalize_case_and_allowlist_tools() 
     direct_lower.effort = Some("xhigh".to_owned());
 
     let make_hook = |tool: Option<&str>, model: Option<&str>| -> TelemetryEvent {
-        let mut ev =
-            TelemetryEvent::hook_attribution(ws, "batch_search", &EventAttribution::default());
+        let mut ev = TelemetryEvent::hook_attribution(
+            ws,
+            "batch_search",
+            TelemetrySurface::Mcp,
+            &EventAttribution::default(),
+        );
         ev.observed_tool = tool.map(str::to_owned);
         ev.model = model.map(str::to_owned);
         ev
@@ -273,6 +277,7 @@ fn d4_telemetry_summary_markdown_renders_attribution_only_when_present() -> Test
     let hook = TelemetryEvent::hook_attribution(
         ws,
         "quick_outline",
+        TelemetrySurface::Mcp,
         &EventAttribution {
             model: Some("gemini-4`backtick".to_owned()),
             ..EventAttribution::default()

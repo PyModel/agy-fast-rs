@@ -43,8 +43,9 @@ pub use writer::{
 };
 
 /// Current NDJSON telemetry event schema version.
-/// Version 2 records producer outcomes. Never infer their cause from a shortened summary.
-pub const TELEMETRY_SCHEMA_VERSION: u8 = 2;
+/// Monotonically higher than legacy v1/v2 records so pre-upgrade lines in
+/// `events.jsonl` and `hook-attributions.jsonl` are rejected rather than misread.
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 3;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 
@@ -58,8 +59,7 @@ pub enum TelemetrySurface {
 }
 
 impl TelemetrySurface {
-    // A rejected --cli command can be arbitrary caller data. Only retain known names,
-    // including when reading events written before this rule.
+    // A rejected --cli command can be arbitrary caller data. Only retain known names.
     fn tool_replacement(self, raw: &str) -> Option<&'static str> {
         if self != Self::Cli {
             return None;
@@ -190,7 +190,7 @@ pub struct TelemetryEvent {
     /// Observed canonical `agy-fast` tool name on `PostToolUse` hook attribution markers (`tool == "hook_attribution"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_tool: Option<String>,
-    /// Transport observed by the hook. Legacy markers carry no transport evidence.
+    /// MCP or CLI transport for a hook observation. Absent on direct calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_surface: Option<TelemetrySurface>,
 }
@@ -208,35 +208,36 @@ fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool
 }
 
 impl TelemetryEvent {
-    /// Enforce savings invariants even when a stored event is inconsistent.
-    /// Only v1 writers need diagnostic recovery from abbreviated messages.
-    fn normalize_stored_event(&mut self) {
-        if !(1..=TELEMETRY_SCHEMA_VERSION).contains(&self.v) {
-            return;
+    fn has_current_schema(&self) -> bool {
+        if self.v != TELEMETRY_SCHEMA_VERSION {
+            return false;
+        }
+        if self.is_hook_attribution() {
+            return self.surface == TelemetrySurface::Hook
+                && matches!(
+                    self.observed_surface,
+                    Some(TelemetrySurface::Mcp | TelemetrySurface::Cli)
+                )
+                && self
+                    .observed_tool
+                    .as_deref()
+                    .is_some_and(|tool| !tool.trim().is_empty());
+        }
+        self.observed_tool.is_none() && self.observed_surface.is_none()
+    }
+
+    pub(super) fn sanitize_stored_record(&mut self, hook_only: bool) -> bool {
+        if let Some(tool) = self.surface.tool_replacement(&self.tool) {
+            tool.clone_into(&mut self.tool);
+        }
+        if !self.has_current_schema() || self.is_hook_attribution() != hook_only {
+            return false;
         }
         if !usable_result(self.ok, self.rollback_triggered, self.checks_failed) {
             self.tokens_saved = 0;
             self.round_trips_saved = 0;
         }
-        if self.v != 1 || self.ok {
-            return;
-        }
-        let Some(summary) = self.error_summary.as_deref() else {
-            return;
-        };
-        if self.tool == "apply_edits"
-            && summary.starts_with("Validation failed (0 files modified):")
-            && matches!(self.error_code.as_deref(), Some("tool_error" | "timeout"))
-        {
-            self.error_code = classify_error(&self.tool, summary, true, false, false).0;
-        } else if matches!(
-            self.error_code.as_deref(),
-            Some("tool_error" | "timeout" | "protocol_error" | "hunk_miss")
-        ) && let Some(code) =
-            diagnostics::known_failure(&self.tool, &summary.to_ascii_lowercase())
-        {
-            self.error_code = Some(code.to_owned());
-        }
+        true
     }
 
     pub(crate) fn tool_name(&self) -> &str {
@@ -291,7 +292,12 @@ impl TelemetryEvent {
 
     /// Build a live `PostToolUse` model/effort attribution record for an observed `agy-fast` call.
     #[must_use]
-    pub fn hook_attribution(cwd: &Path, observed_tool: &str, attr: &EventAttribution) -> Self {
+    pub fn hook_attribution(
+        cwd: &Path,
+        observed_tool: &str,
+        observed_surface: TelemetrySurface,
+        attr: &EventAttribution,
+    ) -> Self {
         let mut ev = Self {
             v: TELEMETRY_SCHEMA_VERSION,
             ts_ms: storage::now_epoch_ms(),
@@ -330,7 +336,7 @@ impl TelemetryEvent {
             root_session_key: None,
             trace_id: None,
             observed_tool: Some(observed_tool.to_owned()),
-            observed_surface: None,
+            observed_surface: Some(observed_surface),
         };
         ev.apply_attribution(attr);
         ev

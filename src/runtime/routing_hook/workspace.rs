@@ -1,4 +1,4 @@
-//! Effective workspace resolution for `PostToolUse` `hook-attributions.jsonl` records.
+//! Effective workspace resolution for `PostToolUse` hook attribution records.
 //!
 //! Derives the executed workspace through one [`EffectiveWorkspace`] state machine using only
 //! self-contained, deterministic inputs present in the `PostToolUse` payload (`payload.cwd`,

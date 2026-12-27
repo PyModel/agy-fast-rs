@@ -111,12 +111,6 @@ pub struct ToolTelemetryStats {
     pub checks_failed_total: u64,
     pub concurrency_saved_us: u64,
     #[serde(skip)]
-    pub(crate) has_alert_latency_stats: bool,
-    #[serde(skip)]
-    pub(crate) alert_calls: u64,
-    #[serde(skip)]
-    pub(crate) alert_net_p95_us: u64,
-    #[serde(skip)]
     pub(crate) mcp_calls: u64,
     #[serde(skip)]
     pub(crate) mcp_net_p95_us: u64,
@@ -338,12 +332,9 @@ fn percentile_sorted(sorted: &[u64], pct: f64) -> u64 {
 
 #[derive(Default)]
 struct ToolAccum {
-    calls: u64,
     errors: u64,
     latencies: Vec<u64>,
     net_latencies: Vec<u64>,
-    alert_net_latencies: Vec<u64>,
-    mcp_calls: u64,
     mcp_net_latencies: Vec<u64>,
     verify_us_total: u64,
     batch_sum: u64,
@@ -512,27 +503,14 @@ fn aggregate_with_samples(
         );
 
         let acc = tools.entry(tool.to_owned()).or_default();
-        acc.calls += 1;
         if !ev.ok {
             acc.errors += 1;
         }
         acc.latencies.push(ev.total_us);
         let net_us = ev.total_us.saturating_sub(ev.verify_us);
         acc.net_latencies.push(net_us);
-        // Pre-v0.8.0 `apply_edits` events with inline `verify` did not record `verify_us` yet,
-        // so their multi-kilobyte compacted verify output (`raw_bytes > emitted_bytes` without wire
-        // clamping) would otherwise trigger false slow-edit alerts.
-        let legacy_unmeasured_verify = tool == "apply_edits"
-            && ev.verify_us == 0
-            && !ev.wire_clamped
-            && ev.raw_bytes > ev.emitted_bytes
-            && ev.total_us >= 500_000;
-        if !legacy_unmeasured_verify {
-            acc.alert_net_latencies.push(net_us);
-            if ev.surface == TelemetrySurface::Mcp {
-                acc.mcp_calls += 1;
-                acc.mcp_net_latencies.push(net_us);
-            }
+        if ev.surface == TelemetrySurface::Mcp {
+            acc.mcp_net_latencies.push(net_us);
         }
         acc.verify_us_total = acc.verify_us_total.saturating_add(ev.verify_us);
         acc.batch_sum = acc
@@ -572,12 +550,11 @@ fn aggregate_with_samples(
         .map(|(tool, mut acc)| {
             acc.latencies.sort_unstable();
             acc.net_latencies.sort_unstable();
-            acc.alert_net_latencies.sort_unstable();
             acc.mcp_net_latencies.sort_unstable();
+            let calls = u64::try_from(acc.latencies.len()).unwrap_or(u64::MAX);
             let p50_us = percentile_sorted(&acc.latencies, 0.50);
             let p95_us = percentile_sorted(&acc.latencies, 0.95);
             let net_p95_us = percentile_sorted(&acc.net_latencies, 0.95);
-            let alert_net_p95_us = percentile_sorted(&acc.alert_net_latencies, 0.95);
             let mcp_net_p95_us = percentile_sorted(&acc.mcp_net_latencies, 0.95);
             let max_us = acc.latencies.last().copied().unwrap_or(0);
             let cache_total = acc.cache_hits.saturating_add(acc.cache_misses);
@@ -590,10 +567,10 @@ fn aggregate_with_samples(
             };
             ToolTelemetryStats {
                 tool,
-                calls: acc.calls,
+                calls,
                 errors: acc.errors,
-                error_rate: if acc.calls > 0 {
-                    u64_to_f64(acc.errors) / u64_to_f64(acc.calls)
+                error_rate: if calls > 0 {
+                    u64_to_f64(acc.errors) / u64_to_f64(calls)
                 } else {
                     0.0
                 },
@@ -602,8 +579,8 @@ fn aggregate_with_samples(
                 net_p95_us,
                 max_us,
                 verify_us_total: acc.verify_us_total,
-                avg_batch_size: if acc.calls > 0 {
-                    u64_to_f64(acc.batch_sum) / u64_to_f64(acc.calls)
+                avg_batch_size: if calls > 0 {
+                    u64_to_f64(acc.batch_sum) / u64_to_f64(calls)
                 } else {
                     0.0
                 },
@@ -624,10 +601,7 @@ fn aggregate_with_samples(
                 rollback_count: acc.rollback_count,
                 checks_failed_total: acc.checks_failed_total,
                 concurrency_saved_us: acc.concurrency_saved_us,
-                has_alert_latency_stats: true,
-                alert_calls: u64::try_from(acc.alert_net_latencies.len()).unwrap_or(u64::MAX),
-                alert_net_p95_us,
-                mcp_calls: acc.mcp_calls,
+                mcp_calls: u64::try_from(acc.mcp_net_latencies.len()).unwrap_or(u64::MAX),
                 mcp_net_p95_us,
             }
         })
@@ -883,19 +857,19 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_events_resanitizes_legacy_summaries_and_emits_only_active_flags()
+    fn aggregate_events_resanitizes_stored_summaries_and_emits_only_active_flags()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut legacy = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
-        legacy.tool = "apply_edits".to_owned();
-        legacy.ts_ms = 1_797_700_000_000;
-        legacy.ok = false;
-        legacy.batch_size = 4;
-        legacy.rollback_triggered = true;
-        legacy.wire_clamped = true;
-        legacy.drift_recovered = 2;
-        legacy.checks_failed = 1;
-        legacy.error_code = Some("rollback".to_owned());
-        legacy.error_summary = Some(format!(
+        let mut stored = TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), 0);
+        stored.tool = "apply_edits".to_owned();
+        stored.ts_ms = 1_797_700_000_000;
+        stored.ok = false;
+        stored.batch_size = 4;
+        stored.rollback_triggered = true;
+        stored.wire_clamped = true;
+        stored.drift_recovered = 2;
+        stored.checks_failed = 1;
+        stored.error_code = Some("rollback".to_owned());
+        stored.error_summary = Some(format!(
             "Failed at C:/Users/alice/secret.rs with ghp_{}",
             "a1".repeat(16)
         ));
@@ -909,7 +883,7 @@ mod tests {
         plain.error_summary = Some("Timed out".to_owned());
 
         let read = ReadEventsResult {
-            events: vec![legacy, plain],
+            events: vec![stored, plain],
             gap_markers: Vec::new(),
             hook_attributions: Vec::new(),
             corrupt_lines: 0,
@@ -932,19 +906,19 @@ mod tests {
             1
         );
 
-        let legacy_sample = &summary.recent_errors[1];
-        assert!(!legacy_sample.error_summary.contains("alice"));
-        assert!(!legacy_sample.error_summary.contains("ghp_"));
-        assert!(legacy_sample.error_summary.contains("<path>"));
-        assert!(legacy_sample.error_summary.contains("[REDACTED]"));
-        let legacy_json = serde_json::to_value(legacy_sample)?;
-        assert_eq!(legacy_json["batchSize"], 4);
-        assert_eq!(legacy_json["wireClamped"], true);
-        assert_eq!(legacy_json["rollbackTriggered"], true);
-        assert_eq!(legacy_json["driftRecovered"], 2);
-        assert_eq!(legacy_json["checksFailed"], 1);
+        let stored_sample = &summary.recent_errors[1];
+        assert!(!stored_sample.error_summary.contains("alice"));
+        assert!(!stored_sample.error_summary.contains("ghp_"));
+        assert!(stored_sample.error_summary.contains("<path>"));
+        assert!(stored_sample.error_summary.contains("[REDACTED]"));
+        let stored_json = serde_json::to_value(stored_sample)?;
+        assert_eq!(stored_json["batchSize"], 4);
+        assert_eq!(stored_json["wireClamped"], true);
+        assert_eq!(stored_json["rollbackTriggered"], true);
+        assert_eq!(stored_json["driftRecovered"], 2);
+        assert_eq!(stored_json["checksFailed"], 1);
         assert_eq!(
-            serde_json::from_value::<ErrorSample>(legacy_json)?.batch_size,
+            serde_json::from_value::<ErrorSample>(stored_json)?.batch_size,
             4
         );
         Ok(())
