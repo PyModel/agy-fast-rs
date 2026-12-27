@@ -19,7 +19,7 @@ description: >-
 3. For the live UI, check `http://127.0.0.1:4878/api/health` only if the user
    omitted `--port`, `--days`, `--since` and `--until`. Use a short timeout and no
    redirects. Reuse this listener only for HTTP 200 with a JSON object containing
-   `ok: true`, `dashboardApi: "agy-fast/v2"` and `defaultWindow: true`.
+   `ok: true`, `service: "agy-fast"` and `defaultWindow: true`.
 4. If a new listener is needed, leave existing listeners alone. Launch
    `<bin> dashboard --no-open <args>` in the background. Include `--no-open`
    exactly once regardless of the user's browser preference. The binary chooses

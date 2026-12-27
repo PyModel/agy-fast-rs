@@ -24,10 +24,10 @@ pub const DEFAULT_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Hard single-line byte cap for any emitted NDJSON record.
 pub const MAX_EVENT_LINE_BYTES: usize = 2048;
 
-// Prefix the stream name so an old process cannot match new segments
-// with its rotation or prune glob.
-pub const ACTIVE_SEGMENT_NAME: &str = "v2-events.jsonl";
-pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "v2-hook-attributions.jsonl";
+/// Active NDJSON segment for tool call events and gap markers.
+pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
+/// Separate active NDJSON segment for `PostToolUse` `hook_attribution` observations.
+pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "hook-attributions.jsonl";
 
 #[derive(Clone, Copy)]
 struct SegmentStream {
@@ -38,14 +38,14 @@ struct SegmentStream {
 
 const EVENTS_STREAM: SegmentStream = SegmentStream {
     active_name: ACTIVE_SEGMENT_NAME,
-    rotated_prefix: "v2-events.",
-    lock_name: ".v2-rotate.lock",
+    rotated_prefix: "events.",
+    lock_name: ".rotate.lock",
 };
 
 const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
     active_name: HOOK_ATTRIBUTION_SEGMENT_NAME,
-    rotated_prefix: "v2-hook-attributions.",
-    lock_name: ".v2-rotate-hook-attr.lock",
+    rotated_prefix: "hook-attributions.",
+    lock_name: ".rotate-hook-attr.lock",
 };
 
 /// Resolved telemetry directory and its strict ownership chain.
@@ -684,12 +684,12 @@ mod tests {
             let markers =
                 [1, 2, 3].map(|n| TelemetryEvent::gap_marker("ws:aabbccddeeff".to_owned(), n));
             std::fs::write(
-                dir.path().join("v2-events.old.jsonl"),
+                dir.path().join("events.old.jsonl"),
                 serde_json::to_vec(&markers[0])?,
             )?;
             std::fs::write(&active, serde_json::to_vec(&markers[1])?)?;
             let mut before_rotation = Some(inspect_store(&paths));
-            std::fs::rename(&active, dir.path().join("v2-events.rotated.jsonl"))?;
+            std::fs::rename(&active, dir.path().join("events.rotated.jsonl"))?;
             if recreate {
                 std::fs::write(&active, serde_json::to_vec(&markers[2])?)?;
             }
@@ -711,7 +711,7 @@ mod tests {
         let mut attempts = 0;
         let result = super::read_stable_segments(|| {
             attempts += 1;
-            let file = dir.path().join(format!("v2-events.{attempts}.jsonl"));
+            let file = dir.path().join(format!("events.{attempts}.jsonl"));
             assert!(std::fs::write(file, "").is_ok());
             super::list_verified_segments_checked(dir.path(), None)
         });

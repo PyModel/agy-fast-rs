@@ -727,6 +727,8 @@ fn mcp_call_in_conversation_keeps_mcp_reminder_despite_large_cli_skills() -> Tes
 fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
 
+    use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;
     let crowded = home.join("crowded-gemini");
@@ -741,6 +743,12 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
     let run_pre_with_mock = |conv: &str, ver: &str| -> Result<String, Box<dyn std::error::Error>> {
         fs::write(&mock_agy, format!("#!/bin/sh\necho '{ver}'\n"))?;
         fs::set_permissions(&mock_agy, fs::Permissions::from_mode(0o755))?;
+        // Warm the newly written script once so macOS first-exec scan latency does not
+        // consume routing-hook's 250 ms version-probe budget; this does not touch the
+        // routing-hook version cache.
+        let _ = Command::new(&mock_agy)
+            .arg("--version")
+            .output_busy_retry()?;
         for _ in 0..3 {
             post(
                 &home,

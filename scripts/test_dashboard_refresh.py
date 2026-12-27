@@ -283,10 +283,10 @@ class DashboardRefreshTests(unittest.TestCase):
                 scenario = SCENARIOS["custom_window"].replace("WINDOW", json.dumps(window))
                 self.check(
                     "custom_window", scenario=scenario, selection="", selected="30d",
-                    urls=["/api/v2/snapshot", "/api/v2/snapshot?days=all", "/api/v2/snapshot",
-                          "/api/v2/snapshot?tool=b", "/api/v2/snapshot?days=all&tool=b", "/api/v2/snapshot?tool=b",
-                          "/api/v2/snapshot?days=30&tool=b"],
-                    events=["/api/v2/events", "/api/v2/events?tool=b", "/api/v2/events?days=30&tool=b"],
+                    urls=["/api/snapshot", "/api/snapshot?days=all", "/api/snapshot",
+                          "/api/snapshot?tool=b", "/api/snapshot?days=all&tool=b", "/api/snapshot?tool=b",
+                          "/api/snapshot?days=30&tool=b"],
+                    events=["/api/events", "/api/events?tool=b", "/api/events?days=30&tool=b"],
                 )
 
     def test_empty_export_stays_offline(self) -> None:

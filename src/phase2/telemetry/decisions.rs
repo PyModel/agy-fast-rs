@@ -398,7 +398,7 @@ mod tests {
         error: Option<&str>,
     ) -> TelemetryEvent {
         serde_json::from_value(json!({
-            "v": 1, "ts_ms": hour * HOUR_MS, "surface": surface, "tool": tool, "ws": "ws:1",
+            "v": crate::utils::telemetry::TELEMETRY_SCHEMA_VERSION, "ts_ms": hour * HOUR_MS, "surface": surface, "tool": tool, "ws": "ws:1",
             "total_us": total_us, "batch_size": 3, "ok": error.is_none(), "error_code": error,
         }))
         .unwrap_or_else(|err| unreachable!("sample event: {err}"))

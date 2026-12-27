@@ -168,7 +168,7 @@ fn d3_a_torn_tail_from_a_short_write_does_not_swallow_the_next_event() -> TestRe
     let mut f = fs::OpenOptions::new()
         .append(true)
         .open(dir.join(ACTIVE_SEGMENT_NAME))?;
-    f.write_all(br#"{"v":2,"ts_ms":17978"#)?;
+    f.write_all(br#"{"v":1,"ts_ms":17978"#)?;
     drop(f);
 
     let next = serialize_event_bounded(&mcp_event("apply_edits", &home)).ok_or("serialize")?;

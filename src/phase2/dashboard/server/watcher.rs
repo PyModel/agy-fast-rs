@@ -182,8 +182,8 @@ mod tests {
     use super::compute_telemetry_fingerprint;
 
     #[test]
-    fn fingerprint_tracks_both_streams_across_rotation_and_ignores_old_files() -> std::io::Result<()>
-    {
+    fn fingerprint_tracks_both_streams_across_rotation_and_ignores_non_segments()
+    -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let telem = dir.path().join("telemetry");
         fs::create_dir_all(&telem)?;
@@ -199,21 +199,20 @@ mod tests {
         let initial = compute_telemetry_fingerprint(&sources);
         assert_eq!(initial.file_count, 0);
         for name in [
-            "events.jsonl",
-            "events.1700000000.abcdef.jsonl",
-            "hook-attributions.jsonl",
-            "hook-attributions.1700000000.abcdef.jsonl",
+            ".rotate.lock",
             ".rotate-hook-attr.lock",
+            "notes.txt",
+            "events.jsonl.bak",
         ] {
             fs::write(telem.join(name), b"{}\n")?;
         }
         assert_eq!(compute_telemetry_fingerprint(&sources), initial);
 
         for (active, rotated) in [
-            (ACTIVE_SEGMENT_NAME, "v2-events.1700000000.abcdef.jsonl"),
+            (ACTIVE_SEGMENT_NAME, "events.1700000000.abcdef.jsonl"),
             (
                 HOOK_ATTRIBUTION_SEGMENT_NAME,
-                "v2-hook-attributions.1700000000.abcdef.jsonl",
+                "hook-attributions.1700000000.abcdef.jsonl",
             ),
         ] {
             let before = compute_telemetry_fingerprint(&sources);

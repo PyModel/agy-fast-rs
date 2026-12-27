@@ -126,21 +126,14 @@ fn benchmark_suggest_reports_telemetry_coverage_with_matching_transcript() -> Te
             Ok((payload, String::from_utf8(md.stdout)?))
         };
 
-    // An upgrade leaves the prior stream on disk. Only matching current calls count.
-    let old = json!({"v": 1, "ts_ms": 1_797_724_800_000_u64, "surface": "mcp", "tool": "apply_edits",
-        "ws": "ws:old", "total_us": 800_000, "batch_size": 2, "ok": true});
-    fs::write(
-        telem_dir.join("events.jsonl"),
-        format!("{old}\n").repeat(10),
-    )?;
+    // An empty telemetry store must report noCalls instead of claiming healthy telemetry.
     let (payload, md) = suggest("1", &telem_dir)?;
     assert!(!md.contains("looks healthy"), "{md} {payload}");
     assert!(md.contains("Telemetry checks unavailable"), "{md}");
     assert_eq!(payload["telemetryCoverage"]["status"], "noCalls");
 
-    let mut event = old;
-    event["v"] = json!(TELEMETRY_SCHEMA_VERSION);
-    event["ts_ms"] = json!(1_600_000_000_000_u64);
+    let mut event = json!({"v": TELEMETRY_SCHEMA_VERSION, "ts_ms": 1_600_000_000_000_u64, "surface": "mcp", "tool": "apply_edits",
+        "ws": "ws:old", "total_us": 800_000, "batch_size": 2, "ok": true});
     write_telemetry_events(&telem_dir, std::slice::from_ref(&event))?;
     let (payload, md) = suggest("1", &telem_dir)?;
     assert_eq!(payload["telemetryCoverage"]["status"], "noCalls");

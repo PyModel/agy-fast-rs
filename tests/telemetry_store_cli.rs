@@ -54,7 +54,7 @@ fn reject_ignored_or_conflicting_prune_options_before_touching_either_stream() -
     let store = home.path().join("store");
     let active = store.join(ACTIVE_SEGMENT_NAME);
     let hook = store.join(HOOK_ATTRIBUTION_SEGMENT_NAME);
-    let rotated = store.join("v2-events.older.jsonl");
+    let rotated = store.join("events.older.jsonl");
     fs::File::create(&rotated)?
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
     fs::write(&hook, "marker\n")?;
@@ -154,7 +154,7 @@ fn malformed_and_oversized_lines_do_not_hide_later_records() -> TestResult {
 fn one_unreadable_segment_invalidates_the_export() -> TestResult {
     let home = tempfile::tempdir()?;
     fixture(home.path(), 1)?;
-    fs::create_dir(home.path().join("store/v2-events.older.jsonl"))?;
+    fs::create_dir(home.path().join("store/events.older.jsonl"))?;
     let out = telemetry(home.path(), &["export"])?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(out.stdout, b"");
@@ -307,57 +307,47 @@ fn unresolved_store_is_visible_in_both_reports() -> TestResult {
 }
 
 #[test]
-fn upgrade_starts_empty_and_only_tracks_current_writers() -> TestResult {
+fn incompatible_records_report_corruption_until_pruned() -> TestResult {
     let home = tempfile::tempdir()?;
     let root = home.path();
     let store = root.join("store");
     fs::create_dir(&store)?;
-    let old = [
-        "events.jsonl",
-        "events.42.old.jsonl",
-        "hook-attributions.jsonl",
-        "hook-attributions.42.old.jsonl",
-    ];
-    let legacy = r#"{"v":1,"ts_ms":1,"surface":"mcp","tool":"apply_edits","ws":"old","total_us":1,"ok":false,"error_code":"timeout"}"#;
-    for name in old {
-        fs::write(store.join(name), legacy)?;
-    }
+    let non_segment = store.join("notes.txt");
+    fs::write(&non_segment, "keep me\n")?;
+    let bad_hook = r#"{"v":1,"ts_ms":1,"surface":"hook","tool":"hook_attribution","ws":"old","total_us":0,"ok":true,"observed_tool":"batch_search"}"#;
+    fs::write(
+        store.join(HOOK_ATTRIBUTION_SEGMENT_NAME),
+        format!("{bad_hook}\n"),
+    )?;
     let summary = || -> Result<Value, Box<dyn std::error::Error>> {
         let out = telemetry(root, &["summary", "--json"])?;
         assert!(out.status.success(), "{out:?}");
         Ok(serde_json::from_slice::<Value>(&out.stdout)?["summary"].clone())
     };
-    let empty = summary()?;
-    assert_eq!(empty["calls"], 0);
-    assert_eq!(empty["filesRead"], 0);
-    assert_eq!(empty["corruptLines"], 0);
+    let before = summary()?;
+    assert_eq!(before["calls"], 0);
+    assert_eq!(before["filesRead"], 1);
+    assert_eq!(before["corruptLines"], 1);
     fs::write(root.join("sample.rs"), "fn example() {}\n")?;
-    for calls in 1..=2 {
-        let out = agy(root)
-            .args(["--cli", "slice", "sample.rs:1-1"])
-            .output_busy_retry()?;
-        assert!(out.status.success(), "{out:?}");
-        // An older MCP process can continue writing after another process upgrades.
-        writeln!(
-            fs::OpenOptions::new()
-                .append(true)
-                .open(store.join("events.jsonl"))?,
-            "\n{legacy}"
-        )?;
-        let report = summary()?;
-        assert_eq!(report["calls"], calls);
-        assert_eq!(report["errors"], 0);
-        assert_eq!(report["filesRead"], 1);
-        assert_eq!(report["corruptLines"], 0);
-    }
+    let out = agy(root)
+        .args(["--cli", "slice", "sample.rs:1-1"])
+        .output_busy_retry()?;
+    assert!(out.status.success(), "{out:?}");
+    let with_call = summary()?;
+    assert_eq!(with_call["calls"], 1);
+    assert_eq!(with_call["filesRead"], 2);
+    assert_eq!(with_call["corruptLines"], 1);
     let out = telemetry(root, &["prune", "--all", "--json"])?;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout)?["removedFiles"],
-        1
+        2
     );
-    assert_eq!(summary()?["calls"], 0);
-    assert!(old.iter().all(|name| store.join(name).is_file()));
+    let after = summary()?;
+    assert_eq!(after["calls"], 0);
+    assert_eq!(after["filesRead"], 0);
+    assert_eq!(after["corruptLines"], 0);
+    assert_eq!(fs::read_to_string(&non_segment)?, "keep me\n");
     Ok(())
 }
 
@@ -368,7 +358,7 @@ fn unsupported_versions_never_enter_a_current_stream() -> TestResult {
     fs::create_dir(&store)?;
     let mut data = Vec::new();
     let mut event = TelemetryEvent::gap_marker("ws:test".to_owned(), 43);
-    for version in [0, 1, TELEMETRY_SCHEMA_VERSION + 1] {
+    for version in [0, TELEMETRY_SCHEMA_VERSION + 1, u8::MAX] {
         event.v = version;
         assert!(serialize_event_bounded(&event).is_none());
         writeln!(data, "{}", serde_json::to_string(&event)?)?;

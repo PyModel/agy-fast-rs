@@ -69,8 +69,8 @@ pub(super) fn known_failure(tool: &str, lower: &str) -> Option<&'static str> {
         .split_once("\n\napplied")
         .map_or(lower, |(errors, _)| errors);
     let mut code = None;
-    // Stored summaries have just the header and first bullet. Raw replies may
-    // include retry instructions, multiple bullets and successful file names.
+    // Short diagnostics collapse the header and first bullet onto one line; raw replies
+    // may include retry instructions, multiple bullets, and successful file names.
     for line in failed.lines().filter_map(|line| {
         line.strip_prefix("- ")
             .or_else(|| line.split_once("): - ").map(|(_, bullet)| bullet))

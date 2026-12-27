@@ -1,19 +1,16 @@
-# Fresh local telemetry on upgrade
+# Telemetry schema simplification and dashboard health verification
 
-Branch `fix/telemetry-clean-start` from `d262865`. Start each local store empty on the first upgraded run. Scope ends at the PR and its checks.
+Branch `fix/telemetry-clean-start` from `d262865`. Simplify local telemetry to one clean schema without `v2` naming or backward-compatibility shims. Scope ends at the PR and its checks.
 
-- [x] F01. Isolate new calls, losses and hook observations from earlier writers, reads, pruning, rotations and dashboard updates.
-- [x] F02. Validate the schema, hook transport and record size. Remove historical error and latency inference. Preserve measured verification time and failure accounting.
-- [x] V01. Two temporary profiles passed mixed writes, restarts and pruning in both directions. Chromium verified the cutoff, clear, reload and restore. The local gate passed 786 Rust tests and 84 Python tests.
-- D01. Prefix both streams and their locks. A suffix overlaps old rotation patterns. There is no import, deletion or first-run flag.
-- D02. Scope the error cutoff to the same generation. Keep other dashboard preferences and transcript history separate.
-- D03. Use recorded errors and measured net latency. A shortened summary or compressed response cannot prove the cause or duration.
-- [x] F03. Require a matching dashboard API and a default window before reuse. Version both live endpoints. Stop refresh on a server change and ask for a reload.
-- [x] F04. Report telemetry coverage in tuning advice. Do not infer health from an empty recommendation list.
-- D04. Keep live requests on one API generation. Reject incompatible responses before rendering data or applying a browser cutoff.
-- [x] F05. Start the bundled dashboard with browser launch suppressed. Verify the listener before opening it. Retry a refused event stream without discarding pending snapshots.
-- D05. Run the cold routing probe first, before other tests compete with its 250 ms deadline. Keep the production timeout and every assertion.
-- V02. Record the release replay and hosted results on the PR for the tested commit.
+- [x] F01. Keep canonical unversioned telemetry streams (`events.jsonl`, `hook-attributions.jsonl`, `.rotate.lock`, `.rotate-hook-attr.lock`) and dashboard cutoff key (`agy_fast_errors_through`).
+- [x] F02. Enforce strict single-schema validation (`TELEMETRY_SCHEMA_VERSION = 1`), hook transport (`observed_surface`), stream separation, and exact `MAX_EVENT_LINE_BYTES` framing. Remove historical error and latency inference while preserving measured verification time and failure accounting.
+- [x] F03. Serve canonical `/api/snapshot` and `/api/events`, expose `service: "agy-fast"` and `defaultWindow` on `/api/health`, and verify the listener before opening the browser.
+- [x] F04. Report `telemetryCoverage` in `benchmark suggest` without inferring health from an empty recommendation list.
+- [x] F05. Start the bundled dashboard with `--no-open`, verify `/api/health` before opening it, and retry a closed SSE stream without discarding pending snapshots.
+- D01. Use a clean single schema with zero `v2` naming and zero legacy compatibility shims; users upgrading across breaking schema changes can clear old records with `agy-fast telemetry prune --all`.
+- D02. Use recorded producer error codes and measured net latency instead of inferring causes or durations from truncated summaries or response compression.
+- D03. Run the cold routing probe first in `.config/nextest.toml` before parallel process tests compete with its 250 ms deadline.
+- [ ] V01. Pass `./scripts/check.sh`, release offline verification, `/code-review`, and `/pulse` CI verification on PR #100.
 
 # Telemetry integrity and edit diagnostics
 

@@ -43,8 +43,7 @@ pub use writer::{
 };
 
 /// Current NDJSON telemetry event schema version.
-/// Version 2 records producer outcomes. Never infer their cause from a shortened summary.
-pub const TELEMETRY_SCHEMA_VERSION: u8 = 2;
+pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 

@@ -902,19 +902,18 @@ fn attribution_streams_reject_misplaced_records_and_only_prune_current_files() -
     for name in [
         ACTIVE_SEGMENT_NAME,
         HOOK_ATTRIBUTION_SEGMENT_NAME,
-        "v2-events.1700000000.abcdef.jsonl",
-        "v2-hook-attributions.1700000000.abcdef.jsonl",
+        "events.1700000000.abcdef.jsonl",
+        "hook-attributions.1700000000.abcdef.jsonl",
     ] {
         assert!(is_telemetry_segment_name(name), "{name}");
     }
+    for non_segment in [".rotate.lock", ".rotate-hook-attr.lock"] {
+        assert!(!is_telemetry_segment_name(non_segment), "{non_segment}");
+    }
     let ignored = [
-        "events.jsonl",
-        "events.1700000000.abcdef.jsonl",
-        "hook-attributions.jsonl",
-        "hook-attributions.1700000000.abcdef.jsonl",
-        ".rotate.lock",
-        ".rotate-hook-attr.lock",
         "notes.txt",
+        "events.jsonl.bak",
+        "hook-attributions.jsonl.bak",
     ];
     let normal = build_event(
         TelemetrySurface::Mcp,
@@ -960,7 +959,7 @@ fn attribution_streams_reject_misplaced_records_and_only_prune_current_files() -
             let name = entry.file_name();
             let name = name.to_string_lossy();
             name != HOOK_ATTRIBUTION_SEGMENT_NAME
-                && name.starts_with("v2-hook-attributions.")
+                && name.starts_with("hook-attributions.")
                 && is_telemetry_segment_name(&name)
         })
         .count();

@@ -122,13 +122,13 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。读取存储失败时，遥测 CLI 只返回完整读取的存储数据，在标准错误流中发出警告，并以状态码 1 退出。部分报告不提供调优建议。仪表盘和 doctor 会标明数据不完整。格式错误的记录单独计数。
 
-更新后的插件为每个用户配置首次使用带有 `v2-` 前缀的新文件时，本地遥测从零开始，后续运行继续使用这些记录。插件会忽略旧版文件，清理时也不会删除它们。仪表板默认显示所有新错误。编辑规划器会在摘要被截短前记录错误原因。搜索完成但没有匹配项时，仍计为有效回答。搜索被跳过或中断且没有匹配项时，不计入节省量。
+编辑规划器会在摘要被截短前记录错误原因。搜索完成但没有匹配项时，仍计为有效回答。搜索被跳过或中断且没有匹配项时，不计入节省量。
 
 命令退出、因信号终止或超时均计为检查结果。无法启动、被取消或未运行的命令不计入节省的往返次数。命令含有 NUL 字节时，工具会在执行任何检查或编辑之前拒绝整个请求。
 
 使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这两个选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 
-钩子将归因记录单独写入 `v2-hook-attributions.jsonl`，与 `v2-events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
+钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 
 钩子记录包含观测到的调用方式。按 MCP 或 CLI 筛选时，钩子记录与直接调用分开显示。`hookSessionCorrelatedCalls` 统计带有会话哈希键的钩子记录。钩子记录不会增加调用次数，也不会根据时间戳为并发请求推断模型。
 
@@ -148,11 +148,11 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 在宽屏上，点击标志旁的菜单按钮可将侧边栏折叠为图标或展开。在窄屏（`920 px` 及以下）上，菜单默认关闭；点击菜单按钮可打开或关闭导航，选择分区后菜单也会自动关闭。
 
-在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。不同版本的遥测文件使用各自的截止时间。实时页面使用 `/api/v2/snapshot` 和 `/api/v2/events`。如果服务器切换了遥测版本，请从当前运行的插件重新打开仪表板。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
+在 **Diagnostics → Errors** 中，点击 **Clear old errors** 会隐藏列表中最新时间戳及之前的所有错误，适用于所有筛选条件。点击 **Show all errors** 可恢复显示。浏览器会为相同的地址和端口记住此时间戳。实时页面使用 `/api/snapshot` 和 `/api/events`。新错误、跳过的文件和读取失败仍会点亮 Diagnostics 提示圆点（窄屏菜单关闭时会同步显示在菜单按钮上）。计数、遥测文件和导出内容保持不变。在离线报告中，刷新页面即可恢复显示。
 
 点击任意错误行末尾的臭虫图标，或点击 **Errors** 标题栏中的 **Report issue**，即可在本地起草 GitHub 问题报告。弹窗会在数据离开 `127.0.0.1` 之前让您审阅并编辑标题、Markdown 正文与可选上下文；若草稿中出现疑似路径、邮箱或凭据片段会发出提示，提供相似问题检索链接与离线可用的复制功能，并在链接超出 GitHub URL 长度预算时自动切换为短链接并提示粘贴。实时 SSE 刷新不会打断正在编辑的弹窗，且在离线 `--export` 报告中同样可用，不会修改任何本地遥测文件。
 
-已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用在 `/api/health` 中标识为 `agy-fast/v2` 的默认时间窗口服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
+已安装的插件还会在 Antigravity App、IDE 和 `agy` CLI 中注册 **`/token-dashboard`** 斜杠命令（`skills/token-dashboard/SKILL.md`）。运行 `/token-dashboard` 可复用在 `/api/health` 验证通过的默认时间窗口 `agy-fast` 服务器；也可以传入 `/token-dashboard --days 30` 或 `/token-dashboard --export report.html` 等参数，以指定参数启动本地服务器。
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
@@ -214,7 +214,7 @@ agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
 
-`benchmark suggest --json` 通过 `telemetryCoverage.status` 报告遥测覆盖情况，取值为 `analyzed`、`partial`、`noCalls`、`disabled` 或 `readError`。前两种状态还会显示匹配的调用次数。即使转录中已有会话，新存储中也可能尚无调用记录。建议列表为空不代表遥测检查已通过。
+`benchmark suggest --json` 通过 `telemetryCoverage.status` 报告遥测覆盖情况，取值为 `analyzed`、`partial`、`noCalls`、`disabled` 或 `readError`。前两种状态还会显示匹配的调用次数。即使转录中已有会话，存储中也可能没有匹配的调用记录。建议列表为空不代表遥测检查已通过。
 
 ## MCP 协议能力
 
