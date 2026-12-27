@@ -676,7 +676,7 @@
         const hr=await fetch("/api/health",{cache:"no-store",signal});
         if(hr.status===404){if(!signal.aborted)stopLive();throw new Error("HTTP 404")}
         if(!hr.ok)throw new Error("HTTP "+hr.status);
-        const h=await hr.json().catch(()=>null);
+        const h=await hr.json().catch(e=>{if(e instanceof SyntaxError||e?.name==="SyntaxError")return null;throw e});
         if(!h||h.ok!==true||h.service!=="agy-fast"){
           if(!signal.aborted)stopLive();
           throw new Error("Incompatible dashboard server");
@@ -777,14 +777,15 @@
       if(typeof EventSource==="undefined")return;
       closeStream();
       const q=qs(),es=S.es=new EventSource("/api/events"+(q?"?"+q:""));
-      on(es,"progress",e=>{if(S.es!==es)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
+      on(es,"progress",e=>{if(S.es!==es||!S.verified)return;try{const p=JSON.parse(e.data);pg(p,p.done?"ready":"scanning");if(!p.done)st("scanning","Scanning")}catch{}});
       // The server sends this for each connection too. So a reconnect also refreshes the page when a
       // new server process reports the same version numbers as the old one.
       on(es,"versions",()=>{if(S.es===es)feed.mark()});
       es.onopen=()=>{
         if(S.es!==es)return;
+        if(!S.verified)feed.mark();
         feed.wake();
-        if(S.snap){er("");const sc=S.snap.transcriptStatus==="scanning";st(sc?"scanning":"live",sc?"Scanning":"Live")}
+        if(S.verified&&S.snap){er("");const sc=S.snap.transcriptStatus==="scanning";st(sc?"scanning":"live",sc?"Scanning":"Live")}
       };
       es.onerror=()=>{
         if(S.es!==es)return;

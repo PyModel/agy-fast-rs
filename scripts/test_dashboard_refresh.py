@@ -16,7 +16,7 @@ APP_JS = Path(__file__).resolve().parent.parent / "src/phase2/dashboard/assets/a
 HARNESS = r"""
 let now = 0, timers = [], nextId = 1, latency = 20, calendarLatency = 20, failing = false;
 let version = 1, shown = 0, running = 0, stream = null, visibility = null, calendar = null, embedded = null;
-const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0};
+const log = {starts: [], ends: [], rendered: 0, overlap: 0, calendars: [], calendarsRunning: 0, calendarOverlap: 0, errors: 0, uiUpdates: 0};
 const setTimeout = (f, ms) => (timers.push({id: nextId, at: now + Math.max(ms || 0, 0), f}), nextId++);
 const clearTimeout = id => { timers = timers.filter(t => t.id !== id); };
 const performance = {now: () => now}, D = {hidden: false}, node = {options: []}, FS = [], urls = [], events = [];
@@ -25,15 +25,19 @@ const LS = () => null, synT = () => {}, bind = () => {};
 class Option { constructor(text, value) { this.text = text; this.value = value; } }
 const A = (node, option) => node.options.push(option);
 const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; };
-const syncDd = () => {}, st = () => {}, pg = () => {}, er = x => { if (x) log.errors++; };
+const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scanning") log.uiUpdates++; }, pg = () => { log.uiUpdates++; }, er = x => { if (x) log.errors++; };
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
 const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ };
-let missingApi = false, healthService = "agy-fast";
+let missingApi = false, healthService = "agy-fast", healthError = null;
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
     if (failing) throw new Error("no reply");
+    if (healthError) {
+      const err = healthError;
+      return {ok: true, status: 200, json: async () => { throw err; }};
+    }
     return {ok: true, status: 200, json: async () => (healthService ? {ok: true, service: healthService} : {ok: true})};
   }
   urls.push(url);
@@ -84,7 +88,7 @@ const current = () => shown === version && S.snap?.filter === (S.f.tool || null)
 const calendarCurrent = () => S.cal === calendar && calendar?.version === version && calendar.filter === (S.f.tool || null);
 const idle = async () => { const before = log.starts.length; await advance(120000); return log.starts.length === before && !timers.length; };
 const waits = () => log.starts.slice(1).map((t, i) => t - log.ends[i]);
-const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = 0; };
+const start = async () => { go(); connect(); await advance(2000); log.starts = []; log.ends = []; log.overlap = log.rendered = log.uiUpdates = 0; };
 """
 
 SCENARIOS = {
@@ -105,6 +109,15 @@ SCENARIOS = {
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
     "missing_snapshot": "await start(); missingApi = true; change(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "foreign_html_health": "await start(); healthError = new SyntaxError(\"Unexpected token '<'\");"
+    " stream.onerror(); connect(); await advance(5000);"
+    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, idle: await idle()};",
+    "foreign_sse_no_versions": "await start(); healthService = null; stream.onerror(); log.uiUpdates = 0;"
+    " stream.onopen(); stream.listeners.progress({data: JSON.stringify({done: false})}); await advance(5000);"
+    " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, uiUpdates: log.uiUpdates, idle: await idle()};",
+    "interrupted_health": "await start(); healthError = new TypeError('terminated'); stream.onerror();"
+    " version = 'after restart'; connect(); await advance(1500); const keptTrying = S.es !== null;"
+    " healthError = null; await advance(5000); return {keptTrying, current: current(), idle: await idle()};",
     "stream_full": "await start(); latency = 1000; change(); await advance(300); const first = stream;"
     " stream.readyState = EventSource.CLOSED; stream.onerror(); await advance(1000);"
     " const finished = current() && log.rendered === 1 && log.overlap === 1;"
@@ -227,9 +240,10 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("stream_retry", fresh=True, overlap=1)
 
     def test_incompatible_server_stops_updates(self) -> None:
-        for scenario in ("old_daemon", "old_stream", "missing_snapshot"):
+        for scenario in ("old_daemon", "old_stream", "missing_snapshot", "foreign_html_health"):
             with self.subTest(scenario=scenario):
                 self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)
+        self.check("foreign_sse_no_versions", rendered=0, errors=1, stopped=True, uiUpdates=0, idle=True)
 
     def test_an_initially_hidden_page_defers_both_requests(self) -> None:
         self.check("hidden_initial", pages=0, calendars=0, shown=1, current=True, calendar=True)
@@ -245,6 +259,7 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("backoff", waits=steps)
         self.check("backoff_with_events", waits=steps)
         self.check("recovers", fresh=True, wait=500)
+        self.check("interrupted_health", keptTrying=True, current=True, idle=True)
         self.check("reconnect_ends_backoff", fetches=1, current=True)
         self.check("shown_page_ends_backoff", waits=[500, 1000, 2000])
         self.check("new_filters_end_backoff", waits=[500, 1000, 2000])
