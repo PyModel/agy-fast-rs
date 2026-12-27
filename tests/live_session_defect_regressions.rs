@@ -12,7 +12,9 @@ use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_s
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::tools::read_slices::run_quick_outline;
 use agy_fast::utils::snapshot::format_rule_limit_notice_with_limit;
-use agy_fast::utils::telemetry::{HOOK_ATTRIBUTION_TOOL, TelemetryEvent, hash_workspace};
+use agy_fast::utils::telemetry::{
+    HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, TelemetryEvent, hash_workspace,
+};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -419,7 +421,7 @@ async fn f3_glob_does_not_false_positive_on_star_ext_or_windows_paths() -> TestR
 
 /// F4: `routing-hook` hashes the tool call's effective target `cwd` (from MCP `Arguments.cwd`,
 /// direct `mcp_agy-fast_*` `args.cwd`, or `--cli` `cd` / `env -C` / `--cwd`) so
-/// `hook-attributions.jsonl` matches `events.jsonl` for cross-workspace calls.
+/// hook observations match primary events for cross-workspace calls.
 #[test]
 fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -719,7 +721,7 @@ fn f4_routing_hook_hashes_effective_tool_cwd_for_mcp_and_cli() -> TestResult {
         .join("cache")
         .join("agy-fast")
         .join("telemetry")
-        .join("hook-attributions.jsonl");
+        .join(HOOK_ATTRIBUTION_SEGMENT_NAME);
     let raw = fs::read_to_string(&attr_file)?;
     let events: Vec<TelemetryEvent> = raw
         .lines()

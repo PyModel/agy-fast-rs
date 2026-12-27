@@ -1,3 +1,15 @@
+# Fresh local telemetry on upgrade
+
+Branch `fix/telemetry-clean-start` from `d262865`. Start each local store empty on the first upgraded run. Scope ends at the PR and its checks.
+
+- [x] F01. Isolate new calls, losses and hook observations from earlier writers, reads, pruning, rotations and dashboard updates.
+- [x] F02. Validate the schema, hook transport and record size. Remove historical error and latency inference. Preserve measured verification time and failure accounting.
+- [x] V01. Two temporary profiles passed mixed writes, restarts and pruning in both directions. Chromium verified the cutoff, clear, reload and restore. The local gate passed 784 Rust tests and 83 Python tests.
+- D01. Prefix both streams and their locks. A suffix overlaps old rotation patterns. There is no import, deletion or first-run flag.
+- D02. Scope the error cutoff to the same generation. Keep other dashboard preferences and transcript history separate.
+- D03. Use recorded errors and measured net latency. A shortened summary or compressed response cannot prove the cause or duration.
+- V02. Record the release replay and hosted results on the PR for the tested commit.
+
 # Telemetry integrity and edit diagnostics
 
 Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline verification and PR. Keep live stores and sessions unchanged.

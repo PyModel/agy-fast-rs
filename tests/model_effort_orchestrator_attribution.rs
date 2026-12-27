@@ -501,16 +501,16 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
     );
     assert!(
         !raw_jsonl.contains(HOOK_ATTRIBUTION_TOOL),
-        "events.jsonl must remain rollback-safe without hook_attribution lines"
+        "{ACTIVE_SEGMENT_NAME} must contain no hook_attribution lines"
     );
     let hook_jsonl = fs::read_to_string(paths.telemetry_dir.join(HOOK_ATTRIBUTION_SEGMENT_NAME))?;
     assert!(
         !hook_jsonl.contains(raw_conv) && !hook_jsonl.contains(raw_root),
-        "hook-attributions.jsonl must never store raw conversation IDs"
+        "{HOOK_ATTRIBUTION_SEGMENT_NAME} must never store raw conversation IDs"
     );
 
     let read = read_events(&paths);
-    // 2 CLI batch_search + 1 session_start = 3 primary events; 3 PostToolUse markers routed to hook_attributions!
+    assert_eq!(read.corrupt_lines, 0);
     assert_eq!(
         read.events.len(),
         3,

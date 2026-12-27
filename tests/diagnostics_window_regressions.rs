@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use agy_fast::utils::telemetry::{ACTIVE_SEGMENT_NAME, TELEMETRY_SCHEMA_VERSION};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,7 +67,7 @@ fn write_telemetry_events(telem_dir: &Path, events: &[Value]) -> TestResult {
     for ev in events {
         let _ = writeln!(body, "{ev}");
     }
-    fs::write(telem_dir.join("events.jsonl"), body)?;
+    fs::write(telem_dir.join(ACTIVE_SEGMENT_NAME), body)?;
     Ok(())
 }
 
@@ -99,13 +100,13 @@ fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestR
     let mut events = Vec::new();
     for i in 0..100u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + i, "surface": "mcp", "tool": "apply_edits",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + i, "surface": "mcp", "tool": "apply_edits",
             "ws": "ws:old", "total_us": 1000, "batch_size": 2, "ok": true
         }));
     }
     for i in 0..12u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + 200 + i, "surface": "cli", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + 200 + i, "surface": "cli", "tool": "quick_outline",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
@@ -114,14 +115,14 @@ fn benchmark_suggest_applies_days_window_to_telemetry_recommendations() -> TestR
     for i in 0..10u64 {
         let is_err = i < 2;
         events.push(json!({
-            "v": 1, "ts_ms": recent_ts + i, "surface": "mcp", "tool": "apply_edits",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts + i, "surface": "mcp", "tool": "apply_edits",
             "ws": "ws:recent", "total_us": 1000, "batch_size": 2,
             "ok": !is_err, "error_code": is_err.then_some("hunk_miss")
         }));
     }
     for i in 0..12u64 {
         events.push(json!({
-            "v": 1, "ts_ms": recent_ts + 50 + i, "surface": "mcp", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts + 50 + i, "surface": "mcp", "tool": "quick_outline",
             "ws": "ws:recent", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
@@ -205,19 +206,19 @@ fn doctor_tune_uses_24h_telemetry_window_consistently() -> TestResult {
     let mut events = Vec::new();
     for i in 0..10u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + i, "surface": "cli", "tool": "quick_outline",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + i, "surface": "cli", "tool": "quick_outline",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1, "skeleton_misses": 1, "ok": true
         }));
     }
     for i in 0..3u64 {
         events.push(json!({
-            "v": 1, "ts_ms": old_ts + 50 + i, "surface": "mcp", "tool": "batch_search",
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": old_ts + 50 + i, "surface": "mcp", "tool": "batch_search",
             "ws": "ws:old", "total_us": 5000, "batch_size": 1,
             "ok": false, "error_code": "timeout"
         }));
     }
     events.push(json!({
-        "v": 1, "ts_ms": recent_ts, "surface": "mcp", "tool": "batch_search",
+        "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": recent_ts, "surface": "mcp", "tool": "batch_search",
         "ws": "ws:recent", "total_us": 1000, "batch_size": 2, "ok": true
     }));
     write_telemetry_events(&telem_dir, &events)?;

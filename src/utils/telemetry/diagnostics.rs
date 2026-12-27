@@ -1,4 +1,4 @@
-//! Producer-specific diagnostics shared by live classification and legacy reads.
+//! Producer-specific diagnostics for live classification.
 //! Only trust complete headers and failure details. Paths can contain error keywords.
 
 pub(super) fn known_failure(tool: &str, lower: &str) -> Option<&'static str> {

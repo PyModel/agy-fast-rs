@@ -28,8 +28,8 @@ use agy_fast::utils::spill::{
     write_spill_file,
 };
 use agy_fast::utils::telemetry::{
-    CallStats, ReadEventsResult, TelemetryEvent, TelemetrySurface, build_event, extract_batch_size,
-    scope_call_stats,
+    ACTIVE_SEGMENT_NAME, CallStats, ReadEventsResult, TELEMETRY_SCHEMA_VERSION, TelemetryEvent,
+    TelemetrySurface, build_event, extract_batch_size, scope_call_stats,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -487,7 +487,7 @@ fn s7_over_budget_quick_outline_and_read_slices_spill_and_record_telemetry() -> 
         "expected read_slices spill footer:\n{slice_text}"
     );
 
-    let raw_events = fs::read_to_string(telem_dir.join("events.jsonl"))?;
+    let raw_events = fs::read_to_string(telem_dir.join(ACTIVE_SEGMENT_NAME))?;
     let events: Vec<Value> = raw_events
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -710,13 +710,15 @@ fn suggest_merge_preserves_uncovered_tool_corrupted_args_warning() -> TestResult
 
     // When telemetry shows corruption on an uncovered tool (`batch_search`), even after a quiet
     // window, the merged recommendations must retain a `warn` targeting `batch_search`.
-    let make_ev =
-        |tool: &str, hour: u64, err: Option<&str>| -> Result<TelemetryEvent, serde_json::Error> {
-            serde_json::from_value(json!({
-                "v": 1, "ts_ms": hour * 3_600_000, "surface": "mcp", "tool": tool, "ws": "ws:1",
-                "total_us": 1000, "batch_size": 2, "ok": err.is_none(), "error_code": err,
-            }))
-        };
+    let make_ev = |tool: &str,
+                   hour: u64,
+                   err: Option<&str>|
+     -> Result<TelemetryEvent, serde_json::Error> {
+        serde_json::from_value(json!({
+            "v": TELEMETRY_SCHEMA_VERSION, "ts_ms": hour * 3_600_000, "surface": "mcp", "tool": tool, "ws": "ws:1",
+            "total_us": 1000, "batch_size": 2, "ok": err.is_none(), "error_code": err,
+        }))
+    };
     let mut events = vec![
         make_ev("batch_search", 1, Some("corrupted_host_args"))?,
         make_ev("batch_search", 2, Some("corrupted_host_args"))?,

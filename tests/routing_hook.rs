@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use agy_fast::utils::telemetry::ACTIVE_SEGMENT_NAME;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -612,7 +613,7 @@ fn telemetry_records_one_event_per_reminder_and_none_for_a_no_op() -> TestResult
             .join("cache")
             .join("agy-fast")
             .join("telemetry")
-            .join("events.jsonl");
+            .join(ACTIVE_SEGMENT_NAME);
         fs::read_to_string(path)
             .unwrap_or_default()
             .lines()

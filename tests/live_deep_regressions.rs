@@ -18,7 +18,9 @@ use agy_fast::phase2::installer::bundle::sync_staged_dir_in_place_atomically;
 use agy_fast::tools::apply_edits::run_apply_edits;
 use agy_fast::tools::batch_search::run_batch_search;
 use agy_fast::utils::rules_profile::render_compact_plugin_rules;
-use agy_fast::utils::telemetry::{CallStats, TelemetrySurface, build_event, scope_call_stats};
+use agy_fast::utils::telemetry::{
+    ACTIVE_SEGMENT_NAME, CallStats, TelemetrySurface, build_event, scope_call_stats,
+};
 use serde_json::{Map, Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -41,7 +43,7 @@ fn agy_cmd(home: &Path) -> Command {
 }
 
 fn read_telemetry_events(home: &Path) -> Vec<Value> {
-    let path = home.join("telemetry").join("events.jsonl");
+    let path = home.join("telemetry").join(ACTIVE_SEGMENT_NAME);
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };

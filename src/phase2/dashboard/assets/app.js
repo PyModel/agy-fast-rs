@@ -53,7 +53,7 @@
         });
       });
     },
-    errorKey = "agy_fast_errors_through",
+    errorKey = "agy_fast_v2_errors_through",
     errorView = {through: 0},
     diagOpen = {recs: false, cache: false},
     diagFold = (key, title, meta, content) => {

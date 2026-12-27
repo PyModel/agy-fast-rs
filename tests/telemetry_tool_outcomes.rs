@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
-use agy_fast::utils::telemetry::TelemetryEvent;
+use agy_fast::utils::telemetry::{ACTIVE_SEGMENT_NAME, TelemetryEvent};
 use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -21,7 +21,7 @@ fn binary(home: &Path) -> Command {
 }
 
 fn last_event(home: &Path) -> Result<TelemetryEvent, Box<dyn std::error::Error>> {
-    let log = fs::read_to_string(home.join("store/events.jsonl"))?;
+    let log = fs::read_to_string(home.join("store").join(ACTIVE_SEGMENT_NAME))?;
     Ok(serde_json::from_str(log.lines().last().ok_or("no event")?)?)
 }
 
