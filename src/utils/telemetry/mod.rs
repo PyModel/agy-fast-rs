@@ -843,12 +843,13 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
     {
         return false;
     }
-    let Some(paths) = resolve_telemetry_paths(env) else {
-        return false;
-    };
-    let cfg_path = paths.cache_dir.join("config.json");
-    if let Ok(bytes) =
-        read_regular_file_nofollow_bounded(&cfg_path, TELEMETRY_CONFIG_MAX_BYTES, false)
+    // Store availability is separate from opt-out. Writers still require resolved paths.
+    if let Some(paths) = resolve_telemetry_paths(env)
+        && let Ok(bytes) = read_regular_file_nofollow_bounded(
+            &paths.cache_dir.join("config.json"),
+            TELEMETRY_CONFIG_MAX_BYTES,
+            false,
+        )
         && let Ok(text) = std::str::from_utf8(&bytes)
         && let Ok(val) =
             serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))

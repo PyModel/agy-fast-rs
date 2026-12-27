@@ -50,8 +50,8 @@ impl IndexingSlot {
     fn take() -> Option<Self> {
         INDEXING
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-            .then_some(Self(()))
+            .ok()?;
+        Some(Self(()))
     }
 }
 
@@ -65,13 +65,19 @@ impl Drop for IndexingSlot {
 /// once per process, and only when the call searched contents inside a repository. A workspace
 /// that arrives while another one is being indexed waits for a later call.
 pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_cwd: &Path) {
+    // Detach the worker so a search never waits for indexing.
+    drop(start_indexing(args, default_cwd));
+}
+
+fn start_indexing(
+    args: &Map<String, Value>,
+    default_cwd: &Path,
+) -> Option<std::thread::JoinHandle<()>> {
     static STARTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
     if !cfg!(unix) || !searches_contents(args) {
-        return;
+        return None;
     }
-    let Some(slot) = IndexingSlot::take() else {
-        return;
-    };
+    let slot = IndexingSlot::take()?;
     let cwd = match args.get("cwd").and_then(Value::as_str) {
         Some(cwd) if !cwd.is_empty() => resolve_path(cwd, Some(default_cwd)),
         _ => default_cwd.to_path_buf(),
@@ -80,15 +86,16 @@ pub(crate) fn index_workspace_in_background(args: &Map<String, Value>, default_c
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(cwd.clone());
-    if is_new && cwd.ancestors().any(|dir| dir.join(".git").exists()) {
-        // Detached on purpose: the process never waits for it, and a failed start costs nothing.
-        let _ = std::thread::Builder::new()
-            .name("index-workspace".to_owned())
-            .spawn(move || {
-                index_workspace(&cwd, MAX_READ_BYTES);
-                drop(slot);
-            });
+    if !is_new || !cwd.ancestors().any(|dir| dir.join(".git").exists()) {
+        return None;
     }
+    std::thread::Builder::new()
+        .name("index-workspace".to_owned())
+        .spawn(move || {
+            index_workspace(&cwd, MAX_READ_BYTES);
+            drop(slot);
+        })
+        .ok()
 }
 
 fn searches_contents(args: &Map<String, Value>) -> bool {
@@ -160,18 +167,6 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
-    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if done() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
-    }
-
     #[test]
     fn binary_files_count_toward_the_read_budget() -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -208,21 +203,24 @@ mod tests {
             json!([{"type": "text", "pattern": "main"}]),
         );
 
-        let mut busy = None;
-        assert!(wait_for(|| {
-            busy = IndexingSlot::take();
-            busy.is_some()
-        }));
-        index_workspace_in_background(&args, tmp.path());
-        std::thread::sleep(Duration::from_millis(300));
+        let busy =
+            IndexingSlot::take().ok_or_else(|| std::io::Error::other("slot already busy"))?;
+        assert!(start_indexing(&args, tmp.path()).is_none());
+        assert!(
+            IndexingSlot::take().is_none(),
+            "a rejected call freed the busy slot"
+        );
         assert!(!indexed(&file), "a second indexing thread ran");
         drop(busy);
 
         // The workspace was not marked as started, so a later call indexes it.
-        assert!(wait_for(|| {
-            index_workspace_in_background(&args, tmp.path());
-            indexed(&file)
-        }));
+        let worker = start_indexing(&args, tmp.path())
+            .ok_or_else(|| std::io::Error::other("workspace did not start indexing"))?;
+        worker
+            .join()
+            .map_err(|_| std::io::Error::other("indexer panicked"))?;
+        assert!(indexed(&file));
+        assert!(start_indexing(&args, tmp.path()).is_none(), "indexed twice");
         Ok(())
     }
 }

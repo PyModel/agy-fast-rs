@@ -120,7 +120,7 @@ Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启�
 
 Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之下的目录。此时智能体的 `--cli` 调用不会留下遥测事件，也不会留下溢出文件。`benchmark analyze` 会根据会话记录统计这些调用。
 
-使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。读取存储失败时，遥测 CLI 以状态码 1 退出。仪表盘和 doctor 会标明数据不完整。格式错误的记录单独计数。
+使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。读取存储失败时，遥测 CLI 只返回完整读取的存储数据，在标准错误流中发出警告，并以状态码 1 退出。部分报告不提供调优建议。仪表盘和 doctor 会标明数据不完整。格式错误的记录单独计数。
 
 使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这两个选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 

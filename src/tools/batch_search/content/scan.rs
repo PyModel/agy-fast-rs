@@ -503,6 +503,21 @@ impl LazyDecodedBuffer {
 const MAX_CLOSE_MATCHES: u32 = 8;
 const CLOSE_BYTES: usize = 4096;
 
+/// Search complete lines in bounded chunks. A miss hands the next line back to
+/// the caller so it can check the deadline. An oversized line is scanned once.
+fn next_literal_candidate(content: &str, from: usize, regex: &Regex) -> Option<usize> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let rest = content.get(from..)?;
+    let Some(chunk) = rest.as_bytes().get(..CHUNK_BYTES) else {
+        return regex.find(rest).map(|hit| from + hit.start());
+    };
+    let Some(last) = memchr::memrchr(b'\n', chunk) else {
+        return Some(from);
+    };
+    let lines = rest.get(..=last)?;
+    Some(from + regex.find(lines).map_or(lines.len(), |hit| hit.start()))
+}
+
 /// Scans one file. When `is_over` ends the scan, the result is `SkipReason::LargeFileLimit`.
 pub(super) fn scan_file_bytes(
     abs_file: &Path,
@@ -569,6 +584,9 @@ pub(super) fn scan_file_bytes(
         (Some(finder), _) => finder
             .find(content.as_bytes().get(from..)?)
             .map(|at| from + at),
+        (None, _) if is_large && plan.can_text_ci_precheck => {
+            next_literal_candidate(content, from, &plan.regex)
+        }
         (None, Some(regex)) if close_matches.get() < MAX_CLOSE_MATCHES => {
             let found = regex.find_at(content, from)?;
             if memchr::memchr(b'\n', found.as_str().as_bytes()).is_some() {
@@ -586,6 +604,7 @@ pub(super) fn scan_file_bytes(
         OutputMode::Count | OutputMode::FilesWithMatches
     );
     let mut matched_lines: Vec<MatchedLineInfo> = Vec::new();
+    let mut lines = BTreeMap::new();
     let mut count = 0usize;
     let mut file_truncated = false;
 
@@ -641,6 +660,11 @@ pub(super) fn scan_file_bytes(
                     file_truncated = true;
                     break;
                 }
+                // No context means this is the entire excerpt. A second pass would
+                // visit every line that the candidate search just skipped.
+                if plan.context_lines == 0 {
+                    lines.insert(idx, line.to_owned());
+                }
                 let ms = Some(utf16_len(line.get(..start_b).unwrap_or("")));
                 let me = Some(utf16_len(line.get(..end_b).unwrap_or("")));
                 matched_lines.push(MatchedLineInfo {
@@ -659,10 +683,10 @@ pub(super) fn scan_file_bytes(
     let is_generated_header = has_generated_header(&rel_file, content);
     Ok(Some(ScannedFile {
         rel_file,
-        lines: if summary {
-            BTreeMap::new()
-        } else {
+        lines: if !summary && (plan.multiline || plan.context_lines > 0) {
             excerpt(content, &matched_lines, plan.context_lines)
+        } else {
+            lines
         },
         matched_lines,
         count,
@@ -733,6 +757,37 @@ mod tests {
             .map(|(n, line)| (n + 1, (*line).to_owned(), kept.contains(&n)))
             .collect();
         (!hits.is_empty()).then_some((shown, hits.len(), hits.len() > cap))
+    }
+
+    #[test]
+    fn large_literal_search_keeps_unicode_boundaries_and_checks_deadlines() -> Result<(), String> {
+        let plan = build_scan_plan(&query("text", "kelvin", false, false), 10, 0)?;
+        let mut text = "x\n".repeat(1_100_000);
+        text.push_str(&"y".repeat(70_000));
+        text.push_str("\u{212A}elvin\r\nKELVIN\n");
+        let calls = std::cell::Cell::new(0);
+        let run = |limit| {
+            calls.set(0);
+            scan_file_bytes(
+                Path::new("f"),
+                "f".to_owned(),
+                text.as_bytes(),
+                &mut LazyDecodedBuffer::Unloaded,
+                &plan,
+                &|| {
+                    calls.set(calls.get() + 1);
+                    calls.get() > limit
+                },
+            )
+        };
+        assert!(matches!(run(2), Err(SkipReason::LargeFileLimit)));
+        let found = run(64)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("missing matches")?;
+        assert_eq!(found.count, 2);
+        assert_eq!(found.matched_lines[0].line_index, 1_100_000);
+        assert_eq!(found.matched_lines[1].line_index, 1_100_001);
+        Ok(())
     }
 
     proptest! {

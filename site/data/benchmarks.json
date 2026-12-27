@@ -94,10 +94,10 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.12.2-dirty"
+      "version": "0.12.2-1-g88a28d2-dirty"
     },
-    "binaryBytes": 11067008,
-    "binaryMb": 10.55,
+    "binaryBytes": 11083504,
+    "binaryMb": 10.57,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,

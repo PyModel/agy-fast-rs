@@ -120,7 +120,7 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
-Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. A store read failure makes the telemetry CLI exit with status 1. The dashboard and doctor flag incomplete data. Malformed records count separately.
+Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. If a store read fails, the telemetry CLI returns data only from completely read stores, warns on stderr and exits with status 1. It omits tuning advice for partial reports. The dashboard and doctor flag incomplete data. Malformed records count separately.
 
 Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 

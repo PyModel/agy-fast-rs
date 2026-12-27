@@ -486,18 +486,19 @@ pub(super) async fn execute_tool_call(
     };
     let response = tool_response(&call.id, &text, is_error);
 
-    if let (Some(tx), Some(token)) = (out_tx, call.progress_token.as_ref()) {
-        emit_progress_notification(tx, token, 1, 1, call.use_content_length).await;
-    }
-
     // A shortened response cannot certify every span. Repeat it on the next delta read.
     let inline = response["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_default();
+    // Cancellation can interrupt the next send, even after the tool committed.
     if let Some(observe) = observe {
         observe(&text, inline, is_error);
     }
     let complete = !is_error && inline == text;
+    if let (Some(tx), Some(token)) = (out_tx, call.progress_token.as_ref()) {
+        emit_progress_notification(tx, token, 1, 1, call.use_content_length).await;
+    }
+
     OutgoingFrame {
         payload: response,
         use_content_length: call.use_content_length,
@@ -522,6 +523,42 @@ fn tool_response(id: &Value, text: &str, is_error: bool) -> Value {
         crate::utils::output_filter::clamp_text_to_wire_bytes(text, TOOL_WIRE_LIMIT, overhead),
     );
     response
+}
+
+#[tokio::test]
+async fn final_progress_backpressure_cannot_drop_a_completed_observation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let server = super::McpStdioServer::new(super::McpServerOptions::default());
+    let observed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&observed);
+    let call = PendingToolCall {
+        id: json!(1),
+        handler: Arc::new(move |_| {
+            let flag = Arc::clone(&flag);
+            Box::pin(async move {
+                super::on_reply(move |_, _, _| flag.store(true, Ordering::Relaxed));
+                Ok(super::McpToolResult::default())
+            })
+        }),
+        args: Map::new(),
+        wait_roots_seq: None,
+        progress_token: Some(json!(7)),
+        trace_context: super::TraceContext::default(),
+        use_content_length: false,
+        _pending_permit: Arc::clone(&server.inner.pending_tool_semaphore).try_acquire_owned()?,
+    };
+    // The first progress frame fills the channel. Drop the pending call at the second send.
+    let (tx, _rx) = mpsc::channel(1);
+    let mut task = Box::pin(execute_tool_call(&server.inner, call, Some(&tx)));
+    std::future::poll_fn(|cx| {
+        assert!(task.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(task);
+    assert!(observed.load(Ordering::Relaxed));
+    Ok(())
 }
 
 #[test]

@@ -453,13 +453,17 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         return 0;
     }
 
-    let stores = read_all_sources();
+    let mut stores = read_all_sources();
     let read_errors: usize = stores.iter().map(|s| s.read.read_errors).sum();
+    let status = u8::from(read_errors > 0);
     if read_errors > 0 {
         eprintln!(
-            "Error: incomplete telemetry ({read_errors} read errors). Check local store access."
+            "Error: incomplete telemetry ({read_errors} read errors). Only complete stores are included. Check local store access."
         );
-        return 1;
+        stores.retain(|s| s.read.read_errors == 0);
+        if !stores.iter().any(|s| s.read.files_read > 0) {
+            return status;
+        }
     }
     let read = merge_source_events(&stores);
     if subcmd == "export" {
@@ -468,7 +472,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 println!("{line}");
             }
         }
-        return 0;
+        return status;
     }
 
     if subcmd == "tail" {
@@ -506,7 +510,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 );
             }
         }
-        return 0;
+        return status;
     }
 
     let summary = match subcmd {
@@ -519,6 +523,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             let errs = &summary.recent_errors;
             if json_mode {
                 let payload = json!({
+                    "readErrors": read_errors,
                     "errors": summary.errors,
                     "errorCounts": summary.error_counts,
                     "recentErrors": errs,
@@ -576,14 +581,19 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         _ => {
-            let recs = evaluate_telemetry_decisions_with_context(
-                &summary,
-                &HostTuning::from_local_config().decision_context(""),
-            );
+            let recs = if read_errors == 0 {
+                evaluate_telemetry_decisions_with_context(
+                    &summary,
+                    &HostTuning::from_local_config().decision_context(""),
+                )
+            } else {
+                Vec::new()
+            };
             let sources = summarize_sources(&stores, &filter);
             if json_mode {
                 let payload = json!({
                     "enabled": enabled,
+                    "readErrors": read_errors,
                     "telemetryDir": paths.telemetry_dir.display().to_string(),
                     "sources": sources,
                     "summary": summary,
@@ -606,5 +616,5 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
     }
-    0
+    status
 }

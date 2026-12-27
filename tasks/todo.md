@@ -9,7 +9,9 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - [x] D01. Handle missing workspaces, collapsed edits, invalid verification and ambiguous or absent targets. Correct recognizable legacy labels on read. Never guess an edit or replay a write.
 - [x] V01. Reproduce with offline fixtures and compare read-only reports. Verify the final reply size, rolling expiry and no-write cases.
 - [x] R01. Independent review covered invalid overrides, mixed query batches, failed verification and reversed ranges. Each has a regression test.
-- [x] V02. Full gate passed with 763 Rust and 83 Python tests. Reviewed the staged diff and verified 11 MCP requests against the release binary.
+- [x] R02. Record completed calls before blocking progress sends. Distinguish opt-out from invalid paths. Keep healthy profiles available on partial failure. Assert the injected store failure.
+- [x] R03. Address the hosted macOS timeout with bounded case-insensitive literal scans. Preserve the indexing slot on rejected acquisitions. Keep concurrent search tests within the original budget.
+- [x] V02. Full gate passed with 766 Rust and 83 Python tests. Reviewed the staged diff and verified 11 MCP requests against the release binary.
 
 Track the hosted checks on the PR. No merge or installation.
 

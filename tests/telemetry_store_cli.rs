@@ -146,20 +146,43 @@ fn malformed_and_oversized_lines_do_not_hide_later_records() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn one_unreadable_segment_invalidates_the_export() -> TestResult {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir()?;
     fixture(home.path(), 1)?;
-    let segment = home.path().join("store/events.older.jsonl");
-    fs::write(&segment, "unreadable")?;
-    fs::set_permissions(&segment, fs::Permissions::from_mode(0o000))?;
-    if fs::File::open(&segment).is_err() {
-        let out = telemetry(home.path(), &["export"])?;
+    fs::create_dir(home.path().join("store/events.older.jsonl"))?;
+    let out = telemetry(home.path(), &["export"])?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, b"");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read errors"));
+    Ok(())
+}
+
+#[test]
+fn partial_reads_return_complete_profiles_with_a_failure_status() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 1)?;
+    let default = home.path().join(".gemini/cache/agy-fast");
+    fs::create_dir_all(&default)?;
+    fs::rename(home.path().join("store"), default.join("telemetry"))?;
+    let other = home.path().join("other");
+    fs::create_dir_all(other.join("cache/agy-fast"))?;
+    fs::write(other.join("cache/agy-fast/telemetry"), "not a directory")?;
+    for subcmd in ["export", "summary", "errors", "slow", "tail"] {
+        let out = agy(home.path())
+            .env_remove("AGY_FAST_CACHE_DIR")
+            .env_remove("AGY_FAST_TELEMETRY_DIR")
+            .env("GEMINI_HOME", &other)
+            .args(["telemetry", subcmd, "--json", "--tool", "batch_search"])
+            .output_busy_retry()?;
         assert_eq!(out.status.code(), Some(1), "{out:?}");
-        assert_eq!(out.stdout, b"");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("read errors"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete"));
+        let payload: Value = serde_json::from_slice(&out.stdout)?;
+        assert!(payload.to_string().contains("batch_search"), "{subcmd}");
+        if subcmd == "summary" {
+            assert_eq!(payload["readErrors"], 1);
+            assert_eq!(payload["recommendations"], json!([]));
+        }
     }
     Ok(())
 }
@@ -176,11 +199,10 @@ fn failed_deletion_counts_remaining_file_and_returns_failure() -> TestResult {
     fs::set_permissions(&store, fs::Permissions::from_mode(0o500))?;
     let out = telemetry(home.path(), &["prune", "--all", "--json"])?;
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
-    if !segment.exists() {
-        // A privileged runner can delete files in a read-only directory.
-        assert!(out.status.success());
-        return Ok(());
-    }
+    assert!(
+        segment.exists(),
+        "prune requires an unprivileged test runner"
+    );
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(out.status.code(), Some(1), "{report}");
     assert_eq!(report["failedRemovals"], 1);
@@ -263,12 +285,19 @@ fn unresolved_store_is_visible_in_both_reports() -> TestResult {
         ("dashboard", "telemetryReadErrors"),
         ("doctor", "readErrors"),
     ] {
-        let out = agy(home.path())
-            .env("AGY_FAST_TELEMETRY_DIR", "bad\nname")
-            .args([command, "--json"])
-            .output_busy_retry()?;
-        let report: Value = serde_json::from_slice(&out.stdout)?;
-        assert_eq!(report["telemetry"][key], 1, "{command}");
+        for (flag, errors) in [(None, 1), (Some("1"), 1), (Some("0"), 0)] {
+            let mut cmd = agy(home.path());
+            cmd.env_remove("AGY_FAST_TELEMETRY");
+            if let Some(value) = flag {
+                cmd.env("AGY_FAST_TELEMETRY", value);
+            }
+            let out = cmd
+                .env("AGY_FAST_TELEMETRY_DIR", "bad\nname")
+                .args([command, "--json"])
+                .output_busy_retry()?;
+            let report: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(report["telemetry"][key], errors, "{command} {flag:?}");
+        }
     }
     Ok(())
 }
