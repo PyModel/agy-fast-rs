@@ -30,13 +30,14 @@ const on = (e, t, f) => { if (e === D) visibility = f; else e.listeners[t] = f; 
 const syncDd = () => {}, st = kind => { if (kind === "live" || kind === "scanning") log.liveUiUpdates++; }, er = x => { errorBanner = x || ""; if (x) log.errors++; };
 const rCal = c => { calendar = c; };
 let defaultWindow = {days: 7, sinceMs: 1, untilMs: null}, bodyLatency = 0;
-const ren = s => { S.snap = s; shown = s.version; log.rendered++; /* render window */ /* render status */ };
-let missingApi = false, snapshot404Once = false, snapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0;
+const ren = s => { S.snap = s; void s.transcripts.totals; void s.telemetry.summary; void s.savings.measuredDirect; shown = s.version; log.rendered++; /* render window */ /* render status */ };
+let missingApi = false, snapshot404Once = false, snapshotError = null, snapshotBody = null, calSnapshotError = null, healthStatus = 200, healthOk = true, healthService = "agy-fast", healthError = null, healthLatency = 0;
 const fetch = async (url, {signal}) => {
   if (missingApi) return {ok: false, status: 404};
   if (url === "/api/health") {
     if (failing) throw new Error("no reply");
     const status = healthStatus, okField = healthOk, svc = healthService, err = healthError;
+    if (signal.aborted) throw new Error("aborted");
     if (healthLatency) await new Promise((resolve, reject) => {
       const timer = setTimeout(() => signal.aborted ? reject(new Error("aborted")) : resolve(), healthLatency);
       signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, {once: true});
@@ -49,10 +50,10 @@ const fetch = async (url, {signal}) => {
   urls.push(url);
   const params = new URL(url, "http://localhost").searchParams, days = params.get("days");
   const isCal = days === "all" && S.win !== "all";
-  const snap404 = !isCal && snapshot404Once, snapErr = !isCal ? snapshotError : null;
+  const snap404 = !isCal && snapshot404Once, snapErr = isCal ? calSnapshotError : snapshotError, snapBody = !isCal ? snapshotBody : null;
   if (snap404) snapshot404Once = false;
   const window = days ? {days: days === "all" ? null : Number(days)} : defaultWindow;
-  const data = {version, filter: params.get("tool"), window, ...(scanningSnapshot ? {transcriptStatus: "scanning", scanProgress: {done: false, totalFiles: 10, scannedFiles: 3}} : {})}, fails = failing;
+  const data = {version, filter: params.get("tool"), window, telemetry: {}, transcripts: {}, savings: {}, ...(scanningSnapshot ? {transcriptStatus: "scanning", scanProgress: {done: false, totalFiles: 10, scannedFiles: 3}} : {})}, fails = failing;
   if (isCal) {
     log.calendars.push(now);
     log.calendarOverlap = Math.max(log.calendarOverlap, ++log.calendarsRunning);
@@ -74,6 +75,7 @@ const fetch = async (url, {signal}) => {
   const result = await wait(isCal ? calendarLatency : latency);
   if (snap404) return {ok: false, status: 404};
   if (snapErr) return {ok: true, status: 200, json: async () => { throw snapErr; }};
+  if (snapBody !== null) return {ok: true, status: 200, json: async () => snapBody};
   return {ok: true, json: async () => result};
 };
 class EventSource { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor(url) { events.push(url); this.listeners = {}; this.readyState = EventSource.CONNECTING; stream = this; } close() { this.readyState = EventSource.CLOSED; } }
@@ -158,14 +160,31 @@ SCENARIOS = {
     " healthService = null; loseStream(); const hiddenOnDisconnect = !!scanBar.hidden;"
     " connect(); await advance(5000);"
     " return {wasVisible, hiddenOnDisconnect, hiddenAfterStop: !!scanBar.hidden, stopped: S.es === null, errors: log.errors, idle: await idle()};",
+    "stop_without_disconnect_hides_scan_bar": "scanningSnapshot = true; await start(); const wasVisible = !scanBar.hidden;"
+    " missingApi = true; change(); await advance(5000);"
+    " return {wasVisible, hiddenAfterStop: !!scanBar.hidden, stopped: S.es === null, idle: await idle()};",
+    "fetch_error_hides_scan_bar": "scanningSnapshot = true; await start(); const wasVisible = !scanBar.hidden;"
+    " failing = true; change(); await advance(300); const hiddenOnError = !!scanBar.hidden;"
+    " failing = false; await advance(2000);"
+    " return {wasVisible, hiddenOnError, restoredOnRecovery: !scanBar.hidden, idle: await idle()};",
     "foreign_html_snapshot": "await start(); snapshotError = new SyntaxError(\"Unexpected token '<'\"); healthError = new SyntaxError(\"Unexpected token '<'\");"
     " S.f.tool = 'b'; go(); await advance(5000);"
     " return {rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
+    "foreign_json_snapshot": "await start(); S.snap = null; snapshotBody = {ok: true}; healthService = null;"
+    " S.f.tool = 'b'; go(); await advance(5000);"
+    " return {snapStayedNull: S.snap === null, rendered: log.rendered, errors: log.errors, stopped: S.es === null, liveUiUpdates: log.liveUiUpdates, idle: await idle()};",
     "corrupt_snapshot_backs_off": "await start(); snapshotError = new SyntaxError('bad json'); change(); await advance(2000);"
     " const keptTrying = S.es !== null && log.errors >= 1; snapshotError = null; version = 'fixed'; await advance(12000);"
     " return {keptTrying, current: current(), idle: await idle()};",
+    "cal_corrupt_keeps_verified": "await start(); calSnapshotError = new SyntaxError('bad cal'); S.f.tool = 'b'; go(); connect(); await advance(500);"
+    " const stayedVerified = S.verified === 1; stream.listeners.progress({data: JSON.stringify({done: false})});"
+    " const progressAccepted = !scanBar.hidden; calSnapshotError = null; await advance(5000);"
+    " return {stayedVerified, progressAccepted, calendar: calendarCurrent(), idle: await idle()};",
     "stale_snapshot_404_across_reconnect": "await start(); latency = 1000; snapshot404Once = true; change(); await advance(300);"
     " loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
+    " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
+    "stale_transport_across_reconnect": "await start(); latency = 1000; failing = true; change(); await advance(300);"
+    " failing = false; latency = 20; loseStream(); version = 'after reconnect'; connect(); await advance(5000);"
     " return {errors: log.errors, stopped: S.es === null, current: current(), idle: await idle()};",
     "stale_health_404_across_reconnect": "await start(); healthLatency = 500; healthStatus = 404; loseStream(); connect(); await advance(200);"
     " healthStatus = 200; healthLatency = 0; version = 'after reconnect'; loseStream(); connect(); await advance(5000);"
@@ -294,6 +313,7 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("reconnect", fetches=1, current=True)
         self.check("reconnect_during_fetch", fetches=2, overlap=1, current=True)
         self.check("stale_snapshot_404_across_reconnect", errors=0, stopped=False, current=True, idle=True)
+        self.check("stale_transport_across_reconnect", errors=0, stopped=False, current=True, idle=True)
         self.check("stale_health_404_across_reconnect", errors=0, stopped=False, current=True, idle=True)
         self.check("stale_health_mismatch_across_reconnect", errors=0, stopped=False, current=True, idle=True)
 
@@ -315,6 +335,15 @@ class DashboardRefreshTests(unittest.TestCase):
                 self.check(scenario, rendered=0, errors=1, stopped=True, idle=True)
         self.check("foreign_sse_no_versions", rendered=0, errors=1, stopped=True, liveUiUpdates=0, idle=True)
         self.check("foreign_html_snapshot", rendered=0, errors=1, stopped=True, liveUiUpdates=0, idle=True)
+        self.check(
+            "foreign_json_snapshot",
+            snapStayedNull=True,
+            rendered=0,
+            errors=1,
+            stopped=True,
+            liveUiUpdates=0,
+            idle=True,
+        )
         self.check(
             "stale_health_across_error",
             activeBefore=True,
@@ -370,6 +399,13 @@ class DashboardRefreshTests(unittest.TestCase):
             errors=1,
             idle=True,
         )
+        self.check(
+            "stop_without_disconnect_hides_scan_bar",
+            wasVisible=True,
+            hiddenAfterStop=True,
+            stopped=True,
+            idle=True,
+        )
 
     def test_an_initially_hidden_page_defers_both_requests(self) -> None:
         self.check("hidden_initial", pages=0, calendars=0, shown=1, current=True, calendar=True)
@@ -387,6 +423,20 @@ class DashboardRefreshTests(unittest.TestCase):
         self.check("recovers", fresh=True, wait=500)
         self.check("interrupted_health", keptTrying=True, current=True, idle=True)
         self.check("corrupt_snapshot_backs_off", keptTrying=True, current=True, idle=True)
+        self.check(
+            "cal_corrupt_keeps_verified",
+            stayedVerified=True,
+            progressAccepted=True,
+            calendar=True,
+            idle=True,
+        )
+        self.check(
+            "fetch_error_hides_scan_bar",
+            wasVisible=True,
+            hiddenOnError=True,
+            restoredOnRecovery=True,
+            idle=True,
+        )
         self.check("reconnect_ends_backoff", fetches=1, current=True)
         self.check("shown_page_ends_backoff", waits=[500, 1000, 2000])
         self.check("new_filters_end_backoff", waits=[500, 1000, 2000])
