@@ -562,7 +562,18 @@ class ReleaseConfigTests(unittest.TestCase):
         copy, upload = workflow.index("run: cp CHANGELOG.md site/CHANGELOG.md"), workflow.index("upload-pages-artifact")
         self.assertLess(copy, upload)
         self.assertIn('workflows: ["Release"]', workflow)
+        self.assertRegex(
+            workflow,
+            r"(?m)^    if: >-\n"
+            r"      github\.event_name != 'workflow_run' \|\|\n"
+            r"      \(github\.event\.workflow_run\.conclusion == 'success' && github\.event\.workflow_run\.event == 'push'\)$",
+        )
         self.assertIn("if: needs.version.outputs.deploy == 'true'", workflow)
+
+    def test_release_please_summary_escapes_bot_token_backticks(self) -> None:
+        workflow = (release_config.ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
+        self.assertIn(r"(\`pymodel-release-bot\`)", workflow)
+        self.assertNotIn("(`pymodel-release-bot`)", workflow)
 
     def test_the_site_states_the_current_size_of_the_rules(self):
         root = release_config.ROOT
