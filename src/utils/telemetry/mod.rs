@@ -378,7 +378,7 @@ pub struct CallStats {
     decoded_batch_size: AtomicU32,
     unanswered: AtomicU32,
     all_queries_rejected: AtomicBool,
-    check_timed_out: AtomicBool,
+    check_failure: std::sync::OnceLock<&'static str>,
     edit_failure: std::sync::OnceLock<&'static str>,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
@@ -671,10 +671,20 @@ pub(crate) fn record_edit_failure(code: &'static str) {
     }
 }
 
-#[inline]
-pub(crate) fn record_check_timeout() {
+pub(crate) fn record_check_failures(count: usize, timed_out: bool, unavailable: bool) {
+    if count == 0 {
+        return;
+    }
+    record_checks_failed(u32::try_from(count).unwrap_or(u32::MAX));
     if let Some(stats) = current_call_stats() {
-        stats.check_timed_out.store(true, Ordering::Relaxed);
+        let code = if timed_out {
+            "timeout"
+        } else if unavailable {
+            "tool_error"
+        } else {
+            "non_zero_exit"
+        };
+        let _ = stats.check_failure.set(code);
     }
 }
 
@@ -721,9 +731,12 @@ pub fn build_event(
         size => size,
     };
     let answered = batch_size.saturating_sub(stats.unanswered.load(Ordering::Relaxed));
-    let read_failed =
-        answered == 0 && matches!(tool, "read_slices" | "quick_outline" | "batch_search");
-    let is_error = is_error || read_failed;
+    let unanswered_batch = answered == 0
+        && matches!(
+            tool,
+            "read_slices" | "quick_outline" | "batch_search" | "run_checks"
+        );
+    let is_error = is_error || unanswered_batch;
     let input_bytes =
         input_bytes.saturating_add(stats.external_input_bytes.load(Ordering::Relaxed));
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
@@ -739,10 +752,9 @@ pub fn build_event(
     let rollback_triggered = stats.rollback_triggered.load(Ordering::Relaxed);
     let corrupted_args = stats.corrupted_args.load(Ordering::Relaxed);
     let wire_clamped = stats.wire_clamped.load(Ordering::Relaxed);
-    // A failed check is an answer. Any other failed call and any rolled back edit has to be made
-    // again, so it saved nothing.
+    // A failed command can answer a check. A batch with no process outcomes cannot.
     let checks_failed = stats.checks_failed.load(Ordering::Relaxed);
-    let usable = usable_result(!is_error, rollback_triggered, checks_failed);
+    let usable = answered > 0 && usable_result(!is_error, rollback_triggered, checks_failed);
     let round_trips_saved = if usable {
         answered.saturating_sub(1)
     } else {
@@ -753,7 +765,7 @@ pub fn build_event(
     } else {
         0
     };
-    let (error_code, error_summary) = if read_failed {
+    let (error_code, error_summary) = if unanswered_batch {
         let code = if stats.all_queries_rejected.load(Ordering::Relaxed) {
             "protocol_error"
         } else {
@@ -766,11 +778,11 @@ pub fn build_event(
     {
         redact::diagnostic(code, output_text)
     } else if is_error && checks_failed > 0 && !rollback_triggered {
-        let code = if stats.check_timed_out.load(Ordering::Relaxed) {
-            "timeout"
-        } else {
-            "non_zero_exit"
-        };
+        let code = stats
+            .check_failure
+            .get()
+            .copied()
+            .unwrap_or("non_zero_exit");
         redact::diagnostic(code, output_text)
     } else {
         classify_error(

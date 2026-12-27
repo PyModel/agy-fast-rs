@@ -6,6 +6,14 @@ pub(crate) mod context_pack;
 pub mod read_slices;
 pub mod run_checks;
 
+// Reject NUL consistently before choosing an argument or a temporary script.
+fn validate_shell_command(command: &str) -> Result<(), &'static str> {
+    if command.contains('\0') {
+        return Err("command must not contain a NUL byte.");
+    }
+    Ok(())
+}
+
 /// Keep filesystem errors distinct from missing paths at every tool entry point.
 async fn check_cwd(path: &std::path::Path, field: &str) -> Result<(), String> {
     use std::io::ErrorKind;

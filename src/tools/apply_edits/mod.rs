@@ -662,10 +662,11 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
 
             let rolled_back = rollback && status != "PASS";
             if status != "PASS" {
-                crate::utils::telemetry::record_checks_failed(1);
-                if res.timed_out {
-                    crate::utils::telemetry::record_check_timeout();
-                }
+                crate::utils::telemetry::record_check_failures(
+                    1,
+                    res.timed_out,
+                    !res.has_process_outcome(),
+                );
             }
             if rolled_back {
                 crate::utils::telemetry::record_rollback_triggered();

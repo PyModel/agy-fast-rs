@@ -43,6 +43,7 @@ pub(super) fn prepare_check_render(
     let mut not_run_count = 0;
     let mut raw_total_output_bytes = 0;
     let mut timed_out = false;
+    let mut unavailable = 0;
     for outcome in outcomes {
         if outcome.skipped_by_fail_fast {
             skipped_count += 1;
@@ -55,17 +56,17 @@ pub(super) fn prepare_check_render(
             } else {
                 failed_count += 1;
                 timed_out |= result.timed_out;
+                unavailable += usize::from(!result.has_process_outcome());
             }
         } else {
             not_run_count += 1;
         }
     }
 
-    crate::utils::telemetry::record_checks_failed(u32::try_from(failed_count).unwrap_or(u32::MAX));
-    crate::utils::telemetry::record_unanswered(skipped_count + cancelled_count + not_run_count);
-    if timed_out {
-        crate::utils::telemetry::record_check_timeout();
-    }
+    crate::utils::telemetry::record_check_failures(failed_count, timed_out, unavailable > 0);
+    crate::utils::telemetry::record_unanswered(
+        skipped_count + cancelled_count + not_run_count + unavailable,
+    );
     crate::utils::telemetry::record_raw_bytes_at_least(
         u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
     );

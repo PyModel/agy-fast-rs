@@ -16,7 +16,8 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - [x] R06. Reproduce filename collisions, overlapping hunks and incomplete search credit. Preserve the planner's result across storage and reload. Test named binary targets and valid empty files on CLI and MCP.
 - [x] R07. Verify incomplete related searches in both standalone and shared scans. Keep credit for useful partial results. Apply the failed-call savings invariant to both supported event versions. Independent review confirmed these fixes.
 - [x] R08. Empty read requests, oversized input arrays and missing workspace roots fail validation before execution. Check both stored summaries and live MCP replies.
-- [x] V02. The full gate passed with 776 Rust tests and 83 Python tests. Verified the release binary over MCP and CLI. Verified rolling expiry and date validation over HTTP and SSE.
+- [x] R09. Reproduce a write before an invalid verification command and extra credit for failed command launches. Validate all commands before dispatch and check real directory loss between preflight and execution.
+- [x] V02. The full gate passed with 779 Rust tests and 83 Python tests. Verified the release binary over MCP and CLI. Verified rolling expiry and date validation over HTTP and SSE.
 
 ## Decisions and alternatives
 
@@ -26,8 +27,9 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - D05. Distinguish named binary targets from empty text in the existing BM25 loader. A second read would cost I/O and could observe a different file.
 - D06. Reject invalid or ambiguous edits before changing files. Guessing targets or rebuilding lost arguments from log summaries risks a wrong write.
 - D07. Keep the entire gate. Run release measurements alongside it once the source is stable. The default budget measurement already builds the locked release binary. A second build command adds no evidence for an unchanged candidate.
+- D08. Count a completed check, signal or timeout as a result. Keep launch failures visible in the failure count, but exclude them from savings. Treating every failure alike hid missing results.
 
-Track the hosted checks on the PR. No merge or installation.
+Track hosted checks and independent approval on the PR. Merge requires a fresh Pulse verdict. Keep installation separate.
 
 ---
 

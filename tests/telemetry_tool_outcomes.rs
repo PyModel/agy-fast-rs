@@ -503,3 +503,68 @@ fn empty_and_over_limit_requests_are_protocol_errors() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn invalid_shell_commands_stop_the_entire_request_before_side_effects() -> TestResult {
+    for invalid in [json!("echo private\0"), json!({"command":"echo private\0"})] {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        for (tool, args) in [
+            (
+                "apply_edits",
+                json!({"cwd":home, "edits":[{"path":"marker","create":"abc"}],"verify":invalid}),
+            ),
+            (
+                "run_checks",
+                json!({"cwd":home,"concurrency":1, "commands":["echo ran > marker",invalid]}),
+            ),
+        ] {
+            let reply = invoke(home, tool, &args)?;
+            assert!(
+                !home.join("marker").exists(),
+                "{tool} changed the workspace"
+            );
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("missing error")?;
+            assert!(text.contains("NUL") && !text.contains("private"), "{text}");
+            let event = last_event(home)?;
+            assert_eq!(event.error_code.as_deref(), Some("protocol_error"));
+            assert_eq!(event.round_trips_saved, 0);
+            assert_eq!(event.checks_failed, 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_check_directories_do_not_earn_execution_credit() -> TestResult {
+    for cli in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path();
+        fs::create_dir(home.join("staging"))?;
+        let lost = json!({"command":"echo unavailable", "cwd":"staging"});
+        let args =
+            json!({"cwd":home, "commands":["mv staging moved", lost, lost], "concurrency":1});
+        let text = if cli {
+            let out = binary(home)
+                .args(["--cli", "check", "--json", &args.to_string()])
+                .output_busy_retry()?;
+            assert!(!out.status.success());
+            String::from_utf8(out.stdout)?
+        } else {
+            invoke(home, "run_checks", &args)?.to_string()
+        };
+        assert!(home.join("moved").is_dir(), "{text}");
+        assert!(text.contains("spawn error"), "{text}");
+        let event = last_event(home)?;
+        assert_eq!(event.checks_failed, 2);
+        assert_eq!(event.round_trips_saved, 0);
+        if cli {
+            assert_eq!(event.error_code.as_deref(), Some("tool_error"));
+        }
+    }
+    Ok(())
+}

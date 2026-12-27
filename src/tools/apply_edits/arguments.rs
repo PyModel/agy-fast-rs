@@ -66,6 +66,7 @@ pub(super) fn parse_verify(raw: Option<&Value>) -> Result<Option<VerifySpec>, &'
             );
         }
     };
+    super::super::validate_shell_command(command)?;
     Ok(Some(VerifySpec {
         command: command.to_owned(),
         cwd,

@@ -361,6 +361,11 @@ async fn parse_run_checks_args(
             });
         };
 
+        super::validate_shell_command(cmd_raw).map_err(|reason| McpToolResult {
+            text: format!("Validation failed: commands[{i}] {reason}"),
+            is_error: true,
+        })?;
+
         let trimmed_spec_cwd = match spec.cwd.as_ref() {
             None | Some(Value::Null) => "",
             Some(Value::String(s)) => js_trim(s),
@@ -517,6 +522,59 @@ mod tests {
             exit_code,
             duration_ms: 1,
             ..ExecResult::default()
+        }
+    }
+
+    #[test]
+    fn process_outcomes_distinguish_timeouts_and_signals_from_launch_failures() {
+        use crate::utils::telemetry::{
+            CallStats, SyncCallStatsGuard, TelemetrySurface, build_event,
+        };
+        let launch = ExecResult {
+            error: Some("spawn error".to_owned()),
+            ..ExecResult::default()
+        };
+        let timeout = ExecResult {
+            timed_out: true,
+            ..ExecResult::default()
+        };
+        let signal = ExecResult {
+            signal: Some("SIGTERM".to_owned()),
+            ..ExecResult::default()
+        };
+        for (results, surface_error, code, trips) in [
+            ([launch.clone(), launch.clone()], false, "tool_error", 0),
+            ([launch, timeout.clone()], true, "timeout", 0),
+            ([signal.clone(), timeout], true, "timeout", 1),
+            ([signal, sample_exec(Some(1))], true, "non_zero_exit", 1),
+        ] {
+            let outcomes = results.map(|result| CheckRunOutcome {
+                spec: sample_spec("check"),
+                result: Some(result),
+                duration_us: 1,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            });
+            let stats = std::sync::Arc::new(CallStats::default());
+            let _guard = SyncCallStatsGuard::enter(std::sync::Arc::clone(&stats));
+            let prep = prepare_check_render(&outcomes, false, 1000, 10, 1000);
+            let event = build_event(
+                TelemetrySurface::Mcp,
+                "run_checks",
+                Path::new("."),
+                10,
+                2,
+                0,
+                0,
+                &prep.summary_header,
+                surface_error,
+                &stats,
+            );
+            assert!(!event.ok);
+            assert_eq!(event.error_code.as_deref(), Some(code));
+            assert_eq!(event.checks_failed, 2);
+            assert_eq!(event.round_trips_saved, trips);
         }
     }
 

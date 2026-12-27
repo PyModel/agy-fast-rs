@@ -124,6 +124,8 @@ Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 sa
 
 New events use version 2. The edit planner records the cause before the summary is shortened. Readers still accept version 1 and correct recognizable old errors in memory. A complete search with zero hits counts as an answer. A skipped or interrupted search with zero hits earns no savings.
 
+A command that exits, receives a signal or times out counts as a check result. Commands that cannot start, are cancelled or never run save no round trips. A NUL byte in a command rejects the request before any check or edit starts.
+
 Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Older versions read only the event stream. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
