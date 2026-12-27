@@ -568,3 +568,31 @@ fn unavailable_check_directories_do_not_earn_execution_credit() -> TestResult {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn failed_batch_script_creation_has_no_process_status_or_savings() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let blocked = home.join("not-a-directory");
+    fs::write(&blocked, "file")?;
+    let cmd = "echo one\necho two";
+    let args = json!({"commands":[cmd,cmd]});
+    let output = binary(home)
+        .env("TMP", &blocked)
+        .env("TEMP", &blocked)
+        .args(["--cli", "check", "--json", &args.to_string()])
+        .output_busy_retry()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(!output.status.success());
+    assert!(
+        text.contains("Failed to write temporary Windows cmd script"),
+        "{text}"
+    );
+    let event = last_event(home)?;
+    assert_eq!(event.error_code.as_deref(), Some("tool_error"));
+    assert_eq!(event.checks_failed, 2);
+    assert_eq!(event.round_trips_saved, 0);
+    assert_eq!(event.tokens_saved, 0);
+    Ok(())
+}

@@ -17,6 +17,7 @@ Branch `fix/telemetry-integrity` from `5f176e8`. Scope covers code, offline veri
 - [x] R07. Verify incomplete related searches in both standalone and shared scans. Keep credit for useful partial results. Apply the failed-call savings invariant to both supported event versions. Independent review confirmed these fixes.
 - [x] R08. Empty read requests, oversized input arrays and missing workspace roots fail validation before execution. Check both stored summaries and live MCP replies.
 - [x] R09. Reproduce a write before an invalid verification command and extra credit for failed command launches. Validate all commands before dispatch and check real directory loss between preflight and execution.
+- [x] R10. Reproduce a Windows temporary script failure before launch. Preserve the diagnostic without inventing an exit code for either shell.
 - [x] V02. The full gate passed with 779 Rust tests and 83 Python tests. Verified the release binary over MCP and CLI. Verified rolling expiry and date validation over HTTP and SSE.
 
 ## Decisions and alternatives
