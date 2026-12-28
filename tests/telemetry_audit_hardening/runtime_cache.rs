@@ -282,7 +282,16 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
         .iter()
         .map(|e| e.workspace_dir.as_str())
         .collect();
-    assert!(paths.contains(&repo.to_string_lossy().as_ref()));
+    // Use the canonical workspace path reported by sync (Windows tempfile returns 8.3 short paths).
+    let canonical_repo = res
+        .file_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .ok_or("missing synced file_path")?;
+    assert!(
+        paths.contains(&canonical_repo.to_string_lossy().as_ref()),
+        "paths={paths:?} canonical_repo={canonical_repo:?}"
+    );
     assert!(paths.contains(&surviving_ws.to_string_lossy().as_ref()));
     assert!(paths.contains(&partial_ws.to_string_lossy().as_ref()));
     assert!(!paths.contains(&dead_ws_a.to_string_lossy().as_ref()));
@@ -290,10 +299,17 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
     assert!(!paths.contains(&dead_ws_c.to_string_lossy().as_ref()));
 
     let exclude_text = fs::read_to_string(&exclude_path)?;
-    assert!(exclude_text.contains("*.log"));
-    assert!(exclude_text.contains("/shared/GEMINI.md"));
-    assert!(exclude_text.contains("/GEMINI.md"));
-    assert!(!exclude_text.contains("/dead/GEMINI.md"));
+    let exclude_lines: Vec<&str> = exclude_text.lines().map(str::trim).collect();
+    assert!(exclude_lines.contains(&"*.log"), "{exclude_text}");
+    assert!(
+        exclude_lines.contains(&"/shared/GEMINI.md"),
+        "{exclude_text}"
+    );
+    assert!(exclude_lines.contains(&"/GEMINI.md"), "{exclude_text}");
+    assert!(
+        !exclude_lines.contains(&"/dead/GEMINI.md"),
+        "{exclude_text}"
+    );
     Ok(())
 }
 
@@ -368,5 +384,116 @@ fn custom_cache_dir_named_installs_does_not_include_parent_in_strict_dirs() -> T
         fs::symlink_metadata(&custom_cache)?.permissions().mode() & 0o777,
         0o700
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_cache_dir_with_installs_suffix_keeps_parent_mode_and_symlink() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let real_agy_fast = root.join("real-agy-fast");
+    let installs = real_agy_fast.join("installs");
+    let private_cache = installs.join("private");
+    fs::create_dir_all(&installs)?;
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o755))?;
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(&cache_dir)?;
+    let symlink_agy_fast = cache_dir.join("agy-fast");
+    symlink(&real_agy_fast, &symlink_agy_fast)?;
+    let override_path = symlink_agy_fast.join("installs/private");
+
+    let mut env = agy_fast::phase2::updater::EnvMap::new();
+    let home_str = root.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+    env.insert(
+        "AGY_FAST_CACHE_DIR".into(),
+        override_path.to_string_lossy().into_owned(),
+    );
+
+    agy_fast::phase2::updater::skip_update_version("0.9.12", &env, None)?;
+    assert!(private_cache.join("update-state.json").exists());
+    assert_eq!(
+        fs::symlink_metadata(&installs)?.permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(&private_cache)?.permissions().mode() & 0o777,
+        0o700
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swarm_rules_prune_refuses_symlinked_git_info_parent() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let plugin = root.join("plugin");
+    let repo = root.join("repo");
+    let victim_repo = root.join("victim");
+    let outside_info = root.join("outside-info");
+    let cache = home.join(".gemini/cache/agy-fast");
+    fs::create_dir_all(&plugin)?;
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(victim_repo.join(".git"))?;
+    fs::write(victim_repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    fs::create_dir_all(&outside_info)?;
+    fs::create_dir_all(&cache)?;
+
+    let outside_exclude = outside_info.join("exclude");
+    let original = "# agy-fast:swarm-cli:start\n/dead/GEMINI.md\n# agy-fast:swarm-cli:end\n";
+    fs::write(&outside_exclude, original)?;
+    symlink(&outside_info, victim_repo.join(".git/info"))?;
+
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .status()?;
+    assert!(status.success());
+
+    let dead_ws = root.join("deleted-ws");
+    let seeded = SwarmRulesStateFile {
+        version: 1,
+        entries: vec![SwarmRulesTrackedEntry {
+            workspace_dir: dead_ws.to_string_lossy().into_owned(),
+            file_path: dead_ws.join("GEMINI.md").to_string_lossy().into_owned(),
+            created_file: true,
+            exclude_path: Some(
+                victim_repo
+                    .join(".git/info/exclude")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            exclude_entry: Some("/dead/GEMINI.md".into()),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        }],
+    };
+    fs::write(
+        cache.join(SWARM_RULES_STATE_FILENAME),
+        serde_json::to_string_pretty(&seeded)?,
+    )?;
+
+    let mut env = HashMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: repo,
+        plugin_dir: plugin,
+        env: Some(env),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res.status, SwarmRulesSyncStatus::Created);
+    assert_eq!(fs::read_to_string(&outside_exclude)?, original);
     Ok(())
 }

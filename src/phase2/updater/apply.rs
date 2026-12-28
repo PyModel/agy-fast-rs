@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
@@ -16,8 +16,9 @@ use super::remote::{
     fetch_latest_remote_version, validate_repo_url,
 };
 use super::state::{
-    change_update_state, ensure_private_cache_dir, read_installed_version, read_update_state,
-    record_homebrew_check, resolve_updater_settings, write_update_state,
+    change_update_state, ensure_private_cache_dir, ensure_updater_state_dir,
+    read_installed_version, read_update_state, record_homebrew_check, resolve_updater_settings,
+    write_update_state,
 };
 use super::types::{
     AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
@@ -156,8 +157,22 @@ fn has_live_legacy_owner(file: &mut File) -> bool {
 ///
 /// Fails when the cache directory or the lock file is not usable.
 pub(crate) fn acquire_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
+    acquire_lock_with_dir(lock_path, ensure_private_cache_dir)
+}
+
+pub(crate) fn acquire_lock_for_paths(
+    paths: &super::UpdaterPaths,
+    lock_path: &Path,
+) -> Result<Option<UpdateLockGuard>, String> {
+    acquire_lock_with_dir(lock_path, |dir| ensure_updater_state_dir(paths, dir))
+}
+
+fn acquire_lock_with_dir(
+    lock_path: &Path,
+    ensure_dir: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<Option<UpdateLockGuard>, String> {
     if let Some(parent) = lock_path.parent() {
-        ensure_private_cache_dir(parent)?;
+        ensure_dir(parent)?;
     }
     let locked = open_locked(lock_path)
         .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))?;
@@ -201,7 +216,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             None,
         );
     }
-    let lock_guard = match acquire_lock(&paths.lock_file) {
+    let lock_guard = match acquire_lock_for_paths(&paths, &paths.lock_file) {
         Ok(Some(g)) => g,
         Ok(None) => {
             return UpdateRunResult::simple(

@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime};
 
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use agy_fast::utils::telemetry::{
@@ -134,8 +133,18 @@ fn prune_legacy_compacts_mixed_and_isolated_stores_to_complete() -> TestResult {
     assert_eq!(report["remainingFiles"], 2);
     assert_eq!(report["readErrors"], 0);
     assert_eq!(report["failedRemovals"], 0);
-    assert!(!primary.join(ACTIVE_SEGMENT_NAME).exists());
-    assert!(!primary.join(HOOK_ATTRIBUTION_SEGMENT_NAME).exists());
+    assert!(primary.join(ACTIVE_SEGMENT_NAME).exists());
+    assert!(primary.join(HOOK_ATTRIBUTION_SEGMENT_NAME).exists());
+    let primary_jsonl: Vec<String> = fs::read_dir(&primary)?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+        })
+        .collect();
+    assert_eq!(primary_jsonl.len(), 2, "{primary_jsonl:?}");
     assert!(!isolated.join(ACTIVE_SEGMENT_NAME).exists());
     assert_eq!(fs::read_to_string(&note_path)?, "keep me\n");
 
@@ -180,9 +189,6 @@ fn prune_legacy_preserves_corrupt_and_oversized_lines_and_suppresses_hint() -> T
         store.join(ACTIVE_SEGMENT_NAME),
         format!("{{\"v\":1}}\n{{bad-json\n{oversized}\n{current}\n"),
     )?;
-    // Also place a stale rotation lock to verify CLI compaction reaps it safely.
-    let stale_lock = store.join(".rotate.lock");
-    fs::File::create(&stale_lock)?.set_modified(SystemTime::now() - Duration::from_secs(60))?;
 
     let before = agy(home.path())
         .args(["telemetry", "summary", "--json"])
@@ -200,7 +206,6 @@ fn prune_legacy_preserves_corrupt_and_oversized_lines_and_suppresses_hint() -> T
     assert!(text_prune.status.success(), "{text_prune:?}");
     let stdout = String::from_utf8_lossy(&text_prune.stdout);
     assert!(stdout.contains("1 legacy telemetry record(s)"), "{stdout}");
-    assert!(!stale_lock.exists());
     assert!(!store.join(".rotate.lock.reap").exists());
 
     let after = agy(home.path())

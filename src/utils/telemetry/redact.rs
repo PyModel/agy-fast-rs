@@ -369,10 +369,9 @@ fn extract_summary_line(raw: &str) -> Cow<'_, str> {
             }
             if line.starts_with("ERROR:")
                 || line.starts_with("Error:")
-                || (line.starts_with("### ")
-                    && (line.contains("FAILED")
-                        || line.contains("TIMED OUT")
-                        || line.contains("ERROR")))
+                || line.starts_with("## [FAIL")
+                || line.starts_with("## [TIMEOUT")
+                || line.starts_with("## [ERROR")
             {
                 return Cow::Owned(format!("{first_line} | {line}"));
             }

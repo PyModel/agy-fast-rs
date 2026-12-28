@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -183,7 +184,7 @@ pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std
     tmp.persist(file_path).map(|_| ()).map_err(|e| e.error)
 }
 
-fn ensure_git_info_exclude_entry_sync(
+pub(super) fn ensure_git_info_exclude_entry_sync(
     git_common_dir: &Path,
     rel_posix_path: &str,
 ) -> Option<ExcludeEntryResult> {
@@ -319,8 +320,31 @@ pub(crate) fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
     (updated != raw, updated)
 }
 
+fn is_safe_git_exclude_path(exclude_path: &Path) -> bool {
+    if exclude_path.file_name() != Some(OsStr::new("exclude")) {
+        return false;
+    }
+    let Some(info_dir) = exclude_path.parent() else {
+        return false;
+    };
+    if info_dir.file_name() != Some(OsStr::new("info")) || !is_real_dir(info_dir) {
+        return false;
+    }
+    let Some(git_common_dir) = info_dir.parent() else {
+        return false;
+    };
+    if !is_real_dir(git_common_dir) || !is_valid_git_head(git_common_dir) {
+        return false;
+    }
+    std::fs::symlink_metadata(exclude_path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+}
+
 /// Takes back an entry that [`ensure_git_info_exclude_entry`] added.
 pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) {
+    if !is_safe_git_exclude_path(&added.exclude_path) {
+        return;
+    }
     let Ok(bytes) = read_regular_file_nofollow_bounded(
         &added.exclude_path,
         SWARM_RULES_TARGET_MAX_BYTES,
@@ -332,7 +356,7 @@ pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) {
         return;
     };
     let (changed, next) = strip_exclude_entry(&text, &added.entry);
-    if changed {
+    if changed && is_safe_git_exclude_path(&added.exclude_path) {
         // The entry is harmless, so a failure here needs no report.
         let _ = write_file_atomically_sync(&added.exclude_path, &next);
     }
@@ -415,6 +439,7 @@ mod tests {
     #[test]
     fn a_removed_exclude_entry_leaves_the_other_lines() -> std::io::Result<()> {
         let repo = tempfile::tempdir()?;
+        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
         let info = repo.path().join("info");
         std::fs::create_dir(&info)?;
         let exclude = info.join("exclude");
@@ -433,6 +458,7 @@ mod tests {
     #[test]
     fn a_removed_exclude_entry_leaves_the_other_managed_entries() -> std::io::Result<()> {
         let repo = tempfile::tempdir()?;
+        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
         let add = |path: &str| {
             ensure_git_info_exclude_entry_sync(repo.path(), path)
                 .filter(|res| res.added)

@@ -228,6 +228,7 @@ pub struct UpdaterPaths {
     pub state_file: PathBuf,
     pub config_file: PathBuf,
     pub lock_file: PathBuf,
+    pub(crate) default_installs_parent: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

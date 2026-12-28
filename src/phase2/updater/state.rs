@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,9 @@ use super::types::{
     InstallKind, NATIVE_RELEASES_URL, ResolvedUpdaterSettings, SkipUpdateResult, ToolLoadingMode,
     ToolProfile, UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
 };
-use super::{UpdateLockGuard, acquire_lock, get_env, get_updater_paths, homebrew};
+use super::{
+    UpdateLockGuard, UpdaterPaths, acquire_lock_for_paths, get_env, get_updater_paths, homebrew,
+};
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
 /// A shorter check interval also shortens the pause.
@@ -81,44 +82,8 @@ pub(crate) fn read_json_map(file_path: &Path, require_owner: bool) -> Option<Map
     }
 }
 
-fn is_default_installs_cache_dir(dir: &Path) -> bool {
-    dir.file_name() == Some(OsStr::new("agy-fast"))
-        && dir.parent().and_then(Path::file_name) == Some(OsStr::new("cache"))
-}
-
 pub(super) fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {
-    let mut strict_dirs = Vec::with_capacity(3);
-    // Only walk `installs/` ancestors inside the default `.../cache/agy-fast/installs` layout so
-    // custom `AGY_FAST_CACHE_DIR` values like `/tmp/installs` never pull `/tmp` or `/` into `strict_dirs`.
-    let installs_parent = if dir.parent().and_then(Path::file_name) == Some(OsStr::new("installs"))
-        && let Some(parent) = dir.parent()
-        && let Some(grandparent) = parent.parent()
-        && is_default_installs_cache_dir(grandparent)
-    {
-        strict_dirs.push(grandparent.to_path_buf());
-        strict_dirs.push(parent.to_path_buf());
-        Some(parent)
-    } else {
-        if dir.file_name() == Some(OsStr::new("installs"))
-            && let Some(parent) = dir.parent()
-            && is_default_installs_cache_dir(parent)
-        {
-            strict_dirs.push(parent.to_path_buf());
-        }
-        None
-    };
-    strict_dirs.push(dir.to_path_buf());
-    // Tighten a pre-existing `installs/` parent too; `create_strict_dir_0700` only chmods its target.
-    if let Some(parent) = installs_parent {
-        let parent_strict = &strict_dirs[..strict_dirs.len() - 1];
-        create_strict_dir_0700(parent, parent_strict).ok_or_else(|| {
-            format!(
-                "Refusing to access unsafe or non-owned cache directory: {}",
-                parent.display()
-            )
-        })?;
-    }
-    create_strict_dir_0700(dir, &strict_dirs).ok_or_else(|| {
+    create_strict_dir_0700(dir, &[dir.to_path_buf()]).ok_or_else(|| {
         format!(
             "Refusing to access unsafe or non-owned cache directory: {}",
             dir.display()
@@ -126,7 +91,39 @@ pub(super) fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn write_private_json<T: Serialize>(file_path: &Path, data: &T) -> Result<(), String> {
+pub(super) fn ensure_updater_state_dir(
+    paths: &UpdaterPaths,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(ref installs_dir) = paths.default_installs_parent {
+        // Tighten a pre-existing `installs/` parent too; `create_strict_dir_0700` only chmods its target.
+        let parent_strict = [paths.cache_dir.clone(), installs_dir.clone()];
+        create_strict_dir_0700(installs_dir, &parent_strict).ok_or_else(|| {
+            format!(
+                "Refusing to access unsafe or non-owned cache directory: {}",
+                installs_dir.display()
+            )
+        })?;
+        let state_strict = [
+            paths.cache_dir.clone(),
+            installs_dir.clone(),
+            dir.to_path_buf(),
+        ];
+        return create_strict_dir_0700(dir, &state_strict).ok_or_else(|| {
+            format!(
+                "Refusing to access unsafe or non-owned cache directory: {}",
+                dir.display()
+            )
+        });
+    }
+    ensure_private_cache_dir(dir)
+}
+
+fn write_private_json_with_dir<T: Serialize>(
+    file_path: &Path,
+    data: &T,
+    ensure_dir: impl FnOnce(&Path) -> Result<PathBuf, String>,
+) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
     text.push('\n');
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_UPDATER_JSON_BYTES {
@@ -139,8 +136,12 @@ fn write_private_json<T: Serialize>(file_path: &Path, data: &T) -> Result<(), St
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let _ = ensure_private_cache_dir(parent)?;
+    let _ = ensure_dir(parent)?;
     write_bytes_atomically(file_path, text.as_bytes(), 0o600, true)
+}
+
+fn write_private_json<T: Serialize>(file_path: &Path, data: &T) -> Result<(), String> {
+    write_private_json_with_dir(file_path, data, ensure_private_cache_dir)
 }
 
 fn config_from_map(m: &Map<String, Value>) -> UpdaterConfig {
@@ -244,16 +245,17 @@ fn read_state_file(path: &Path) -> UpdateState {
 ///
 /// Fails when another process still has the lock after `wait`, or when the lock file is not usable.
 /// A write without a turn could lose the change of another process.
-fn lock_state(file: &Path, wait: Duration) -> Result<UpdateLockGuard, String> {
+fn lock_state(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, String> {
+    let lock_path = paths.state_file.with_extension("lock");
     let deadline = Instant::now() + wait;
     loop {
-        match acquire_lock(&file.with_extension("lock"))? {
+        match acquire_lock_for_paths(paths, &lock_path)? {
             Some(guard) => return Ok(guard),
             None if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
             None => {
                 return Err(format!(
                     "Another agy-fast process still changes {}. Try again.",
-                    file.display()
+                    paths.state_file.display()
                 ));
             }
         }
@@ -265,9 +267,9 @@ pub(crate) fn hold_update_state(
     env: &EnvMap,
     plugin_dir: Option<&Path>,
 ) -> Result<(UpdateLockGuard, UpdateState), String> {
-    let file = get_updater_paths(env, plugin_dir).state_file;
-    let turn = lock_state(&file, STATE_LOCK_WAIT)?;
-    Ok((turn, read_state_file(&file)))
+    let paths = get_updater_paths(env, plugin_dir);
+    let turn = lock_state(&paths, STATE_LOCK_WAIT)?;
+    Ok((turn, read_state_file(&paths.state_file)))
 }
 
 /// Changes the state file. Processes take turns, so that none writes back an old copy and loses
@@ -316,15 +318,17 @@ fn change_state_within(
     plugin_dir: Option<&Path>,
     decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
 ) -> Result<(UpdateState, bool), String> {
-    let sf = get_updater_paths(env, plugin_dir).state_file;
-    let _turn = lock_state(&sf, wait)?;
+    let paths = get_updater_paths(env, plugin_dir);
+    let _turn = lock_state(&paths, wait)?;
     // A link in `plugin_dir` can change, so the path is resolved only once.
-    let mut merged = read_state_file(&sf);
+    let mut merged = read_state_file(&paths.state_file);
     let Some(patch) = decide(&merged) else {
         return Ok((merged, false));
     };
     patch.apply_to(&mut merged);
-    write_private_json(&sf, &merged)?;
+    write_private_json_with_dir(&paths.state_file, &merged, |dir| {
+        ensure_updater_state_dir(&paths, dir)
+    })?;
     Ok((merged, true))
 }
 
@@ -693,7 +697,7 @@ mod tests {
             last_check_attempt_at: Some(Some("now".into())),
             ..UpdateStatePatch::default()
         };
-        let held = acquire_lock(&lock)?.ok_or("the lock is not free")?;
+        let held = crate::phase2::updater::acquire_lock(&lock)?.ok_or("the lock is not free")?;
         let refused = write_state_within(Duration::from_millis(20), attempt(), &env, None);
         assert!(refused.is_err_and(|e| e.contains("Try again")));
         assert_eq!(read_update_state(&env, None).last_check_attempt_at, None);

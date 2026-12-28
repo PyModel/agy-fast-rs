@@ -25,7 +25,9 @@ pub(crate) mod state;
 mod types;
 
 pub use apply::run_plugin_update;
-pub(crate) use apply::{PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock};
+pub(crate) use apply::{
+    PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock, acquire_lock_for_paths,
+};
 pub use checksum::{
     compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
 };
@@ -141,6 +143,7 @@ fn updater_paths(
         |d| resolve_path(d, None),
     );
     let mut state_dir = cache_dir.clone();
+    let mut default_installs_parent = None;
     if custom.is_none()
         && let Some(pdir) = plugin_dir
     {
@@ -148,9 +151,9 @@ fn updater_paths(
         let canon = name(pdir);
         if canon != name(&def) {
             let dig = hex::encode(Sha256::digest(canon.as_bytes()));
-            state_dir = cache_dir
-                .join("installs")
-                .join(dig.get(..16).unwrap_or(&dig));
+            let installs_dir = cache_dir.join("installs");
+            state_dir = installs_dir.join(dig.get(..16).unwrap_or(&dig));
+            default_installs_parent = Some(installs_dir);
         }
     }
     UpdaterPaths {
@@ -158,6 +161,7 @@ fn updater_paths(
         config_file: cache_dir.join("config.json"),
         lock_file: state_dir.join("update.lock"),
         cache_dir,
+        default_installs_parent,
     }
 }
 

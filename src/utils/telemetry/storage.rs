@@ -1,10 +1,11 @@
 //! Strict `0o700` no-follow NDJSON storage, bounded ring rotation, and resilient reader.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
     FileFingerprint, create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user,
@@ -277,6 +278,11 @@ fn append_line_to_stream(
     if !verify_real_dir_owned(real_dir) {
         return false;
     }
+    let Some(shared_lock) =
+        StreamLock::acquire_shared(real_dir, stream.lock_name, Duration::from_millis(200))
+    else {
+        return false;
+    };
     let active_path = real_dir.join(stream.active_name);
     // Reject symlinks before attempting to append.
     if let Ok(meta) = fs::symlink_metadata(&active_path)
@@ -304,6 +310,8 @@ fn append_line_to_stream(
     }
     let current_len = file.metadata().map_or(0, |m| m.len());
     drop(file);
+    // Release the shared writer lock before taking the exclusive rotation lock.
+    drop(shared_lock);
     if current_len >= policy.max_segment_bytes {
         rotate_and_enforce_budget(real_dir, policy, stream);
     }
@@ -452,122 +460,102 @@ pub(super) fn list_verified_segments_checked(
     (out, read_errors)
 }
 
-const STALE_ROTATE_LOCK_MS: u64 = 30_000;
+const STREAM_LOCK_POLL_MS: u64 = 10;
 
-pub(super) struct RotateLockGuard {
-    path: PathBuf,
-    fingerprint: Option<FileFingerprint>,
+/// Persistent OS-backed reader/writer lock coordinating appends, rotations, and compaction.
+/// The lock file is never unlinked, so process crashes release the lock immediately with no
+/// stale-lock reaping races.
+pub(super) struct StreamLock {
+    _file: fs::File,
 }
 
-impl RotateLockGuard {
-    pub(super) fn still_owned(&self) -> bool {
-        let Some(expected) = self.fingerprint else {
-            return false;
-        };
-        let Ok(meta) = fs::symlink_metadata(&self.path) else {
-            return false;
-        };
-        !meta.file_type().is_symlink()
-            && meta.is_file()
-            && is_owned_by_current_user(&meta)
-            && fingerprint_from_meta(&meta) == expected
+#[cfg(unix)]
+fn open_stream_lock(lock_path: &Path, exclusive: bool) -> std::io::Result<Option<fs::File>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    use rustix::io::Errno;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = fs::File::from(open(lock_path, flags, Mode::RUSR | Mode::WUSR)?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owned_by_current_user(&meta) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-}
-
-impl Drop for RotateLockGuard {
-    fn drop(&mut self) {
-        if self.still_owned() {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-    }
-    opts.open(lock_path)
-}
-
-fn is_stale_owned_lock_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
     };
-    !meta.file_type().is_symlink()
-        && meta.is_file()
-        && is_owned_by_current_user(&meta)
-        && meta
-            .modified()
-            .ok()
-            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age > std::time::Duration::from_millis(STALE_ROTATE_LOCK_MS))
+    match flock(&file, op) {
+        Ok(()) => Ok(Some(file)),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
-fn acquire_lock_guard(lock_path: PathBuf) -> std::io::Result<RotateLockGuard> {
-    let file = create_exclusive_lock_file(&lock_path)?;
-    let fingerprint = file
-        .metadata()
-        .ok()
-        .map(|meta| fingerprint_from_meta(&meta));
-    Ok(RotateLockGuard {
-        path: lock_path,
-        fingerprint,
-    })
-}
-
-fn try_acquire_reap_lock(reap_path: &Path) -> Option<RotateLockGuard> {
-    for attempt in 0..2 {
-        match acquire_lock_guard(reap_path.to_path_buf()) {
-            Ok(guard) => return Some(guard),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                if is_stale_owned_lock_file(reap_path) {
-                    let _ = fs::remove_file(reap_path);
-                    continue;
-                }
-                return None;
+#[cfg(windows)]
+fn open_stream_lock(lock_path: &Path, exclusive: bool) -> std::io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let share = if exclusive {
+        0
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match opts.open(lock_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
             }
-            Err(_) => return None,
+            Ok(Some(file))
+        }
+        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+impl StreamLock {
+    fn acquire(real_dir: &Path, lock_name: &str, exclusive: bool, wait: Duration) -> Option<Self> {
+        let lock_path = real_dir.join(lock_name);
+        let deadline = Instant::now() + wait;
+        loop {
+            match open_stream_lock(&lock_path, exclusive) {
+                Ok(Some(file)) => return Some(Self { _file: file }),
+                Ok(None) if !wait.is_zero() && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(STREAM_LOCK_POLL_MS));
+                }
+                _ => return None,
+            }
         }
     }
-    None
-}
 
-pub(super) fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLockGuard> {
-    let lock_path = real_dir.join(lock_name);
-    let reap_path = real_dir.join(format!("{lock_name}.reap"));
-    // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
-    // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
-    for attempt in 0..2 {
-        match acquire_lock_guard(lock_path.clone()) {
-            Ok(guard) => return Some(guard),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                if is_stale_owned_lock_file(&lock_path) {
-                    // Serialize stale-lock reaping so two contenders cannot unlink a fresh lock
-                    // created by the winner between the age check and remove_file().
-                    let reap_guard = try_acquire_reap_lock(&reap_path)?;
-                    if is_stale_owned_lock_file(&lock_path) {
-                        let _ = fs::remove_file(&lock_path);
-                    }
-                    drop(reap_guard);
-                    continue;
-                }
-                return None;
-            }
-            Err(_) => return None,
-        }
+    pub(super) fn acquire_shared(real_dir: &Path, lock_name: &str, wait: Duration) -> Option<Self> {
+        Self::acquire(real_dir, lock_name, false, wait)
     }
-    None
+
+    pub(super) fn acquire_exclusive(
+        real_dir: &Path,
+        lock_name: &str,
+        wait: Duration,
+    ) -> Option<Self> {
+        Self::acquire(real_dir, lock_name, true, wait)
+    }
 }
 
 fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: SegmentStream) {
-    // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
-    // tiny active segment and churning older segments out of the ring.
-    let Some(lock_guard) = try_acquire_rotate_lock(real_dir, stream.lock_name) else {
+    // Non-blocking exclusive lock serializes rotation against concurrent writers and compactors.
+    let Some(_lock_guard) =
+        StreamLock::acquire_exclusive(real_dir, stream.lock_name, Duration::ZERO)
+    else {
         return;
     };
 
@@ -578,7 +566,7 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
             && is_owned_by_current_user(&meta)
             && meta.len() >= policy.max_segment_bytes
     });
-    if should_rotate && lock_guard.still_owned() {
+    if should_rotate {
         let rotated_name = format!(
             "{}{}.{}.jsonl",
             stream.rotated_prefix,

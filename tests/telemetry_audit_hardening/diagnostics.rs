@@ -80,18 +80,18 @@ fn sanitize_diagnostic_summary_extracts_real_failure_and_is_idempotent() {
             &["## Symbols:", "Available symbols:"][..],
         ),
         (
-            "Checks: 0/2 passed, 2 failed (wall: 42ms)\n### [PASSED] clippy\n### [FAILED] cargo test (exit 101)\ndetails",
-            "Checks: 0/2 passed, 2 failed (wall: 42ms) | ### [FAILED] cargo test (exit 101)",
-            &["### [PASSED]", "details"][..],
+            "Checks: 0/2 passed, 2 failed (wall: 42ms)\n## [PASS] clippy (10ms)\n## [FAIL (exit 101)] cargo test (42ms)\ndetails",
+            "Checks: 0/2 passed, 2 failed (wall: 42ms) | ## [FAIL (exit 101)] cargo test (42ms)",
+            &["## [PASS]", "details"][..],
         ),
         (
-            "Checks: 0/1 passed, 1 failed (wall: 5000ms)\n### [TIMED OUT] npm test",
-            "Checks: 0/1 passed, 1 failed (wall: 5000ms) | ### [TIMED OUT] npm test",
+            "Checks: 0/1 passed, 1 failed (wall: 5000ms)\n## [TIMEOUT] npm test (5000ms)",
+            "Checks: 0/1 passed, 1 failed (wall: 5000ms) | ## [TIMEOUT] npm test (5000ms)",
             &[][..],
         ),
         (
-            "Checks: 0/1 passed, 1 error (wall: 12ms)\n### [ERROR] missing binary",
-            "Checks: 0/1 passed, 1 error (wall: 12ms) | ### [ERROR] missing binary",
+            "Checks: 0/1 passed, 1 error (wall: 12ms)\n## [ERROR] missing binary (12ms)",
+            "Checks: 0/1 passed, 1 error (wall: 12ms) | ## [ERROR] missing binary (12ms)",
             &[][..],
         ),
         (
