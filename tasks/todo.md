@@ -1,3 +1,12 @@
+# Release PR upgrade notes
+
+Branch `fix/release-breaking-notes` starts at `4ff60e2`. Correct the release PR and prevent the next regeneration from restoring obsolete upgrade instructions. Keep version selection, publication, existing credits and earlier releases intact.
+
+- [x] F01. Reproduce the discarded storage design and missing exit status in the generated release notes. Verify mixed stores and unreadable exports with the 0.13.0 CLI tests.
+- [x] F02. Render the same upgrade instructions in the release PR, changelog and draft. Keep new entries and reject duplicate or chained corrections.
+- [x] F03. Detect repeated commit titles and unresolved squash messages with several breaking changes. Accept clear notes without an extra file.
+- [x] V01. Compare the generated and corrected release PR and changelog. Track the canonical gate and hosted results on the PR.
+
 # Session health and telemetry integrity
 
 Branch `fix/session-health` from `78707dc`. Verify PR #102. Keep Pulse required and hold the merge at the owner's request. Use isolated fixtures. Keep installed hosts and historical records intact.
