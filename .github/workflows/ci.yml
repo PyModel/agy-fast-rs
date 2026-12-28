@@ -60,7 +60,7 @@ jobs:
 
       - name: Install prebuilt cargo-deny and cargo-dist
         timeout-minutes: 5
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.22.3,cargo-dist@0.34.0,cargo-nextest@0.9.154
 
@@ -188,7 +188,7 @@ jobs:
 
       - name: Install pinned cargo-nextest
         timeout-minutes: 5
-        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.154
 
