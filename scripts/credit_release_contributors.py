@@ -12,6 +12,7 @@ import sys
 import urllib.parse
 from typing import Any
 
+from release_notes import render_notes
 from release_github import (
     DEFAULT_API_BASE,
     GitHubApiError,
@@ -169,7 +170,7 @@ def upsert_contributor_sections(
 
 def enrich_notes(notes: str, credits_data: dict[str, Any]) -> str:
     """Apply per-commit attribution and contributor thank-you sections idempotently."""
-    attributed = inject_commit_attributions(notes, credits_data.get("commitAuthors", {}))
+    attributed = inject_commit_attributions(render_notes(notes), credits_data.get("commitAuthors", {}))
     return upsert_contributor_sections(
         attributed,
         new_contributors=credits_data.get("newContributors", []),
@@ -202,7 +203,7 @@ def _update_changelog_on_branch(
         return False
 
     current = base64.b64decode(file_obj["content"]).decode("utf-8")
-    updated = inject_commit_attributions(current, credits_data.get("commitAuthors", {}))
+    updated = inject_commit_attributions(render_notes(current), credits_data.get("commitAuthors", {}))
     if updated == current:
         return False
 
