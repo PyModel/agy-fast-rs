@@ -9,17 +9,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### ⚠ BREAKING CHANGES
 
-* **telemetry:** report incomplete stores and session coverage ([#102](https://github.com/PyModel/agy-fast-rs/issues/102))
-* **telemetry:** Local telemetry starts empty after the update. Older files stay on disk outside current reports and retention.
-* **telemetry:** A Windows temporary script failure no longer returns a synthetic process exit code.
+* **telemetry:** Check the exit status before using a count. With incomplete coverage, `summary`, `errors`, `tail`, `slow` and `export` exit 1 and warn on stderr. Output can include records from readable stores. Check `summary.coverage` in summary JSON or `coverage` in errors JSON. ([#102](https://github.com/PyModel/agy-fast-rs/pull/102))
+* **telemetry:** Readers accept only schema 3. Older records share the same files and remain subject to rotation and pruning. They count toward `unsupportedLines`. Back up the store to keep its history. For a fresh store, set `AGY_FAST_TELEMETRY_DIR` on both writers and readers. ([#100](https://github.com/PyModel/agy-fast-rs/pull/100))
+* **checks:** On Windows, a temporary script failure before launch has no process exit code. Commands containing NUL fail before execution or file changes. Invalid prune arguments and incomplete removals return a nonzero status. ([#98](https://github.com/PyModel/agy-fast-rs/pull/98))
 
 ### Bug Fixes
 
-* **ci:** harden workflow guards and add CodeRabbit config ([#101](https://github.com/PyModel/agy-fast-rs/issues/101)) ([78707dc](https://github.com/PyModel/agy-fast-rs/commit/78707dc29afd654b50499367d74b8448f1924738))
-* **release:** verify upgrade guidance before publishing ([#103](https://github.com/PyModel/agy-fast-rs/issues/103)) ([c1afc08](https://github.com/PyModel/agy-fast-rs/commit/c1afc08310e4a39c74f05d0d8b7c3da3f04b8312))
-* **telemetry:** count usable results and guard store operations ([#98](https://github.com/PyModel/agy-fast-rs/issues/98)) ([d262865](https://github.com/PyModel/agy-fast-rs/commit/d262865eb4d2763f4038b7aef3d32427c66068b3))
-* **telemetry:** enforce strict telemetry schema without legacy shims ([#100](https://github.com/PyModel/agy-fast-rs/issues/100)) ([5544fae](https://github.com/PyModel/agy-fast-rs/commit/5544fae0cbe6fc3c68fdf75a6debb18db2080c7d))
-* **telemetry:** report incomplete stores and session coverage ([#102](https://github.com/PyModel/agy-fast-rs/issues/102)) ([4ff60e2](https://github.com/PyModel/agy-fast-rs/commit/4ff60e25f1c4ab44a4f74fc2ece504874a2ba4eb))
+* **ci:** harden workflow guards and add CodeRabbit config ([#101](https://github.com/PyModel/agy-fast-rs/issues/101)) ([78707dc](https://github.com/PyModel/agy-fast-rs/commit/78707dc29afd654b50499367d74b8448f1924738)) by @elkaix
+* **release:** verify upgrade guidance before publishing ([#103](https://github.com/PyModel/agy-fast-rs/issues/103)) ([c1afc08](https://github.com/PyModel/agy-fast-rs/commit/c1afc08310e4a39c74f05d0d8b7c3da3f04b8312)) by @elkaix
+* **telemetry:** count usable results and guard store operations ([#98](https://github.com/PyModel/agy-fast-rs/issues/98)) ([d262865](https://github.com/PyModel/agy-fast-rs/commit/d262865eb4d2763f4038b7aef3d32427c66068b3)) by @elkaix
+* **telemetry:** enforce strict telemetry schema without legacy shims ([#100](https://github.com/PyModel/agy-fast-rs/issues/100)) ([5544fae](https://github.com/PyModel/agy-fast-rs/commit/5544fae0cbe6fc3c68fdf75a6debb18db2080c7d)) by @elkaix
+* **telemetry:** report incomplete stores and session coverage ([#102](https://github.com/PyModel/agy-fast-rs/issues/102)) ([4ff60e2](https://github.com/PyModel/agy-fast-rs/commit/4ff60e25f1c4ab44a4f74fc2ece504874a2ba4eb)) by @elkaix
 
 ## [0.12.2](https://github.com/PyModel/agy-fast-rs/compare/v0.12.1...v0.12.2) (2026-12-26)
 
