@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -36,7 +36,6 @@ pub(super) struct Lease {
     activity: AtomicU64,
     paths: TelemetryPaths,
     warned: AtomicBool,
-    retry_enqueue: AtomicBool,
 }
 
 pub(crate) fn report_unavailable() {
@@ -44,28 +43,19 @@ pub(crate) fn report_unavailable() {
 }
 
 impl Lease {
-    fn new(paths: &TelemetryPaths) -> Self {
+    pub(super) fn new(paths: &TelemetryPaths) -> Self {
         Self {
             id: random_hex_bytes(16),
             started: Instant::now(),
             activity: AtomicU64::new(LOADED),
             paths: paths.clone(),
             warned: AtomicBool::new(false),
-            retry_enqueue: AtomicBool::new(false),
         }
     }
 
     fn warn_once(&self) {
         if !self.warned.swap(true, Ordering::Relaxed) {
             report_unavailable();
-        }
-    }
-
-    fn notify(self: &Arc<Self>) {
-        let sent = writer::track_connection(Arc::downgrade(self));
-        self.retry_enqueue.store(!sent, Ordering::Relaxed);
-        if !sent {
-            self.warn_once();
         }
     }
 
@@ -158,39 +148,83 @@ impl Drop for Marker {
     }
 }
 
+/// Only initial registrations need a fallback. After that, the writer samples activity on each pulse.
+#[derive(Default)]
+pub(super) struct PendingLeases(Mutex<Vec<Weak<Lease>>>);
+
+impl PendingLeases {
+    // Cold registration only. Never hold this lock while creating or refreshing a marker.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<Weak<Lease>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn push(&self, weak: Weak<Lease>) -> bool {
+        let mut pending = self.queue();
+        if pending.len() == MAX_ENTRIES {
+            pending.retain(|w| w.strong_count() > 0);
+            if pending.len() == MAX_ENTRIES {
+                return false;
+            }
+        }
+        pending.push(weak);
+        true
+    }
+
+    fn take(&self) -> Vec<Weak<Lease>> {
+        std::mem::take(&mut *self.queue())
+    }
+}
+
 /// Only the writer owns markers. A failed registration stays eligible for the next pulse.
 #[derive(Default)]
-pub(super) struct Leases(Vec<(Weak<Lease>, Option<Marker>)>);
+pub(super) struct Leases {
+    active: Vec<(Weak<Lease>, Option<Marker>)>,
+    pub(super) pending: Arc<PendingLeases>,
+}
 
 impl Leases {
-    pub(super) fn retire_closed(&mut self) {
-        self.0.retain(|(weak, _)| weak.strong_count() > 0);
+    fn retire_closed(&mut self) {
+        self.active.retain(|(weak, _)| weak.strong_count() > 0);
+    }
+
+    pub(super) fn drain_pending(&mut self) {
+        for weak in self.pending.take() {
+            self.track(weak);
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        self.retire_closed();
+        self.drain_pending();
     }
 
     pub(super) fn track(&mut self, weak: Weak<Lease>) {
         let Some(lease) = weak.upgrade() else { return };
-        if let Some((_, marker)) = self.0.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
+        if let Some((_, marker)) = self.active.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
             lease.refresh(marker);
             return;
         }
         self.retire_closed();
-        if self.0.len() >= MAX_ENTRIES {
+        if self.active.len() >= MAX_ENTRIES {
             lease.warn_once();
             return;
         }
         let mut marker = None;
         lease.refresh(&mut marker);
-        self.0.push((weak, marker));
+        self.active.push((weak, marker));
     }
 
     pub(super) fn pulse(&mut self) {
-        self.0.retain_mut(|(weak, marker)| {
+        self.active.retain_mut(|(weak, marker)| {
             let Some(lease) = weak.upgrade() else {
                 return false;
             };
             lease.refresh(marker);
             true
         });
+        self.drain_pending();
     }
 }
 
@@ -204,7 +238,9 @@ pub(crate) struct ConnectionGuard {
 impl ConnectionGuard {
     pub(crate) fn new(paths: &TelemetryPaths) -> Self {
         let lease = Arc::new(Lease::new(paths));
-        lease.notify();
+        if !writer::register_connection(Arc::downgrade(&lease)) {
+            lease.warn_once();
+        }
         Self {
             lease,
             sequence: AtomicU64::new(0),
@@ -217,18 +253,15 @@ impl ConnectionGuard {
 
     pub(crate) fn mark_ready(&self) {
         if self.lease.activity.fetch_max(READY, Ordering::Relaxed) == LOADED {
-            self.lease.notify();
+            writer::refresh_connection(Arc::downgrade(&self.lease));
         }
     }
 
     pub(crate) fn next_sequence(&self) -> u64 {
         let now = USED + self.lease.started.elapsed().as_secs();
         let last = self.lease.activity.fetch_max(now, Ordering::Relaxed);
-        if last < USED
-            || now.saturating_sub(last) >= IDLE.as_secs()
-            || self.lease.retry_enqueue.load(Ordering::Relaxed)
-        {
-            self.lease.notify();
+        if last < USED || now.saturating_sub(last) >= IDLE.as_secs() {
+            writer::refresh_connection(Arc::downgrade(&self.lease));
         }
         self.sequence.fetch_add(1, Ordering::Relaxed) + 1
     }

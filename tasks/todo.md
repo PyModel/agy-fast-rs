@@ -1,13 +1,13 @@
 # Session health and telemetry integrity
 
-Branch `fix/session-health` from `78707dc`. Verify PR #102 and merge after the required checks and approval. Use isolated fixtures. Keep installed hosts and historical records intact.
+Branch `fix/session-health` from `78707dc`. Verify PR #102. Keep Pulse required and hold the merge at the owner's request. Use isolated fixtures. Keep installed hosts and historical records intact.
 
 - [x] F01. Separate unsupported schemas, malformed records, unreadable sources and recorded drops. Show incomplete coverage across readers and suppress telemetry tuning.
 - [x] F02. Count active MCP connections independently of tool use. Separate request evidence, hook outcomes, session keys and startup records. Join only unique explicit request keys.
 - [x] F03. Match registered identities consistently in live hooks and transcript analysis.
 - [x] F04. Verify missing-symbol accounting and result limits.
 - [x] F05. Offer bounded read continuations and offline multi-file advice.
-- [x] V01. Run isolated regressions, dashboard checks, the full project gate and release build. The full gate passed with 827 tests and zero skips. Track hosted checks and the merge decision on the PR.
+- [x] V01. Run isolated regressions, dashboard checks, the full project gate and release build. The full gate passed with 830 tests and zero skips. Track hosted checks and the merge decision on the PR.
 
 D01. Drain all installer pipes concurrently. Sequential reads could block the installer that held the lock. The four-installer test timed out at 180 seconds before the change. It passed in 2.03 seconds alone and 5.62 seconds in the full gate. Keep the large hook payload test isolated in nextest so the real deadlines remain in effect.
 
@@ -19,7 +19,11 @@ R02. Preserve failure evidence in fields that earlier v3 readers ignore for attr
 
 R03. Retry marker registration on activity or the next heartbeat after a storage failure. Check the open file against its path before refresh and cleanup. Verify that a replacement survives.
 
-R04. Keep the original working directory in the continuation instructions. Check replay with two different workspaces containing the same relative path.
+R04. Test replay with an explicit working directory. R06 also covers an implicit root.
+
+R05. A full event queue hid a second server through two heartbeats. Reserve bounded registration capacity so visibility recovers without another request. Eight concurrent starts after 512 departures passed 100 consecutive runs.
+
+R06. Changing the default MCP root redirected a relative continuation to a different file. Use a single resolved path for both slice and symbol continuations. Replay the returned range without a working directory after changing the root.
 
 # Workflow trigger guards and tracker cleanup
 

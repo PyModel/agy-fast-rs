@@ -397,18 +397,21 @@ fn long_signature_keeps_replay_range_and_leading_space() -> TestResult {
     let request =
         args(json!({"symbols":["./ example.rs::huge"],"maxChars":1000,"skeletonFallback":true}));
     let result = run_read_slices(&request, tmp.path());
-    assert!(
-        result.text.contains("lineRanges: ./ example.rs:1-3"),
-        "{}",
-        result.text
-    );
+    let hint = result
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("lineRanges: "))
+        .ok_or("missing symbol continuation")?;
+    assert!(hint.ends_with(" example.rs:1-3"));
     fs::write(tmp.path().join("example.rs"), "wrong file")?;
-    let replay = args(json!({"lineRanges":["./ example.rs:1-3"]}));
-    assert!(
-        run_read_slices(&replay, tmp.path())
-            .text
-            .contains("compute();")
-    );
+    let other = tempfile::tempdir()?;
+    fs::write(other.path().join(" example.rs"), "wrong workspace")?;
+    let replay = args(json!({"lineRanges":[hint]}));
+    for root in [tmp.path(), other.path()] {
+        let output = run_read_slices(&replay, root);
+        assert!(!output.is_error && output.text.contains("compute();"));
+        assert!(!output.text.contains("wrong"));
+    }
     Ok(())
 }
 
@@ -446,7 +449,17 @@ fn oversized_symbol_falls_back_without_hiding_small_neighbor() -> TestResult {
         "{}",
         output.text
     );
-    assert!(output.text.contains("lineRanges: lib.rs:1-102"));
+    let hint = output
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("lineRanges: "))
+        .ok_or("missing symbol continuation")?;
+    assert!(hint.ends_with("lib.rs:1-102"));
+    let replay = args(json!({"lineRanges":[hint]}));
+    let full = run_read_slices(&replay, tmp.path());
+    assert!(!full.is_error);
+    assert_eq!(full.text.matches("compute();").count(), 100);
+    assert!(!full.text.contains("ok();"));
     assert!(output.text.contains("ok();"));
     assert!(!output.text.contains("compute();"));
     Ok(())

@@ -5,6 +5,7 @@ use std::path::Path;
 use agy_fast::phase2::benchmark::core::{analyze_transcript_sessions, load_transcript_jsonl};
 use agy_fast::phase2::benchmark::suggest::generate_tuning_recommendations_with_telemetry;
 use agy_fast::tools::read_slices::run_read_slices;
+use agy_fast::utils::fs_utils::resolve_path;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -44,7 +45,10 @@ fn continuation_recovers_every_requested_line_once_under_both_budgets() -> TestR
         let shown = text.matches("row-").count();
         assert!(shown > 0 && shown < 100);
         let next = hints(&text);
-        assert_eq!(next, [format!("read me.txt:{}-110", shown + 11)]);
+        assert_eq!(next.len(), 1);
+        let (path, rows) = next[0].rsplit_once(':').ok_or("missing row range")?;
+        assert_eq!(resolve_path(path, None), tmp.path().join("read me.txt"));
+        assert_eq!(rows, format!("{}-110", shown + 11));
         let recovered = read(tmp.path(), &next, 9600)?;
         let all = format!("{text}\n{recovered}");
         for n in 11..=110 {
@@ -145,7 +149,8 @@ fn continuation_protects_literal_paths_and_ignores_text_that_looks_like_a_header
     let text = read(tmp.path(), &["./ a.txt:1-160"], 1000)?;
     let next = hints(&text);
     assert_eq!(next.len(), 1);
-    assert!(next[0].starts_with("./ a.txt:"));
+    let (path, _) = next[0].rsplit_once(':').ok_or("missing row range")?;
+    assert_eq!(resolve_path(path, None), tmp.path().join(" a.txt"));
     let recovered = read(tmp.path(), &next, 9600)?;
     assert!(recovered.contains("160: lineRanges: unrelated:2-3"));
     Ok(())
@@ -193,7 +198,7 @@ fn offline_advice_needs_repeated_turns_with_three_distinct_native_paths() -> Tes
 }
 
 #[test]
-fn continuation_requires_the_original_workspace_after_a_root_change() -> TestResult {
+fn continuation_still_accepts_the_original_explicit_workspace() -> TestResult {
     let original = tempfile::tempdir()?;
     let other = tempfile::tempdir()?;
     fs::write(original.path().join("a.txt"), "original row\n".repeat(120))?;
@@ -201,7 +206,6 @@ fn continuation_requires_the_original_workspace_after_a_root_change() -> TestRes
     let first = read(original.path(), &["a.txt:1-120"], 1000)?;
     let next = hints(&first);
     assert_eq!(next.len(), 1);
-    assert!(first.contains("original cwd"));
     let Value::Object(args) = json!({"cwd":original.path(),"lineRanges":next}) else {
         return Err("expected object".into());
     };
@@ -209,5 +213,24 @@ fn continuation_requires_the_original_workspace_after_a_root_change() -> TestRes
     assert!(!result.is_error);
     assert!(result.text.contains("120: original row"));
     assert!(!result.text.contains("another row"));
+    Ok(())
+}
+
+#[test]
+fn implicit_workspace_continuation_cannot_follow_a_new_default_root() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let original = home.path().join("first workspace");
+    let other = home.path().join("second workspace");
+    fs::create_dir(&original)?;
+    fs::create_dir(&other)?;
+    let name = " a.txt";
+    fs::write(original.join(name), "original row\n".repeat(120))?;
+    fs::write(other.join(name), "another row\n".repeat(120))?;
+    let first = read(&original, &["./ a.txt:1-120"], 1000)?;
+    let next = hints(&first);
+    assert_eq!(next.len(), 1);
+    let recovered = read(&other, &next, 9600)?;
+    assert!(!recovered.contains("another row"));
+    assert!(recovered.contains("120: original row"));
     Ok(())
 }

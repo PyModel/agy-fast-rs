@@ -304,7 +304,7 @@ pub(super) fn render_slices(
                     format_encoding_tag(loaded.encoding),
                     loaded.revision,
                 );
-                let mut section = super::preview::SliceSection::new(header, rel_path);
+                let mut section = super::preview::SliceSection::new(header, abs_path.clone());
                 let mut has_valid_range = false;
                 let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
@@ -494,6 +494,11 @@ pub(super) fn render_slices(
 
                 let mut blocks: Vec<String> = Vec::new();
                 let mut signatures = HashMap::new();
+                let replay_path = if fallback {
+                    super::preview::continuation_path(&abs_path)
+                } else {
+                    None
+                };
                 let mut has_symbol_hit = false;
                 let mut emitted_spans: HashSet<(usize, usize)> = HashSet::new();
                 for raw_query in &req.names {
@@ -577,20 +582,16 @@ pub(super) fn render_slices(
                             continue;
                         }
                         let width = end.to_string().len();
-                        if fallback && start < end {
+                        if start < end
+                            && let Some(path) = &replay_path
+                        {
                             let first = loaded.lines.get(start - 1).map_or("", |s| s.trim());
                             let signature = first
                                 .split_once('{')
                                 .map_or(first, |(head, _)| head.trim_end());
-                            let prefix =
-                                if rel_path.starts_with(crate::utils::utf16::is_js_whitespace) {
-                                    "./"
-                                } else {
-                                    ""
-                                };
                             let preview = crate::utils::utf16::slice_utf8_bytes(signature, 240);
                             signatures.insert(blocks.len(), format!(
-                                "--- [{}] [skeleton] ---\nlineRanges: {prefix}{rel_path}:{start}-{end}\n{preview} …",
+                                "--- [{}] [skeleton] ---\nlineRanges: {path}:{start}-{end}\n{preview} …",
                                 hit.sym.kind
                             ));
                         }

@@ -1,8 +1,10 @@
 //! Keep the complete slice for spill and the locations of its rendered ranges for previews.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 use super::preload::LoadedFile;
+use crate::utils::fs_utils::{home_dir, to_posix_path};
 use crate::utils::output_filter::compute_water_fill_budgets;
 use crate::utils::utf16::{is_js_whitespace, slice_safe_chars, slice_utf8_bytes, utf16_len};
 
@@ -13,13 +15,13 @@ struct Block {
 
 pub(super) struct SliceSection {
     pub(super) text: String,
-    path: String,
+    path: PathBuf,
     header_len: usize,
     blocks: Vec<Block>,
 }
 
 impl SliceSection {
-    pub(super) fn new(header: String, path: String) -> Self {
+    pub(super) fn new(header: String, path: PathBuf) -> Self {
         Self {
             header_len: header.len(),
             text: header,
@@ -67,14 +69,7 @@ impl SliceSection {
         let header = self.text.get(..self.header_len)?;
         let remaining_chars = chars.checked_sub(utf16_len(header) + self.blocks.len())?;
         let remaining_bytes = bytes.checked_sub(header.len() + self.blocks.len())?;
-        if self.path.contains(char::is_control) || self.path.ends_with(is_js_whitespace) {
-            return None;
-        }
-        let path = if self.path.starts_with(is_js_whitespace) || self.path.starts_with(['~', '-']) {
-            format!("./{}", self.path)
-        } else {
-            self.path.clone()
-        };
+        let path = continuation_path(&self.path)?;
         let sizes: Vec<_> = self.blocks.iter().map(|b| b.bytes.len()).collect();
         let byte_budgets = compute_water_fill_budgets(&sizes, remaining_bytes);
         let units = if self.text.is_ascii() {
@@ -87,7 +82,7 @@ impl SliceSection {
         };
         let char_budgets = compute_water_fill_budgets(&units, remaining_chars);
         // The input limit counts file requests. Keep every continuation for this file in one.
-        let hint_prefix = format!("\nReuse the original cwd.\nlineRanges: {path}:");
+        let hint_prefix = format!("\nlineRanges: {path}:");
         let mut continuation = String::new();
         let mut result = String::with_capacity(bytes);
         result.push_str(header);
@@ -112,6 +107,22 @@ impl SliceSection {
         result.push_str(&continuation);
         Some(result)
     }
+}
+
+// The next MCP request can have a different default root. Keep the home prefix private.
+pub(super) fn continuation_path(path: &Path) -> Option<String> {
+    anchored_path(path, home_dir().as_deref())
+}
+
+fn anchored_path(path: &Path, home: Option<&Path>) -> Option<String> {
+    let raw = path.to_str()?;
+    if !path.is_absolute() || raw.contains(char::is_control) || raw.ends_with(is_js_whitespace) {
+        return None;
+    }
+    if let Some(relative) = home.and_then(|dir| path.strip_prefix(dir).ok()) {
+        return Some(format!("~/{}", to_posix_path(relative)));
+    }
+    Some(raw.to_owned())
 }
 
 fn preview_range(
@@ -146,4 +157,28 @@ fn preview_range(
     partial
         .contains('\n')
         .then(|| (format!("{partial}{notice}"), String::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuation_only_shortens_a_complete_home_prefix() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        let file = home.join("work folder").join("read me.txt");
+        assert_eq!(
+            anchored_path(&file, Some(&home)).as_deref(),
+            Some("~/work folder/read me.txt")
+        );
+        let other = dir.path().join("home2").join("a.txt");
+        assert_eq!(
+            anchored_path(&other, Some(&home)).as_deref(),
+            other.to_str()
+        );
+        assert!(anchored_path(&home.join("x\ny"), Some(&home)).is_none());
+        assert!(anchored_path(&home.join("x "), Some(&home)).is_none());
+        Ok(())
+    }
 }
