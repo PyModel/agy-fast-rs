@@ -644,7 +644,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         _ => {
-            let recs = if summary.coverage.is_complete() {
+            let recs = if enabled && summary.coverage.is_complete() {
                 evaluate_telemetry_decisions_with_context(
                     &summary,
                     &HostTuning::from_local_config().decision_context(""),

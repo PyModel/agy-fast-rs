@@ -41,7 +41,7 @@ fn identifier(value: &Value) -> Option<Cow<'_, str>> {
 
 /// Require an exact registered tool and a known server or plugin-qualified name.
 /// Every supplied identity field must agree. Never inspect tool inputs for evidence.
-pub(crate) fn resolve_tool(name: &str, args: Option<&Map<String, Value>>) -> Option<&'static str> {
+fn resolve_tool(name: &str, args: Option<&Map<String, Value>>) -> Option<&'static str> {
     let mut selected = if is_wrapper(name) {
         None
     } else {
@@ -73,13 +73,40 @@ pub(crate) fn resolve_tool(name: &str, args: Option<&Map<String, Value>>) -> Opt
     identified.then_some(selected?.as_str())
 }
 
-/// Both hooks and transcripts can supply the outer map under either key.
-/// A null field deserializes as missing in transcript records.
-pub(crate) fn call_arguments<'a>(
+#[derive(Default)]
+pub(crate) struct ParsedCall<'a> {
+    pub(crate) outer: Option<Cow<'a, Map<String, Value>>>,
+    pub(crate) mcp_tool: Option<&'static str>,
+}
+
+/// Null aliases deserialize as missing in transcripts. An invalid or conflicting map
+/// must not fall back to identifying a qualified call by its name alone.
+pub(crate) fn parse_call<'a>(
+    name: &str,
     args: Option<&'a Value>,
     arguments: Option<&'a Value>,
-) -> Option<Cow<'a, Map<String, Value>>> {
-    decode_map(args.filter(|v| !v.is_null()).or(arguments)?)
+) -> ParsedCall<'a> {
+    let mut outer = None;
+    for value in [args, arguments]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_null())
+    {
+        let Some(map) = decode_map(value) else {
+            return ParsedCall::default();
+        };
+        if outer.as_ref().is_some_and(|prior| prior != &map) {
+            return ParsedCall::default();
+        }
+        outer = Some(map);
+        if !is_candidate(name) {
+            break;
+        }
+    }
+    ParsedCall {
+        mcp_tool: resolve_tool(name, outer.as_deref()),
+        outer,
+    }
 }
 
 pub(crate) fn tool_arguments<'a>(

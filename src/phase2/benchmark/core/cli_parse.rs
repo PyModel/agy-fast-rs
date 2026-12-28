@@ -1,12 +1,10 @@
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::runtime::cli_runner::{HookArgMeta, HookCliCwdSource, hook_args_could_skip_execution};
-use crate::utils::mcp_identity;
 
 use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
-    BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, TranscriptToolCall, get_call_args, get_command_string,
-    re_is_match,
+    BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, TranscriptToolCall, get_command_string, re_is_match,
 };
 
 pub(super) struct CliSegmentToken {
@@ -570,25 +568,12 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
 }
 
 pub(super) fn extract_agy_fast_tool_name(call: &TranscriptToolCall) -> Option<&'static str> {
-    let args = get_call_args(call);
-    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), args.as_ref())
-}
-
-pub(super) fn extract_agy_fast_tool_name_with_args(
-    call: &TranscriptToolCall,
-    outer_args: Option<&Map<String, Value>>,
-) -> Option<&'static str> {
-    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), outer_args)
-}
-
-fn resolve_agy_fast_tool_name(
-    name: &str,
-    call_args: Option<&Map<String, Value>>,
-) -> Option<&'static str> {
-    if name == "run_command" {
-        return extract_agy_fast_cli_invocation(&get_command_string(call_args)).map(|i| i.tool);
+    let parsed = call.parsed();
+    if call.name.as_deref() == Some("run_command") {
+        return extract_agy_fast_cli_invocation(&get_command_string(parsed.outer.as_deref()))
+            .map(|i| i.tool);
     }
-    mcp_identity::resolve_tool(name, call_args)
+    parsed.mcp_tool
 }
 
 pub(super) fn maybe_parse_json_value(val: &Value) -> Value {

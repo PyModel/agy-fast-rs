@@ -47,7 +47,7 @@ struct Request<'a> {
 }
 
 fn session_key(key: Option<&str>) -> Option<&str> {
-    key.filter(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    key.filter(|s| crate::utils::telemetry::valid_session_key(s))
 }
 
 pub(super) fn observed_tool(ev: &TelemetryEvent) -> Option<&'static str> {

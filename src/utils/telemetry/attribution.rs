@@ -338,10 +338,18 @@ fn percent_decode_bounded(raw: &str, max_bytes: usize) -> String {
 
 // Only an explicit host key can join a call to a hook. JSON-RPC IDs repeat across
 // connections and a trace can include several calls to the same tool.
-fn request_key(session: Option<&str>, id: Option<&str>) -> Option<String> {
+fn request_key(
+    session: Option<&str>,
+    baggage_id: Option<&str>,
+    explicit_id: Option<&Value>,
+) -> Option<String> {
     let session = session?;
-    let id = id?;
-    if id.is_empty()
+    let id = match explicit_id {
+        Some(value) => value.as_str()?,
+        None => baggage_id?,
+    };
+    if baggage_id.is_some_and(|ambient| ambient != id)
+        || id.is_empty()
         || id.len() > MAX_SESSION_ID_BYTES
         || !id
             .bytes()
@@ -361,17 +369,30 @@ fn request_key(session: Option<&str>, id: Option<&str>) -> Option<String> {
 #[derive(Default)]
 struct ParsedTrace {
     context: TraceContext,
+    baggage_id: Option<String>,
     ambiguous: bool,
 }
 
-fn parse_baggage_fields(raw: &str, explicit_request: Option<&Value>) -> ParsedTrace {
+impl ParsedTrace {
+    fn into_context(mut self, explicit_id: Option<&Value>) -> TraceContext {
+        if !self.ambiguous {
+            self.context.request_key = request_key(
+                self.context.session_key.as_deref(),
+                self.baggage_id.as_deref(),
+                explicit_id,
+            );
+        }
+        self.context
+    }
+}
+
+fn parse_baggage_fields(raw: &str) -> ParsedTrace {
     let mut parsed = ParsedTrace::default();
     if raw.len() > MAX_BAGGAGE_BYTES {
         parsed.ambiguous = true;
         return parsed;
     }
     let ctx = &mut parsed.context;
-    let mut request = explicit_request.map(|v| Cow::Borrowed(v.as_str().unwrap_or_default()));
     let mut has_session = false;
     let mut has_root = false;
     for (index, member) in raw.split(',').enumerate() {
@@ -382,6 +403,7 @@ fn parse_baggage_fields(raw: &str, explicit_request: Option<&Value>) -> ParsedTr
         // Strip optional W3C baggage properties (`;prop=val`).
         let kv = member.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = kv.split_once('=') else {
+            parsed.ambiguous |= kv == "agy.request_id";
             continue;
         };
         let decode = || percent_decode_bounded(v.trim(), MAX_SESSION_ID_BYTES + 1);
@@ -397,10 +419,10 @@ fn parse_baggage_fields(raw: &str, explicit_request: Option<&Value>) -> ParsedTr
                 (&mut has_root, &mut ctx.root_session_key)
             }
             "agy.request_id" => {
-                if request.is_some() {
+                if parsed.baggage_id.is_some() {
                     parsed.ambiguous = true;
                 } else {
-                    request = Some(Cow::Owned(decode()));
+                    parsed.baggage_id = Some(decode());
                 }
                 continue;
             }
@@ -413,10 +435,6 @@ fn parse_baggage_fields(raw: &str, explicit_request: Option<&Value>) -> ParsedTr
         };
         *seen = true;
         parsed.ambiguous |= key.is_none();
-    }
-    if !parsed.ambiguous && request.is_some() {
-        ctx.request_key = request_key(ctx.session_key.as_deref(), request.as_deref());
-        parsed.ambiguous = ctx.request_key.is_none();
     }
     parsed
 }
@@ -460,9 +478,8 @@ impl TraceContext {
             meta.get("baggage")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
-            meta.get("agy.request_id"),
         )
-        .context;
+        .into_context(meta.get("agy.request_id"));
         ctx.trace_id = trace_id;
         ctx.parent_span_id = parent_span_id;
         ctx
@@ -471,7 +488,7 @@ impl TraceContext {
     /// Extract W3C `TRACEPARENT` and optional `BAGGAGE` from process or explicit environment map.
     #[must_use]
     pub fn from_env_map(env: Option<&HashMap<String, String>>) -> Self {
-        Self::parse_env(env).context
+        Self::parse_env(env).into_context(None)
     }
 
     fn parse_env(env: Option<&HashMap<String, String>>) -> ParsedTrace {
@@ -491,7 +508,7 @@ impl TraceContext {
                 ambiguous: true,
                 ..ParsedTrace::default()
             },
-            (Some(raw), _) | (_, Some(raw)) => parse_baggage_fields(&raw, None),
+            (Some(raw), _) | (_, Some(raw)) => parse_baggage_fields(&raw),
             (None, None) => ParsedTrace::default(),
         };
         parsed.context.trace_id = trace_id;
@@ -564,12 +581,11 @@ impl EventAttribution {
             && let Some(id) = call.get("requestId")
             && call.get("request_id").is_none_or(|alias| alias == id)
         {
-            request_key(session_key.as_deref(), id.as_str()).filter(|key| {
-                trace
-                    .request_key
-                    .as_ref()
-                    .is_none_or(|ambient| ambient == key)
-            })
+            request_key(
+                session_key.as_deref(),
+                parsed.baggage_id.as_deref(),
+                Some(id),
+            )
         } else {
             None
         };

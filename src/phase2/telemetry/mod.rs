@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::utils::telemetry::{
     ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, canonical_model_label,
     default_batch_size, is_false, is_zero_u32, parse_model_id, sanitize_diagnostic_summary,
-    sanitize_model_name,
+    sanitize_model_name, valid_session_key,
 };
 
 pub use cli::run_telemetry_cli;
@@ -440,7 +440,7 @@ fn aggregate_with_samples(
         if ev.trace_id.as_deref().is_some_and(|s| !s.is_empty()) {
             traced_calls += 1;
         }
-        if ev.session_key.as_deref().is_some_and(|s| !s.is_empty()) {
+        if ev.session_key.as_deref().is_some_and(valid_session_key) {
             session_correlated_calls += 1;
         }
         if let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) {
@@ -683,11 +683,7 @@ fn aggregate_with_samples(
         if !selected || ev.observed_outcome == Some(crate::utils::telemetry::HookOutcome::Failed) {
             continue;
         }
-        if ev
-            .session_key
-            .as_deref()
-            .is_some_and(|key| key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        if ev.session_key.as_deref().is_some_and(valid_session_key) {
             hook_session_correlated_calls += 1;
         }
         let Some(clean_model) = ev.model.as_deref().and_then(sanitize_model_name) else {

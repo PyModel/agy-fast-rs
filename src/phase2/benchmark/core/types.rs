@@ -712,9 +712,14 @@ pub(super) fn unwrap_json_string(val: Option<&Value>) -> String {
     s.clone()
 }
 
-pub(super) fn get_call_args(call: &TranscriptToolCall) -> Option<Map<String, Value>> {
-    crate::utils::mcp_identity::call_arguments(call.args.as_ref(), call.arguments.as_ref())
-        .map(std::borrow::Cow::into_owned)
+impl TranscriptToolCall {
+    pub(super) fn parsed(&self) -> crate::utils::mcp_identity::ParsedCall<'_> {
+        crate::utils::mcp_identity::parse_call(
+            self.name.as_deref().unwrap_or(""),
+            self.args.as_ref(),
+            self.arguments.as_ref(),
+        )
+    }
 }
 
 pub(super) fn get_command_string(args: Option<&Map<String, Value>>) -> String {

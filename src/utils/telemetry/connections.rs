@@ -1,16 +1,17 @@
-//! Per-stdio-server leases. No paths, process IDs, prompts or host identifiers in a lease.
+//! Per-stdio-server leases. No paths, process IDs, prompts or host identifiers in a marker.
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
-use tempfile::NamedTempFile;
 
 use super::{TelemetryPaths, writer};
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, is_owned_by_current_user, random_hex_bytes, verify_real_dir_owned,
+    create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user, random_hex_bytes,
+    verify_real_dir_owned,
 };
 
 const DIR: &str = "connections";
@@ -33,7 +34,9 @@ pub(super) struct Lease {
     started: Instant,
     // LOADED, READY or USED plus the elapsed seconds of the last reply.
     activity: AtomicU64,
-    file: OnceLock<NamedTempFile>,
+    paths: TelemetryPaths,
+    warned: AtomicBool,
+    retry_enqueue: AtomicBool,
 }
 
 pub(crate) fn report_unavailable() {
@@ -41,31 +44,54 @@ pub(crate) fn report_unavailable() {
 }
 
 impl Lease {
-    pub(super) fn register(&self, paths: &TelemetryPaths) -> bool {
-        let Some(file) = self.create_file(paths) else {
-            report_unavailable();
-            return false;
-        };
-        let _ = self.file.set(file);
-        self.refresh();
-        true
+    fn new(paths: &TelemetryPaths) -> Self {
+        Self {
+            id: random_hex_bytes(16),
+            started: Instant::now(),
+            activity: AtomicU64::new(LOADED),
+            paths: paths.clone(),
+            warned: AtomicBool::new(false),
+            retry_enqueue: AtomicBool::new(false),
+        }
     }
 
-    fn create_file(&self, paths: &TelemetryPaths) -> Option<NamedTempFile> {
+    fn warn_once(&self) {
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            report_unavailable();
+        }
+    }
+
+    fn notify(self: &Arc<Self>) {
+        let sent = writer::track_connection(Arc::downgrade(self));
+        self.retry_enqueue.store(!sent, Ordering::Relaxed);
+        if !sent {
+            self.warn_once();
+        }
+    }
+
+    fn create_file(&self) -> Option<Marker> {
+        let paths = &self.paths;
         let root = create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs)?;
         let dir = create_strict_dir_0700(&root.join(DIR), &[root])?;
+        let path = dir.join(format!("{}.live", self.id));
+        if !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return None;
+        }
         // Reap abandoned leases on the writer path only. Never mutate a store on inspection.
         let mut counts = ConnectionSummary::default();
         let entries = counts.scan(paths, true);
         if counts.truncated || entries >= MAX_ENTRIES {
             return None;
         }
-        tempfile::Builder::new()
-            .prefix(&self.id)
-            .rand_bytes(0)
-            .suffix(".live")
-            .tempfile_in(&dir)
-            .ok()
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path).ok()?;
+        Some(Marker { file, path })
     }
 
     fn state_at(&self, elapsed: u64) -> u64 {
@@ -77,15 +103,94 @@ impl Lease {
         }
     }
 
-    pub(super) fn refresh(&self) {
-        let Some(file) = self.file.get() else { return };
-        let state = self.state_at(self.started.elapsed().as_secs());
-        let file = file.as_file();
-        if file.metadata().is_ok_and(|meta| meta.len() == state) {
-            let _ = file.set_modified(SystemTime::now());
-        } else {
-            let _ = file.set_len(state);
+    fn refresh(&self, marker: &mut Option<Marker>) {
+        let len = match marker.as_ref().map(Marker::current_len).transpose() {
+            Ok(len) => len,
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => {
+                self.warn_once();
+                return;
+            }
+        };
+        if len.is_none() {
+            *marker = None;
+            *marker = self.create_file();
         }
+        let Some(marker) = marker else {
+            self.warn_once();
+            return;
+        };
+        let state = self.state_at(self.started.elapsed().as_secs());
+        let updated = if len.unwrap_or(LOADED) == state {
+            marker.file.set_modified(SystemTime::now())
+        } else {
+            marker.file.set_len(state)
+        };
+        if updated.is_err() {
+            self.warn_once();
+        }
+    }
+}
+
+struct Marker {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl Marker {
+    fn current_len(&self) -> std::io::Result<u64> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        if !meta.is_file()
+            || !is_owned_by_current_user(&meta)
+            || fingerprint_from_meta(&self.file.metadata()?) != fingerprint_from_meta(&meta)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(meta.len())
+    }
+}
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        if self.current_len().is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Only the writer owns markers. A failed registration stays eligible for the next pulse.
+#[derive(Default)]
+pub(super) struct Leases(Vec<(Weak<Lease>, Option<Marker>)>);
+
+impl Leases {
+    pub(super) fn retire_closed(&mut self) {
+        self.0.retain(|(weak, _)| weak.strong_count() > 0);
+    }
+
+    pub(super) fn track(&mut self, weak: Weak<Lease>) {
+        let Some(lease) = weak.upgrade() else { return };
+        if let Some((_, marker)) = self.0.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
+            lease.refresh(marker);
+            return;
+        }
+        self.retire_closed();
+        if self.0.len() >= MAX_ENTRIES {
+            lease.warn_once();
+            return;
+        }
+        let mut marker = None;
+        lease.refresh(&mut marker);
+        self.0.push((weak, marker));
+    }
+
+    pub(super) fn pulse(&mut self) {
+        self.0.retain_mut(|(weak, marker)| {
+            let Some(lease) = weak.upgrade() else {
+                return false;
+            };
+            lease.refresh(marker);
+            true
+        });
     }
 }
 
@@ -98,15 +203,8 @@ pub(crate) struct ConnectionGuard {
 
 impl ConnectionGuard {
     pub(crate) fn new(paths: &TelemetryPaths) -> Self {
-        let lease = Arc::new(Lease {
-            id: random_hex_bytes(16),
-            started: Instant::now(),
-            activity: AtomicU64::new(LOADED),
-            file: OnceLock::new(),
-        });
-        if !writer::track_connection(Arc::downgrade(&lease), Some(paths.clone())) {
-            report_unavailable();
-        }
+        let lease = Arc::new(Lease::new(paths));
+        lease.notify();
         Self {
             lease,
             sequence: AtomicU64::new(0),
@@ -119,15 +217,18 @@ impl ConnectionGuard {
 
     pub(crate) fn mark_ready(&self) {
         if self.lease.activity.fetch_max(READY, Ordering::Relaxed) == LOADED {
-            let _ = writer::track_connection(Arc::downgrade(&self.lease), None);
+            self.lease.notify();
         }
     }
 
     pub(crate) fn next_sequence(&self) -> u64 {
         let now = USED + self.lease.started.elapsed().as_secs();
         let last = self.lease.activity.fetch_max(now, Ordering::Relaxed);
-        if last < USED || now.saturating_sub(last) >= IDLE.as_secs() {
-            let _ = writer::track_connection(Arc::downgrade(&self.lease), None);
+        if last < USED
+            || now.saturating_sub(last) >= IDLE.as_secs()
+            || self.lease.retry_enqueue.load(Ordering::Relaxed)
+        {
+            self.lease.notify();
         }
         self.sequence.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -277,6 +378,113 @@ mod tests {
     }
 
     #[test]
+    fn refresh_recovers_a_marker_reclaimed_by_another_server() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let guard = ConnectionGuard::new(&paths);
+        writer::flush_background(Duration::from_secs(5));
+        let marker = paths
+            .telemetry_dir
+            .join(DIR)
+            .join(format!("{}.live", guard.id()));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)?
+            .set_modified(SystemTime::now() - RETAIN - Duration::from_secs(1))?;
+        assert_eq!(ConnectionSummary::collect([&paths]).stale, 1);
+        let _other = ConnectionGuard::new(&paths);
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(ConnectionSummary::collect([&paths]).loaded, 1);
+        assert!(!marker.try_exists()?);
+
+        guard.mark_ready();
+        writer::flush_background(Duration::from_secs(5));
+        let counts = ConnectionSummary::collect([&paths]);
+        assert_eq!(counts.ready, 1);
+        assert_eq!(counts.loaded, 1);
+        assert!(marker.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_retries_after_initial_registration_failure() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        fs::write(&paths.telemetry_dir, b"blocked")?;
+        let guard = ConnectionGuard::new(&paths);
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(fs::read(&paths.telemetry_dir)?, b"blocked");
+        fs::remove_file(&paths.telemetry_dir)?;
+        guard.mark_ready();
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(ConnectionSummary::collect([&paths]).ready, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_server_retries_failed_registration_and_missing_markers_on_pulse() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        fs::write(&paths.telemetry_dir, b"blocked")?;
+        let lease = Arc::new(Lease::new(&paths));
+        let mut leases = Leases::default();
+        leases.track(Arc::downgrade(&lease));
+        fs::remove_file(&paths.telemetry_dir)?;
+        leases.pulse();
+        assert_eq!(ConnectionSummary::collect([&paths]).loaded, 1);
+        fs::remove_file(
+            paths
+                .telemetry_dir
+                .join(DIR)
+                .join(format!("{}.live", lease.id)),
+        )?;
+        leases.pulse();
+        assert_eq!(ConnectionSummary::collect([&paths]).loaded, 1);
+        drop(lease);
+        leases.pulse();
+        assert_eq!(
+            ConnectionSummary::collect([&paths]),
+            ConnectionSummary::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_reply_can_register_without_an_initial_writer_message() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let guard = ConnectionGuard {
+            lease: Arc::new(Lease::new(&paths)),
+            sequence: AtomicU64::new(0),
+        };
+        assert_eq!(guard.next_sequence(), 1);
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(ConnectionSummary::collect([&paths]).used, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_and_shutdown_leave_a_replacement_file_alone() -> TestResult {
+        let home = tempfile::tempdir()?;
+        let paths = paths(home.path());
+        let guard = ConnectionGuard::new(&paths);
+        writer::flush_background(Duration::from_secs(5));
+        let marker = paths
+            .telemetry_dir
+            .join(DIR)
+            .join(format!("{}.live", guard.id()));
+        fs::rename(&marker, home.path().join("old"))?;
+        fs::write(&marker, b"replacement")?;
+        guard.mark_ready();
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(fs::read(&marker)?, b"replacement");
+        drop(guard);
+        writer::flush_background(Duration::from_secs(5));
+        assert_eq!(fs::read(&marker)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
     fn full_directory_stays_bounded_and_only_writers_reclaim_expired_leases() -> TestResult {
         let home = tempfile::tempdir()?;
         let paths = paths(home.path());
@@ -286,24 +494,17 @@ mod tests {
             fs::File::create(dir.join(format!("{n:032x}.live")))?;
         }
         let first = dir.join(format!("{:032x}.live", 0));
-        let lease = Lease {
-            id: random_hex_bytes(16),
-            started: Instant::now(),
-            activity: AtomicU64::new(LOADED),
-            file: OnceLock::new(),
-        };
-        assert!(lease.create_file(&paths).is_none());
+        let lease = Lease::new(&paths);
+        assert!(lease.create_file().is_none());
         let file = fs::OpenOptions::new().write(true).open(&first)?;
         file.set_modified(SystemTime::now() - EXPIRES - Duration::from_secs(1))?;
         assert_eq!(ConnectionSummary::collect([&paths]).stale, 1);
-        assert!(lease.create_file(&paths).is_none());
+        assert!(lease.create_file().is_none());
         file.set_modified(SystemTime::now() - RETAIN - Duration::from_secs(1))?;
         drop(file);
         assert_eq!(ConnectionSummary::collect([&paths]).stale, 1);
         assert!(first.exists());
-        let _replacement = lease
-            .create_file(&paths)
-            .ok_or("failed to reclaim stale lease")?;
+        let _replacement = lease.create_file().ok_or("failed to reclaim stale lease")?;
         assert!(!first.exists());
         let counts = ConnectionSummary::collect([&paths]);
         assert_eq!(counts.loaded, MAX_ENTRIES);

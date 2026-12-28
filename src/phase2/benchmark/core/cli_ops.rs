@@ -10,8 +10,8 @@ use super::cli_parse::{
 use super::types::{
     B64_VALID_RE, CLI_CHECK_VALUE_FLAGS, CLI_EDIT_VALUE_FLAGS, CLI_OUTLINE_VALUE_FLAGS,
     CLI_SEARCH_QUERY_FLAGS, CLI_SEARCH_VALUE_FLAGS, CLI_SLICE_VALUE_FLAGS, LINE_RANGE_HEAD_RE,
-    LINE_RANGE_TAIL_RE, RUN_CHECKS_BUILD_TEST_RE, TranscriptToolCall, get_call_args,
-    get_command_string, re_is_match, unwrap_json_string,
+    LINE_RANGE_TAIL_RE, RUN_CHECKS_BUILD_TEST_RE, TranscriptToolCall, get_command_string,
+    re_is_match, unwrap_json_string,
 };
 
 fn count_line_range_spec_ops(spec: &str) -> u64 {
@@ -641,8 +641,8 @@ pub(super) fn count_cli_logical_ops(
 pub(super) fn get_canonical_tool_name(call: &TranscriptToolCall) -> String {
     let name = call.name.as_deref().unwrap_or("");
     if name == "run_command" {
-        let args = get_call_args(call);
-        if let Some(inv) = extract_agy_fast_cli_invocation(&get_command_string(args.as_ref())) {
+        let args = call.parsed().outer;
+        if let Some(inv) = extract_agy_fast_cli_invocation(&get_command_string(args.as_deref())) {
             return format!("agy-fast-cli:{}", inv.tool);
         }
         return name.to_string();
@@ -650,7 +650,7 @@ pub(super) fn get_canonical_tool_name(call: &TranscriptToolCall) -> String {
     if !mcp_identity::is_wrapper(name) {
         return name.to_string();
     }
-    let call_args = get_call_args(call);
+    let call_args = call.parsed().outer;
     let field = |keys: &[&str]| {
         unwrap_json_string(
             call_args

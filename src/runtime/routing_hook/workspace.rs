@@ -464,9 +464,9 @@ pub(super) fn observed_agy_fast_call(
             })
         }
         Some(name) if mcp_identity::is_candidate(name) => {
-            let outer = mcp_identity::call_arguments(args, tool_call.get("arguments"));
-            let tool = mcp_identity::resolve_tool(name, outer.as_deref())?;
-            let inner = mcp_identity::tool_arguments(name, outer.as_deref());
+            let call = mcp_identity::parse_call(name, args, tool_call.get("arguments"));
+            let tool = call.mcp_tool?;
+            let inner = mcp_identity::tool_arguments(name, call.outer.as_deref());
             Some(ObservedAgyFastCall {
                 tool,
                 workspace: workspace_from_mcp_args(inner.as_deref(), base_workspace),

@@ -1,7 +1,7 @@
 //! Non-blocking bounded background writer for long-lived MCP sessions and direct
 //! single-syscall writer for short-lived CLI/hook invocations.
 
-use super::connections::{Lease, PULSE};
+use super::connections::{Lease, Leases, PULSE};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, Weak, mpsc};
@@ -21,7 +21,7 @@ const CHANNEL_CAPACITY: usize = 512;
 const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 enum WriterMsg {
-    Connection(Weak<Lease>, Option<TelemetryPaths>),
+    Connection(Weak<Lease>),
     Event {
         event: Box<TelemetryEvent>,
         paths: TelemetryPaths,
@@ -50,18 +50,12 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
         .spawn(move || {
             let mut cached_dir: Option<(PathBuf, PathBuf)> = None;
             let mut last_target: Option<(TelemetryPaths, RotationPolicy, String)> = None;
-            let mut leases: Vec<Weak<Lease>> = Vec::new();
+            let mut leases = Leases::default();
             let mut pulse = Instant::now() + PULSE;
             loop {
                 // Check the deadline even on a saturated queue. A busy server must not expire.
                 if Instant::now() >= pulse {
-                    leases.retain(|weak| {
-                        let Some(lease) = weak.upgrade() else {
-                            return false;
-                        };
-                        lease.refresh();
-                        true
-                    });
+                    leases.pulse();
                     pulse = Instant::now() + PULSE;
                 }
                 let msg = match rx.recv_timeout(pulse.saturating_duration_since(Instant::now())) {
@@ -70,18 +64,7 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match msg {
-                    WriterMsg::Connection(weak, paths) => {
-                        if let Some(lease) = weak.upgrade() {
-                            if let Some(paths) = paths {
-                                if lease.register(&paths) {
-                                    leases.retain(|w| w.strong_count() > 0);
-                                    leases.push(weak);
-                                }
-                            } else {
-                                lease.refresh();
-                            }
-                        }
-                    }
+                    WriterMsg::Connection(weak) => leases.track(weak),
                     WriterMsg::Event {
                         mut event,
                         paths,
@@ -100,9 +83,11 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
                         }
                     }
                     WriterMsg::Flush(ack) => {
+                        leases.retire_closed();
                         let _ = ack.try_send(());
                     }
                     WriterMsg::Close(ack) => {
+                        leases.retire_closed();
                         let pending = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
                         if pending > 0
                             && let Some((paths, policy, ws)) = &last_target
@@ -156,13 +141,9 @@ fn get_background_writer() -> Option<&'static BackgroundWriter> {
     BG_WRITER.get_or_init(spawn_background_writer).as_ref()
 }
 
-pub(super) fn track_connection(lease: Weak<Lease>, paths: Option<TelemetryPaths>) -> bool {
-    get_background_writer().is_some_and(|writer| {
-        writer
-            .tx
-            .try_send(WriterMsg::Connection(lease, paths))
-            .is_ok()
-    })
+pub(super) fn track_connection(lease: Weak<Lease>) -> bool {
+    get_background_writer()
+        .is_some_and(|writer| writer.tx.try_send(WriterMsg::Connection(lease)).is_ok())
 }
 
 /// Non-blocking enqueue onto the bounded background MCP telemetry thread (`< 1 us` hot path).

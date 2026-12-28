@@ -1,5 +1,6 @@
 //! CLI contract for partial stores, retention and bounded invocation lists.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -532,6 +533,127 @@ fn incompatible_only_and_mixed_stores_never_report_a_clean_window() -> TestResul
         assert_eq!(snap["telemetry"]["summary"]["coverage"], status);
         assert_eq!(snap["telemetry"]["sources"][0]["unsupportedLines"], 2);
         assert_eq!(fs::read_to_string(&file)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_session_keys_never_reach_summary_or_export() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    fixture(root, 1)?;
+    let path = root.join("store").join(ACTIVE_SEGMENT_NAME);
+    let mut row: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    row["session_key"] = json!("0123456789abcdef");
+    row["root_session_key"] = json!("abcdef0123456789");
+    let mut stream = format!("{row}\n");
+    for field in ["session_key", "root_session_key"] {
+        for key in ["", "invalid-key", "0123456789abcdeg", "0123456789abcdef0"] {
+            let mut malformed = row.clone();
+            malformed[field] = json!(key);
+            writeln!(stream, "{malformed}")?;
+        }
+    }
+    fs::write(&path, &stream)?;
+    let report = telemetry(root, &["summary", "--json"])?;
+    assert_incomplete(&report);
+    let summary = &serde_json::from_slice::<Value>(&report.stdout)?["summary"];
+    assert_eq!(summary["coverage"], "partial");
+    assert_eq!(summary["corruptLines"], 8);
+    assert_eq!(summary["calls"], 1);
+    assert_eq!(summary["attribution"]["sessionCorrelatedCalls"], 1);
+    assert_eq!(
+        summary["attribution"]["sessionHealth"]["callsWithSession"],
+        1
+    );
+    let out = telemetry(root, &["export"])?;
+    assert_incomplete(&out);
+    let exported: Value = serde_json::from_slice(&out.stdout)?;
+    for field in ["session_key", "root_session_key"] {
+        assert_eq!(exported[field], row[field]);
+        let mut invalid = row.clone();
+        invalid[field] = json!("invalid-key");
+        assert!(serialize_event_bounded(&serde_json::from_value(invalid)?).is_none());
+    }
+    assert_eq!(fs::read_to_string(&path)?, stream);
+    Ok(())
+}
+
+#[test]
+fn disabled_recording_keeps_history_without_tuning_it() -> TestResult {
+    let home = tempfile::tempdir()?;
+    fixture(home.path(), 5)?;
+    for enabled in [true, false] {
+        let out = agy(home.path())
+            .env("AGY_FAST_TELEMETRY", if enabled { "1" } else { "0" })
+            .args(["telemetry", "summary", "--json"])
+            .output_busy_retry()?;
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["enabled"], enabled);
+        assert_eq!(report["summary"]["calls"], 5);
+        let recs = report["recommendations"]
+            .as_array()
+            .ok_or("expected array")?;
+        if enabled {
+            assert!(recs.iter().any(|r| r["id"] == "telemetry-low-batch-search"));
+        } else {
+            assert_eq!(report["recommendations"], json!([]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hook_exit_numbers_and_legacy_attribution_agree() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let cases = [
+        (json!(1), "failed"),
+        (json!(1.0), "failed"),
+        (json!(-2.0), "failed"),
+        (json!(0.0), "success"),
+        (json!(0.5), "unknown"),
+    ];
+    for (code, _) in &cases {
+        let payload = json!({
+            "hookEventName":"PostToolUse","conversationId":"session","modelName":"test-model",
+            "toolCall":{"name":"mcp_agy-fast_fast_read_slices","requestId":"req","args":{}},
+            "toolResult":{"exitCode":code},"cwd":root
+        });
+        let mut child = agy(root)
+            .arg("routing-hook")
+            .stdout(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("missing pipe")?
+            .write_all(payload.to_string().as_bytes())?;
+        assert!(child.wait()?.success());
+    }
+    let file = root.join("store").join(HOOK_ATTRIBUTION_SEGMENT_NAME);
+    let rows: Vec<Value> = fs::read_to_string(&file)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(rows.len(), cases.len());
+    for (row, (_, expected)) in rows.iter().zip(cases) {
+        assert_eq!(row["observed_outcome"], expected);
+    }
+    let out = telemetry(root, &["summary", "--json"])?;
+    assert!(out.status.success());
+    let data: Value = serde_json::from_slice(&out.stdout)?;
+    let attr = &data["summary"]["attribution"];
+    assert_eq!(attr["sessionHealth"]["hookFailed"], 3);
+    assert_eq!(attr["sessionHealth"]["hookUnknown"], 1);
+    assert_eq!(attr["hookSessionCorrelatedCalls"], 2);
+    // A v3 reader unaware of outcomes counts every nonempty session key and model.
+    for row in &rows[..3] {
+        assert!(row.get("session_key").is_none() && row.get("model").is_none());
+        let decoded: TelemetryEvent = serde_json::from_value(row.clone())?;
+        assert!(decoded.session_key.is_some() && decoded.request_key.is_some());
     }
     Ok(())
 }

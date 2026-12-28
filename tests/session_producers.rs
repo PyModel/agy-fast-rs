@@ -162,13 +162,32 @@ fn oneshot_failures_warn_once_without_disclosing_data_or_changing_results() -> T
 }
 
 #[test]
+fn matching_mcp_request_evidence_uses_the_decoded_baggage_id() {
+    use agy_fast::utils::telemetry::TraceContext;
+
+    let session = "agy.conversation_id=s";
+    let single = json!({"baggage":session,"agy.request_id":"r"});
+    let expected = TraceContext::from_mcp_meta(single.as_object()).request_key;
+    assert!(expected.is_some());
+    for id in ["r", "%72"] {
+        let meta = json!({"baggage":format!("{session},agy.request_id={id}"),"agy.request_id":"r"});
+        assert_eq!(
+            TraceContext::from_mcp_meta(meta.as_object()).request_key,
+            expected
+        );
+    }
+}
+
+#[test]
 fn request_keys_require_explicit_unambiguous_scope_on_both_paths() {
     use agy_fast::utils::telemetry::TraceContext;
     let session = "gen_ai.conversation.id=session";
     for meta in [
         json!({"baggage":session,"requestId":"abc","id":"abc"}),
         json!({"baggage":format!("{session},agy.request_id=a,agy.request_id=b")}),
+        json!({"baggage":format!("{session},agy.request_id=a,agy.request_id=a")}),
         json!({"baggage":format!("{session},agy.request_id=a"),"agy.request_id":"b"}),
+        json!({"baggage":format!("{session},agy.request_id=a"),"agy.request_id":1}),
         json!({"baggage":format!("{session},agy.conversation_id=different,agy.request_id=a")}),
         json!({"baggage":format!("{session},agy.request_id=a%0Ab")}),
         json!({"baggage":session,"agy.request_id":"a".repeat(257)}),
@@ -296,6 +315,24 @@ fn conflicting_baggage_roots_never_select_the_first_root_or_join_a_request() {
 }
 
 #[test]
+fn matching_ambient_request_evidence_uses_the_hook_session() {
+    use agy_fast::utils::telemetry::{EventAttribution, TraceContext};
+    use std::collections::HashMap;
+
+    let payload = json!({
+        "hookEventName":"PostToolUse","conversationId":"s","toolCall":{"requestId":"r"}
+    });
+    let expected = EventAttribution::from_hook_payload(&payload, Some(&HashMap::new())).request_key;
+    assert!(expected.is_some());
+    for id in ["r", "%72"] {
+        let env = HashMap::from([("BAGGAGE".to_owned(), format!("agy.request_id={id}"))]);
+        assert!(TraceContext::from_env_map(Some(&env)).request_key.is_none());
+        let hook = EventAttribution::from_hook_payload(&payload, Some(&env));
+        assert_eq!(hook.request_key, expected);
+    }
+}
+
+#[test]
 fn hook_aliases_must_agree_for_exact_request_matching() {
     use agy_fast::utils::telemetry::{EventAttribution, hash_session_key};
     use std::collections::HashMap;
@@ -311,6 +348,12 @@ fn hook_aliases_must_agree_for_exact_request_matching() {
     });
     let from = |v: &Value| EventAttribution::from_hook_payload(v, Some(&env));
     assert!(from(&payload).request_key.is_some());
+    let mut missing = payload.clone();
+    missing["toolCall"] = json!({"id":"r"});
+    assert!(from(&missing).request_key.is_none());
+    missing["toolCall"]["requestId"] = json!(null);
+    assert!(from(&missing).request_key.is_none());
+
     let mut conflicting = payload.clone();
     conflicting["conversation_id"] = json!("other");
     assert!(from(&conflicting).session_key.is_none());
@@ -330,6 +373,11 @@ fn hook_aliases_must_agree_for_exact_request_matching() {
         "agy.conversation_id=other",
         "agy.conversation_id=s,agy.root_conversation_id=other",
         "agy.conversation_id=s,agy.request_id=other",
+        "agy.request_id=other",
+        "agy.request_id=",
+        "agy.request_id",
+        "agy.request_id=r%0A",
+        "agy.request_id=r,agy.request_id=r",
     ] {
         let env = HashMap::from([("BAGGAGE".to_owned(), baggage.to_owned())]);
         let hook = EventAttribution::from_hook_payload(&payload, Some(&env));

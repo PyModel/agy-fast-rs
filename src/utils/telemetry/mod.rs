@@ -183,13 +183,21 @@ pub struct TelemetryEvent {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped: u64,
     /// Model identifier reported directly by a hook payload or explicit SEP-414 / `BAGGAGE` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "failed_model",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<String>,
     /// Canonical reasoning effort parsed from `model` (`low`, `medium`, `high`, `xhigh`, `max`, `implicit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 session correlation key (never a raw conversation UUID).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "failed_session_key",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_key: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 root conversation key linking subagents to their parent tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,13 +240,23 @@ fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool
     !rollback_triggered && (ok || checks_failed > 0)
 }
 
+pub(crate) fn valid_session_key(key: &str) -> bool {
+    key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl TelemetryEvent {
     fn has_current_schema(&self) -> bool {
         let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
         if self.v != TELEMETRY_SCHEMA_VERSION
-            || self.request_key.as_deref().is_some_and(|key| {
-                !hex(key, 32) || !self.session_key.as_deref().is_some_and(|id| hex(id, 16))
-            })
+            || !self.session_key.as_deref().is_none_or(valid_session_key)
+            || !self
+                .root_session_key
+                .as_deref()
+                .is_none_or(valid_session_key)
+            || self
+                .request_key
+                .as_deref()
+                .is_some_and(|key| !hex(key, 32) || self.session_key.is_none())
         {
             return false;
         }

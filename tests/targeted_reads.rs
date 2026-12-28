@@ -191,3 +191,23 @@ fn offline_advice_needs_repeated_turns_with_three_distinct_native_paths() -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn continuation_requires_the_original_workspace_after_a_root_change() -> TestResult {
+    let original = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    fs::write(original.path().join("a.txt"), "original row\n".repeat(120))?;
+    fs::write(other.path().join("a.txt"), "another row\n".repeat(120))?;
+    let first = read(original.path(), &["a.txt:1-120"], 1000)?;
+    let next = hints(&first);
+    assert_eq!(next.len(), 1);
+    assert!(first.contains("original cwd"));
+    let Value::Object(args) = json!({"cwd":original.path(),"lineRanges":next}) else {
+        return Err("expected object".into());
+    };
+    let result = run_read_slices(&args, other.path());
+    assert!(!result.is_error);
+    assert!(result.text.contains("120: original row"));
+    assert!(!result.text.contains("another row"));
+    Ok(())
+}

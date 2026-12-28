@@ -174,16 +174,19 @@ fn observed_outcome(payload: &Value) -> HookOutcome {
             .iter()
             .filter_map(|k| result.get(k))
         {
-            let code = match code {
-                Value::Null => continue,
-                Value::String(s) => s.trim().parse::<i64>().ok(),
-                Value::Number(n) if n.as_f64() == Some(0.0) => Some(0),
-                _ => code.as_i64(),
-            };
             match code {
-                Some(0) => success = true,
-                Some(_) => return HookOutcome::Failed,
-                None => malformed = true,
+                Value::Null => {}
+                Value::Number(n) => match n.as_f64() {
+                    Some(0.0) => success = true,
+                    Some(value) if value.fract() == 0.0 => return HookOutcome::Failed,
+                    _ => malformed = true,
+                },
+                Value::String(s) => match s.trim().parse::<i64>() {
+                    Ok(0) => success = true,
+                    Ok(_) => return HookOutcome::Failed,
+                    Err(_) => malformed = true,
+                },
+                _ => malformed = true,
             }
         }
     }

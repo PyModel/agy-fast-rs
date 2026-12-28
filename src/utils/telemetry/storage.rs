@@ -172,13 +172,38 @@ pub fn is_telemetry_segment_name(name: &str) -> bool {
     is_stream_segment_name(name, EVENTS_STREAM) || is_stream_segment_name(name, HOOK_ATTR_STREAM)
 }
 
+// Earlier v3 readers count any hook model or session as attribution, even on failure.
+// Preserve both for matching in new readers without feeding the old counters.
+#[derive(serde::Serialize)]
+struct FailedHook {
+    #[serde(flatten)]
+    event: TelemetryEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_session_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_model: Option<String>,
+}
+
+fn encode_record(event: &TelemetryEvent) -> Option<String> {
+    if event.observed_outcome != Some(super::HookOutcome::Failed) {
+        return serde_json::to_string(event).ok();
+    }
+    let mut event = event.clone();
+    let record = FailedHook {
+        failed_session_key: event.session_key.take(),
+        failed_model: event.model.take(),
+        event,
+    };
+    serde_json::to_string(&record).ok()
+}
+
 /// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).
 #[must_use]
 pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
     if !event.has_current_schema() {
         return None;
     }
-    let serialized = serde_json::to_string(event).ok()?;
+    let serialized = encode_record(event)?;
     if serialized.len() <= MAX_EVENT_LINE_BYTES {
         return Some(serialized);
     }
@@ -187,7 +212,7 @@ pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
         let cap = summary.len().min(64);
         *summary = slice_utf8_bytes(summary, cap).to_owned();
     }
-    let fallback = serde_json::to_string(&trimmed).ok()?;
+    let fallback = encode_record(&trimmed)?;
     (fallback.len() <= MAX_EVENT_LINE_BYTES).then_some(fallback)
 }
 

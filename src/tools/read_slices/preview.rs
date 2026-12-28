@@ -87,7 +87,7 @@ impl SliceSection {
         };
         let char_budgets = compute_water_fill_budgets(&units, remaining_chars);
         // The input limit counts file requests. Keep every continuation for this file in one.
-        let hint_prefix = format!("\nlineRanges: {path}:");
+        let hint_prefix = format!("\nReuse the original cwd.\nlineRanges: {path}:");
         let mut continuation = String::new();
         let mut result = String::with_capacity(bytes);
         result.push_str(header);

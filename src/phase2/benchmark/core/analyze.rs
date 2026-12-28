@@ -12,7 +12,7 @@ use super::cli_ops::{
     RunChecksFullModeKind, count_cli_logical_ops, count_mcp_logical_ops, get_canonical_tool_name,
     has_corrupted_agy_fast_args, inspect_cli_run_checks, inspect_mcp_run_checks,
 };
-use super::cli_parse::{extract_agy_fast_cli_invocation, extract_agy_fast_tool_name_with_args};
+use super::cli_parse::extract_agy_fast_cli_invocation;
 use super::ledger::{
     AnalyzedSession, ModelTransitionRecord, SessionBenchAccum, SubagentSpawnRecord,
     TurnTokenRecord, agy_fast_tool_index, intern_model_str, merge_session_bench,
@@ -21,9 +21,9 @@ use super::shell::is_readonly_search_shell;
 use super::types::{
     BLOCKING_TOOLS, BenchmarkMetrics, CacheMissAttribution, LoadedSession, PLAN_MODE_NOTICE_RE,
     PLAN_MODE_TOOLS, SessionIdentity, SessionKind, TranscriptStep, TranscriptToolCall,
-    UI_PROGRESS_TOOLS, get_call_args, get_command_string, get_target_path,
-    has_network_disconnect_error, non_neg_f64_to_u64, parse_time_ms, re_is_match, u64_to_f64,
-    value_as_non_empty_str, value_to_non_neg_f64,
+    UI_PROGRESS_TOOLS, get_command_string, get_target_path, has_network_disconnect_error,
+    non_neg_f64_to_u64, parse_time_ms, re_is_match, u64_to_f64, value_as_non_empty_str,
+    value_to_non_neg_f64,
 };
 
 const MIN_READ_PATHS: usize = 3;
@@ -582,11 +582,12 @@ fn analyze_session_inner(
 
             for (call_idx, call) in calls.iter().enumerate() {
                 let name = call.name.as_deref().unwrap_or("");
-                let call_args = get_call_args(call);
+                let parsed = call.parsed();
+                let call_args = parsed.outer.as_deref();
                 if model_filter.is_none()
                     && let Some(pending) = extract_pending_spawn(
                         call,
-                        call_args.as_ref(),
+                        call_args,
                         cur_model_label,
                         acc.mid_turn_model_switches > 0,
                         cur_model.is_some() && on_handoff_executor_step,
@@ -598,7 +599,7 @@ fn analyze_session_inner(
                 if name == "read_file" {
                     turn_total_ops += 1;
                     if calls.len() >= MIN_READ_PATHS && read_paths.len() < MIN_READ_PATHS {
-                        let path = get_target_path(call_args.as_ref());
+                        let path = get_target_path(call_args);
                         if !path.trim().is_empty() && !read_paths.contains(&path) {
                             read_paths.push(path);
                         }
@@ -606,7 +607,7 @@ fn analyze_session_inner(
                 } else if name == "edit_file" {
                     acc.edit_file_calls += 1;
                     turn_total_ops += 1;
-                    let p = get_target_path(call_args.as_ref());
+                    let p = get_target_path(call_args);
                     if !p.is_empty() {
                         let cnt = edited_files_this_turn.entry(p).or_insert(0);
                         *cnt += 1;
@@ -615,7 +616,7 @@ fn analyze_session_inner(
                         }
                     }
                 } else if name == "run_command" {
-                    let cmd = get_command_string(call_args.as_ref());
+                    let cmd = get_command_string(call_args);
                     if let Some(cli_inv) = extract_agy_fast_cli_invocation(&cmd)
                         && let Some(tool_idx) = agy_fast_tool_index(cli_inv.tool)
                     {
@@ -657,8 +658,7 @@ fn analyze_session_inner(
                             acc.readonly_search_run_command_calls += 1;
                         }
                     }
-                } else if let Some(fast_tool) =
-                    extract_agy_fast_tool_name_with_args(call, call_args.as_ref())
+                } else if let Some(fast_tool) = parsed.mcp_tool
                     && let Some(tool_idx) = agy_fast_tool_index(fast_tool)
                 {
                     acc.agy_fast_tool_calls[tool_idx] += 1;
@@ -673,7 +673,7 @@ fn analyze_session_inner(
                     mcp_calls_this_turn += 1;
                     *agy_tools_this_turn.entry(fast_tool).or_insert(0) += 1;
                     agy_calls_this_turn.push((call_idx, call, fast_tool));
-                    let inner = mcp_identity::tool_arguments(name, call_args.as_ref());
+                    let inner = mcp_identity::tool_arguments(name, call_args);
                     let corrupted = has_corrupted_agy_fast_args(inner.as_deref(), fast_tool);
                     if corrupted {
                         acc.agy_corrupted_arg_calls += 1;

@@ -1,17 +1,25 @@
 # Session health and telemetry integrity
 
-Branch `fix/session-health` from `78707dc`. Scope ends at the pull request and its checks. Use isolated fixtures. Keep installed hosts and historical records intact.
+Branch `fix/session-health` from `78707dc`. Verify PR #102 and merge after the required checks and approval. Use isolated fixtures. Keep installed hosts and historical records intact.
 
 - [x] F01. Separate unsupported schemas, malformed records, unreadable sources and recorded drops. Show incomplete coverage across readers and suppress telemetry tuning.
 - [x] F02. Count active MCP connections independently of tool use. Separate request evidence, hook outcomes, session keys and startup records. Join only unique explicit request keys.
 - [x] F03. Match registered identities consistently in live hooks and transcript analysis.
 - [x] F04. Verify missing-symbol accounting and result limits.
 - [x] F05. Offer bounded read continuations and offline multi-file advice.
-- [x] V01. Run isolated regressions, dashboard checks, the full project gate and release build. The full gate passed with 813 tests and zero skips. Track hosted results separately on the PR.
+- [x] V01. Run isolated regressions, dashboard checks, the full project gate and release build. The full gate passed with 827 tests and zero skips. Track hosted checks and the merge decision on the PR.
 
 D01. Drain all installer pipes concurrently. Sequential reads could block the installer that held the lock. The four-installer test timed out at 180 seconds before the change. It passed in 2.03 seconds alone and 5.62 seconds in the full gate. Keep the large hook payload test isolated in nextest so the real deadlines remain in effect.
 
 D02. Verify event files through the storage reader. A store also contains connection markers. Watch the same segment metadata and access failures that the reader sees. A rejected segment must invalidate the dashboard even if no valid event changed.
+
+R01. Reject conflicting outer maps before recognizing an MCP call. Accept matching explicit and ambient request IDs only after resolving the session. Reject malformed session keys before storage or export.
+
+R02. Preserve failure evidence in fields that earlier v3 readers ignore for attribution. Accept integral numeric exit codes consistently. Suppress tuning when recording is disabled.
+
+R03. Retry marker registration on activity or the next heartbeat after a storage failure. Check the open file against its path before refresh and cleanup. Verify that a replacement survives.
+
+R04. Keep the original working directory in the continuation instructions. Check replay with two different workspaces containing the same relative path.
 
 # Workflow trigger guards and tracker cleanup
 

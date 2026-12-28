@@ -66,3 +66,41 @@ fn encoded_outer_maps_check_eager_identity_and_preserve_wrapped_arguments() {
     assert_eq!(metrics.agy_lazy_calls, 2);
     assert_eq!(metrics.agy_fast_logical_ops, 4);
 }
+
+#[test]
+fn conflicting_outer_maps_cannot_identify_an_mcp_call() {
+    let fast = json!({"server":"fast","name":"read_slices"});
+    let foreign = json!({"server":"foreign","name":"read_slices"});
+    let eager = "mcp_agy-fast_fast_read_slices";
+    let session = transcript(&[
+        json!({"name":"call_mcp_tool","args":fast,"arguments":foreign}),
+        json!({"name":"mcp_tool","args":foreign,"arguments":fast}),
+        json!({"name":eager,"args":fast.to_string(),"arguments":json!(foreign.to_string()).to_string()}),
+        json!({"name":eager,"args":foreign,"arguments":fast}),
+        json!({"name":eager,"args":fast,"arguments":"not a map"}),
+        json!({"name":eager,"args":{},"arguments":{"cwd":"elsewhere"}}),
+    ]);
+    let used = session_uses_agy_fast(&session.steps);
+    let metrics = analyze_transcript_sessions(&[session]);
+    assert_eq!(
+        (used, metrics.agy_eager_calls, metrics.agy_lazy_calls),
+        (false, 0, 0)
+    );
+    assert_eq!(metrics.agy_fast_logical_ops, 0);
+}
+
+#[test]
+fn matching_outer_maps_count_once_and_non_mcp_calls_keep_args_precedence() {
+    let fast = json!({"server":"fast","name":"read_slices"});
+    let session = transcript(&[
+        json!({"name":"call_mcp_tool","args":fast,"arguments":fast.to_string()}),
+        json!({"name":"mcp_agy-fast_fast_read_slices","args":fast.to_string(),"arguments":fast}),
+        json!({"name":"mcp_agy-fast_fast_read_slices","args":fast,"arguments":null}),
+        json!({"name":"mcp_agy-fast_fast_read_slices"}),
+        json!({"name":"run_command","args":{"CommandLine":"agy-fast-mcp --cli search --text foo"},"arguments":{}}),
+    ]);
+    let metrics = analyze_transcript_sessions(&[session]);
+    assert_eq!(metrics.agy_lazy_calls, 1);
+    assert_eq!(metrics.agy_eager_calls, 3);
+    assert_eq!(metrics.agy_cli_calls, 1);
+}
