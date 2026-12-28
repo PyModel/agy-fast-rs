@@ -1,0 +1,372 @@
+//! Integration tests for Fixes 8, 9, 10a, and 10b (connections, routing prune lock,
+//! swarm-rules stale pruning, and updater `installs/` directory permissions).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use agy_fast::utils::swarm_rules::{
+    SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_STATE_FILENAME,
+    SwarmRulesStateFile, SwarmRulesSyncOptions, SwarmRulesSyncStatus, SwarmRulesTrackedEntry,
+    sync_workspace_swarm_rules,
+};
+use agy_fast::utils::telemetry::TelemetryPaths;
+use agy_fast::utils::telemetry::connections::ConnectionSummary;
+use serde_json::json;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
+
+fn telemetry_paths(root: &Path) -> TelemetryPaths {
+    TelemetryPaths {
+        cache_dir: root.to_owned(),
+        telemetry_dir: root.join("store"),
+        strict_dirs: vec![root.to_owned()],
+    }
+}
+
+#[test]
+fn connection_scan_handles_future_mtimes_and_skips_stray_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let paths = telemetry_paths(&root);
+    let dir = paths.telemetry_dir.join("connections");
+    fs::create_dir_all(&dir)?;
+
+    let write_marker = |name: &str, len: u64, mtime: SystemTime| -> std::io::Result<()> {
+        let file = fs::File::create(dir.join(name))?;
+        file.set_len(len)?;
+        file.set_modified(mtime)?;
+        Ok(())
+    };
+
+    let future = SystemTime::now() + Duration::from_secs(30);
+    write_marker(&format!("{:032x}.live", 1), 1, future)?;
+    write_marker(&format!("{:032x}.live", 2), 2, future)?;
+    for i in 2..512 {
+        let file = fs::File::create(dir.join(format!("{:032x}.live", i + 1)))?;
+        file.set_len(0)?;
+    }
+    fs::write(dir.join(".DS_Store"), b"stray")?;
+    fs::write(dir.join("note.txt"), b"ignore")?;
+
+    let counts = ConnectionSummary::collect([&paths]);
+    assert_eq!(counts.read_errors, 0);
+    assert_eq!(counts.stale, 0);
+    assert_eq!(counts.ready, 1);
+    assert_eq!(counts.used, 1);
+    assert_eq!(counts.loaded, 510);
+    assert!(!counts.truncated);
+
+    // One more valid `.live` file exceeds MAX_ENTRIES (512).
+    write_marker(&format!("{:032x}.live", 999), 0, SystemTime::now())?;
+    assert!(ConnectionSummary::collect([&paths]).truncated);
+    Ok(())
+}
+
+#[test]
+fn connection_scan_bounds_large_directories_of_stray_files() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let paths = telemetry_paths(&root);
+    let dir = paths.telemetry_dir.join("connections");
+    fs::create_dir_all(&dir)?;
+
+    // MAX_DIR_SCAN is MAX_ENTRIES * 4 = 2048.
+    for i in 0..=2048 {
+        fs::File::create(dir.join(format!("stray-{i:04}.tmp")))?;
+    }
+    let counts = ConnectionSummary::collect([&paths]);
+    assert!(counts.truncated);
+    assert_eq!(counts.loaded, 0);
+    assert_eq!(counts.read_errors, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn hold_exclusive_lock(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = fs::File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn hold_exclusive_lock(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+}
+
+fn post_search_hook(home: &Path, conv: &str) -> TestResult {
+    let payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": conv,
+        "cwd": home.to_string_lossy(),
+        "toolCall": {
+            "id": "call_1",
+            "name": "run_command",
+            "args": { "CommandLine": "rg -n needle src" },
+        },
+    });
+    let mut cmd = Command::new(BIN);
+    cmd.arg("routing-hook")
+        .current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_TELEMETRY", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in [
+        "GEMINI_HOME",
+        "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_TELEMETRY_DIR",
+        "AGY_FAST_ROUTING_REMINDERS",
+    ] {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(payload.to_string().as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "routing-hook exited {:?}", out.status);
+    Ok(())
+}
+
+#[test]
+fn routing_hook_skips_prune_while_prune_lock_is_held() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let routing = home.join(".gemini/cache/agy-fast/routing");
+    fs::create_dir_all(&routing)?;
+    let stale = routing.join("00000000-0000-4000-8000-000000000099");
+    fs::File::create(&stale)?
+        .set_modified(SystemTime::now() - Duration::from_secs(10 * 24 * 3600))?;
+
+    let lock = hold_exclusive_lock(&routing.join(".prune-lock"))?;
+    let conv1 = "11111111-0000-4000-8000-000000000001";
+    post_search_hook(&home, conv1)?;
+    assert!(routing.join(conv1).exists(), "hook still records marker");
+    assert!(stale.exists(), "held .prune-lock must skip prune");
+
+    drop(lock);
+    let conv2 = "11111111-0000-4000-8000-000000000002";
+    post_search_hook(&home, conv2)?;
+    assert!(routing.join(conv2).exists());
+    assert!(!stale.exists(), "free .prune-lock must allow prune");
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    let cache = home.join(".gemini/cache/agy-fast");
+    let repo = root.join("repo");
+    let surviving_ws = root.join("surviving");
+    let partial_ws = root.join("partial");
+    fs::create_dir_all(&plugin)?;
+    fs::create_dir_all(&cache)?;
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&surviving_ws)?;
+    fs::create_dir_all(&partial_ws)?;
+
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()?;
+    assert!(status.success(), "git init failed");
+    let info_dir = repo.join(".git/info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    fs::write(
+        &exclude_path,
+        format!(
+            "*.log\n{SWARM_RULES_EXCLUDE_START}\n/dead/GEMINI.md\n/shared/GEMINI.md\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        ),
+    )?;
+
+    let surviving_file = surviving_ws.join("GEMINI.md");
+    fs::write(&surviving_file, "# keep\n")?;
+    let dead_ws_a = root.join("gone-a");
+    let dead_ws_b = root.join("gone-b");
+    let dead_ws_c = root.join("gone-c");
+    let exclude_str = exclude_path.to_string_lossy().into_owned();
+    let seeded = SwarmRulesStateFile {
+        version: 1,
+        entries: vec![
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws_a.to_string_lossy().into_owned(),
+                file_path: dead_ws_a.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(exclude_str.clone()),
+                exclude_entry: Some("/dead/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws_b.to_string_lossy().into_owned(),
+                file_path: dead_ws_b.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(exclude_str.clone()),
+                exclude_entry: Some("/shared/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws_c.to_string_lossy().into_owned(),
+                file_path: dead_ws_c.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(exclude_str.clone()),
+                exclude_entry: Some("/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: surviving_ws.to_string_lossy().into_owned(),
+                file_path: surviving_file.to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(exclude_str),
+                exclude_entry: Some("/shared/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: partial_ws.to_string_lossy().into_owned(),
+                file_path: partial_ws.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: None,
+                exclude_entry: None,
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+        ],
+    };
+    let state_path = cache.join(SWARM_RULES_STATE_FILENAME);
+    fs::write(&state_path, serde_json::to_string_pretty(&seeded)?)?;
+
+    let mut env = HashMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: repo.clone(),
+        plugin_dir: plugin,
+        env: Some(env),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res.status, SwarmRulesSyncStatus::Created);
+
+    let saved: SwarmRulesStateFile = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let paths: Vec<&str> = saved
+        .entries
+        .iter()
+        .map(|e| e.workspace_dir.as_str())
+        .collect();
+    assert!(paths.contains(&repo.to_string_lossy().as_ref()));
+    assert!(paths.contains(&surviving_ws.to_string_lossy().as_ref()));
+    assert!(paths.contains(&partial_ws.to_string_lossy().as_ref()));
+    assert!(!paths.contains(&dead_ws_a.to_string_lossy().as_ref()));
+    assert!(!paths.contains(&dead_ws_b.to_string_lossy().as_ref()));
+    assert!(!paths.contains(&dead_ws_c.to_string_lossy().as_ref()));
+
+    let exclude_text = fs::read_to_string(&exclude_path)?;
+    assert!(exclude_text.contains("*.log"));
+    assert!(exclude_text.contains("/shared/GEMINI.md"));
+    assert!(exclude_text.contains("/GEMINI.md"));
+    assert!(!exclude_text.contains("/dead/GEMINI.md"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn updater_creates_and_tightens_installs_directories_to_0700() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let custom_plugin = root.join("other-plugin");
+    fs::create_dir_all(&custom_plugin)?;
+
+    let mut env = agy_fast::phase2::updater::EnvMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+
+    agy_fast::phase2::updater::skip_update_version("0.9.9", &env, Some(&custom_plugin))?;
+    let installs = home.join(".gemini/cache/agy-fast/installs");
+    let mut subdirs = fs::read_dir(&installs)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(subdirs.len(), 1);
+    let hash_dir = subdirs.remove(0).path();
+    assert_eq!(
+        fs::symlink_metadata(&installs)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&hash_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+
+    fs::set_permissions(&installs, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&hash_dir, fs::Permissions::from_mode(0o755))?;
+    agy_fast::phase2::updater::skip_update_version("0.9.10", &env, Some(&custom_plugin))?;
+    assert_eq!(
+        fs::symlink_metadata(&installs)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&hash_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_cache_dir_named_installs_does_not_include_parent_in_strict_dirs() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+    let custom_cache = root.join("installs");
+    let mut env = agy_fast::phase2::updater::EnvMap::new();
+    let home_str = root.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+    env.insert(
+        "AGY_FAST_CACHE_DIR".into(),
+        custom_cache.to_string_lossy().into_owned(),
+    );
+    agy_fast::phase2::updater::skip_update_version("0.9.11", &env, None)?;
+    assert!(custom_cache.join("update-state.json").exists());
+    assert_eq!(
+        fs::symlink_metadata(&root)?.permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(&custom_cache)?.permissions().mode() & 0o777,
+        0o700
+    );
+    Ok(())
+}

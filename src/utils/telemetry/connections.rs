@@ -16,6 +16,7 @@ use crate::utils::fs_utils::{
 
 const DIR: &str = "connections";
 const MAX_ENTRIES: usize = 512;
+const MAX_DIR_SCAN: usize = MAX_ENTRIES * 4;
 pub(super) const PULSE: Duration = Duration::from_secs(30);
 const EXPIRES: Duration = Duration::from_secs(120);
 const IDLE: Duration = Duration::from_secs(300);
@@ -313,12 +314,11 @@ impl ConnectionSummary {
             self.read_errors += 1;
             return 0;
         };
-        for (index, entry) in entries.take(MAX_ENTRIES + 1).enumerate() {
-            if index == MAX_ENTRIES {
+        for (index, entry) in entries.take(MAX_DIR_SCAN + 1).enumerate() {
+            if index == MAX_DIR_SCAN {
                 self.truncated = true;
                 break;
             }
-            remaining += 1;
             let Ok(entry) = entry else {
                 self.read_errors += 1;
                 continue;
@@ -336,6 +336,11 @@ impl ConnectionSummary {
             {
                 continue;
             }
+            if remaining == MAX_ENTRIES {
+                self.truncated = true;
+                break;
+            }
+            remaining += 1;
             let meta = match entry.metadata() {
                 Ok(meta)
                     if meta.is_file()
@@ -350,10 +355,12 @@ impl ConnectionSummary {
                     continue;
                 }
             };
-            let Some(age) = meta.modified().ok().and_then(|t| t.elapsed().ok()) else {
+            let Ok(modified) = meta.modified() else {
                 self.read_errors += 1;
                 continue;
             };
+            // Treat slight future mtimes (e.g. NTP clock skew) as age 0 rather than read errors.
+            let age = modified.elapsed().unwrap_or(Duration::ZERO);
             if age >= EXPIRES {
                 self.stale += 1;
                 if reap && age >= RETAIN && fs::remove_file(entry.path()).is_ok() {
@@ -543,6 +550,8 @@ mod tests {
         assert_eq!(counts.loaded, MAX_ENTRIES);
         assert!(!counts.truncated);
         fs::write(dir.join("note.txt"), "ignore me")?;
+        assert!(!ConnectionSummary::collect([&paths]).truncated);
+        fs::File::create(dir.join(format!("{MAX_ENTRIES:032x}.live")))?;
         assert!(ConnectionSummary::collect([&paths]).truncated);
         Ok(())
     }

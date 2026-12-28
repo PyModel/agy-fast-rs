@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -80,8 +81,44 @@ pub(crate) fn read_json_map(file_path: &Path, require_owner: bool) -> Option<Map
     }
 }
 
+fn is_default_installs_cache_dir(dir: &Path) -> bool {
+    dir.file_name() == Some(OsStr::new("agy-fast"))
+        && dir.parent().and_then(Path::file_name) == Some(OsStr::new("cache"))
+}
+
 pub(super) fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {
-    create_strict_dir_0700(dir, &[dir.to_path_buf()]).ok_or_else(|| {
+    let mut strict_dirs = Vec::with_capacity(3);
+    // Only walk `installs/` ancestors inside the default `.../cache/agy-fast/installs` layout so
+    // custom `AGY_FAST_CACHE_DIR` values like `/tmp/installs` never pull `/tmp` or `/` into `strict_dirs`.
+    let installs_parent = if dir.parent().and_then(Path::file_name) == Some(OsStr::new("installs"))
+        && let Some(parent) = dir.parent()
+        && let Some(grandparent) = parent.parent()
+        && is_default_installs_cache_dir(grandparent)
+    {
+        strict_dirs.push(grandparent.to_path_buf());
+        strict_dirs.push(parent.to_path_buf());
+        Some(parent)
+    } else {
+        if dir.file_name() == Some(OsStr::new("installs"))
+            && let Some(parent) = dir.parent()
+            && is_default_installs_cache_dir(parent)
+        {
+            strict_dirs.push(parent.to_path_buf());
+        }
+        None
+    };
+    strict_dirs.push(dir.to_path_buf());
+    // Tighten a pre-existing `installs/` parent too; `create_strict_dir_0700` only chmods its target.
+    if let Some(parent) = installs_parent {
+        let parent_strict = &strict_dirs[..strict_dirs.len() - 1];
+        create_strict_dir_0700(parent, parent_strict).ok_or_else(|| {
+            format!(
+                "Refusing to access unsafe or non-owned cache directory: {}",
+                parent.display()
+            )
+        })?;
+    }
+    create_strict_dir_0700(dir, &strict_dirs).ok_or_else(|| {
         format!(
             "Refusing to access unsafe or non-owned cache directory: {}",
             dir.display()

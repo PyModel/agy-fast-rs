@@ -20,6 +20,36 @@ struct RecordVersion {
     v: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct StoredTelemetryEvent {
+    #[serde(flatten)]
+    event: TelemetryEvent,
+    #[serde(default)]
+    failed_session_key: Option<String>,
+    #[serde(default)]
+    failed_model: Option<String>,
+}
+
+pub(super) fn is_unsupported_schema_line(record: &[u8]) -> bool {
+    record.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<RecordVersion>(record)
+            .is_ok_and(|header| header.v != u64::from(TELEMETRY_SCHEMA_VERSION))
+}
+
+pub(super) fn is_legacy_schema_line(record: &[u8]) -> bool {
+    record.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<RecordVersion>(record)
+            .is_ok_and(|header| header.v < u64::from(TELEMETRY_SCHEMA_VERSION))
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of rotated + active segments retained per stream (`5 × 2 MiB = 10 MiB` per
@@ -36,19 +66,19 @@ pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
 pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "hook-attributions.jsonl";
 
 #[derive(Clone, Copy)]
-struct SegmentStream {
-    active_name: &'static str,
-    rotated_prefix: &'static str,
-    lock_name: &'static str,
+pub(super) struct SegmentStream {
+    pub(super) active_name: &'static str,
+    pub(super) rotated_prefix: &'static str,
+    pub(super) lock_name: &'static str,
 }
 
-const EVENTS_STREAM: SegmentStream = SegmentStream {
+pub(super) const EVENTS_STREAM: SegmentStream = SegmentStream {
     active_name: ACTIVE_SEGMENT_NAME,
     rotated_prefix: "events.",
     lock_name: ".rotate.lock",
 };
 
-const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
+pub(super) const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
     active_name: HOOK_ATTRIBUTION_SEGMENT_NAME,
     rotated_prefix: "hook-attributions.",
     lock_name: ".rotate-hook-attr.lock",
@@ -106,6 +136,10 @@ pub struct PruneReport {
     pub remaining_bytes: u64,
     pub read_errors: usize,
     pub failed_removals: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub compacted_files: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub removed_legacy_lines: usize,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -334,10 +368,10 @@ pub fn append_hook_attribution_strict(
 
 type SegmentListing = (Vec<(SegmentMeta, bool)>, usize);
 
-struct SegmentMeta {
-    path: PathBuf,
-    is_active: bool,
-    fingerprint: FileFingerprint,
+pub(super) struct SegmentMeta {
+    pub(super) path: PathBuf,
+    pub(super) is_active: bool,
+    pub(super) fingerprint: FileFingerprint,
     mtime_ms: u64,
 }
 
@@ -353,7 +387,7 @@ fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<Segment
 /// When `only_stream` is `None`, returns both `EVENTS_STREAM` (`hook_only = false`) and
 /// `HOOK_ATTR_STREAM` (`hook_only = true`) in a single `fs::read_dir` pass so directory errors
 /// are never double-counted.
-fn list_verified_segments_checked(
+pub(super) fn list_verified_segments_checked(
     real_dir: &Path,
     only_stream: Option<SegmentStream>,
 ) -> SegmentListing {
@@ -420,13 +454,31 @@ fn list_verified_segments_checked(
 
 const STALE_ROTATE_LOCK_MS: u64 = 30_000;
 
-struct RotateLockGuard {
+pub(super) struct RotateLockGuard {
     path: PathBuf,
+    fingerprint: Option<FileFingerprint>,
+}
+
+impl RotateLockGuard {
+    pub(super) fn still_owned(&self) -> bool {
+        let Some(expected) = self.fingerprint else {
+            return false;
+        };
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink()
+            && meta.is_file()
+            && is_owned_by_current_user(&meta)
+            && fingerprint_from_meta(&meta) == expected
+    }
 }
 
 impl Drop for RotateLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if self.still_owned() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -442,22 +494,66 @@ fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
     opts.open(lock_path)
 }
 
-fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLockGuard> {
+fn is_stale_owned_lock_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && is_owned_by_current_user(&meta)
+        && meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age > std::time::Duration::from_millis(STALE_ROTATE_LOCK_MS))
+}
+
+fn acquire_lock_guard(lock_path: PathBuf) -> std::io::Result<RotateLockGuard> {
+    let file = create_exclusive_lock_file(&lock_path)?;
+    let fingerprint = file
+        .metadata()
+        .ok()
+        .map(|meta| fingerprint_from_meta(&meta));
+    Ok(RotateLockGuard {
+        path: lock_path,
+        fingerprint,
+    })
+}
+
+fn try_acquire_reap_lock(reap_path: &Path) -> Option<RotateLockGuard> {
+    for attempt in 0..2 {
+        match acquire_lock_guard(reap_path.to_path_buf()) {
+            Ok(guard) => return Some(guard),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                if is_stale_owned_lock_file(reap_path) {
+                    let _ = fs::remove_file(reap_path);
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub(super) fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLockGuard> {
     let lock_path = real_dir.join(lock_name);
+    let reap_path = real_dir.join(format!("{lock_name}.reap"));
     // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
     // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
     for attempt in 0..2 {
-        match create_exclusive_lock_file(&lock_path) {
-            Ok(_) => return Some(RotateLockGuard { path: lock_path }),
+        match acquire_lock_guard(lock_path.clone()) {
+            Ok(guard) => return Some(guard),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                if let Ok(meta) = fs::symlink_metadata(&lock_path)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && let Ok(mtime) = meta.modified()
-                    && let Ok(age) = SystemTime::now().duration_since(mtime)
-                    && u64::try_from(age.as_millis()).unwrap_or(0) > STALE_ROTATE_LOCK_MS
-                {
-                    let _ = fs::remove_file(&lock_path);
+                if is_stale_owned_lock_file(&lock_path) {
+                    // Serialize stale-lock reaping so two contenders cannot unlink a fresh lock
+                    // created by the winner between the age check and remove_file().
+                    let reap_guard = try_acquire_reap_lock(&reap_path)?;
+                    if is_stale_owned_lock_file(&lock_path) {
+                        let _ = fs::remove_file(&lock_path);
+                    }
+                    drop(reap_guard);
                     continue;
                 }
                 return None;
@@ -471,7 +567,7 @@ fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLoc
 fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: SegmentStream) {
     // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
     // tiny active segment and churning older segments out of the ring.
-    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir, stream.lock_name) else {
+    let Some(lock_guard) = try_acquire_rotate_lock(real_dir, stream.lock_name) else {
         return;
     };
 
@@ -482,7 +578,7 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
             && is_owned_by_current_user(&meta)
             && meta.len() >= policy.max_segment_bytes
     });
-    if should_rotate {
+    if should_rotate && lock_guard.still_owned() {
         let rotated_name = format!(
             "{}{}.{}.jsonl",
             stream.rotated_prefix,
@@ -511,7 +607,9 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
     }
 
     // Enforce segment-count and total-byte hard caps by deleting oldest rotated segments first.
-    let mut total_bytes: u64 = segments.iter().map(|s| s.fingerprint.size).sum();
+    let mut total_bytes: u64 = segments
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.fingerprint.size));
     let mut remaining = segments.len();
     for seg in &segments {
         if remaining <= max_segments && total_bytes <= max_total_bytes {
@@ -653,15 +751,16 @@ fn read_segment(
         if record.trim_ascii().is_empty() {
             continue;
         }
-        let mut ev = match serde_json::from_slice::<TelemetryEvent>(record) {
-            Ok(ev) if ev.v == TELEMETRY_SCHEMA_VERSION => ev,
+        let StoredTelemetryEvent {
+            mut event,
+            failed_session_key,
+            failed_model,
+        } = match serde_json::from_slice::<StoredTelemetryEvent>(record) {
+            Ok(decoded) if decoded.event.v == TELEMETRY_SCHEMA_VERSION => decoded,
             // A foreign schema may lack required fields or use a different type.
             // Probe only rejected rows so current records need just one decode.
             _ => {
-                if record.trim_ascii_start().starts_with(b"{")
-                    && serde_json::from_slice::<RecordVersion>(record)
-                        .is_ok_and(|header| header.v != u64::from(TELEMETRY_SCHEMA_VERSION))
-                {
+                if is_unsupported_schema_line(record) {
                     result.unsupported_lines += 1;
                 } else {
                     result.corrupt_lines += 1;
@@ -669,16 +768,28 @@ fn read_segment(
                 continue;
             }
         };
-        if !ev.sanitize_stored_record(hook_only) {
+        if failed_session_key.is_some() || failed_model.is_some() {
+            if !event.is_hook_attribution()
+                || event.observed_outcome != Some(super::HookOutcome::Failed)
+                || event.session_key.is_some()
+                || event.model.is_some()
+            {
+                result.corrupt_lines += 1;
+                continue;
+            }
+            event.session_key = failed_session_key;
+            event.model = failed_model;
+        }
+        if !event.sanitize_stored_record(hook_only) {
             result.corrupt_lines += 1;
             continue;
         }
         if hook_only {
-            result.hook_attributions.push(ev);
-        } else if ev.is_gap_marker() {
-            result.gap_markers.push(ev);
+            result.hook_attributions.push(event);
+        } else if event.is_gap_marker() {
+            result.gap_markers.push(event);
         } else {
-            result.events.push(ev);
+            result.events.push(event);
         }
     }
     Ok(())

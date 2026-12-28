@@ -6,6 +6,7 @@
 //! strictly fail-open execution.
 
 pub mod attribution;
+mod compact;
 pub mod connections;
 mod diagnostics;
 pub mod redact;
@@ -30,6 +31,7 @@ pub use attribution::{
     EventAttribution, ParsedModelId, ReasoningEffort, TraceContext, canonical_model_label,
     hash_session_key, model_matches_filter, parse_model_id, parse_traceparent, sanitize_model_name,
 };
+pub use compact::prune_legacy_telemetry;
 pub use redact::{classify_error, hash_workspace, sanitize_diagnostic_summary};
 pub(crate) use redact::{key_follows, scrub_command_output, scrub_secrets};
 pub use storage::{
@@ -183,21 +185,13 @@ pub struct TelemetryEvent {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped: u64,
     /// Model identifier reported directly by a hook payload or explicit SEP-414 / `BAGGAGE` header.
-    #[serde(
-        default,
-        alias = "failed_model",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Canonical reasoning effort parsed from `model` (`low`, `medium`, `high`, `xhigh`, `max`, `implicit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 session correlation key (never a raw conversation UUID).
-    #[serde(
-        default,
-        alias = "failed_session_key",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_key: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 root conversation key linking subagents to their parent tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]

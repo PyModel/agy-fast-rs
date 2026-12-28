@@ -332,15 +332,52 @@ fn extract_diagnostic_text(raw: &str) -> String {
 }
 
 /// Extract a concise single-line summary from raw tool error output.
-/// When the first line is a generic wrapper heading ending in `:` (such as
-/// `"Atomic edit aborted (0 files modified):"`), append the first `- ` failure bullet
-/// so telemetry retains the actual failure cause.
+///
+/// - For Markdown section outputs starting with `"## "` (`batch_search`, `quick_outline`,
+///   `read_slices`), prefer the first `ERROR:`/`Error:` or `--- ... NOT FOUND ---` line so
+///   telemetry keeps the failure cause instead of leaking search patterns.
+/// - For `run_checks` outputs starting with `"Checks: "`, append the first `ERROR:`/`Error:` or
+///   failing `### ` section heading.
+/// - For generic wrapper headings ending in `:` (such as `apply_edits`), append the first `- `
+///   failure bullet.
 fn extract_summary_line(raw: &str) -> Cow<'_, str> {
     let mut non_empty = raw.lines().map(str::trim).filter(|line| !line.is_empty());
     let Some(first_line) = non_empty.next() else {
         return Cow::Borrowed("");
     };
-    if first_line.ends_with(':') {
+    if first_line.starts_with("## ") {
+        for line in non_empty {
+            if line.starts_with("Example:")
+                || line.starts_with("Closest match near line ")
+                || line.starts_with("Applied:")
+            {
+                break;
+            }
+            if line.starts_with("ERROR:")
+                || line.starts_with("Error:")
+                || (line.starts_with("--- ")
+                    && line.ends_with(" ---")
+                    && line.contains("NOT FOUND"))
+            {
+                return Cow::Borrowed(line);
+            }
+        }
+    } else if first_line.starts_with("Checks: ") {
+        for line in non_empty {
+            if line.starts_with("Example:") || line.starts_with("Closest match near line ") {
+                break;
+            }
+            if line.starts_with("ERROR:")
+                || line.starts_with("Error:")
+                || (line.starts_with("### ")
+                    && (line.contains("FAILED")
+                        || line.contains("TIMED OUT")
+                        || line.contains("ERROR")))
+            {
+                return Cow::Owned(format!("{first_line} | {line}"));
+            }
+        }
+    } else if first_line.ends_with(':') {
         for line in non_empty {
             if line.starts_with("Example:")
                 || line.starts_with("Closest match near line ")

@@ -137,7 +137,7 @@ The edit planner records the cause before the summary is shortened. A complete s
 
 A command that exits, receives a signal or times out counts as a check result. Commands that cannot start, are cancelled or never run save no round trips. A NUL byte in a command rejects the request before any check or edit starts.
 
-Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
+Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --legacy` compacts selected stores by removing only older schema records while keeping current-schema and malformed lines. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
 

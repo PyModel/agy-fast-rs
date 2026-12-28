@@ -13,8 +13,8 @@ use crate::utils::session_workspace::canonicalize_dir_sync;
 use super::{
     ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
-    find_marked_span, has_unsafe_control_chars, is_invalid_optional_entry, is_real_dir,
-    is_valid_git_head, strip_marked_block, upsert_marked_block,
+    SwarmRulesTrackedEntry, find_marked_span, has_unsafe_control_chars, is_invalid_optional_entry,
+    is_real_dir, is_valid_git_head, path_compare_key, strip_marked_block, upsert_marked_block,
 };
 
 pub(super) struct GitRepoInfo {
@@ -336,6 +336,63 @@ pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) {
         // The entry is harmless, so a failure here needs no report.
         let _ = write_file_atomically_sync(&added.exclude_path, &next);
     }
+}
+
+fn is_missing_path(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// Drops tracked entries whose workspace directory and rules file are both missing (`NotFound`)
+/// and removes any managed `.git/info/exclude` lines that no surviving entry or
+/// `protected_exclude` still references.
+pub(super) fn prune_stale_tracked_entries_sync(
+    entries: Vec<SwarmRulesTrackedEntry>,
+    protected_exclude: Option<(&str, &str)>,
+) -> Vec<SwarmRulesTrackedEntry> {
+    let mut surviving = Vec::with_capacity(entries.len());
+    let mut dead = Vec::new();
+    for entry in entries {
+        if is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path) {
+            dead.push(entry);
+        } else {
+            surviving.push(entry);
+        }
+    }
+    if dead.is_empty() {
+        return surviving;
+    }
+    let mut kept_excludes: HashSet<(String, String)> = surviving
+        .iter()
+        .filter_map(|e| {
+            let ep = e.exclude_path.as_deref()?;
+            let ee = e.exclude_entry.as_deref()?.trim();
+            (!ep.is_empty() && !ee.is_empty()).then(|| (path_compare_key(ep), ee.to_owned()))
+        })
+        .collect();
+    if let Some((ep, ee)) = protected_exclude {
+        let trimmed = ee.trim();
+        if !ep.is_empty() && !trimmed.is_empty() {
+            kept_excludes.insert((path_compare_key(ep), trimmed.to_owned()));
+        }
+    }
+    for entry in dead {
+        let (Some(ep), Some(ee)) = (entry.exclude_path, entry.exclude_entry) else {
+            continue;
+        };
+        let trimmed = ee.trim();
+        if ep.is_empty() || trimmed.is_empty() {
+            continue;
+        }
+        let key = (path_compare_key(&ep), trimmed.to_owned());
+        if kept_excludes.insert(key) {
+            remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
+                exclude_path: PathBuf::from(ep),
+                entry: trimmed.to_owned(),
+                added: false,
+            });
+        }
+    }
+    surviving
 }
 
 /// Ensures `rel_posix_path` is listed inside `<git_common_dir>/info/exclude`.

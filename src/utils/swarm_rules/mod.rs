@@ -15,8 +15,8 @@ mod git;
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::strip_exclude_entry;
 use git::{
-    TrackedState, is_git_tracked_file, remove_git_info_exclude_entry_sync, resolve_git_repo_info,
-    write_file_atomically_sync,
+    TrackedState, is_git_tracked_file, prune_stale_tracked_entries_sync,
+    remove_git_info_exclude_entry_sync, resolve_git_repo_info, write_file_atomically_sync,
 };
 
 use crate::utils::fs_utils::{
@@ -594,7 +594,7 @@ async fn ensure_verified_cache_dir(env: Option<&HashMap<String, String>>) -> Opt
     .flatten()
 }
 
-fn path_compare_key(p: &str) -> String {
+pub(super) fn path_compare_key(p: &str) -> String {
     let resolved = resolve_path(p, None).to_string_lossy().into_owned();
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         resolved.to_lowercase()
@@ -678,16 +678,27 @@ async fn record_tracked_swarm_rule(
         .into_iter()
         .filter(|e| path_compare_key(&e.file_path) != target_key)
         .collect();
-    filtered.insert(0, merged);
-    filtered.truncate(SWARM_RULES_MAX_TRACKED);
-    state.entries = filtered;
-
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let payload = format!("{json}\n");
-        let _ =
-            tokio::task::spawn_blocking(move || write_file_atomically_sync(&state_path, &payload))
-                .await;
-    }
+    let version = state.version;
+    let _ = tokio::task::spawn_blocking(move || {
+        filtered = prune_stale_tracked_entries_sync(
+            filtered,
+            merged
+                .exclude_path
+                .as_deref()
+                .zip(merged.exclude_entry.as_deref()),
+        );
+        filtered.insert(0, merged);
+        filtered.truncate(SWARM_RULES_MAX_TRACKED);
+        let next_state = SwarmRulesStateFile {
+            version,
+            entries: filtered,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&next_state) {
+            let payload = format!("{json}\n");
+            let _ = write_file_atomically_sync(&state_path, &payload);
+        }
+    })
+    .await;
 }
 
 enum ReadExistingGeminiOutcome {

@@ -1,0 +1,335 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+use agy_fast::utils::spill::SPILL_MAX_FILE_BYTES;
+use agy_fast::utils::telemetry::ACTIVE_SEGMENT_NAME;
+use serde_json::{Value, json};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
+
+fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        Ok(tmp.path().to_path_buf())
+    } else {
+        fs::canonicalize(tmp.path())
+    }
+}
+
+fn isolated_cmd(home: &Path, ws: &Path, spill_dir: &Path, telem_dir: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(ws)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .env("AGY_FAST_SPILL", "1")
+        .env("AGY_FAST_SPILL_DIR", spill_dir)
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("AGY_FAST_TELEMETRY_DIR", telem_dir);
+    for key in [
+        "GEMINI_HOME",
+        "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_STABLE_PREFIX_ONLY",
+        "AGY_FAST_SWARM_RULES",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_LS_VERSION",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn read_ndjson_events(telem_dir: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(telem_dir.join(ACTIVE_SEGMENT_NAME))?;
+    let mut events = Vec::new();
+    for line in raw.lines() {
+        events.push(serde_json::from_str::<Value>(line)?);
+    }
+    Ok(events)
+}
+
+fn find_spill_size_for_tool(
+    spill_dir: &Path,
+    tool: &str,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let marker = format!("-{tool}-");
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(spill_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(&marker) {
+            matches.push(entry.metadata()?.len());
+        }
+    }
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one spill file for {tool}, found {matches:?}"
+    );
+    matches
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("missing spill file for {tool}").into())
+}
+
+#[test]
+fn capped_spill_records_actual_written_bytes_for_read_slices_and_run_checks() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws = home.join("ws");
+    let spill_dir = home.join("spills");
+    let telem_dir = home.join("telemetry");
+    fs::create_dir_all(&ws)?;
+
+    // Exceed SPILL_MAX_FILE_BYTES (2 MiB) while staying well below read_slices' 10 MiB file cap.
+    let mut big = String::with_capacity(SPILL_MAX_FILE_BYTES + 400_000);
+    let mut line_idx = 0usize;
+    while big.len() <= SPILL_MAX_FILE_BYTES + 256 * 1024 {
+        let _ = writeln!(
+            big,
+            "pub fn capped_spill_symbol_{line_idx:05}(value: usize) -> usize {{ value.wrapping_add({line_idx}) }}"
+        );
+        line_idx += 1;
+    }
+    fs::write(ws.join("big.rs"), &big)?;
+
+    let check_cmd = if cfg!(windows) {
+        "type big.rs"
+    } else {
+        "cat big.rs"
+    };
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "accounting-test", "version": "1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "read_slices",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    "lineRanges": [format!("big.rs:1-{line_idx}")]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_checks",
+                "arguments": {
+                    "cwd": ws.to_string_lossy(),
+                    // Each command's captured output is folded around 1 MiB, so 3 commands
+                    // push the combined spill payload past SPILL_MAX_FILE_BYTES (2 MiB).
+                    "commands": [
+                        { "name": "dump1", "command": check_cmd },
+                        { "name": "dump2", "command": check_cmd },
+                        { "name": "dump3", "command": check_cmd }
+                    ]
+                }
+            }
+        }),
+    ];
+
+    let mut child = isolated_cmd(&home, &ws, &spill_dir, &telem_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_busy_retry()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for req in &requests {
+            writeln!(stdin, "{}", serde_json::to_string(req)?)?;
+        }
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "mcp session failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout)?;
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (id, tool) in [(2u64, "read_slices"), (3u64, "run_checks")] {
+        let resp = responses
+            .iter()
+            .find(|v| v.get("id").and_then(Value::as_u64) == Some(id))
+            .ok_or_else(|| format!("missing MCP response for {tool}"))?;
+        assert_ne!(
+            resp.pointer("/result/isError").and_then(Value::as_bool),
+            Some(true),
+            "{tool} returned MCP error: {resp}"
+        );
+        let text = resp
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing text for {tool}"))?;
+        assert!(
+            text.contains("Output saved (capped at"),
+            "expected capped spill footer for {tool}, got: {text}"
+        );
+    }
+
+    let max_spill = u64::try_from(SPILL_MAX_FILE_BYTES)?;
+    let raw_file_len = u64::try_from(big.len())?;
+    let events = read_ndjson_events(&telem_dir)?;
+    for tool in ["read_slices", "run_checks"] {
+        let ev = events
+            .iter()
+            .find(|v| v.get("tool").and_then(Value::as_str) == Some(tool))
+            .ok_or_else(|| format!("missing telemetry event for {tool}: {events:?}"))?;
+        let disk_len = find_spill_size_for_tool(&spill_dir, tool)?;
+        let spilled = ev
+            .get("spilled_bytes")
+            .and_then(Value::as_u64)
+            .ok_or("missing spilled_bytes")?;
+        let raw = ev
+            .get("raw_bytes")
+            .and_then(Value::as_u64)
+            .ok_or("missing raw_bytes")?;
+        assert_eq!(
+            ev.get("wire_clamped").and_then(Value::as_bool),
+            Some(true),
+            "{tool} must record wire_clamped=true"
+        );
+        assert!(
+            disk_len <= max_spill,
+            "{tool} spill file exceeded cap: {disk_len} > {max_spill}"
+        );
+        assert_eq!(
+            spilled, disk_len,
+            "{tool} spilled_bytes must match actual written spill size"
+        );
+        assert!(
+            raw >= raw_file_len,
+            "{tool} raw_bytes must retain full pre-truncation size: raw={raw}, file={raw_file_len}"
+        );
+        assert!(
+            spilled < raw,
+            "{tool} spilled_bytes must stay below uncapped raw_bytes: spilled={spilled}, raw={raw}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn out_of_bounds_only_read_slices_records_zero_tokens_saved_without_file_credit() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws = home.join("ws");
+    let spill_dir = home.join("spills");
+    let telem_dir = home.join("telemetry");
+    fs::create_dir_all(&ws)?;
+
+    let mut src = String::new();
+    for i in 0..120 {
+        let _ = writeln!(
+            src,
+            "pub fn sample_fn_{i}(input: usize) -> usize {{\n    let next = input.wrapping_add({i});\n    next.wrapping_mul(3)\n}}"
+        );
+    }
+    fs::write(ws.join("multi.rs"), &src)?;
+    let file_len = u64::try_from(src.len())?;
+
+    let oob_out = isolated_cmd(&home, &ws, &spill_dir, &telem_dir)
+        .args(["--cli", "slice", "multi.rs:9999-10000"])
+        .output_busy_retry()?;
+    assert!(
+        oob_out.status.success(),
+        "out-of-bounds slice must remain non-error: {}",
+        String::from_utf8_lossy(&oob_out.stderr)
+    );
+    let oob_stdout = String::from_utf8(oob_out.stdout)?;
+    assert!(
+        oob_stdout.contains("out of bounds"),
+        "expected out-of-bounds message: {oob_stdout}"
+    );
+
+    let valid_out = isolated_cmd(&home, &ws, &spill_dir, &telem_dir)
+        .args(["--cli", "slice", "multi.rs:1-2"])
+        .output_busy_retry()?;
+    assert!(
+        valid_out.status.success(),
+        "in-bounds slice failed: {}",
+        String::from_utf8_lossy(&valid_out.stderr)
+    );
+
+    let mixed_out = isolated_cmd(&home, &ws, &spill_dir, &telem_dir)
+        .args(["--cli", "slice", "multi.rs:9999-10000,1-2"])
+        .output_busy_retry()?;
+    assert!(
+        mixed_out.status.success(),
+        "mixed slice failed: {}",
+        String::from_utf8_lossy(&mixed_out.stderr)
+    );
+
+    let events = read_ndjson_events(&telem_dir)?;
+    assert_eq!(events.len(), 3, "expected 3 slice telemetry events");
+
+    let oob_ev = &events[0];
+    assert_eq!(oob_ev.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        oob_ev
+            .get("tokens_saved")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "out-of-bounds-only slice must record tokens_saved=0: {oob_ev}"
+    );
+    let oob_raw = oob_ev
+        .get("raw_bytes")
+        .and_then(Value::as_u64)
+        .ok_or("missing oob raw_bytes")?;
+    let oob_emitted = oob_ev
+        .get("emitted_bytes")
+        .and_then(Value::as_u64)
+        .ok_or("missing oob emitted_bytes")?;
+    assert_eq!(
+        oob_raw, oob_emitted,
+        "out-of-bounds-only slice must not credit file bytes: {oob_ev}"
+    );
+    assert!(
+        oob_raw < file_len,
+        "out-of-bounds-only raw_bytes={oob_raw} must be smaller than file_len={file_len}"
+    );
+
+    for (label, ev) in [("in-bounds", &events[1]), ("mixed", &events[2])] {
+        assert_eq!(ev.get("ok").and_then(Value::as_bool), Some(true));
+        let raw = ev
+            .get("raw_bytes")
+            .and_then(Value::as_u64)
+            .ok_or("missing raw_bytes")?;
+        let saved = ev
+            .get("tokens_saved")
+            .and_then(Value::as_u64)
+            .ok_or("missing tokens_saved")?;
+        assert!(
+            raw >= file_len,
+            "{label} slice must retain full-file raw_bytes: raw={raw}, file_len={file_len}"
+        );
+        assert!(
+            saved > 0,
+            "{label} slice must yield positive tokens_saved: {ev}"
+        );
+    }
+    Ok(())
+}

@@ -306,6 +306,7 @@ pub(super) fn render_slices(
                 );
                 let mut section = super::preview::SliceSection::new(header, abs_path.clone());
                 let mut has_valid_range = false;
+                let mut has_served_lines = false;
                 let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
                 for range_opt in raw_ranges {
@@ -352,6 +353,7 @@ pub(super) fn render_slices(
                         continue;
                     }
                     has_valid_range = true;
+                    has_served_lines = true;
                     let start_u = usize::try_from(start).unwrap_or(1);
                     let end_u = usize::try_from(end).unwrap_or(1);
 
@@ -440,7 +442,9 @@ pub(super) fn render_slices(
                 }
 
                 if has_valid_range {
-                    loaded.record_served_bytes();
+                    if has_served_lines {
+                        loaded.record_served_bytes();
+                    }
                     section_entries.push(RenderedSection::Slice(section));
                 } else {
                     section_entries.push(RenderedSection::Error {
@@ -771,7 +775,6 @@ pub(super) fn render_slices(
                 "Delta output. Repeat with delta disabled to retrieve unchanged ranges.\n\n",
             );
         }
-        let raw_spill_len = u64::try_from(full_spill_content.len()).unwrap_or(u64::MAX);
         reserve_spill(&ReserveSpillOptions {
             tool: opts.spill_tool,
             raw_content: &full_spill_content,
@@ -785,13 +788,12 @@ pub(super) fn render_slices(
             env: None,
             now_ms: None,
         })
-        .map(|res| (res, raw_spill_len))
     } else {
         None
     };
     let (spill_footer_chars, spill_footer_bytes) = spill_reservation
         .as_ref()
-        .map_or((0, 0), |(r, _)| (r.footer_chars, r.footer_bytes));
+        .map_or((0, 0), |r| (r.footer_chars, r.footer_bytes));
     let body_max_chars = body_max_chars_base.saturating_sub(spill_footer_chars);
     let body_max_bytes = body_max_bytes_base.saturating_sub(spill_footer_bytes);
 
@@ -901,12 +903,12 @@ pub(super) fn render_slices(
     {
         combined_footer.push_str(&actual_footer);
     }
-    if let Some((mut reservation, raw_spill_len)) = spill_reservation.take()
+    if let Some(mut reservation) = spill_reservation.take()
         && utf16_len(&body) + utf16_len(&combined_footer) + reservation.footer_chars <= max_chars
         && body.len() + combined_footer.len() + reservation.footer_bytes <= max_bytes
         && let Some(spill_footer) = reservation.commit_with_delta(delta)
     {
-        crate::utils::telemetry::record_spilled_bytes(raw_spill_len);
+        crate::utils::telemetry::record_spilled_bytes(reservation.capped_bytes());
         combined_footer.push_str(&spill_footer);
     }
 

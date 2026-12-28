@@ -8,8 +8,9 @@ use std::process::{Command, Output};
 
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use agy_fast::utils::telemetry::{
-    ACTIVE_SEGMENT_NAME, EventAttribution, HOOK_ATTRIBUTION_SEGMENT_NAME, MAX_EVENT_LINE_BYTES,
-    TELEMETRY_SCHEMA_VERSION, TelemetryEvent, TelemetrySurface, serialize_event_bounded,
+    ACTIVE_SEGMENT_NAME, EventAttribution, HOOK_ATTRIBUTION_SEGMENT_NAME, HookOutcome,
+    MAX_EVENT_LINE_BYTES, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, TelemetryPaths,
+    TelemetrySurface, read_events, serialize_event_bounded,
 };
 use serde_json::{Value, json};
 
@@ -649,11 +650,34 @@ fn hook_exit_numbers_and_legacy_attribution_agree() -> TestResult {
     assert_eq!(attr["sessionHealth"]["hookFailed"], 3);
     assert_eq!(attr["sessionHealth"]["hookUnknown"], 1);
     assert_eq!(attr["hookSessionCorrelatedCalls"], 2);
-    // A v3 reader unaware of outcomes counts every nonempty session key and model.
+    // Bare TelemetryEvent no longer accepts failed_* aliases globally; read_events restores
+    // them strictly for failed hook_attribution rows so outcome-unaware readers skip them.
+    let store = root.join("store");
+    let read = read_events(&TelemetryPaths {
+        cache_dir: store.clone(),
+        telemetry_dir: store.clone(),
+        strict_dirs: vec![store],
+    });
+    assert_eq!(read.hook_attributions.len(), rows.len());
     for row in &rows[..3] {
         assert!(row.get("session_key").is_none() && row.get("model").is_none());
         let decoded: TelemetryEvent = serde_json::from_value(row.clone())?;
-        assert!(decoded.session_key.is_some() && decoded.request_key.is_some());
+        assert!(
+            decoded.session_key.is_none()
+                && decoded.model.is_none()
+                && decoded.request_key.is_some()
+        );
     }
+    let failed_reads: Vec<_> = read
+        .hook_attributions
+        .iter()
+        .filter(|ev| ev.observed_outcome == Some(HookOutcome::Failed))
+        .collect();
+    assert_eq!(failed_reads.len(), 3);
+    assert!(
+        failed_reads
+            .iter()
+            .all(|ev| ev.session_key.is_some() && ev.model.is_some() && ev.request_key.is_some())
+    );
     Ok(())
 }
