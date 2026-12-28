@@ -6,6 +6,7 @@
 //! strictly fail-open execution.
 
 pub mod attribution;
+pub mod connections;
 mod diagnostics;
 pub mod redact;
 pub mod storage;
@@ -111,6 +112,15 @@ pub(crate) fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Explicit outcome from a host hook, independent of a direct tool's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookOutcome {
+    Success,
+    Failed,
+    Unknown,
+}
+
 /// One versioned NDJSON flight-recorder event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryEvent {
@@ -173,13 +183,21 @@ pub struct TelemetryEvent {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped: u64,
     /// Model identifier reported directly by a hook payload or explicit SEP-414 / `BAGGAGE` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "failed_model",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model: Option<String>,
     /// Canonical reasoning effort parsed from `model` (`low`, `medium`, `high`, `xhigh`, `max`, `implicit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 session correlation key (never a raw conversation UUID).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "failed_session_key",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_key: Option<String>,
     /// Non-reversible 16-hex-char SHA-256 root conversation key linking subagents to their parent tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +211,21 @@ pub struct TelemetryEvent {
     /// MCP or CLI transport for a hook observation. Absent on direct calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_surface: Option<TelemetrySurface>,
+    /// Random identity of this MCP server instance. It is not a conversation identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Per-instance reply sequence, starting at one. Concurrent writes may land out of order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    /// A host-supplied request identifier hashed within its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_key: Option<String>,
+    /// Hook-only. A missing outcome on an older observation means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_outcome: Option<HookOutcome>,
+    /// Assigned by the reader when merging stores. Never trust a producer to set it.
+    #[serde(skip)]
+    pub source_index: usize,
 }
 
 /// Tool name of a gap marker: written once at shutdown by a server that lost events after its
@@ -207,13 +240,36 @@ fn usable_result(ok: bool, rollback_triggered: bool, checks_failed: u32) -> bool
     !rollback_triggered && (ok || checks_failed > 0)
 }
 
+pub(crate) fn valid_session_key(key: &str) -> bool {
+    key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl TelemetryEvent {
     fn has_current_schema(&self) -> bool {
-        if self.v != TELEMETRY_SCHEMA_VERSION {
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if self.v != TELEMETRY_SCHEMA_VERSION
+            || !self.session_key.as_deref().is_none_or(valid_session_key)
+            || !self
+                .root_session_key
+                .as_deref()
+                .is_none_or(valid_session_key)
+            || self
+                .request_key
+                .as_deref()
+                .is_some_and(|key| !hex(key, 32) || self.session_key.is_none())
+        {
             return false;
+        }
+        match (self.instance_id.as_deref(), self.sequence) {
+            (None, None) => {}
+            (Some(id), Some(1..)) if self.surface == TelemetrySurface::Mcp && hex(id, 32) => {}
+            _ => return false,
         }
         if self.is_hook_attribution() {
             return self.surface == TelemetrySurface::Hook
+                && self
+                    .observed_outcome
+                    .is_none_or(|outcome| self.ok == (outcome == HookOutcome::Success))
                 && matches!(
                     self.observed_surface,
                     Some(TelemetrySurface::Mcp | TelemetrySurface::Cli)
@@ -223,7 +279,9 @@ impl TelemetryEvent {
                     .as_deref()
                     .is_some_and(|tool| !tool.trim().is_empty());
         }
-        self.observed_tool.is_none() && self.observed_surface.is_none()
+        self.observed_tool.is_none()
+            && self.observed_surface.is_none()
+            && self.observed_outcome.is_none()
     }
 
     pub(super) fn sanitize_stored_record(&mut self, hook_only: bool) -> bool {
@@ -287,6 +345,11 @@ impl TelemetryEvent {
             trace_id: None,
             observed_tool: None,
             observed_surface: None,
+            observed_outcome: None,
+            source_index: 0,
+            instance_id: None,
+            sequence: None,
+            request_key: None,
         }
     }
 
@@ -326,7 +389,7 @@ impl TelemetryEvent {
             drift_recovered: 0,
             rollback_triggered: false,
             checks_failed: 0,
-            ok: true,
+            ok: false,
             error_code: None,
             error_summary: None,
             dropped: 0,
@@ -337,6 +400,11 @@ impl TelemetryEvent {
             trace_id: None,
             observed_tool: Some(observed_tool.to_owned()),
             observed_surface: Some(observed_surface),
+            observed_outcome: Some(HookOutcome::Unknown),
+            source_index: 0,
+            instance_id: None,
+            sequence: None,
+            request_key: None,
         };
         ev.apply_attribution(attr);
         ev
@@ -357,6 +425,7 @@ impl TelemetryEvent {
         if let Some(ref root) = attr.root_session_key {
             self.root_session_key = Some(root.clone());
         }
+        self.request_key.clone_from(&attr.request_key);
         if let Some(ref trace) = attr.trace_id {
             self.trace_id = Some(trace.clone());
         }
@@ -839,6 +908,11 @@ pub fn build_event(
         trace_id: None,
         observed_tool: None,
         observed_surface: None,
+        observed_outcome: None,
+        source_index: 0,
+        instance_id: None,
+        sequence: None,
+        request_key: None,
     }
 }
 

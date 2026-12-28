@@ -255,6 +255,7 @@ impl Server {
 #[cfg(unix)]
 #[test]
 fn d7_the_first_search_of_another_folder_uses_the_index() -> TestResult {
+    use agy_fast::utils::telemetry::{TelemetryPaths, read_events};
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("repo");
     let telemetry = tmp.path().join("telemetry");
@@ -286,19 +287,18 @@ fn d7_the_first_search_of_another_folder_uses_the_index() -> TestResult {
     drop(server.process.stdin.take());
     server.process.wait()?;
 
-    let mut events = Vec::new();
-    for entry in fs::read_dir(&telemetry)? {
-        for line in fs::read_to_string(entry?.path())?.lines() {
-            events.push(serde_json::from_str::<Value>(line)?);
-        }
-    }
-    // A counter that stayed at zero is left out of the event.
-    let hits = |event: &Value| {
-        event
-            .get("trigram_hits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
+    let read = read_events(&TelemetryPaths {
+        cache_dir: tmp.path().to_owned(),
+        strict_dirs: vec![telemetry.clone()],
+        telemetry_dir: telemetry,
+    });
+    assert_eq!(
+        (read.read_errors, read.corrupt_lines, read.unsupported_lines),
+        (0, 0, 0)
+    );
+    let events = read.events;
+    assert_eq!(events.len(), 12);
+    let hits = |event: &TelemetryEvent| event.trigram_hits;
     assert_eq!(events.first().map(hits), Some(0), "{events:?}");
     assert!(
         events.iter().any(|event| hits(event) > 0),

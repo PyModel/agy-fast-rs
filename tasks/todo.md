@@ -1,3 +1,32 @@
+# Session health and telemetry integrity
+
+Branch `fix/session-health` from `78707dc`. Verify PR #102. Keep Pulse required and hold the merge at the owner's request. Use isolated fixtures. Keep installed hosts and historical records intact.
+
+- [x] F01. Separate unsupported schemas, malformed records, unreadable sources and recorded drops. Show incomplete coverage across readers and suppress telemetry tuning.
+- [x] F02. Count active MCP connections independently of tool use. Separate request evidence, hook outcomes, session keys and startup records. Join only unique explicit request keys.
+- [x] F03. Match registered identities consistently in live hooks and transcript analysis.
+- [x] F04. Verify missing-symbol accounting and result limits.
+- [x] F05. Offer bounded read continuations and offline multi-file advice.
+- [x] V01. Run isolated regressions, dashboard checks, the full project gate and release build. The full gate passed with 830 tests and zero skips. Track hosted checks and the merge decision on the PR.
+
+D01. Drain all installer pipes concurrently. Sequential reads could block the installer that held the lock. The four-installer test timed out at 180 seconds before the change. It passed in 2.03 seconds alone and 5.62 seconds in the full gate. Keep the large hook payload test isolated in nextest so the real deadlines remain in effect.
+
+D02. Verify event files through the storage reader. A store also contains connection markers. Watch the same segment metadata and access failures that the reader sees. A rejected segment must invalidate the dashboard even if no valid event changed.
+
+R01. Reject conflicting outer maps before recognizing an MCP call. Accept matching explicit and ambient request IDs only after resolving the session. Reject malformed session keys before storage or export.
+
+R02. Preserve failure evidence in fields that earlier v3 readers ignore for attribution. Accept integral numeric exit codes consistently. Suppress tuning when recording is disabled.
+
+R03. Retry marker registration on activity or the next heartbeat after a storage failure. Check the open file against its path before refresh and cleanup. Verify that a replacement survives.
+
+R04. Test replay with an explicit working directory. R06 also covers an implicit root.
+
+R05. A full event queue hid a second server through two heartbeats. Reserve bounded registration capacity so visibility recovers without another request. Eight concurrent starts after 512 departures passed 100 consecutive runs.
+
+R06. Changing the default MCP root redirected a relative continuation to a different file. Use a single resolved path for both slice and symbol continuations. Replay the returned range without a working directory after changing the root.
+
+R07. The macOS cache timing test passed only on retry. Its fastest initial refresh took 26.88 ms while nine other test cases overlapped. Schedule the measurement alone, retaining all 120 files, five samples and platform deadlines.
+
 # Workflow trigger guards and tracker cleanup
 
 Branch `fix/workflow-pr-title-guards` from `5544fae`. Prevent duplicate `PR Title` check runs on non-title PR edits, harden PR title and release workflow scripts, and reconcile completed tracker checkboxes. Scope ends at the PR and its checks.

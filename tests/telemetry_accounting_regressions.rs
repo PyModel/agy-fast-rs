@@ -138,7 +138,10 @@ fn d1_dropped_events_are_persisted_and_reported() -> TestResult {
         .env("AGY_FAST_TELEMETRY_DIR", &dir)
         .args(["telemetry", "summary", "--json"])
         .output()?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("5 dropped events"));
     let summary: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(summary["summary"]["coverage"], "partial");
     assert_eq!(
         summary["summary"]["droppedEvents"], 5,
         "summary reads drops from the store: {summary}"

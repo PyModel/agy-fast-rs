@@ -227,6 +227,11 @@ fn a3_hook_wire_clamped_does_not_inflate_wire_clamped_total_or_spill_advice() {
             trace_id: None,
             observed_tool: None,
             observed_surface: None,
+            observed_outcome: None,
+            source_index: 0,
+            instance_id: None,
+            sequence: None,
+            request_key: None,
         })
         .collect();
     let read = ReadEventsResult {
@@ -284,6 +289,11 @@ fn a4_slow_apply_edits_uses_edit_specific_rationale() -> TestResult {
             trace_id: None,
             observed_tool: None,
             observed_surface: None,
+            observed_outcome: None,
+            source_index: 0,
+            instance_id: None,
+            sequence: None,
+            request_key: None,
         })
         .collect();
     let summary = aggregate_events(

@@ -53,6 +53,7 @@ Antigravity 最多显示工具结果中的 10,240 字节，更长的结果会被
 依赖编辑保护功能之前，请先检查写入端。确认已连接服务器的 `tools/list` 中列出了 `expectedRev` 和 `rollbackOnVerifyFail`。通过 CLI 重放时，请使用由同时支持这两个选项的版本构建的二进制文件。回退或降级之后要重新检查，因为旧版写入端可能会静默忽略这些字段。以 UTF-16 读取的内容是只读的，不带修订标记。
 
 - 向 `read_slices` 传入 `skeletonFallback: true`，可把过大的多行符号体替换为签名预览和一个 `lineRanges` 请求。传入 `delta: true` 可为同一修订 `[rev:…]` 下已读取的范围输出精简的未变化存根。在 MCP 模式下，服务器会按连接自动跟踪会话；在单次 `--cli` 模式下，需同时传入 `--session <id>` 和 `--delta`（未传 `--session <id>` 时，`--delta` 为空操作）。传入 `pack: { query, path?, maxChars? }` 可结合 BM25、CSR 调用图 `hk-relax` 扩散与重复惩罚，在严格字节预算内打包上下文。
+- 切片或符号预览有足够空间时，会按文件请求合并并返回遗漏行的 `lineRanges`。请使用返回的 `lineRanges` 继续读取。路径以服务器的主目录（`~/`）开头，或为绝对路径。切换同一服务器的默认工作区不会改读其他工作区的同名文件。各范围共享预览预算。可用时请从溢出文件读取完整输出。遇到超长行或预算过小时，可能需要单独读取。
 - 打包工具保留 `pack.path` 开头的空白字符。如果指定的路径以空白字符结尾，工具会拒绝该路径。扫描时遇到此类匹配项，工具会跳过并提示，以免将片段路径复制到 `apply_edits` 后选中其他文件。
 - 在 `batch_search` 中，传入 `dedup: true` 可折叠近似重复命中（Jaccard >= 0.6），传入 `groupNoisy: true` 可把 `tests / mocks / generated` 命中分组排在源码之后。使用 `type: "bm25"` 进行代码感知的 BM25 词法排序，或使用 `type: "impact"` 搭配 `<symbol>`、`<file>::<symbol>`、`@changed` 或 `@staged` 进行 CSR 调用图影响面分析。
 - 把 `[rev:…]` 中的 12 位十六进制数字作为 `expectedRev` 复制到对应的 `edits` 条目中。这项可选检查覆盖整个解码后的文件，忽略 UTF-8 BOM，并把 CRLF 视为 LF。按块编辑会保留混合的换行符。`[api-impact]` 提示会标出导出声明可能发生的变化，并在调用图已预热时附加外部调用方摘要。
@@ -120,7 +121,17 @@ Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启�
 
 Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之下的目录。此时智能体的 `--cli` 调用不会留下遥测事件，也不会留下溢出文件。`benchmark analyze` 会根据会话记录统计这些调用。
 
-使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。读取存储失败时，遥测 CLI 只返回完整读取的存储数据，在标准错误流中发出警告，并以状态码 1 退出。部分报告不提供调优建议。仪表盘和 doctor 会标明数据不完整。格式错误的记录单独计数。
+使用 `telemetry errors --limit N` 和 `telemetry slow --limit N` 最多可以查看 500 条样本。摘要保留最近的 25 条错误和最慢的 20 次调用。
+
+**使用计数前请检查退出状态。** 覆盖不完整时，五个遥测读取命令都会向标准错误流发出警告并以状态码 1 退出。CLI 会排除读取失败的存储，保留其他存储中的有效记录。`tail` 和 `slow` 的 JSON 仍为数组，`export` 仍输出 NDJSON。
+
+摘要中的 `summary.coverage` 和错误报告中的 `coverage` 分为 `complete`、`partial` 和 `unavailable`。读取失败或不支持的版本导致没有可用记录时，报告显示不可用。仪表板和 doctor 会提示覆盖不完整，调优助手会跳过遥测建议。停用记录后仍可读取历史数据，但不会生成遥测调优建议。
+
+- `unsupportedLines` 统计带有其他整数版本号的有效 JSON 对象。只读取版本 3，旧记录保持不变。
+- `corruptLines` 统计格式错误、超长或存储位置错误的记录。无法可靠地按时间或工具筛选这两类计数。
+- `readErrors` 统计存储访问错误。`droppedEvents` 统计 MCP 写入器报告的已知丢失事件。
+
+请核对写入和读取时使用的二进制版本。保留原有存储供分析。如需单独存储，可为读写双方设置相同的 `AGY_FAST_TELEMETRY_DIR`。
 
 编辑规划器会在摘要被截短前记录错误原因。搜索完成但没有匹配项时，仍计为有效回答。搜索被跳过或中断且没有匹配项时，不计入节省量。
 
@@ -130,13 +141,23 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 
-钩子记录包含观测到的调用方式。按 MCP 或 CLI 筛选时，钩子记录与直接调用分开显示。`hookSessionCorrelatedCalls` 统计带有会话哈希键的钩子记录。钩子记录不会增加调用次数，也不会根据时间戳为并发请求推断模型。
+### 会话覆盖
+
+`telemetry summary --json` 与 **Diagnostics → Session coverage** 将当前连接与历史活动分开。每个 MCP 服务器使用随机 `instance_id` 和从 1 开始的回复序号 `sequence`。一个连接可以服务多个会话。旧版本不报告连接。
+
+`connections` 显示采集时的互斥状态，不受事件时间窗口影响。loaded 表示等待初始化，ready 表示已初始化但尚未回复工具调用，used 表示最近五分钟内回复过，idle 表示上次回复已超过五分钟。写入器每 30 秒更新私有标记，正常退出时移除。两分钟未更新的标记记为 stale，超过一天的废弃标记由后续写入器回收。每个存储最多扫描 512 项。请检查 `truncated` 和 `readErrors`。
+
+`summary.attribution.sessionHealth` 将 MCP 和 CLI 直接调用与钩子观测分开。会话、根会话和子会话计数需要明确的键。根会话启动要求在窗口结束前，同一存储中有对应的成功 `session_start`。缺少记录不能证明启动失败。`failedChecks` 单独统计检查失败次数。
+
+钩子结果分为成功、失败和未知。缺失结果记为未知。`hookSessionCorrelatedCalls` 不包含明确失败的观测。存储明确失败的观测时使用 `failed_session_key` 和 `failed_model`，避免旧版读取器将失败计入归属统计。钩子观测不会增加调用次数。唯一配对必须具有相同的存储、会话和请求哈希、传输方式及工具名。宿主必须提供会话 ID 和双方共享的请求 ID（`agy.request_id` 和对应的工具调用）。缺失或冲突时不匹配，也不会根据时间或路径推断。
+
+实时路由和离线分析共用同一匹配器。它核对已注册的工具名和准确的服务器名或插件限定前缀。仅名称中包含 `agy-fast` 不会计入。
 
 使用 `call_mcp_tool` 时，请将整个 `edits` 列表编码为一个 JSON 数组字符串。没有验证命令时请省略 `verify`。如果修改块列表为空且没有 `create`，或嵌套条目损坏，即使启用了 `bestEffort`，整批操作也会在写入前停止。遇到 `hunk_miss` 时请重新读取当前文本。遇到 `hunk_ambiguous` 时请增加唯一上下文或指定行范围。遇到 `cwd_not_found` 时请检查工作区绝对路径。即使摘要被截短，报告也会使用记录中的错误代码。
 
 `droppedEvents` 统计服务器无法记录的 MCP 调用，例如磁盘已满或遥测目录不可用。服务器会保留该计数，并随下一个事件写入（`dropped`）。如果之后没有事件，它会在关闭时写入一条 `telemetry_gap` 记录。这些记录不算调用。单次运行的 `--cli` 或钩子如果无法写入，则不计入。如果丢失的数量只由关闭时的记录承载，而该记录未能在约 200 毫秒内写入，或进程先被终止，这部分数量也会丢失。
 
-该计数不保留丢失调用的工具、工作区或时间。过滤条件（`--tool`、`--since`、`--until`、工作区）筛选的是承载计数的记录，因此过滤后的 `droppedEvents` 可能包含其他工具或时间的丢失，也可能漏掉它们。只有 `--tool telemetry_gap` 会选中 `telemetry_gap` 记录；其他工具名会排除它们。未过滤的总数包含所有已写入记录的丢失，但不包含上文所述的丢失。
+丢失事件无法可靠地归属到工具、工作区或时间。时间窗口按承载计数的记录筛选，工具、传输方式和工作区筛选不会隐藏窗口中的已知丢失。单次写入失败会向标准错误流输出固定警告，命令响应和退出状态保持不变。
 
 每次运行 `session-start` 都会写入一个 `session_start` 事件。读取到输入并找到工作区的运行为 `ok: true`，即使没有内容可注入也是如此（此时没有 `emitted_bytes`）。被跳过的运行为 `ok: false`，并带有以下错误码之一：`no_payload`（宿主没有发送输入）、`stdin_timeout`（输入在 1.5 秒之后才到达）、`stdin_truncated`（输入超过 4 MiB 标准输入上限）、`invalid_json`（输入不是有效的 JSON）或 `no_workspace`（没有存在的工作区路径）。
 
@@ -214,7 +235,7 @@ agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
 
-`benchmark suggest --json` 通过 `telemetryCoverage.status` 报告遥测覆盖情况，取值为 `analyzed`、`partial`、`noCalls`、`disabled` 或 `readError`。前两种状态还会显示匹配的调用次数。即使转录中已有会话，存储中也可能没有匹配的调用记录。建议列表为空不代表遥测检查已通过。
+`benchmark suggest --json` 的 `telemetryCoverage.status` 包含 `analyzed`、`partial`、`unavailable`、`noCalls`、`disabled` 或 `readError`。前两种还显示匹配的调用次数。如果至少两轮分别通过 `read_file` 读取三个以上（含三个）不同路径，离线助手会建议使用定向切片，不增加实时读取钩子。
 
 ## MCP 协议能力
 

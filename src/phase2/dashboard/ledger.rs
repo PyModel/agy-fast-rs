@@ -415,6 +415,7 @@ pub fn build_dashboard_snapshot(
 )]
 pub(crate) fn build_dashboard_snapshot_shared(
     telemetry_stores: &[SourceEvents],
+    connections: crate::utils::telemetry::connections::ConnectionSummary,
     telemetry_enabled: bool,
     telemetry_dir_display: &str,
     sessions: &[Arc<AnalyzedSession>],
@@ -424,7 +425,7 @@ pub(crate) fn build_dashboard_snapshot_shared(
     transcript_status: TranscriptStatus,
     scan_progress: ScanProgress,
 ) -> DashboardSnapshot {
-    build_dashboard_snapshot_impl(
+    let mut snapshot = build_dashboard_snapshot_impl(
         telemetry_stores,
         telemetry_enabled,
         telemetry_dir_display,
@@ -434,7 +435,9 @@ pub(crate) fn build_dashboard_snapshot_shared(
         timings,
         transcript_status,
         scan_progress,
-    )
+    );
+    snapshot.telemetry.connections = connections;
+    snapshot
 }
 
 #[inline(never)]
@@ -454,7 +457,9 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     scan_progress: ScanProgress,
 ) -> DashboardSnapshot {
     let agg_start = Instant::now();
-    let merged_telem = merge_source_events(telemetry_stores);
+    let mut merged_telem = merge_source_events(telemetry_stores);
+    // Discovery includes a default store even before its first write.
+    merged_telem.read_errors += usize::from(telemetry_enabled && telemetry_stores.is_empty());
     let telem_filter = TelemetryFilter {
         since_ms: filter
             .window
@@ -757,7 +762,8 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     let recommendations = generate_tuning_recommendations_with_telemetry(
         (transcript_status == TranscriptStatus::Ready).then_some(&metrics),
         None,
-        (merged_telem.read_errors == 0 && telem_summary.calls > 0).then_some(&telem_summary),
+        (telemetry_enabled && telem_summary.coverage.is_complete() && telem_summary.calls > 0)
+            .then_some(&telem_summary),
     );
     let conservation = verify_conservation(&ConservationInputs {
         totals: &totals,
@@ -807,9 +813,8 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         telemetry: TelemetrySection {
             enabled: telemetry_enabled,
             telemetry_dir: sanitize_diagnostic_summary(telemetry_dir_display),
-            // Discovery includes a default store even before its first write.
-            telemetry_read_errors: merged_telem.read_errors
-                + usize::from(telemetry_enabled && telemetry_stores.is_empty()),
+            telemetry_read_errors: merged_telem.read_errors,
+            connections: crate::utils::telemetry::connections::ConnectionSummary::default(),
             sources,
             summary: telem_summary,
         },

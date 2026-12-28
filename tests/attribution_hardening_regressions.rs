@@ -19,7 +19,7 @@ use agy_fast::phase2::dashboard::{
 };
 use agy_fast::phase2::telemetry::{SourceEvents, TelemetrySource};
 use agy_fast::utils::telemetry::{
-    ACTIVE_SEGMENT_NAME, CallStats, EventAttribution, HOOK_ATTRIBUTION_SEGMENT_NAME,
+    ACTIVE_SEGMENT_NAME, CallStats, EventAttribution, HOOK_ATTRIBUTION_SEGMENT_NAME, HookOutcome,
     RotationPolicy, TelemetryEvent, TelemetryPaths, TelemetrySurface,
     append_hook_attribution_strict, append_line_strict, build_event, is_telemetry_segment_name,
     prune_telemetry, read_events, serialize_event_bounded,
@@ -632,28 +632,6 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "false && agy-fast-mcp --cli search --text x",
         json!({"toolResponse": {"exitCode": 1}}),
     )?;
-    for outcome in [
-        json!({"status": "denied"}),
-        json!({"toolCall": {"status": "FAILED"}}),
-        json!({"toolResponse": {"status": "failed"}}),
-        json!({"toolResult": {"isError": true}}),
-        json!({"toolResponse": {"success": false}}),
-        json!({"toolResponse": {"result": {"ok": false}}}),
-        json!({"toolResponse": {"exitCode": 1}}),
-        json!({"toolResult": {"exit_code": "1"}}),
-        json!({"toolResponse": {"result": {"exitCode": 1}}}),
-        json!({"error": "exit status 1"}),
-        json!({"toolResponse": {"error": "exit status 1"}}),
-        json!({"toolResult": {"error": {"message": "command failed"}}}),
-        json!({"toolResponse": {"error": true}}),
-    ] {
-        run_hook_with_outcome("agy-fast-mcp --cli search --text x", outcome.clone())?;
-        assert!(
-            read_events(&paths).hook_attributions.is_empty(),
-            "{outcome}"
-        );
-    }
-
     for invalid_cli_cmd in [
         "agy-fast-mcp --cli search --max-chars nope --text x",
         "agy-fast-mcp --cli search --max-chars=nope --text x",
@@ -736,6 +714,33 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
             .count(),
         2
     );
+    let failed_outcomes = [
+        json!({"status": "denied"}),
+        json!({"toolCall": {"status": "FAILED"}}),
+        json!({"toolResponse": {"status": "failed"}}),
+        json!({"toolResult": {"isError": true}}),
+        json!({"toolResponse": {"success": false}}),
+        json!({"toolResponse": {"result": {"ok": false}}}),
+        json!({"toolResponse": {"exitCode": 1}}),
+        json!({"toolResult": {"exit_code": "1"}}),
+        json!({"toolResponse": {"result": {"exitCode": 1}}}),
+        json!({"error": "exit status 1"}),
+        json!({"toolResponse": {"error": "exit status 1"}}),
+        json!({"toolResult": {"error": {"message": "command failed"}}}),
+        json!({"toolResponse": {"error": true}}),
+    ];
+    for outcome in &failed_outcomes {
+        run_hook_with_outcome("agy-fast-mcp --cli search --text x", outcome.clone())?;
+    }
+    let observations = read_events(&paths);
+    let failures = &observations.hook_attributions[read_after.hook_attributions.len()..];
+    assert_eq!(failures.len(), failed_outcomes.len());
+    for event in failures {
+        assert_eq!(event.observed_outcome, Some(HookOutcome::Failed));
+        assert!(!event.ok);
+    }
+    assert_eq!(observations.events.len(), 0);
+
     assert!(!paths.telemetry_dir.join(ACTIVE_SEGMENT_NAME).exists());
     assert!(
         paths

@@ -72,6 +72,11 @@ fn sample_event(tool: &str, ok: bool, error_code: Option<&str>, total_us: u64) -
         trace_id: None,
         observed_tool: None,
         observed_surface: None,
+        observed_outcome: None,
+        source_index: 0,
+        instance_id: None,
+        sequence: None,
+        request_key: None,
     }
 }
 
@@ -437,6 +442,7 @@ fn closed_loop_decision_engine_fires_expected_recommendations() {
     let read = agy_fast::utils::telemetry::ReadEventsResult {
         events,
         corrupt_lines: 0,
+        unsupported_lines: 0,
         files_read: 1,
         total_bytes: 2048,
         read_errors: 0,

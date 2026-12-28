@@ -234,10 +234,7 @@ fn emit_session_start_telemetry(
     failure: Option<&HookFailure>,
     attribution: Option<&crate::utils::telemetry::EventAttribution>,
 ) {
-    if !crate::utils::telemetry::is_telemetry_enabled(None) {
-        return;
-    }
-    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+    let Some(paths) = crate::utils::telemetry::writer::oneshot_paths() else {
         return;
     };
     let stats = crate::utils::telemetry::CallStats::default();

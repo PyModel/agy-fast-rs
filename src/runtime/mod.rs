@@ -123,8 +123,8 @@ pub fn run_argv(argv: &[OsString]) -> ExitCode {
                 || matches!(first_cli, "-h" | "--help" | "help" | "-V" | "--version");
             let _oneshot_cli_guard =
                 crate::utils::workspace_cache::content_index::enter_oneshot_cli();
-            let telemetry_paths = (!is_meta && crate::utils::telemetry::is_telemetry_enabled(None))
-                .then(|| crate::utils::telemetry::resolve_telemetry_paths(None))
+            let telemetry_paths = (!is_meta)
+                .then(crate::utils::telemetry::writer::oneshot_paths)
                 .flatten();
             let started = telemetry_paths.as_ref().map(|_| std::time::Instant::now());
             let stats = telemetry_paths

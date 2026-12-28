@@ -336,37 +336,107 @@ fn percent_decode_bounded(raw: &str, max_bytes: usize) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse_baggage_fields(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
-    if raw.is_empty() || raw.len() > MAX_BAGGAGE_BYTES {
-        return (None, None, None);
+// Only an explicit host key can join a call to a hook. JSON-RPC IDs repeat across
+// connections and a trace can include several calls to the same tool.
+fn request_key(
+    session: Option<&str>,
+    baggage_id: Option<&str>,
+    explicit_id: Option<&Value>,
+) -> Option<String> {
+    let session = session?;
+    let id = match explicit_id {
+        Some(value) => value.as_str()?,
+        None => baggage_id?,
+    };
+    if baggage_id.is_some_and(|ambient| ambient != id)
+        || id.is_empty()
+        || id.len() > MAX_SESSION_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    {
+        return None;
     }
-    let mut model = None;
-    let mut session_key = None;
-    let mut root_session_key = None;
-    for member in raw.split(',').take(MAX_BAGGAGE_MEMBERS) {
+    let mut hash = Sha256::new();
+    hash.update(b"agy-fast:request:v1:");
+    hash.update(session.as_bytes());
+    hash.update(id.as_bytes());
+    Some(hex::encode(&hash.finalize()[..16]))
+}
+
+// Keep ambiguity distinct from absence. A hook may supply missing fields, but
+// it cannot resolve contradictory request metadata from the environment.
+#[derive(Default)]
+struct ParsedTrace {
+    context: TraceContext,
+    baggage_id: Option<String>,
+    ambiguous: bool,
+}
+
+impl ParsedTrace {
+    fn into_context(mut self, explicit_id: Option<&Value>) -> TraceContext {
+        if !self.ambiguous {
+            self.context.request_key = request_key(
+                self.context.session_key.as_deref(),
+                self.baggage_id.as_deref(),
+                explicit_id,
+            );
+        }
+        self.context
+    }
+}
+
+fn parse_baggage_fields(raw: &str) -> ParsedTrace {
+    let mut parsed = ParsedTrace::default();
+    if raw.len() > MAX_BAGGAGE_BYTES {
+        parsed.ambiguous = true;
+        return parsed;
+    }
+    let ctx = &mut parsed.context;
+    let mut has_session = false;
+    let mut has_root = false;
+    for (index, member) in raw.split(',').enumerate() {
+        if index == MAX_BAGGAGE_MEMBERS {
+            parsed.ambiguous = true;
+            break;
+        }
         // Strip optional W3C baggage properties (`;prop=val`).
         let kv = member.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = kv.split_once('=') else {
+            parsed.ambiguous |= kv == "agy.request_id";
             continue;
         };
-        let key = k.trim();
         let decode = || percent_decode_bounded(v.trim(), MAX_SESSION_ID_BYTES + 1);
-        match key {
-            "gen_ai.request.model" | "agy.model" if model.is_none() => {
-                model = sanitize_model_name(&decode());
+        let (seen, key) = match k.trim() {
+            "gen_ai.request.model" | "agy.model" if ctx.model.is_none() => {
+                ctx.model = sanitize_model_name(&decode());
+                continue;
             }
-            "gen_ai.conversation.id" | "agy.conversation_id" if session_key.is_none() => {
-                session_key = hash_session_key(&decode());
+            "gen_ai.conversation.id" | "agy.conversation_id" => {
+                (&mut has_session, &mut ctx.session_key)
             }
-            "gen_ai.root_conversation.id" | "agy.root_conversation_id"
-                if root_session_key.is_none() =>
-            {
-                root_session_key = hash_session_key(&decode());
+            "gen_ai.root_conversation.id" | "agy.root_conversation_id" => {
+                (&mut has_root, &mut ctx.root_session_key)
             }
-            _ => {}
-        }
+            "agy.request_id" => {
+                if parsed.baggage_id.is_some() {
+                    parsed.ambiguous = true;
+                } else {
+                    parsed.baggage_id = Some(decode());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        *key = if *seen {
+            None
+        } else {
+            hash_session_key(&decode())
+        };
+        *seen = true;
+        parsed.ambiguous |= key.is_none();
     }
-    (model, session_key, root_session_key)
+    parsed
 }
 
 /// Request-scoped trace and optional explicit `GenAI` baggage extracted from MCP SEP-414 `_meta`
@@ -378,6 +448,7 @@ pub struct TraceContext {
     pub model: Option<String>,
     pub session_key: Option<String>,
     pub root_session_key: Option<String>,
+    pub request_key: Option<String>,
 }
 
 impl TraceContext {
@@ -389,6 +460,7 @@ impl TraceContext {
             && self.model.is_none()
             && self.session_key.is_none()
             && self.root_session_key.is_none()
+            && self.request_key.is_none()
     }
 
     /// Extract W3C Trace Context and explicit baggage from MCP `params._meta` (SEP-414).
@@ -402,22 +474,24 @@ impl TraceContext {
             .and_then(Value::as_str)
             .and_then(parse_traceparent)
             .map_or((None, None), |(t, p)| (Some(t), Some(p)));
-        let (model, session_key, root_session_key) = meta
-            .get("baggage")
-            .and_then(Value::as_str)
-            .map_or((None, None, None), parse_baggage_fields);
-        Self {
-            trace_id,
-            parent_span_id,
-            model,
-            session_key,
-            root_session_key,
-        }
+        let mut ctx = parse_baggage_fields(
+            meta.get("baggage")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .into_context(meta.get("agy.request_id"));
+        ctx.trace_id = trace_id;
+        ctx.parent_span_id = parent_span_id;
+        ctx
     }
 
     /// Extract W3C `TRACEPARENT` and optional `BAGGAGE` from process or explicit environment map.
     #[must_use]
     pub fn from_env_map(env: Option<&HashMap<String, String>>) -> Self {
+        Self::parse_env(env).into_context(None)
+    }
+
+    fn parse_env(env: Option<&HashMap<String, String>>) -> ParsedTrace {
         let get = |key: &str| -> Option<String> {
             match env {
                 Some(map) => map.get(key).cloned(),
@@ -429,17 +503,17 @@ impl TraceContext {
             .as_deref()
             .and_then(parse_traceparent)
             .map_or((None, None), |(t, p)| (Some(t), Some(p)));
-        let (model, session_key, root_session_key) = get("BAGGAGE")
-            .or_else(|| get("baggage"))
-            .as_deref()
-            .map_or((None, None, None), parse_baggage_fields);
-        Self {
-            trace_id,
-            parent_span_id,
-            model,
-            session_key,
-            root_session_key,
-        }
+        let mut parsed = match (get("BAGGAGE"), get("baggage")) {
+            (Some(first), Some(second)) if first != second => ParsedTrace {
+                ambiguous: true,
+                ..ParsedTrace::default()
+            },
+            (Some(raw), _) | (_, Some(raw)) => parse_baggage_fields(&raw),
+            (None, None) => ParsedTrace::default(),
+        };
+        parsed.context.trace_id = trace_id;
+        parsed.context.parent_span_id = parent_span_id;
+        parsed
     }
 }
 
@@ -449,6 +523,7 @@ pub struct EventAttribution {
     pub model: Option<String>,
     pub session_key: Option<String>,
     pub root_session_key: Option<String>,
+    pub request_key: Option<String>,
     pub trace_id: Option<String>,
 }
 
@@ -460,6 +535,7 @@ impl EventAttribution {
             model: ctx.model.clone(),
             session_key: ctx.session_key.clone(),
             root_session_key: ctx.root_session_key.clone(),
+            request_key: ctx.request_key.clone(),
             trace_id: ctx.trace_id.clone(),
         }
     }
@@ -468,26 +544,56 @@ impl EventAttribution {
     /// `PreInvocation`, etc.) plus optional ambient `TRACEPARENT` env.
     #[must_use]
     pub fn from_hook_payload(payload: &Value, env: Option<&HashMap<String, String>>) -> Self {
-        let pick = |camel: &str, snake: &str| -> Option<&str> {
-            payload
-                .get(camel)
-                .or_else(|| payload.get(snake))
-                .and_then(Value::as_str)
-        };
-        let trace = TraceContext::from_env_map(env);
-        let model = pick("modelName", "model_name")
+        let parsed = TraceContext::parse_env(env);
+        let trace = parsed.context;
+        let model = payload
+            .get("modelName")
+            .or_else(|| payload.get("model_name"))
+            .and_then(Value::as_str)
             .and_then(sanitize_model_name)
             .or(trace.model);
-        let session_key = pick("conversationId", "conversation_id")
-            .and_then(hash_session_key)
-            .or(trace.session_key);
-        let root_session_key = pick("rootConversationId", "root_conversation_id")
-            .and_then(hash_session_key)
-            .or(trace.root_session_key);
+        let scope = |camel: &str, snake: &str, ambient: Option<String>| {
+            let raw = match (payload.get(camel), payload.get(snake)) {
+                (Some(a), Some(b)) if a != b => return (None, true),
+                (Some(raw), _) | (_, Some(raw)) => raw,
+                (None, None) => return (ambient, false),
+            };
+            let key = raw.as_str().and_then(hash_session_key);
+            let conflict = key.is_none() || (ambient.is_some() && key != ambient);
+            (key, conflict)
+        };
+        let (session_key, session_conflict) =
+            scope("conversationId", "conversation_id", trace.session_key);
+        let (root_session_key, root_conflict) = scope(
+            "rootConversationId",
+            "root_conversation_id",
+            if session_conflict {
+                None
+            } else {
+                trace.root_session_key
+            },
+        );
+        let request_key = if !parsed.ambiguous
+            && !session_conflict
+            && !root_conflict
+            && payload.get("hookEventName").and_then(Value::as_str) == Some("PostToolUse")
+            && let Some(call) = payload.get("toolCall")
+            && let Some(id) = call.get("requestId")
+            && call.get("request_id").is_none_or(|alias| alias == id)
+        {
+            request_key(
+                session_key.as_deref(),
+                parsed.baggage_id.as_deref(),
+                Some(id),
+            )
+        } else {
+            None
+        };
         Self {
             model,
             session_key,
             root_session_key,
+            request_key,
             trace_id: trace.trace_id,
         }
     }

@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::core::{BenchmarkMetrics, evaluate_benchmark_diagnostics};
 use crate::phase2::host_tuning::HostTuning;
 use crate::phase2::telemetry::{
-    TelemetryFilter, TelemetrySummary, aggregate_events, evaluate_telemetry_decisions_with_context,
-    merge_source_events, read_all_sources,
+    Coverage, TelemetryFilter, TelemetrySummary, aggregate_events,
+    evaluate_telemetry_decisions_with_context, merge_source_events, read_all_sources,
 };
 
 /// Actionable tuning recommendation backed by local evidence.
@@ -127,8 +127,16 @@ pub(super) enum TelemetryCoverage {
     Disabled,
     ReadError,
     NoCalls,
-    Analyzed { calls: u64 },
-    Partial { calls: u64 },
+    Analyzed {
+        calls: u64,
+    },
+    Partial {
+        calls: u64,
+    },
+    Unavailable {
+        #[serde(rename = "unsupportedLines")]
+        unsupported_lines: usize,
+    },
 }
 
 impl std::fmt::Display for TelemetryCoverage {
@@ -141,12 +149,15 @@ impl std::fmt::Display for TelemetryCoverage {
             Self::NoCalls => {
                 f.write_str("Telemetry checks unavailable. No calls matched the selected window.")
             }
+            Self::Unavailable { unsupported_lines } => write!(f,
+                "Telemetry checks unavailable. {unsupported_lines} records use an unsupported schema."
+            ),
             Self::Partial { calls: 0 } => f.write_str(
-                "Partial telemetry coverage. The advisor skipped malformed records. No calls matched the selected window.",
+                "Partial telemetry coverage. The advisor skipped telemetry tuning. No calls matched the selected window.",
             ),
             Self::Partial { calls } => write!(
                 f,
-                "Partial telemetry coverage. The advisor skipped malformed records. Matching calls analyzed: {calls}."
+                "Partial telemetry coverage. The advisor skipped telemetry tuning. Readable matching calls: {calls}."
             ),
             Self::Analyzed { calls } => write!(
                 f,
@@ -174,12 +185,19 @@ pub(super) fn recommendations_with_coverage(
         merge_source_events(&sources)
     };
     let summary = aggregate_events(&read, telemetry_filter);
-    let coverage = match (summary.calls, read.corrupt_lines) {
-        (0, 0) => TelemetryCoverage::NoCalls,
-        (calls, 0) => TelemetryCoverage::Analyzed { calls },
-        (calls, _) => TelemetryCoverage::Partial { calls },
+    let calls = summary.calls;
+    let coverage = match summary.coverage {
+        Coverage::Unavailable => TelemetryCoverage::Unavailable {
+            unsupported_lines: summary.unsupported_lines,
+        },
+        Coverage::Partial => TelemetryCoverage::Partial { calls },
+        Coverage::Complete if calls == 0 => TelemetryCoverage::NoCalls,
+        Coverage::Complete => TelemetryCoverage::Analyzed { calls },
     };
-    (recommend((summary.calls > 0).then_some(&summary)), coverage)
+    (
+        recommend((summary.coverage.is_complete() && calls > 0).then_some(&summary)),
+        coverage,
+    )
 }
 
 /// Pure variant of [`generate_tuning_recommendations`] accepting an explicit
@@ -220,6 +238,10 @@ pub fn generate_tuning_recommendations_with_telemetry(
                 continue;
             }
             let (command, rationale) = match diag.code {
+                "multi-file-reads" => (
+                    "agy-fast --cli slice --help".to_owned(),
+                    "For large files, use quick_outline in skeleton mode to pick lineRanges for read_slices. Use delta for repeated ranges in one session. Keep read_file when you need entire files.".to_owned(),
+                ),
                 "redundant-edit-file" => (
                     format!("agy-fast config --rules-profile default{target_flag}"),
                     "Keep multi-file edit batching rules active so consecutive edits collapse into one apply_edits call.".to_owned(),

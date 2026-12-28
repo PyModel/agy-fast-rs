@@ -16,6 +16,19 @@ filter = 'binary(=routing_hook) & test(=agy_1_6_2_keeps_mcp_reminder_while_1_6_1
 threads-required = "num-test-threads"
 priority = 100
 
+# Exercise both 4 MiB pipe boundaries with the real hook deadlines. Scheduling
+# the payload writer behind other process tests can turn truncation into timeout.
+[[profile.default.overrides]]
+filter = 'binary(=live_deep_regressions) & test(=s4_session_start_and_routing_hook_handle_350k_turn0_payload_and_log_typed_errors)'
+threads-required = "num-test-threads"
+priority = 99
+
+# Measure 120 warm file probes without concurrent filesystem tests consuming the 20 ms budget.
+[[profile.default.overrides]]
+filter = 'binary(=dashboard_invariants) & test(=warm_corpus_cache_refresh_completes_under_20ms)'
+threads-required = "num-test-threads"
+priority = 98
+
 [profile.ci]
 fail-fast = false
 # Retry a failed test up to 2 more times. A test that passes on a retry is

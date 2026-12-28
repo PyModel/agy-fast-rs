@@ -83,6 +83,8 @@ pub struct TelemetrySection {
     pub telemetry_dir: String,
     #[serde(default)]
     pub telemetry_read_errors: usize,
+    #[serde(default)]
+    pub connections: crate::utils::telemetry::connections::ConnectionSummary,
     pub sources: Vec<SourceSummaryView>,
     pub summary: TelemetrySummary,
 }
@@ -97,6 +99,10 @@ pub struct SourceSummaryView {
     pub errors: usize,
     #[serde(default)]
     pub read_errors: usize,
+    #[serde(default)]
+    pub unsupported_lines: usize,
+    #[serde(default)]
+    pub corrupt_lines: usize,
     pub storage_bytes: u64,
 }
 
@@ -108,6 +114,8 @@ impl From<SourceSummary> for SourceSummaryView {
             calls: s.calls,
             errors: s.errors,
             read_errors: s.read_errors,
+            unsupported_lines: s.unsupported_lines,
+            corrupt_lines: s.corrupt_lines,
             storage_bytes: s.storage_bytes,
         }
     }

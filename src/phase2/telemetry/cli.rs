@@ -34,6 +34,7 @@ fn print_telemetry_help() {
             "  agy-fast telemetry export    [--since <TIME>] [--days <N>] [--tool <NAME>] [--surface <mcp|cli|hook>]",
             "",
             "Every command covers ~/.gemini and each isolated GEMINI_HOME (T3 Code ACP) store.",
+            "Reads exit 1 on incomplete coverage. Check stderr before using counts or exports.",
             "",
             "Environment / Config:",
             "  AGY_FAST_TELEMETRY=0|1       Disable or force-enable local telemetry (default: on)",
@@ -76,12 +77,15 @@ pub fn format_summary_markdown(
     let _ = writeln!(out, "# agy-fast Local Telemetry Summary");
     let _ = writeln!(
         out,
-        "Status: {} | Storage: `{}` ({} files, {} B, {} corrupt skipped, {} dropped)\n",
+        "Status: {} | Coverage: {} | Storage: `{}` ({} files, {} B, {} unsupported, {} corrupt, {} read errors, {} dropped)\n",
         if enabled { "enabled" } else { "disabled" },
+        summary.coverage.as_str(),
         dir_display,
         summary.files_read,
         summary.storage_bytes,
+        summary.unsupported_lines,
         summary.corrupt_lines,
+        summary.read_errors,
         summary.dropped_events,
     );
     if sources.len() > 1 {
@@ -95,7 +99,11 @@ pub fn format_summary_markdown(
         out.push('\n');
     }
     if summary.calls == 0 {
-        out.push_str("No matching telemetry events recorded yet.\n");
+        out.push_str(if summary.coverage.is_complete() {
+            "No matching telemetry events recorded yet.\n"
+        } else {
+            "Incomplete telemetry. No usable calls matched the selection.\n"
+        });
         append_attribution_markdown(&mut out, &summary.attribution);
         return out;
     }
@@ -205,7 +213,40 @@ fn md_code_span(raw: &str) -> String {
 }
 
 fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttributionSummary) {
-    if attr.attributed_calls == 0
+    let h = &attr.session_health;
+    let observed = h.hook_success + h.hook_failed + h.hook_unknown;
+    if h.tool_calls > 0 || observed > 0 {
+        let _ = writeln!(
+            out,
+            "\n## Session coverage\n- Tool calls with session keys {}/{} and root keys {}/{}. Distinct sessions {}, known children {}, roots with recorded starts {}/{}.",
+            h.calls_with_session,
+            h.tool_calls,
+            h.calls_with_root,
+            h.tool_calls,
+            h.sessions,
+            h.children,
+            h.roots_with_start,
+            h.roots
+        );
+        let _ = writeln!(
+            out,
+            "- Hook observations {} successful, {} failed, {} unknown. Exact matches {}, unmatched calls {}, unmatched observations {}.",
+            h.hook_success,
+            h.hook_failed,
+            h.hook_unknown,
+            h.matched_requests,
+            h.unmatched_calls,
+            h.unmatched_observations
+        );
+        let _ = writeln!(
+            out,
+            "- Failed checks {} across {} calls. Other tool errors {}.",
+            h.failed_checks, h.check_failure_calls, h.other_tool_errors
+        );
+    }
+    if attr.session_correlated_calls == 0
+        && attr.traced_calls == 0
+        && attr.attributed_calls == 0
         && attr.hook_attributed_calls == 0
         && attr.hook_session_correlated_calls == 0
     {
@@ -454,18 +495,30 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     }
 
     let mut stores = read_all_sources();
+    let connections = if subcmd == "summary" {
+        crate::utils::telemetry::connections::ConnectionSummary::collect(
+            stores.iter().map(|s| &s.source.paths),
+        )
+    } else {
+        crate::utils::telemetry::connections::ConnectionSummary::default()
+    };
     let read_errors: usize = stores.iter().map(|s| s.read.read_errors).sum();
-    let status = u8::from(read_errors > 0);
-    if read_errors > 0 {
+    // An unreadable segment invalidates that store for CLI output. Preserve the
+    // error count when reporting the remaining, independently readable stores.
+    stores.retain(|s| s.read.read_errors == 0);
+    let mut read = merge_source_events(&stores);
+    read.read_errors = read_errors;
+    let health = super::ReadHealth::new(&read, &filter);
+    let status = u8::from(!health.coverage.is_complete());
+    if status != 0 {
         eprintln!(
-            "Error: incomplete telemetry ({read_errors} read errors). Only complete stores are included. Check local store access."
+            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.",
+            read.unsupported_lines, read.corrupt_lines, health.dropped_events
         );
-        stores.retain(|s| s.read.read_errors == 0);
-        if !stores.iter().any(|s| s.read.files_read > 0) {
+        if read_errors > 0 && read.files_read == 0 && !matches!(subcmd, "summary" | "errors") {
             return status;
         }
     }
-    let read = merge_source_events(&stores);
     if subcmd == "export" {
         for ev in read.events.iter().filter(|e| filter.matches(e)) {
             if let Ok(line) = serde_json::to_string(ev) {
@@ -488,6 +541,8 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             if let Ok(s) = serde_json::to_string_pretty(&slice) {
                 println!("{s}");
             }
+        } else if slice.is_empty() && status != 0 {
+            println!("Incomplete telemetry. No usable records matched the selection.");
         } else if slice.is_empty() {
             println!("No matching telemetry events.");
         } else {
@@ -524,6 +579,10 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             if json_mode {
                 let payload = json!({
                     "readErrors": read_errors,
+                    "coverage": summary.coverage,
+                    "unsupportedLines": summary.unsupported_lines,
+                    "corruptLines": summary.corrupt_lines,
+                    "droppedEvents": summary.dropped_events,
                     "errors": summary.errors,
                     "errorCounts": summary.error_counts,
                     "recentErrors": errs,
@@ -531,6 +590,8 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 if let Ok(s) = serde_json::to_string_pretty(&payload) {
                     println!("{s}");
                 }
+            } else if errs.is_empty() && status != 0 {
+                println!("Incomplete telemetry. The error count is unknown.");
             } else if errs.is_empty() {
                 println!("No telemetry errors recorded for the selected window.");
             } else {
@@ -558,6 +619,8 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 if let Ok(s) = serde_json::to_string_pretty(&slow) {
                     println!("{s}");
                 }
+            } else if slow.is_empty() && status != 0 {
+                println!("Incomplete telemetry. No usable records matched the selection.");
             } else if slow.is_empty() {
                 println!("No telemetry events recorded for the selected window.");
             } else {
@@ -581,7 +644,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
         }
         _ => {
-            let recs = if read_errors == 0 {
+            let recs = if enabled && summary.coverage.is_complete() {
                 evaluate_telemetry_decisions_with_context(
                     &summary,
                     &HostTuning::from_local_config().decision_context(""),
@@ -595,6 +658,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                     "enabled": enabled,
                     "readErrors": read_errors,
                     "telemetryDir": paths.telemetry_dir.display().to_string(),
+                    "connections": connections,
                     "sources": sources,
                     "summary": summary,
                     "recommendations": recs,
@@ -612,6 +676,19 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                         &sources,
                         &recs,
                     )
+                );
+                println!(
+                    "\nMCP connections now — loaded {}, ready {}, used {}, idle {}, stale {}{}",
+                    connections.loaded,
+                    connections.ready,
+                    connections.used,
+                    connections.idle,
+                    connections.stale,
+                    if connections.read_errors > 0 || connections.truncated {
+                        " (incomplete scan)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }

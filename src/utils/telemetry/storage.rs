@@ -7,12 +7,18 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, is_owned_by_current_user, open_append_nofollow, open_regular_file_sync,
-    random_hex_bytes, resolve_agy_fast_cache_dir, resolve_path, verify_real_dir_owned,
+    FileFingerprint, create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user,
+    open_append_nofollow, open_regular_file_sync, random_hex_bytes, resolve_agy_fast_cache_dir,
+    resolve_path, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
-use super::TelemetryEvent;
+use super::{TELEMETRY_SCHEMA_VERSION, TelemetryEvent};
+
+#[derive(serde::Deserialize)]
+struct RecordVersion {
+    v: u64,
+}
 
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
@@ -84,6 +90,7 @@ pub struct ReadEventsResult {
     /// visibility without double-counting calls in `events`.
     pub hook_attributions: Vec<TelemetryEvent>,
     pub corrupt_lines: usize,
+    pub unsupported_lines: usize,
     pub files_read: usize,
     pub total_bytes: u64,
     pub read_errors: usize,
@@ -165,13 +172,38 @@ pub fn is_telemetry_segment_name(name: &str) -> bool {
     is_stream_segment_name(name, EVENTS_STREAM) || is_stream_segment_name(name, HOOK_ATTR_STREAM)
 }
 
+// Earlier v3 readers count any hook model or session as attribution, even on failure.
+// Preserve both for matching in new readers without feeding the old counters.
+#[derive(serde::Serialize)]
+struct FailedHook {
+    #[serde(flatten)]
+    event: TelemetryEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_session_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_model: Option<String>,
+}
+
+fn encode_record(event: &TelemetryEvent) -> Option<String> {
+    if event.observed_outcome != Some(super::HookOutcome::Failed) {
+        return serde_json::to_string(event).ok();
+    }
+    let mut event = event.clone();
+    let record = FailedHook {
+        failed_session_key: event.session_key.take(),
+        failed_model: event.model.take(),
+        event,
+    };
+    serde_json::to_string(&record).ok()
+}
+
 /// Serialize one event into a bounded single-line NDJSON string (`<= MAX_EVENT_LINE_BYTES`).
 #[must_use]
 pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
     if !event.has_current_schema() {
         return None;
     }
-    let serialized = serde_json::to_string(event).ok()?;
+    let serialized = encode_record(event)?;
     if serialized.len() <= MAX_EVENT_LINE_BYTES {
         return Some(serialized);
     }
@@ -180,7 +212,7 @@ pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
         let cap = summary.len().min(64);
         *summary = slice_utf8_bytes(summary, cap).to_owned();
     }
-    let fallback = serde_json::to_string(&trimmed).ok()?;
+    let fallback = encode_record(&trimmed)?;
     (fallback.len() <= MAX_EVENT_LINE_BYTES).then_some(fallback)
 }
 
@@ -305,7 +337,7 @@ type SegmentListing = (Vec<(SegmentMeta, bool)>, usize);
 struct SegmentMeta {
     path: PathBuf,
     is_active: bool,
-    len: u64,
+    fingerprint: FileFingerprint,
     mtime_ms: u64,
 }
 
@@ -368,7 +400,7 @@ fn list_verified_segments_checked(
             SegmentMeta {
                 path,
                 is_active: name == matched_stream.active_name,
-                len: meta.len(),
+                fingerprint: fingerprint_from_meta(&meta),
                 mtime_ms,
             },
             hook_only,
@@ -479,7 +511,7 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
     }
 
     // Enforce segment-count and total-byte hard caps by deleting oldest rotated segments first.
-    let mut total_bytes: u64 = segments.iter().map(|s| s.len).sum();
+    let mut total_bytes: u64 = segments.iter().map(|s| s.fingerprint.size).sum();
     let mut remaining = segments.len();
     for seg in &segments {
         if remaining <= max_segments && total_bytes <= max_total_bytes {
@@ -491,11 +523,11 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
         match fs::remove_file(&seg.path) {
             Ok(()) => {
                 remaining = remaining.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(seg.len);
+                total_bytes = total_bytes.saturating_sub(seg.fingerprint.size);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 remaining = remaining.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(seg.len);
+                total_bytes = total_bytes.saturating_sub(seg.fingerprint.size);
             }
             Err(_) => {}
         }
@@ -519,6 +551,27 @@ fn inspect_store(paths: &TelemetryPaths) -> SegmentListing {
         return (Vec::new(), 1);
     }
     list_verified_segments_checked(&real_dir, None)
+}
+
+/// A change in store identity, segment metadata or inspection failures invalidates
+/// the dashboard snapshot. Use exactly the reader's no-follow segment selection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoreFingerprint {
+    directory: PathBuf,
+    pub(crate) segments: Vec<(PathBuf, FileFingerprint)>,
+    read_errors: usize,
+}
+
+pub(crate) fn store_fingerprint(paths: &TelemetryPaths) -> StoreFingerprint {
+    let (segments, read_errors) = inspect_store(paths);
+    StoreFingerprint {
+        directory: paths.telemetry_dir.clone(),
+        segments: segments
+            .into_iter()
+            .map(|(s, _)| (s.path, s.fingerprint))
+            .collect(),
+        read_errors,
+    }
 }
 
 /// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
@@ -600,9 +653,21 @@ fn read_segment(
         if record.trim_ascii().is_empty() {
             continue;
         }
-        let Ok(mut ev) = serde_json::from_slice::<TelemetryEvent>(record) else {
-            result.corrupt_lines += 1;
-            continue;
+        let mut ev = match serde_json::from_slice::<TelemetryEvent>(record) {
+            Ok(ev) if ev.v == TELEMETRY_SCHEMA_VERSION => ev,
+            // A foreign schema may lack required fields or use a different type.
+            // Probe only rejected rows so current records need just one decode.
+            _ => {
+                if record.trim_ascii_start().starts_with(b"{")
+                    && serde_json::from_slice::<RecordVersion>(record)
+                        .is_ok_and(|header| header.v != u64::from(TELEMETRY_SCHEMA_VERSION))
+                {
+                    result.unsupported_lines += 1;
+                } else {
+                    result.corrupt_lines += 1;
+                }
+                continue;
+            }
         };
         if !ev.sanitize_stored_record(hook_only) {
             result.corrupt_lines += 1;
@@ -640,7 +705,7 @@ pub fn prune_telemetry(
             match fs::remove_file(&seg.path) {
                 Ok(()) => {
                     report.removed_files += 1;
-                    report.freed_bytes = report.freed_bytes.saturating_add(seg.len);
+                    report.freed_bytes = report.freed_bytes.saturating_add(seg.fingerprint.size);
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -648,7 +713,7 @@ pub fn prune_telemetry(
             }
         }
         report.remaining_files += 1;
-        report.remaining_bytes = report.remaining_bytes.saturating_add(seg.len);
+        report.remaining_bytes = report.remaining_bytes.saturating_add(seg.fingerprint.size);
     }
     report
 }

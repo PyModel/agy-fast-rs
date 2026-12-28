@@ -299,19 +299,24 @@ pub(super) fn render_slices(
             Some(Ok(PreloadedFile::Loaded { file: loaded, .. })) => {
                 let total_lines = loaded.total_lines;
                 let total_lines_i = i64::try_from(total_lines).unwrap_or(i64::MAX);
-                let mut blocks: Vec<String> = Vec::new();
+                let header = format!(
+                    "## Slice: {rel_path} ({total_lines} lines){}{}",
+                    format_encoding_tag(loaded.encoding),
+                    loaded.revision,
+                );
+                let mut section = super::preview::SliceSection::new(header, abs_path.clone());
                 let mut has_valid_range = false;
                 let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
                 for range_opt in raw_ranges {
                     let Some((va, vb)) = range_opt else {
-                        blocks.push("ERROR: each range must be [startLine, endLine]".to_string());
+                        section.message("ERROR: each range must be [startLine, endLine]");
                         continue;
                     };
                     let raw_start_f = js_to_f64(&va).trunc();
                     let raw_end_f = js_to_f64(&vb).trunc();
                     if !raw_start_f.is_finite() || !raw_end_f.is_finite() {
-                        blocks.push(format!(
+                        section.message(format!(
                             "ERROR: invalid range [{}, {}]",
                             js_string_of_value(&va),
                             js_string_of_value(&vb)
@@ -321,7 +326,7 @@ pub(super) fn render_slices(
                     let raw_start = f64_to_i64_sat(raw_start_f);
                     let raw_end = f64_to_i64_sat(raw_end_f);
                     if raw_start > raw_end {
-                        blocks.push(format!(
+                        section.message(format!(
                             "ERROR: startLine ({}) > endLine ({})",
                             format_f64_trunc_for_display(raw_start_f),
                             format_f64_trunc_for_display(raw_end_f)
@@ -329,7 +334,7 @@ pub(super) fn render_slices(
                         continue;
                     }
                     if raw_end < 1 {
-                        blocks.push(format!(
+                        section.message(format!(
                             "ERROR: endLine ({}) must be >= 1",
                             format_f64_trunc_for_display(raw_end_f)
                         ));
@@ -339,7 +344,7 @@ pub(super) fn render_slices(
                     let end = total_lines_i.min(raw_end);
                     if start > total_lines_i {
                         has_valid_range = true;
-                        blocks.push(format!(
+                        section.message(format!(
                             "--- L{}-L{} (out of bounds; file has {total_lines} lines) ---",
                             format_f64_trunc_for_display(raw_start_f),
                             format_f64_trunc_for_display(raw_end_f)
@@ -379,7 +384,7 @@ pub(super) fn render_slices(
                     }
 
                     if uncovered.is_empty() {
-                        blocks.push(format!("--- L{start_u}-L{end_u} (already shown above) ---"));
+                        section.message(format!("--- L{start_u}-L{end_u} (duplicate range) ---"));
                         continue;
                     }
 
@@ -396,30 +401,22 @@ pub(super) fn render_slices(
                         for seg in segments {
                             let (seg_s, seg_e) = (seg.start, seg.end);
                             if seg.already_seen {
-                                blocks.push(format!(
+                                section.message(format!(
                                     "unchanged (L{seg_s}-L{seg_e} already read in session)"
                                 ));
                                 continue;
                             }
-                            let width = seg_e.to_string().len();
-                            let mut snippet = Vec::with_capacity(seg_e - seg_s + 2);
-                            snippet.push(format!("--- L{seg_s}-L{seg_e} (of {total_lines}) ---"));
-                            for ln in seg_s..=seg_e {
-                                let line_text = loaded.lines.get(ln - 1).map_or("", String::as_str);
-                                snippet.push(format!("{ln:>width$}: {line_text}"));
-                            }
-                            let block_text = snippet.join("\n");
-                            if !loaded.content_rev.is_empty() {
+                            let block_text = section.range(loaded, seg_s, seg_e);
+                            if delta && !loaded.content_rev.is_empty() {
                                 emitted_candidates.push(EmittedSpanCandidate {
                                     section_idx: section_entries.len(),
                                     abs_path: abs_path.clone(),
                                     rev: loaded.content_rev.clone(),
                                     start_line: seg_s,
                                     end_line: seg_e,
-                                    block_text: block_text.clone(),
+                                    block_text: block_text.to_owned(),
                                 });
                             }
-                            blocks.push(block_text);
                         }
                     }
 
@@ -442,17 +439,13 @@ pub(super) fn render_slices(
                     emitted_intervals.insert(new_start, new_end);
                 }
 
-                let full_text = format!(
-                    "## Slice: {rel_path} ({total_lines} lines){}{}\n{}",
-                    format_encoding_tag(loaded.encoding),
-                    loaded.revision,
-                    blocks.join("\n")
-                );
                 if has_valid_range {
                     loaded.record_served_bytes();
-                    section_entries.push(RenderedSection::Static { full_text });
+                    section_entries.push(RenderedSection::Slice(section));
                 } else {
-                    section_entries.push(RenderedSection::Error { full_text });
+                    section_entries.push(RenderedSection::Error {
+                        full_text: section.text,
+                    });
                 }
             }
             Some(Err((msg, is_enoent))) => {
@@ -501,6 +494,11 @@ pub(super) fn render_slices(
 
                 let mut blocks: Vec<String> = Vec::new();
                 let mut signatures = HashMap::new();
+                let replay_path = if fallback {
+                    super::preview::continuation_path(&abs_path)
+                } else {
+                    None
+                };
                 let mut has_symbol_hit = false;
                 let mut emitted_spans: HashSet<(usize, usize)> = HashSet::new();
                 for raw_query in &req.names {
@@ -584,20 +582,16 @@ pub(super) fn render_slices(
                             continue;
                         }
                         let width = end.to_string().len();
-                        if fallback && start < end {
+                        if start < end
+                            && let Some(path) = &replay_path
+                        {
                             let first = loaded.lines.get(start - 1).map_or("", |s| s.trim());
                             let signature = first
                                 .split_once('{')
                                 .map_or(first, |(head, _)| head.trim_end());
-                            let prefix =
-                                if rel_path.starts_with(crate::utils::utf16::is_js_whitespace) {
-                                    "./"
-                                } else {
-                                    ""
-                                };
                             let preview = crate::utils::utf16::slice_utf8_bytes(signature, 240);
                             signatures.insert(blocks.len(), format!(
-                                "--- [{}] [skeleton] ---\nlineRanges: {prefix}{rel_path}:{start}-{end}\n{preview} …",
+                                "--- [{}] [skeleton] ---\nlineRanges: {path}:{start}-{end}\n{preview} …",
                                 hit.sym.kind
                             ));
                         }
@@ -818,6 +812,9 @@ pub(super) fn render_slices(
             let b_budget = byte_budgets.get(idx).copied().unwrap_or(0);
             let exceeds_budget = c_size > c_budget || b_size > b_budget;
             match entry {
+                RenderedSection::Slice(section) if exceeds_budget => {
+                    section.fit(c_budget, b_budget)
+                }
                 RenderedSection::Outline {
                     header,
                     symbols,

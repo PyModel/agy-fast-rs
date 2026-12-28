@@ -23,6 +23,8 @@ use crate::utils::mcp_cwd::{
     is_explicit_absolute_or_home_path,
 };
 use crate::utils::session_workspace::{detect_plugin_install_dir, resolve_tilde_path};
+use crate::utils::telemetry::connections::ConnectionGuard;
+use crate::utils::telemetry::{TelemetryPaths, is_telemetry_enabled, resolve_telemetry_paths};
 use crate::utils::utf16::js_trim;
 
 /// Advertised `MCP` server version (matches `package.json`).
@@ -411,7 +413,7 @@ struct CwdResolver {
     process_cwd: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     script_plugin_root: PathBuf,
     shared: Arc<Mutex<SharedServerState>>,
-    telemetry_paths: Option<crate::utils::telemetry::TelemetryPaths>,
+    telemetry: Option<(TelemetryPaths, Arc<ConnectionGuard>)>,
 }
 
 impl CwdResolver {
@@ -538,7 +540,7 @@ where
             use crate::utils::telemetry::{self, CallStats, EventAttribution, TelemetrySurface};
             use std::sync::atomic::Ordering;
 
-            let Some(paths) = resolver.telemetry_paths.clone() else {
+            let Some((paths, connection)) = resolver.telemetry.clone() else {
                 return Ok(match resolver.resolve(tool_name, args) {
                     Ok((args, cwd)) => invoke(args, cwd).await,
                     Err(text) => McpToolResult {
@@ -590,6 +592,8 @@ where
                 if let Some(ctx) = trace {
                     event.apply_attribution(&EventAttribution::from_trace_context(&ctx));
                 }
+                event.instance_id = Some(connection.id().to_owned());
+                event.sequence = Some(connection.next_sequence());
                 telemetry::enqueue_mcp_event(event, paths);
             });
             Ok(result)
@@ -654,6 +658,21 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
     let roots_env = env.clone();
     let roots_plugin_root = script_plugin_root.clone();
 
+    let telemetry = is_telemetry_enabled(env_ref)
+        .then(|| {
+            let paths = resolve_telemetry_paths(env_ref);
+            if paths.is_none() {
+                crate::utils::telemetry::connections::report_unavailable();
+            }
+            paths
+        })
+        .flatten()
+        .map(|paths| {
+            let guard = Arc::new(ConnectionGuard::new(&paths));
+            (paths, guard)
+        });
+    let init_connection = telemetry.as_ref().map(|(_, guard)| Arc::clone(guard));
+
     let server = McpStdioServer::new(McpServerOptions {
         name: "agy-fast".to_owned(),
         version: SERVER_VERSION.to_owned(),
@@ -668,6 +687,9 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
             }
         })),
         on_initialize: Some(Arc::new(move |info: McpInitializeInfo| {
+            if let Some(connection) = &init_connection {
+                connection.mark_ready();
+            }
             let client_name = info.client_info.as_ref().and_then(|c| c.name.as_deref());
             let client_version = info.client_info.as_ref().and_then(|c| c.version.clone());
             let always = should_always_load_tools(client_name, init_env.as_ref());
@@ -735,15 +757,12 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
         max_frame_bytes: None,
     });
 
-    let telemetry_paths = crate::utils::telemetry::is_telemetry_enabled(env.as_ref())
-        .then(|| crate::utils::telemetry::resolve_telemetry_paths(env.as_ref()))
-        .flatten();
     let resolver = Arc::new(CwdResolver {
         env,
         process_cwd,
         script_plugin_root,
         shared: Arc::clone(&shared),
-        telemetry_paths,
+        telemetry,
     });
 
     if should_register(AgyFastToolName::BatchSearch) {

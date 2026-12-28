@@ -196,6 +196,7 @@ pub struct SessionBenchAccum {
     pub multi_same_mcp_turns: u64,
     pub multi_diff_mcp_turns: u64,
     pub multi_run_command_turns: u64,
+    pub multi_file_read_turns: u64,
     pub media_loaded_count: u64,
     pub user_media_count: u64,
     pub tool_media_count: u64,
@@ -274,6 +275,7 @@ impl Default for SessionBenchAccum {
             multi_same_mcp_turns: 0,
             multi_diff_mcp_turns: 0,
             multi_run_command_turns: 0,
+            multi_file_read_turns: 0,
             media_loaded_count: 0,
             user_media_count: 0,
             tool_media_count: 0,
@@ -463,6 +465,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
     let mut multi_same_mcp_turns = 0u64;
     let mut multi_diff_mcp_turns = 0u64;
     let mut multi_run_command_turns = 0u64;
+    let mut multi_file_read_turns = 0u64;
     let mut media_loaded_count = 0u64;
     let mut user_media_count = 0u64;
     let mut tool_media_count = 0u64;
@@ -550,6 +553,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         multi_diff_mcp_turns = multi_diff_mcp_turns.saturating_add(acc.multi_diff_mcp_turns);
         multi_run_command_turns =
             multi_run_command_turns.saturating_add(acc.multi_run_command_turns);
+        multi_file_read_turns = multi_file_read_turns.saturating_add(acc.multi_file_read_turns);
         multimodal_high_ctx_turns =
             multimodal_high_ctx_turns.saturating_add(acc.multimodal_high_ctx_turns);
         multimodal_high_ctx_user_only_turns = multimodal_high_ctx_user_only_turns
@@ -745,6 +749,7 @@ pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
         multi_same_mcp_turns,
         multi_diff_mcp_turns,
         multi_run_command_turns,
+        multi_file_read_turns,
         media_loaded_count,
         user_media_count,
         tool_media_count,

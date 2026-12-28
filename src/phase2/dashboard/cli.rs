@@ -177,6 +177,9 @@ fn resolve_window(parsed: &DashboardCliArgs) -> Result<DashboardTimeWindow, Stri
 fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
     let telem_start = Instant::now();
     let stores = read_all_sources();
+    let connections = crate::utils::telemetry::connections::ConnectionSummary::collect(
+        stores.iter().map(|s| &s.source.paths),
+    );
     let telemetry_ms = (telem_start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     let enabled = is_telemetry_enabled(None);
     let telemetry_dir_display = stores.first().map_or_else(String::new, |s| {
@@ -194,6 +197,7 @@ fn build_sync_snapshot(window: DashboardTimeWindow) -> DashboardSnapshot {
 
     build_dashboard_snapshot_shared(
         &stores,
+        connections,
         enabled,
         &telemetry_dir_display,
         &refreshed.sessions,

@@ -1,6 +1,7 @@
 use base64::Engine;
 use serde_json::{Map, Value};
 
+use crate::utils::mcp_identity;
 use crate::utils::symbol_shorthand::split_symbol_shorthand_spec;
 
 use super::cli_parse::{
@@ -9,8 +10,8 @@ use super::cli_parse::{
 use super::types::{
     B64_VALID_RE, CLI_CHECK_VALUE_FLAGS, CLI_EDIT_VALUE_FLAGS, CLI_OUTLINE_VALUE_FLAGS,
     CLI_SEARCH_QUERY_FLAGS, CLI_SEARCH_VALUE_FLAGS, CLI_SLICE_VALUE_FLAGS, LINE_RANGE_HEAD_RE,
-    LINE_RANGE_TAIL_RE, RUN_CHECKS_BUILD_TEST_RE, TranscriptToolCall, get_call_args,
-    get_command_string, re_is_match, unwrap_json_string,
+    LINE_RANGE_TAIL_RE, RUN_CHECKS_BUILD_TEST_RE, TranscriptToolCall, get_command_string,
+    re_is_match, unwrap_json_string,
 };
 
 fn count_line_range_spec_ops(spec: &str) -> u64 {
@@ -640,26 +641,25 @@ pub(super) fn count_cli_logical_ops(
 pub(super) fn get_canonical_tool_name(call: &TranscriptToolCall) -> String {
     let name = call.name.as_deref().unwrap_or("");
     if name == "run_command" {
-        let args = get_call_args(call);
-        if let Some(inv) = extract_agy_fast_cli_invocation(&get_command_string(args.as_ref())) {
+        let args = call.parsed().outer;
+        if let Some(inv) = extract_agy_fast_cli_invocation(&get_command_string(args.as_deref())) {
             return format!("agy-fast-cli:{}", inv.tool);
         }
         return name.to_string();
     }
-    if name != "call_mcp_tool" {
+    if !mcp_identity::is_wrapper(name) {
         return name.to_string();
     }
-    let call_args = get_call_args(call);
-    let server_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
-        m.get("ServerName")
-            .or_else(|| m.get("serverName"))
-            .or_else(|| m.get("server_name"))
-    }));
-    let tool_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
-        m.get("ToolName")
-            .or_else(|| m.get("toolName"))
-            .or_else(|| m.get("tool_name"))
-    }));
+    let call_args = call.parsed().outer;
+    let field = |keys: &[&str]| {
+        unwrap_json_string(
+            call_args
+                .as_ref()
+                .and_then(|m| keys.iter().find_map(|k| m.get(*k))),
+        )
+    };
+    let server_name = field(&mcp_identity::SERVER_KEYS);
+    let tool_name = field(&mcp_identity::TOOL_KEYS);
     if !tool_name.is_empty() {
         return if server_name.is_empty() {
             format!("call_mcp_tool:{tool_name}")

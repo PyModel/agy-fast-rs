@@ -1,11 +1,10 @@
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::runtime::cli_runner::{HookArgMeta, HookCliCwdSource, hook_args_could_skip_execution};
 
 use super::cli_hook::{is_safe_hook_cd_segment, tokenize_guaranteed_hook_segments};
 use super::types::{
-    AGY_FAST_SERVER_RE, AGY_FAST_TOOL_RE, BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, FAST_SERVER_RE,
-    TranscriptToolCall, get_call_args, get_command_string, re_is_match, unwrap_json_string,
+    BIN_EXT_RE, ENV_ASSIGN_TOKEN_RE, TranscriptToolCall, get_command_string, re_is_match,
 };
 
 pub(super) struct CliSegmentToken {
@@ -568,91 +567,13 @@ pub(crate) fn extract_guaranteed_agy_fast_cli_invocation(
     })
 }
 
-fn match_agy_fast_tool_name(name: &str) -> Option<&'static str> {
-    let caps = AGY_FAST_TOOL_RE.as_ref()?.captures(name)?;
-    match caps.get(1)?.as_str() {
-        "batch_search" => Some("batch_search"),
-        "apply_edits" => Some("apply_edits"),
-        "read_slices" => Some("read_slices"),
-        "quick_outline" => Some("quick_outline"),
-        "run_checks" => Some("run_checks"),
-        _ => None,
-    }
-}
-
 pub(super) fn extract_agy_fast_tool_name(call: &TranscriptToolCall) -> Option<&'static str> {
-    let args = get_call_args(call);
-    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), args.as_ref())
-}
-
-pub(super) fn extract_agy_fast_tool_name_with_args(
-    call: &TranscriptToolCall,
-    outer_args: Option<&Map<String, Value>>,
-) -> Option<&'static str> {
-    resolve_agy_fast_tool_name(call.name.as_deref().unwrap_or(""), outer_args)
-}
-
-fn resolve_agy_fast_tool_name(
-    name: &str,
-    call_args: Option<&Map<String, Value>>,
-) -> Option<&'static str> {
-    if name == "call_mcp_tool" {
-        let server_name = unwrap_json_string(call_args.and_then(|m| {
-            m.get("ServerName")
-                .or_else(|| m.get("serverName"))
-                .or_else(|| m.get("server_name"))
-        }));
-        let tool_name = unwrap_json_string(call_args.and_then(|m| {
-            m.get("ToolName")
-                .or_else(|| m.get("toolName"))
-                .or_else(|| m.get("tool_name"))
-        }));
-        let is_fast_server = server_name.is_empty()
-            || re_is_match(&FAST_SERVER_RE, &server_name)
-            || re_is_match(&AGY_FAST_SERVER_RE, &server_name);
-        return if is_fast_server {
-            match_agy_fast_tool_name(&tool_name)
-        } else {
-            None
-        };
+    let parsed = call.parsed();
+    if call.name.as_deref() == Some("run_command") {
+        return extract_agy_fast_cli_invocation(&get_command_string(parsed.outer.as_deref()))
+            .map(|i| i.tool);
     }
-    if name == "run_command" {
-        return extract_agy_fast_cli_invocation(&get_command_string(call_args)).map(|i| i.tool);
-    }
-    match_agy_fast_tool_name(name)
-}
-
-pub(super) fn extract_agy_fast_inner_args_with_outer(
-    call: &TranscriptToolCall,
-    outer: Option<&Map<String, Value>>,
-) -> Option<Map<String, Value>> {
-    extract_agy_fast_inner_args_from(call.name.as_deref(), outer?.clone())
-}
-
-fn extract_agy_fast_inner_args_from(
-    name: Option<&str>,
-    outer: Map<String, Value>,
-) -> Option<Map<String, Value>> {
-    if name.unwrap_or("") != "call_mcp_tool" {
-        return Some(outer);
-    }
-    let mut inner = outer
-        .get("Arguments")
-        .or_else(|| outer.get("arguments"))?
-        .clone();
-    for _ in 0..2 {
-        let Value::String(s) = &inner else {
-            break;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(s) else {
-            break;
-        };
-        inner = parsed;
-    }
-    match inner {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
+    parsed.mcp_tool
 }
 
 pub(super) fn maybe_parse_json_value(val: &Value) -> Value {

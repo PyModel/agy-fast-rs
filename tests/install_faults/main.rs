@@ -318,16 +318,20 @@ fn a_copy_of_the_repository_is_kept_and_the_error_names_the_way_out() -> TestRes
 #[test]
 fn parallel_first_installs_all_succeed() -> TestResult {
     let install = Install::empty()?;
-    let mut running = Vec::new();
-    for _ in 0..4 {
-        let mut cmd = install.command(&["install", "--bin-shim"]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        running.push(cmd.spawn()?);
-    }
-    for child in running {
-        let out = child.wait_with_output()?;
-        assert!(out.status.success(), "{}", text(&out));
-    }
+    // The lock holder may fill its output pipe while an earlier child waits for the lock.
+    // Drain every child concurrently and join them all before inspecting the installation.
+    std::thread::scope(|scope| -> TestResult {
+        let mut running = Vec::new();
+        for _ in 0..4 {
+            let mut cmd = install.command(&["install", "--bin-shim"]);
+            running.push(scope.spawn(move || cmd.output()));
+        }
+        for child in running {
+            let out = child.join().map_err(|_| "installer reader panicked")??;
+            assert!(out.status.success(), "{}", text(&out));
+        }
+        Ok(())
+    })?;
     assert!(install.doctor()?.0);
     assert_eq!(install.leftovers()?, Vec::<String>::new());
     Ok(())

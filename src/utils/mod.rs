@@ -12,6 +12,7 @@ pub mod fuzzy_match;
 pub mod gitignore;
 pub mod host_compat;
 pub mod mcp_cwd;
+pub(crate) mod mcp_identity;
 pub mod output_filter;
 pub(crate) mod plan_mode;
 pub(crate) mod read_session;

@@ -44,6 +44,8 @@ pub struct SourceSummary {
     pub calls: usize,
     pub errors: usize,
     pub read_errors: usize,
+    pub unsupported_lines: usize,
+    pub corrupt_lines: usize,
     pub storage_bytes: u64,
     pub session_starts: usize,
     pub mcp_calls: usize,
@@ -128,14 +130,21 @@ pub fn read_all_sources() -> Vec<SourceEvents> {
 #[must_use]
 pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
     let mut merged = ReadEventsResult::default();
-    for src in sources {
-        merged.events.extend(src.read.events.iter().cloned());
+    for (index, src) in sources.iter().enumerate() {
+        let scoped = |mut ev: crate::utils::telemetry::TelemetryEvent| {
+            ev.source_index = index;
+            ev
+        };
+        merged
+            .events
+            .extend(src.read.events.iter().cloned().map(scoped));
         merged
             .gap_markers
             .extend(src.read.gap_markers.iter().cloned());
         merged
             .hook_attributions
-            .extend(src.read.hook_attributions.iter().cloned());
+            .extend(src.read.hook_attributions.iter().cloned().map(scoped));
+        merged.unsupported_lines += src.read.unsupported_lines;
         merged.corrupt_lines += src.read.corrupt_lines;
         merged.files_read += src.read.files_read;
         merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
@@ -168,11 +177,16 @@ pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> 
                 calls: selected().count(),
                 errors: selected().filter(|ev| !ev.ok).count(),
                 read_errors: src.read.read_errors,
+                unsupported_lines: src.read.unsupported_lines,
+                corrupt_lines: src.read.corrupt_lines,
                 storage_bytes: src.read.total_bytes,
                 session_starts,
                 mcp_calls,
                 cli_calls,
-                mcp_rarely_used: session_starts >= MIN_SESSION_STARTS
+                mcp_rarely_used: super::ReadHealth::new(&src.read, filter)
+                    .coverage
+                    .is_complete()
+                    && session_starts >= MIN_SESSION_STARTS
                     && cli_calls >= MIN_CLI_CALLS
                     && mcp_calls.saturating_mul(CLI_CALLS_PER_MCP_CALL) <= cli_calls,
             }

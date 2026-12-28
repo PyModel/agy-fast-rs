@@ -151,7 +151,7 @@ pub fn evaluate_telemetry_decisions_with_context(
     summary: &TelemetrySummary,
     ctx: &TelemetryDecisionContext<'_>,
 ) -> Vec<TuningRecommendation> {
-    if summary.calls == 0 {
+    if summary.calls == 0 || !summary.coverage.is_complete() {
         return Vec::new();
     }
     let mut recs = Vec::new();
@@ -408,6 +408,7 @@ mod tests {
         let read = ReadEventsResult {
             events,
             corrupt_lines: 0,
+            unsupported_lines: 0,
             files_read: 1,
             total_bytes: 0,
             read_errors: 0,
