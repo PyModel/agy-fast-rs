@@ -25,6 +25,8 @@ R05. A full event queue hid a second server through two heartbeats. Reserve boun
 
 R06. Changing the default MCP root redirected a relative continuation to a different file. Use a single resolved path for both slice and symbol continuations. Replay the returned range without a working directory after changing the root.
 
+R07. The macOS cache timing test passed only on retry. Its fastest initial refresh took 26.88 ms while nine other test cases overlapped. Schedule the measurement alone, retaining all 120 files, five samples and platform deadlines.
+
 # Workflow trigger guards and tracker cleanup
 
 Branch `fix/workflow-pr-title-guards` from `5544fae`. Prevent duplicate `PR Title` check runs on non-title PR edits, harden PR title and release workflow scripts, and reconcile completed tracker checkboxes. Scope ends at the PR and its checks.

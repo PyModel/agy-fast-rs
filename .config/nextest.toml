@@ -23,6 +23,12 @@ filter = 'binary(=live_deep_regressions) & test(=s4_session_start_and_routing_ho
 threads-required = "num-test-threads"
 priority = 99
 
+# Measure 120 warm file probes without concurrent filesystem tests consuming the 20 ms budget.
+[[profile.default.overrides]]
+filter = 'binary(=dashboard_invariants) & test(=warm_corpus_cache_refresh_completes_under_20ms)'
+threads-required = "num-test-threads"
+priority = 98
+
 [profile.ci]
 fail-fast = false
 # Retry a failed test up to 2 more times. A test that passes on a retry is
