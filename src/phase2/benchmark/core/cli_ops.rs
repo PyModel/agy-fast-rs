@@ -1,6 +1,7 @@
 use base64::Engine;
 use serde_json::{Map, Value};
 
+use crate::utils::mcp_identity;
 use crate::utils::symbol_shorthand::split_symbol_shorthand_spec;
 
 use super::cli_parse::{
@@ -646,20 +647,19 @@ pub(super) fn get_canonical_tool_name(call: &TranscriptToolCall) -> String {
         }
         return name.to_string();
     }
-    if name != "call_mcp_tool" {
+    if !mcp_identity::is_wrapper(name) {
         return name.to_string();
     }
     let call_args = get_call_args(call);
-    let server_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
-        m.get("ServerName")
-            .or_else(|| m.get("serverName"))
-            .or_else(|| m.get("server_name"))
-    }));
-    let tool_name = unwrap_json_string(call_args.as_ref().and_then(|m| {
-        m.get("ToolName")
-            .or_else(|| m.get("toolName"))
-            .or_else(|| m.get("tool_name"))
-    }));
+    let field = |keys: &[&str]| {
+        unwrap_json_string(
+            call_args
+                .as_ref()
+                .and_then(|m| keys.iter().find_map(|k| m.get(*k))),
+        )
+    };
+    let server_name = field(&mcp_identity::SERVER_KEYS);
+    let tool_name = field(&mcp_identity::TOOL_KEYS);
     if !tool_name.is_empty() {
         return if server_name.is_empty() {
             format!("call_mcp_tool:{tool_name}")

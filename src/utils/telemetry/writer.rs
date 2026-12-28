@@ -1,9 +1,10 @@
 //! Non-blocking bounded background writer for long-lived MCP sessions and direct
 //! single-syscall writer for short-lived CLI/hook invocations.
 
+use super::connections::{Lease, PULSE};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ const CHANNEL_CAPACITY: usize = 512;
 const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 enum WriterMsg {
+    Connection(Weak<Lease>, Option<TelemetryPaths>),
     Event {
         event: Box<TelemetryEvent>,
         paths: TelemetryPaths,
@@ -48,8 +50,38 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
         .spawn(move || {
             let mut cached_dir: Option<(PathBuf, PathBuf)> = None;
             let mut last_target: Option<(TelemetryPaths, RotationPolicy, String)> = None;
-            while let Ok(msg) = rx.recv() {
+            let mut leases: Vec<Weak<Lease>> = Vec::new();
+            let mut pulse = Instant::now() + PULSE;
+            loop {
+                // Check the deadline even on a saturated queue. A busy server must not expire.
+                if Instant::now() >= pulse {
+                    leases.retain(|weak| {
+                        let Some(lease) = weak.upgrade() else {
+                            return false;
+                        };
+                        lease.refresh();
+                        true
+                    });
+                    pulse = Instant::now() + PULSE;
+                }
+                let msg = match rx.recv_timeout(pulse.saturating_duration_since(Instant::now())) {
+                    Ok(msg) => msg,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 match msg {
+                    WriterMsg::Connection(weak, paths) => {
+                        if let Some(lease) = weak.upgrade() {
+                            if let Some(paths) = paths {
+                                if lease.register(&paths) {
+                                    leases.retain(|w| w.strong_count() > 0);
+                                    leases.push(weak);
+                                }
+                            } else {
+                                lease.refresh();
+                            }
+                        }
+                    }
                     WriterMsg::Event {
                         mut event,
                         paths,
@@ -124,6 +156,15 @@ fn get_background_writer() -> Option<&'static BackgroundWriter> {
     BG_WRITER.get_or_init(spawn_background_writer).as_ref()
 }
 
+pub(super) fn track_connection(lease: Weak<Lease>, paths: Option<TelemetryPaths>) -> bool {
+    get_background_writer().is_some_and(|writer| {
+        writer
+            .tx
+            .try_send(WriterMsg::Connection(lease, paths))
+            .is_ok()
+    })
+}
+
 /// Non-blocking enqueue onto the bounded background MCP telemetry thread (`< 1 us` hot path).
 /// Never blocks the caller. A saturated channel counts the event as dropped; the next event this
 /// process records carries the count in [`TelemetryEvent::dropped`].
@@ -142,14 +183,35 @@ pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
     }
 }
 
-/// Direct single-syscall append for short-lived `--cli` and `session-start` invocations.
+/// A one-shot process cannot carry a dropped count into a later write.
+/// Keep the diagnostic fixed, separate from stdout, and independent of the failed store.
+fn report_oneshot_loss() {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(b"agy-fast: local telemetry write failed\n");
+}
+
+pub(crate) fn oneshot_paths() -> Option<TelemetryPaths> {
+    if !super::is_telemetry_enabled(None) {
+        return None;
+    }
+    let paths = super::resolve_telemetry_paths(None);
+    if paths.is_none() {
+        report_oneshot_loss();
+    }
+    paths
+}
+
+/// Best-effort, synchronous append for short-lived CLI and hook invocations.
 pub fn write_oneshot_event(event: &TelemetryEvent, paths: &TelemetryPaths) {
-    if let Some(line) = serialize_event_bounded(event) {
+    let written = serialize_event_bounded(event).is_some_and(|line| {
         if event.is_hook_attribution() {
-            let _ = append_hook_attribution_strict(paths, &line, active_policy());
+            append_hook_attribution_strict(paths, &line, active_policy())
         } else {
-            let _ = append_line_strict(paths, &line, active_policy());
+            append_line_strict(paths, &line, active_policy())
         }
+    });
+    if !written {
+        report_oneshot_loss();
     }
 }
 

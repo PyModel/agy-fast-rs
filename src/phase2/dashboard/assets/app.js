@@ -124,16 +124,18 @@
       const u = s?.telemetry?.summary || {};
       const driftCount = s?.conservation && !s.conservation.ok ? Math.max(1, N(s.conservation.driftCount)) : 0;
       const telemetryReadErrors = N(s?.telemetry?.telemetryReadErrors);
+      const unsupportedLines = N(u.unsupportedLines);
       const corruptLines = N(u.corruptLines);
       const droppedEvents = N(u.droppedEvents);
       const skippedFilesCount = N(s?.transcripts?.skippedFilesCount);
       return {
         driftCount,
         telemetryReadErrors,
+        unsupportedLines,
         corruptLines,
         droppedEvents,
         skippedFilesCount,
-        hasAny: !!(driftCount || telemetryReadErrors || corruptLines || droppedEvents || skippedFilesCount)
+        hasAny: !!(driftCount || telemetryReadErrors || unsupportedLines || corruptLines || droppedEvents || skippedFilesCount)
       };
     },
     errorFlags = e => {
@@ -179,7 +181,7 @@
       return [
         "## Diagnostics Health",
         `- **Conservation**: ${cn.ok !== false ? `ok (0 drift across ${fi(checks)} checks)` : `DRIFT (${fi(a.driftCount)})`}`,
-        `- **Telemetry store**: ${fi(a.telemetryReadErrors)} read errors, ${fi(a.corruptLines)} corrupt lines, ${fi(a.droppedEvents)} dropped events`,
+        `- **Telemetry store**: ${fi(a.telemetryReadErrors)} read errors, ${fi(a.unsupportedLines)} unsupported records, ${fi(a.corruptLines)} corrupt lines, ${fi(a.droppedEvents)} dropped events`,
         `- **Transcripts**: ${fi(a.skippedFilesCount)} skipped files`
       ];
     },
@@ -266,6 +268,7 @@
       const anomalyLabels = [];
       if (anomalies.driftCount) anomalyLabels.push(`conservation drift (${fi(anomalies.driftCount)})`);
       if (anomalies.telemetryReadErrors) anomalyLabels.push(`${fi(anomalies.telemetryReadErrors)} telemetry read errors`);
+      if (anomalies.unsupportedLines) anomalyLabels.push(`${fi(anomalies.unsupportedLines)} unsupported records`);
       if (anomalies.corruptLines) anomalyLabels.push(`${fi(anomalies.corruptLines)} corrupt lines`);
       if (anomalies.droppedEvents) anomalyLabels.push(`${fi(anomalies.droppedEvents)} dropped events`);
       if (anomalies.skippedFilesCount) anomalyLabels.push(`${fi(anomalies.skippedFilesCount)} skipped files`);
@@ -577,7 +580,7 @@
     updateDot = s => {
       const u = s.telemetry.summary || {};
       const pending = u.recentErrors?.length ? visibleErrors(u).length : N(u.errors);
-      const alert = !!(pending || N(s.telemetry.telemetryReadErrors) || N(s.transcripts.skippedFilesCount) || (s.conservation && !s.conservation.ok));
+      const alert = !!(pending || diagAnomalies(s).hasAny || s.telemetry.connections?.truncated || N(s.telemetry.connections?.readErrors));
       $("nd").hidden = !alert;
       $("sidebar-toggle").toggleAttribute("data-alert", alert);
       syncSidebarLabel();
@@ -638,15 +641,51 @@
         }));
         bodyNode.classList.add("err-tbl");
       } else {
-        bodyNode = el("div", "em", errorView.through ? "No new errors. Telemetry and totals are unchanged." : "No errors.");
+        const summary = s.telemetry.summary || {};
+        let message = "No errors.";
+        if (!s.telemetry.enabled) message = "Telemetry is disabled.";
+        else if (summary.coverage !== "complete") message = "Incomplete telemetry. The error count is unknown.";
+        else if (!N(summary.calls)) message = "No calls recorded in this window.";
+        else if (errorView.through) message = "No new errors. Telemetry and totals are unchanged.";
+        bodyNode = el("div", "em", message);
       }
       p.append(heading, bodyNode);
+    },
+    renderCoverage=(p,s)=>{
+      const {summary:u,connections:c,enabled}=s.telemetry;
+      const h=u.attribution?.sessionHealth, m=s.transcripts.metrics;
+      const count=(n,label,plural=label+"s")=>fi(n)+" "+(N(n)===1?label:plural);
+      if(!enabled || u.coverage!=="complete"){
+        const warning=el("div","ri rw diag-fold");
+        sa(warning,"role","status");
+        const counts=[count(u.unsupportedLines,"unsupported record"),count(u.corruptLines,"malformed record"),
+          count(u.readErrors,"read error"),count(u.droppedEvents,"dropped event")];
+        warning.append(el("strong","",enabled?"Incomplete telemetry":"Telemetry recording is disabled"),
+          el("p","ry",counts.join(" · ")),el("p","ry","Totals include readable records only. Telemetry tuning is unavailable."));
+        A(p,warning);
+      }
+      if(!h || !c)return;
+      const panel=el("div","rl");
+      const active=N(c.loaded)+N(c.ready)+N(c.used)+N(c.idle);
+      const rows=[
+        ["MCP",`${fi(c.loaded)} loaded · ${fi(c.ready)} ready · ${fi(c.used)} used · ${fi(c.idle)} idle · ${fi(c.stale)} stale at capture`],
+        ["Direct calls",`${fi(h.callsWithSession)} of ${fi(h.toolCalls)} with session keys · ${fi(h.callsWithRoot)} with root keys`],
+        ["Sessions",`${count(h.sessions,"session")} · ${count(h.children,"child","children")} · ${fi(h.rootsWithStart)} of ${count(h.roots,"root")} with recorded starts`],
+        ["Hooks",`${fi(h.hookSuccess)} successful · ${fi(h.hookFailed)} failed · ${fi(h.hookUnknown)} unknown`],
+        ["Matches",`${fi(h.matchedRequests)} exact · ${count(h.unmatchedCalls,"unmatched call")} · ${count(h.unmatchedObservations,"unmatched observation")}`],
+        ["Outcomes",`${count(h.failedChecks,"failed check")} in ${count(h.checkFailureCalls,"call")} · ${count(h.otherToolErrors,"other tool error")}`]
+      ];
+      if(m && N(m.sessions))rows.push(["Snapshots",`${fi(m.sessionsWithSnapshot)} of ${count(m.sessions,"transcript session")}`]);
+      if(c.truncated || N(c.readErrors))A(panel,el("div","ri rw","The connection scan is incomplete."));
+      A(panel,tbl("Signal|Evidence~",rows));
+      A(p,diagFold("coverage","Session coverage",`${count(active,"connection")} · ${fi(h.callsWithSession)}/${fi(h.toolCalls)} calls linked`,panel));
     },
     rDiag=(s, nextFocus)=>{
       const modalOpen = anyModalOpen();
       const p=$("p3"), hadFocus = !modalOpen && p.contains(D.activeElement), target = nextFocus || (hadFocus ? D.activeElement.id : "");
       clr(p);
       const u=s.telemetry.summary||{},rc=s.recommendations||[];
+      renderCoverage(p,s);
       let recContent;
       if(!rc.length)recContent=el("div","em","None.");
       else{

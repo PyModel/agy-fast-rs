@@ -1,8 +1,12 @@
 //! Local telemetry aggregation, closed-loop decision engine, and `agy-fast telemetry` CLI.
 
 pub mod cli;
+mod health;
+pub use health::{Coverage, ReadHealth};
 pub mod decisions;
+mod sessions;
 pub mod sources;
+pub use sessions::SessionHealth;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -11,8 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::utils::telemetry::{
     ReadEventsResult, ReasoningEffort, TelemetryEvent, TelemetrySurface, canonical_model_label,
-    default_batch_size, dropped_event_count, is_false, is_zero_u32, parse_model_id,
-    sanitize_diagnostic_summary, sanitize_model_name,
+    default_batch_size, is_false, is_zero_u32, parse_model_id, sanitize_diagnostic_summary,
+    sanitize_model_name,
 };
 
 pub use cli::run_telemetry_cli;
@@ -201,6 +205,8 @@ pub struct TelemetryHookToolStats {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryAttributionSummary {
+    #[serde(default)]
+    pub session_health: SessionHealth,
     pub attributed_calls: u64,
     pub unattributed_calls: u64,
     pub traced_calls: u64,
@@ -220,6 +226,12 @@ pub struct TelemetryAttributionSummary {
 pub struct TelemetrySummary {
     pub events_total: usize,
     pub corrupt_lines: usize,
+    #[serde(default)]
+    pub unsupported_lines: usize,
+    #[serde(default)]
+    pub coverage: Coverage,
+    #[serde(default)]
+    pub read_errors: usize,
     pub files_read: usize,
     pub storage_bytes: u64,
     pub dropped_events: u64,
@@ -413,8 +425,11 @@ fn aggregate_with_samples(
     let mut attr_by_model: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut attr_by_effort: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
+    let mut session_counts = sessions::SessionCounts::default();
     for (index, ev) in read.events.iter().enumerate() {
-        if !filter.matches(ev) {
+        let selected = filter.matches(ev);
+        session_counts.direct(ev, selected, filter.until_ms);
+        if !selected {
             continue;
         }
         let tool = ev.tool_name();
@@ -662,12 +677,10 @@ fn aggregate_with_samples(
     let mut hook_session_correlated_calls = 0;
     let mut hook_tool_map: BTreeMap<(String, String), u64> = BTreeMap::new();
     for ev in &read.hook_attributions {
-        let observed_tool = ev
-            .observed_tool
-            .as_deref()
-            .and_then(|raw| crate::runtime::resolve_cli_tool_alias(Some(raw)))
-            .map_or("unknown", crate::runtime::CliCanonicalTool::as_str);
-        if !filter.matches_tool(ev, observed_tool) {
+        let observed_tool = sessions::observed_tool(ev).unwrap_or("unknown");
+        let selected = filter.matches_tool(ev, observed_tool);
+        session_counts.observe(ev, selected);
+        if !selected || ev.observed_outcome == Some(crate::utils::telemetry::HookOutcome::Failed) {
             continue;
         }
         if ev
@@ -733,6 +746,7 @@ fn aggregate_with_samples(
     });
 
     let attribution = TelemetryAttributionSummary {
+        session_health: session_counts.finish(),
         attributed_calls,
         unattributed_calls,
         traced_calls,
@@ -744,17 +758,16 @@ fn aggregate_with_samples(
         by_hook_tool,
     };
 
+    let health = ReadHealth::new(read, filter);
     TelemetrySummary {
+        coverage: health.coverage,
+        unsupported_lines: read.unsupported_lines,
+        read_errors: read.read_errors,
         events_total: read.events.len(),
         corrupt_lines: read.corrupt_lines,
         files_read: read.files_read,
         storage_bytes: read.total_bytes,
-        dropped_events: dropped_event_count(
-            read.events
-                .iter()
-                .chain(&read.gap_markers)
-                .filter(|ev| filter.matches(ev)),
-        ),
+        dropped_events: health.dropped_events,
         calls,
         errors,
         error_rate: if calls > 0 {
@@ -887,6 +900,7 @@ mod tests {
             gap_markers: Vec::new(),
             hook_attributions: Vec::new(),
             corrupt_lines: 0,
+            unsupported_lines: 0,
             files_read: 1,
             read_errors: 0,
             total_bytes: 256,

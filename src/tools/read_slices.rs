@@ -44,7 +44,7 @@ use crate::utils::workspace_cache::{
 const MAX_OUTLINES: usize = 40;
 const MAX_SLICE_FILES: usize = 30;
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const SLICE_TRUNCATION_TIP: &str = "\n[tip: MCP responses are hard-capped <=9.6KB inline; for >150 lines across files, use parallel read_file(StartLine, EndLine) (46KB/call, 0 remote check)]";
+const SLICE_TRUNCATION_TIP: &str = "\n[tip: use read_file for long lines or whole files.]";
 
 static RE_SLICE_SHORTHAND: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(.+):(\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*)$").ok());
@@ -84,6 +84,7 @@ impl From<ReadSlicesResult> for McpToolResult {
 }
 
 enum RenderedSection {
+    Slice(preview::SliceSection),
     Symbols {
         full_text: String,
         alternatives: Vec<(std::ops::Range<usize>, String)>,
@@ -133,6 +134,7 @@ impl RenderedSection {
 
     fn full_text(&self) -> &str {
         match self {
+            Self::Slice(section) => &section.text,
             Self::Outline { full_text, .. }
             | Self::Symbols { full_text, .. }
             | Self::Skeleton { full_text, .. }
@@ -143,6 +145,7 @@ impl RenderedSection {
 
     fn into_full_text(self) -> String {
         match self {
+            Self::Slice(section) => section.text,
             Self::Outline { full_text, .. }
             | Self::Symbols { full_text, .. }
             | Self::Skeleton { full_text, .. }
@@ -942,6 +945,7 @@ pub fn run_quick_outline(args: &Map<String, Value>, default_cwd: &Path) -> McpTo
 }
 
 mod budget;
+mod preview;
 use budget::{
     EmittedSpanCandidate, fit_symbols, format_outline_truncation_footer, pack_outline_to_budget,
     record_emitted_within_fitted_sections,

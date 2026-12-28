@@ -20,6 +20,7 @@ use crate::phase2::benchmark::core::{
 };
 use crate::runtime::cli_runner::HookCliCwdSource;
 use crate::utils::fs_utils::{normalize_lexical, resolve_path};
+use crate::utils::mcp_identity;
 use crate::utils::session_workspace::{is_full_absolute_path, strip_verbatim_prefix_path};
 use crate::utils::telemetry::TelemetrySurface;
 use crate::utils::utf16::js_trim;
@@ -416,44 +417,6 @@ impl EffectiveWorkspace {
     }
 }
 
-fn canonical_agy_fast_tool(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("mcp_agy-fast_fast_")
-        .or_else(|| trimmed.strip_prefix("mcp_agy-fast_"))
-        .unwrap_or(trimmed);
-    match stripped {
-        "batch_search" => Some("batch_search"),
-        "apply_edits" => Some("apply_edits"),
-        "read_slices" => Some("read_slices"),
-        "quick_outline" => Some("quick_outline"),
-        "run_checks" => Some("run_checks"),
-        _ => None,
-    }
-}
-
-fn extract_mcp_arguments_map(
-    outer: &serde_json::Map<String, Value>,
-) -> Option<serde_json::Map<String, Value>> {
-    let mut inner = outer
-        .get("Arguments")
-        .or_else(|| outer.get("arguments"))?
-        .clone();
-    for _ in 0..2 {
-        let Value::String(s) = &inner else {
-            break;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(s) else {
-            break;
-        };
-        inner = parsed;
-    }
-    match inner {
-        Value::Object(map) => Some(map),
-        _ => None,
-    }
-}
-
 fn workspace_from_mcp_args(
     args_map: Option<&serde_json::Map<String, Value>>,
     base_workspace: &Path,
@@ -500,44 +463,13 @@ pub(super) fn observed_agy_fast_call(
                 workspace: ws.finish(),
             })
         }
-        Some("mcp_tool" | "call_mcp_tool") => {
-            let obj = args.and_then(Value::as_object)?;
-            if !super::is_agy_fast_mcp_call_args(obj) {
-                return None;
-            }
-            let mut saw_explicit_key = false;
-            let mut matched_tool = None;
-            for key in ["ToolName", "toolName", "tool_name"] {
-                if let Some(name) = obj.get(key).and_then(Value::as_str) {
-                    saw_explicit_key = true;
-                    if let Some(tool) = canonical_agy_fast_tool(name) {
-                        matched_tool = Some(tool);
-                        break;
-                    }
-                }
-            }
-            if matched_tool.is_none()
-                && !saw_explicit_key
-                && let Some(name) = obj.get("name").and_then(Value::as_str)
-            {
-                matched_tool = canonical_agy_fast_tool(name);
-            }
-            let tool = matched_tool?;
-            let inner = extract_mcp_arguments_map(obj);
-            let workspace = workspace_from_mcp_args(inner.as_ref(), base_workspace);
+        Some(name) if mcp_identity::is_candidate(name) => {
+            let outer = mcp_identity::call_arguments(args, tool_call.get("arguments"));
+            let tool = mcp_identity::resolve_tool(name, outer.as_deref())?;
+            let inner = mcp_identity::tool_arguments(name, outer.as_deref());
             Some(ObservedAgyFastCall {
                 tool,
-                workspace,
-                surface: TelemetrySurface::Mcp,
-            })
-        }
-        Some(name) if name.starts_with("mcp_agy-fast_") => {
-            let tool = canonical_agy_fast_tool(name)?;
-            let workspace =
-                workspace_from_mcp_args(args.and_then(Value::as_object), base_workspace);
-            Some(ObservedAgyFastCall {
-                tool,
-                workspace,
+                workspace: workspace_from_mcp_args(inner.as_deref(), base_workspace),
                 surface: TelemetrySurface::Mcp,
             })
         }

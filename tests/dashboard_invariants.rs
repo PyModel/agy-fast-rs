@@ -79,6 +79,11 @@ fn make_event(ts_ms: u64, saved: u64, summary: Option<&str>) -> TelemetryEvent {
         trace_id: None,
         observed_tool: None,
         observed_surface: None,
+        observed_outcome: None,
+        source_index: 0,
+        instance_id: None,
+        sequence: None,
+        request_key: None,
     }
 }
 

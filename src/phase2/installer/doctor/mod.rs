@@ -29,7 +29,7 @@ use crate::phase2::telemetry::{
 };
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
-use crate::utils::telemetry::{dropped_event_count, is_telemetry_enabled, resolve_telemetry_paths};
+use crate::utils::telemetry::{is_telemetry_enabled, resolve_telemetry_paths};
 
 pub(crate) use host_files::{quoted_path, repair_command, scope_flag};
 pub(crate) use trust::{
@@ -115,8 +115,10 @@ fn inspect_telemetry_status_and_summary(
         Vec::new()
     };
     let sources = summarize_sources(&stores, &window);
-    let merged = merge_source_events(&stores);
-    let summary = if include_summary && merged.read_errors == 0 && !merged.events.is_empty() {
+    let mut merged = merge_source_events(&stores);
+    merged.read_errors += usize::from(enabled && paths.is_none());
+    let health = crate::phase2::telemetry::ReadHealth::new(&merged, &window);
+    let summary = if include_summary && health.coverage.is_complete() && !merged.events.is_empty() {
         let agg = aggregate_events(&merged, &window);
         (agg.calls > 0 || !agg.by_tool.is_empty()).then_some(agg)
     } else {
@@ -134,9 +136,11 @@ fn inspect_telemetry_status_and_summary(
     };
     let status = json!({
         "enabled": enabled, "dir": paths.as_ref().map(|p| p.telemetry_dir.to_string_lossy().into_owned()),
-        "windowHours": 24, "readErrors": merged.read_errors + usize::from(enabled && paths.is_none()),
+        "windowHours": 24, "readErrors": merged.read_errors,
+        "coverage": if enabled { health.coverage.as_str() } else { "disabled" },
+        "unsupportedLines": merged.unsupported_lines,
         "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
-        "droppedEvents": dropped_event_count(merged.events.iter().chain(&merged.gap_markers).filter(|ev| window.matches(ev))), "corruptLines": merged.corrupt_lines, "sources": sources,
+        "droppedEvents": health.dropped_events, "corruptLines": merged.corrupt_lines, "sources": sources,
     });
     (status, summary)
 }
@@ -705,11 +709,14 @@ pub(crate) fn run_doctor_with_agy_probe(
     }
 
     let (telemetry, telemetry_summary) = inspect_telemetry_status_and_summary(now_ms, opts.tune);
-    if telemetry["readErrors"].as_u64().is_some_and(|n| n > 0) {
-        warnings.push(
-            "Telemetry is incomplete. Check local store access before using these counts."
-                .to_owned(),
-        );
+    if matches!(
+        telemetry["coverage"].as_str(),
+        Some("partial" | "unavailable")
+    ) {
+        warnings.push(format!(
+            "Telemetry is incomplete. {} unsupported schema records, {} malformed records, {} read errors, {} dropped events. Check the installed version and store access.",
+            telemetry["unsupportedLines"], telemetry["corruptLines"], telemetry["readErrors"], telemetry["droppedEvents"]
+        ));
     }
     let mut report = json!({
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),

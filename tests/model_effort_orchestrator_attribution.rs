@@ -31,9 +31,9 @@ use agy_fast::phase2::telemetry::{
 use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_server};
 use agy_fast::utils::telemetry::TelemetrySurface::{Cli, Mcp};
 use agy_fast::utils::telemetry::{
-    ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, ReasoningEffort,
-    TelemetryPaths, TraceContext, flush_background, hash_session_key, parse_model_id,
-    parse_traceparent, read_events,
+    ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, HOOK_ATTRIBUTION_TOOL, HookOutcome,
+    ReasoningEffort, TelemetryPaths, TraceContext, flush_background, hash_session_key,
+    parse_model_id, parse_traceparent, read_events,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -530,7 +530,10 @@ fn cli_traceparent_and_hooks_attribute_without_double_counting() -> TestResult {
     assert_eq!(start.session_key.as_deref(), Some("a4d2d9f30d024551"));
     assert_eq!(start.root_session_key.as_deref(), Some("60033598bd88d6a8"));
     assert_eq!(start.trace_id, None);
-    assert_eq!(read.hook_attributions.len(), 3);
+    assert_eq!(read.hook_attributions.len(), 4);
+    let denied = &read.hook_attributions[3];
+    assert_eq!(denied.observed_outcome, Some(HookOutcome::Failed));
+    assert!(!denied.ok);
     assert!(
         read.hook_attributions
             .iter()

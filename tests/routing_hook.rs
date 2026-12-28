@@ -945,3 +945,6 @@ fn agy_1_6_2_keeps_mcp_reminder_while_1_6_1_stays_cli_only() -> TestResult {
     );
     Ok(())
 }
+
+#[path = "routing_hook/mcp_identity.rs"]
+mod mcp_identity;

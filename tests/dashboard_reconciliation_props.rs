@@ -41,6 +41,7 @@ fn make_source_events(dir: &Path, label: &str, events: Vec<TelemetryEvent>) -> S
         read: ReadEventsResult {
             events,
             corrupt_lines: 0,
+            unsupported_lines: 0,
             files_read: 1,
             total_bytes: 512,
             read_errors: 0,
@@ -366,6 +367,11 @@ proptest! {
                     trace_id: None,
                     observed_tool: None,
                     observed_surface: None,
+                    observed_outcome: None,
+                    source_index: 0,
+                    instance_id: None,
+                    sequence: None,
+                    request_key: None,
                 }
             })
             .collect();
@@ -546,6 +552,11 @@ fn cli_and_dashboard_json_reconcile_with_zero_drift() -> Result<(), Box<dyn std:
         trace_id: None,
         observed_tool: None,
         observed_surface: None,
+        observed_outcome: None,
+        source_index: 0,
+        instance_id: None,
+        sequence: None,
+        request_key: None,
     };
     fs::write(
         telem_dir.join(ACTIVE_SEGMENT_NAME),

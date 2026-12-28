@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::utils::mcp_identity;
 use crate::utils::telemetry::{canonical_model_label, parse_model_id};
 
 use super::analyze_helpers::{
@@ -11,10 +12,7 @@ use super::cli_ops::{
     RunChecksFullModeKind, count_cli_logical_ops, count_mcp_logical_ops, get_canonical_tool_name,
     has_corrupted_agy_fast_args, inspect_cli_run_checks, inspect_mcp_run_checks,
 };
-use super::cli_parse::{
-    extract_agy_fast_cli_invocation, extract_agy_fast_inner_args_with_outer,
-    extract_agy_fast_tool_name_with_args,
-};
+use super::cli_parse::{extract_agy_fast_cli_invocation, extract_agy_fast_tool_name_with_args};
 use super::ledger::{
     AnalyzedSession, ModelTransitionRecord, SessionBenchAccum, SubagentSpawnRecord,
     TurnTokenRecord, agy_fast_tool_index, intern_model_str, merge_session_bench,
@@ -27,6 +25,8 @@ use super::types::{
     has_network_disconnect_error, non_neg_f64_to_u64, parse_time_ms, re_is_match, u64_to_f64,
     value_as_non_empty_str, value_to_non_neg_f64,
 };
+
+const MIN_READ_PATHS: usize = 3;
 
 /// Analyze one loaded session into its additive benchmark monoid plus per-turn token records.
 #[must_use]
@@ -578,6 +578,7 @@ fn analyze_session_inner(
             let mut agy_tools_this_turn: BTreeMap<&'static str, u64> = BTreeMap::new();
             let mut mcp_calls_this_turn = 0u64;
             let mut run_cmd_calls_this_turn = 0u64;
+            let mut read_paths = Vec::new();
 
             for (call_idx, call) in calls.iter().enumerate() {
                 let name = call.name.as_deref().unwrap_or("");
@@ -594,7 +595,15 @@ fn analyze_session_inner(
                 {
                     spawn_calls_this_turn.push((call_idx, pending));
                 }
-                if name == "edit_file" {
+                if name == "read_file" {
+                    turn_total_ops += 1;
+                    if calls.len() >= MIN_READ_PATHS && read_paths.len() < MIN_READ_PATHS {
+                        let path = get_target_path(call_args.as_ref());
+                        if !path.trim().is_empty() && !read_paths.contains(&path) {
+                            read_paths.push(path);
+                        }
+                    }
+                } else if name == "edit_file" {
                     acc.edit_file_calls += 1;
                     turn_total_ops += 1;
                     let p = get_target_path(call_args.as_ref());
@@ -654,7 +663,7 @@ fn analyze_session_inner(
                 {
                     acc.agy_fast_tool_calls[tool_idx] += 1;
                     turn_tool_calls[tool_idx] = turn_tool_calls[tool_idx].saturating_add(1);
-                    if name == "call_mcp_tool" {
+                    if mcp_identity::is_wrapper(name) {
                         acc.agy_lazy_calls += 1;
                     } else {
                         acc.agy_eager_calls += 1;
@@ -664,14 +673,14 @@ fn analyze_session_inner(
                     mcp_calls_this_turn += 1;
                     *agy_tools_this_turn.entry(fast_tool).or_insert(0) += 1;
                     agy_calls_this_turn.push((call_idx, call, fast_tool));
-                    let inner = extract_agy_fast_inner_args_with_outer(call, call_args.as_ref());
-                    let corrupted = has_corrupted_agy_fast_args(inner.as_ref(), fast_tool);
+                    let inner = mcp_identity::tool_arguments(name, call_args.as_ref());
+                    let corrupted = has_corrupted_agy_fast_args(inner.as_deref(), fast_tool);
                     if corrupted {
                         acc.agy_corrupted_arg_calls += 1;
                         turn_corrupted_agy_calls += 1;
                     }
                     if fast_tool == "run_checks" {
-                        let info = inspect_mcp_run_checks(inner.as_ref(), corrupted);
+                        let info = inspect_mcp_run_checks(inner.as_deref(), corrupted);
                         if info.is_full_mode {
                             acc.run_checks_full_mode_calls += 1;
                             match info.full_mode_kind {
@@ -688,7 +697,7 @@ fn analyze_session_inner(
                             acc.run_checks_single_command_calls += 1;
                         }
                     }
-                    let ops = count_mcp_logical_ops(fast_tool, inner.as_ref(), corrupted);
+                    let ops = count_mcp_logical_ops(fast_tool, inner.as_deref(), corrupted);
                     turn_fast_ops += ops;
                     turn_total_ops += ops;
                 } else {
@@ -703,6 +712,9 @@ fn analyze_session_inner(
                 } else {
                     acc.multi_diff_mcp_turns += 1;
                 }
+            }
+            if read_paths.len() >= MIN_READ_PATHS {
+                acc.multi_file_read_turns += 1;
             }
             if run_cmd_calls_this_turn >= 2 {
                 acc.multi_run_command_turns += 1;

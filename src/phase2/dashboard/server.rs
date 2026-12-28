@@ -14,7 +14,7 @@ use crate::phase2::benchmark::discover_local_brain_dirs;
 use crate::phase2::telemetry::{
     SourceEvents, TelemetrySource, discover_telemetry_sources, read_all_sources,
 };
-use crate::utils::telemetry::{is_telemetry_enabled, read_events};
+use crate::utils::telemetry::{connections::ConnectionSummary, is_telemetry_enabled, read_events};
 
 use super::http::{
     SSE_RESPONSE_HEADER, finish_connection, finish_rejected_connection_nonblocking,
@@ -112,6 +112,7 @@ struct SharedDashboardState {
     telemetry_dir_display: String,
     transcript_roots: Vec<PathBuf>,
     telemetry_stores: RwLock<Vec<SourceEvents>>,
+    connections: RwLock<ConnectionSummary>,
     telemetry_ms: Mutex<f64>,
     telemetry_version: AtomicU64,
     corpus: Mutex<TranscriptCorpusCache>,
@@ -305,6 +306,10 @@ impl SharedDashboardState {
 
         build_dashboard_snapshot_shared(
             stores_slice,
+            self.connections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             self.telemetry_enabled,
             &self.telemetry_dir_display,
             sessions,
@@ -443,6 +448,9 @@ impl DashboardServer {
             telemetry_dir_display,
             transcript_roots,
             telemetry_stores: RwLock::new(Vec::new()),
+            connections: RwLock::new(ConnectionSummary::collect(
+                telem_sources.iter().map(|s| &s.paths),
+            )),
             telemetry_ms: Mutex::new(0.0),
             telemetry_version: AtomicU64::new(1),
             corpus: Mutex::new(TranscriptCorpusCache::new()),

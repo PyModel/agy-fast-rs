@@ -1,64 +1,31 @@
 //! Background watcher: polls telemetry stores and the shared transcript corpus cache,
 //! publishing changed window snapshots to the shared dashboard state.
 
-use std::fs;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::phase2::dashboard::corpus_cache::{system_now_ns, system_time_to_epoch_ns};
+use crate::phase2::dashboard::corpus_cache::system_now_ns;
 use crate::phase2::telemetry::TelemetrySource;
-use crate::utils::telemetry::is_telemetry_segment_name;
+use crate::utils::telemetry::connections::ConnectionSummary;
+use crate::utils::telemetry::storage::{StoreFingerprint, store_fingerprint};
 
 use super::cache::{snap_from_refresh, window_snapshot_unchanged};
 use super::{
     REDISCOVER_EVERY_TICKS, ScanProgress, SharedDashboardState, TRANSCRIPT_POLL_EVERY_TICKS,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct TelemetryFingerprint {
-    file_count: usize,
-    total_bytes: u64,
-    max_mtime_ns: Option<i128>,
-}
-
-pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> TelemetryFingerprint {
-    let mut file_count = 0usize;
-    let mut total_bytes = 0u64;
-    let mut max_mtime_ns: Option<i128> = None;
-    for src in sources {
-        let dir = &src.paths.telemetry_dir;
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_telemetry_segment_name(&name) {
-                continue;
-            }
-            let Ok(meta) = fs::metadata(entry.path()) else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            file_count += 1;
-            total_bytes = total_bytes.saturating_add(meta.len());
-            let mtime = meta.modified().ok().map(system_time_to_epoch_ns);
-            max_mtime_ns = max_mtime_ns.max(mtime);
-        }
-    }
-    TelemetryFingerprint {
-        file_count,
-        total_bytes,
-        max_mtime_ns,
-    }
+pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Vec<StoreFingerprint> {
+    sources
+        .iter()
+        .map(|source| store_fingerprint(&source.paths))
+        .collect()
 }
 
 pub(super) fn run_watcher_loop(
     state: &SharedDashboardState,
     interval: Duration,
-    mut last_fp: TelemetryFingerprint,
+    mut last_fp: Vec<StoreFingerprint>,
 ) {
     let mut sources = state.active_telemetry_sources();
     let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
@@ -91,11 +58,25 @@ pub(super) fn run_watcher_loop(
             state.bump_notify();
         }
 
-        if last_transcript.elapsed() >= transcript_every
-            && state.transcript_ready.load(Ordering::Acquire)
-        {
+        if last_transcript.elapsed() >= transcript_every {
             last_transcript = Instant::now();
-            poll_transcripts_once(state);
+            let connections = ConnectionSummary::collect(sources.iter().map(|s| &s.paths));
+            let changed = {
+                let mut previous = state
+                    .connections
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let changed = connections != *previous;
+                *previous = connections;
+                changed
+            };
+            if changed {
+                state.telemetry_version.fetch_add(1, Ordering::AcqRel);
+                state.bump_notify();
+            }
+            if state.transcript_ready.load(Ordering::Acquire) {
+                poll_transcripts_once(state);
+            }
         }
     }
 }
@@ -197,7 +178,7 @@ mod tests {
         }];
 
         let initial = compute_telemetry_fingerprint(&sources);
-        assert_eq!(initial.file_count, 0);
+        assert_eq!(initial[0].segments.len(), 0);
         for name in [
             ".rotate.lock",
             ".rotate-hook-attr.lock",
@@ -206,6 +187,13 @@ mod tests {
         ] {
             fs::write(telem.join(name), b"{}\n")?;
         }
+        assert_eq!(compute_telemetry_fingerprint(&sources), initial);
+
+        // A rejected segment changes coverage even when no readable file changed.
+        let damaged = telem.join("events.damaged.jsonl");
+        fs::create_dir(&damaged)?;
+        assert_ne!(compute_telemetry_fingerprint(&sources), initial);
+        fs::remove_dir(damaged)?;
         assert_eq!(compute_telemetry_fingerprint(&sources), initial);
 
         for (active, rotated) in [
@@ -218,12 +206,15 @@ mod tests {
             let before = compute_telemetry_fingerprint(&sources);
             fs::write(telem.join(active), b"{}\n")?;
             let written = compute_telemetry_fingerprint(&sources);
-            assert_eq!(written.file_count, before.file_count + 1);
+            assert_eq!(written[0].segments.len(), before[0].segments.len() + 1);
             fs::rename(telem.join(active), telem.join(rotated))?;
             fs::write(telem.join(active), b"{}\n")?;
             let after = compute_telemetry_fingerprint(&sources);
-            assert_eq!(after.file_count, written.file_count + 1);
-            assert_eq!(after.total_bytes, written.total_bytes + 3);
+            assert_eq!(after[0].segments.len(), written[0].segments.len() + 1);
+            let total = |fp: &[super::StoreFingerprint]| {
+                fp[0].segments.iter().map(|(_, f)| f.size).sum::<u64>()
+            };
+            assert_eq!(total(&after), total(&written) + 3);
         }
         Ok(())
     }

@@ -188,6 +188,14 @@ fn benchmark_suggest_reports_telemetry_coverage_with_matching_transcript() -> Te
         "{md}"
     );
 
+    fs::write(&active, "{\"v\":1}\n")?;
+    let (payload, md) = suggest("1", &telem_dir)?;
+    assert_eq!(
+        payload["telemetryCoverage"],
+        json!({"status":"unavailable","unsupportedLines":1})
+    );
+    assert!(md.contains("unsupported schema"), "{md}");
+
     let (payload, md) = suggest("1", &home.join("transcript.jsonl"))?;
     assert_eq!(payload["telemetryCoverage"]["status"], "readError");
     assert!(md.contains("could not read"), "{md}");

@@ -53,6 +53,7 @@ Antigravity shows up to 10,240 bytes of a tool result. It replaces a longer one 
 Check the writer before relying on edit safeguards. Confirm `tools/list` advertises `expectedRev` and `rollbackOnVerifyFail` on the connected server. For CLI replay, use a binary built from a revision that supports both options. Check again after a fallback or downgrade. Older writers can silently ignore these fields. UTF-16 reads are read-only and omit the revision.
 
 - Pass `skeletonFallback: true` to `read_slices` to replace oversized multiline symbol bodies with a signature preview and a `lineRanges` request. Pass `delta: true` to emit compact unchanged stubs for spans already read at the same `[rev:…]`. In MCP mode, sessions are tracked automatically per server connection; in one-shot `--cli` mode, pass `--session <id>` alongside `--delta` (without `--session <id>`, `--delta` is a no-op). Pass `pack: { query, path?, maxChars? }` to assemble a hard-budgeted QUBO context pack combining BM25, CSR call-graph `hk-relax` diffusion, and clone penalties.
+- When a slice preview fits a continuation, use the returned `lineRanges` value to fetch the omitted rows. The preview shares its budget across ranges and groups the remaining ranges per file request. Check the spill file for full output when available. A very long line or a tiny budget can require a separate read.
 - The packer preserves leading whitespace in `pack.path`. It rejects explicit paths with trailing whitespace and reports skipped matches with such names. This keeps a copied snippet path from selecting a different file in `apply_edits`.
 - In `batch_search`, pass `dedup: true` to collapse near-duplicate matches (Jaccard >= 0.6) and `groupNoisy: true` to group `tests / mocks / generated` hits below source hits. Use `type: "bm25"` for code-aware BM25 lexical ranking, or `type: "impact"` with `<symbol>`, `<file>::<symbol>`, `@changed`, or `@staged` for CSR call-graph blast-radius analysis.
 - Copy the 12 hex digits from `[rev:…]` into the matching `edits` entry as `expectedRev`. This optional check covers the whole decoded file. It ignores a UTF-8 BOM and treats CRLF as LF. Hunk edits preserve mixed line endings. The `[api-impact]` hint flags possible changes to exported declarations and appends external caller summaries when the call graph is already warm.
@@ -120,7 +121,17 @@ Each conversation keeps a small counter file in `~/.gemini/cache/agy-fast/routin
 
 Antigravity can run shell commands in a sandbox that blocks writes below `~/.gemini`. A `--cli` call from an agent then leaves no telemetry event and no spill file. `benchmark analyze` counts these calls from the transcripts.
 
-Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary retains 25 recent errors and 20 slow calls. If a store read fails, the telemetry CLI returns data only from completely read stores, warns on stderr and exits with status 1. It omits tuning advice for partial reports. The dashboard and doctor flag incomplete data. Malformed records count separately.
+Use `telemetry errors --limit N` and `telemetry slow --limit N` for up to 500 samples. The summary keeps 25 recent errors and 20 slow calls.
+
+**Check the exit status before using a count.** The five telemetry read commands exit 1 and warn on stderr when coverage is incomplete. The CLI excludes stores with a read failure. It keeps valid records from other stores. The JSON outputs of `tail` and `slow` remain arrays. The `export` command still emits NDJSON.
+
+Check `summary.coverage` in the summary or `coverage` in the errors JSON. A `complete` read can have zero matches. The `partial` status means some data was lost or rejected. Coverage is `unavailable` when a read error or unsupported schema leaves no usable records. The dashboard and doctor show a warning. The advisor skips telemetry tuning while coverage is incomplete.
+
+- `unsupportedLines` counts well-formed objects with a different integer schema version. The reader accepts only version 3. It leaves old records intact.
+- `corruptLines` counts malformed, oversized and misplaced records. Neither rejected count can be scoped safely to a date or tool.
+- `readErrors` counts store access failures. `droppedEvents` reports known losses from MCP writers.
+
+Compare the installed and reporting binaries before interpreting missing data. Keep the original store for analysis. To start a separate store, set `AGY_FAST_TELEMETRY_DIR` on both writers and readers.
 
 The edit planner records the cause before the summary is shortened. A complete search with zero hits counts as an answer. A skipped or interrupted search with zero hits earns no savings.
 
@@ -132,9 +143,19 @@ The hook writes attribution to `hook-attributions.jsonl` separately from `events
 
 `droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
 
-The count keeps no tool, workspace or time of the lost calls. Filters (`--tool`, `--since`, `--until`, a workspace) select the record that carries the count, so a filtered `droppedEvents` can show losses of other tools or times, or miss them. Only `--tool telemetry_gap` selects `telemetry_gap` records; other tool names exclude them. The unfiltered total counts every loss that reached a record; the losses named above are not in it.
+Loss records carry no reliable tool, workspace or time for the lost calls. The time window selects the carrier record. Tool, surface and workspace filters cannot hide a recorded loss in that window. One-shot write failures produce a fixed stderr warning. They leave the command response and exit status intact.
 
-Hook observations record the observed transport. Filtering by MCP or CLI includes those observations separately from direct calls. `hookSessionCorrelatedCalls` counts observations with a hashed session key. A hook observation never adds a call or assigns its model to a concurrent request by timestamp.
+### Session coverage
+
+`telemetry summary --json` and **Diagnostics → Session coverage** separate current connections from recorded activity. Each instrumented MCP server uses a random `instance_id` and a reply `sequence` starting at 1. A connection can serve multiple conversations. Older binaries do not advertise connections.
+
+`connections` counts disjoint states at capture time, independent of the selected event window. Loaded servers await initialization. Ready servers have initialized without a tool reply. Used servers have replied within five minutes. Idle servers last replied earlier. A stale marker has missed two minutes of updates. The writer refreshes private markers every 30 seconds and removes its marker on normal exit. Writers reclaim abandoned markers after a day. A scan checks up to 512 entries per store. Check `truncated` and `readErrors` before using totals.
+
+`summary.attribution.sessionHealth` reports direct MCP and CLI calls separately from hooks. Session and root counts require explicit keys. A root start requires a successful `session_start` for that root in the same store by the window end. A missing record does not prove a startup failure. `failedChecks` counts failed checks separately from other tool errors.
+
+A hook reports success, failure or an unknown outcome. A missing outcome stays unknown. `hookSessionCorrelatedCalls` excludes explicit failures. Hook observations never add calls. Only a unique pair with the same store, hashed session and request, transport and tool can match. The host must supply a conversation ID and a shared request ID through `agy.request_id` and the corresponding tool call. Missing or conflicting evidence stays unmatched. The reader never joins by time or path.
+
+Live routing and offline analysis use the same tool matcher. It checks the registered tool and an exact server name or plugin-qualified prefix. A name that merely contains `agy-fast` does not count.
 
 For `call_mcp_tool`, encode the entire `edits` list as one JSON array string. Omit `verify` unless providing a command. Empty hunk lists without `create` and damaged nested entries stop the batch before writes, even with `bestEffort`. For `hunk_miss`, read the current text again. For `hunk_ambiguous`, include unique context or set line bounds. For `cwd_not_found`, check the absolute workspace directory. Reports use the recorded error code even when the summary is truncated.
 
@@ -214,7 +235,7 @@ agy-fast-mcp benchmark suggest --local --days 7
 agy-fast doctor --tune
 ```
 
-`benchmark suggest --json` reports `telemetryCoverage.status` as `analyzed`, `partial`, `noCalls`, `disabled` or `readError`. Analyzed and partial results include the number of matching calls. A store can have no matching calls even when transcripts contain sessions. An empty recommendation list does not establish that telemetry checks passed.
+`benchmark suggest --json` reports `telemetryCoverage.status` as `analyzed`, `partial`, `unavailable`, `noCalls`, `disabled` or `readError`. Analyzed and partial results include the number of matching calls. The offline advisor suggests targeted slices after two turns that each read at least three distinct paths with `read_file`. It adds no live read hook.
 
 ## MCP Protocol Capabilities
 

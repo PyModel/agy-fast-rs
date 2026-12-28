@@ -31,6 +31,7 @@ use crate::utils::plan_mode;
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::is_subagent_session;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
+use crate::utils::telemetry::HookOutcome;
 
 pub(super) use prune::finish_sweep;
 use workspace::{ObservedAgyFastCall, observed_agy_fast_call, workspace_of};
@@ -99,10 +100,6 @@ fn is_due(t: Tally) -> bool {
                 .unwrap_or(usize::MAX)
 }
 
-fn mentions_agy_fast(text: &str) -> bool {
-    text.contains("agy-fast")
-}
-
 fn is_error_status(val: &Value) -> bool {
     val.get("isError").and_then(Value::as_bool) == Some(true)
         || val
@@ -130,64 +127,86 @@ fn has_error_field(outcome: &Value) -> bool {
     }
 }
 
-// Attribution claims success. Routing only tracks usage, including searches with no matches
-// (rg and grep exit 1). Inspect the host's outcome wrappers, never the tool arguments.
-fn attribution_failed(payload: &Value) -> bool {
-    post_tool_outcomes(payload)
+// Inspect only host outcome wrappers. Tool arguments can contain error-like
+// data. A missing reply is not evidence of either success or failure.
+fn observed_outcome(payload: &Value) -> HookOutcome {
+    let mut success = false;
+    let mut malformed = false;
+    for result in post_tool_outcomes(payload)
         .flat_map(|outer| std::iter::once(outer).chain(outer.get("result")))
-        .any(|outcome| {
-            is_error_status(outcome)
-                || has_error_field(outcome)
-                || outcome
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("failed"))
-                || ["success", "ok"]
-                    .into_iter()
-                    .any(|key| outcome.get(key).and_then(Value::as_bool) == Some(false))
-                || ["exitCode", "exit_code"]
-                    .into_iter()
-                    .filter_map(|key| outcome.get(key))
-                    .any(|code| match code {
-                        Value::Null => false,
-                        Value::String(s) => s.trim().parse::<i64>() != Ok(0),
-                        Value::Number(n) => n.as_i64() != Some(0) && n.as_f64() != Some(0.0),
-                        _ => true,
-                    })
-        })
+    {
+        if has_error_field(result) {
+            return HookOutcome::Failed;
+        }
+        if let Some(status) = result.get("status").and_then(Value::as_str).map(str::trim) {
+            if [
+                "failed",
+                "error",
+                "denied",
+                "cancelled",
+                "canceled",
+                "timeout",
+                "timed_out",
+            ]
+            .iter()
+            .any(|s| status.eq_ignore_ascii_case(s))
+            {
+                return HookOutcome::Failed;
+            }
+            success |= ["success", "succeeded", "ok"]
+                .iter()
+                .any(|s| status.eq_ignore_ascii_case(s));
+        }
+        for (key, positive) in [
+            ("success", true),
+            ("ok", true),
+            ("isError", false),
+            ("is_error", false),
+        ] {
+            match result.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(value)) if *value == positive => success = true,
+                Some(Value::Bool(_)) => return HookOutcome::Failed,
+                Some(_) => malformed = true,
+            }
+        }
+        for code in ["exitCode", "exit_code"]
+            .iter()
+            .filter_map(|k| result.get(k))
+        {
+            let code = match code {
+                Value::Null => continue,
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                Value::Number(n) if n.as_f64() == Some(0.0) => Some(0),
+                _ => code.as_i64(),
+            };
+            match code {
+                Some(0) => success = true,
+                Some(_) => return HookOutcome::Failed,
+                None => malformed = true,
+            }
+        }
+    }
+    if success && !malformed {
+        HookOutcome::Success
+    } else {
+        HookOutcome::Unknown
+    }
 }
 
-fn is_agy_fast_mcp_call_args(args: &serde_json::Map<String, Value>) -> bool {
-    let server_matches = [
-        "ServerName",
-        "serverName",
-        "server_name",
-        "server",
-        "mcpServer",
-        "mcp_server",
-    ]
-    .into_iter()
-    .filter_map(|k| args.get(k).and_then(Value::as_str))
-    .any(|s| mentions_agy_fast(s) || s == "fast");
-    let tool_matches = ["ToolName", "toolName", "tool_name"]
-        .into_iter()
-        .filter_map(|k| args.get(k).and_then(Value::as_str))
-        .any(|s| s.starts_with("mcp_agy-fast_"));
-    server_matches || tool_matches
-}
-
-fn observe(tool_call: &Value) -> Observed {
+fn observe(tool_call: &Value, workspace: &Path) -> (Observed, Option<ObservedAgyFastCall>) {
+    let attribution = observed_agy_fast_call(tool_call, workspace);
     if is_error_status(tool_call) {
-        return Observed::Other;
+        return (Observed::Other, attribution);
     }
     let args = tool_call.get("args");
-    match tool_call.get("name").and_then(Value::as_str) {
+    let marker = match tool_call.get("name").and_then(Value::as_str) {
         Some("run_command") => {
             let Some(cmd) = args
                 .and_then(|a| a.get("CommandLine").or_else(|| a.get("commandLine")))
                 .and_then(Value::as_str)
             else {
-                return Observed::Other;
+                return (Observed::Other, attribution);
             };
             if is_agy_fast_cli_command(cmd) {
                 Observed::AgyFastCli
@@ -197,22 +216,10 @@ fn observe(tool_call: &Value) -> Observed {
                 Observed::Other
             }
         }
-        // The hook matcher names the step `mcp_tool`; transcripts call it `call_mcp_tool`. Match
-        // explicit server/tool name keys only so arbitrary arguments (e.g. searching for "agy-fast"
-        // or "fast" on another MCP server) never reset search tracking or mark MCP as available.
-        Some("mcp_tool" | "call_mcp_tool") => {
-            if args
-                .and_then(Value::as_object)
-                .is_some_and(is_agy_fast_mcp_call_args)
-            {
-                Observed::AgyFastMcp
-            } else {
-                Observed::Other
-            }
-        }
-        Some(name) if name.starts_with("mcp_agy-fast_") => Observed::AgyFastMcp,
+        _ if attribution.is_some() => Observed::AgyFastMcp,
         _ => Observed::Other,
-    }
+    };
+    (marker, attribution)
 }
 
 /// The conversation id names the state file, so it must be a plain identifier.
@@ -317,31 +324,28 @@ fn reminder_text(searches: usize, cli: &str) -> String {
     )
 }
 
-fn emit_hook_tool_attribution(payload: &Value, observed: &ObservedAgyFastCall) {
-    if !crate::utils::telemetry::is_telemetry_enabled(None) {
-        return;
-    }
-    let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
-    if attr.model.is_none() && attr.trace_id.is_none() && attr.session_key.is_none() {
-        return;
-    }
-    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+fn emit_hook_tool_attribution(
+    payload: &Value,
+    observed: &ObservedAgyFastCall,
+    outcome: HookOutcome,
+) {
+    let Some(paths) = crate::utils::telemetry::writer::oneshot_paths() else {
         return;
     };
-    let ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
+    let attr = crate::utils::telemetry::EventAttribution::from_hook_payload(payload, None);
+    let mut ev = crate::utils::telemetry::TelemetryEvent::hook_attribution(
         &observed.workspace,
         observed.tool,
         observed.surface,
         &attr,
     );
+    ev.observed_outcome = Some(outcome);
+    ev.ok = outcome == HookOutcome::Success;
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
 fn emit_reminder_telemetry(tool: &str, payload: &Value, started: Instant, emitted: usize) {
-    if !crate::utils::telemetry::is_telemetry_enabled(None) {
-        return;
-    }
-    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+    let Some(paths) = crate::utils::telemetry::writer::oneshot_paths() else {
         return;
     };
     let stats = crate::utils::telemetry::CallStats::default();
@@ -374,10 +378,7 @@ pub(crate) fn emit_stdin_failure_telemetry(read: &StdinPayloadRead, started: Ins
     let Err(failure) = read.payload() else {
         return;
     };
-    if !crate::utils::telemetry::is_telemetry_enabled(None) {
-        return;
-    }
-    let Some(paths) = crate::utils::telemetry::resolve_telemetry_paths(None) else {
+    let Some(paths) = crate::utils::telemetry::writer::oneshot_paths() else {
         return;
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -511,17 +512,22 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
     };
     match payload.get("hookEventName").and_then(Value::as_str) {
         Some("PostToolUse") => {
+            let Some(call) = payload.get("toolCall") else {
+                return EMPTY.into();
+            };
+            let (routing, attribution) = observe(call, &workspace_of(payload));
+            if let Some(observed) = attribution {
+                let outcome = observed_outcome(payload);
+                emit_hook_tool_attribution(payload, &observed, outcome);
+                if outcome == HookOutcome::Failed {
+                    return EMPTY.into();
+                }
+            }
+            // A shell search with no matches can exit 1 and still count for routing.
             if post_tool_outcomes(payload).any(is_error_status) {
                 return EMPTY.into();
             }
-            if !attribution_failed(payload)
-                && let Some(observed) = payload
-                    .get("toolCall")
-                    .and_then(|call| observed_agy_fast_call(call, &workspace_of(payload)))
-            {
-                emit_hook_tool_attribution(payload, &observed);
-            }
-            let marker = match payload.get("toolCall").map_or(Observed::Other, observe) {
+            let marker = match routing {
                 Observed::Search => Some(SEARCH),
                 Observed::AgyFastCli => Some(AGY_FAST),
                 Observed::AgyFastMcp => Some(AGY_FAST_MCP),
@@ -600,6 +606,7 @@ mod tests {
 
     #[test]
     fn observes_searches_agy_fast_calls_and_nothing_else() {
+        let observe = |call: &Value| observe(call, Path::new(".")).0;
         let run =
             |cmd: &str| observe(&json!({"name": "run_command", "args": {"CommandLine": cmd}}));
         assert_eq!(run("rg -n foo src"), Observed::Search);

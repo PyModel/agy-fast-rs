@@ -123,6 +123,16 @@ fn unreadable_store_never_looks_empty_or_produces_a_partial_export() -> TestResu
         assert!(String::from_utf8_lossy(&out.stderr).contains("read errors"));
         assert!(!String::from_utf8_lossy(&out.stdout).contains("No telemetry"));
     }
+    for command in ["summary", "errors"] {
+        let out = telemetry(home.path(), &[command, "--json"])?;
+        assert_incomplete(&out);
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(result["readErrors"], 1);
+        assert_eq!(
+            result.get("summary").unwrap_or(&result)["coverage"],
+            "unavailable"
+        );
+    }
     let doctor = agy(home.path())
         .args(["doctor", "--json"])
         .output_busy_retry()?;
@@ -142,8 +152,9 @@ fn malformed_and_oversized_lines_do_not_hide_later_records() -> TestResult {
     bytes.extend(fs::read(&active)?);
     fs::write(active, bytes)?;
     let out = telemetry(home.path(), &["summary", "--json"])?;
-    assert!(out.status.success(), "{out:?}");
+    assert_incomplete(&out);
     let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["summary"]["coverage"], "partial");
     assert_eq!(report["summary"]["corruptLines"], 2);
     assert_eq!(report["summary"]["calls"], 1);
     assert_eq!(report["sources"][0]["readErrors"], 0);
@@ -307,7 +318,7 @@ fn unresolved_store_is_visible_in_both_reports() -> TestResult {
 }
 
 #[test]
-fn incompatible_records_report_corruption_until_pruned() -> TestResult {
+fn incompatible_records_are_separate_from_malformed_lines_until_pruned() -> TestResult {
     let home = tempfile::tempdir()?;
     let root = home.path();
     let store = root.join("store");
@@ -327,34 +338,44 @@ fn incompatible_records_report_corruption_until_pruned() -> TestResult {
         store.join(HOOK_ATTRIBUTION_SEGMENT_NAME),
         format!("{bad_hook}\n"),
     )?;
-    let summary = || -> Result<Value, Box<dyn std::error::Error>> {
+    let summary = |complete: bool| -> Result<Value, Box<dyn std::error::Error>> {
         let out = telemetry(root, &["summary", "--json"])?;
-        assert!(out.status.success(), "{out:?}");
+        if complete {
+            assert!(out.status.success(), "{out:?}");
+        } else {
+            assert_incomplete(&out);
+        }
         Ok(serde_json::from_slice::<Value>(&out.stdout)?["summary"].clone())
     };
-    let before = summary()?;
+    let before = summary(false)?;
     assert_eq!(before["calls"], 0);
     assert_eq!(before["filesRead"], 2);
-    assert_eq!(before["corruptLines"], 3);
+    assert_eq!(before["corruptLines"], 1);
+    assert_eq!(before["unsupportedLines"], 2);
+    assert_eq!(before["coverage"], "unavailable");
     fs::write(root.join("sample.rs"), "fn example() {}\n")?;
     let out = agy(root)
         .args(["--cli", "slice", "sample.rs:1-1"])
         .output_busy_retry()?;
     assert!(out.status.success(), "{out:?}");
-    let with_call = summary()?;
+    let with_call = summary(false)?;
     assert_eq!(with_call["calls"], 1);
     assert_eq!(with_call["filesRead"], 2);
-    assert_eq!(with_call["corruptLines"], 3);
+    assert_eq!(with_call["corruptLines"], 1);
+    assert_eq!(with_call["unsupportedLines"], 2);
+    assert_eq!(with_call["coverage"], "partial");
     let out = telemetry(root, &["prune", "--all", "--json"])?;
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout)?["removedFiles"],
         2
     );
-    let after = summary()?;
+    let after = summary(true)?;
     assert_eq!(after["calls"], 0);
     assert_eq!(after["filesRead"], 0);
     assert_eq!(after["corruptLines"], 0);
+    assert_eq!(after["unsupportedLines"], 0);
+    assert_eq!(after["coverage"], "complete");
     assert_eq!(fs::read_to_string(&non_segment)?, "keep me\n");
     Ok(())
 }
@@ -379,9 +400,10 @@ fn unsupported_versions_never_enter_a_current_stream() -> TestResult {
     )?;
     fs::write(store.join(ACTIVE_SEGMENT_NAME), data)?;
     let report = telemetry(home.path(), &["summary", "--json"])?;
-    assert!(report.status.success());
+    assert_incomplete(&report);
     let data: Value = serde_json::from_slice(&report.stdout)?;
-    assert_eq!(data["summary"]["corruptLines"], 5);
+    assert_eq!(data["summary"]["corruptLines"], 0);
+    assert_eq!(data["summary"]["unsupportedLines"], 5);
     assert_eq!(data["summary"]["droppedEvents"], 43);
     Ok(())
 }
@@ -399,7 +421,7 @@ fn record_limit_excludes_only_line_endings_and_recovers_at_the_next_line() -> Te
         format!("{padded}\r\n{padded} \n{line}\n"),
     )?;
     let report = telemetry(home.path(), &["summary", "--json"])?;
-    assert!(report.status.success());
+    assert_incomplete(&report);
     let data: Value = serde_json::from_slice(&report.stdout)?;
     assert_eq!(data["summary"]["corruptLines"], 1);
     assert_eq!(data["summary"]["droppedEvents"], 14);
@@ -444,9 +466,72 @@ fn attribution_requires_a_real_hook_and_an_observed_transport() -> TestResult {
     )?;
     fs::write(store.join(HOOK_ATTRIBUTION_SEGMENT_NAME), data)?;
     let report = telemetry(dir.path(), &["summary", "--json"])?;
-    assert!(report.status.success());
+    assert_incomplete(&report);
     let data: Value = serde_json::from_slice(&report.stdout)?;
     assert_eq!(data["summary"]["corruptLines"], 5);
     assert_eq!(data["summary"]["calls"], 0);
+    Ok(())
+}
+
+fn assert_incomplete(out: &Output) {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("incomplete telemetry"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn incompatible_only_and_mixed_stores_never_report_a_clean_window() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    fixture(root, 1)?;
+    let file = root.join("store").join(ACTIVE_SEGMENT_NAME);
+    let current = fs::read_to_string(&file)?;
+    for (records, status, count) in [("", "unavailable", 0), (current.as_str(), "partial", 1)] {
+        let original = format!("{{\"v\":1}}\n{{\"v\":65536,\"tool\":42}}\n{records}");
+        fs::write(&file, &original)?;
+        for command in ["errors", "summary", "slow", "tail", "export"] {
+            let out = telemetry(root, &[command, "--json"])?;
+            assert_incomplete(&out);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("2 unsupported"));
+            if command == "export" {
+                assert_eq!(String::from_utf8(out.stdout)?.lines().count(), count);
+                continue;
+            }
+            let json: Value = serde_json::from_slice(&out.stdout)?;
+            if matches!(command, "slow" | "tail") {
+                assert_eq!(json.as_array().map(Vec::len), Some(count));
+                continue;
+            }
+            let result = if command == "summary" {
+                assert_eq!(json["recommendations"], json!([]));
+                assert_eq!(json["sources"][0]["unsupportedLines"], 2);
+                &json["summary"]
+            } else {
+                &json
+            };
+            assert_eq!(result["errors"], count);
+            assert_eq!(result["coverage"], status);
+            assert_eq!(result["unsupportedLines"], 2);
+            assert_eq!(result["corruptLines"], 0);
+        }
+        let text = telemetry(root, &["errors", "--tool", "read_slices"])?;
+        assert_incomplete(&text);
+        assert!(!String::from_utf8(text.stdout)?.contains("No telemetry errors"));
+        let doctor = agy(root).args(["doctor", "--json"]).output_busy_retry()?;
+        let report: Value = serde_json::from_slice(&doctor.stdout)?;
+        assert_eq!(report["telemetry"]["coverage"], status);
+        assert_eq!(report["telemetry"]["unsupportedLines"], 2);
+        let dashboard = agy(root)
+            .args(["dashboard", "--json"])
+            .output_busy_retry()?;
+        assert!(dashboard.status.success());
+        let snap: Value = serde_json::from_slice(&dashboard.stdout)?;
+        assert_eq!(snap["telemetry"]["summary"]["unsupportedLines"], 2);
+        assert_eq!(snap["telemetry"]["summary"]["coverage"], status);
+        assert_eq!(snap["telemetry"]["sources"][0]["unsupportedLines"], 2);
+        assert_eq!(fs::read_to_string(&file)?, original);
+    }
     Ok(())
 }

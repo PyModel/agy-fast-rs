@@ -447,6 +447,16 @@ pub fn evaluate_benchmark_diagnostics(
     coverage_metrics: Option<&BenchmarkMetrics>,
 ) -> Vec<BenchmarkDiagnostic> {
     let mut diagnostics = Vec::new();
+    if m.multi_file_read_turns >= 2 {
+        diagnostics.push(BenchmarkDiagnostic {
+            code: "multi-file-reads",
+            severity: "info",
+            message: format!(
+                "{} turns used read_file on at least three distinct paths each. For targeted reads, compare one read_slices call with the native calls.",
+                m.multi_file_read_turns
+            ),
+        });
+    }
     if m.edit_file_calls >= 4
         && m.redundant_same_turn_edit_file_calls >= 3
         && u64_to_f64(m.redundant_same_turn_edit_file_calls) / u64_to_f64(m.edit_file_calls) >= 0.25

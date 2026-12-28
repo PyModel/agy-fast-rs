@@ -198,6 +198,8 @@ pub struct BenchmarkMetrics {
     pub multi_same_mcp_turns: u64,
     pub multi_diff_mcp_turns: u64,
     pub multi_run_command_turns: u64,
+    #[serde(default)]
+    pub multi_file_read_turns: u64,
     pub media_loaded_count: u64,
     pub user_media_count: u64,
     pub tool_media_count: u64,
@@ -484,10 +486,6 @@ pub(super) static PLAN_MODE_NOTICE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)\[plan review(?: due)?\]|Plan mode is (?:on|off):").ok());
 pub(super) static NULL_REDIRECT_TARGET_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:/dev/null|nul|\$null)$").ok());
-pub(super) static AGY_FAST_TOOL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[_:./-])(batch_search|apply_edits|read_slices|quick_outline|run_checks)$")
-        .ok()
-});
 pub(super) static TRUNCATED_MARKER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"<truncated \d+ bytes>").ok());
 pub(super) static TRUNCATED_STRIP_RE: LazyLock<Option<Regex>> =
@@ -500,10 +498,6 @@ pub(super) static GIT_TAG_N_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^-n\d*$").ok());
 pub(super) static ENV_ASSIGN_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=").ok());
-pub(super) static FAST_SERVER_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:^|[_:/-])fast$").ok());
-pub(super) static AGY_FAST_SERVER_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)agy-fast").ok());
 pub(super) static LINE_RANGE_HEAD_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)^L?\d+").ok());
 pub(super) static LINE_RANGE_TAIL_RE: LazyLock<Option<Regex>> =
@@ -719,15 +713,8 @@ pub(super) fn unwrap_json_string(val: Option<&Value>) -> String {
 }
 
 pub(super) fn get_call_args(call: &TranscriptToolCall) -> Option<Map<String, Value>> {
-    let raw = call.args.as_ref().or(call.arguments.as_ref())?;
-    match raw {
-        Value::String(s) => match serde_json::from_str::<Value>(s).ok()? {
-            Value::Object(map) => Some(map),
-            _ => None,
-        },
-        Value::Object(map) => Some(map.clone()),
-        _ => None,
-    }
+    crate::utils::mcp_identity::call_arguments(call.args.as_ref(), call.arguments.as_ref())
+        .map(std::borrow::Cow::into_owned)
 }
 
 pub(super) fn get_command_string(args: Option<&Map<String, Value>>) -> String {
