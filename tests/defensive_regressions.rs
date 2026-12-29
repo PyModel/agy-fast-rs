@@ -83,7 +83,12 @@ fn s1_normalize_lexical_and_relative_path_edge_cases() {
 proptest! {
     #[test]
     fn s1_normalize_lexical_is_idempotent_and_no_curdir(
-        parts in prop::collection::vec(prop_oneof!["..", ".", "a", "b", "c"], 0..16),
+        // Literal parts. A bare string is a regular expression here, and "." or ".." as one
+        // makes any character, such as the `\\` that starts a Windows path prefix.
+        parts in prop::collection::vec(
+            prop::sample::select(vec!["..", ".", "a", "b", "c"]),
+            0..16,
+        ),
         abs in any::<bool>(),
     ) {
         let joined = if abs {
