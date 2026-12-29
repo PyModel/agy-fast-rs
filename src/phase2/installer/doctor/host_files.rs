@@ -4,7 +4,7 @@
 //! binary says nothing about the configuration that starts it. Each problem here is one that
 //! leaves the host without the server, the hooks or the whole plugin.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
@@ -162,4 +162,202 @@ pub(super) fn settings_warning(settings: &Path) -> Option<String> {
             settings.display()
         )
     })
+}
+
+/// Diagnostics from Antigravity's global `mcp_config.json` (`<g_root>/config/mcp_config.json`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct GlobalMcpDiagnostics {
+    pub(super) problems: Vec<String>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Path to Antigravity's global `mcp_config.json` under the resolved Gemini root.
+pub(super) fn global_mcp_config_path(g_root: &Path) -> PathBuf {
+    g_root.join("config").join("mcp_config.json")
+}
+
+/// Read-only inspection of Antigravity's global `mcp_config.json`.
+///
+/// Never follows symlinks and never modifies the file. Missing, symlinked, unreadable, or
+/// non-JSON files produce no diagnostics.
+pub(super) fn inspect_global_mcp_config(
+    g_root: &Path,
+    require_enabled: bool,
+) -> GlobalMcpDiagnostics {
+    let path = global_mcp_config_path(g_root);
+    let Some(cfg) = config::read_json_safe(&path) else {
+        return GlobalMcpDiagnostics::default();
+    };
+    inspect_global_mcp_config_map(&cfg, &path, require_enabled)
+}
+
+pub(super) fn inspect_global_mcp_config_map(
+    cfg: &JsonMap,
+    path: &Path,
+    require_enabled: bool,
+) -> GlobalMcpDiagnostics {
+    let mut out = GlobalMcpDiagnostics::default();
+    let server_key = format!("{PLUGIN_NAME}_fast");
+    let Some(server) = cfg
+        .get("mcpServers")
+        .and_then(|servers| servers.get(&server_key))
+        .and_then(Value::as_object)
+    else {
+        return out;
+    };
+    let path_display = path.display();
+    if server.get("disabled").and_then(Value::as_bool) == Some(true) {
+        let message = format!(
+            "{path_display} has the '{server_key}' server disabled (\"disabled\": true), so no session gets its tools; remove \"disabled\": true from mcpServers.{server_key} in {path_display} and start a new session."
+        );
+        if require_enabled {
+            out.problems.push(message);
+        } else {
+            out.warnings.push(message);
+        }
+    }
+    let disabled_tools: Vec<&str> = server
+        .get("disabledTools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|tool| !tool.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !disabled_tools.is_empty() {
+        out.warnings.push(format!(
+            "{path_display} disables {} for '{server_key}', so agents cannot use them; remove those entries from mcpServers.{server_key}.disabledTools in {path_display} and start a new session.",
+            disabled_tools.join(", ")
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::json;
+
+    use super::{
+        GlobalMcpDiagnostics, global_mcp_config_path, inspect_global_mcp_config,
+        inspect_global_mcp_config_map,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn missing_or_invalid_global_mcp_config_produces_no_diagnostics() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(
+            inspect_global_mcp_config(tmp.path(), true),
+            GlobalMcpDiagnostics::default()
+        );
+
+        let path = global_mcp_config_path(tmp.path());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        for content in ["", "{not valid json", "[]", "null"] {
+            fs::write(&path, content)?;
+            assert_eq!(
+                inspect_global_mcp_config(tmp.path(), true),
+                GlobalMcpDiagnostics::default(),
+                "content={content:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_server_reports_problem_or_warning_based_on_require_enabled() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = global_mcp_config_path(tmp.path());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = format!(
+            "\u{feff}{}",
+            json!({
+                "mcpServers": {
+                    "agy-fast_fast": { "disabled": true },
+                    "other_server": { "disabled": true }
+                }
+            })
+        );
+        fs::write(&path, &body)?;
+
+        let required = inspect_global_mcp_config(tmp.path(), true);
+        assert_eq!(required.problems.len(), 1, "{required:?}");
+        assert!(required.warnings.is_empty(), "{required:?}");
+        let msg = &required.problems[0];
+        let path_str = path.to_string_lossy();
+        assert!(msg.contains(path_str.as_ref()), "{msg}");
+        assert!(msg.contains("agy-fast_fast"), "{msg}");
+        assert!(msg.contains("\"disabled\": true"), "{msg}");
+        assert!(msg.contains("mcpServers.agy-fast_fast"), "{msg}");
+
+        let optional = inspect_global_mcp_config(tmp.path(), false);
+        assert!(optional.problems.is_empty(), "{optional:?}");
+        assert_eq!(optional.warnings, required.problems);
+        assert_eq!(fs::read_to_string(&path)?, body);
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_tools_and_enabled_server_cases() -> TestResult {
+        let path = std::path::Path::new("/tmp/gemini/config/mcp_config.json");
+        let enabled = json!({
+            "mcpServers": {
+                "agy-fast_fast": { "disabled": false, "disabledTools": [] },
+                "fast": { "disabled": true }
+            }
+        });
+        let enabled_map = enabled.as_object().ok_or("expected object")?;
+        assert_eq!(
+            inspect_global_mcp_config_map(enabled_map, path, true),
+            GlobalMcpDiagnostics::default()
+        );
+
+        let hidden = json!({
+            "mcpServers": {
+                "agy-fast_fast": {
+                    "disabledTools": ["apply_edits", "", "  ", 42, "batch_search"]
+                }
+            }
+        });
+        let hidden_map = hidden.as_object().ok_or("expected object")?;
+        let diag = inspect_global_mcp_config_map(hidden_map, path, true);
+        assert!(diag.problems.is_empty(), "{diag:?}");
+        assert_eq!(diag.warnings.len(), 1, "{diag:?}");
+        assert!(diag.warnings[0].contains("apply_edits, batch_search"));
+        assert!(diag.warnings[0].contains("mcp_config.json"));
+        assert!(diag.warnings[0].contains("agy-fast_fast"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_global_mcp_config_is_not_followed() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let outside = tmp.path().join("outside.json");
+        fs::write(
+            &outside,
+            r#"{"mcpServers":{"agy-fast_fast":{"disabled":true}}}"#,
+        )?;
+        let path = global_mcp_config_path(tmp.path());
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(&outside, &path)?;
+        assert_eq!(
+            inspect_global_mcp_config(tmp.path(), true),
+            GlobalMcpDiagnostics::default()
+        );
+        Ok(())
+    }
 }

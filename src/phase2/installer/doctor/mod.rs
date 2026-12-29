@@ -524,7 +524,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     let (eff, saved, env_ov) = (&cfg_res.effective, &cfg_res.saved, &cfg_res.env_overrides);
     let es = |k: &str, d: &'static str| eff.get(k).and_then(Value::as_str).unwrap_or(d);
     let (eff_auto, eff_chan, eff_repo, eff_edits, eff_load, eff_prof, eff_rules) = (
-        es("autoUpdate", "notify"),
+        es("autoUpdate", "auto"),
         es("channel", "release"),
         es("repoUrl", DEFAULT_REPO_URL),
         es("editsFormat", "auto"),
@@ -620,6 +620,18 @@ pub(crate) fn run_doctor_with_agy_probe(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| home.join(".gemini"), |g| resolve_path(g, None));
+    if !opts.is_custom_target {
+        let global_mcp = host_files::inspect_global_mcp_config(&g_root, opts.require_enabled);
+        problems.extend(global_mcp.problems);
+        warnings.extend(global_mcp.warnings);
+    }
+    let is_symlink = lstat.file_type().is_symlink();
+    let install_kind = if is_symlink {
+        updater::InstallKind::Symlink
+    } else {
+        updater::detect_install_kind(target_dir, &updater::current_env())
+    };
+    warnings.extend(install_kind_warning(install_kind, &scope));
     let has_acp = agy_cli::acp_host_present(
         &discovered,
         host_label,
@@ -722,7 +734,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         "ok": ok, "runtime": live_version.as_deref().map(|v| format!("rust-{v}")),
         "versions": versions::versions_json(ver_status, live_version.as_deref(), manifest_ver, &repair), "ripgrep": explicit_rg.is_some() || has_rg,
         "agyCli": agy_probe.available, "agyCliVersion": agy_probe.version,
-        "targetDir": target_str, "installed": true, "brokenSymlink": false, "notDirectory": false,
+        "targetDir": target_str, "installKind": install_kind.as_str(), "installed": true, "brokenSymlink": false, "notDirectory": false,
         "error": (!probe_errs.is_empty()).then(|| probe_errs.join("; ")), "mcpError": mcp_err, "hookError": hook_err, "problems": problems, "warnings": warnings, "version": ver,
         "mcpCommand": (!mcp_cmd.is_empty()).then_some(mcp_cmd.as_str()), "mcpCommandUnexpandedVar": unexpanded,
         "mcpTools": mcp_tools, "hookLatencyMs": hook_ms, "hookBytes": hook_err.is_none().then_some(hook_bytes), "hookProbeMode": hook_mode,
@@ -760,8 +772,8 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else if print_t {
         doctor_report::print_doctor_text_report(
             &report,
-            (target_dir, &scope),
-            lstat.file_type().is_symlink(),
+            &scope,
+            (install_kind, is_symlink),
             explicit_rg.as_deref(),
             (&missing, &unexpected),
             opts.check_storage,
@@ -769,4 +781,81 @@ pub(crate) fn run_doctor_with_agy_probe(
         );
     }
     Ok(DoctorOutcome { ok, report, scope })
+}
+
+fn install_kind_warning(kind: updater::InstallKind, scope: &str) -> Option<String> {
+    match kind {
+        updater::InstallKind::GitClone => Some(format!(
+            "Plugin directory is a git clone (e.g. from 'agy plugin install <url>') and has no bundled auto-updating copy yet; run 'agy-fast update{scope}' (or wait for background auto-update) to convert it into a native bundle."
+        )),
+        updater::InstallKind::GitDirty => Some(if scope.is_empty() {
+            format!(
+                "Plugin directory is a git repository with local changes, so automatic updates cannot run; move it away or run 'agy plugin uninstall {PLUGIN_NAME}' and reinstall via scripts/install.sh (or scripts/install.ps1 on Windows)."
+            )
+        } else {
+            format!(
+                "Plugin directory is a git repository with local changes, so automatic updates cannot run; move it away, then run 'agy-fast install{scope} --force'."
+            )
+        }),
+        updater::InstallKind::Copied
+        | updater::InstallKind::Symlink
+        | updater::InstallKind::DevSource => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_kind_warning;
+    use crate::phase2::updater::InstallKind;
+
+    #[test]
+    fn install_kind_warning_handles_git_clone_and_git_dirty() {
+        assert_eq!(install_kind_warning(InstallKind::Copied, ""), None);
+        assert_eq!(install_kind_warning(InstallKind::Symlink, ""), None);
+        assert_eq!(install_kind_warning(InstallKind::DevSource, ""), None);
+
+        let clone_global = install_kind_warning(InstallKind::GitClone, "");
+        assert!(clone_global.is_some());
+        let clone_msg = clone_global.unwrap_or_default();
+        assert!(clone_msg.contains("git clone"), "{clone_msg}");
+        assert!(
+            clone_msg.contains("agy plugin install <url>"),
+            "{clone_msg}"
+        );
+        assert!(clone_msg.contains("'agy-fast update'"), "{clone_msg}");
+        assert!(clone_msg.contains("native bundle"), "{clone_msg}");
+
+        let clone_project = install_kind_warning(InstallKind::GitClone, " --project \"/tmp/ws\"");
+        let clone_project_msg = clone_project.unwrap_or_default();
+        assert!(
+            clone_project_msg.contains("'agy-fast update --project \"/tmp/ws\"'"),
+            "{clone_project_msg}"
+        );
+
+        let dirty = install_kind_warning(InstallKind::GitDirty, "");
+        assert!(dirty.is_some());
+        let dirty_msg = dirty.unwrap_or_default();
+        assert!(dirty_msg.contains("local changes"), "{dirty_msg}");
+        assert!(
+            dirty_msg.contains("automatic updates cannot run"),
+            "{dirty_msg}"
+        );
+        assert!(
+            dirty_msg.contains("'agy plugin uninstall agy-fast'"),
+            "{dirty_msg}"
+        );
+        assert!(dirty_msg.contains("scripts/install.sh"), "{dirty_msg}");
+        assert!(dirty_msg.contains("scripts/install.ps1"), "{dirty_msg}");
+
+        let dirty_project = install_kind_warning(InstallKind::GitDirty, " --project \"/tmp/ws\"");
+        let dirty_project_msg = dirty_project.unwrap_or_default();
+        assert!(
+            !dirty_project_msg.contains("agy plugin uninstall"),
+            "non-global scope must not suggest global agy plugin uninstall: {dirty_project_msg}"
+        );
+        assert!(
+            dirty_project_msg.contains("'agy-fast install --project \"/tmp/ws\" --force'"),
+            "{dirty_project_msg}"
+        );
+    }
 }

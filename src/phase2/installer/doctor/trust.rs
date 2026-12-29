@@ -15,15 +15,40 @@ use crate::utils::fs_utils::{relative_path, to_posix_path};
 fn is_safe_system_bin_dir(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        matches!(
-            dir.to_string_lossy().as_ref(),
+        let raw = dir.to_string_lossy();
+        if matches!(
+            raw.as_ref(),
             "/usr/local/bin"
                 | "/opt/homebrew/bin"
                 | "/usr/bin"
                 | "/bin"
                 | "/home/linuxbrew/.linuxbrew/bin"
                 | "/opt/local/bin"
-        )
+        ) {
+            return true;
+        }
+        // Homebrew symlinks `/opt/homebrew/bin/agy-fast-mcp` into `../Cellar/<formula>/<ver>/bin/`.
+        for cellar_prefix in [
+            "/opt/homebrew/Cellar/",
+            "/usr/local/Cellar/",
+            "/home/linuxbrew/.linuxbrew/Cellar/",
+        ] {
+            if let Some(rest) = raw.strip_prefix(cellar_prefix) {
+                let mut parts = rest.split('/');
+                if let (Some(formula), Some(version), Some("bin"), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                    && !formula.is_empty()
+                    && !version.is_empty()
+                    && formula != "."
+                    && formula != ".."
+                    && version != "."
+                    && version != ".."
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
     #[cfg(not(unix))]
     {
@@ -251,7 +276,10 @@ pub(super) fn resolve_trusted_hook_executable(
                     home.join(".cargo/bin").join(exe_name),
                 ]);
             }
-            found = bins.into_iter().find(|b| is_executable_file(b));
+            found = bins
+                .into_iter()
+                .find(|b| is_executable_file(b))
+                .or_else(|| super::super::find_executable_on_path("agy-fast-mcp"));
         }
         return match found {
             Some(exe) if is_trusted(&exe) => Ok(exe),
@@ -301,5 +329,30 @@ mod tests {
         fs::copy(&cur, &copy)?;
         assert!(matches_running_exe(&fs::canonicalize(&copy)?));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_system_bin_dir_accepts_homebrew_cellar_and_rejects_escape() {
+        assert!(is_safe_system_bin_dir(Path::new("/opt/homebrew/bin")));
+        assert!(is_safe_system_bin_dir(Path::new(
+            "/opt/homebrew/Cellar/agy-fast-rs/0.14.0/bin"
+        )));
+        assert!(is_safe_system_bin_dir(Path::new(
+            "/usr/local/Cellar/agy-fast-rs/0.14.0/bin"
+        )));
+        assert!(is_safe_system_bin_dir(Path::new(
+            "/home/linuxbrew/.linuxbrew/Cellar/agy-fast-rs/0.14.0/bin"
+        )));
+        assert!(!is_safe_system_bin_dir(Path::new(
+            "/opt/homebrew/Cellar/agy-fast-rs/bin"
+        )));
+        assert!(!is_safe_system_bin_dir(Path::new(
+            "/opt/homebrew/Cellar/agy-fast-rs/0.14.0/libexec/bin"
+        )));
+        assert!(!is_safe_system_bin_dir(Path::new(
+            "/opt/homebrew/Cellar/../tmp/bin"
+        )));
+        assert!(!is_safe_system_bin_dir(Path::new("/tmp/bin")));
     }
 }
