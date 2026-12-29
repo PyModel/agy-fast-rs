@@ -107,6 +107,7 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         check_only,
         force: opts.force,
         background: false,
+        is_custom_target: opts.is_custom_target,
         channel: ch,
         repo_url: repo.clone(),
         timeout_ms: Some(60_000),
@@ -128,10 +129,8 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             if !opts.quiet {
                 println!("{}", check.message);
             }
-            let managed = matches!(
-                check.install_kind,
-                InstallKind::Copied | InstallKind::GitClone
-            );
+            let managed = check.install_kind == InstallKind::Copied
+                || (check.install_kind == InstallKind::GitClone && !opts.is_custom_target);
             let label = check.latest_version.as_deref().map_or_else(
                 || "latest".into(),
                 |lv| {

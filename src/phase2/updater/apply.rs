@@ -289,7 +289,8 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let has_native_bin =
             fs::symlink_metadata(crate::phase2::installer::native_binary_path(&plugin_dir))
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-        let convert_clone = kind == InstallKind::GitClone
+        let allow_clone_convert = kind == InstallKind::GitClone && !opts.is_custom_target;
+        let convert_clone = allow_clone_convert
             && channel == super::types::UpdateChannel::Release
             && !has_native_bin
             && remote
@@ -314,7 +315,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     None,
-                    saved.skip_is_spent(&cur),
+                    saved.skip_is_spent(&cur, false),
                 ))
             })?;
             return Ok(UpdateRunResult::from_remote(
@@ -340,10 +341,12 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let is_held = is_hold_time
             && prev.available_reason.as_deref() == Some(PROMPT_HOLD)
             && prev.available_version == remote.version;
+        let custom_target_clone = kind == InstallKind::GitClone && opts.is_custom_target;
         let notify_only = opts.check_only
             || skipped_bg
             || (unattended && is_held)
             || (opts.background && settings.mode == AutoUpdateMode::Notify)
+            || (opts.background && custom_target_clone)
             || matches!(
                 kind,
                 InstallKind::Symlink | InstallKind::GitDirty | InstallKind::DevSource
@@ -353,6 +356,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 InstallKind::Symlink => Some("linked dev install"),
                 InstallKind::GitDirty => Some("git clone with local changes"),
                 InstallKind::DevSource => Some("local source repo"),
+                InstallKind::GitClone if opts.is_custom_target => Some("custom target git clone"),
                 InstallKind::Copied | InstallKind::GitClone if skipped_bg => Some(SKIPPED_BY_USER),
                 InstallKind::Copied | InstallKind::GitClone
                     if opts.background && settings.mode == AutoUpdateMode::Notify =>
@@ -383,7 +387,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     Some((kind, reason)),
-                    is_outdated || saved.skip_is_spent(&cur),
+                    is_outdated || saved.skip_is_spent(&cur, convert_clone),
                 ))
             })?;
             let suf = reason.map_or_else(String::new, |r| format!(" ({r})"));
@@ -414,14 +418,14 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             ));
         }
 
-        if kind != InstallKind::GitClone && !is_native_rust_plugin_install(&plugin_dir) {
+        if kind == InstallKind::Copied && !is_native_rust_plugin_install(&plugin_dir) {
             return Err(format!(
                 "Refusing to update non-native plugin directory '{}': missing native binary (reinstall via `agy-fast-mcp install --force`).",
                 plugin_dir.display()
             ));
         }
         let safe_repo = validate_repo_url(repo_url)?;
-        if matches!(kind, InstallKind::Copied | InstallKind::GitClone)
+        if (kind == InstallKind::Copied || allow_clone_convert)
             && remote.version.is_some()
             && let Some(slug) = extract_github_slug(&safe_repo)
             && !native_update::candidate_release_archive_names().is_empty()
@@ -469,7 +473,12 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             || format!("branch '{}'", remote.git_ref),
             |v| format!("v{cur} -> v{v}"),
         );
-        let manual_msg = if kind == InstallKind::GitClone {
+        let manual_msg = if custom_target_clone {
+            format!(
+                "Update available ({label}), but automatic git-clone conversion is disabled for custom --target directories ('{}'). Update the clone manually or reinstall into a clean bundle directory.",
+                plugin_dir.display()
+            )
+        } else if kind == InstallKind::GitClone {
             format!(
                 "Update available ({label}), but automatic conversion of a git clone requires a published GitHub release tag on the 'release' channel. Switch with `agy-fast config --channel release` or reinstall via GitHub Releases ({NATIVE_RELEASES_URL})."
             )

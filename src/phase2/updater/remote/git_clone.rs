@@ -183,11 +183,44 @@ fn build_git_command(
     cmd
 }
 
-fn run_hardened_git(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Option<Vec<u8>> {
+/// Parses `git ls-files -v -z` output and returns `true` only when at least one tracked file is
+/// present and every index entry has the normal `H ` state (rejecting `h` assume-unchanged, `S`
+/// skip-worktree, and other index flags that can hide tracked working-tree edits from `git status`).
+pub(super) fn is_clean_ls_files_v_z(stdout: &[u8]) -> bool {
+    if stdout.is_empty() || !stdout.ends_with(&[0]) {
+        return false;
+    }
+    let Some(body) = stdout.get(..stdout.len() - 1) else {
+        return false;
+    };
+    if body.is_empty() {
+        return false;
+    }
+    body.split(|&b| b == 0)
+        .all(|record| record.len() > 2 && record.starts_with(b"H "))
+}
+
+fn run_hardened_git_checked(
+    plugin_dir: &Path,
+    env: &EnvMap,
+    subcommand_args: &[&str],
+    require_empty_stderr: bool,
+) -> Option<Vec<u8>> {
     let git_exe = resolve_git_executable(env)?;
     let mut cmd = build_git_command(&git_exe, plugin_dir, env, subcommand_args);
     let cap = agy_cli::spawn_and_capture(&mut cmd, None, GIT_CLEAN_TIMEOUT, "git").ok()?;
-    cap.status.success().then_some(cap.stdout)
+    if !cap.status.success()
+        || cap.stdout_truncated
+        || cap.stderr_truncated
+        || (require_empty_stderr && !cap.stderr.is_empty())
+    {
+        return None;
+    }
+    Some(cap.stdout)
+}
+
+fn run_hardened_git(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Option<Vec<u8>> {
+    run_hardened_git_checked(plugin_dir, env, subcommand_args, false)
 }
 
 fn has_no_linked_worktrees(dot_git: &Path) -> bool {
@@ -207,66 +240,13 @@ fn has_no_local_only_commits(resolved: &Path, env: &EnvMap) -> bool {
     ) else {
         return false;
     };
-    let has_remote_refs = !String::from_utf8_lossy(&remotes_ref_out).trim().is_empty();
-    if has_remote_refs {
-        let Some(unpushed) = run_hardened_git(
-            resolved,
-            env,
-            &[
-                "rev-list",
-                "HEAD",
-                "--all",
-                "--not",
-                "--remotes",
-                "--max-count=1",
-            ],
-        ) else {
-            return false;
-        };
-        return String::from_utf8_lossy(&unpushed).trim().is_empty();
-    }
-
-    // Tag-only clones (`git clone --depth 1 --branch vX.Y.Z` or `--single-branch --branch vX.Y.Z`)
-    // have no `refs/remotes/`. Accept them only when every fail-closed invariant holds: a remote
-    // URL is configured, no local branches exist, `HEAD` matches an exact tag, and no commits
-    // exist outside tags.
-    let Some(remote_urls) = run_hardened_git(
-        resolved,
-        env,
-        &["config", "--get-regexp", r"^remote\..*\.url$"],
-    ) else {
-        return false;
-    };
-    if String::from_utf8_lossy(&remote_urls).trim().is_empty() {
+    if String::from_utf8_lossy(&remotes_ref_out).trim().is_empty() {
+        // Without remote-tracking refs (for example a detached tag-only clone), offline Git
+        // cannot prove that local tags or HEAD were fetched from a remote rather than created
+        // locally. Fail closed so local commits or tags are never deleted.
         return false;
     }
-    let Some(heads) = run_hardened_git(resolved, env, &["for-each-ref", "--count=1", "refs/heads"])
-    else {
-        return false;
-    };
-    if !String::from_utf8_lossy(&heads).trim().is_empty() {
-        return false;
-    }
-    if run_hardened_git(
-        resolved,
-        env,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-    )
-    .is_none()
-    {
-        return false;
-    }
-    let Some(exact_tag) = run_hardened_git(
-        resolved,
-        env,
-        &["describe", "--tags", "--exact-match", "HEAD"],
-    ) else {
-        return false;
-    };
-    if String::from_utf8_lossy(&exact_tag).trim().is_empty() {
-        return false;
-    }
-    let Some(untagged) = run_hardened_git(
+    let Some(unpushed) = run_hardened_git(
         resolved,
         env,
         &[
@@ -274,13 +254,13 @@ fn has_no_local_only_commits(resolved: &Path, env: &EnvMap) -> bool {
             "HEAD",
             "--all",
             "--not",
-            "--tags",
+            "--remotes",
             "--max-count=1",
         ],
     ) else {
         return false;
     };
-    String::from_utf8_lossy(&untagged).trim().is_empty()
+    String::from_utf8_lossy(&unpushed).trim().is_empty()
 }
 
 /// Authoritative fail-closed check proving `plugin_dir` is a clean `agy-fast` git clone that can
@@ -346,7 +326,7 @@ pub(crate) fn is_clean_plugin_git_clone_with_env(plugin_dir: &Path, env: &EnvMap
         return false;
     }
 
-    let Some(status_out) = run_hardened_git(
+    let Some(status_out) = run_hardened_git_checked(
         &resolved,
         env,
         &[
@@ -357,10 +337,19 @@ pub(crate) fn is_clean_plugin_git_clone_with_env(plugin_dir: &Path, env: &EnvMap
             "--ignored",
             "--ignore-submodules=none",
         ],
+        true,
     ) else {
         return false;
     };
     if !is_clean_porcelain_z_status(&status_out) {
+        return false;
+    }
+
+    let Some(ls_out) = run_hardened_git_checked(&resolved, env, &["ls-files", "-v", "-z"], true)
+    else {
+        return false;
+    };
+    if !is_clean_ls_files_v_z(&ls_out) {
         return false;
     }
 
@@ -416,6 +405,28 @@ mod tests {
                 !is_clean_porcelain_z_status(dirty),
                 "must reject status: {:?}",
                 String::from_utf8_lossy(dirty)
+            );
+        }
+    }
+
+    #[test]
+    fn ls_files_v_z_rejects_assume_unchanged_and_skip_worktree_flags() {
+        assert!(is_clean_ls_files_v_z(b"H plugin.json\0H README.md\0"));
+        for bad in [
+            &b""[..],
+            b"\0",
+            b"H plugin.json",
+            b"H \0",
+            b"h README.md\0",
+            b"S README.md\0",
+            b"H plugin.json\0h README.md\0",
+            b"H plugin.json\0S README.md\0",
+            b"M README.md\0",
+        ] {
+            assert!(
+                !is_clean_ls_files_v_z(bad),
+                "must reject ls-files output: {:?}",
+                String::from_utf8_lossy(bad)
             );
         }
     }

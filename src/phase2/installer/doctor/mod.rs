@@ -620,7 +620,7 @@ pub(crate) fn run_doctor_with_agy_probe(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| home.join(".gemini"), |g| resolve_path(g, None));
-    if !opts.is_custom_target {
+    if is_global {
         let global_mcp = host_files::inspect_global_mcp_config(&g_root, opts.require_enabled);
         problems.extend(global_mcp.problems);
         warnings.extend(global_mcp.warnings);

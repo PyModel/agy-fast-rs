@@ -176,48 +176,6 @@ fn copy_staged_tree(src_root: &Path, dst_root: &Path) -> Result<(), String> {
     walk(src_root, src_root, dst_root)
 }
 
-fn snapshot_local_rules_strict(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>, String> {
-    let (preserved, skipped) = rules::snapshot_local_rule_files(dir);
-    if skipped.is_empty() {
-        return Ok(preserved);
-    }
-    let names: Vec<String> = skipped
-        .iter()
-        .map(|s| format!("rules/{} ({})", s.name, s.reason))
-        .collect();
-    Err(format!(
-        "Refusing to convert {}, because this would delete local rules that cannot be copied: {}. Move them out of that directory, then run the command again.",
-        dir.display(),
-        names.join(", ")
-    ))
-}
-
-fn same_local_rules(a: &[rules::PreservedLocalRule], b: &[rules::PreservedLocalRule]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.name == y.name && x.content == y.content && x.mode == y.mode)
-}
-
-fn clear_local_rule_files(stage_dir: &Path) -> Result<(), String> {
-    let rules_dir = stage_dir.join("rules");
-    let Ok(entries) = fs::read_dir(&rules_dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.to_ascii_lowercase().ends_with(".local.md") {
-            fs::remove_file(entry.path()).map_err(|e| {
-                format!(
-                    "Failed to refresh staged local rule {}: {e}",
-                    entry.path().display()
-                )
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn parent_or_dot(p: &Path) -> &Path {
     p.parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -247,7 +205,7 @@ pub(super) fn swap_git_clone_bundle(
     stage: &Path,
     ctx: &NativeUpdateContext<'_>,
 ) -> Result<SwapOutcome, String> {
-    let preserved = snapshot_local_rules_strict(ctx.plugin_dir)?;
+    let preserved = rules::snapshot_local_rules_strict(ctx.plugin_dir, "convert")?;
     let parent = parent_or_dot(ctx.plugin_dir);
     let base = ctx.plugin_dir.file_name().map_or_else(
         || PLUGIN_NAME.to_owned(),
@@ -305,10 +263,9 @@ pub(super) fn swap_git_clone_bundle(
             ctx.plugin_dir.display()
         ));
     }
-    let latest_rules = snapshot_local_rules_strict(ctx.plugin_dir)?;
-    if !same_local_rules(&preserved, &latest_rules) {
-        clear_local_rule_files(swap_stage.path())?;
-        let _ = rules::restore_local_rule_files(swap_stage.path(), &latest_rules)?;
+    let latest_rules = rules::snapshot_local_rules_strict(ctx.plugin_dir, "convert")?;
+    if !rules::same_local_rules(&preserved, &latest_rules) {
+        let _ = rules::refresh_staged_local_rules(swap_stage.path(), &latest_rules)?;
     }
 
     let backup = backup_path_for(ctx.plugin_dir);

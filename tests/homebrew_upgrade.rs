@@ -223,12 +223,29 @@ fn a_clean_git_clone_gets_the_early_homebrew_check_and_a_dirty_clone_does_not() 
     let origin = setup.root.path().join("origin");
     fs::create_dir_all(&origin)?;
     let run_git = |cwd: &Path, args: &[&str]| -> TestResult {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"])
             .args(args)
             .current_dir(cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .output_busy_retry()?;
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd.output_busy_retry()?;
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",

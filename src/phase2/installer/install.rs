@@ -275,19 +275,7 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
 ///
 /// Fails when a local rule cannot be copied, because the replacement would delete it.
 fn rules_to_keep(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>, String> {
-    let (preserved, skipped) = rules::snapshot_local_rule_files(dir);
-    if skipped.is_empty() {
-        return Ok(preserved);
-    }
-    let names: Vec<String> = skipped
-        .iter()
-        .map(|s| format!("rules/{} ({})", s.name, s.reason))
-        .collect();
-    Err(format!(
-        "Refusing to replace {}, because this would delete local rules that cannot be copied: {}. Move them out of that directory, then run the command again.",
-        dir.display(),
-        names.join(", ")
-    ))
+    rules::snapshot_local_rules_strict(dir, "replace")
 }
 
 struct StageReq<'a> {
@@ -295,9 +283,27 @@ struct StageReq<'a> {
     dst: &'a Path,
     prefs: &'a config::ResolvedInstallPrefs,
     preserved: &'a [rules::PreservedLocalRule],
+    allow_clean_global_git_clone: bool,
     in_place_fallback: bool,
     prefer_agy: bool,
     quiet: bool,
+}
+
+/// Re-validates the target and refreshes preserved `rules/*.local.md` inside `stage_dir`
+/// immediately before a destructive replacement (`agy plugin install` or atomic backup rename).
+fn refresh_target_before_replace(
+    req: &StageReq<'_>,
+    stage_dir: &Path,
+    preserved: &mut Vec<rules::PreservedLocalRule>,
+    restored: &mut Vec<String>,
+) -> Result<(), String> {
+    assert_removable_target_with_mode(req.dst, req.allow_clean_global_git_clone)?;
+    let latest = rules_to_keep(req.dst)?;
+    if !rules::same_local_rules(&latest, preserved) {
+        *restored = rules::refresh_staged_local_rules(stage_dir, &latest)?;
+        *preserved = latest;
+    }
+    Ok(())
 }
 
 fn same_file_bytes(a: &Path, b: &Path) -> bool {
@@ -366,7 +372,8 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
         &req.prefs.rules_profile,
         def_rules.as_deref(),
     )?;
-    let (restored, _) = rules::restore_local_rule_files(stage.path(), req.preserved)?;
+    let mut preserved = req.preserved.to_vec();
+    let (mut restored, _) = rules::restore_local_rule_files(stage.path(), &preserved)?;
 
     #[cfg(unix)]
     {
@@ -380,6 +387,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
 
     let mut agy_fallback = None;
     if req.prefer_agy {
+        refresh_target_before_replace(req, stage.path(), &mut preserved, &mut restored)?;
         match agy_cli::install_plugin_via_agy(stage.path()) {
             Ok(())
                 if verify_agy_materialized(stage.path(), req.dst, &restored)
@@ -395,6 +403,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
         }
     }
 
+    refresh_target_before_replace(req, stage.path(), &mut preserved, &mut restored)?;
     let backup = backup_path_for(req.dst);
     let has_existing = lstat_safe(req.dst).is_some();
     if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {
@@ -509,6 +518,7 @@ fn replace_isolated(
         dst: dir,
         prefs,
         preserved: &preserved,
+        allow_clean_global_git_clone: false,
         in_place_fallback: false,
         prefer_agy: false,
         quiet,
@@ -641,6 +651,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             dst: &dst,
             prefs: &prefs,
             preserved: &preserved,
+            allow_clean_global_git_clone: is_global,
             in_place_fallback: true,
             prefer_agy: is_global && !opts.skip_enable && agy_probe.available,
             quiet: opts.quiet,

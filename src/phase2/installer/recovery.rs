@@ -210,8 +210,11 @@ fn leftovers(dst: &Path) -> Vec<Leftover> {
             let meta = lstat_safe(&path)?;
             let is_own_dir =
                 meta.is_dir() && !meta.file_type().is_symlink() && is_owned_by_current_user(&meta);
-            let is_plugin =
-                has_only_bundle_entries(&path) || assert_removable_target(&path).is_ok();
+            let is_clone_backup =
+                kind == LeftoverKind::Backup && updater::is_clean_plugin_git_clone(&path);
+            let is_plugin = has_only_bundle_entries(&path)
+                || assert_removable_target(&path).is_ok()
+                || is_clone_backup;
             (is_own_dir && is_plugin).then_some(Leftover { path, kind })
         })
         .collect()
@@ -219,7 +222,9 @@ fn leftovers(dst: &Path) -> Vec<Leftover> {
 
 /// The local rules in `dir` that the plugin at `dst` does not have with the same content.
 fn unsaved_rules(dir: &Path, dst: &Path) -> Vec<String> {
-    let (rules, unreadable) = rules::snapshot_local_rule_files(dir);
+    let Ok((rules, unreadable)) = rules::snapshot_local_rule_files_checked(dir) else {
+        return vec!["rules/ (unreadable)".to_owned()];
+    };
     let is_saved = |rule: &rules::PreservedLocalRule| {
         fs::read(dst.join("rules").join(&rule.name)).is_ok_and(|bytes| bytes == rule.content)
     };
@@ -269,7 +274,9 @@ pub(super) fn clean_up_interrupted_install(
     for leftover in found {
         let unsaved = unsaved_rules(&leftover.path, dst);
         if unsaved.is_empty() {
-            let _ = delete_plugin_tree(&leftover.path);
+            let _ = delete_plugin_tree(&leftover.path).or_else(|_| {
+                super::super::native_update::remove_dir_all_clearing_readonly(&leftover.path)
+            });
         } else if !quiet {
             eprintln!(
                 "Warning: kept {} from an interrupted install, because the plugin does not have its local rules ({}). Copy what you need into the rules directory of the plugin, then delete it.",
@@ -379,7 +386,9 @@ pub(super) fn delete_parked_programs() {
 /// Removes what interrupted installs left beside `dst`.
 pub(super) fn remove_leftovers(_lock: &PluginLock, dst: &Path) {
     for leftover in leftovers(dst) {
-        let _ = delete_plugin_tree(&leftover.path);
+        let _ = delete_plugin_tree(&leftover.path).or_else(|_| {
+            super::super::native_update::remove_dir_all_clearing_readonly(&leftover.path)
+        });
     }
     #[cfg(windows)]
     delete_parked_siblings(dst);

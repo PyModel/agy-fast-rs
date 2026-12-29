@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::installer::{
-    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, mcp_config, rules,
+    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, lstat_safe, mcp_config, rules,
     tool_profile_tools_or_default,
 };
 pub use super::updater::parse_archive_checksums;
@@ -259,6 +259,7 @@ fn changes_prompt(
     stage: &Path,
     staged_tools: &[Value],
     live: &Path,
+    install_kind: InstallKind,
     enabled: &[&str],
     env: &EnvMap,
 ) -> bool {
@@ -275,7 +276,14 @@ fn changes_prompt(
     let Ok(root) = fs::canonicalize(live) else {
         return false;
     };
-    let server = root.join("bin").join(NATIVE_BIN_NAME);
+    let bin_dir = root.join("bin");
+    let server = bin_dir.join(NATIVE_BIN_NAME);
+    if install_kind == InstallKind::GitClone
+        && lstat_safe(&bin_dir).is_none_or(|m| m.is_dir() && !m.file_type().is_symlink())
+        && lstat_safe(&server).is_none()
+    {
+        return has_other_file;
+    }
     if !fs::canonicalize(&server).is_ok_and(|real| real == server) {
         return false;
     }
@@ -455,6 +463,7 @@ pub(crate) fn apply_native_release_update(
             &stage,
             &staged_tools,
             ctx.plugin_dir,
+            ctx.install_kind,
             tool_profile_tools_or_default(live.tool_profile.as_str()),
             ctx.env,
         )
@@ -558,7 +567,7 @@ pub(crate) fn apply_native_release_update(
             &next_ver,
             ctx.remote,
             known,
-            saved.skip_is_spent(&next_ver),
+            saved.skip_is_spent(&next_ver, false),
         ))
     });
     let warn = match receipt {
@@ -712,7 +721,14 @@ mod tests {
 
         fs::create_dir(&bin)?;
         std::os::unix::fs::symlink(&script, bin.join(NATIVE_BIN_NAME))?;
-        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!changes_prompt(
+            &stage,
+            &[],
+            &live,
+            InstallKind::Copied,
+            &[],
+            &EnvMap::new()
+        ));
         assert!(!marker.exists(), "linked file");
 
         fs::remove_dir_all(&bin)?;
@@ -720,8 +736,54 @@ mod tests {
         fs::create_dir(&outside)?;
         fs::copy(&script, outside.join(NATIVE_BIN_NAME))?;
         std::os::unix::fs::symlink(&outside, &bin)?;
-        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!changes_prompt(
+            &stage,
+            &[],
+            &live,
+            InstallKind::Copied,
+            &[],
+            &EnvMap::new()
+        ));
         assert!(!marker.exists(), "linked folder");
+        Ok(())
+    }
+
+    #[test]
+    fn source_only_git_clone_preserves_prompt_file_change_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let live = tmp.path().join("live-clone");
+        let stage = tmp.path().join("stage");
+        for rel in PROMPT_FILES {
+            for (root, text) in [(&live, "v1"), (&stage, "v1")] {
+                let p = root.join(rel);
+                fs::create_dir_all(p.parent().ok_or("no parent")?)?;
+                fs::write(p, text)?;
+            }
+        }
+        assert!(
+            !changes_prompt(
+                &stage,
+                &[],
+                &live,
+                InstallKind::GitClone,
+                &[],
+                &EnvMap::new()
+            ),
+            "unchanged prompt files in a source-only clone must not trigger prompt hold"
+        );
+        fs::write(stage.join("rules/AGENTS.md"), "v2 changed rules")?;
+        assert!(
+            changes_prompt(
+                &stage,
+                &[],
+                &live,
+                InstallKind::GitClone,
+                &[],
+                &EnvMap::new()
+            ),
+            "changed rules/AGENTS.md in a source-only clone must trigger prompt hold"
+        );
         Ok(())
     }
 

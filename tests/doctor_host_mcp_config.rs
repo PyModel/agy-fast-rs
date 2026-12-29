@@ -310,6 +310,44 @@ fn doctor_custom_target_ignores_global_mcp_config() -> TestResult {
 }
 
 #[test]
+fn doctor_project_scope_ignores_global_mcp_config() -> TestResult {
+    let env = ScratchHome::empty()?;
+    let mcp_path = env.global_mcp_config();
+    write_json(
+        &mcp_path,
+        &json!({
+            "mcpServers": {
+                "agy-fast_fast": {
+                    "disabled": true,
+                    "disabledTools": ["apply_edits"]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+
+    let project = env.tmp.path().join("workspace-project");
+    fs::create_dir_all(&project)?;
+    let project_arg = project.to_string_lossy().into_owned();
+    let install_out = env.run(&["install", "--project", &project_arg], &[])?;
+    assert!(
+        install_out.status.success(),
+        "project install failed: {}",
+        text(&install_out)
+    );
+
+    let (ok, report) = env.doctor_json(&["--project", &project_arg], &[])?;
+    assert!(
+        ok,
+        "project doctor must not fail due to global mcp_config.json: {report}"
+    );
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["problems"], json!([]));
+    assert_eq!(report["warnings"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn doctor_warns_when_plugin_dir_is_a_git_clone() -> TestResult {
     let env = ScratchHome::installed()?;
     let (ok, baseline) = env.doctor_json(&[], &[])?;
@@ -354,15 +392,33 @@ fn doctor_warns_when_plugin_dir_is_a_git_clone() -> TestResult {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> TestResult {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"])
         .args(args)
         .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+    ] {
+        cmd.env_remove(key);
+    }
+    let out = cmd.output()?;
     if !out.status.success() {
         return Err(format!("git {args:?} failed: {}", text(&out)).into());
     }

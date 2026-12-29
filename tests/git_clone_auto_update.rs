@@ -18,22 +18,30 @@ use agy_fast::phase2::installer::config::resolve_effective_config;
 use agy_fast::phase2::native_update::candidate_release_archive_names;
 use agy_fast::phase2::updater::{
     AutoUpdateMode, EnvMap, HttpBytesResponse, HttpClient, HttpResponse, InstallKind,
-    UpdateChannel, UpdateRunOptions, UpdateRunStatus, UpdateStatePatch,
-    consume_snapshot_update_notice, detect_install_kind, is_clean_plugin_git_clone,
-    read_update_state, resolve_updater_settings, run_plugin_update, write_update_state,
+    UpdateChannel, UpdateRunOptions, UpdateRunStatus, consume_snapshot_update_notice,
+    detect_install_kind, is_clean_plugin_git_clone, read_update_state, resolve_updater_settings,
+    run_plugin_update,
 };
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+#[path = "git_clone_auto_update/hardening.rs"]
+mod hardening;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
 
-fn run_git(cwd: &Path, args: &[&str]) -> TestResult {
+fn run_git_output(cwd: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
+    cmd.args(["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0");
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -41,6 +49,11 @@ fn run_git(cwd: &Path, args: &[&str]) -> TestResult {
         "GIT_COMMON_DIR",
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
     ] {
         cmd.env_remove(key);
     }
@@ -51,6 +64,11 @@ fn run_git(cwd: &Path, args: &[&str]) -> TestResult {
         cwd.display(),
         String::from_utf8_lossy(&out.stderr)
     );
+    Ok(out)
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> TestResult {
+    let _ = run_git_output(cwd, args)?;
     Ok(())
 }
 
@@ -102,6 +120,10 @@ fn create_source_bare_repo(
         ],
     )?;
     init_commit_repo(&src, "initial")?;
+    // Second commit so `--no-local --depth 1` genuinely truncates history to a shallow clone.
+    fs::write(src.join("README.md"), format!("# Repo README {version}\n"))?;
+    run_git(&src, &["add", "README.md"])?;
+    run_git(&src, &["commit", "-m", "release"])?;
     run_git(&src, &["tag", "-a", tag, "-m", tag])?;
 
     let bare = root.join(format!("origin-{version}.git"));
@@ -488,25 +510,65 @@ fn detect_install_kind_distinguishes_clean_clones_dirty_clones_and_dev_source() 
         InstallKind::GitDirty
     );
 
-    // 2. Clean shallow branch clone (`--depth 1`).
+    // 2. Clean shallow branch clone (`--no-local --depth 1`) with verified shallow flag.
     let shallow_main = pdir("c2");
-    clone_into(tmp.path(), &bare, &shallow_main, &["--depth", "1"])?;
+    clone_into(
+        tmp.path(),
+        &bare,
+        &shallow_main,
+        &["--no-local", "--depth", "1"],
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_git_output(&shallow_main, &["rev-parse", "--is-shallow-repository"])?.stdout
+        )
+        .trim(),
+        "true",
+        "fixture c2 must be an actual shallow clone"
+    );
     assert_eq!(kind(&shallow_main), InstallKind::GitClone);
 
-    // 3. Clean shallow tag-only clone (`--depth 1 --branch v0.14.0`) with no refs/remotes/.
+    // 3. Detached tag-only clone (`--no-local --depth 1 --branch v0.14.0`) has no refs/remotes/;
+    // fail closed to GitDirty because offline Git cannot prove local tags came from origin.
     let shallow_tag = pdir("c3");
     clone_into(
         tmp.path(),
         &bare,
         &shallow_tag,
-        &["--depth", "1", "--branch", "v0.14.0"],
+        &["--no-local", "--depth", "1", "--branch", "v0.14.0"],
     )?;
-    assert_eq!(kind(&shallow_tag), InstallKind::GitClone);
-    // Adding a local commit on detached HEAD in a shallow tag clone becomes GitDirty.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_git_output(&shallow_tag, &["rev-parse", "--is-shallow-repository"])?.stdout
+        )
+        .trim(),
+        "true",
+        "fixture c3 must be an actual shallow clone"
+    );
+    assert_eq!(kind(&shallow_tag), InstallKind::GitDirty);
+    // Adding a local commit and local tag on detached HEAD must also remain GitDirty.
     fs::write(shallow_tag.join("README.md"), "local change\n")?;
     run_git(&shallow_tag, &["add", "README.md"])?;
     run_git(&shallow_tag, &["commit", "-m", "detached local"])?;
+    run_git(&shallow_tag, &["tag", "local-wip"])?;
     assert_eq!(kind(&shallow_tag), InstallKind::GitDirty);
+
+    // 3b. Index suppression flags (`assume-unchanged` / `skip-worktree`) hiding tracked edits
+    // must fail closed to GitDirty.
+    for (label, flag) in [
+        ("assume-unchanged", "--assume-unchanged"),
+        ("skip-worktree", "--skip-worktree"),
+    ] {
+        let dir = pdir(label);
+        clone_into(tmp.path(), &bare, &dir, &[])?;
+        run_git(&dir, &["update-index", flag, "README.md"])?;
+        fs::write(dir.join("README.md"), "hidden tracked edit\n")?;
+        assert_eq!(
+            kind(&dir),
+            InstallKind::GitDirty,
+            "{label} must fail closed"
+        );
+    }
 
     // 4. Modified tracked file -> GitDirty.
     let mod_clone = pdir("c4");
@@ -806,179 +868,5 @@ fn toctou_dirty_during_download_aborts_swap_fail_closed() -> TestResult {
     assert!(plugin.join(".git").is_dir());
     assert!(fs::read_to_string(plugin.join("src/main.rs"))?.contains("user edit mid-download"));
     assert_no_leftovers(&plugin)?;
-    Ok(())
-}
-
-#[test]
-fn dirty_clone_and_dev_source_never_mutate_and_never_recommend_install_force() -> TestResult {
-    let tmp = TempDir::new()?;
-    let env = offline_env(tmp.path());
-    let bare = create_source_bare_repo(tmp.path(), "0.13.0", "v0.13.0")?;
-    let client = mock_release_http(tmp.path(), "0.14.0")?;
-
-    let dirty_plugin = tmp.path().join("home/.gemini/config/plugins/agy-fast");
-    clone_into(tmp.path(), &bare, &dirty_plugin, &[])?;
-    fs::write(
-        dirty_plugin.join("src/main.rs"),
-        "fn main() { /* dirty */ }\n",
-    )?;
-
-    let dev_plugin = tmp.path().join("dev/plugins/agy-fast");
-    fs::create_dir_all(dev_plugin.join("src"))?;
-    fs::write(dev_plugin.join("Cargo.toml"), "[package]\n")?;
-    fs::write(dev_plugin.join("src/main.rs"), "fn main() {}\n")?;
-    fs::write(
-        dev_plugin.join("plugin.json"),
-        r#"{"name":"agy-fast","version":"0.13.0"}"#,
-    )?;
-
-    let expected_script = if cfg!(windows) {
-        "scripts/install.ps1"
-    } else {
-        "scripts/install.sh"
-    };
-    for (label, dir, expected_kind, expect_global_cmd) in [
-        ("dirty", &dirty_plugin, InstallKind::GitDirty, true),
-        ("dev", &dev_plugin, InstallKind::DevSource, false),
-    ] {
-        // Give each install its own isolated updater cache so notified_available_version is independent.
-        let mut dir_env = env.clone();
-        dir_env.insert(
-            "AGY_FAST_CACHE_DIR".to_owned(),
-            tmp.path()
-                .join(format!("cache-{label}"))
-                .to_string_lossy()
-                .into_owned(),
-        );
-        let res = run_release_update(dir, &dir_env, &client, false, false, true);
-        assert_eq!(res.status, UpdateRunStatus::Available, "{res:?}");
-        assert_eq!(res.install_kind, expected_kind);
-        assert_eq!(
-            res.message.contains("agy plugin uninstall agy-fast"),
-            expect_global_cmd,
-            "{}",
-            res.message
-        );
-        assert!(
-            res.message.contains("Move ")
-                && res.message.contains(expected_script)
-                && !res.message.contains("agy-fast-mcp install --force"),
-            "{}",
-            res.message
-        );
-        assert!(dir.join("src/main.rs").is_file());
-
-        let notice = consume_snapshot_update_notice(dir, "0.13.0", &dir_env)
-            .ok_or("expected manual update notice")?;
-        assert_eq!(
-            notice.contains("agy plugin uninstall agy-fast"),
-            expect_global_cmd,
-            "{notice}"
-        );
-        assert!(
-            notice.contains("Move ")
-                && notice.contains(expected_script)
-                && !notice.contains("agy-fast-mcp install --force"),
-            "{notice}"
-        );
-    }
-
-    write_update_state(
-        UpdateStatePatch {
-            available_version: Some(None),
-            available_ref: Some(Some("main".into())),
-            available_commit: Some(Some("1234567890abcdef1234567890abcdef12345678".into())),
-            available_install_kind: Some(Some(InstallKind::GitDirty)),
-            notified_available_commit: Some(None),
-            ..UpdateStatePatch::default()
-        },
-        &env,
-        Some(&dirty_plugin),
-    )?;
-    let commit_notice = consume_snapshot_update_notice(&dirty_plugin, "0.13.0", &env)
-        .ok_or("expected commit notice")?;
-    assert!(
-        commit_notice.contains("agy plugin uninstall agy-fast")
-            && !commit_notice.contains("agy-fast-mcp install --force"),
-        "{commit_notice}"
-    );
-    Ok(())
-}
-
-#[test]
-fn installer_replaces_clean_global_git_clone_but_refuses_dirty_custom_target_and_uninstall()
--> TestResult {
-    let tmp = TempDir::new()?;
-    let (home, work) = (tmp.path().join("home"), tmp.path().join("work"));
-    fs::create_dir_all(&work)?;
-    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
-    let global_plugin = home.join(".gemini/config/plugins/agy-fast");
-    clone_into(tmp.path(), &bare, &global_plugin, &[])?;
-
-    // 1. `uninstall` must STILL refuse a clean global GitClone.
-    let uninst =
-        cli_command(&home, &work, &["uninstall", "--no-enable", "--no-acp"]).output_busy_retry()?;
-    assert!(!uninst.status.success(), "{}", out_text(&uninst));
-    assert!(global_plugin.join(".git").is_dir());
-
-    // 2. Custom `--target` must STILL refuse a clean GitClone (even pointing to the global path).
-    let custom_refused = cli_command(
-        &home,
-        &work,
-        &[
-            "install",
-            "--no-enable",
-            "--no-acp",
-            "--target",
-            &global_plugin.to_string_lossy(),
-        ],
-    )
-    .output_busy_retry()?;
-    assert!(
-        !custom_refused.status.success(),
-        "{}",
-        out_text(&custom_refused)
-    );
-    assert!(global_plugin.join(".git").is_dir());
-
-    // 3. Global `install` MUST refuse a dirty GitClone and preserve user edits.
-    fs::write(
-        global_plugin.join("src/main.rs"),
-        "fn main() { /* dirty */ }\n",
-    )?;
-    let dirty_refused = cli_command(
-        &home,
-        &work,
-        &["install", "--force", "--no-enable", "--no-acp"],
-    )
-    .output_busy_retry()?;
-    assert!(
-        !dirty_refused.status.success(),
-        "{}",
-        out_text(&dirty_refused)
-    );
-    assert!(fs::read_to_string(global_plugin.join("src/main.rs"))?.contains("dirty"));
-
-    // 4. Global `install` replaces a provably clean global GitClone, preserving rules/*.local.md.
-    run_git(&global_plugin, &["checkout", "--", "src/main.rs"])?;
-    let valid_local_rule = "---\ntrigger: always_on\n---\n# keep across global install\n";
-    fs::write(
-        global_plugin.join("rules/AGENTS.local.md"),
-        valid_local_rule,
-    )?;
-    let replaced =
-        cli_command(&home, &work, &["install", "--no-enable", "--no-acp"]).output_busy_retry()?;
-    assert!(replaced.status.success(), "{}", out_text(&replaced));
-    for gone in [".git", "Cargo.toml", "src"] {
-        assert!(!global_plugin.join(gone).exists(), "{gone} must be removed");
-    }
-    assert!(global_plugin.join("bin").join(native_bin_name()).is_file());
-    assert_eq!(
-        fs::read_to_string(global_plugin.join("rules/AGENTS.local.md"))?,
-        valid_local_rule
-    );
-
-    let doc = cli_command(&home, &work, &["doctor", "--json", "--no-acp"]).output_busy_retry()?;
-    assert!(doc.status.success(), "{}", out_text(&doc));
     Ok(())
 }

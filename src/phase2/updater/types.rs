@@ -158,11 +158,17 @@ state_struct! {
 
 impl UpdateState {
     /// The user skipped a release that `installed` already contains, so the choice has no more use.
-    /// A skip of a later release must stay.
-    pub(crate) fn skip_is_spent(&self, installed: &str) -> bool {
-        self.skipped_version
-            .as_deref()
-            .is_some_and(|skipped| compare_semver(skipped, installed) != Ordering::Greater)
+    /// When a clean git clone is still pending same-version conversion (`pending_conversion`),
+    /// keep an equal-version skip until conversion completes, the user clears it, or a newer
+    /// release supersedes it.
+    pub(crate) fn skip_is_spent(&self, installed: &str, pending_conversion: bool) -> bool {
+        self.skipped_version.as_deref().is_some_and(|skipped| {
+            match compare_semver(skipped, installed) {
+                Ordering::Less => true,
+                Ordering::Equal => !pending_conversion,
+                Ordering::Greater => false,
+            }
+        })
     }
 }
 
@@ -278,6 +284,7 @@ pub struct UpdateRunOptions<'a> {
     pub check_only: bool,
     pub force: bool,
     pub background: bool,
+    pub is_custom_target: bool,
     pub channel: Option<UpdateChannel>,
     pub repo_url: Option<String>,
     pub timeout_ms: Option<u64>,
@@ -293,6 +300,7 @@ impl std::fmt::Debug for UpdateRunOptions<'_> {
             .field("check_only", &self.check_only)
             .field("force", &self.force)
             .field("background", &self.background)
+            .field("is_custom_target", &self.is_custom_target)
             .field("channel", &self.channel)
             .field(
                 "repo_url",
