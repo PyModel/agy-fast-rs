@@ -56,6 +56,7 @@ pub(super) fn validate_inline_json_input(
 }
 
 /// Validate shorthand arguments and assemble the MCP tool payload (without inserting `cwd`).
+#[optimize(size)]
 pub(super) fn build_tool_payload(
     tool: CliCanonicalTool,
     invoked_as_pack: bool,

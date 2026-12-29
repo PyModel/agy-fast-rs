@@ -20,7 +20,7 @@ const MAX_DIR_SCAN: usize = MAX_ENTRIES * 4;
 pub(super) const PULSE: Duration = Duration::from_secs(30);
 const EXPIRES: Duration = Duration::from_secs(120);
 const IDLE: Duration = Duration::from_secs(300);
-const RETAIN: Duration = Duration::from_secs(86_400);
+const RETAIN: Duration = Duration::from_hours(24);
 
 // Length encodes the whole state. A reader needs only no-follow metadata, never a partial write.
 const LOADED: u64 = 0;

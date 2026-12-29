@@ -41,16 +41,11 @@ jobs:
         timeout-minutes: 10
         uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: "clippy,rustfmt"
           default: "true"
 
-      - name: Install minimum supported Rust version
-        timeout-minutes: 10
-        uses: ./.github/actions/setup-rust
-        with:
-          toolchain: "1.88.0"
-          default: "false"
+      # Pinned toolchain 1.101.0 also serves as the MSRV.
 
       - name: Cache Cargo registry and build artifacts
         timeout-minutes: 5
@@ -122,7 +117,7 @@ jobs:
         if: always()
         timeout-minutes: 2
         shell: bash
-        run: rm -rf target/msrv-1.88
+        run: rm -rf target/msrv-1.101
 
       - name: Failure diagnostics
         if: failure()
@@ -168,7 +163,7 @@ jobs:
         timeout-minutes: 10
         uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: "clippy,rustfmt"
           default: "true"
 

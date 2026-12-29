@@ -74,6 +74,7 @@ async fn wait_for_shutdown_signal() {
 
 /// Primary binary entrypoint dispatching `argv` across installer, `--cli`,
 /// `session-start`, Phase 2 utilities, and the `MCP` stdio server.
+#[optimize(size)]
 pub fn run_argv(argv: &[OsString]) -> ExitCode {
     let rest_args: Vec<String> = argv
         .get(1..)

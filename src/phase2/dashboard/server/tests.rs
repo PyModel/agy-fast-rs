@@ -141,7 +141,7 @@ fn d1_relative_days_minute_rollover_reuses_slot_without_eviction_or_cold_rescan(
     // All 4 active window views must share the exact same Arc<AnalyzedSession> for sess-recent.
     {
         let store = server.state.windows.read().ok();
-        let active = store.map(|s| s.active_views()).unwrap_or_default();
+        let active = store.map_or_default(|s| s.active_views());
         let recent_arcs: Vec<_> = active
             .iter()
             .filter_map(|(_, snap)| {

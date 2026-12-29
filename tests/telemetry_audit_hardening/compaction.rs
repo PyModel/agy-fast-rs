@@ -705,7 +705,7 @@ fn prune_legacy_preserves_rotated_segment_mtime_for_age_pruning() -> TestResult 
     let legacy = r#"{"v":1,"ts_ms":1,"tool":"old"}"#;
     let current = v3_event(2, "batch_search", true);
     fs::write(&rotated, format!("{legacy}\n{current}\n"))?;
-    let old_mtime = SystemTime::now() - Duration::from_secs(40 * 86_400);
+    let old_mtime = SystemTime::now() - Duration::from_hours(960);
     fs::File::options()
         .write(true)
         .open(&rotated)?
@@ -716,7 +716,7 @@ fn prune_legacy_preserves_rotated_segment_mtime_for_age_pruning() -> TestResult 
     assert_eq!(compacted.removed_legacy_lines, 1, "{compacted:?}");
     assert!(rotated.exists());
     let age = SystemTime::now().duration_since(fs::metadata(&rotated)?.modified()?)?;
-    assert!(age > Duration::from_secs(39 * 86_400), "age={age:?}");
+    assert!(age > Duration::from_hours(936), "age={age:?}");
     assert_eq!(read_events(&paths).events.len(), 1);
 
     let aged = prune_telemetry(&paths, Some(30 * 86_400_000), false);

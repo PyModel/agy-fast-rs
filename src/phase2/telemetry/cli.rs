@@ -317,6 +317,7 @@ fn append_attribution_markdown(out: &mut String, attr: &super::TelemetryAttribut
 }
 
 /// CLI entrypoint for `agy-fast telemetry`.
+#[optimize(size)]
 pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let mut idx = 0usize;
     let subcmd = match args.first().map(String::as_str) {

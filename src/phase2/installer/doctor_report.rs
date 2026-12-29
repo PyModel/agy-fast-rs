@@ -19,6 +19,7 @@ static SPILL_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$").ok());
 
 #[must_use]
+#[optimize(size)]
 pub fn inspect_spill_cache() -> Value {
     let probe = config::probe_safe_cache_bool_flag(
         "AGY_FAST_SPILL",
@@ -87,6 +88,7 @@ pub fn inspect_spill_cache() -> Value {
     out
 }
 
+#[optimize(size)]
 pub(crate) fn print_doctor_text_report(
     rep: &Map<String, Value>,
     (target_dir, scope): (&Path, &str),
@@ -123,8 +125,7 @@ pub(crate) fn print_doctor_text_report(
     let tools: Vec<&str> = rep
         .get("mcpTools")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
     let mcp_line = if let Some(err) = rep.get("mcpError").and_then(Value::as_str) {
         format!("FAILED ({err})")
     } else if missing.is_empty() && unexpected.is_empty() {

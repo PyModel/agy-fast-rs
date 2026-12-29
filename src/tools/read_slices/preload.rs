@@ -416,8 +416,7 @@ pub(super) fn rel_display_path(base_cwd: &Path, abs_path: &Path) -> String {
     if rel.is_empty() {
         abs_path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|n| n.to_string_lossy().into_owned())
     } else {
         rel
     }

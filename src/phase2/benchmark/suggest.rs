@@ -203,6 +203,7 @@ pub(super) fn recommendations_with_coverage(
 /// Pure variant of [`generate_tuning_recommendations`] accepting an explicit
 /// [`TelemetrySummary`] without touching host disk.
 #[must_use]
+#[optimize(size)]
 pub fn generate_tuning_recommendations_with_telemetry(
     metrics: Option<&BenchmarkMetrics>,
     doctor_report: Option<&Value>,

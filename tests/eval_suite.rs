@@ -278,15 +278,12 @@ fn eval_pillar2_declarative_tool_scenarios() -> EvalResult {
         let text = if is_rpc_err {
             resp["error"]["message"].as_str().unwrap_or("").to_string()
         } else {
-            resp["result"]["content"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
+            resp["result"]["content"].as_array().map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
         };
 
         assert!(

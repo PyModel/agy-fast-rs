@@ -3,7 +3,7 @@ description: Installs a pinned rustup toolchain, components, and targets with bo
 
 inputs:
   toolchain:
-    description: Exact rustup toolchain version (e.g. 1.100.1 or 1.88.0).
+    description: Exact rustup toolchain version (e.g. 1.101.0).
     required: true
   components:
     description: Comma-separated optional rustup components (e.g. clippy,rustfmt).

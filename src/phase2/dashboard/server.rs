@@ -291,11 +291,7 @@ impl SharedDashboardState {
                     TranscriptStatus::Ready,
                 )
             } else {
-                let prog = self
-                    .scan_progress
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let prog = self.scan_progress.read().map_or_default(|g| g.clone());
                 let st = if self.transcript_ready.load(Ordering::Acquire) {
                     TranscriptStatus::Ready
                 } else {
@@ -412,6 +408,7 @@ pub struct DashboardServer {
 
 impl DashboardServer {
     /// Start the dashboard server bound strictly to loopback (`127.0.0.1`).
+    #[optimize(size)]
     pub fn start(config: DashboardServerConfig) -> Result<Self, String> {
         let listener = bind_loopback(config.port)?;
         let addr = listener
@@ -697,11 +694,7 @@ fn handle_sse(
         last_seq = next_seq;
         let versions = state.snapshot_versions();
         if versions == last_versions && !rolled {
-            let prog = state
-                .scan_progress
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let prog = state.scan_progress.read().map_or_default(|g| g.clone());
             if let Ok(json) = serde_json::to_string(&prog)
                 && write_sse_event(&mut stream, "progress", &json).is_err()
             {

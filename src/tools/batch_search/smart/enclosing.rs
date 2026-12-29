@@ -223,11 +223,9 @@ fn load_file_outline_sync(abs: &Path, use_cache: bool) -> Option<LoadedFileOutli
         .split('\n')
         .map(str::to_string)
         .collect();
-    let stable = if use_cache && u64::try_from(buf.len()).ok() == Some(meta1.len()) {
-        std::fs::metadata(abs).is_ok_and(|meta2| fingerprint_from_meta(&meta2) == fp1)
-    } else {
-        false
-    };
+    let stable = use_cache
+        && u64::try_from(buf.len()).ok() == Some(meta1.len())
+        && std::fs::metadata(abs).is_ok_and(|meta2| fingerprint_from_meta(&meta2) == fp1);
     let content_hash = content_sha256(&buf);
     let cached = if stable {
         let hit = get_cached_outline_with_hash(abs, fp1, Some(content_hash));

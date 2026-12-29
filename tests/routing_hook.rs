@@ -261,7 +261,7 @@ fn the_context_notice_needs_a_person_and_a_readable_state() -> TestResult {
     fs::File::options()
         .write(true)
         .open(&stale)?
-        .set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 3600))?;
+        .set_modified(SystemTime::now() - Duration::from_hours(192))?;
     assert!(pre_with_context(&home, 400_000, None)?.is_some());
     assert!(!stale.exists(), "a notice that starts a file also prunes");
     Ok(())
@@ -654,7 +654,7 @@ fn state_files_older_than_a_week_are_pruned() -> TestResult {
     let dir = state_dir(&home);
     let stale = dir.join("c0ffee00-0000-4000-8000-0000000000ff");
     fs::write(&stale, b"sss")?;
-    let old = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    let old = SystemTime::now() - Duration::from_hours(192);
     fs::File::options()
         .write(true)
         .open(&stale)?

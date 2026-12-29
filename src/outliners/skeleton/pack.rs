@@ -385,8 +385,7 @@ fn attempt_partial_spec(
         .closing_line
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|s| format!("\n{s}"))
-        .unwrap_or_default();
+        .map_or_default(|s| format!("\n{s}"));
     let close_chars = utf16_len(&close_str);
     let close_bytes = close_str.len();
 
