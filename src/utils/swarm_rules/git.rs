@@ -569,37 +569,42 @@ pub(super) fn prune_stale_tracked_entries_sync(
     protected_exclude: Option<(&str, &str)>,
     room: usize,
 ) -> Vec<SwarmRulesTrackedEntry> {
-    let mut on_disk: Vec<Workspace> = entries
-        .iter()
-        .map(|entry| {
-            if entry.is_exclude_only() {
-                Workspace::Deleted
-            } else {
-                workspace_on_disk(entry)
-            }
-        })
-        .collect();
-    let staying = on_disk
-        .iter()
-        .filter(|state| **state != Workspace::Deleted)
-        .count();
-    on_disk
-        .iter_mut()
-        .rev()
-        .filter(|state| **state == Workspace::Unreachable)
-        .take(staying.saturating_sub(room))
-        .for_each(|state| *state = Workspace::Deleted);
-    let mut surviving = Vec::with_capacity(entries.len());
-    let mut dead = Vec::new();
-    for (entry, state) in entries.into_iter().zip(on_disk) {
-        if state == Workspace::Deleted {
-            dead.push(entry);
+    let (mut surviving, dead): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        !entry.is_exclude_only() && workspace_on_disk(entry) != Workspace::Deleted
+    });
+    release_exclusions(dead, &mut surviving, protected_exclude);
+    // Count after the release: a record whose exclusion could not be removed is back in the list.
+    let mut excess = surviving.len().saturating_sub(room);
+    if excess == 0 {
+        return surviving;
+    }
+    let mut evicted = Vec::new();
+    let mut kept = Vec::with_capacity(surviving.len());
+    for entry in surviving.into_iter().rev() {
+        if excess > 0
+            && !entry.is_exclude_only()
+            && workspace_on_disk(&entry) == Workspace::Unreachable
+        {
+            excess -= 1;
+            evicted.push(entry);
         } else {
-            surviving.push(entry);
+            kept.push(entry);
         }
     }
+    kept.reverse();
+    release_exclusions(evicted, &mut kept, protected_exclude);
+    kept
+}
+
+/// Removes the exclusion of each dead entry that no surviving entry or `protected_exclude`
+/// still references. A dead entry whose exclusion stays in place returns to `surviving`.
+fn release_exclusions(
+    dead: Vec<SwarmRulesTrackedEntry>,
+    surviving: &mut Vec<SwarmRulesTrackedEntry>,
+    protected_exclude: Option<(&str, &str)>,
+) {
     if dead.is_empty() {
-        return surviving;
+        return;
     }
     let mut kept_excludes: HashSet<(String, String)> = surviving
         .iter()
@@ -646,7 +651,6 @@ pub(super) fn prune_stale_tracked_entries_sync(
             }
         }
     }
-    surviving
 }
 
 /// Ensures `rel_posix_path` is listed inside `<git_common_dir>/info/exclude`.
@@ -702,6 +706,33 @@ mod tests {
             0
         );
         assert_eq!(std::fs::read_to_string(&added.exclude_path)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_that_returns_for_a_retry_still_lets_an_unreachable_one_make_room()
+    -> std::io::Result<()> {
+        let repo = tempfile::tempdir()?;
+        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
+        let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
+            .ok_or_else(|| std::io::Error::other("no entry added"))?;
+        // Its exclusion cannot be read, so this record of a deleted workspace has to stay.
+        std::fs::write(&added.exclude_path, [0xff])?;
+        let tracked = |dir: &Path, exclude: Option<&ExcludeEntryResult>| SwarmRulesTrackedEntry {
+            workspace_dir: dir.to_string_lossy().into_owned(),
+            file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
+            created_file: true,
+            exclude_path: exclude.map(|e| e.exclude_path.to_string_lossy().into_owned()),
+            exclude_entry: exclude.map(|e| e.entry.clone()),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        let live = tracked(repo.path(), None);
+        let away = tracked(&repo.path().join("away/project"), None);
+        let retry = tracked(&repo.path().join("deleted"), Some(&added));
+
+        let kept =
+            prune_stale_tracked_entries_sync(vec![live.clone(), away, retry.clone()], None, 2);
+        assert_eq!(kept, [live, retry]);
         Ok(())
     }
 

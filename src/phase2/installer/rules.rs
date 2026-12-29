@@ -600,8 +600,7 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
     let mut rem = Vec::new();
     for entry in entries.drain(..) {
         match clean_tracked_entry(&entry, &mut s) {
-            Ok(None) => {}
-            Ok(Some(left_in_place)) => s.problems.push(left_in_place),
+            Ok(left_in_place) => s.problems.extend(left_in_place),
             Err(pending) => {
                 s.problems.push(pending);
                 rem.push(entry);
@@ -630,12 +629,9 @@ fn is_gone(error: &std::io::Error) -> bool {
 
 /// Cleans the workspace file and the Git exclusion of one tracked entry.
 ///
-/// `Ok(Some(_))` names what agy-fast left in place for good. The entry is released then,
-/// because no later run could clean it. `Err(_)` says why the entry stays for a later run.
-fn clean_tracked_entry(
-    entry: &Value,
-    s: &mut SwarmCleanupSummary,
-) -> Result<Option<String>, String> {
+/// `Ok(_)` releases the entry. Its lines name what agy-fast left in place for good, because
+/// no later run could clean it. `Err(_)` says why the entry stays for a later run.
+fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec<String>, String> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str);
     let failed = |path: &Path, what: &str, cause: &dyn std::fmt::Display| {
         format!("{}: {what} ({cause}).", path.display())
@@ -662,7 +658,25 @@ fn clean_tracked_entry(
     };
     // A detached exclusion belongs to a previous workspace at this path, and has no file.
     let file = text("filePath").filter(|fp| !fp.is_empty()).map(Path::new);
-    let mut left_in_place = None;
+    // A Git folder that became a file or a link took its exclusions elsewhere. The record
+    // does not say where, so no later run can reach them.
+    let mut left_in_place: Vec<String> = exclude
+        .filter(|_| repo_guard.is_none())
+        .filter(|path| {
+            path.parent()
+                .and_then(Path::parent)
+                .and_then(|git| fs::symlink_metadata(git).ok())
+                .is_some_and(|git| !git.is_dir())
+        })
+        .map(|path| {
+            format!(
+                "{}: the Git folder moved, so agy-fast could not reach this file and no longer tracks it. If the '{}' line is still in the exclusions of that repository, delete it by hand.",
+                path.display(),
+                text("excludeEntry").map_or("", str::trim)
+            )
+        })
+        .into_iter()
+        .collect();
     // Whether the entry's own path still holds something, which its exclusion then covers.
     let mut occupied = false;
     if let Some(fp) = file {
@@ -696,7 +710,7 @@ fn clean_tracked_entry(
                 } else {
                     "special file"
                 };
-                left_in_place = Some(format!(
+                left_in_place.push(format!(
                     "{}: now a {kind}, so agy-fast left it alone and no longer tracks it. If the Swarm block is still in it, delete the lines from '{SWARM_RULES_START_MARKER}' to '{SWARM_RULES_END_MARKER}' by hand.",
                     fp.display()
                 ));

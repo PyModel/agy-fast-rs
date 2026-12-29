@@ -83,6 +83,36 @@ async fn swarm_rules_cleanup_ends_when_the_workspace_became_a_file() -> TestResu
     Ok(())
 }
 
+/// `git submodule absorbgitdirs` moves the Git folder away and leaves a file named `.git`.
+/// The exclusion moved with it, to a place that the record does not name.
+#[tokio::test]
+async fn swarm_rules_cleanup_names_an_exclusion_that_moved_with_the_git_folder() -> TestResult {
+    let f = SyncFixture::new()?;
+    assert_eq!(
+        sync_workspace_swarm_rules(&f.options).await.status,
+        SwarmRulesSyncStatus::Created
+    );
+    let git = f.options.workspace_dir.join(".git");
+    let moved = f.home.join("moved-git");
+    fs::rename(&git, &moved)?;
+    fs::write(&git, format!("gitdir: {}\n", moved.display()))?;
+
+    let first = f.disable()?;
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    let note = cleanup_note(&first)?;
+    assert!(names_path(&note, "repo/.git/info/exclude"), "{note}");
+    assert!(note.contains("/GEMINI.md"), "{note}");
+    assert!(!note.contains("--swarm-rules off"), "{note}");
+    // The block is gone. The line that agy-fast could not reach is as it was.
+    assert!(!f.gemini().exists());
+    assert!(fs::read_to_string(moved.join("info/exclude"))?.contains("/GEMINI.md"));
+    assert!(!f.state().exists());
+
+    let second = f.disable()?;
+    assert!(second.status.success(), "{second:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn swarm_rules_cleanup_names_a_state_file_that_it_cannot_use() -> TestResult {
     let f = SyncFixture::new()?;

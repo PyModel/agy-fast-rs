@@ -622,6 +622,14 @@ fn file_lock_refuses_a_link_and_a_fifo() -> Result<(), Box<dyn std::error::Error
             );
         }
     }
+    // The lock itself refuses a FIFO, before the platform decides whether one can be locked.
+    for exclusive in [true, false] {
+        let refused = try_file_lock(&fifo, exclusive).map(|_| ());
+        assert_eq!(
+            refused.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+    }
     assert_eq!(std::fs::read(&target)?, b"kept");
     assert!(!tmp.path().join("made").exists());
     Ok(())
