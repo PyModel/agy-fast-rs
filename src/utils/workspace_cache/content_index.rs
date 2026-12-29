@@ -4,9 +4,13 @@
 //! the file before they trust the entry, so no writer has to announce its changes.
 
 use std::collections::HashMap;
-use std::path::Path;
+#[cfg(unix)]
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
 
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile, WorkspaceTrigramIndex};
 
@@ -33,9 +37,15 @@ pub(crate) fn enter_oneshot_cli() -> OneshotCliGuard {
     OneshotCliGuard { prev }
 }
 
+/// Whether the current process is a one-shot `--cli` invocation whose disk saves must finish
+/// before returning to avoid dropping writes on process exit.
+pub(crate) fn is_oneshot_cli() -> bool {
+    ONESHOT_CLI.load(Ordering::Relaxed)
+}
+
 /// Whether content searches should build and consult the trigram index.
 pub(crate) fn should_index() -> bool {
-    cfg!(unix) && (!ONESHOT_CLI.load(Ordering::Relaxed) || is_persistent())
+    cfg!(unix) && (!is_oneshot_cli() || is_persistent())
 }
 
 struct CachedText {
@@ -178,28 +188,150 @@ pub(crate) fn record_texts(files: Vec<(String, FileStamp, Arc<[u8]>)>) {
     }
 }
 
+#[cfg(unix)]
+const MAX_LOADED_ROOTS: usize = 1024;
+#[cfg(unix)]
+const MAX_PENDING_SAVES: usize = super::catalog::MAX_SLOTS;
+
+#[cfg(unix)]
+static LOADED: LazyLock<Mutex<HashMap<PathBuf, Arc<OnceLock<()>>>>> = LazyLock::new(Mutex::default);
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PendingSaves {
+    running: bool,
+    roots: VecDeque<PathBuf>,
+}
+
+#[cfg(unix)]
+impl PendingSaves {
+    fn enqueue(&mut self, root: PathBuf) -> bool {
+        if !self.roots.contains(&root) {
+            if self.roots.len() >= MAX_PENDING_SAVES {
+                self.roots.pop_front();
+            }
+            self.roots.push_back(root);
+        }
+        if self.running {
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+}
+
+#[cfg(unix)]
+static PENDING_SAVES: LazyLock<Mutex<PendingSaves>> = LazyLock::new(Mutex::default);
+
+#[cfg(unix)]
+struct PendingSaveGuard {
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl PendingSaveGuard {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PendingSaveGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            super::lock_recover(&PENDING_SAVES).running = false;
+        }
+    }
+}
+
 pub(super) fn clear() {
     *TEXTS.write().unwrap_or_else(PoisonError::into_inner) = TextCache::default();
     *INDEX.write().unwrap_or_else(PoisonError::into_inner) = WorkspaceTrigramIndex::default();
+    #[cfg(unix)]
+    super::lock_recover(&LOADED).clear();
+}
+
+/// Fast non-blocking precheck before spawning `load_saved` onto a blocking worker.
+#[cfg(unix)]
+pub(crate) fn might_need_load(root: &Path) -> bool {
+    if let Ok(Some(false)) =
+        crate::utils::env_flags::read_optional_env_bool("AGY_FAST_INDEX_DISK_CACHE")
+    {
+        return false;
+    }
+    super::lock_recover(&LOADED)
+        .get(root)
+        .is_none_or(|cell| cell.get().is_none())
 }
 
 /// Loads the files of `root` that an earlier process saved. Does nothing unless the user enabled
-/// the disk cache, and does its work once per root.
+/// the disk cache, and coalesces concurrent callers for the same root via single-flight `OnceLock`.
 #[cfg(unix)]
 pub(crate) fn load_saved(root: &Path) {
-    static LOADED: LazyLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> =
-        LazyLock::new(std::sync::Mutex::default);
-    if !is_persistent() || !super::lock_recover(&LOADED).insert(root.to_path_buf()) {
+    if !is_persistent() {
         return;
     }
-    if let Some(files) = super::catalog::location(root).and_then(|catalog| catalog.load()) {
-        record(
-            files
-                .into_iter()
-                .filter_map(|(rel, file)| Some((root.join(rel).to_str()?.to_owned(), file)))
-                .collect(),
-        );
+    let cell = {
+        let mut loaded = super::lock_recover(&LOADED);
+        if loaded.len() >= MAX_LOADED_ROOTS && !loaded.contains_key(root) {
+            loaded.clear();
+        }
+        Arc::clone(
+            loaded
+                .entry(root.to_path_buf())
+                .or_insert_with(|| Arc::new(OnceLock::new())),
+        )
+    };
+    cell.get_or_init(|| {
+        if let Some(files) = super::catalog::location(root).and_then(|catalog| catalog.load()) {
+            record(
+                files
+                    .into_iter()
+                    .filter_map(|(rel, file)| Some((root.join(rel).to_str()?.to_owned(), file)))
+                    .collect(),
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+fn collect_files_for_root(root: &Path, canon_root: Option<&Path>) -> Vec<(String, IndexedFile)> {
+    let alternate = canon_root.filter(|canon| *canon != root);
+    let index = INDEX.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(alt) = alternate else {
+        return index
+            .iter()
+            .filter_map(|(path, file)| {
+                let rel = Path::new(path).strip_prefix(root).ok()?.to_str()?;
+                (!rel.is_empty()).then(|| (rel.to_owned(), file.clone()))
+            })
+            .collect();
+    };
+    let mut by_rel: HashMap<String, (bool, IndexedFile)> = HashMap::new();
+    for (path, file) in index.iter() {
+        let p = Path::new(path);
+        let (exact, rel) = if let Ok(rel) = p.strip_prefix(root) {
+            (true, rel)
+        } else if let Ok(rel) = p.strip_prefix(alt) {
+            (false, rel)
+        } else {
+            continue;
+        };
+        let Some(rel_str) = rel.to_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match by_rel.get(rel_str) {
+            Some((true, _)) if !exact => {}
+            _ => {
+                by_rel.insert(rel_str.to_owned(), (exact, file.clone()));
+            }
+        }
     }
+    by_rel
+        .into_iter()
+        .map(|(rel, (_, file))| (rel, file))
+        .collect()
 }
 
 /// Saves what the index knows about files under `root` for the next process.
@@ -208,18 +340,51 @@ pub(crate) fn save(root: &Path) {
     if is_persistent()
         && let Some(catalog) = super::catalog::location(root)
     {
-        let files: Vec<(String, IndexedFile)> = INDEX
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter_map(|(path, file)| {
-                let rel = Path::new(path).strip_prefix(root).ok()?.to_str()?;
-                Some((rel.to_owned(), file.clone()))
-            })
-            .collect();
+        let canon_root = root.canonicalize().ok();
+        let files = collect_files_for_root(root, canon_root.as_deref());
         // A failed save only costs the next process a scan.
         let _ = catalog.save(files);
     }
+}
+
+/// Queues `root` for persistence on a single bounded coalescing background worker so long-lived
+/// MCP replies never block on disk writes and rapid searches cannot spawn unbounded save tasks.
+#[cfg(unix)]
+pub(crate) fn schedule_save(root: PathBuf) {
+    if let Ok(Some(false)) =
+        crate::utils::env_flags::read_optional_env_bool("AGY_FAST_INDEX_DISK_CACHE")
+    {
+        return;
+    }
+    let should_spawn = enqueue_pending_save(root);
+    if !should_spawn {
+        return;
+    }
+    let mut guard = PendingSaveGuard { armed: true };
+    let mut worker = move || {
+        loop {
+            let next = {
+                let mut state = super::lock_recover(&PENDING_SAVES);
+                let Some(next) = state.roots.pop_front() else {
+                    state.running = false;
+                    guard.disarm();
+                    return;
+                };
+                next
+            };
+            save(&next);
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(worker));
+    } else {
+        worker();
+    }
+}
+
+#[cfg(unix)]
+fn enqueue_pending_save(root: PathBuf) -> bool {
+    super::lock_recover(&PENDING_SAVES).enqueue(root)
 }
 
 #[cfg(unix)]
@@ -243,10 +408,18 @@ const fn is_persistent() -> bool {
 }
 
 #[cfg(not(unix))]
+pub(crate) const fn might_need_load(_root: &Path) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
 pub(crate) const fn load_saved(_root: &Path) {}
 
 #[cfg(not(unix))]
 pub(crate) const fn save(_root: &Path) {}
+
+#[cfg(not(unix))]
+pub(crate) fn schedule_save(_root: PathBuf) {}
 
 #[cfg(all(test, unix))]
 #[test]
@@ -311,5 +484,84 @@ fn texts_stay_within_their_budget_and_match_the_indexed_version() -> std::io::Re
     assert_eq!(text_for().as_deref(), Some(b"one".as_slice()));
     record(vec![(key.clone(), indexed(two))]);
     assert_eq!(text_for(), None);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn pending_save_queue_coalesces_duplicates_and_bounds_depth() {
+    let mut state = PendingSaves::default();
+
+    assert!(state.enqueue(PathBuf::from("/ws/a")));
+    // Duplicate saves while a worker is already running coalesce to one pending entry.
+    for _ in 0..50 {
+        assert!(!state.enqueue(PathBuf::from("/ws/a")));
+    }
+    assert_eq!(state.roots.len(), 1);
+
+    // Distinct roots past MAX_PENDING_SAVES stay strictly bounded and drop the oldest entries.
+    for idx in 0..(MAX_PENDING_SAVES + 10) {
+        assert!(!state.enqueue(PathBuf::from(format!("/ws/{idx}"))));
+    }
+    assert_eq!(state.roots.len(), MAX_PENDING_SAVES);
+    assert!(!state.roots.contains(&PathBuf::from("/ws/a")));
+    assert!(
+        state
+            .roots
+            .contains(&PathBuf::from(format!("/ws/{}", MAX_PENDING_SAVES + 9)))
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn collect_files_for_root_handles_workspace_subdirs_and_canonical_aliases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let real_ws = tmp.path().join("real_ws");
+    let alias_ws = tmp.path().join("alias_ws");
+    std::fs::create_dir_all(real_ws.join("pkg_a"))?;
+    std::fs::create_dir_all(real_ws.join("pkg_b"))?;
+    std::os::unix::fs::symlink(&real_ws, &alias_ws)?;
+
+    let file_a = real_ws.join("pkg_a/a.rs");
+    let file_b = real_ws.join("pkg_b/b.rs");
+    std::fs::write(&file_a, "alpha")?;
+    std::fs::write(&file_b, "beta")?;
+    let entry_a = IndexedFile {
+        stamp: FileStamp::read(&file_a),
+        contents: crate::utils::trigram::IndexedContents::Opaque,
+    };
+    let entry_b = IndexedFile {
+        stamp: FileStamp::read(&file_b),
+        contents: crate::utils::trigram::IndexedContents::Opaque,
+    };
+    record(vec![
+        (
+            alias_ws.join("pkg_a/a.rs").to_string_lossy().into_owned(),
+            entry_a,
+        ),
+        (
+            real_ws
+                .canonicalize()?
+                .join("pkg_b/b.rs")
+                .to_string_lossy()
+                .into_owned(),
+            entry_b,
+        ),
+    ]);
+
+    let canon = alias_ws.canonicalize()?;
+    let collected = collect_files_for_root(&alias_ws, Some(&canon));
+    let mut rels: Vec<String> = collected.into_iter().map(|(rel, _)| rel).collect();
+    rels.sort();
+    assert_eq!(rels, vec!["pkg_a/a.rs", "pkg_b/b.rs"]);
+
+    // Oneshot CLI guard sets and restores the flag cleanly.
+    let before = is_oneshot_cli();
+    {
+        let _guard = enter_oneshot_cli();
+        assert!(is_oneshot_cli());
+    }
+    assert_eq!(is_oneshot_cli(), before);
     Ok(())
 }

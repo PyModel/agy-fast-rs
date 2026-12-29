@@ -71,6 +71,9 @@ impl ContentSpec {
 /// The files to scan, in the order their matches are reported.
 pub(super) struct ScanFiles {
     root: PathBuf,
+    /// Workspace root used to key the on-disk content index catalog so multi-directory batches
+    /// share one workspace catalog instead of fragmenting slots per subdirectory.
+    catalog_root: PathBuf,
     files: Arc<[String]>,
     /// Positions in `files`, sorted by display path.
     order: Vec<usize>,
@@ -91,6 +94,7 @@ impl ScanFiles {
     pub(super) fn single(file: &Path, display: String) -> Self {
         Self {
             root: file.to_path_buf(),
+            catalog_root: file.to_path_buf(),
             files: Arc::from([String::new()]),
             order: vec![0],
             display: Display::Each(vec![display]),
@@ -128,8 +132,14 @@ impl ScanFiles {
             sort(&mut order, &each);
             Display::Each(each)
         };
+        let catalog_root = if prefix.is_some() && root.starts_with(base_cwd) {
+            base_cwd.to_path_buf()
+        } else {
+            root.to_path_buf()
+        };
         Self {
             root: root.to_path_buf(),
+            catalog_root,
             files,
             order,
             display,
@@ -571,8 +581,11 @@ pub(super) async fn scan_files(
         large_bytes_left: AtomicU64::new(MAX_LARGE_FILE_BYTES_PER_SCAN),
         large_file_lane: Mutex::new(()),
     });
-    if use_index {
-        content_index::load_saved(&scan.files.root);
+    if use_index && content_index::might_need_load(&scan.files.catalog_root) {
+        let root = scan.files.catalog_root.clone();
+        let load = tokio::task::spawn_blocking(move || content_index::load_saved(&root));
+        // Loading the optional disk catalog runs off the async worker and must honor the deadline.
+        let _ = tokio::time::timeout_at(deadline.into(), load).await;
     }
 
     let mut collectors: Vec<Collector> = scan.specs.iter().map(|_| Collector::default()).collect();
@@ -651,13 +664,46 @@ pub(super) async fn scan_files(
         record_cache_event(TelemetryCacheKind::Trigram, reused > indexed);
     }
     if indexed > 0 {
-        let root = scan.files.root.clone();
-        let save = tokio::task::spawn_blocking(move || content_index::save(&root));
-        // The results are complete. A slow save must not hold them back past the deadline.
-        let _ = tokio::time::timeout_at(deadline.into(), save).await;
+        let root = scan.files.catalog_root.clone();
+        if content_index::is_oneshot_cli() {
+            let save = tokio::task::spawn_blocking(move || content_index::save(&root));
+            // One-shot `--cli` processes exit right after replying, so finish the save before
+            // returning without holding results back past the deadline.
+            let _ = tokio::time::timeout_at(deadline.into(), save).await;
+        } else {
+            // Long-lived MCP replies must not wait for disk writes; coalesce on one bounded
+            // background worker.
+            content_index::schedule_save(root);
+        }
     }
     Ok(collectors
         .into_iter()
         .map(|collector| collector.into_result(timed_out, discovery))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_files_keys_subdirectories_by_workspace_root_and_external_paths_by_self() {
+        let base = Path::new("/workspace/repo");
+        let sub = Path::new("/workspace/repo/src/tools");
+        let external = Path::new("/other/lib");
+        let files: Arc<[String]> = Arc::from([String::from("mod.rs")]);
+
+        let in_ws = ScanFiles::under(sub, Arc::clone(&files), base, Some("src/tools"));
+        assert_eq!(in_ws.root, sub);
+        assert_eq!(in_ws.catalog_root, base);
+        assert_eq!(in_ws.display(0), "src/tools/mod.rs");
+
+        let at_root = ScanFiles::under(base, Arc::clone(&files), base, Some(""));
+        assert_eq!(at_root.catalog_root, base);
+        assert_eq!(at_root.display(0), "mod.rs");
+
+        let outside = ScanFiles::under(external, files, base, None);
+        assert_eq!(outside.root, external);
+        assert_eq!(outside.catalog_root, external);
+    }
 }
