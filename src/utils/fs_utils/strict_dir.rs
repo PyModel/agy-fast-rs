@@ -597,3 +597,44 @@ fn lock_release_does_not_wait_for_an_inherited_descriptor() -> std::io::Result<(
     drop(inherited);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn file_lock_refuses_a_link_and_a_fifo() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let target = tmp.path().join("target");
+    std::fs::write(&target, b"kept")?;
+    let link = tmp.path().join("link.lock");
+    std::os::unix::fs::symlink(&target, &link)?;
+    // A lock must not create the file that a dangling link names either.
+    let dangling = tmp.path().join("dangling.lock");
+    std::os::unix::fs::symlink(tmp.path().join("made"), &dangling)?;
+    let fifo = tmp.path().join("fifo.lock");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(status.success(), "mkfifo failed");
+
+    for path in [&link, &dangling, &fifo] {
+        for exclusive in [true, false] {
+            assert!(
+                try_file_lock(path, exclusive).is_err(),
+                "must refuse {}",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&target)?, b"kept");
+    assert!(!tmp.path().join("made").exists());
+    Ok(())
+}
+
+#[test]
+fn file_lock_refuses_a_directory() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dir.lock");
+    std::fs::create_dir(&dir)?;
+    for exclusive in [true, false] {
+        assert!(try_file_lock(&dir, exclusive).is_err());
+    }
+    assert!(dir.is_dir());
+    Ok(())
+}

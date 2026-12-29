@@ -135,7 +135,7 @@ fn sanitize_diagnostic_summary_extracts_real_failure_and_is_idempotent() {
             &["ignored after example"][..],
         ),
         (
-            "Checks: 0/1 passed, 1 failed (wall: 12ms)\nClosest match near line 4:\n### [FAILED] ignored",
+            "Checks: 0/1 passed, 1 failed (wall: 12ms)\nClosest match near line 4:\n## [FAIL (exit 1)] ignored (1ms)",
             "Checks: 0/1 passed, 1 failed (wall: 12ms)",
             &["ignored"][..],
         ),

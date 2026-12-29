@@ -207,7 +207,14 @@ fn prune_legacy_preserves_corrupt_and_oversized_lines_and_suppresses_hint() -> T
     assert!(text_prune.status.success(), "{text_prune:?}");
     let stdout = String::from_utf8_lossy(&text_prune.stdout);
     assert!(stdout.contains("1 legacy telemetry record(s)"), "{stdout}");
-    assert!(!store.join(".rotate.lock.reap").exists());
+    // The stream lock is never unlinked. Prune leaves it as a private regular file.
+    let lock = fs::symlink_metadata(store.join(".rotate.lock"))?;
+    assert!(lock.is_file(), "{lock:?}");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&lock.permissions()) & 0o777,
+        0o600
+    );
 
     let after = agy(home.path())
         .args(["telemetry", "summary", "--json"])
@@ -340,6 +347,41 @@ fn prune_legacy_refuses_symlink_store() -> TestResult {
     assert_eq!(report.read_errors, 1);
     assert_eq!(report.removed_files, 0);
     assert!(real.join(ACTIVE_SEGMENT_NAME).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_stream_lock_stops_appends_and_pruning_without_following_the_link() -> TestResult {
+    use agy_fast::utils::telemetry::{RotationPolicy, append_line_strict};
+
+    let home = tempfile::tempdir()?;
+    let store = fs::canonicalize(home.path())?.join("store");
+    fs::create_dir(&store)?;
+    let segment = format!("{{\"v\":1}}\n{}\n", v3_event(20, "read_slices", true));
+    fs::write(store.join(ACTIVE_SEGMENT_NAME), &segment)?;
+    let outside = store.join("outside");
+    std::os::unix::fs::symlink(&outside, store.join(".rotate.lock"))?;
+    let paths = paths_for(&store);
+
+    let line = v3_event(30, "batch_search", true).to_string();
+    assert!(!append_line_strict(
+        &paths,
+        &line,
+        RotationPolicy::default()
+    ));
+    let report = prune_legacy_telemetry(&paths);
+    assert_eq!(report.read_errors, 1);
+    assert_eq!(report.removed_files, 0);
+    assert_eq!(
+        fs::read_to_string(store.join(ACTIVE_SEGMENT_NAME))?,
+        segment
+    );
+    assert!(!outside.exists());
+
+    // The same store works once the lock path is free again.
+    fs::remove_file(store.join(".rotate.lock"))?;
+    assert!(append_line_strict(&paths, &line, RotationPolicy::default()));
     Ok(())
 }
 

@@ -71,22 +71,25 @@ fn connection_scan_handles_future_mtimes_and_skips_stray_files() -> TestResult {
 }
 
 #[test]
-fn connection_scan_rejects_marker_a_year_ahead() -> TestResult {
+fn connection_scan_rejects_markers_more_than_30_seconds_ahead() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let paths = telemetry_paths(&real_home(&tmp)?);
     let dir = paths.telemetry_dir.join("connections");
     fs::create_dir_all(&dir)?;
     let marker = dir.join(format!("{:032x}.live", 1));
-    let file = fs::File::create(&marker)?;
-    file.set_len(2)?;
-    file.set_modified(SystemTime::now() + Duration::from_secs(365 * 86_400))?;
-    drop(file);
+    // The limit is 30 seconds. 45 leaves this test 15 seconds to read the marker.
+    for ahead in [Duration::from_secs(45), Duration::from_secs(365 * 86_400)] {
+        let file = fs::File::create(&marker)?;
+        file.set_len(2)?;
+        file.set_modified(SystemTime::now() + ahead)?;
+        drop(file);
 
-    let counts = ConnectionSummary::collect([&paths]);
-    assert_eq!(counts.used, 0);
-    assert_eq!(counts.stale, 0);
-    assert_eq!(counts.read_errors, 1);
-    assert!(marker.is_file());
+        let counts = ConnectionSummary::collect([&paths]);
+        assert_eq!(counts.used, 0, "{ahead:?}");
+        assert_eq!(counts.stale, 0, "{ahead:?}");
+        assert_eq!(counts.read_errors, 1, "{ahead:?}");
+        assert!(marker.is_file());
+    }
     Ok(())
 }
 

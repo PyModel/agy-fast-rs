@@ -337,7 +337,7 @@ fn extract_diagnostic_text(raw: &str) -> String {
 ///   `read_slices`), prefer the first `ERROR:`/`Error:` or `--- ... NOT FOUND ---` line so
 ///   telemetry keeps the failure cause instead of leaking search patterns.
 /// - For `run_checks` outputs starting with `"Checks: "`, append the first `ERROR:`/`Error:` or
-///   failing `### ` section heading.
+///   failing `## [FAIL`, `## [TIMEOUT` or `## [ERROR` section heading.
 /// - For generic wrapper headings ending in `:` (such as `apply_edits`), append the first `- `
 ///   failure bullet.
 fn extract_summary_line(raw: &str) -> Cow<'_, str> {
