@@ -37,9 +37,11 @@ pub use http::{
     HttpBytesResponse, HttpClient, HttpPageResponse, HttpResponse, UreqHttpClient,
     validate_redirect_url,
 };
+pub(crate) use remote::is_clean_plugin_git_clone_with_env;
 pub use remote::{
     build_github_compare_url, build_github_release_url, detect_install_kind, extract_github_slug,
-    fetch_latest_remote_version, is_valid_repo_url_format, validate_repo_url,
+    fetch_latest_remote_version, is_clean_plugin_git_clone, is_valid_repo_url_format,
+    validate_repo_url,
 };
 pub(crate) use state::{change_update_state, hold_update_state, ver_eq};
 pub use state::{
@@ -160,6 +162,18 @@ fn updater_paths(
         lock_file: state_dir.join("update.lock"),
         cache_dir,
     }
+}
+
+pub(super) fn is_global_plugin_dir(plugin_dir: &Path, env: &EnvMap) -> bool {
+    let global = get_env(env, "GEMINI_HOME")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map_or_else(
+            || get_home_dir(env).join(".gemini/config/plugins/agy-fast"),
+            |gh| resolve_path(gh, None).join("config/plugins/agy-fast"),
+        );
+    to_compare_path(&canonicalize_existing_path(plugin_dir))
+        == to_compare_path(&canonicalize_existing_path(&global))
 }
 
 #[must_use]

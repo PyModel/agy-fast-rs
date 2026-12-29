@@ -29,15 +29,6 @@ fn prompt_yn_skip(q: &str) -> &'static str {
     }
 }
 
-fn is_skipped(s: UpdateRunStatus) -> bool {
-    matches!(
-        s,
-        UpdateRunStatus::SkippedDisabled
-            | UpdateRunStatus::SkippedLocked
-            | UpdateRunStatus::ManualUpdateRequired
-    )
-}
-
 fn refresh_native_paths(dst: &Path) {
     if is_native_rust_plugin_install(dst) && config::copied_plugin_skip_reason(dst).is_none() {
         let _ = bundle::apply_native_install_paths(dst, dst, None);
@@ -143,7 +134,15 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             );
             let label = check.latest_version.as_deref().map_or_else(
                 || "latest".into(),
-                |lv| format!("v{} -> v{lv}", check.current_version),
+                |lv| {
+                    if check.install_kind == InstallKind::GitClone
+                        && updater::compare_semver(lv, &check.current_version) == Ordering::Equal
+                    {
+                        format!("v{lv} (convert git clone to native bundle)")
+                    } else {
+                        format!("v{} -> v{lv}", check.current_version)
+                    }
+                },
             );
             let q = if managed {
                 format!("Update agy-fast {label} now? [y]es / [n]o / [s]kip (default: n): ")
@@ -174,8 +173,11 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let res = prefetched.unwrap_or_else(|| updater::run_plugin_update(&make(opts.check_only)));
-    let changes_files =
-        !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status);
+    let changes_files = !opts.check_only
+        && matches!(
+            res.status,
+            UpdateRunStatus::Updated | UpdateRunStatus::UpToDate
+        );
     // One lock from the first change to the last check, so that no install runs between them.
     let lock = if changes_files {
         recovery::lock_plugin(&dst, opts.quiet)?
@@ -216,7 +218,12 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             if let Some(ref u) = res.release_url {
                 println!("  - Release notes: {u}");
             }
-            println!("  - Update now   : agy-fast update");
+            if matches!(
+                res.install_kind,
+                InstallKind::Copied | InstallKind::GitClone
+            ) {
+                println!("  - Update now   : agy-fast update");
+            }
         }
     }
     if res.status == UpdateRunStatus::Error {

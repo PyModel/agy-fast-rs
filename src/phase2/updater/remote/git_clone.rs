@@ -1,0 +1,388 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::phase2::installer::{PLUGIN_NAME, agy_cli, lstat_safe};
+use crate::utils::fs_utils::{HARDENED_GIT_CONFIG_ARGS, is_owned_by_current_user, resolve_path};
+
+use super::super::state::read_json_map;
+use super::super::types::EnvMap;
+use super::super::{current_env, get_env};
+
+const GIT_CLEAN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Ambient Git variables that could redirect repository discovery or hook/config execution away
+/// from the explicit `-C <plugin_dir>` target.
+const STRIPPED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+];
+
+/// Git metadata entries under `.git/` that indicate an in-progress merge, rebase, cherry-pick,
+/// revert, bisect, or linked worktree layout.
+const IN_PROGRESS_GIT_ENTRIES: &[&str] = &[
+    "commondir",
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+];
+
+/// Matches `rules::is_valid_local_name`: flat `rules/<name>.local.md` without leading dot or
+/// path separators, so only local rules that the swap preserves are treated as benign untracked
+/// files.
+fn is_valid_local_rule_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.to_ascii_lowercase().ends_with(".local.md")
+        && name.len() > ".local.md".len()
+        && !name.contains(['/', '\\', '\0'])
+        && Path::new(name)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            == Some(name)
+}
+
+/// Parses `git status --porcelain=v1 -z --untracked-files=all --ignored --ignore-submodules=none`
+/// output. Returns `true` only when the working tree and index are completely clean except for
+/// optional untracked/ignored `rules/<name>.local.md` files (which are preserved) or macOS
+/// `.DS_Store` metadata files.
+pub(super) fn is_clean_porcelain_z_status(stdout: &[u8]) -> bool {
+    if stdout.is_empty() {
+        return true;
+    }
+    if !stdout.ends_with(&[0]) {
+        return false;
+    }
+    let Some(body) = stdout.get(..stdout.len() - 1) else {
+        return false;
+    };
+    for record in body.split(|&b| b == 0) {
+        let Ok(text) = std::str::from_utf8(record) else {
+            return false;
+        };
+        if let Some(rel) = text.strip_prefix("?? ") {
+            let Some(name) = rel.strip_prefix("rules/") else {
+                return false;
+            };
+            if !is_valid_local_rule_name(name) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(rel) = text.strip_prefix("!! ") {
+            if rel == ".DS_Store" || rel.ends_with("/.DS_Store") {
+                continue;
+            }
+            let Some(name) = rel.strip_prefix("rules/") else {
+                return false;
+            };
+            if !is_valid_local_rule_name(name) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn build_git_command(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(HARDENED_GIT_CONFIG_ARGS)
+        .arg("-C")
+        .arg(plugin_dir)
+        .args(subcommand_args)
+        .env_clear();
+
+    let has_path = env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    for (k, v) in env {
+        if !STRIPPED_GIT_ENV_VARS
+            .iter()
+            .any(|bad| k.eq_ignore_ascii_case(bad))
+        {
+            cmd.env(k, v);
+        }
+    }
+    if !has_path {
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+            if get_env(env, key).is_none()
+                && let Some(val) = std::env::var_os(key)
+            {
+                cmd.env(key, val);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = get_env;
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+fn run_hardened_git(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = build_git_command(plugin_dir, env, subcommand_args);
+    let cap = agy_cli::spawn_and_capture(&mut cmd, None, GIT_CLEAN_TIMEOUT, "git").ok()?;
+    cap.status.success().then_some(cap.stdout)
+}
+
+fn has_no_linked_worktrees(dot_git: &Path) -> bool {
+    let worktrees = dot_git.join("worktrees");
+    match lstat_safe(&worktrees) {
+        None => true,
+        Some(meta) if meta.file_type().is_symlink() || !meta.is_dir() => false,
+        Some(_) => fs::read_dir(&worktrees).is_ok_and(|mut it| it.next().is_none()),
+    }
+}
+
+fn has_no_local_only_commits(resolved: &Path, env: &EnvMap) -> bool {
+    let Some(remotes_ref_out) = run_hardened_git(
+        resolved,
+        env,
+        &["for-each-ref", "--count=1", "refs/remotes"],
+    ) else {
+        return false;
+    };
+    let has_remote_refs = !String::from_utf8_lossy(&remotes_ref_out).trim().is_empty();
+    if has_remote_refs {
+        let Some(unpushed) = run_hardened_git(
+            resolved,
+            env,
+            &[
+                "rev-list",
+                "HEAD",
+                "--all",
+                "--not",
+                "--remotes",
+                "--max-count=1",
+            ],
+        ) else {
+            return false;
+        };
+        return String::from_utf8_lossy(&unpushed).trim().is_empty();
+    }
+
+    // Tag-only clones (`git clone --depth 1 --branch vX.Y.Z` or `--single-branch --branch vX.Y.Z`)
+    // have no `refs/remotes/`. Accept them only when every fail-closed invariant holds: a remote
+    // URL is configured, no local branches exist, `HEAD` matches an exact tag, and no commits
+    // exist outside tags.
+    let Some(remote_urls) = run_hardened_git(
+        resolved,
+        env,
+        &["config", "--get-regexp", r"^remote\..*\.url$"],
+    ) else {
+        return false;
+    };
+    if String::from_utf8_lossy(&remote_urls).trim().is_empty() {
+        return false;
+    }
+    let Some(heads) = run_hardened_git(resolved, env, &["for-each-ref", "--count=1", "refs/heads"])
+    else {
+        return false;
+    };
+    if !String::from_utf8_lossy(&heads).trim().is_empty() {
+        return false;
+    }
+    if run_hardened_git(
+        resolved,
+        env,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .is_none()
+    {
+        return false;
+    }
+    let Some(exact_tag) = run_hardened_git(
+        resolved,
+        env,
+        &["describe", "--tags", "--exact-match", "HEAD"],
+    ) else {
+        return false;
+    };
+    if String::from_utf8_lossy(&exact_tag).trim().is_empty() {
+        return false;
+    }
+    let Some(untagged) = run_hardened_git(
+        resolved,
+        env,
+        &[
+            "rev-list",
+            "HEAD",
+            "--all",
+            "--not",
+            "--tags",
+            "--max-count=1",
+        ],
+    ) else {
+        return false;
+    };
+    String::from_utf8_lossy(&untagged).trim().is_empty()
+}
+
+/// Authoritative fail-closed check proving `plugin_dir` is a clean `agy-fast` git clone that can
+/// be safely converted into a native bundle without losing user work.
+#[must_use]
+pub(crate) fn is_clean_plugin_git_clone_with_env(plugin_dir: &Path, env: &EnvMap) -> bool {
+    let resolved = resolve_path(&plugin_dir.to_string_lossy(), None);
+    let Some(dir_meta) = lstat_safe(&resolved) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink()
+        || !dir_meta.is_dir()
+        || !is_owned_by_current_user(&dir_meta)
+    {
+        return false;
+    }
+
+    let dot_git = resolved.join(".git");
+    let Some(git_meta) = lstat_safe(&dot_git) else {
+        return false;
+    };
+    if git_meta.file_type().is_symlink()
+        || !git_meta.is_dir()
+        || !is_owned_by_current_user(&git_meta)
+    {
+        return false;
+    }
+    if !lstat_safe(&dot_git.join("HEAD"))
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        return false;
+    }
+    if IN_PROGRESS_GIT_ENTRIES
+        .iter()
+        .any(|entry| lstat_safe(&dot_git.join(entry)).is_some())
+    {
+        return false;
+    }
+    if !has_no_linked_worktrees(&dot_git) {
+        return false;
+    }
+
+    let manifest_name = read_json_map(&resolved.join("plugin.json"), false)
+        .and_then(|m| m.get("name")?.as_str().map(str::to_string));
+    if manifest_name.as_deref() != Some(PLUGIN_NAME) {
+        return false;
+    }
+
+    // Confirm `<plugin_dir>` itself is the exact top-level worktree of `<plugin_dir>/.git`.
+    let Some(rev_parse) = run_hardened_git(
+        &resolved,
+        env,
+        &[
+            "rev-parse",
+            "--git-dir",
+            "--is-inside-work-tree",
+            "--show-prefix",
+        ],
+    ) else {
+        return false;
+    };
+    if String::from_utf8_lossy(&rev_parse).replace("\r\n", "\n") != ".git\ntrue\n\n" {
+        return false;
+    }
+
+    let Some(status_out) = run_hardened_git(
+        &resolved,
+        env,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ],
+    ) else {
+        return false;
+    };
+    if !is_clean_porcelain_z_status(&status_out) {
+        return false;
+    }
+
+    let Some(stash_out) = run_hardened_git(&resolved, env, &["stash", "list"]) else {
+        return false;
+    };
+    if !String::from_utf8_lossy(&stash_out).trim().is_empty() {
+        return false;
+    }
+
+    has_no_local_only_commits(&resolved, env)
+}
+
+/// Authoritative fail-closed check proving `plugin_dir` is a clean `agy-fast` git clone using the
+/// current process environment.
+#[must_use]
+pub fn is_clean_plugin_git_clone(plugin_dir: &Path) -> bool {
+    is_clean_plugin_git_clone_with_env(plugin_dir, &current_env())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_z_status_accepts_only_empty_or_flat_untracked_local_rules() {
+        assert!(is_clean_porcelain_z_status(b""));
+        assert!(is_clean_porcelain_z_status(b"?? rules/AGENTS.local.md\0"));
+        assert!(is_clean_porcelain_z_status(b"!! rules/AGENTS.local.md\0"));
+        assert!(is_clean_porcelain_z_status(
+            b"!! .DS_Store\0!! rules/.DS_Store\0!! rules/AGENTS.local.md\0"
+        ));
+        assert!(is_clean_porcelain_z_status(
+            b"?? rules/AGENTS.local.md\0?? rules/my team.LOCAL.MD\0"
+        ));
+
+        for dirty in [
+            &b"?? rules/AGENTS.local.md"[..],
+            b"A  rules/AGENTS.local.md\0",
+            b" M plugin.json\0",
+            b"?? notes.txt\0",
+            b"?? .DS_Store\0",
+            b"!! .env\0",
+            b"!! target/\0",
+            b"!! rules/.hidden.local.md\0",
+            b"?? rules/extra.md\0",
+            b"?? rules/.hidden.local.md\0",
+            b"?? rules/.local.md\0",
+            b"?? rules/nested/a.local.md\0",
+            b"R  a\0b\0",
+        ] {
+            assert!(
+                !is_clean_porcelain_z_status(dirty),
+                "must reject status: {:?}",
+                String::from_utf8_lossy(dirty)
+            );
+        }
+    }
+}

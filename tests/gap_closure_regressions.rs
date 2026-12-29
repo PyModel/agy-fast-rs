@@ -854,7 +854,8 @@ fn review_regressions_tar_budget_hygiene_partial_and_native_git_notice() {
     let hyg = hygiene::inspect_host_context_hygiene(Some(&workspace), &home, None);
     assert_eq!(hyg.get("partial").and_then(Value::as_bool), Some(true));
 
-    // 3. Native GitClone install gets manual guidance; native Copied install gets --prompt.
+    // 3. GitDirty/DevSource installs get accurate manual guidance (never `install --force`);
+    //    clean GitClone and native Copied installs get `--prompt`.
     let mut env = EnvMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert(
@@ -873,43 +874,52 @@ fn review_regressions_tar_budget_hygiene_partial_and_native_git_notice() {
     };
     assert!(fs::create_dir_all(plugin.join("bin")).is_ok());
     assert!(fs::write(plugin.join("bin").join(bin_name), b"bin").is_ok());
-    assert!(
-        write_update_state(
-            UpdateStatePatch {
-                available_version: Some(Some("9.9.9".to_string())),
-                available_install_kind: Some(Some(InstallKind::GitClone)),
-                notified_available_version: Some(None),
-                ..UpdateStatePatch::default()
-            },
-            &env,
-            Some(&plugin),
-        )
-        .is_ok()
-    );
-    let git_notice = consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
-    assert!(
-        git_notice.contains("GitHub Releases") && !git_notice.contains("agy-fast update --prompt"),
-        "expected manual notice for native GitClone, got: {git_notice}"
-    );
+    for manual_kind in [InstallKind::GitDirty, InstallKind::DevSource] {
+        assert!(
+            write_update_state(
+                UpdateStatePatch {
+                    available_version: Some(Some("9.9.9".to_string())),
+                    available_install_kind: Some(Some(manual_kind)),
+                    notified_available_version: Some(None),
+                    ..UpdateStatePatch::default()
+                },
+                &env,
+                Some(&plugin),
+            )
+            .is_ok()
+        );
+        let manual_notice =
+            consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
+        assert!(
+            manual_notice.contains("GitHub Releases")
+                && manual_notice.contains("agy plugin uninstall agy-fast")
+                && !manual_notice.contains("agy-fast update --prompt")
+                && !manual_notice.contains("agy-fast-mcp install --force"),
+            "expected safe manual notice for {manual_kind:?}, got: {manual_notice}"
+        );
+    }
 
-    assert!(
-        write_update_state(
-            UpdateStatePatch {
-                available_version: Some(Some("9.9.9".to_string())),
-                available_install_kind: Some(Some(InstallKind::Copied)),
-                notified_available_version: Some(None),
-                ..UpdateStatePatch::default()
-            },
-            &env,
-            Some(&plugin),
-        )
-        .is_ok()
-    );
-    let copied_notice = consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
-    assert!(
-        copied_notice.contains("agy-fast update --prompt"),
-        "expected self-update notice for native Copied, got: {copied_notice}"
-    );
+    for managed_kind in [InstallKind::GitClone, InstallKind::Copied] {
+        assert!(
+            write_update_state(
+                UpdateStatePatch {
+                    available_version: Some(Some("9.9.9".to_string())),
+                    available_install_kind: Some(Some(managed_kind)),
+                    notified_available_version: Some(None),
+                    ..UpdateStatePatch::default()
+                },
+                &env,
+                Some(&plugin),
+            )
+            .is_ok()
+        );
+        let managed_notice =
+            consume_snapshot_update_notice(&plugin, "0.2.0", &env).unwrap_or_default();
+        assert!(
+            managed_notice.contains("agy-fast update --prompt"),
+            "expected self-update notice for {managed_kind:?}, got: {managed_notice}"
+        );
+    }
 }
 
 #[cfg(windows)]

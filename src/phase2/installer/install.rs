@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use super::super::{native_update, updater};
 pub use super::bundle::assert_source_files_present;
 pub use super::update_cmd::run_update;
 use super::{
@@ -138,7 +139,15 @@ fn source_copy_error(verb: &str, target: &Path) -> String {
     )
 }
 
-pub fn assert_removable_target(target: &Path) -> Result<(), String> {
+fn is_clean_global_git_clone(target: &Path) -> bool {
+    to_compare_path(target) == to_compare_path(&config::get_global_plugin_dir())
+        && updater::is_clean_plugin_git_clone(target)
+}
+
+fn assert_removable_target_with_mode(
+    target: &Path,
+    allow_clean_global_git_clone: bool,
+) -> Result<(), String> {
     let Some(st) = lstat_safe(target) else {
         return Ok(());
     };
@@ -159,6 +168,9 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
         return Ok(());
     }
     if path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src")) {
+        if allow_clean_global_git_clone && is_clean_global_git_clone(target) {
+            return Ok(());
+        }
         return Err(source_copy_error("replace or delete", target));
     }
     let name = config::read_json_safe(&target.join("plugin.json"))
@@ -170,6 +182,10 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub fn assert_removable_target(target: &Path) -> Result<(), String> {
+    assert_removable_target_with_mode(target, false)
 }
 
 pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
@@ -237,7 +253,9 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             Err(err) => Err(err),
         };
         rename_res?;
-        if let Err(err) = recovery::delete_plugin_tree(&trash)
+        let del_res = recovery::delete_plugin_tree(&trash)
+            .or_else(|_| native_update::remove_dir_all_clearing_readonly(&trash));
+        if let Err(err) = del_res
             && !quiet
         {
             eprintln!(
@@ -302,6 +320,8 @@ fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> boo
                         .is_some_and(|(a, b)| a == b)
             });
     bin_ok
+        && lstat_safe(&dst.join(".git")).is_none()
+        && !(path_exists(&dst.join("Cargo.toml")) && path_exists(&dst.join("src")))
         && [
             "plugin.json",
             "mcp_config.json",
@@ -379,6 +399,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
     let has_existing = lstat_safe(req.dst).is_some();
     if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {
         if req.in_place_fallback
+            && lstat_safe(&req.dst.join(".git")).is_none()
             && dst_stat
                 .as_ref()
                 .is_some_and(|st| st.is_dir() && !st.file_type().is_symlink())
@@ -560,12 +581,14 @@ fn guard_not_ancestor(target: &Path, repo: &Path, verb: &str) -> Result<bool, St
 pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let source = bundle::resolve_plugin_source();
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
+    let is_global = !opts.is_project && !opts.is_custom_target;
     let mut same_dir = false;
     let repo = resolve_source_repo_root();
     let repo_real = fs::canonicalize(&repo).unwrap_or(repo);
     if (path_exists(&repo_real.join("src")) || path_exists(&repo_real.join("Cargo.toml")))
         && guard_not_ancestor(&dst, &repo_real, "install into")?
         && !matches!(source, bundle::PluginSource::Directory(_))
+        && !(is_global && is_clean_global_git_clone(&dst))
     {
         return Err(source_copy_error("overwrite", &dst));
     }
@@ -596,7 +619,6 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    let is_global = !opts.is_project && !opts.is_custom_target;
     let agy_probe = agy_cli::probe_agy_cli();
     let lock = recovery::lock_plugin(&dst, opts.quiet)?;
     #[cfg(windows)]
@@ -612,7 +634,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         if let Some(lock) = &lock {
             recovery::clean_up_interrupted_install(lock, &dst, opts.quiet)?;
         }
-        assert_removable_target(&dst)?;
+        assert_removable_target_with_mode(&dst, is_global)?;
         let preserved = rules_to_keep(&dst)?;
         let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
             source: &source,
@@ -733,16 +755,19 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
                 iso_targets.len()
             );
         }
-        if outcome
+        match outcome
             .report
             .get("updater")
             .and_then(|u| u.get("mode"))
             .and_then(Value::as_str)
-            == Some("notify")
         {
-            println!(
+            Some("auto") => println!(
+                "  - Updates (auto)           : Background auto-updates are enabled (opt out with `agy-fast config --auto-update notify` or `off`)."
+            ),
+            Some("notify") => println!(
                 "  - Updates (manual/notify)  : Run `agy-fast update`, or `agy-fast config --auto-update auto`."
-            );
+            ),
+            _ => {}
         }
     }
     Ok(())

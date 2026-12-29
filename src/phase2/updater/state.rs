@@ -21,6 +21,7 @@ use super::types::{
 };
 use super::{
     UpdateLockGuard, UpdaterPaths, acquire_lock_for_paths, get_env, get_updater_paths, homebrew,
+    is_global_plugin_dir,
 };
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
@@ -400,7 +401,7 @@ pub fn resolve_updater_settings(env: &EnvMap) -> ResolvedUpdaterSettings {
         mode: get_env(env, "AGY_FAST_AUTO_UPDATE")
             .and_then(parse_auto_update_mode)
             .or(cfg_mode)
-            .unwrap_or(AutoUpdateMode::Notify),
+            .unwrap_or(AutoUpdateMode::Auto),
         check_interval_hours: hours,
         check_interval_ms,
         channel: get_env(env, "AGY_FAST_UPDATE_CHANNEL")
@@ -548,15 +549,46 @@ fn new_homebrew_release(
             .skipped_version
             .as_deref()
             .is_some_and(|s| ver_eq(s, &version));
-    // The updater cannot replace a linked or incomplete plugin.
-    (is_new
-        && detect_install_kind(plugin_dir, env) == InstallKind::Copied
-        && is_native_rust_plugin_install(plugin_dir))
-    .then_some(version)
+    // The updater can replace copied native bundles and provably clean git clones.
+    let replaceable = match detect_install_kind(plugin_dir, env) {
+        InstallKind::Copied => is_native_rust_plugin_install(plugin_dir),
+        InstallKind::GitClone => true,
+        InstallKind::GitDirty | InstallKind::Symlink | InstallKind::DevSource => false,
+    };
+    (is_new && replaceable).then_some(version)
 }
 
 pub(crate) fn ver_eq(a: &str, b: &str) -> bool {
     a == b || compare_semver(a, b) == Ordering::Equal
+}
+
+fn manual_update_guidance(plugin_dir: &Path, kind: InstallKind, env: &EnvMap) -> String {
+    let script = if cfg!(windows) {
+        "scripts/install.ps1"
+    } else {
+        "scripts/install.sh"
+    };
+    match kind {
+        InstallKind::GitDirty | InstallKind::DevSource => {
+            let remove = if is_global_plugin_dir(plugin_dir, env) {
+                format!(
+                    "Move {} away or run `agy plugin uninstall agy-fast`",
+                    plugin_dir.display()
+                )
+            } else {
+                format!("Move {} away", plugin_dir.display())
+            };
+            format!(
+                "{remove}, then reinstall via `{script}` or GitHub Releases ({NATIVE_RELEASES_URL})"
+            )
+        }
+        InstallKind::Symlink => format!(
+            "Update the linked checkout directly, or replace the symlink via `{script}` / GitHub Releases ({NATIVE_RELEASES_URL})"
+        ),
+        InstallKind::Copied | InstallKind::GitClone => format!(
+            "Update via GitHub Releases ({NATIVE_RELEASES_URL}) or reinstall via `{script}`"
+        ),
+    }
 }
 
 pub fn consume_snapshot_update_notice(
@@ -569,7 +601,7 @@ pub fn consume_snapshot_update_notice(
         st.last_applied_version.as_deref(),
         st.last_applied_from.as_deref(),
     ) && ver_eq(app, cur_ver)
-        && !ver_eq(from, cur_ver)
+        && (from == "git-clone" || from.starts_with("git-clone:") || !ver_eq(from, cur_ver))
         && !st
             .notified_applied_version
             .as_deref()
@@ -583,12 +615,29 @@ pub fn consume_snapshot_update_notice(
             env,
             Some(plugin_dir),
         );
+        if from == "git-clone" {
+            return Some(format!(
+                "[agy-fast] Converted git clone to native bundle v{cur_ver} (rules/hooks active now; reload Desktop/IDE window if MCP was already running)."
+            ));
+        }
+        if let Some(prev_ver) = from.strip_prefix("git-clone:") {
+            return Some(format!(
+                "[agy-fast] Auto-updated v{prev_ver} -> v{cur_ver} and converted git clone to native bundle (rules/hooks active now; reload Desktop/IDE window if MCP was already running)."
+            ));
+        }
         return Some(format!(
             "[agy-fast] Auto-updated v{from} -> v{cur_ver} (rules/hooks active now; reload Desktop/IDE window if MCP was already running)."
         ));
     }
     if let Some(ver) = st.available_version.as_deref() {
-        if compare_semver(ver, cur_ver) != Ordering::Greater
+        let avail_kind = st
+            .available_install_kind
+            .unwrap_or_else(|| detect_install_kind(plugin_dir, env));
+        let same_ver_clone_convert = avail_kind == InstallKind::GitClone
+            && compare_semver(ver, cur_ver) == Ordering::Equal
+            && !crate::phase2::installer::native_binary_path(plugin_dir).is_file()
+            && detect_install_kind(plugin_dir, env) == InstallKind::GitClone;
+        if (compare_semver(ver, cur_ver) != Ordering::Greater && !same_ver_clone_convert)
             || st
                 .skipped_version
                 .as_deref()
@@ -608,15 +657,14 @@ pub fn consume_snapshot_update_notice(
             env,
             Some(plugin_dir),
         );
-        let auto_ok = is_native_rust_plugin_install(plugin_dir)
-            && st
-                .available_install_kind
-                .unwrap_or_else(|| detect_install_kind(plugin_dir, env))
-                == InstallKind::Copied
-            && !st
-                .available_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("manual update required"));
+        let auto_ok = match avail_kind {
+            InstallKind::Copied => is_native_rust_plugin_install(plugin_dir),
+            InstallKind::GitClone => true,
+            InstallKind::GitDirty | InstallKind::DevSource | InstallKind::Symlink => false,
+        } && !st
+            .available_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("manual update required"));
         let reason = st
             .available_reason
             .as_deref()
@@ -627,13 +675,17 @@ pub fn consume_snapshot_update_notice(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map_or_else(String::new, |u| format!(" | {u}"));
+        let header = if same_ver_clone_convert {
+            format!("[agy-fast] Native bundle conversion available: v{ver}{reason}.")
+        } else {
+            format!("[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}.")
+        };
         return Some(if auto_ok {
-            format!(
-                "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Run: agy-fast update --prompt (or --skip-version {ver}){url}"
-            )
+            format!("{header} Run: agy-fast update --prompt (or --skip-version {ver}){url}")
         } else {
             format!(
-                "[agy-fast] Update available: v{cur_ver} -> v{ver}{reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`, or skip: agy-fast-mcp updater --skip-version {ver}{url}"
+                "{header} {}, or skip: agy-fast-mcp updater --skip-version {ver}{url}",
+                manual_update_guidance(plugin_dir, avail_kind, env)
             )
         });
     }
@@ -670,8 +722,12 @@ pub fn consume_snapshot_update_notice(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map_or_else(String::new, |u| format!(" | {u}"));
+        let commit_kind = st
+            .available_install_kind
+            .unwrap_or_else(|| detect_install_kind(plugin_dir, env));
         return Some(format!(
-            "[agy-fast] Update available on {ref_label} ({short}){reason}. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`.{url}"
+            "[agy-fast] Update available on {ref_label} ({short}){reason}. {}.{url}",
+            manual_update_guidance(plugin_dir, commit_kind, env)
         ));
     }
 

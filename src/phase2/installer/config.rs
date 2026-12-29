@@ -291,7 +291,7 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
             "autoUpdate",
             "AGY_FAST_AUTO_UPDATE",
             parse_auto_update_mode,
-            "notify",
+            "auto",
         ),
         (
             "channel",
