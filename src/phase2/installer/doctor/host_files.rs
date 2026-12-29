@@ -218,15 +218,14 @@ pub(super) fn inspect_global_mcp_config_map(
     let disabled_tools: Vec<&str> = server
         .get("disabledTools")
         .and_then(Value::as_array)
-        .map(|tools| {
+        .map_or_default(|tools| {
             tools
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|tool| !tool.is_empty())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     if !disabled_tools.is_empty() {
         out.warnings.push(format!(
             "{path_display} disables {} for '{server_key}', so agents cannot use them; remove those entries from mcpServers.{server_key}.disabledTools in {path_display} and start a new session.",
