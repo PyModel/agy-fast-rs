@@ -366,6 +366,83 @@ fn is_missing_path(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
+fn path_present_or_unreadable(path: &Path) -> bool {
+    !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
+    const MAX_WORKTREE_SCAN: usize = 256;
+    let Some(info_dir) = exclude_path.parent() else {
+        return false;
+    };
+    if info_dir.file_name() != Some(OsStr::new("info")) {
+        return false;
+    }
+    let Some(git_common_dir) = info_dir.parent() else {
+        return false;
+    };
+    if !is_real_dir(git_common_dir) || !is_valid_git_head(git_common_dir) {
+        return false;
+    }
+    let rel = entry.trim().trim_start_matches('/');
+    if rel.is_empty()
+        || has_unsafe_control_chars(rel)
+        || Path::new(rel)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return true;
+    }
+    if git_common_dir.file_name() == Some(OsStr::new(".git"))
+        && let Some(main_root) = git_common_dir.parent()
+        && path_present_or_unreadable(&main_root.join(rel))
+    {
+        return true;
+    }
+    let worktrees_dir = git_common_dir.join("worktrees");
+    match std::fs::symlink_metadata(&worktrees_dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return false,
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        _ => return true,
+    }
+    let Ok(read_dir) = std::fs::read_dir(&worktrees_dir) else {
+        return true;
+    };
+    for (idx, wt_res) in read_dir.enumerate() {
+        if idx >= MAX_WORKTREE_SCAN {
+            return true;
+        }
+        let Ok(wt) = wt_res else {
+            return true;
+        };
+        let gitdir_file = wt.path().join("gitdir");
+        let bytes = match read_regular_file_nofollow_bounded(
+            &gitdir_file,
+            SWARM_RULES_GIT_META_MAX_BYTES,
+            false,
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            return true;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || has_unsafe_control_chars(trimmed) {
+            return true;
+        }
+        let gitdir_path = resolve_path(trimmed, Some(&wt.path()));
+        let Some(wt_root) = gitdir_path.parent() else {
+            return true;
+        };
+        if path_present_or_unreadable(&wt_root.join(rel)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Drops tracked entries whose workspace directory and rules file are both missing (`NotFound`)
 /// and removes any managed `.git/info/exclude` lines that no surviving entry or
 /// `protected_exclude` still references.
@@ -409,11 +486,14 @@ pub(super) fn prune_stale_tracked_entries_sync(
         }
         let key = (path_compare_key(&ep), trimmed.to_owned());
         if kept_excludes.insert(key) {
-            remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
-                exclude_path: PathBuf::from(ep),
-                entry: trimmed.to_owned(),
-                added: false,
-            });
+            let exclude_path = PathBuf::from(ep);
+            if !has_live_worktree_using_exclude_entry(&exclude_path, trimmed) {
+                remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
+                    exclude_path,
+                    entry: trimmed.to_owned(),
+                    added: false,
+                });
+            }
         }
     }
     surviving

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
@@ -13,8 +13,9 @@ use crate::utils::fs_utils::{
 
 use super::MAX_EVENT_LINE_BYTES;
 use super::storage::{
-    EVENTS_STREAM, HOOK_ATTR_STREAM, PruneReport, SegmentMeta, StreamLock, TelemetryPaths,
-    is_legacy_schema_line, list_verified_segments_checked,
+    DEFAULT_MAX_AGE_MS, EVENTS_STREAM, HOOK_ATTR_STREAM, PruneReport, SegmentMeta, StreamLock,
+    StreamLockAcquireError, TelemetryPaths, is_legacy_schema_line, list_verified_segments_checked,
+    now_epoch_ms,
 };
 
 const COMPACT_LOCK_WAIT: Duration = Duration::from_millis(1_000);
@@ -268,32 +269,94 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
     record_remaining(report, stats.kept_bytes);
 }
 
+fn verify_telemetry_dir(paths: &TelemetryPaths) -> Result<Option<PathBuf>, ()> {
+    let dir = &paths.telemetry_dir;
+    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    if !verify_real_dir_owned(dir) {
+        return Err(());
+    }
+    let real_dir = fs::canonicalize(dir).map_err(|_| ())?;
+    if !verify_real_dir_owned(&real_dir) {
+        return Err(());
+    }
+    Ok(Some(real_dir))
+}
+
+/// Remove rotated or all telemetry segments while holding each stream's exclusive lock so
+/// concurrent `prune --legacy` compaction cannot recreate deleted files.
+pub(super) fn prune_telemetry_locked(
+    paths: &TelemetryPaths,
+    max_age_ms: Option<u64>,
+    clear_all: bool,
+) -> PruneReport {
+    let real_dir = match verify_telemetry_dir(paths) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return PruneReport::default(),
+        Err(()) => {
+            return PruneReport {
+                read_errors: 1,
+                ..PruneReport::default()
+            };
+        }
+    };
+    let mut report = PruneReport::default();
+    let now = now_epoch_ms();
+    let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
+    for stream in [EVENTS_STREAM, HOOK_ATTR_STREAM] {
+        let _lock_guard = match StreamLock::acquire_exclusive_detailed(
+            &real_dir,
+            stream.lock_name,
+            COMPACT_LOCK_WAIT,
+        ) {
+            Ok(guard) => Some(guard),
+            // A non-writable directory cannot be compacted either; fall through so removal
+            // attempts still report accurate `failed_removals` and remaining counts.
+            Err(StreamLockAcquireError::ReadOnlyDir) => None,
+            Err(StreamLockAcquireError::Contended | StreamLockAcquireError::UnsafeOrIo) => {
+                report.read_errors += 1;
+                continue;
+            }
+        };
+        let (segments, list_errors) = list_verified_segments_checked(&real_dir, Some(stream));
+        report.read_errors += list_errors;
+        for (seg, _) in segments {
+            let should_remove = clear_all
+                || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
+            if should_remove {
+                match fs::remove_file(&seg.path) {
+                    Ok(()) => {
+                        report.removed_files += 1;
+                        report.freed_bytes =
+                            report.freed_bytes.saturating_add(seg.fingerprint.size);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => report.failed_removals += 1,
+                }
+            }
+            report.remaining_files += 1;
+            report.remaining_bytes = report.remaining_bytes.saturating_add(seg.fingerprint.size);
+        }
+    }
+    report
+}
+
 /// Remove only legacy-schema records (`v < TELEMETRY_SCHEMA_VERSION`) from verified segments,
 /// preserving current-schema, future-schema, and corrupt lines.
 #[must_use]
 pub fn prune_legacy_telemetry(paths: &TelemetryPaths) -> PruneReport {
-    let dir = &paths.telemetry_dir;
-    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return PruneReport::default();
-    }
-    if !verify_real_dir_owned(dir) {
-        return PruneReport {
-            read_errors: 1,
-            ..PruneReport::default()
-        };
-    }
-    let Ok(real_dir) = fs::canonicalize(dir) else {
-        return PruneReport {
-            read_errors: 1,
-            ..PruneReport::default()
-        };
+    let real_dir = match verify_telemetry_dir(paths) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return PruneReport::default(),
+        Err(()) => {
+            return PruneReport {
+                read_errors: 1,
+                ..PruneReport::default()
+            };
+        }
     };
-    if !verify_real_dir_owned(&real_dir) {
-        return PruneReport {
-            read_errors: 1,
-            ..PruneReport::default()
-        };
-    }
 
     let mut report = PruneReport::default();
     for stream in [EVENTS_STREAM, HOOK_ATTR_STREAM] {

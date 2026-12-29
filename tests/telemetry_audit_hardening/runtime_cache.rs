@@ -178,6 +178,24 @@ fn routing_hook_skips_prune_while_prune_lock_is_held() -> TestResult {
     Ok(())
 }
 
+fn git_cmd(cwd: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir(cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home)
+        .env("USERPROFILE", home);
+    cmd
+}
+
 #[tokio::test]
 async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -194,10 +212,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
     fs::create_dir_all(&surviving_ws)?;
     fs::create_dir_all(&partial_ws)?;
 
-    let status = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()?;
+    let status = git_cmd(&repo, &home).args(["init", "-q"]).status()?;
     assert!(status.success(), "git init failed");
     let info_dir = repo.join(".git/info");
     fs::create_dir_all(&info_dir)?;
@@ -452,12 +467,7 @@ async fn swarm_rules_prune_refuses_symlinked_git_info_parent() -> TestResult {
     fs::write(&outside_exclude, original)?;
     symlink(&outside_info, victim_repo.join(".git/info"))?;
 
-    let status = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .status()?;
+    let status = git_cmd(&repo, &home).args(["init", "-q"]).status()?;
     assert!(status.success());
 
     let dead_ws = root.join("deleted-ws");
@@ -495,5 +505,342 @@ async fn swarm_rules_prune_refuses_symlinked_git_info_parent() -> TestResult {
     .await;
     assert_eq!(res.status, SwarmRulesSyncStatus::Created);
     assert_eq!(fs::read_to_string(&outside_exclude)?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swarm_rules_prune_protects_live_exclude_across_symlinked_repo_path() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    let cache = home.join(".gemini/cache/agy-fast");
+    let real_repo = root.join("real-repo");
+    let link_repo = root.join("link-repo");
+    fs::create_dir_all(&plugin)?;
+    fs::create_dir_all(&cache)?;
+    fs::create_dir_all(&real_repo)?;
+    symlink(&real_repo, &link_repo)?;
+
+    let status = git_cmd(&real_repo, &home).args(["init", "-q"]).status()?;
+    assert!(status.success(), "git init failed");
+
+    let info_dir = real_repo.join(".git/info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    fs::write(
+        &exclude_path,
+        format!(
+            "*.log\n{SWARM_RULES_EXCLUDE_START}\n/dead/GEMINI.md\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        ),
+    )?;
+
+    let link_exclude = link_repo
+        .join(".git/info/exclude")
+        .to_string_lossy()
+        .into_owned();
+    let dead_ws_a = root.join("gone-a");
+    let dead_ws_b = root.join("gone-b");
+    let seeded = SwarmRulesStateFile {
+        version: 1,
+        entries: vec![
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws_a.to_string_lossy().into_owned(),
+                file_path: dead_ws_a.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(link_exclude.clone()),
+                exclude_entry: Some("/dead/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws_b.to_string_lossy().into_owned(),
+                file_path: dead_ws_b.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(link_exclude),
+                exclude_entry: Some("/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+        ],
+    };
+    let state_path = cache.join(SWARM_RULES_STATE_FILENAME);
+    fs::write(&state_path, serde_json::to_string_pretty(&seeded)?)?;
+
+    let mut env = HashMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: real_repo,
+        plugin_dir: plugin,
+        env: Some(env),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res.status, SwarmRulesSyncStatus::Created);
+
+    let saved: SwarmRulesStateFile = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let paths: Vec<&str> = saved
+        .entries
+        .iter()
+        .map(|e| e.workspace_dir.as_str())
+        .collect();
+    assert!(!paths.contains(&dead_ws_a.to_string_lossy().as_ref()));
+    assert!(!paths.contains(&dead_ws_b.to_string_lossy().as_ref()));
+
+    let exclude_text = fs::read_to_string(&exclude_path)?;
+    let exclude_lines: Vec<&str> = exclude_text.lines().map(str::trim).collect();
+    assert!(exclude_lines.contains(&"*.log"), "{exclude_text}");
+    assert!(exclude_lines.contains(&"/GEMINI.md"), "{exclude_text}");
+    assert!(
+        !exclude_lines.contains(&"/dead/GEMINI.md"),
+        "{exclude_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    let cache = home.join(".gemini/cache/agy-fast");
+    let main_repo = root.join("main-repo");
+    let wt_a = root.join("wt-a");
+    let other_repo = root.join("other-repo");
+    let other_repo_2 = root.join("other-repo-2");
+    for d in [&plugin, &cache, &main_repo, &other_repo, &other_repo_2] {
+        fs::create_dir_all(d)?;
+    }
+
+    assert!(
+        git_cmd(&main_repo, &home)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    fs::write(main_repo.join("README.md"), "init\n")?;
+    assert!(
+        git_cmd(&main_repo, &home)
+            .args(["add", "README.md"])
+            .status()?
+            .success()
+    );
+    assert!(
+        git_cmd(&main_repo, &home)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .status()?
+            .success()
+    );
+    assert!(
+        git_cmd(&main_repo, &home)
+            .args(["worktree", "add", "-q", "-b", "wt-a"])
+            .arg(&wt_a)
+            .status()?
+            .success()
+    );
+    assert!(
+        git_cmd(&other_repo, &home)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    assert!(
+        git_cmd(&other_repo_2, &home)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+
+    let wt_gemini = wt_a.join("GEMINI.md");
+    fs::write(&wt_gemini, "# keep\n")?;
+    let info_dir = main_repo.join(".git/info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    fs::write(
+        &exclude_path,
+        format!("*.log\n{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
+    )?;
+
+    let dead_b = root.join("dead-b");
+    let seed_dead_b = || -> TestResult {
+        let seeded = SwarmRulesStateFile {
+            version: 1,
+            entries: vec![SwarmRulesTrackedEntry {
+                workspace_dir: dead_b.to_string_lossy().into_owned(),
+                file_path: dead_b.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
+                exclude_entry: Some("/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            }],
+        };
+        fs::write(
+            cache.join(SWARM_RULES_STATE_FILENAME),
+            serde_json::to_string_pretty(&seeded)?,
+        )?;
+        Ok(())
+    };
+    seed_dead_b()?;
+
+    let mut env = HashMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+
+    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: other_repo,
+        plugin_dir: plugin.clone(),
+        env: Some(env.clone()),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res.status, SwarmRulesSyncStatus::Created);
+    let text_before = fs::read_to_string(&exclude_path)?;
+    assert!(
+        text_before
+            .lines()
+            .map(str::trim)
+            .any(|l| l == "/GEMINI.md"),
+        "{text_before}"
+    );
+
+    fs::remove_file(&wt_gemini)?;
+    seed_dead_b()?;
+    let res2 = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: other_repo_2,
+        plugin_dir: plugin,
+        env: Some(env),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res2.status, SwarmRulesSyncStatus::Created);
+    let text_after = fs::read_to_string(&exclude_path)?;
+    assert!(
+        !text_after.lines().map(str::trim).any(|l| l == "/GEMINI.md"),
+        "{text_after}"
+    );
+    assert!(
+        text_after.lines().map(str::trim).any(|l| l == "*.log"),
+        "{text_after}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_reused_workspace_path_prefers_new_repo_exclude_over_stale_record() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let root = real_home(&tmp)?;
+    let home = root.join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    let cache = home.join(".gemini/cache/agy-fast");
+    let old_repo = root.join("old-repo");
+    let reused_repo = root.join("reused-repo");
+    for d in [&plugin, &cache, &old_repo, &reused_repo] {
+        fs::create_dir_all(d)?;
+    }
+
+    assert!(
+        git_cmd(&old_repo, &home)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    assert!(
+        git_cmd(&reused_repo, &home)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    let old_exclude = old_repo.join(".git/info/exclude");
+    let new_info = reused_repo.join(".git/info");
+    fs::create_dir_all(&new_info)?;
+    let new_exclude = new_info.join("exclude");
+    fs::write(
+        &new_exclude,
+        format!("{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
+    )?;
+
+    let dead_ws = root.join("gone-reused-peer");
+    let seeded = SwarmRulesStateFile {
+        version: 1,
+        entries: vec![
+            SwarmRulesTrackedEntry {
+                workspace_dir: reused_repo.to_string_lossy().into_owned(),
+                file_path: reused_repo.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(old_exclude.to_string_lossy().into_owned()),
+                exclude_entry: Some("/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            SwarmRulesTrackedEntry {
+                workspace_dir: dead_ws.to_string_lossy().into_owned(),
+                file_path: dead_ws.join("GEMINI.md").to_string_lossy().into_owned(),
+                created_file: true,
+                exclude_path: Some(new_exclude.to_string_lossy().into_owned()),
+                exclude_entry: Some("/GEMINI.md".into()),
+                updated_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+        ],
+    };
+    let state_path = cache.join(SWARM_RULES_STATE_FILENAME);
+    fs::write(&state_path, serde_json::to_string_pretty(&seeded)?)?;
+
+    let mut env = HashMap::new();
+    let home_str = home.to_string_lossy().into_owned();
+    env.insert("HOME".into(), home_str.clone());
+    env.insert("USERPROFILE".into(), home_str);
+
+    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: reused_repo,
+        plugin_dir: plugin,
+        env: Some(env),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(res.status, SwarmRulesSyncStatus::Created);
+
+    let exclude_text = fs::read_to_string(&new_exclude)?;
+    assert!(
+        exclude_text
+            .lines()
+            .map(str::trim)
+            .any(|l| l == "/GEMINI.md"),
+        "{exclude_text}"
+    );
+    let canonical_repo = res
+        .file_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .ok_or("missing synced file_path")?;
+    let canonical_repo_str = canonical_repo.to_string_lossy();
+    let saved: SwarmRulesStateFile = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    let entry = saved
+        .entries
+        .iter()
+        .find(|e| e.workspace_dir == canonical_repo_str.as_ref())
+        .ok_or("missing saved entry for reused_repo")?;
+    let saved_exclude = entry.exclude_path.as_deref().unwrap_or("");
+    assert!(
+        !saved_exclude.contains("old-repo"),
+        "expected new repo exclude, got {saved_exclude}"
+    );
+    assert!(
+        saved_exclude.contains("reused-repo"),
+        "expected reused-repo exclude, got {saved_exclude}"
+    );
     Ok(())
 }

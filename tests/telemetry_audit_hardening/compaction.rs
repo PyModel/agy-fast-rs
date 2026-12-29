@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use agy_fast::utils::telemetry::{
     ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, MAX_EVENT_LINE_BYTES,
-    TELEMETRY_SCHEMA_VERSION, TelemetryPaths, prune_legacy_telemetry, read_events,
+    TELEMETRY_SCHEMA_VERSION, TelemetryPaths, prune_legacy_telemetry, prune_telemetry, read_events,
 };
 use serde_json::{Value, json};
 
@@ -116,7 +116,8 @@ fn prune_legacy_compacts_mixed_and_isolated_stores_to_complete() -> TestResult {
     assert_eq!(before.status.code(), Some(1), "{before:?}");
     let before_err = String::from_utf8_lossy(&before.stderr);
     assert!(
-        before_err.contains("Run `agy-fast telemetry prune --legacy`"),
+        before_err
+            .contains("Reload older MCP sessions, then run `agy-fast telemetry prune --legacy`"),
         "expected legacy hint in stderr: {before_err}"
     );
     let before_json: Value = serde_json::from_slice(&before.stdout)?;
@@ -426,5 +427,37 @@ fn prune_legacy_preserves_future_schema_records() -> TestResult {
     assert_eq!(read.events.len(), 1);
     assert_eq!(read.unsupported_lines, 1);
     assert_eq!(read.corrupt_lines, 0);
+    Ok(())
+}
+
+#[test]
+fn concurrent_prune_all_and_prune_legacy_never_resurrect_deleted_segments() -> TestResult {
+    for _ in 0..15 {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path();
+        let paths = paths_for(store);
+        let legacy = r#"{"v":1,"ts_ms":1,"tool":"old"}"#;
+        let current = v3_event(2, "batch_search", true);
+        let mut body = String::new();
+        for _ in 0..200 {
+            body.push_str(legacy);
+            body.push('\n');
+            body.push_str(&current.to_string());
+            body.push('\n');
+        }
+        fs::write(store.join(ACTIVE_SEGMENT_NAME), body)?;
+
+        let p1 = paths.clone();
+        let p2 = paths.clone();
+        let h1 = std::thread::spawn(move || prune_telemetry(&p1, None, true));
+        let h2 = std::thread::spawn(move || prune_legacy_telemetry(&p2));
+        let r1 = h1.join().map_err(|_| "prune_telemetry panicked")?;
+        let r2 = h2.join().map_err(|_| "prune_legacy_telemetry panicked")?;
+        assert_eq!(r1.read_errors, 0, "{r1:?}");
+        assert_eq!(r2.read_errors, 0, "{r2:?}");
+        let read = read_events(&paths);
+        assert!(read.events.is_empty(), "{read:?}");
+        assert_eq!(read.files_read, 0, "{read:?}");
+    }
     Ok(())
 }

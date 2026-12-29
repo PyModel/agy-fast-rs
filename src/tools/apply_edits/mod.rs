@@ -666,6 +666,7 @@ pub async fn run_apply_edits(args: &Map<String, Value>, default_cwd: &Path) -> M
                     1,
                     res.timed_out,
                     !res.has_process_outcome(),
+                    None,
                 );
             }
             if rolled_back {

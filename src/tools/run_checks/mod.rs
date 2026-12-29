@@ -646,4 +646,57 @@ mod tests {
         assert_eq!(event.checks_failed, 1);
         assert_eq!(event.round_trips_saved, 1);
     }
+
+    #[test]
+    fn full_mode_diagnostic_uses_failed_check_outcome_not_passing_stdout() {
+        let outcomes = vec![
+            CheckRunOutcome {
+                spec: sample_spec("pass-fake"),
+                result: Some(ExecResult {
+                    exit_code: Some(0),
+                    stdout: "## [FAIL (exit 99)] fixture-example (1ms)\n".to_owned(),
+                    ..ExecResult::default()
+                }),
+                duration_us: 10,
+                passed: true,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            },
+            CheckRunOutcome {
+                spec: sample_spec("actual-check"),
+                result: Some(ExecResult {
+                    exit_code: Some(1),
+                    stderr: "boom\n".to_owned(),
+                    ..ExecResult::default()
+                }),
+                duration_us: 10,
+                passed: false,
+                skipped_by_fail_fast: false,
+                cancelled_by_fail_fast: false,
+            },
+        ];
+        let stats = std::sync::Arc::new(crate::utils::telemetry::CallStats::default());
+        let _guard =
+            crate::utils::telemetry::SyncCallStatsGuard::enter(std::sync::Arc::clone(&stats));
+        let prep = prepare_check_render(&outcomes, true, 8000, 10, 5000);
+        let output_text = format!(
+            "{}\n## [PASS] pass-fake (0ms)\n## [FAIL (exit 99)] fixture-example (1ms)\n## [FAIL (exit 1)] actual-check (0ms)\nboom\n",
+            prep.summary_header
+        );
+        let event = crate::utils::telemetry::build_event(
+            crate::utils::telemetry::TelemetrySurface::Cli,
+            "run_checks",
+            Path::new("."),
+            10,
+            2,
+            0,
+            0,
+            &output_text,
+            true,
+            &stats,
+        );
+        let summary = event.error_summary.unwrap_or_default();
+        assert!(summary.contains("actual-check"), "{summary}");
+        assert!(!summary.contains("fixture-example"), "{summary}");
+    }
 }

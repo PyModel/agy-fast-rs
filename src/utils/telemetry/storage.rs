@@ -380,7 +380,7 @@ pub(super) struct SegmentMeta {
     pub(super) path: PathBuf,
     pub(super) is_active: bool,
     pub(super) fingerprint: FileFingerprint,
-    mtime_ms: u64,
+    pub(super) mtime_ms: u64,
 }
 
 fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<SegmentMeta> {
@@ -523,23 +523,45 @@ fn open_stream_lock(lock_path: &Path, exclusive: bool) -> std::io::Result<Option
     }
 }
 
+pub(super) enum StreamLockAcquireError {
+    Contended,
+    ReadOnlyDir,
+    UnsafeOrIo,
+}
+
 impl StreamLock {
-    fn acquire(real_dir: &Path, lock_name: &str, exclusive: bool, wait: Duration) -> Option<Self> {
+    fn acquire_detailed(
+        real_dir: &Path,
+        lock_name: &str,
+        exclusive: bool,
+        wait: Duration,
+    ) -> Result<Self, StreamLockAcquireError> {
         let lock_path = real_dir.join(lock_name);
         let deadline = Instant::now() + wait;
         loop {
             match open_stream_lock(&lock_path, exclusive) {
-                Ok(Some(file)) => return Some(Self { _file: file }),
+                Ok(Some(file)) => return Ok(Self { _file: file }),
                 Ok(None) if !wait.is_zero() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(STREAM_LOCK_POLL_MS));
                 }
-                _ => return None,
+                Ok(None) => return Err(StreamLockAcquireError::Contended),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) && fs::symlink_metadata(&lock_path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(StreamLockAcquireError::ReadOnlyDir);
+                }
+                Err(_) => return Err(StreamLockAcquireError::UnsafeOrIo),
             }
         }
     }
 
     pub(super) fn acquire_shared(real_dir: &Path, lock_name: &str, wait: Duration) -> Option<Self> {
-        Self::acquire(real_dir, lock_name, false, wait)
+        Self::acquire_detailed(real_dir, lock_name, false, wait).ok()
     }
 
     pub(super) fn acquire_exclusive(
@@ -547,7 +569,15 @@ impl StreamLock {
         lock_name: &str,
         wait: Duration,
     ) -> Option<Self> {
-        Self::acquire(real_dir, lock_name, true, wait)
+        Self::acquire_detailed(real_dir, lock_name, true, wait).ok()
+    }
+
+    pub(super) fn acquire_exclusive_detailed(
+        real_dir: &Path,
+        lock_name: &str,
+        wait: Duration,
+    ) -> Result<Self, StreamLockAcquireError> {
+        Self::acquire_detailed(real_dir, lock_name, true, wait)
     }
 }
 
@@ -790,31 +820,7 @@ pub fn prune_telemetry(
     max_age_ms: Option<u64>,
     clear_all: bool,
 ) -> PruneReport {
-    let (segments, read_errors) = inspect_store(paths);
-    let mut report = PruneReport {
-        read_errors,
-        ..PruneReport::default()
-    };
-    let now = now_epoch_ms();
-    let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
-    for (seg, _) in segments {
-        let should_remove = clear_all
-            || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
-        if should_remove {
-            match fs::remove_file(&seg.path) {
-                Ok(()) => {
-                    report.removed_files += 1;
-                    report.freed_bytes = report.freed_bytes.saturating_add(seg.fingerprint.size);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => report.failed_removals += 1,
-            }
-        }
-        report.remaining_files += 1;
-        report.remaining_bytes = report.remaining_bytes.saturating_add(seg.fingerprint.size);
-    }
-    report
+    super::compact::prune_telemetry_locked(paths, max_age_ms, clear_all)
 }
 
 #[cfg(test)]

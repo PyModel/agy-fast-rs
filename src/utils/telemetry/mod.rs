@@ -448,6 +448,7 @@ pub struct CallStats {
     unanswered: AtomicU32,
     all_queries_rejected: AtomicBool,
     check_failure: std::sync::OnceLock<&'static str>,
+    check_failure_summary: std::sync::OnceLock<String>,
     edit_failure: std::sync::OnceLock<&'static str>,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
@@ -740,7 +741,12 @@ pub(crate) fn record_edit_failure(code: &'static str) {
     }
 }
 
-pub(crate) fn record_check_failures(count: usize, timed_out: bool, unavailable: bool) {
+pub(crate) fn record_check_failures(
+    count: usize,
+    timed_out: bool,
+    unavailable: bool,
+    summary: Option<String>,
+) {
     if count == 0 {
         return;
     }
@@ -754,6 +760,9 @@ pub(crate) fn record_check_failures(count: usize, timed_out: bool, unavailable: 
             "non_zero_exit"
         };
         let _ = stats.check_failure.set(code);
+        if let Some(text) = summary {
+            let _ = stats.check_failure_summary.set(text);
+        }
     }
 }
 
@@ -852,7 +861,11 @@ pub fn build_event(
             .get()
             .copied()
             .unwrap_or("non_zero_exit");
-        redact::diagnostic(code, output_text)
+        let summary_src = stats
+            .check_failure_summary
+            .get()
+            .map_or(output_text, String::as_str);
+        redact::diagnostic(code, summary_src)
     } else {
         classify_error(
             tool,

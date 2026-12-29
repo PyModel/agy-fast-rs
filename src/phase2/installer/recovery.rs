@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::super::updater::{self, UpdateLockGuard};
+use super::super::updater::{self, UpdateLockGuard, UpdaterPaths};
 use super::install::assert_removable_target;
 use super::{
     PLUGIN_NAME, RUNTIME_FILES, config, is_owned_by_current_user, lstat_safe, native_binary_path,
@@ -36,14 +36,14 @@ pub(super) struct PluginLock {
 ///
 /// The files behind a link come first. A global operation holds the lock of its own files when it
 /// takes the one of a profile that links to them, so another order could block both.
-fn lock_paths(dst: &Path) -> Vec<PathBuf> {
+fn lock_paths(dst: &Path) -> Vec<UpdaterPaths> {
     if !config::get_home_dir().is_absolute() {
         return Vec::new();
     }
     let env = updater::current_env();
-    let files = updater::get_updater_paths(&env, Some(dst)).lock_file;
-    let entry = updater::entry_lock_file(&env, dst);
-    if files == entry {
+    let files = updater::get_updater_paths(&env, Some(dst));
+    let entry = updater::entry_updater_paths(&env, dst);
+    if files.lock_file == entry.lock_file {
         vec![files]
     } else {
         vec![files, entry]
@@ -63,34 +63,34 @@ pub(super) fn lock_plugin(dst: &Path, quiet: bool) -> Result<Option<PluginLock>,
 }
 
 fn wait_for_locks(
-    paths: Vec<PathBuf>,
+    paths: Vec<UpdaterPaths>,
     wait: Duration,
     quiet: bool,
 ) -> Result<Option<PluginLock>, String> {
     let mut held = Vec::with_capacity(paths.len());
-    for path in paths {
-        if let Some(guard) = wait_for_lock(&path, wait, quiet)? {
-            held.push((path, guard));
+    for target in paths {
+        if let Some(guard) = wait_for_lock(&target, wait, quiet)? {
+            held.push((target.lock_file, guard));
         }
     }
     Ok((!held.is_empty()).then_some(PluginLock { held }))
 }
 
 fn wait_for_lock(
-    path: &Path,
+    paths: &UpdaterPaths,
     wait: Duration,
     quiet: bool,
 ) -> Result<Option<UpdateLockGuard>, String> {
     let deadline = Instant::now() + wait;
     let mut told = quiet;
     loop {
-        match updater::acquire_lock(path) {
+        match updater::acquire_lock_for_paths(paths, &paths.lock_file) {
             Ok(Some(guard)) => return Ok(Some(guard)),
             Err(_) => return Ok(None),
             Ok(None) if Instant::now() >= deadline => {
                 return Err(format!(
                     "Another agy-fast install or update still holds {} after {} seconds. End that process, then run the command again.",
-                    path.display(),
+                    paths.lock_file.display(),
                     wait.as_secs()
                 ));
             }
@@ -115,8 +115,9 @@ pub(super) fn with_plugin_lock<T>(
     quiet: bool,
     change: impl FnOnce(Option<&PluginLock>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let is_held =
-        |path: &PathBuf| held.is_some_and(|lock| lock.held.iter().any(|(p, _)| p == path));
+    let is_held = |paths: &UpdaterPaths| {
+        held.is_some_and(|lock| lock.held.iter().any(|(p, _)| p == &paths.lock_file))
+    };
     let mut missing = lock_paths(dst);
     let all = missing.len();
     missing.retain(|path| !is_held(path));
@@ -436,28 +437,99 @@ mod tests {
         fs::write(dir.join("plugin.json"), r#"{"name":"agy-fast"}"#)
     }
 
+    fn test_updater_paths(dir: &Path) -> UpdaterPaths {
+        let cache = dir.join("cache");
+        UpdaterPaths {
+            state_file: cache.join("update-state.json"),
+            config_file: cache.join("config.json"),
+            lock_file: cache.join("update.lock"),
+            cache_dir: cache,
+            default_installs_parent: None,
+        }
+    }
+
     fn free_lock(dir: &Path) -> Result<PluginLock, Box<dyn std::error::Error>> {
-        let path = dir.join("cache").join("update.lock");
-        Ok(wait_for_locks(vec![path], Duration::ZERO, true)?.ok_or("a new lock file is free")?)
+        let paths = test_updater_paths(dir);
+        Ok(wait_for_locks(vec![paths], Duration::ZERO, true)?.ok_or("a new lock file is free")?)
     }
 
     #[test]
     fn a_lock_that_stays_held_is_an_error_and_an_unusable_one_is_not() -> TestResult {
         let tmp = tempfile::tempdir()?;
         let held = free_lock(tmp.path())?;
-        let path = tmp.path().join("cache").join("update.lock");
-        let error = wait_for_lock(&path, Duration::from_millis(120), true)
+        let paths = test_updater_paths(tmp.path());
+        let error = wait_for_lock(&paths, Duration::from_millis(120), true)
             .err()
             .ok_or("a held lock must stop the operation")?;
         assert!(error.contains("End that process"), "{error}");
         drop(held);
-        assert!(wait_for_lock(&path, Duration::ZERO, true)?.is_some());
+        assert!(wait_for_lock(&paths, Duration::ZERO, true)?.is_some());
 
-        fs::remove_file(&path)?;
-        fs::create_dir(&path)?;
+        fs::remove_file(&paths.lock_file)?;
+        fs::create_dir(&paths.lock_file)?;
         assert!(
-            wait_for_lock(&path, Duration::from_secs(600), true)?.is_none(),
+            wait_for_lock(&paths, Duration::from_secs(600), true)?.is_none(),
             "a directory is no lock, so nothing can hold it"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_lock_tightens_default_installs_parent_and_leaves_custom_cache_parent() -> TestResult
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let home = root.join("home");
+        let plugin = root.join("custom-plugin");
+        fs::create_dir_all(&plugin)?;
+
+        let mut env = updater::EnvMap::new();
+        let home_str = home.to_string_lossy().into_owned();
+        env.insert("HOME".into(), home_str.clone());
+        env.insert("USERPROFILE".into(), home_str);
+
+        let default_paths = updater::get_updater_paths(&env, Some(&plugin));
+        let default_entry = updater::entry_updater_paths(&env, &plugin);
+        assert!(default_paths.default_installs_parent.is_some());
+        assert!(default_entry.default_installs_parent.is_some());
+
+        let installs = home.join(".gemini/cache/agy-fast/installs");
+        fs::create_dir_all(&installs)?;
+        fs::set_permissions(&installs, fs::Permissions::from_mode(0o755))?;
+        let guard = wait_for_lock(&default_paths, Duration::ZERO, true)?
+            .ok_or("default lock should acquire")?;
+        drop(guard);
+        assert_eq!(
+            fs::symlink_metadata(&installs)?.permissions().mode() & 0o777,
+            0o700
+        );
+
+        let custom_parent = root.join("shared/installs");
+        let custom_cache = custom_parent.join("private");
+        fs::create_dir_all(&custom_parent)?;
+        fs::set_permissions(&custom_parent, fs::Permissions::from_mode(0o755))?;
+        env.insert(
+            "AGY_FAST_CACHE_DIR".into(),
+            custom_cache.to_string_lossy().into_owned(),
+        );
+        let custom_paths = updater::get_updater_paths(&env, Some(&plugin));
+        let custom_entry = updater::entry_updater_paths(&env, &plugin);
+        assert!(custom_paths.default_installs_parent.is_none());
+        assert!(custom_entry.default_installs_parent.is_none());
+
+        let custom_guard = wait_for_lock(&custom_paths, Duration::ZERO, true)?
+            .ok_or("custom lock should acquire")?;
+        drop(custom_guard);
+        assert_eq!(
+            fs::symlink_metadata(&custom_parent)?.permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&custom_cache)?.permissions().mode() & 0o777,
+            0o700
         );
         Ok(())
     }

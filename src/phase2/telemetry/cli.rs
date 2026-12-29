@@ -552,7 +552,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             && read_errors == 0
             && health.dropped_events == 0
         {
-            " Run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved)."
+            " Reload older MCP sessions, then run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved)."
         } else {
             ""
         };

@@ -21,13 +21,14 @@ use git::{
 };
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user,
+    create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user, normalize_lexical,
     read_regular_file_nofollow_bounded, relative_path, resolve_agy_fast_cache_dir,
     resolve_gemini_base_dir, resolve_path, to_posix_path,
 };
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::{
     canonicalize_dir_sync, detect_plugin_install_dir, is_home_or_system_root, is_same_or_subdir,
+    strip_verbatim_prefix_path,
 };
 
 pub const SWARM_RULES_START_MARKER: &str = "<!-- agy-fast:swarm-cli:start -->";
@@ -596,16 +597,24 @@ async fn ensure_verified_cache_dir(env: Option<&HashMap<String, String>>) -> Opt
 }
 
 pub(super) fn path_compare_key(p: &str) -> String {
-    let resolved = resolve_path(p, None).to_string_lossy().into_owned();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        resolved.to_lowercase()
+    let clean = strip_verbatim_prefix_path(Path::new(p));
+    let resolved = if clean.is_absolute() {
+        normalize_lexical(&clean)
     } else {
-        resolved
+        resolve_path(&clean.to_string_lossy(), None)
+    };
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let normalized = normalize_lexical(&strip_verbatim_prefix_path(&canonical));
+    let key = normalized.to_string_lossy().into_owned();
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        key.to_lowercase()
+    } else {
+        key
     }
 }
 
 fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<crate::phase2::updater::UpdateLockGuard> {
-    const ATTEMPTS: usize = 25;
+    const ATTEMPTS: usize = 100;
     const POLL: std::time::Duration = std::time::Duration::from_millis(20);
     let lock_path = cache_dir.join("swarm-rules-state.lock");
     for attempt in 0..ATTEMPTS {
@@ -621,9 +630,9 @@ fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<crate::phase2::updater::
 async fn record_tracked_swarm_rule(
     mut entry: SwarmRulesTrackedEntry,
     exclude_target: Option<(PathBuf, String)>,
-    env: Option<&HashMap<String, String>>,
+    cache_dir: Option<PathBuf>,
 ) -> bool {
-    let Some(cache_dir) = ensure_verified_cache_dir(env).await else {
+    let Some(cache_dir) = cache_dir else {
         return exclude_target.is_some_and(|(common_dir, rel_posix)| {
             ensure_git_info_exclude_entry_sync(&common_dir, &rel_posix).is_some_and(|r| r.added)
         });
@@ -682,12 +691,16 @@ async fn record_tracked_swarm_rule(
             .find(|e| path_compare_key(&e.file_path) == target_key)
             .cloned();
         let merged = if let Some(prev) = existing {
+            let (exclude_path, exclude_entry) = match (entry.exclude_path, entry.exclude_entry) {
+                (Some(path), Some(item)) => (Some(path), Some(item)),
+                _ => (prev.exclude_path, prev.exclude_entry),
+            };
             SwarmRulesTrackedEntry {
                 workspace_dir: entry.workspace_dir,
                 file_path: entry.file_path,
-                created_file: prev.created_file,
-                exclude_path: prev.exclude_path.or(entry.exclude_path),
-                exclude_entry: prev.exclude_entry.or(entry.exclude_entry),
+                created_file: prev.created_file || entry.created_file,
+                exclude_path,
+                exclude_entry,
                 updated_at: entry.updated_at,
             }
         } else {
@@ -861,6 +874,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     }
 
     // Before the rules file, so that an interrupted sync never leaves that file visible to Git.
+    let cache_dir = ensure_verified_cache_dir(env).await;
     let mut added_exclude: Option<ExcludeEntryResult> = None;
     let mut exclude_target: Option<(PathBuf, String)> = None;
     if let Some(info) = resolve_git_repo_info(&canon_ws).await {
@@ -874,9 +888,17 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
             };
         }
         if existing_text.is_none() {
-            added_exclude = ensure_git_info_exclude_entry(&info.git_common_dir, &rel_posix)
-                .await
-                .filter(|res| res.added);
+            let common_dir = info.git_common_dir.clone();
+            let rel = rel_posix.clone();
+            let lock_dir = cache_dir.clone();
+            added_exclude = tokio::task::spawn_blocking(move || {
+                let _guard = lock_dir.as_deref().and_then(acquire_swarm_rules_lock);
+                ensure_git_info_exclude_entry_sync(&common_dir, &rel)
+            })
+            .await
+            .ok()
+            .flatten()
+            .filter(|res| res.added);
             exclude_target = Some((info.git_common_dir, rel_posix));
         }
     }
@@ -891,7 +913,9 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     if !write_ok {
         if let Some(added) = added_exclude {
             let rules_file = gemini_path.clone();
+            let lock_dir = cache_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _guard = lock_dir.as_deref().and_then(acquire_swarm_rules_lock);
                 // Another session can have written the file, and then it needs the entry.
                 if std::fs::symlink_metadata(&rules_file).is_err() {
                     remove_git_info_exclude_entry_sync(&added);
@@ -931,7 +955,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
             },
         },
         exclude_target,
-        env,
+        cache_dir,
     )
     .await;
     let exclude_updated = added_exclude.is_some() || re_added;

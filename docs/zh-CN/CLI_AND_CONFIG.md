@@ -137,7 +137,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 命令退出、因信号终止或超时均计为检查结果。无法启动、被取消或未运行的命令不计入节省的往返次数。命令含有 NUL 字节时，工具会在执行任何检查或编辑之前拒绝整个请求。
 
-使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --legacy` 会压缩所选存储，仅移除旧版 schema 记录，保留当前版本和格式错误的记录。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这些选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
+使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --legacy` 会压缩所选存储，仅移除旧版 schema 记录，保留当前版本和格式错误的记录。运行 `telemetry prune --legacy` 前请先停止或重载升级前启动的 MCP 服务器进程，避免旧版写入器继续向已替换的文件追加记录。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这些选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 
 钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 

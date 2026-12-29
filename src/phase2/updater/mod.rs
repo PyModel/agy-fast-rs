@@ -126,8 +126,8 @@ pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> Upda
 /// The lock of the directory entry `plugin_dir`, for operations that replace the entry.
 ///
 /// An entry can be a directory now and a link later, and must keep its lock.
-pub(crate) fn entry_lock_file(env: &EnvMap, plugin_dir: &Path) -> PathBuf {
-    updater_paths(env, Some(plugin_dir), canonicalize_entry_compare_path).lock_file
+pub(crate) fn entry_updater_paths(env: &EnvMap, plugin_dir: &Path) -> UpdaterPaths {
+    updater_paths(env, Some(plugin_dir), canonicalize_entry_compare_path)
 }
 
 fn updater_paths(
