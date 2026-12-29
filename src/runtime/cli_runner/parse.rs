@@ -1,10 +1,10 @@
 use crate::utils::utf16::js_trim;
 
 use super::flags::{
-    CliSearchQuery, InlineEditHunkSpec, ParsedCliOptions, PendingHunk, SearchQueryModifiers,
-    consume_search_pattern, consume_value, flush_active_edit_file, flush_pending_hunk,
-    get_misused_flag_hint, is_bool_long_flag, is_value_long_flag, parse_search_query_type,
-    push_scoped_query, valid_flags_hint,
+    InlineEditHunkSpec, ParsedCliOptions, PendingHunk, PendingSearchQuery, SearchQueryModifiers,
+    consume_search_pattern, consume_value, finalize_search_queries, flush_active_edit_file,
+    flush_pending_hunk, get_misused_flag_hint, is_bool_long_flag, is_value_long_flag,
+    parse_search_query_type, push_distinct_path, push_pending_search_query, valid_flags_hint,
 };
 use super::{CliCanonicalTool, parse_int_flag};
 
@@ -30,12 +30,13 @@ pub(super) fn parse_tool_flags(
     let mut active_edit_hunks: Vec<InlineEditHunkSpec> = Vec::new();
     let mut pending_hunk: Option<PendingHunk> = None;
 
+    let mut pending_queries: Vec<PendingSearchQuery> = Vec::new();
     let mut pending_mods = SearchQueryModifiers::default();
     let mut pending_type: Option<&'static str> = None;
-    let mut pending_path_flag: Option<String> = None;
+    let mut pending_paths: Vec<String> = Vec::new();
     let mut dash_dash_mods = SearchQueryModifiers::default();
     let mut dash_dash_type: Option<&'static str> = None;
-    let mut dash_dash_path_flag: Option<String> = None;
+    let mut dash_dash_paths: Vec<String> = Vec::new();
     let mut dash_dash_consumed = false;
     let mut after_double_dash = false;
 
@@ -47,15 +48,13 @@ pub(super) fn parse_tool_flags(
         if after_double_dash {
             if tool == CliCanonicalTool::BatchSearch {
                 dash_dash_consumed = true;
-                let explicit = dash_dash_type.is_some();
-                let idx = opts.search_queries.len();
-                let mut q =
-                    CliSearchQuery::new(dash_dash_type.unwrap_or("text"), raw_arg.to_owned());
-                q.apply_modifiers(&dash_dash_mods);
-                opts.search_queries.push(q);
-                if !explicit {
-                    opts.implicit_type_query_indices.insert(idx);
-                }
+                pending_queries.push(PendingSearchQuery {
+                    query_type: dash_dash_type.unwrap_or("text"),
+                    pattern: raw_arg.to_owned(),
+                    explicit_type: dash_dash_type.is_some(),
+                    mods: dash_dash_mods.clone(),
+                    paths: dash_dash_paths.clone(),
+                });
             } else {
                 opts.positionals.push(raw_arg.to_owned());
             }
@@ -66,7 +65,7 @@ pub(super) fn parse_tool_flags(
             after_double_dash = true;
             dash_dash_type = pending_type.take();
             dash_dash_mods = std::mem::take(&mut pending_mods);
-            dash_dash_path_flag = pending_path_flag.take();
+            dash_dash_paths = std::mem::take(&mut pending_paths);
             i += 1;
             continue;
         }
@@ -146,14 +145,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "text")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "text",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -164,14 +163,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "regex")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "regex",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -183,14 +182,14 @@ pub(super) fn parse_tool_flags(
                     }
                     let pat =
                         consume_search_pattern(raw_args, &mut i, arg, inline_value, "symbol")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "symbol",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -202,14 +201,14 @@ pub(super) fn parse_tool_flags(
                     }
                     let pat =
                         consume_search_pattern(raw_args, &mut i, arg, inline_value, "related")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "related",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -220,14 +219,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "bm25")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "bm25",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -239,14 +238,14 @@ pub(super) fn parse_tool_flags(
                     }
                     let pat =
                         consume_search_pattern(raw_args, &mut i, arg, inline_value, "impact")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "impact",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -257,14 +256,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "glob")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "glob",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -275,14 +274,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "fuzzy")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "fuzzy",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -293,14 +292,14 @@ pub(super) fn parse_tool_flags(
                         ));
                     }
                     let pat = consume_search_pattern(raw_args, &mut i, arg, inline_value, "git")?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         "git",
                         pat,
                         true,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
@@ -319,26 +318,23 @@ pub(super) fn parse_tool_flags(
                     let explicit = pending_type.is_some();
                     let qt = pending_type.unwrap_or("text");
                     let pat = consume_value(raw_args, &mut i, arg, inline_value)?;
-                    push_scoped_query(
-                        &mut opts,
+                    push_pending_search_query(
+                        &mut pending_queries,
                         qt,
                         pat,
                         explicit,
                         &mut pending_mods,
                         &mut pending_type,
-                        &mut pending_path_flag,
+                        &mut pending_paths,
                     );
                     true
                 }
                 "--path" | "--paths" | "-p" => {
                     let val = consume_value(raw_args, &mut i, arg, inline_value)?;
-                    if let Some(ref existing) = pending_mods.path {
-                        return Err(format!(
-                            "Cannot pass '{arg}' more than once in the same query scope (already set to '{existing}', got '{val}'). Each query accepts a single path — either repeat the query with its own --path (e.g. --path src --text foo --path data --text foo) or omit --path to search the whole --cwd."
-                        ));
+                    if js_trim(&val).is_empty() {
+                        return Err(format!("Missing value after {arg}"));
                     }
-                    pending_mods.path = Some(val);
-                    pending_path_flag = Some(arg.to_owned());
+                    push_distinct_path(&mut pending_paths, val);
                     true
                 }
                 "--file-type" | "--fileType" => {
@@ -607,14 +603,14 @@ pub(super) fn parse_tool_flags(
         if tool == CliCanonicalTool::BatchSearch {
             let explicit = pending_type.is_some();
             let qt = pending_type.unwrap_or("text");
-            push_scoped_query(
-                &mut opts,
+            push_pending_search_query(
+                &mut pending_queries,
                 qt,
                 raw_arg.to_owned(),
                 explicit,
                 &mut pending_mods,
                 &mut pending_type,
-                &mut pending_path_flag,
+                &mut pending_paths,
             );
         } else {
             opts.positionals.push(raw_arg.to_owned());
@@ -642,34 +638,14 @@ pub(super) fn parse_tool_flags(
     } else {
         pending_mods
     };
+    let trailing_paths = if use_dash_dash {
+        dash_dash_paths
+    } else {
+        pending_paths
+    };
 
-    if tool == CliCanonicalTool::BatchSearch
-        && let Some(ref trailing_path) = opts.trailing_search_mods.path
-        && !opts.search_queries.is_empty()
-        && opts.search_queries.iter().all(|q| q.mods.path.is_some())
-    {
-        let trailing_flag = if use_dash_dash {
-            dash_dash_path_flag.as_deref()
-        } else {
-            pending_path_flag.as_deref()
-        }
-        .unwrap_or("--path");
-        let mut unique_paths: Vec<&str> = Vec::new();
-        for q in &opts.search_queries {
-            if let Some(p) = q.mods.path.as_deref()
-                && !unique_paths.contains(&p)
-            {
-                unique_paths.push(p);
-            }
-        }
-        let existing_desc = unique_paths
-            .iter()
-            .map(|p| format!("'{p}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(format!(
-            "Cannot pass '{trailing_flag}' more than once in the same query scope (already set to {existing_desc}, got '{trailing_path}'). Each query accepts a single path — either repeat the query with its own --path (e.g. --path src --text foo --path data --text foo) or omit --path to search the whole --cwd."
-        ));
+    if tool == CliCanonicalTool::BatchSearch && !opts.show_help {
+        finalize_search_queries(&mut opts, pending_queries, trailing_paths)?;
     }
 
     Ok(opts)
