@@ -13,7 +13,7 @@
 | 独立二进制文件（`agy-fast-mcp install --bin-shim`） | 通过 `cargo-dist` 或 Homebrew 安装的用户 | 是（使用内嵌插件包） | 是（加 `--bin-shim`） | 是 |
 | 从源码安装（`./scripts/install.sh --from-source`） | 贡献者和自定义构建 | 是 | 是 | 是（crate 已缓存时） |
 | 工作区安装（`agy-fast-mcp install --project .`） | 按仓库配置的团队（`.agents/plugins/agy-fast`） | 是（限于项目） | 可选（`--bin-shim`） | 是 |
-| `agy plugin install https://github.com/PyModel/agy-fast-rs` | `agy-fast-mcp` 已在 `PATH` 中的用户 | 是（通过 `agy` CLI） | 要求二进制文件在 `PATH` 中 | 否 |
+| `agy plugin install https://github.com/PyModel/agy-fast-rs` | `agy-fast-mcp` 已在 `PATH` 中的用户 | 仅克隆源码仓库（不打包二进制文件；干净的克隆在更新时会自动转为原生插件包） | 要求 `agy-fast-mcp` 在 `PATH` 中 | 否 |
 
 ## 1. 一条命令自动安装
 
@@ -54,9 +54,9 @@ agy-fast update
 
 `brew upgrade` 只替换 Homebrew 自己的副本。插件有自己的程序副本，而 Homebrew 不允许 formula 修改您主目录中的文件。`agy-fast update` 会更新插件。它会安装 GitHub 上的最新发行版，该版本可能比 Homebrew 中的更新。在 `main` 通道上，它只进行检查：请改为[重新安装插件](#检查并应用更新)。
 
-如果设置了 `agy-fast config --auto-update auto`，并且插件版本高于 v0.10.0，通常不需要第二条命令。会话启动时会发现 Homebrew 中的新版本，并在后台开始更新，无需等到正常的检查间隔结束。更新完成之后启动的会话会使用新版本。每个 Homebrew 版本只有一次这样的提前检查，并且在另一次检查之后可能有 5 分钟的间歇。如果更新失败，则重新按正常间隔检查。在默认的 `notify` 模式下，会话只显示通知。
+在默认的 `auto` 模式下（插件版本高于 v0.10.0），通常不需要第二条命令；只有之前改过该设置时，才需要运行 `agy-fast config --auto-update auto`。会话启动时会发现 Homebrew 中的新版本，并在后台开始更新，无需等到正常的检查间隔结束。更新完成之后启动的会话会使用新版本。每个 Homebrew 版本只有一次这样的提前检查，并且在另一次检查之后可能有 5 分钟的间歇。如果更新失败，则重新按正常间隔检查。如果只想收到通知，请运行 `agy-fast config --auto-update notify`。
 
-这种提前检查要求使用 `release` 通道和官方仓库，并且插件是带有自己程序的副本，而不是链接。它不会查找您已跳过的版本。在所有其他情况下，请[自行更新插件](#检查并应用更新)。
+这种提前检查要求使用 `release` 通道和官方仓库，并且插件是带有自己程序的副本（或干净的 git 克隆），而不是链接。它不会查找您已跳过的版本。在所有其他情况下，请[自行更新插件](#检查并应用更新)。
 
 更旧的插件没有这个功能。请运行一次 `agy-fast update`。
 
@@ -144,9 +144,22 @@ agy-fast-mcp install --project /path/to/repo
 agy plugin install https://github.com/PyModel/agy-fast-rs
 ```
 
-仓库的 `mcp_config.json` 使用 `"command": "agy-fast-mcp"`，通过 `agy plugin validate` 时没有任何 MCP/清单警告。
+仓库的 `mcp_config.json` 使用 `"command": "agy-fast-mcp"`，通过 `agy plugin validate` 时没有任何 MCP/清单警告。不过，请注意以下限制：
 
-这种方式复制的是源码仓库，因此 `agy-fast install`、`update` 和 `uninstall` 不会替换或删除它。要改用标准安装，或要删除插件，请先运行 `agy plugin uninstall agy-fast`。对于 macOS 上的图形应用，`launchd` 会精简 `PATH`，建议使用 `agy-fast-mcp install`，让 `mcp_config.json` 固定二进制文件的具体路径。
+- `agy plugin install <url>` 只会把源码仓库一次性克隆到 `~/.gemini/config/plugins/agy-fast`。Antigravity 没有内置的插件自动更新器。
+- 由于源码仓库不打包 `agy-fast-mcp` 二进制文件，除非 `agy-fast-mcp` 已在 `PATH` 中，否则 MCP 服务器以及 `SessionStart` 钩子或后台更新器都不会运行。
+- 当 `agy-fast-mcp` 已在 `PATH` 中，且克隆目录保持干净（除 `rules/*.local.md` 外没有本地修改、未提交或未跟踪的文件、stash 或未推送的提交）时，运行 `agy-fast update` 或后台 `auto` 更新会自动将其转换为可自我更新的原生插件包，同时保留 `rules/*.local.md`。包含本地改动的脏克隆会保持原样，以保护本地工作。
+- 对于 macOS 上的图形应用，`launchd` 会精简 `PATH`，建议使用一条命令自动安装或 `agy-fast-mcp install`，让 `mcp_config.json` 固定二进制文件的具体路径。
+
+如需手动切换到自包含的原生安装（或恢复有本地改动或损坏的克隆）：
+
+```sh
+agy plugin uninstall agy-fast
+curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+agy-fast config --auto-update auto
+```
+
+如果 `agy-fast_fast` 之前在 `~/.gemini/config/mcp_config.json` 中被禁用，请删除 `mcpServers.agy-fast_fast` 下的 `"disabled": true`，然后启动新会话（`agy-fast doctor` 会检测并报告此状态，但不会编辑您的全局 `mcp_config.json`）。
 
 ## 5. 升级、回滚与完全卸载
 
@@ -158,11 +171,11 @@ agy plugin install https://github.com/PyModel/agy-fast-rs
 agy-fast update --check
 ```
 
-对于以复制方式安装的原生纯 Rust 版本，`agy-fast update`（或 `agy-fast update --prompt`）会下载最新的 GitHub Release 归档，校验 SHA-256（`sha256.sum` 或 `.sha256`），对暂存的二进制文件做冒烟测试，原子地替换当前插件包（保留 `rules/*.local.md` 和已保存的偏好设置），同步受管理的 shim 和隔离的 ACP 配置，并在更新后运行 `doctor`。
+对于以复制方式安装的原生纯 Rust 版本（以及 `agy-fast-mcp` 在 `PATH` 中的干净 git 克隆），`agy-fast update`（或 `agy-fast update --prompt`）会下载最新的 GitHub Release 归档，校验 SHA-256（`sha256.sum` 或 `.sha256`），对暂存的二进制文件做冒烟测试，原子地替换当前插件包（保留 `rules/*.local.md` 和已保存的偏好设置），同步受管理的 shim 和隔离的 ACP 配置，并在更新后运行 `doctor`。
 
 旧版更新程序可以安装新的二进制文件，但可能保留旧的 `README.md`。如果 **Plugins > Installed > agy-fast > Overview** 仍显示损坏的图片，请在发行通道上使用新的二进制文件运行一次 `agy-fast update --force`。即使版本号没有变化，此命令也会下载并重新安装最新发行版。重新加载应用，再次检查 Overview。
 
-`SessionStart` 时的后台更新检查默认为 `notify` 模式，不会自动应用更新，除非您用 `agy-fast config --auto-update auto` 主动开启。
+`SessionStart` 时的后台更新检查默认为 `auto` 模式，会在 `release` 通道上自动安装经校验的更新。如果只想收到通知或关闭后台检查，请运行 `agy-fast config --auto-update notify` 或 `agy-fast config --auto-update off`。
 
 如果更新改变了插件的工具列表、规则或技能，每个已打开的 `agy` 会话的提示词都会随之改变。这些会话会失去提示词缓存，并重新发送全部上下文。因此在 `auto` 模式下，这类更新会等到上次更新 24 小时之后才安装。其他更新立即安装，而 `agy-fast update` 从不等待。
 

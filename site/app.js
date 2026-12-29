@@ -78,7 +78,7 @@ const INSTALL_TABS = {
   },
   agy: {
     code: "agy plugin install https://github.com/PyModel/agy-fast-rs",
-    note: "Uses the repository's portable mcp_config.json (requires agy-fast-mcp on PATH; for macOS GUI launchd PATH safety, prefer scripts/install.sh).",
+    note: "Clones the source repo without bundling a binary (requires agy-fast-mcp on PATH; clean clones auto-convert on update). Prefer scripts/install.sh for self-contained installs with auto-updates and macOS GUI launchd PATH safety.",
   },
 };
 

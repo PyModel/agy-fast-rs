@@ -106,9 +106,9 @@ agy-fast uninstall
 
 ## 14. `doctor` 报告插件损坏、无法访问或已禁用
 
-- **症状：** `agy-fast doctor` 以退出码 `1` 结束，并指出 `plugin.json`、`mcp_config.json` 或 `hooks.json`，或者说明插件或其服务器已禁用。
-- **原因：** 在这种状态下，即使 `agy-fast-mcp` 程序正常，Antigravity 也无法加载插件。`agy plugin validate` 会接受其中一些状态，例如空的 `mcp_config.json`。
-- **解决方法：** 运行消息中给出的命令：`agy-fast install --force` 会恢复这些文件（`plugin.json` 丢失或损坏时也可以），并启用在 `mcp_config.json` 中设置了 `"disabled": true` 的服务器。`agy plugin enable agy-fast` 会启用插件。如果 `plugin.json` 中是另一个插件的名称，`install` 不会替换该目录。请按消息的提示，先把该目录移走。然后启动新会话。
+- **症状：** `agy-fast doctor` 以退出码 `1` 结束，并指出 `plugin.json`、`mcp_config.json` 或 `hooks.json`，或者说明插件或其服务器已禁用（包括在全局 `~/.gemini/config/mcp_config.json` 中被禁用）。
+- **原因：** 在这种状态下，即使 `agy-fast-mcp` 程序正常，Antigravity 也无法加载插件或提供 `agy-fast_fast`。`agy plugin validate` 会接受其中一些状态（例如空的 `mcp_config.json`）；如果 `~/.gemini/config/mcp_config.json` 禁用了 `agy-fast_fast`（`mcpServers.agy-fast_fast` 下设置了 `"disabled": true`），`doctor` 同样会报错失败。
+- **解决方法：** 运行消息中给出的命令：`agy-fast install --force` 会恢复插件文件（`plugin.json` 丢失或损坏时也可以），并启用插件自身的 `mcp_config.json` 中设置了 `"disabled": true` 的服务器。`agy plugin enable agy-fast` 会启用插件。如果是 `~/.gemini/config/mcp_config.json` 禁用了 `agy-fast_fast`，请手动编辑该文件，删除 `mcpServers.agy-fast_fast` 下的 `"disabled": true`（`doctor` 绝不会编辑您的全局 `mcp_config.json`）。如果 `plugin.json` 中是另一个插件的名称，`install` 不会替换该目录。请按消息的提示，先把该目录移走。然后启动新会话。
 - **警告：** 以 `Warning` 开头的行不影响退出码。它们表示工具仍可使用，但有所缺失：缺少规则、`disabledTools` 中有个别工具、无法读取已保存的设置、`SessionStart` 钩子慢于其时限，或 `agy` 没有给出验证结果。
 
 ## 15. macOS 提示 `agy-fast-mcp`“未打开”
@@ -138,3 +138,21 @@ agy-fast uninstall
   不要为只读会话使用 `mcp(agy-fast_fast/*)`：它还会批准会修改文件的 `apply_edits` 和会运行命令的 `run_checks`。
 
 在添加这些规则之前，启动消息会让计划模式会话使用内置文件工具，路由提醒也不会出现。添加这三条规则后，启动消息会要求会话只调用这三个工具，因为被拒绝的 `apply_edits` 或 `run_checks` 调用同样会结束运行。agy-fast 无法看到 `agy --settings` 中的规则或 `--dangerously-skip-permissions` 标志，因此这类会话也会收到同样的消息。
+
+## 17. 通过 `agy plugin install <url>` 安装后无法自动更新或工具不运行
+
+- **症状：** 您使用 `agy plugin install https://github.com/PyModel/agy-fast-rs` 安装了插件，但新版本从未自动安装，或者 MCP 工具和 `SessionStart` 钩子从未运行。
+- **原因：** 从 GitHub URL 安装有四个常见原因：
+  1. Antigravity（`agy`）只把仓库一次性克隆到 `~/.gemini/config/plugins/agy-fast`，没有内置的插件自动更新器。
+  2. 克隆源码仓库不会打包 `agy-fast-mcp` 二进制文件，除非 `agy-fast-mcp` 已在 `PATH` 中，否则钩子会静默放行并输出 `{}`（MCP 服务器也无法启动）。
+  3. 旧版本，以及存在本地修改、未跟踪文件（`rules/*.local.md` 除外）、stash 或未推送提交的脏 git 克隆，无法就地自我更新。在当前版本中，只要 `agy-fast-mcp` 在 `PATH` 中，干净的克隆会自动转换为原生插件包。
+  4. 旧版本默认将 `autoUpdate` 设为 `notify`。当前版本默认为 `auto`，但如果此前明确保存过 `notify`，在您修改之前会一直保持该设置。
+- **解决方法：** 干净地切换到自包含的原生安装：
+
+  ```sh
+  agy plugin uninstall agy-fast
+  curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+  agy-fast config --auto-update auto
+  ```
+
+  检查 `~/.gemini/config/mcp_config.json`，如果 `mcpServers.agy-fast_fast` 下有 `"disabled": true`，请将其删除，然后启动新会话并运行 `agy-fast doctor` 验证。
