@@ -447,19 +447,16 @@ pub fn inspect_swarm_rules_status() -> Value {
     out
 }
 
-/// The lines of a cleanup report that a message shows. It only counts the others.
-const MAX_LISTED_CLEANUP_PROBLEMS: usize = 8;
-
 /// Remove the Swarm CLI blocks that session starts wrote into workspaces.
 ///
 /// Each Gemini home tracks the blocks it wrote. `every_home` also covers the homes that
 /// follow the settings of this one: `~/.gemini` and the isolated ACP profiles.
 ///
 /// The error names every path that still has something in place and gives the cause. It ends
-/// with `retry_command` when a later run of that command can finish the cleanup.
+/// with `retry`, which says what to do next, when a later run can finish the cleanup.
 pub(super) fn cleanup_status(
     every_home: bool,
-    retry_command: &str,
+    retry: &str,
 ) -> (SwarmCleanupSummary, Result<(), String>) {
     let mut homes = Vec::from_iter(resolve_agy_fast_cache_dir(
         None::<&GeminiHomeEnv>,
@@ -496,30 +493,20 @@ pub(super) fn cleanup_status(
             }
         }
     }
-    let retry = (failed_homes > 0 || total.remaining_entries > 0).then_some(retry_command);
+    let retry = (failed_homes > 0 || total.remaining_entries > 0).then_some(retry);
     let status = cleanup_report(&total.problems, retry);
     (total, status)
 }
 
-fn cleanup_report(problems: &[String], retry_command: Option<&str>) -> Result<(), String> {
+fn cleanup_report(problems: &[String], retry: Option<&str>) -> Result<(), String> {
     if problems.is_empty() {
         return Ok(());
     }
+    // Every problem is listed. Some are reported only once, so none may be cut.
     let mut lines = vec!["Swarm CLI rules cleanup is incomplete:".to_owned()];
-    lines.extend(
-        problems
-            .iter()
-            .take(MAX_LISTED_CLEANUP_PROBLEMS)
-            .map(|problem| format!("  - {problem}")),
-    );
-    if problems.len() > MAX_LISTED_CLEANUP_PROBLEMS {
-        lines.push(format!(
-            "  - and {} more",
-            problems.len() - MAX_LISTED_CLEANUP_PROBLEMS
-        ));
-    }
-    if let Some(command) = retry_command {
-        lines.push(format!("Fix these, then run '{command}' again."));
+    lines.extend(problems.iter().map(|problem| format!("  - {problem}")));
+    if let Some(retry) = retry {
+        lines.push(format!("Fix these, then {retry}."));
     }
     Err(lines.join("\n"))
 }
@@ -702,7 +689,6 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             Err(e) if is_gone(&e) => {}
             // agy-fast does not write through a link, and no retry changes what this path is.
             Ok(st) => {
-                occupied = true;
                 let kind = if st.file_type().is_symlink() {
                     "symbolic link"
                 } else if st.is_dir() {
@@ -710,10 +696,20 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
                 } else {
                     "special file"
                 };
+                // Another worktree can still need the exclusion, and this path would count as
+                // one. Leave the line and say where it is.
+                let line = exclude.map_or_else(String::new, |ep| {
+                    format!(
+                        " The '{}' line in {} also stays.",
+                        text("excludeEntry").map_or("", str::trim),
+                        ep.display()
+                    )
+                });
                 left_in_place.push(format!(
-                    "{}: now a {kind}, so agy-fast left it alone and no longer tracks it. If the Swarm block is still in it, delete the lines from '{SWARM_RULES_START_MARKER}' to '{SWARM_RULES_END_MARKER}' by hand.",
+                    "{}: now a {kind}, so agy-fast left it alone and no longer tracks it. If the Swarm block is still in it, delete the lines from '{SWARM_RULES_START_MARKER}' to '{SWARM_RULES_END_MARKER}' by hand.{line}",
                     fp.display()
                 ));
+                return Ok(left_in_place);
             }
             Err(e) => return Err(failed(fp, "could not be inspected", &e)),
         }
@@ -841,8 +837,8 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_report_lists_each_problem_and_asks_for_a_retry_only_when_one_can_help() {
-        assert_eq!(cleanup_report(&[], Some("agy-fast uninstall")), Ok(()));
+    fn cleanup_report_lists_every_problem_and_asks_for_a_retry_only_when_one_can_help() {
+        assert_eq!(cleanup_report(&[], Some("repeat it")), Ok(()));
         let one = ["/w/GEMINI.md: now a directory".to_owned()];
         assert_eq!(
             cleanup_report(&one, None),
@@ -851,15 +847,18 @@ mod tests {
                     .to_owned()
             )
         );
-        assert_eq!(
-            cleanup_report(&one, Some("agy-fast uninstall")),
-            Err("Swarm CLI rules cleanup is incomplete:\n  - /w/GEMINI.md: now a directory\nFix these, then run 'agy-fast uninstall' again.".to_owned())
+        let text = cleanup_report(&one, Some("repeat it"))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            text.ends_with("directory\nFix these, then repeat it."),
+            "{text}"
         );
-        let many: Vec<String> = (1..=10).map(|n| format!("problem {n},")).collect();
+        // A problem that is reported once must never be cut from the message.
+        let many: Vec<String> = (1..=40).map(|n| format!("problem {n},")).collect();
         let text = cleanup_report(&many, None).err().unwrap_or_default();
-        assert!(text.contains("problem 8,"), "{text}");
-        assert!(!text.contains("problem 9,"), "{text}");
-        assert!(text.ends_with("\n  - and 2 more"), "{text}");
+        assert_eq!(text.lines().count(), 41, "{text}");
+        assert!(text.ends_with("\n  - problem 40,"), "{text}");
     }
 
     #[test]

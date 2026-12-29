@@ -54,8 +54,10 @@ async fn check_replaced_rules_file(
     // The user's files are as they left them.
     assert_eq!(fs::read_to_string(&moved)?, block);
     assert_eq!(fs::symlink_metadata(f.gemini())?.file_type(), replaced);
-    // The exclusion was written by agy-fast, and no record is left to retry.
-    assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+    // The exclusion stays, because another worktree of the repository can still need it.
+    // The note names it, and no record is left to retry.
+    assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+    assert!(names_path(&note, "repo/.git/info/exclude"), "{note}");
     assert!(!f.state().exists());
 
     let second = f.disable()?;

@@ -925,7 +925,8 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
 fn clean_swarm_rules(opts: &InstallerOptions) -> Result<(), String> {
     let (c, result) = rules::cleanup_status(
         !opts.skip_acp && !opts.is_project && !opts.is_custom_target,
-        "agy-fast uninstall",
+        // The command line can name another target, so do not spell out a command here.
+        "repeat the command that you ran, with the same options",
     );
     let tot = c.cleaned_files + c.deleted_files;
     if !opts.quiet && (tot > 0 || c.cleaned_excludes > 0) {

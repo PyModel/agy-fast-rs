@@ -575,7 +575,8 @@ pub(super) fn finish_action<T>(
 }
 
 fn cleanup_after_config() -> (rules::SwarmCleanupSummary, Result<(), String>) {
-    let (summary, result) = rules::cleanup_status(true, "agy-fast config --swarm-rules off");
+    let (summary, result) =
+        rules::cleanup_status(true, "run 'agy-fast config --swarm-rules off' again");
     (summary, result.map_err(|e| format!("Config saved. {e}")))
 }
 
