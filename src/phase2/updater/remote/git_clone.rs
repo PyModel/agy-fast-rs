@@ -26,13 +26,18 @@ const STRIPPED_GIT_ENV_VARS: &[&str] = &[
     "GIT_NAMESPACE",
     "GIT_SUPER_PREFIX",
     "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_ATTR_NOSYSTEM",
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
+    "GIT_NO_LAZY_FETCH",
 ];
 
 /// Git metadata entries under `.git/` that indicate an in-progress merge, rebase, cherry-pick,
@@ -134,6 +139,15 @@ fn resolve_git_executable(env: &EnvMap) -> Option<PathBuf> {
     None
 }
 
+fn is_stripped_git_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("GIT_CONFIG_")
+        || upper.starts_with("GIT_ATTR_")
+        || STRIPPED_GIT_ENV_VARS
+            .iter()
+            .any(|bad| name.eq_ignore_ascii_case(bad))
+}
+
 fn build_git_command(
     git_exe: &Path,
     plugin_dir: &Path,
@@ -142,6 +156,14 @@ fn build_git_command(
 ) -> Command {
     let mut cmd = Command::new(git_exe);
     cmd.args(HARDENED_GIT_CONFIG_ARGS)
+        .args([
+            "-c",
+            "core.attributesFile=",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "protocol.allow=never",
+        ])
         .arg("-C")
         .arg(plugin_dir)
         .args(subcommand_args)
@@ -149,10 +171,7 @@ fn build_git_command(
 
     let has_path = env.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
     for (k, v) in env {
-        if !STRIPPED_GIT_ENV_VARS
-            .iter()
-            .any(|bad| k.eq_ignore_ascii_case(bad))
-        {
+        if !is_stripped_git_env_var(k) {
             cmd.env(k, v);
         }
     }
@@ -169,7 +188,11 @@ fn build_git_command(
     }
     #[cfg(not(windows))]
     let _ = get_env;
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("LC_ALL", "C")
         .env("LANG", "C");
@@ -327,6 +350,9 @@ pub(crate) fn is_clean_plugin_git_clone_with_env(plugin_dir: &Path, env: &EnvMap
         return false;
     }
     if !has_no_linked_worktrees(&dot_git) {
+        return false;
+    }
+    if !super::git_config_guard::is_safe_git_config(&dot_git) {
         return false;
     }
 

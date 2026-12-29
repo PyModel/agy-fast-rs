@@ -29,6 +29,8 @@ use tempfile::TempDir;
 
 #[path = "git_clone_auto_update/hardening.rs"]
 mod hardening;
+#[path = "git_clone_auto_update/review_guards.rs"]
+mod review_guards;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

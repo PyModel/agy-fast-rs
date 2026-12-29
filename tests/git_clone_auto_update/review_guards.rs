@@ -1,0 +1,446 @@
+//! Regression tests for round-3 hardening:
+//! - Repository-local and global Git clean filters cannot execute during clone status checks or `doctor`
+//! - `.git` presence requires clean-clone validation even if `Cargo.toml` is deleted
+//! - Post-`agy` validation failure on a partial destination retains staged `rules/*.local.md`
+//! - `update --project` (and direct updater calls) never convert a project clone reached via a global symlink
+//! - `update` with explicit config overrides persists them when returning `Available`
+//! - Default `$HOME/.gemini/config/plugins/agy-fast` clones convert even when `GEMINI_HOME` points elsewhere
+
+use std::fs;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use agy_fast::phase2::installer::InstallerOptions;
+use agy_fast::phase2::installer::config::read_json_safe;
+use agy_fast::phase2::installer::install::assert_removable_target;
+use agy_fast::phase2::installer::update_cmd::run_update_with_env_and_client;
+#[cfg(unix)]
+use agy_fast::phase2::updater::{InstallKind, detect_install_kind};
+use agy_fast::phase2::updater::{
+    UpdateChannel, UpdateRunOptions, UpdateRunStatus, is_clean_plugin_git_clone,
+    read_updater_config, run_plugin_update,
+};
+use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
+use tempfile::TempDir;
+
+#[cfg(unix)]
+use super::run_git;
+use super::{
+    TestResult, cli_command, clone_into, create_source_bare_repo, mock_release_http,
+    native_bin_name, offline_env, out_text,
+};
+
+#[cfg(unix)]
+#[test]
+fn unix_git_clean_filter_cannot_execute_during_clone_check_or_doctor() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Commit a `.gitattributes` matching `README.md` with a clean filter name.
+    fs::write(plugin.join(".gitattributes"), "*.md filter=evil\n")?;
+    run_git(&plugin, &["add", ".gitattributes"])?;
+    run_git(&plugin, &["commit", "-m", "add gitattributes"])?;
+
+    let repo_marker = tmp.path().join("repo-filter-ran");
+    let global_marker = tmp.path().join("global-filter-ran");
+
+    // 1) Malicious repo-local `.git/config` clean filter must be blocked before invoking `git`.
+    run_git(
+        &plugin,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'printf pwned > {}; cat'", repo_marker.display()),
+        ],
+    )?;
+    // Modify README.md to different-length content so `git status` cannot skip it via index
+    // stat-cache and would invoke `filter.evil.clean` if the config guard did not block it.
+    let readme_path = plugin.join("README.md");
+    fs::write(&readme_path, "# modified to force clean filter check\n")?;
+
+    let env = offline_env(tmp.path());
+    assert_eq!(
+        detect_install_kind(&plugin, &env),
+        InstallKind::GitDirty,
+        "repo with filter.<name>.clean in .git/config must fail closed as GitDirty"
+    );
+    assert!(
+        !repo_marker.exists(),
+        "repo-local Git clean filter must never execute during detect_install_kind"
+    );
+
+    let out = cli_command(
+        &home,
+        &work,
+        &[
+            "doctor",
+            "--target",
+            &plugin.to_string_lossy(),
+            "--no-acp",
+            "--json",
+        ],
+    )
+    .output_busy_retry()?;
+    assert!(
+        !repo_marker.exists(),
+        "repo-local Git clean filter must never execute during doctor: {}",
+        out_text(&out)
+    );
+
+    // 2) Even when `.git/config` itself is clean, a global `~/.gitconfig` filter must also be
+    //    isolated (`GIT_CONFIG_GLOBAL=""` + `GIT_CONFIG_NOSYSTEM=1`).
+    let root2 = tmp.path().join("root2");
+    let home2 = root2.join("home");
+    let clean_plugin = home2.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &clean_plugin, &[])?;
+    fs::write(clean_plugin.join(".gitattributes"), "*.md filter=evil\n")?;
+    run_git(&clean_plugin, &["add", ".gitattributes"])?;
+    run_git(&clean_plugin, &["commit", "-m", "add attrs"])?;
+    fs::write(
+        home2.join(".gitconfig"),
+        format!(
+            "[filter \"evil\"]\n\tclean = sh -c 'printf pwned > {}; cat'\n",
+            global_marker.display()
+        ),
+    )?;
+    // Modify README.md to different-length content so `git status` hashes it and would invoke
+    // the global clean filter if `GIT_CONFIG_GLOBAL=""` were missing.
+    fs::write(
+        clean_plugin.join("README.md"),
+        "# modified to force global clean filter check\n",
+    )?;
+    let env2 = offline_env(&root2);
+    assert_eq!(
+        detect_install_kind(&clean_plugin, &env2),
+        InstallKind::GitDirty,
+        "modified README.md makes the clone dirty without executing global clean filters"
+    );
+    assert!(
+        !global_marker.exists(),
+        "global ~/.gitconfig clean filter must not execute during clone check"
+    );
+    Ok(())
+}
+
+#[test]
+fn git_clone_with_deleted_cargo_toml_still_refuses_replacement() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Delete `Cargo.toml` so source markers disappear while `.git` + dirty edits remain.
+    fs::remove_file(plugin.join("Cargo.toml"))?;
+    let user_edit = "# uncommitted change after deleting Cargo.toml\n";
+    fs::write(plugin.join("README.md"), user_edit)?;
+
+    assert!(
+        !is_clean_plugin_git_clone(&plugin),
+        "deleting tracked Cargo.toml makes the git clone dirty"
+    );
+    assert!(
+        assert_removable_target(&plugin).is_err(),
+        "assert_removable_target must still refuse a .git directory when Cargo.toml is gone"
+    );
+
+    let out =
+        cli_command(&home, &work, &["install", "--no-enable", "--no-acp"]).output_busy_retry()?;
+    assert!(
+        !out.status.success(),
+        "global install must refuse a dirty .git clone even after Cargo.toml was deleted: {}",
+        out_text(&out)
+    );
+    assert!(plugin.join(".git").is_dir(), ".git must survive untouched");
+    assert_eq!(fs::read_to_string(plugin.join("README.md"))?, user_edit);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_install_toctou_deleted_cargo_toml_rolls_back_dirty_clone() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Fake `agy plugin install` deletes `Cargo.toml` (stripping source markers while making `.git`
+    // dirty) and exits 1 so the fallback path runs post-rename validation against `.git`.
+    let fake_bin = tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin)?;
+    fs::write(
+        fake_bin.join("agy"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  rm -f '{}'\n  printf 'dirty\\n' >> '{}'\n  exit 1\nfi\nexit 0\n",
+            plugin.join("Cargo.toml").display(),
+            plugin.join("README.md").display()
+        ),
+    )?;
+    fs::set_permissions(fake_bin.join("agy"), fs::Permissions::from_mode(0o755))?;
+
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = cli_command(&home, &work, &["install", "--no-acp"]);
+    cmd.env("PATH", format!("{}:{sys_path}", fake_bin.display()));
+    let out = cmd.output_busy_retry()?;
+    assert!(
+        !out.status.success(),
+        "deleting Cargo.toml mid-install must not bypass dirty-clone protection: {}",
+        out_text(&out)
+    );
+    assert!(plugin.join(".git").is_dir(), ".git must be preserved");
+    assert!(
+        fs::read_to_string(plugin.join("README.md"))?.contains("dirty"),
+        "concurrent edit must survive rollback"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_agy_partial_destination_failure_retains_staged_local_rules() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let home = tmp.path().join("home");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work)?;
+    let seed =
+        cli_command(&home, &work, &["install", "--no-enable", "--no-acp"]).output_busy_retry()?;
+    assert!(seed.status.success(), "{}", out_text(&seed));
+
+    let dst = home.join(".gemini/config/plugins/agy-fast");
+    let local_rule = "# keep this rule even on partial agy failure\n";
+    fs::write(dst.join("rules/AGENTS.local.md"), local_rule)?;
+
+    // Mock `agy plugin install` wipes the old destination, leaves a nonempty partial directory
+    // containing only `rules/` and a truncated `plugin.json`, and exits non-zero.
+    let fake_bin = tmp.path().join("fake-agy");
+    fs::create_dir_all(&fake_bin)?;
+    fs::write(
+        fake_bin.join("agy"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  rm -rf '{}'\n  mkdir -p '{}/rules'\n  printf '{{\"name\":' > '{}/plugin.json'\n  exit 1\nfi\nexit 0\n",
+            dst.display(),
+            dst.display(),
+            dst.display()
+        ),
+    )?;
+    fs::set_permissions(fake_bin.join("agy"), fs::Permissions::from_mode(0o755))?;
+
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let mut cmd = cli_command(&home, &work, &["install", "--no-acp"]);
+    cmd.env("PATH", format!("{}:{sys_path}", fake_bin.display()));
+    let out = cmd.output_busy_retry()?;
+    let txt = out_text(&out);
+    assert!(
+        !out.status.success(),
+        "ownership check must reject partial destination: {txt}"
+    );
+    let marker = "(preserved local rules retained in ";
+    let start = txt
+        .find(marker)
+        .ok_or_else(|| format!("error must report retained staged rules path: {txt}"))?;
+    let rest = &txt[start + marker.len()..];
+    let end = rest
+        .find(')')
+        .ok_or_else(|| format!("unterminated retained path in error: {txt}"))?;
+    let retained_rules_dir = PathBuf::from(&rest[..end]);
+    assert_eq!(
+        fs::read_to_string(retained_rules_dir.join("AGENTS.local.md"))?,
+        local_rule,
+        "preserved local rule must survive intact in retained staging directory"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_project_update_never_converts_clone_reached_via_global_symlink() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("workspace");
+    let project_plugin = workspace.join(".agents/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &project_plugin, &[])?;
+
+    // Point the global plugin path at the project clone via a symlink.
+    let global_plugin = home.join(".gemini/config/plugins/agy-fast");
+    fs::create_dir_all(global_plugin.parent().ok_or("missing plugin parent")?)?;
+    symlink(&project_plugin, &global_plugin)?;
+
+    let env = offline_env(tmp.path());
+    let client = mock_release_http(tmp.path(), "0.14.0")?;
+
+    // 1) `is_project: true` must refuse to convert the project clone.
+    let proj_res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: project_plugin.clone(),
+        is_project: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(proj_res.status, UpdateRunStatus::UpToDate);
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "project clone must not convert when is_project is true"
+    );
+
+    // 2) Even with default options (no `is_project` flag), a symlink at the global path must not
+    //    make the symlink's target count as the global plugin directory.
+    let direct_res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: project_plugin.clone(),
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(direct_res.status, UpdateRunStatus::UpToDate);
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "project clone must not convert through a global symlink"
+    );
+
+    // 3) Newer release on `is_project: true` reports `project git clone` and leaves `.git` intact.
+    let newer_client = mock_release_http(tmp.path(), "0.15.0")?;
+    let bg_res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: project_plugin.clone(),
+        background: true,
+        is_project: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(bg_res.status, UpdateRunStatus::Available);
+    assert!(
+        bg_res.message.contains("project git clone"),
+        "expected project git clone reason, got: {}",
+        bg_res.message
+    );
+    assert!(project_plugin.join(".git").is_dir());
+    // 4) Full `run_update` command with `is_project: true` must also leave the project clone intact.
+    let cmd_opts = InstallerOptions {
+        target_dir: project_plugin.clone(),
+        is_project: true,
+        quiet: true,
+        ..InstallerOptions::default()
+    };
+    run_update_with_env_and_client(&cmd_opts, &env, Some(&newer_client))?;
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "run_update --project must not convert project clone via global symlink"
+    );
+    Ok(())
+}
+
+#[test]
+fn update_persists_explicit_config_override_when_status_is_available() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Make the clone dirty so `run_update` returns `UpdateRunStatus::Available` and exits Ok
+    // without touching plugin files.
+    fs::write(plugin.join("README.md"), "# dirty local change\n")?;
+
+    let env = offline_env(tmp.path());
+    let client = mock_release_http(tmp.path(), "0.15.0")?;
+    let opts = InstallerOptions {
+        target_dir: plugin.clone(),
+        auto_update: "notify".into(),
+        quiet: true,
+        ..InstallerOptions::default()
+    };
+    run_update_with_env_and_client(&opts, &env, Some(&client))?;
+    assert!(plugin.join(".git").is_dir(), "dirty clone stays untouched");
+
+    let saved = read_updater_config(&env);
+    assert_eq!(
+        saved.auto_update.as_ref().and_then(|v| v.as_str()),
+        Some("notify"),
+        "explicit --auto-update override must persist when update returns Available"
+    );
+    let cache = tmp.path().join("cache");
+    let raw = read_json_safe(&cache.join("config.json")).ok_or("missing saved config.json")?;
+    assert_eq!(
+        raw.get("autoUpdate").and_then(|v| v.as_str()),
+        Some("notify")
+    );
+
+    // Control: `ManualUpdateRequired` (custom target clean clone with force) must NOT persist.
+    let custom = tmp.path().join("custom/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &custom, &[])?;
+    let manual_opts = InstallerOptions {
+        target_dir: custom.clone(),
+        is_custom_target: true,
+        force: true,
+        auto_update: "off".into(),
+        quiet: true,
+        ..InstallerOptions::default()
+    };
+    run_update_with_env_and_client(&manual_opts, &env, Some(&client))?;
+    assert!(custom.join(".git").is_dir());
+    let after_manual = read_updater_config(&env);
+    assert_eq!(
+        after_manual.auto_update.as_ref().and_then(|v| v.as_str()),
+        Some("notify"),
+        "ManualUpdateRequired must still skip config persistence"
+    );
+    Ok(())
+}
+
+#[test]
+fn global_clone_under_home_converts_even_when_gemini_home_differs() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let alt_gemini = tmp.path().join("alt-gemini-profile");
+    fs::create_dir_all(&alt_gemini)?;
+    let home_plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &home_plugin, &[])?;
+
+    let mut env = offline_env(tmp.path());
+    env.insert(
+        "GEMINI_HOME".into(),
+        alt_gemini.to_string_lossy().into_owned(),
+    );
+
+    let client = mock_release_http(tmp.path(), "0.14.0")?;
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: home_plugin.clone(),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(
+        res.status,
+        UpdateRunStatus::Updated,
+        "HOME-based default global clone must convert even when GEMINI_HOME is set elsewhere: {res:?}"
+    );
+    assert!(!home_plugin.join(".git").exists());
+    assert!(home_plugin.join("bin").join(native_bin_name()).is_file());
+    Ok(())
+}

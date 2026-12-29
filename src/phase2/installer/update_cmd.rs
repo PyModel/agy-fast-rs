@@ -55,6 +55,15 @@ fn handle_post_update_config_persist(
 }
 
 pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
+    run_update_with_env_and_client(opts, &updater::current_env(), None)
+}
+
+#[doc(hidden)]
+pub fn run_update_with_env_and_client(
+    opts: &InstallerOptions,
+    env: &updater::EnvMap,
+    http_client: Option<&dyn updater::HttpClient>,
+) -> Result<(), String> {
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     if !path_exists(&dst) {
         return Err(format!(
@@ -73,15 +82,14 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         }
         return Ok(());
     }
-    let env = updater::current_env();
     let run_skip = |raw: &str| -> Result<(), String> {
         if matches!(raw.to_ascii_lowercase().as_str(), "none" | "clear") {
-            let _ = updater::clear_skipped_version(&env, Some(&dst))?;
+            let _ = updater::clear_skipped_version(env, Some(&dst))?;
             if !opts.quiet {
                 println!("Cleared skipped update version preference.");
             }
         } else {
-            let r = updater::skip_update_version(raw, &env, Some(&dst))?;
+            let r = updater::skip_update_version(raw, env, Some(&dst))?;
             if !opts.quiet {
                 println!("Skipped notifications for agy-fast v{}.", r.version);
             }
@@ -108,11 +116,12 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         force: opts.force,
         background: false,
         is_custom_target: opts.is_custom_target,
+        is_project: opts.is_project,
         channel: ch,
         repo_url: repo.clone(),
         timeout_ms: Some(60_000),
-        env: Some(&env),
-        http_client: None,
+        env: Some(env),
+        http_client,
         checksums_text: None,
     };
 
@@ -179,17 +188,22 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             res.status,
             UpdateRunStatus::Updated | UpdateRunStatus::UpToDate
         );
+    let persists_config = !opts.check_only
+        && matches!(
+            res.status,
+            UpdateRunStatus::Updated | UpdateRunStatus::UpToDate | UpdateRunStatus::Available
+        );
     // One lock from the first change to the last check, so that no install runs between them.
     let lock = if changes_files {
         recovery::lock_plugin(&dst, opts.quiet)?
     } else {
         None
     };
-    let config_result = if changes_files {
+    let config_result = if persists_config {
         handle_post_update_config_persist(
             opts,
             res.status,
-            config::persist_config_patch_from_opts(opts, true),
+            config::persist_config_patch_from_opts_with_env(opts, true, env),
         )
     } else {
         Ok(())

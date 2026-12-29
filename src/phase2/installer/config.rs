@@ -543,15 +543,16 @@ pub(super) struct PersistOutcome {
     pub(super) cleanup: Result<(), String>,
 }
 
-pub(super) fn persist_config_patch_from_opts(
+pub(super) fn persist_config_patch_from_opts_with_env(
     opts: &InstallerOptions,
     include_repo: bool,
+    env: &updater::EnvMap,
 ) -> Result<PersistOutcome, String> {
     let (patch, dels) = build_patch(opts, include_repo);
     if patch.is_empty() && dels.is_empty() {
         return Ok(PersistOutcome { cleanup: Ok(()) });
     }
-    let _ = write_updater_config_file(&patch, &dels)?;
+    let _ = updater::state::write_updater_config_map(&patch, &dels, env)?;
     if opts.spill == Some(false) {
         let include_isolated_acp = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
         let _ = purge_all_spill_files(include_isolated_acp);
@@ -562,6 +563,13 @@ pub(super) fn persist_config_patch_from_opts(
         Ok(())
     };
     Ok(PersistOutcome { cleanup })
+}
+
+pub(super) fn persist_config_patch_from_opts(
+    opts: &InstallerOptions,
+    include_repo: bool,
+) -> Result<PersistOutcome, String> {
+    persist_config_patch_from_opts_with_env(opts, include_repo, &updater::current_env())
 }
 
 /// Installation checks run even after a config error. Keep both diagnostics if both fail.

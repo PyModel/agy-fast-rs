@@ -164,16 +164,24 @@ fn updater_paths(
     }
 }
 
-pub(super) fn is_global_plugin_dir(plugin_dir: &Path, env: &EnvMap) -> bool {
-    let global = get_env(env, "GEMINI_HOME")
+pub(crate) fn is_global_plugin_dir(plugin_dir: &Path, env: &EnvMap) -> bool {
+    if crate::phase2::installer::lstat_safe(plugin_dir)
+        .is_some_and(|st| st.file_type().is_symlink())
+    {
+        return false;
+    }
+    let target = canonicalize_entry_compare_path(plugin_dir);
+    let home_global = get_home_dir(env).join(".gemini/config/plugins/agy-fast");
+    if target == canonicalize_entry_compare_path(&home_global) {
+        return true;
+    }
+    get_env(env, "GEMINI_HOME")
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        .map_or_else(
-            || get_home_dir(env).join(".gemini/config/plugins/agy-fast"),
-            |gh| resolve_path(gh, None).join("config/plugins/agy-fast"),
-        );
-    to_compare_path(&canonicalize_existing_path(plugin_dir))
-        == to_compare_path(&canonicalize_existing_path(&global))
+        .is_some_and(|gh| {
+            let gemini_global = resolve_path(gh, None).join("config/plugins/agy-fast");
+            target == canonicalize_entry_compare_path(&gemini_global)
+        })
 }
 
 #[must_use]

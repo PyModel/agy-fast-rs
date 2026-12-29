@@ -290,7 +290,8 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let has_native_bin =
             fs::symlink_metadata(crate::phase2::installer::native_binary_path(&plugin_dir))
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-        let non_global_clone = opts.is_custom_target || !is_global_plugin_dir(&plugin_dir, env);
+        let non_global_clone =
+            opts.is_custom_target || opts.is_project || !is_global_plugin_dir(&plugin_dir, env);
         let allow_clone_convert = kind == InstallKind::GitClone && !non_global_clone;
         let conversion_incomplete = matches!(kind, InstallKind::GitClone | InstallKind::GitDirty);
         let convert_clone = allow_clone_convert
@@ -360,6 +361,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 InstallKind::GitDirty => Some("git clone with local changes"),
                 InstallKind::DevSource => Some("local source repo"),
                 InstallKind::GitClone if opts.is_custom_target => Some("custom target git clone"),
+                InstallKind::GitClone if opts.is_project => Some("project git clone"),
                 InstallKind::GitClone if non_global_clone => Some("non-global git clone"),
                 InstallKind::Copied | InstallKind::GitClone if skipped_bg => Some(SKIPPED_BY_USER),
                 InstallKind::Copied | InstallKind::GitClone

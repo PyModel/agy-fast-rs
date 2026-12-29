@@ -140,8 +140,9 @@ pub(super) fn source_copy_error(verb: &str, target: &Path) -> String {
 }
 
 fn is_clean_global_git_clone(target: &Path) -> bool {
-    to_compare_path(target) == to_compare_path(&config::get_global_plugin_dir())
-        && updater::is_clean_plugin_git_clone(target)
+    let env = updater::current_env();
+    updater::is_global_plugin_dir(target, &env)
+        && updater::is_clean_plugin_git_clone_with_env(target, &env)
 }
 
 pub(super) fn assert_removable_target_with_mode(
@@ -167,7 +168,9 @@ pub(super) fn assert_removable_target_with_mode(
     {
         return Ok(());
     }
-    if path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src")) {
+    let has_dot_git = lstat_safe(&target.join(".git")).is_some();
+    let is_source_dir = path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src"));
+    if has_dot_git || is_source_dir {
         if allow_clean_global_git_clone && is_clean_global_git_clone(target) {
             return Ok(());
         }

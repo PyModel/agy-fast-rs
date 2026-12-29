@@ -63,14 +63,32 @@ fn validate_renamed_backup(req: &StageReq<'_>, backup: &Path) -> Result<(), Stri
     if st.file_type().is_symlink() {
         return Ok(());
     }
+    let has_dot_git = lstat_safe(&backup.join(".git")).is_some();
     let is_source_dir = path_exists(&backup.join("Cargo.toml")) && path_exists(&backup.join("src"));
-    if is_source_dir {
+    if has_dot_git || is_source_dir {
         if req.allow_clean_global_git_clone && updater::is_clean_plugin_git_clone(backup) {
             return Ok(());
         }
         return Err(source_copy_error("replace or delete", req.dst));
     }
     assert_removable_target_with_mode(backup, false)
+}
+
+fn preserve_staged_rules_on_agy_error(
+    stage: tempfile::TempDir,
+    agy_fallback: bool,
+    restored: &[String],
+    err: String,
+) -> String {
+    if agy_fallback && !restored.is_empty() {
+        let kept = stage.keep();
+        format!(
+            "{err} (preserved local rules retained in {})",
+            kept.join("rules").display()
+        )
+    } else {
+        err
+    }
 }
 
 fn same_file_bytes(a: &Path, b: &Path) -> bool {
@@ -172,13 +190,20 @@ pub(super) fn stage_and_swap(
         }
     }
 
-    refresh_target_before_replace(
+    if let Err(err) = refresh_target_before_replace(
         req,
         stage.path(),
         &mut preserved,
         &mut restored,
         agy_fallback.is_some(),
-    )?;
+    ) {
+        return Err(preserve_staged_rules_on_agy_error(
+            stage,
+            agy_fallback.is_some(),
+            &restored,
+            err,
+        ));
+    }
     let backup = backup_path_for(req.dst);
     let has_existing = lstat_safe(req.dst).is_some();
     if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {
@@ -200,37 +225,56 @@ pub(super) fn stage_and_swap(
             });
             if let Err(e) = res {
                 let msg = e.to_string();
+                let mapped = map_fs_err("sync files to", req.dst, &e);
                 if msg.contains("rollback incomplete") {
+                    if agy_fallback.is_some() && !restored.is_empty() {
+                        return Err(preserve_staged_rules_on_agy_error(
+                            stage, true, &restored, mapped,
+                        ));
+                    }
                     let _ = stage.keep();
+                    return Err(mapped);
                 }
-                return Err(map_fs_err("sync files to", req.dst, &e));
+                return Err(preserve_staged_rules_on_agy_error(
+                    stage,
+                    agy_fallback.is_some(),
+                    &restored,
+                    mapped,
+                ));
             }
             return Ok((restored, true, false, agy_fallback));
         }
-        return Err(map_fs_err("back up existing", req.dst, &err));
+        return Err(preserve_staged_rules_on_agy_error(
+            stage,
+            agy_fallback.is_some(),
+            &restored,
+            map_fs_err("back up existing", req.dst, &err),
+        ));
     }
 
-    let rollback_backup = |reason: String| -> String {
-        if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
-            format!(
-                "{reason}; failed to restore backup from {}: {rb}",
-                backup.display()
-            )
-        } else {
-            reason
-        }
-    };
+    let rollback_backup =
+        |stage: tempfile::TempDir, restored: &[String], reason: String| -> String {
+            let msg = if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
+                format!(
+                    "{reason}; failed to restore backup from {}: {rb}",
+                    backup.display()
+                )
+            } else {
+                reason
+            };
+            preserve_staged_rules_on_agy_error(stage, agy_fallback.is_some(), restored, msg)
+        };
 
     // Post-rename TOCTOU check on the isolated backup before committing `stage` into `req.dst`:
     // catches concurrent saves that landed between the pre-rename check and `rename`.
     let mut post_rename_backup_rules = Vec::new();
     if has_existing {
         if let Err(err) = validate_renamed_backup(req, &backup) {
-            return Err(rollback_backup(err));
+            return Err(rollback_backup(stage, &restored, err));
         }
         let latest = match rules_to_keep(&backup) {
             Ok(r) => r,
-            Err(err) => return Err(rollback_backup(err)),
+            Err(err) => return Err(rollback_backup(stage, &restored, err)),
         };
         let merged = if agy_fallback.is_some() {
             rules::merge_local_rules(&preserved, latest.clone())
@@ -240,17 +284,21 @@ pub(super) fn stage_and_swap(
         if !rules::same_local_rules(&merged, &preserved) {
             match rules::refresh_staged_local_rules(stage.path(), &merged) {
                 Ok(next_restored) => restored = next_restored,
-                Err(err) => return Err(rollback_backup(err)),
+                Err(err) => return Err(rollback_backup(stage, &restored, err)),
             }
         }
         post_rename_backup_rules = latest;
     }
 
     if let Err(err) = rename_with_lock_retry(stage.path(), req.dst) {
-        return Err(rollback_backup(format!(
-            "Failed to install staged directory into {}: {err}",
-            req.dst.display()
-        )));
+        return Err(rollback_backup(
+            stage,
+            &restored,
+            format!(
+                "Failed to install staged directory into {}: {err}",
+                req.dst.display()
+            ),
+        ));
     }
     let _ = stage.keep();
 

@@ -285,6 +285,7 @@ pub struct UpdateRunOptions<'a> {
     pub force: bool,
     pub background: bool,
     pub is_custom_target: bool,
+    pub is_project: bool,
     pub channel: Option<UpdateChannel>,
     pub repo_url: Option<String>,
     pub timeout_ms: Option<u64>,
@@ -301,6 +302,7 @@ impl std::fmt::Debug for UpdateRunOptions<'_> {
             .field("force", &self.force)
             .field("background", &self.background)
             .field("is_custom_target", &self.is_custom_target)
+            .field("is_project", &self.is_project)
             .field("channel", &self.channel)
             .field(
                 "repo_url",

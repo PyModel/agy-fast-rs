@@ -16,6 +16,7 @@ use super::types::{
 };
 
 mod git_clone;
+mod git_config_guard;
 pub use git_clone::is_clean_plugin_git_clone;
 pub(crate) use git_clone::is_clean_plugin_git_clone_with_env;
 
