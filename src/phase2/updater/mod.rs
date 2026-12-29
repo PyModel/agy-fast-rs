@@ -25,7 +25,9 @@ pub(crate) mod state;
 mod types;
 
 pub use apply::run_plugin_update;
-pub(crate) use apply::{PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock};
+pub(crate) use apply::{
+    PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock, acquire_lock_for_paths,
+};
 pub use checksum::{
     compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
 };
@@ -124,8 +126,8 @@ pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> Upda
 /// The lock of the directory entry `plugin_dir`, for operations that replace the entry.
 ///
 /// An entry can be a directory now and a link later, and must keep its lock.
-pub(crate) fn entry_lock_file(env: &EnvMap, plugin_dir: &Path) -> PathBuf {
-    updater_paths(env, Some(plugin_dir), canonicalize_entry_compare_path).lock_file
+pub(crate) fn entry_updater_paths(env: &EnvMap, plugin_dir: &Path) -> UpdaterPaths {
+    updater_paths(env, Some(plugin_dir), canonicalize_entry_compare_path)
 }
 
 fn updater_paths(
@@ -148,9 +150,8 @@ fn updater_paths(
         let canon = name(pdir);
         if canon != name(&def) {
             let dig = hex::encode(Sha256::digest(canon.as_bytes()));
-            state_dir = cache_dir
-                .join("installs")
-                .join(dig.get(..16).unwrap_or(&dig));
+            let installs_dir = cache_dir.join("installs");
+            state_dir = installs_dir.join(dig.get(..16).unwrap_or(&dig));
         }
     }
     UpdaterPaths {

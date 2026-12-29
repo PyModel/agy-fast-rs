@@ -306,6 +306,7 @@ pub(super) fn render_slices(
                 );
                 let mut section = super::preview::SliceSection::new(header, abs_path.clone());
                 let mut has_valid_range = false;
+                let mut has_served_lines = false;
                 let mut emitted_intervals: BTreeMap<usize, usize> = BTreeMap::new();
 
                 for range_opt in raw_ranges {
@@ -352,6 +353,7 @@ pub(super) fn render_slices(
                         continue;
                     }
                     has_valid_range = true;
+                    has_served_lines = true;
                     let start_u = usize::try_from(start).unwrap_or(1);
                     let end_u = usize::try_from(end).unwrap_or(1);
 
@@ -440,7 +442,9 @@ pub(super) fn render_slices(
                 }
 
                 if has_valid_range {
-                    loaded.record_served_bytes();
+                    if has_served_lines {
+                        loaded.record_served_bytes();
+                    }
                     section_entries.push(RenderedSection::Slice(section));
                 } else {
                     section_entries.push(RenderedSection::Error {
@@ -500,6 +504,7 @@ pub(super) fn render_slices(
                     None
                 };
                 let mut has_symbol_hit = false;
+                let mut answer_bytes = 0;
                 let mut emitted_spans: HashSet<(usize, usize)> = HashSet::new();
                 for raw_query in &req.names {
                     let q_raw = js_trim(raw_query);
@@ -607,6 +612,10 @@ pub(super) fn render_slices(
                             }
                         }
                         let block_text = snippet.join("\n");
+                        if start <= end {
+                            // Only a rendered span and its preceding newline count as an answer.
+                            answer_bytes += 1 + block_text.len();
+                        }
                         if start <= end && !loaded.content_rev.is_empty() {
                             emitted_candidates.push(EmittedSpanCandidate {
                                 section_idx: section_entries.len(),
@@ -632,6 +641,9 @@ pub(super) fn render_slices(
                     format_encoding_tag(loaded.encoding),
                     loaded.revision
                 );
+                if answer_bytes > 0 {
+                    answer_bytes += full_text.len();
+                }
                 let mut alternatives = Vec::new();
                 for (index, block) in blocks.into_iter().enumerate() {
                     full_text.push('\n');
@@ -648,6 +660,7 @@ pub(super) fn render_slices(
                     loaded.record_served_bytes();
                     section_entries.push(RenderedSection::Symbols {
                         full_text,
+                        answer_bytes,
                         alternatives,
                     });
                 } else {
@@ -718,9 +731,14 @@ pub(super) fn render_slices(
         };
     }
 
-    crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(raw_bytes).unwrap_or(u64::MAX),
-    );
+    // A clipped diagnostic is not saved file content, even if the whole reply spills to disk.
+    let answer_bytes = section_entries
+        .iter()
+        .map(RenderedSection::answer_bytes)
+        .filter(|&bytes| bytes != 0)
+        .reduce(|total, bytes| total + separator.len() + bytes)
+        .unwrap_or(0);
+    crate::utils::telemetry::record_answer_bytes(answer_bytes);
     crate::utils::telemetry::record_wire_clamped();
 
     let has_slices_or_symbols = !slices.is_empty() || !symbol_requests.is_empty();
@@ -771,7 +789,6 @@ pub(super) fn render_slices(
                 "Delta output. Repeat with delta disabled to retrieve unchanged ranges.\n\n",
             );
         }
-        let raw_spill_len = u64::try_from(full_spill_content.len()).unwrap_or(u64::MAX);
         reserve_spill(&ReserveSpillOptions {
             tool: opts.spill_tool,
             raw_content: &full_spill_content,
@@ -785,13 +802,12 @@ pub(super) fn render_slices(
             env: None,
             now_ms: None,
         })
-        .map(|res| (res, raw_spill_len))
     } else {
         None
     };
     let (spill_footer_chars, spill_footer_bytes) = spill_reservation
         .as_ref()
-        .map_or((0, 0), |(r, _)| (r.footer_chars, r.footer_bytes));
+        .map_or((0, 0), |r| (r.footer_chars, r.footer_bytes));
     let body_max_chars = body_max_chars_base.saturating_sub(spill_footer_chars);
     let body_max_bytes = body_max_bytes_base.saturating_sub(spill_footer_bytes);
 
@@ -847,6 +863,7 @@ pub(super) fn render_slices(
                 RenderedSection::Symbols {
                     full_text,
                     alternatives,
+                    ..
                 } if exceeds_budget => fit_symbols(full_text, alternatives, c_budget, b_budget),
                 other => {
                     if is_outline_section && exceeds_budget {
@@ -901,12 +918,12 @@ pub(super) fn render_slices(
     {
         combined_footer.push_str(&actual_footer);
     }
-    if let Some((mut reservation, raw_spill_len)) = spill_reservation.take()
+    if let Some(mut reservation) = spill_reservation.take()
         && utf16_len(&body) + utf16_len(&combined_footer) + reservation.footer_chars <= max_chars
         && body.len() + combined_footer.len() + reservation.footer_bytes <= max_bytes
         && let Some(spill_footer) = reservation.commit_with_delta(delta)
     {
-        crate::utils::telemetry::record_spilled_bytes(raw_spill_len);
+        crate::utils::telemetry::record_spilled_bytes(reservation.capped_bytes());
         combined_footer.push_str(&spill_footer);
     }
 

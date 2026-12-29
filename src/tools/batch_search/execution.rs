@@ -3,12 +3,12 @@ use super::smart::{EnclosingSectionOpts, SymbolSectionOpts};
 use super::{
     ContentSearchResult, DEFAULT_TEXT_MATCHES, ExecutedQuerySection, FileLines, ListedPath,
     MAX_CONTEXT_LINES, Map, MatchSection, OutputMode, Path, PathBuf, PathListing,
-    QueryBudgetContext, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
+    QueryBudgetContext, RejectedQuery, SearchQuery, SearchQueryType, SymbolModeOpts, Value,
     build_enclosing_section, build_symbol_regex_pattern, build_symbol_section, clamp_usize_opt,
     format_did_you_mean_suffix_sync, format_matched_file_header, js_trim, non_null,
     non_null_non_empty_str, resolve_path, run_bm25_query, run_content_search_in_process,
     run_fuzzy_query, run_git_query, run_glob_query, run_impact_query, run_related_query,
-    runtime_err, schema_err, value_as_js_string,
+    runtime_err, schema_err, validation_text, value_as_js_string,
 };
 
 fn parse_optional_string(
@@ -47,7 +47,7 @@ pub(super) fn parse_raw_query(
     raw_query: &Map<String, Value>,
     index: usize,
     base_cwd: &Path,
-) -> Result<ParsedQuery, String> {
+) -> Result<ParsedQuery, RejectedQuery> {
     let path_str = non_null(raw_query, "path")
         .and_then(Value::as_str)
         .map(js_trim)
@@ -145,10 +145,10 @@ pub(super) fn parse_raw_query(
         .and_then(Value::as_str)
         .and_then(SearchQueryType::parse)
     else {
-        return Err(schema_err(
-            &header,
-            &format!("Unsupported query type: {type_disp}"),
-        ));
+        return Err(RejectedQuery {
+            text: validation_text(&header, &format!("Unsupported query type: {type_disp}")),
+            reason: "Unsupported query type",
+        });
     };
 
     if query_type == SearchQueryType::Symbol && js_trim(&pattern).is_empty() {
@@ -595,7 +595,8 @@ async fn expired_search_budget_never_counts_as_an_answer() -> Result<(), Box<dyn
         "text", "regex", "symbol", "glob", "fuzzy", "bm25", "impact", "related",
     ] {
         let args = serde_json::json!({"type":kind, "pattern":"absent"});
-        let query = parse_raw_query(args.as_object().ok_or("missing query")?, 0, root.path())?;
+        let query = parse_raw_query(args.as_object().ok_or("missing query")?, 0, root.path())
+            .map_err(|err| err.text)?;
         let section = execute_parsed_query(query, root.path(), &budget).await;
         let expected = if kind == "impact" {
             "exceeded the call deadline"
@@ -603,7 +604,10 @@ async fn expired_search_budget_never_counts_as_an_answer() -> Result<(), Box<dyn
             "budget reached"
         };
         assert!(section.text.contains(expected), "{}", section.text);
-        assert!(section.outcome == super::QueryOutcome::Failed, "{kind}");
+        assert!(
+            matches!(section.outcome, super::QueryOutcome::Failed(_)),
+            "{kind}"
+        );
     }
     Ok(())
 }

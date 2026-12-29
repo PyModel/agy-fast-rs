@@ -47,10 +47,10 @@ fn refresh_native_paths(dst: &Path) {
 fn handle_post_update_config_persist(
     opts: &InstallerOptions,
     status: UpdateRunStatus,
-    persist_res: Result<bool, String>,
+    persist_res: Result<config::PersistOutcome, String>,
 ) -> Result<(), String> {
     match persist_res {
-        Ok(_) => Ok(()),
+        Ok(outcome) => outcome.cleanup,
         Err(err) if status == UpdateRunStatus::Updated => {
             if !opts.quiet {
                 eprintln!(
@@ -182,13 +182,15 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     } else {
         None
     };
-    if changes_files {
+    let config_result = if changes_files {
         handle_post_update_config_persist(
             opts,
             res.status,
             config::persist_config_patch_from_opts(opts, true),
-        )?;
-    }
+        )
+    } else {
+        Ok(())
+    };
     let prefs =
         config::resolve_install_prefs(&opts.tool_loading, &opts.tool_profile, &opts.rules_profile);
     let reapply = !opts.tool_loading.is_empty()
@@ -223,7 +225,8 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     if opts.check_only {
         return Ok(());
     }
-    settle(res.status, &dst, opts, &prefs, lock.as_ref())
+    let settled = settle(res.status, &dst, opts, &prefs, lock.as_ref());
+    config::finish_action(settled, config_result)
 }
 
 struct ShimState {
@@ -422,6 +425,33 @@ mod tests {
             Err("oversized config".into()),
         );
         assert_eq!(err.err().as_deref(), Some("oversized config"));
+    }
+
+    #[test]
+    fn post_update_cleanup_failure_is_reported_even_when_quiet() {
+        let opts = InstallerOptions {
+            quiet: true,
+            swarm_rules: Some(false),
+            ..InstallerOptions::default()
+        };
+        let message = "Config saved. Swarm CLI rules cleanup is incomplete.";
+        let config_result = || {
+            let persisted = Ok(config::PersistOutcome {
+                cleanup: Err(message.to_owned()),
+            });
+            handle_post_update_config_persist(&opts, UpdateRunStatus::Updated, persisted)
+        };
+        assert_eq!(
+            config::finish_action(Ok(()), config_result())
+                .err()
+                .as_deref(),
+            Some(message)
+        );
+        let health: Result<(), String> = Err("Post-update health check failed".into());
+        assert_eq!(
+            config::finish_action(health, config_result()),
+            Err(format!("Post-update health check failed\n{message}"))
+        );
     }
 
     /// A release that is in place but does not work must fail again on the next run.

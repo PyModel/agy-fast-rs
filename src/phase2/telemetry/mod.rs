@@ -353,6 +353,7 @@ struct ToolAccum {
     round_trips_saved: u64,
     input_bytes: u64,
     raw_bytes: u64,
+    usable_raw_bytes: u64,
     emitted_bytes: u64,
     spilled_bytes: u64,
     tokens_in: u64,
@@ -404,7 +405,7 @@ fn aggregate_with_samples(
     let mut tokens_in = 0u64;
     let mut tokens_out = 0u64;
     let mut tokens_saved = 0u64;
-    let mut total_raw = 0u64;
+    let mut total_usable_raw = 0u64;
     let mut total_emitted = 0u64;
     let mut round_trips_saved = 0u64;
     let mut concurrency_saved_us = 0u64;
@@ -486,10 +487,16 @@ fn aggregate_with_samples(
             cli_skeleton_tools.insert(tool.to_owned());
         }
 
+        let usable = !ev.rollback_triggered && (ev.ok || ev.checks_failed > 0);
+        let credited_raw = if usable {
+            ev.raw_bytes.max(ev.emitted_bytes)
+        } else {
+            ev.emitted_bytes
+        };
         tokens_in = tokens_in.saturating_add(ev.tokens_in);
         tokens_out = tokens_out.saturating_add(ev.tokens_out);
         tokens_saved = tokens_saved.saturating_add(ev.tokens_saved);
-        total_raw = total_raw.saturating_add(ev.raw_bytes);
+        total_usable_raw = total_usable_raw.saturating_add(credited_raw);
         total_emitted = total_emitted.saturating_add(ev.emitted_bytes);
         round_trips_saved = round_trips_saved.saturating_add(u64::from(ev.round_trips_saved));
         concurrency_saved_us = concurrency_saved_us.saturating_add(ev.concurrency_saved_us);
@@ -536,6 +543,7 @@ fn aggregate_with_samples(
             .saturating_add(u64::from(ev.round_trips_saved));
         acc.input_bytes = acc.input_bytes.saturating_add(ev.input_bytes);
         acc.raw_bytes = acc.raw_bytes.saturating_add(ev.raw_bytes);
+        acc.usable_raw_bytes = acc.usable_raw_bytes.saturating_add(credited_raw);
         acc.emitted_bytes = acc.emitted_bytes.saturating_add(ev.emitted_bytes);
         acc.spilled_bytes = acc.spilled_bytes.saturating_add(ev.spilled_bytes);
         acc.tokens_in = acc.tokens_in.saturating_add(ev.tokens_in);
@@ -576,7 +584,7 @@ fn aggregate_with_samples(
             let cache_hit_rate =
                 (cache_total > 0).then(|| u64_to_f64(acc.cache_hits) / u64_to_f64(cache_total));
             let compression_ratio = if acc.emitted_bytes > 0 {
-                u64_to_f64(acc.raw_bytes.max(acc.emitted_bytes)) / u64_to_f64(acc.emitted_bytes)
+                u64_to_f64(acc.usable_raw_bytes) / u64_to_f64(acc.emitted_bytes)
             } else {
                 1.0
             };
@@ -668,7 +676,7 @@ fn aggregate_with_samples(
     let cache_hit_rate =
         (cache_total > 0).then(|| u64_to_f64(cache_hits_total) / u64_to_f64(cache_total));
     let overall_compression_ratio = if total_emitted > 0 {
-        u64_to_f64(total_raw.max(total_emitted)) / u64_to_f64(total_emitted)
+        u64_to_f64(total_usable_raw) / u64_to_f64(total_emitted)
     } else {
         1.0
     };

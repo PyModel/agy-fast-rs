@@ -6,27 +6,31 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod git;
+mod state;
 pub use git::ensure_git_info_exclude_entry;
-pub(crate) use git::strip_exclude_entry;
-use git::{
-    TrackedState, is_git_tracked_file, remove_git_info_exclude_entry_sync, resolve_git_repo_info,
-    write_file_atomically_sync,
+pub(crate) use git::{
+    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
+    strip_exclude_entry, try_lock_git_exclude,
 };
+use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
+use state::acquire_swarm_rules_lock;
+use state::{CommitOutcome, commit_swarm_rules_sync};
+pub(crate) use state::{SwarmRulesLockError, try_acquire_swarm_rules_lock};
 
 use crate::utils::fs_utils::{
-    create_strict_dir_0700, detect_utf16_bom, is_owned_by_current_user,
+    create_strict_dir_0700, detect_utf16_bom, normalize_lexical,
     read_regular_file_nofollow_bounded, relative_path, resolve_agy_fast_cache_dir,
     resolve_gemini_base_dir, resolve_path, to_posix_path,
 };
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::{
     canonicalize_dir_sync, detect_plugin_install_dir, is_home_or_system_root, is_same_or_subdir,
+    strip_verbatim_prefix_path,
 };
 
 pub const SWARM_RULES_START_MARKER: &str = "<!-- agy-fast:swarm-cli:start -->";
@@ -57,6 +61,16 @@ pub struct SwarmRulesTrackedEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_entry: Option<String>,
     pub updated_at: String,
+}
+
+impl SwarmRulesTrackedEntry {
+    /// An outstanding Git exclusion with no workspace left to clean.
+    fn is_exclude_only(&self) -> bool {
+        self.workspace_dir.is_empty()
+            && self.file_path.is_empty()
+            && self.exclude_path.is_some()
+            && self.exclude_entry.is_some()
+    }
 }
 
 /// On-disk JSON state file (`swarm-rules-state.json`).
@@ -594,99 +608,27 @@ async fn ensure_verified_cache_dir(env: Option<&HashMap<String, String>>) -> Opt
     .flatten()
 }
 
-fn path_compare_key(p: &str) -> String {
-    let resolved = resolve_path(p, None).to_string_lossy().into_owned();
-    if cfg!(any(target_os = "windows", target_os = "macos")) {
-        resolved.to_lowercase()
+pub(super) fn path_compare_key(p: &str) -> String {
+    let clean = strip_verbatim_prefix_path(Path::new(p));
+    let resolved = if clean.is_absolute() {
+        normalize_lexical(&clean)
     } else {
-        resolved
-    }
-}
-
-async fn record_tracked_swarm_rule(
-    entry: SwarmRulesTrackedEntry,
-    env: Option<&HashMap<String, String>>,
-) {
-    let Some(cache_dir) = ensure_verified_cache_dir(env).await else {
-        return;
+        resolve_path(&clean.to_string_lossy(), None)
     };
-    let state_path = cache_dir.join(SWARM_RULES_STATE_FILENAME);
-    let state_path_for_read = state_path.clone();
-    let Ok(Ok(raw_state_opt)) =
-        tokio::task::spawn_blocking(move || {
-            match std::fs::symlink_metadata(&state_path_for_read) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink()
-                        || !meta.is_file()
-                        || !is_owned_by_current_user(&meta)
-                    {
-                        return Err(());
-                    }
-                    Ok(read_regular_file_nofollow_bounded(
-                        &state_path_for_read,
-                        SWARM_RULES_STATE_MAX_BYTES,
-                        true,
-                    )
-                    .ok())
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(()),
-            }
-        })
-        .await
-    else {
-        return;
-    };
-    let mut state = SwarmRulesStateFile {
-        version: 1,
-        entries: Vec::new(),
-    };
-    if let Some(raw) = raw_state_opt
-        && let Ok(text) = std::str::from_utf8(&raw)
-        && let Ok(parsed) = serde_json::from_str::<SwarmRulesStateFile>(
-            text.strip_prefix('\u{feff}').unwrap_or(text),
-        )
-    {
-        state.entries = parsed
-            .entries
-            .into_iter()
-            .filter(|e| !e.file_path.is_empty() && !e.workspace_dir.is_empty())
-            .collect();
-    }
-
-    let target_key = path_compare_key(&entry.file_path);
-    let existing = state
-        .entries
-        .iter()
-        .find(|e| path_compare_key(&e.file_path) == target_key)
-        .cloned();
-    let merged = if let Some(prev) = existing {
-        SwarmRulesTrackedEntry {
-            workspace_dir: entry.workspace_dir,
-            file_path: entry.file_path,
-            created_file: prev.created_file,
-            exclude_path: prev.exclude_path.or(entry.exclude_path),
-            exclude_entry: prev.exclude_entry.or(entry.exclude_entry),
-            updated_at: entry.updated_at,
+    // Canonicalize only the parent directory so directory aliases match without collapsing
+    // symlinked rules files (e.g., B/GEMINI.md -> A/GEMINI.md) into a single tracking key.
+    let canonical = match (resolved.parent(), resolved.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            std::fs::canonicalize(parent).map_or_else(|_| resolved.clone(), |real| real.join(name))
         }
-    } else {
-        entry
+        _ => std::fs::canonicalize(&resolved).unwrap_or(resolved),
     };
-
-    let mut filtered: Vec<SwarmRulesTrackedEntry> = state
-        .entries
-        .into_iter()
-        .filter(|e| path_compare_key(&e.file_path) != target_key)
-        .collect();
-    filtered.insert(0, merged);
-    filtered.truncate(SWARM_RULES_MAX_TRACKED);
-    state.entries = filtered;
-
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let payload = format!("{json}\n");
-        let _ =
-            tokio::task::spawn_blocking(move || write_file_atomically_sync(&state_path, &payload))
-                .await;
+    let normalized = normalize_lexical(&strip_verbatim_prefix_path(&canonical));
+    let key = normalized.to_string_lossy().into_owned();
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        key.to_lowercase()
+    } else {
+        key
     }
 }
 
@@ -731,18 +673,22 @@ fn read_existing_gemini_sync(gemini_path: &Path) -> ReadExistingGeminiOutcome {
     if detect_utf16_bom(&raw_buf).is_some() || memchr::memchr(0, &raw_buf).is_some() {
         return ReadExistingGeminiOutcome::SkippedBinary;
     }
-    ReadExistingGeminiOutcome::Loaded(String::from_utf8_lossy(&raw_buf).into_owned())
+    String::from_utf8(raw_buf).map_or(
+        ReadExistingGeminiOutcome::SkippedBinary,
+        ReadExistingGeminiOutcome::Loaded,
+    )
 }
 
 /// Synchronizes the marked `agy-fast` worker-CLI block into `<workspace>/GEMINI.md`.
 pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> SwarmRulesSyncResult {
+    const DISABLED: SwarmRulesSyncResult = SwarmRulesSyncResult {
+        status: SwarmRulesSyncStatus::Disabled,
+        file_path: None,
+        exclude_updated: false,
+    };
     let env = options.env.as_ref();
     if !options.force_enable && !is_swarm_rules_enabled(env) {
-        return SwarmRulesSyncResult {
-            status: SwarmRulesSyncStatus::Disabled,
-            file_path: None,
-            exclude_updated: false,
-        };
+        return DISABLED;
     }
     if !is_safe_swarm_rules_workspace(&options.workspace_dir, &options.plugin_dir, env).await {
         return SwarmRulesSyncResult {
@@ -756,6 +702,36 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     let canon_ws = canonicalize_dir_sync(&resolved_ws);
     let gemini_path = canon_ws.join("GEMINI.md");
 
+    let failure = || SwarmRulesSyncResult {
+        status: SwarmRulesSyncStatus::Error,
+        file_path: Some(gemini_path.clone()),
+        exclude_updated: false,
+    };
+    let Some(cache_dir) = ensure_verified_cache_dir(env).await else {
+        return failure();
+    };
+    let lock_dir = cache_dir.clone();
+    let Ok(Some(guard)) =
+        tokio::task::spawn_blocking(move || acquire_swarm_rules_lock(&lock_dir)).await
+    else {
+        return failure();
+    };
+    // The setting, index and workspace file can all change while this session waits.
+    if !options.force_enable && !is_swarm_rules_enabled(env) {
+        return DISABLED;
+    }
+    let mut exclude_target = None;
+    if let Some(info) = resolve_git_repo_info(&canon_ws).await {
+        let rel_posix = to_posix_path(&relative_path(&info.repo_root, &gemini_path));
+        if is_git_tracked_file(&info.repo_root, &rel_posix).await != TrackedState::Untracked {
+            return SwarmRulesSyncResult {
+                status: SwarmRulesSyncStatus::SkippedTracked,
+                file_path: Some(gemini_path),
+                exclude_updated: false,
+            };
+        }
+        exclude_target = Some((info.git_common_dir, rel_posix));
+    }
     let gemini_for_read = gemini_path.clone();
     let read_outcome =
         tokio::task::spawn_blocking(move || read_existing_gemini_sync(&gemini_for_read))
@@ -803,14 +779,6 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         SWARM_RULES_END_MARKER,
     );
 
-    if existing_text.is_some() && !upserted.changed {
-        return SwarmRulesSyncResult {
-            status: SwarmRulesSyncStatus::Unchanged,
-            file_path: Some(gemini_path),
-            exclude_updated: false,
-        };
-    }
-
     if (upserted.content.len() as u64) > ANTIGRAVITY_RULE_CAP_BYTES {
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::SkippedSizeCap,
@@ -820,7 +788,7 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
     }
 
     // A sandbox reports each refused write as a fault of the run, so do not try one.
-    if !is_writable_dir(&canon_ws) {
+    if upserted.changed && !is_writable_dir(&canon_ws) {
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::SkippedReadOnly,
             file_path: Some(gemini_path),
@@ -828,91 +796,37 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         };
     }
 
-    // Before the rules file, so that an interrupted sync never leaves that file visible to Git.
-    let mut added_exclude: Option<ExcludeEntryResult> = None;
-    let mut exclude_target: Option<(PathBuf, String)> = None;
-    if let Some(info) = resolve_git_repo_info(&canon_ws).await {
-        let rel_posix = to_posix_path(&relative_path(&info.repo_root, &gemini_path));
-        let tracked = is_git_tracked_file(&info.repo_root, &rel_posix).await;
-        if tracked != TrackedState::Untracked {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedTracked,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
-        }
-        if existing_text.is_none() {
-            added_exclude = ensure_git_info_exclude_entry(&info.git_common_dir, &rel_posix)
-                .await
-                .filter(|res| res.added);
-            exclude_target = Some((info.git_common_dir, rel_posix));
-        }
-    }
-
-    let gemini_for_write = gemini_path.clone();
-    let content_for_write = upserted.content;
-    let write_ok = tokio::task::spawn_blocking(move || {
-        write_file_atomically_sync(&gemini_for_write, &content_for_write).is_ok()
+    let status = if !upserted.changed {
+        SwarmRulesSyncStatus::Unchanged
+    } else if existing_text.is_none() {
+        SwarmRulesSyncStatus::Created
+    } else {
+        SwarmRulesSyncStatus::Updated
+    };
+    let target = gemini_path.clone();
+    let force_enable = options.force_enable;
+    let env = options.env.clone();
+    let Ok(Ok(outcome)) = tokio::task::spawn_blocking(move || {
+        commit_swarm_rules_sync(
+            guard,
+            &cache_dir,
+            &target,
+            existing_text.as_deref(),
+            &upserted,
+            exclude_target.as_ref(),
+            || force_enable || is_swarm_rules_enabled(env.as_ref()),
+        )
     })
     .await
-    .unwrap_or(false);
-    if !write_ok {
-        if let Some(added) = added_exclude {
-            let rules_file = gemini_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                // Another session can have written the file, and then it needs the entry.
-                if std::fs::symlink_metadata(&rules_file).is_err() {
-                    remove_git_info_exclude_entry_sync(&added);
-                }
-            })
-            .await;
-        }
-        return SwarmRulesSyncResult {
-            status: SwarmRulesSyncStatus::Error,
-            file_path: Some(gemini_path),
-            exclude_updated: false,
-        };
-    }
-
-    // Again, because a session whose write failed can have taken the entry back in the meantime.
-    // The record names the entry also when another session added it, so that cleanup removes it.
-    let exclude = match exclude_target {
-        Some((common_dir, rel_posix)) => {
-            ensure_git_info_exclude_entry(&common_dir, &rel_posix).await
-        }
-        None => None,
+    else {
+        return failure();
     };
-    let exclude_updated = added_exclude.is_some() || exclude.as_ref().is_some_and(|res| res.added);
-    let (exclude_path, exclude_entry) = exclude
-        .or(added_exclude)
-        .map(|res| (res.exclude_path.to_string_lossy().into_owned(), res.entry))
-        .unzip();
-
-    let created = existing_text.is_none();
-    record_tracked_swarm_rule(
-        SwarmRulesTrackedEntry {
-            workspace_dir: canon_ws.to_string_lossy().into_owned(),
-            file_path: gemini_path.to_string_lossy().into_owned(),
-            created_file: created,
-            exclude_path,
-            exclude_entry,
-            updated_at: {
-                let now = Timestamp::now();
-                let ts = Timestamp::from_millisecond(now.as_millisecond()).unwrap_or(now);
-                format!("{ts:.3}")
-            },
+    match outcome {
+        CommitOutcome::Disabled => DISABLED,
+        CommitOutcome::Saved { exclude_updated } => SwarmRulesSyncResult {
+            status,
+            file_path: Some(gemini_path),
+            exclude_updated,
         },
-        env,
-    )
-    .await;
-
-    SwarmRulesSyncResult {
-        status: if created {
-            SwarmRulesSyncStatus::Created
-        } else {
-            SwarmRulesSyncStatus::Updated
-        },
-        file_path: Some(gemini_path),
-        exclude_updated,
     }
 }

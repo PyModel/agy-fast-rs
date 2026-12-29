@@ -29,6 +29,21 @@ pub(super) struct PreparedCheckRender {
     pub(super) compact_fail_prepared: Vec<CompactFailEntry>,
 }
 
+fn outcome_badge(passed: bool, res: &crate::utils::exec_utils::ExecResult) -> String {
+    if res.error.is_some() {
+        "ERROR".to_string()
+    } else if res.timed_out {
+        "TIMEOUT".to_string()
+    } else if passed {
+        "PASS".to_string()
+    } else {
+        format!(
+            "FAIL ({})",
+            format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
+        )
+    }
+}
+
 pub(super) fn prepare_check_render(
     outcomes: &[CheckRunOutcome],
     is_full_mode: bool,
@@ -42,7 +57,6 @@ pub(super) fn prepare_check_render(
     let mut cancelled_count = 0;
     let mut not_run_count = 0;
     let mut raw_total_output_bytes = 0;
-    let mut timed_out = false;
     let mut unavailable = 0;
     for outcome in outcomes {
         if outcome.skipped_by_fail_fast {
@@ -55,21 +69,12 @@ pub(super) fn prepare_check_render(
                 passed_count += 1;
             } else {
                 failed_count += 1;
-                timed_out |= result.timed_out;
                 unavailable += usize::from(!result.has_process_outcome());
             }
         } else {
             not_run_count += 1;
         }
     }
-
-    crate::utils::telemetry::record_check_failures(failed_count, timed_out, unavailable > 0);
-    crate::utils::telemetry::record_unanswered(
-        skipped_count + cancelled_count + not_run_count + unavailable,
-    );
-    crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
-    );
 
     let mut counts = vec![format!("{passed_count}/{} passed", outcomes.len())];
     if failed_count > 0 {
@@ -91,6 +96,32 @@ pub(super) fn prepare_check_render(
         ));
     }
     let summary_header = format!("Checks: {} (wall: {wall_ms}ms)", counts.join(", "));
+    // Prefer a timeout, then a launch failure, then an exit or signal. Ties keep request order.
+    let failure = outcomes
+        .iter()
+        .filter(|o| !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast && !o.passed)
+        .filter_map(|o| Some((&o.spec, o.result.as_ref()?)))
+        .min_by_key(|(_, res)| (!res.timed_out, res.has_process_outcome()));
+    if let Some((spec, res)) = failure {
+        let summary = format!(
+            "{summary_header} | ## [{}] {} ({}ms)",
+            outcome_badge(false, res),
+            spec.name,
+            res.duration_ms
+        );
+        crate::utils::telemetry::record_check_failures(
+            failed_count,
+            res.timed_out,
+            !res.has_process_outcome(),
+            Some(summary),
+        );
+    }
+    crate::utils::telemetry::record_unanswered(
+        skipped_count + cancelled_count + not_run_count + unavailable,
+    );
+    crate::utils::telemetry::record_raw_bytes_at_least(
+        u64::try_from(raw_total_output_bytes).unwrap_or(u64::MAX),
+    );
 
     let all_passed_cleanly = !outcomes.is_empty() && passed_count == outcomes.len();
 
@@ -181,18 +212,7 @@ fn build_full_prepared(outcomes: &[CheckRunOutcome]) -> Vec<FullPreparedEntry> {
                     spec: o.spec.clone(),
                 };
             };
-            let badge = if res.error.is_some() {
-                "ERROR".to_string()
-            } else if res.timed_out {
-                "TIMEOUT".to_string()
-            } else if o.passed {
-                "PASS".to_string()
-            } else {
-                format!(
-                    "FAIL ({})",
-                    format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
-                )
-            };
+            let badge = outcome_badge(o.passed, res);
             let header_line = format!("## [{badge}] {} ({}ms)", o.spec.name, res.duration_ms);
             let echo_cmd = cap_cmd_display(
                 &flatten_one_line_cmd(&o.spec.command),
@@ -346,16 +366,7 @@ fn build_compact_prepared(
             continue;
         }
 
-        let badge = if res.error.is_some() {
-            "ERROR".to_string()
-        } else if res.timed_out {
-            "TIMEOUT".to_string()
-        } else {
-            format!(
-                "FAIL ({})",
-                format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
-            )
-        };
+        let badge = outcome_badge(false, res);
         let badge_line = format!("## [{badge} {}ms] {}", res.duration_ms, o.spec.name);
         let echo_cmd = cap_cmd_display(
             &flatten_one_line_cmd(&o.spec.command),

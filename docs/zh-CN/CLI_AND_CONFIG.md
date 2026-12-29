@@ -107,6 +107,12 @@ EOF
 
 Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启动快照，但它们会读取工作区的 `GEMINI.md`。启用 `agy-fast config --swarm-rules on` 后，每次会话启动都会在其中维护一个简短的带标记区块，向工作智能体提供 `agy-fast-mcp --cli` 命令。在 Git 仓库中，新建的 `GEMINI.md` 会加入 `.git/info/exclude`。计划模式会话和没有写入权限的文件夹不会获得该区块。`agy-fast config --swarm-rules off` 和 `agy-fast uninstall` 会删除这些区块。
 
+当多个配置文件使用同一仓库时，它们会通过共享 Git 目录中的 `agy-fast-swarm-rules.lock` 协调对 Git 排除项的更改。该文件以及缓存目录中的 `swarm-rules-state.lock` 在清理后会保留。
+
+如果清理未能完成，命令会以退出码 1 结束。这适用于 `agy-fast config`、`agy-fast uninstall`，以及带 `--swarm-rules off` 的 `agy-fast install` 和 `agy-fast update`。设置已保存。消息会列出每个仍有内容未清理的路径及其原因。使用 `agy-fast config --json` 时，请在 `swarmRulesCleanupNote` 中查看。其他命令没有 JSON 输出。如果再次运行可以完成清理，消息末尾会说明需要重复的操作。卸载会在清理工作区之前移除 `agy-fast` 命令。要重复卸载，请使用发布版中的 `agy-fast-mcp` 可执行文件并传入相同的参数。已变成符号链接或目录的 `GEMINI.md` 只报告一次。agy-fast 不会通过链接写入，因此它会停止跟踪该文件，并把区块及其 Git 排除项留给你手动删除。随 Git 目录一起移动的排除项（例如执行 `git submodule absorbgitdirs` 之后）同样只报告一次。
+
+agy-fast 每个配置文件最多跟踪 200 个工作区。会话启动时，文件夹缺失的工作区会保留其记录，因为它所在的卷可能暂时不可用。文件夹已被删除时记录会被移除，agy-fast 的判断依据是其父文件夹中仍有其他内容。清理必须能访问工作区才能清理它：如果清理运行时文件夹缺失，记录会被移除，区块仍留在工作区中。列表已满时，最早的不可访问工作区记录会为新工作区让出位置。如果没有可移除的记录，新工作区不会获得区块。
+
 ## 路由提醒
 
 在长会话中，模型可能会忘记 agy-fast 规则，又开始用 shell 命令搜索。`agy-fast-routing` 钩子会统计这类搜索。`PostToolUse` 会看到每次 `run_command` 和 agy-fast MCP 调用。只含一次只读搜索（例如 `rg`、`grep` 或 `git log`）的命令计一次，即使它把结果通过管道传给 `head` 或 `sort` 也是如此。包含两次或更多搜索的脚本已经是批量操作，不计数。调用 agy-fast 会把计数清零。累计 3 次搜索后，`PreInvocation` 会在下一次模型调用之前注入一条简短的系统消息。之后的提醒出现在第 6 次和第 12 次搜索之后，每个对话最多提醒 3 次。消息会指出 `batch_search` 和备用的 `agy-fast-mcp --cli`。如果 `agy` CLI 会话的技能可能隐藏 MCP 工具，则只指出 `--cli` 命令（见[故障排查](TROUBLESHOOTING.md)第 13 节）。如果计划模式会话的设置没有批准 agy-fast，则不会收到提醒（第 16 节）。
@@ -137,7 +143,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 命令退出、因信号终止或超时均计为检查结果。无法启动、被取消或未运行的命令不计入节省的往返次数。命令含有 NUL 字节时，工具会在执行任何检查或编辑之前拒绝整个请求。
 
-使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这两个选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
+使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --legacy` 会压缩所选存储，仅移除旧版 schema 记录，保留当前版本、更高版本和格式错误的记录。请升级 agy-fast 以读取更高版本的记录。运行 `telemetry prune --legacy` 前请先停止或重载升级前启动的 MCP 服务器进程，避免旧版写入器继续向已替换的文件追加记录。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这些选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 
 钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 
@@ -145,7 +151,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 `telemetry summary --json` 与 **Diagnostics → Session coverage** 将当前连接与历史活动分开。每个 MCP 服务器使用随机 `instance_id` 和从 1 开始的回复序号 `sequence`。一个连接可以服务多个会话。旧版本不报告连接。
 
-`connections` 显示采集时的互斥状态，不受事件时间窗口影响。loaded 表示等待初始化，ready 表示已初始化但尚未回复工具调用，used 表示最近五分钟内回复过，idle 表示上次回复已超过五分钟。写入器每 30 秒更新私有标记，正常退出时移除。两分钟未更新的标记记为 stale，超过一天的废弃标记由后续写入器回收。每个存储最多扫描 512 项。请检查 `truncated` 和 `readErrors`。
+`connections` 显示采集时的互斥状态，不受事件时间窗口影响。loaded 表示等待初始化，ready 表示已初始化但尚未回复工具调用，used 表示最近五分钟内回复过，idle 表示上次回复已超过五分钟。写入器每 30 秒更新私有标记，正常退出时移除。两分钟未更新的标记记为 stale，超过一天的废弃标记由后续写入器回收。标记时间比当前时间快 30 秒以内时按刚更新处理。超过此范围的标记计入 `readErrors`，不计入活动连接。每个存储最多检查 2,048 个目录项和 512 个 `.live` 标记。请检查 `truncated` 和 `readErrors`。
 
 `summary.attribution.sessionHealth` 将 MCP 和 CLI 直接调用与钩子观测分开。会话、根会话和子会话计数需要明确的键。根会话启动要求在窗口结束前，同一存储中有对应的成功 `session_start`。缺少记录不能证明启动失败。`failedChecks` 单独统计检查失败次数。
 
@@ -182,7 +188,7 @@ agy-fast dashboard --json [--days 7]
 ```
 
 节省的 token 分为两个严格独立的类别报告，绝不合并成一个没有标注的总数：
-- **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`）。
+- **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil(max(0, raw_bytes - emitted_bytes) / 4)`）。`spilled_bytes` 包含写入磁盘的诊断信息。截短越界提示不会增加节省量。
 - **模型估算的轮次节省**：避免的 LLM 轮次，以每 10 个逻辑操作在使用与不使用 `agy-fast` 时的轮次为基准，报告从未缓存输入（下限）到总上下文（上限）的范围。两个选定组都必须包含轮次和逻辑操作。证据不足时不提供估算，没有改善时避免的轮次为零。工具往返次数单独计量。
 
 ## 环境变量

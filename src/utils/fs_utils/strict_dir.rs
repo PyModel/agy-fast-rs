@@ -492,3 +492,157 @@ pub(crate) fn write_regular_file_nofollow(path: &Path, content: &[u8]) -> std::i
     file.write_all(content)?;
     Ok(())
 }
+
+#[cfg(windows)]
+pub(crate) type HeldFileLock = std::fs::File;
+
+#[cfg(unix)]
+pub(crate) struct HeldFileLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for HeldFileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Release at the end of the operation.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+// Keep the returned file open for the duration of the operation. Never unlink a live lock.
+#[cfg(unix)]
+pub(crate) fn try_file_lock(
+    lock_path: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<HeldFileLock>> {
+    try_file_lock_at(rustix::fs::CWD, lock_path, exclusive)
+}
+
+#[cfg(unix)]
+pub(crate) fn try_file_lock_at(
+    dir: impl std::os::fd::AsFd,
+    name: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<HeldFileLock>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+    use rustix::io::Errno;
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match openat(&dir, name, flags | OFlags::CREATE, Mode::RUSR | Mode::WUSR) {
+        // A concurrent creator on macOS can leave the lock present but return ENOENT.
+        // Only adopt an existing file, with the same no-follow and ownership checks.
+        Err(Errno::NOENT) => openat(&dir, name, flags, Mode::empty())?,
+        result => result?,
+    };
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || !is_owned_by_current_user(&meta) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let op = if exclusive {
+        FlockOperation::NonBlockingLockExclusive
+    } else {
+        FlockOperation::NonBlockingLockShared
+    };
+    match flock(&file, op) {
+        Ok(()) => Ok(Some(HeldFileLock(file))),
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn try_file_lock(
+    lock_path: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<HeldFileLock>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let share = if exclusive {
+        0
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match opts.open(lock_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(Some(file))
+        }
+        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_release_does_not_wait_for_an_inherited_descriptor() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("lock");
+    let held =
+        try_file_lock(&path, true)?.ok_or_else(|| std::io::Error::other("missing first lock"))?;
+    let inherited = held.0.try_clone()?;
+    assert!(try_file_lock(&path, true)?.is_none());
+    drop(held);
+    assert!(try_file_lock(&path, true)?.is_some());
+    drop(inherited);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn file_lock_refuses_a_link_and_a_fifo() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let target = tmp.path().join("target");
+    std::fs::write(&target, b"kept")?;
+    let link = tmp.path().join("link.lock");
+    std::os::unix::fs::symlink(&target, &link)?;
+    // A lock must not create the file that a dangling link names either.
+    let dangling = tmp.path().join("dangling.lock");
+    std::os::unix::fs::symlink(tmp.path().join("made"), &dangling)?;
+    let fifo = tmp.path().join("fifo.lock");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(status.success(), "mkfifo failed");
+
+    for path in [&link, &dangling, &fifo] {
+        for exclusive in [true, false] {
+            assert!(
+                try_file_lock(path, exclusive).is_err(),
+                "must refuse {}",
+                path.display()
+            );
+        }
+    }
+    // The lock itself refuses a FIFO, before the platform decides whether one can be locked.
+    for exclusive in [true, false] {
+        let refused = try_file_lock(&fifo, exclusive).map(|_| ());
+        assert_eq!(
+            refused.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+    assert_eq!(std::fs::read(&target)?, b"kept");
+    assert!(!tmp.path().join("made").exists());
+    Ok(())
+}
+
+#[test]
+fn file_lock_refuses_a_directory() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("dir.lock");
+    std::fs::create_dir(&dir)?;
+    for exclusive in [true, false] {
+        assert!(try_file_lock(&dir, exclusive).is_err());
+    }
+    assert!(dir.is_dir());
+    Ok(())
+}

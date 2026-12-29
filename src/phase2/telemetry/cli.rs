@@ -8,13 +8,15 @@ use crate::phase2::benchmark::suggest::{TuningRecommendation, format_recommendat
 use crate::phase2::benchmark::{ParseTimeFilterOptions, parse_time_filter};
 use crate::phase2::host_tuning::HostTuning;
 use crate::utils::telemetry::{
-    PruneReport, TelemetrySurface, is_telemetry_enabled, prune_telemetry, resolve_telemetry_paths,
+    PruneReport, TelemetrySurface, is_telemetry_enabled, prune_legacy_telemetry, prune_telemetry,
+    resolve_telemetry_paths,
 };
 
+use super::sources::read_all_sources_with_legacy_count;
 use super::{
     SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, aggregate_with_samples,
     discover_telemetry_sources, evaluate_telemetry_decisions_with_context, merge_source_events,
-    read_all_sources, summarize_sources,
+    summarize_sources,
 };
 
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
@@ -30,7 +32,7 @@ fn print_telemetry_help() {
             "  agy-fast telemetry errors    [--since <TIME>] [--days <N>] [--tool <NAME>] [--limit <N>] [--json]",
             "  agy-fast telemetry slow      [--since <TIME>] [--days <N>] [--tool <NAME>] [--limit <N>] [--json]",
             "  agy-fast telemetry tail      [--limit <N>] [--tool <NAME>] [--surface <mcp|cli|hook>] [--json]",
-            "  agy-fast telemetry prune     [--days <N> | --all] [--json]",
+            "  agy-fast telemetry prune     [--days <N> | --all | --legacy] [--json]",
             "  agy-fast telemetry export    [--since <TIME>] [--days <N>] [--tool <NAME>] [--surface <mcp|cli|hook>]",
             "",
             "Every command covers ~/.gemini and each isolated GEMINI_HOME (T3 Code ACP) store.",
@@ -333,6 +335,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let mut json_mode = false;
     let mut limit = 20usize;
     let mut prune_all = false;
+    let mut prune_legacy = false;
     let mut max_age_ms: Option<u64> = None;
 
     while idx < args.len() {
@@ -346,11 +349,19 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
                 json_mode = true;
                 idx += 1;
             }
-            "--all" if subcmd == "prune" && !prune_all && max_age_ms.is_none() => {
+            "--all" if subcmd == "prune" && !prune_all && !prune_legacy && max_age_ms.is_none() => {
                 prune_all = true;
                 idx += 1;
             }
-            "--days" if subcmd == "prune" && !prune_all && max_age_ms.is_none() => {
+            "--legacy"
+                if subcmd == "prune" && !prune_all && !prune_legacy && max_age_ms.is_none() =>
+            {
+                prune_legacy = true;
+                idx += 1;
+            }
+            "--days"
+                if subcmd == "prune" && !prune_all && !prune_legacy && max_age_ms.is_none() =>
+            {
                 let Some(age_ms) = args
                     .get(idx + 1)
                     .and_then(|v| v.trim().parse::<u64>().ok())
@@ -365,7 +376,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             }
             _ if subcmd == "prune" => {
                 eprintln!(
-                    "Error: prune accepts only one of --days <N> or --all, plus optional --json."
+                    "Error: prune accepts only one of --days <N>, --all, or --legacy, plus optional --json."
                 );
                 return 1;
             }
@@ -463,18 +474,34 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         }
         let mut report = PruneReport::default();
         for source in discover_telemetry_sources() {
-            let r = prune_telemetry(&source.paths, max_age_ms, prune_all);
+            let r = if prune_legacy {
+                prune_legacy_telemetry(&source.paths)
+            } else {
+                prune_telemetry(&source.paths, max_age_ms, prune_all)
+            };
             report.removed_files += r.removed_files;
             report.freed_bytes = report.freed_bytes.saturating_add(r.freed_bytes);
             report.remaining_files += r.remaining_files;
             report.remaining_bytes = report.remaining_bytes.saturating_add(r.remaining_bytes);
             report.read_errors += r.read_errors;
             report.failed_removals += r.failed_removals;
+            report.compacted_files += r.compacted_files;
+            report.removed_legacy_lines += r.removed_legacy_lines;
         }
         if json_mode {
             if let Ok(s) = serde_json::to_string_pretty(&report) {
                 println!("{s}");
             }
+        } else if prune_legacy {
+            println!(
+                "Pruned {} legacy telemetry record(s) across {} compacted and {} removed file(s) (freed {} B); {} file(s) remaining ({} B).",
+                report.removed_legacy_lines,
+                report.compacted_files,
+                report.removed_files,
+                report.freed_bytes,
+                report.remaining_files,
+                report.remaining_bytes,
+            );
         } else {
             println!(
                 "Pruned {} telemetry file(s) (freed {} B); {} file(s) remaining ({} B).",
@@ -494,25 +521,47 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         return 0;
     }
 
-    let mut stores = read_all_sources();
+    let (mut source_views, legacy_count) = read_all_sources_with_legacy_count();
     let connections = if subcmd == "summary" {
         crate::utils::telemetry::connections::ConnectionSummary::collect(
-            stores.iter().map(|s| &s.source.paths),
+            source_views.iter().map(|s| &s.source.paths),
         )
     } else {
         crate::utils::telemetry::connections::ConnectionSummary::default()
     };
-    let read_errors: usize = stores.iter().map(|s| s.read.read_errors).sum();
-    // An unreadable segment invalidates that store for CLI output. Preserve the
-    // error count when reporting the remaining, independently readable stores.
-    stores.retain(|s| s.read.read_errors == 0);
-    let mut read = merge_source_events(&stores);
+    let read_errors: usize = source_views.iter().map(|s| s.read.read_errors).sum();
+    // An unreadable segment invalidates that store for CLI totals. Preserve the
+    // error count and source entry while excluding its records from aggregates.
+    let readable_stores: Vec<_> = source_views
+        .iter()
+        .filter(|s| s.read.read_errors == 0)
+        .cloned()
+        .collect();
+    for s in &mut source_views {
+        if s.read.read_errors > 0 {
+            s.read.events.clear();
+            s.read.hook_attributions.clear();
+        }
+    }
+    let mut read = merge_source_events(&readable_stores);
     read.read_errors = read_errors;
     let health = super::ReadHealth::new(&read, &filter);
     let status = u8::from(!health.coverage.is_complete());
     if status != 0 {
+        let schemas_only =
+            read.corrupt_lines == 0 && read_errors == 0 && health.dropped_events == 0;
+        let upgrade = if schemas_only && read.unsupported_lines > legacy_count {
+            " Upgrade agy-fast to read newer schema records."
+        } else {
+            ""
+        };
+        let prune = if schemas_only && legacy_count > 0 {
+            " Reload older MCP sessions, then run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved)."
+        } else {
+            ""
+        };
         eprintln!(
-            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.",
+            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.{upgrade}{prune}",
             read.unsupported_lines, read.corrupt_lines, health.dropped_events
         );
         if read_errors > 0 && read.files_read == 0 && !matches!(subcmd, "summary" | "errors") {
@@ -652,7 +701,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
             } else {
                 Vec::new()
             };
-            let sources = summarize_sources(&stores, &filter);
+            let sources = summarize_sources(&source_views, &filter);
             if json_mode {
                 let payload = json!({
                     "enabled": enabled,

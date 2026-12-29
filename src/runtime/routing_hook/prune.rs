@@ -157,10 +157,16 @@ pub(in crate::runtime) fn finish_sweep(lease: &str) {
 
 pub(super) fn prune_stale(dir: &Path, keep: &Path) {
     use std::process::{Command, Stdio};
+    let Ok(Some(lock)) = crate::phase2::updater::acquire_lock(&dir.join(PRUNE_LOCK_FILE)) else {
+        return;
+    };
     let started = Instant::now();
-    let Some(lease) = prune_stale_while(dir, keep, SystemTime::now(), || {
+    let lease = prune_stale_while(dir, keep, SystemTime::now(), || {
         started.elapsed() < PRUNE_TIME_BUDGET
-    }) else {
+    });
+    // Release the lock before spawning the detached sweep worker so it can acquire it immediately.
+    drop(lock);
+    let Some(lease) = lease else {
         return;
     };
     let Ok(exe) = std::env::current_exe() else {

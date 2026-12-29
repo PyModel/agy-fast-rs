@@ -1,23 +1,59 @@
 //! Strict `0o700` no-follow NDJSON storage, bounded ring rotation, and resilient reader.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
-    FileFingerprint, create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user,
-    open_append_nofollow, open_regular_file_sync, random_hex_bytes, resolve_agy_fast_cache_dir,
-    resolve_path, verify_real_dir_owned,
+    FileFingerprint, HeldFileLock, create_strict_dir_0700, fingerprint_from_meta,
+    is_owned_by_current_user, open_append_nofollow, open_regular_file_sync, random_hex_bytes,
+    resolve_agy_fast_cache_dir, resolve_path, try_file_lock, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
+pub use super::compact::PruneReport;
 use super::{TELEMETRY_SCHEMA_VERSION, TelemetryEvent};
 
 #[derive(serde::Deserialize)]
 struct RecordVersion {
     v: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredTelemetryEvent {
+    #[serde(flatten)]
+    event: TelemetryEvent,
+    #[serde(default)]
+    failed_session_key: Option<String>,
+    #[serde(default)]
+    failed_model: Option<String>,
+}
+
+pub(super) enum ForeignSchema {
+    Legacy,
+    Newer,
+}
+
+pub(super) fn foreign_schema(record: &[u8]) -> Option<ForeignSchema> {
+    if !record.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    // The typed header rejects duplicate versions, but ignores malformed strings in other
+    // fields. Validate the entire foreign record before reporting it or permitting deletion.
+    let version = serde_json::from_slice::<RecordVersion>(record).ok()?.v;
+    let current = u64::from(TELEMETRY_SCHEMA_VERSION);
+    if version == current {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(record).ok()?;
+    Some(if version < current {
+        ForeignSchema::Legacy
+    } else {
+        ForeignSchema::Newer
+    })
 }
 
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
@@ -36,19 +72,19 @@ pub const ACTIVE_SEGMENT_NAME: &str = "events.jsonl";
 pub const HOOK_ATTRIBUTION_SEGMENT_NAME: &str = "hook-attributions.jsonl";
 
 #[derive(Clone, Copy)]
-struct SegmentStream {
-    active_name: &'static str,
-    rotated_prefix: &'static str,
-    lock_name: &'static str,
+pub(super) struct SegmentStream {
+    pub(super) active_name: &'static str,
+    pub(super) rotated_prefix: &'static str,
+    pub(super) lock_name: &'static str,
 }
 
-const EVENTS_STREAM: SegmentStream = SegmentStream {
+pub(super) const EVENTS_STREAM: SegmentStream = SegmentStream {
     active_name: ACTIVE_SEGMENT_NAME,
     rotated_prefix: "events.",
     lock_name: ".rotate.lock",
 };
 
-const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
+pub(super) const HOOK_ATTR_STREAM: SegmentStream = SegmentStream {
     active_name: HOOK_ATTRIBUTION_SEGMENT_NAME,
     rotated_prefix: "hook-attributions.",
     lock_name: ".rotate-hook-attr.lock",
@@ -94,18 +130,6 @@ pub struct ReadEventsResult {
     pub files_read: usize,
     pub total_bytes: u64,
     pub read_errors: usize,
-}
-
-/// Result of pruning local telemetry segments.
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PruneReport {
-    pub removed_files: usize,
-    pub freed_bytes: u64,
-    pub remaining_files: usize,
-    pub remaining_bytes: u64,
-    pub read_errors: usize,
-    pub failed_removals: usize,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -243,6 +267,11 @@ fn append_line_to_stream(
     if !verify_real_dir_owned(real_dir) {
         return false;
     }
+    let Some(shared_lock) =
+        StreamLock::acquire_shared(real_dir, stream.lock_name, Duration::from_millis(200))
+    else {
+        return false;
+    };
     let active_path = real_dir.join(stream.active_name);
     // Reject symlinks before attempting to append.
     if let Ok(meta) = fs::symlink_metadata(&active_path)
@@ -270,6 +299,8 @@ fn append_line_to_stream(
     }
     let current_len = file.metadata().map_or(0, |m| m.len());
     drop(file);
+    // Release the shared writer lock before taking the exclusive rotation lock.
+    drop(shared_lock);
     if current_len >= policy.max_segment_bytes {
         rotate_and_enforce_budget(real_dir, policy, stream);
     }
@@ -334,11 +365,11 @@ pub fn append_hook_attribution_strict(
 
 type SegmentListing = (Vec<(SegmentMeta, bool)>, usize);
 
-struct SegmentMeta {
-    path: PathBuf,
-    is_active: bool,
-    fingerprint: FileFingerprint,
-    mtime_ms: u64,
+pub(super) struct SegmentMeta {
+    pub(super) path: PathBuf,
+    pub(super) is_active: bool,
+    pub(super) fingerprint: FileFingerprint,
+    pub(super) mtime_ms: u64,
 }
 
 fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<SegmentMeta> {
@@ -353,21 +384,36 @@ fn list_verified_segments(real_dir: &Path, stream: SegmentStream) -> Vec<Segment
 /// When `only_stream` is `None`, returns both `EVENTS_STREAM` (`hook_only = false`) and
 /// `HOOK_ATTR_STREAM` (`hook_only = true`) in a single `fs::read_dir` pass so directory errors
 /// are never double-counted.
-fn list_verified_segments_checked(
+pub(super) fn list_verified_segments_checked(
     real_dir: &Path,
     only_stream: Option<SegmentStream>,
 ) -> SegmentListing {
     let Ok(entries) = fs::read_dir(real_dir) else {
         return (Vec::new(), 1);
     };
+    list_segments_from(
+        entries.map(|entry| entry.map(|e| e.path())),
+        only_stream,
+        |path| fs::symlink_metadata(path),
+    )
+}
+
+pub(super) fn list_segments_from(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+    only_stream: Option<SegmentStream>,
+    metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> SegmentListing {
     let mut out = Vec::new();
     let mut read_errors = 0usize;
     for entry_res in entries {
-        let Ok(entry) = entry_res else {
+        let Ok(path) = entry_res else {
             read_errors += 1;
             continue;
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy();
         let (matched_stream, hook_only) = match only_stream {
             Some(stream) if is_stream_segment_name(&name, stream) => {
                 (stream, stream.active_name == HOOK_ATTRIBUTION_SEGMENT_NAME)
@@ -376,8 +422,7 @@ fn list_verified_segments_checked(
             None if is_stream_segment_name(&name, HOOK_ATTR_STREAM) => (HOOK_ATTR_STREAM, true),
             Some(_) | None => continue,
         };
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
@@ -398,8 +443,8 @@ fn list_verified_segments_checked(
         let mtime_ms = u64::try_from(age_from_epoch.as_millis()).unwrap_or(u64::MAX);
         out.push((
             SegmentMeta {
-                path,
                 is_active: name == matched_stream.active_name,
+                path,
                 fingerprint: fingerprint_from_meta(&meta),
                 mtime_ms,
             },
@@ -418,60 +463,92 @@ fn list_verified_segments_checked(
     (out, read_errors)
 }
 
-const STALE_ROTATE_LOCK_MS: u64 = 30_000;
+const STREAM_LOCK_POLL_MS: u64 = 10;
 
-struct RotateLockGuard {
-    path: PathBuf,
+/// Persistent OS-backed reader/writer lock coordinating appends, rotations, and compaction.
+/// The lock file is never unlinked, so process crashes release the lock immediately with no
+/// stale-lock reaping races.
+pub(super) struct StreamLock {
+    _file: HeldFileLock,
 }
 
-impl Drop for RotateLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+pub(super) enum StreamLockAcquireError {
+    Contended,
+    ReadOnlyDir,
+    UnsafeOrIo,
+}
+
+impl StreamLock {
+    fn acquire_detailed(
+        real_dir: &Path,
+        lock_name: &str,
+        exclusive: bool,
+        wait: Duration,
+    ) -> Result<Self, StreamLockAcquireError> {
+        let lock_path = real_dir.join(lock_name);
+        Self::acquire_with(
+            wait,
+            || try_file_lock(&lock_path, exclusive),
+            || {
+                fs::symlink_metadata(&lock_path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            },
+        )
     }
-}
 
-fn create_exclusive_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
-    }
-    opts.open(lock_path)
-}
-
-fn try_acquire_rotate_lock(real_dir: &Path, lock_name: &str) -> Option<RotateLockGuard> {
-    let lock_path = real_dir.join(lock_name);
-    // Atomic `O_CREAT | O_EXCL` lock file (never `flock`) avoids POSIX `fork()` -> `exec()`
-    // fd inheritance races when sibling threads spawn child processes (e.g. `run_checks`).
-    for attempt in 0..2 {
-        match create_exclusive_lock_file(&lock_path) {
-            Ok(_) => return Some(RotateLockGuard { path: lock_path }),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                if let Ok(meta) = fs::symlink_metadata(&lock_path)
-                    && !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && let Ok(mtime) = meta.modified()
-                    && let Ok(age) = SystemTime::now().duration_since(mtime)
-                    && u64::try_from(age.as_millis()).unwrap_or(0) > STALE_ROTATE_LOCK_MS
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
+    pub(super) fn acquire_with(
+        wait: Duration,
+        try_lock: impl Fn() -> std::io::Result<Option<HeldFileLock>>,
+        missing: impl Fn() -> bool,
+    ) -> Result<Self, StreamLockAcquireError> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match try_lock() {
+                Ok(Some(file)) => return Ok(Self { _file: file }),
+                Ok(None) if !wait.is_zero() && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(STREAM_LOCK_POLL_MS));
                 }
-                return None;
+                Ok(None) => return Err(StreamLockAcquireError::Contended),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) && missing() =>
+                {
+                    return Err(StreamLockAcquireError::ReadOnlyDir);
+                }
+                Err(_) => return Err(StreamLockAcquireError::UnsafeOrIo),
             }
-            Err(_) => return None,
         }
     }
-    None
+
+    pub(super) fn acquire_shared(real_dir: &Path, lock_name: &str, wait: Duration) -> Option<Self> {
+        Self::acquire_detailed(real_dir, lock_name, false, wait).ok()
+    }
+
+    pub(super) fn acquire_exclusive(
+        real_dir: &Path,
+        lock_name: &str,
+        wait: Duration,
+    ) -> Option<Self> {
+        Self::acquire_exclusive_detailed(real_dir, lock_name, wait).ok()
+    }
+
+    pub(super) fn acquire_exclusive_detailed(
+        real_dir: &Path,
+        lock_name: &str,
+        wait: Duration,
+    ) -> Result<Self, StreamLockAcquireError> {
+        Self::acquire_detailed(real_dir, lock_name, true, wait)
+    }
 }
 
 fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: SegmentStream) {
-    // Non-blocking rotation lock prevents N racing processes from rotating a freshly created
-    // tiny active segment and churning older segments out of the ring.
-    let Some(_lock_guard) = try_acquire_rotate_lock(real_dir, stream.lock_name) else {
+    // Non-blocking exclusive lock serializes rotation against concurrent writers and compactors.
+    let Some(_lock_guard) =
+        StreamLock::acquire_exclusive(real_dir, stream.lock_name, Duration::ZERO)
+    else {
         return;
     };
 
@@ -511,7 +588,9 @@ fn rotate_and_enforce_budget(real_dir: &Path, policy: RotationPolicy, stream: Se
     }
 
     // Enforce segment-count and total-byte hard caps by deleting oldest rotated segments first.
-    let mut total_bytes: u64 = segments.iter().map(|s| s.fingerprint.size).sum();
+    let mut total_bytes: u64 = segments
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.fingerprint.size));
     let mut remaining = segments.len();
     for seg in &segments {
         if remaining <= max_segments && total_bytes <= max_total_bytes {
@@ -577,10 +656,14 @@ pub(crate) fn store_fingerprint(paths: &TelemetryPaths) -> StoreFingerprint {
 /// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
 #[must_use]
 pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
+    read_events_with_legacy_count(paths).0
+}
+
+pub(crate) fn read_events_with_legacy_count(paths: &TelemetryPaths) -> (ReadEventsResult, usize) {
     read_stable_segments(|| inspect_store(paths))
 }
 
-fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEventsResult {
+fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> (ReadEventsResult, usize) {
     let (mut segments, mut read_errors) = inspect();
     // A rotation can replace the active path before open succeeds. Compare names
     // across the read, ignoring normal appends. Discard the first pass on change
@@ -590,8 +673,9 @@ fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEven
             read_errors,
             ..ReadEventsResult::default()
         };
+        let mut legacy_count = 0;
         for (seg, hook_only) in &segments {
-            if read_segment(&seg.path, *hook_only, &mut result).is_err() {
+            if read_segment(&seg.path, *hook_only, &mut result, &mut legacy_count).is_err() {
                 result.read_errors += 1;
             }
         }
@@ -602,20 +686,24 @@ fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEven
             .eq(next.iter().map(|(s, _)| &s.path))
         {
             result.read_errors = result.read_errors.max(errors);
-            return result;
+            return (result, legacy_count);
         }
         (segments, read_errors) = (next, errors);
     }
-    ReadEventsResult {
-        read_errors: read_errors.max(1),
-        ..ReadEventsResult::default()
-    }
+    (
+        ReadEventsResult {
+            read_errors: read_errors.max(1),
+            ..ReadEventsResult::default()
+        },
+        0,
+    )
 }
 
 fn read_segment(
     path: &Path,
     hook_only: bool,
     result: &mut ReadEventsResult,
+    legacy_count: &mut usize,
 ) -> std::io::Result<()> {
     let (file, meta) = open_regular_file_sync(path, true)?;
     if !is_owned_by_current_user(&meta) {
@@ -653,32 +741,46 @@ fn read_segment(
         if record.trim_ascii().is_empty() {
             continue;
         }
-        let mut ev = match serde_json::from_slice::<TelemetryEvent>(record) {
-            Ok(ev) if ev.v == TELEMETRY_SCHEMA_VERSION => ev,
+        let StoredTelemetryEvent {
+            mut event,
+            failed_session_key,
+            failed_model,
+        } = match serde_json::from_slice::<StoredTelemetryEvent>(record) {
+            Ok(decoded) if decoded.event.v == TELEMETRY_SCHEMA_VERSION => decoded,
             // A foreign schema may lack required fields or use a different type.
             // Probe only rejected rows so current records need just one decode.
             _ => {
-                if record.trim_ascii_start().starts_with(b"{")
-                    && serde_json::from_slice::<RecordVersion>(record)
-                        .is_ok_and(|header| header.v != u64::from(TELEMETRY_SCHEMA_VERSION))
-                {
+                if let Some(schema) = foreign_schema(record) {
                     result.unsupported_lines += 1;
+                    *legacy_count += usize::from(matches!(schema, ForeignSchema::Legacy));
                 } else {
                     result.corrupt_lines += 1;
                 }
                 continue;
             }
         };
-        if !ev.sanitize_stored_record(hook_only) {
+        if failed_session_key.is_some() || failed_model.is_some() {
+            if !event.is_hook_attribution()
+                || event.observed_outcome != Some(super::HookOutcome::Failed)
+                || event.session_key.is_some()
+                || event.model.is_some()
+            {
+                result.corrupt_lines += 1;
+                continue;
+            }
+            event.session_key = failed_session_key;
+            event.model = failed_model;
+        }
+        if !event.sanitize_stored_record(hook_only) {
             result.corrupt_lines += 1;
             continue;
         }
         if hook_only {
-            result.hook_attributions.push(ev);
-        } else if ev.is_gap_marker() {
-            result.gap_markers.push(ev);
+            result.hook_attributions.push(event);
+        } else if event.is_gap_marker() {
+            result.gap_markers.push(event);
         } else {
-            result.events.push(ev);
+            result.events.push(event);
         }
     }
     Ok(())
@@ -691,31 +793,7 @@ pub fn prune_telemetry(
     max_age_ms: Option<u64>,
     clear_all: bool,
 ) -> PruneReport {
-    let (segments, read_errors) = inspect_store(paths);
-    let mut report = PruneReport {
-        read_errors,
-        ..PruneReport::default()
-    };
-    let now = now_epoch_ms();
-    let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
-    for (seg, _) in segments {
-        let should_remove = clear_all
-            || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
-        if should_remove {
-            match fs::remove_file(&seg.path) {
-                Ok(()) => {
-                    report.removed_files += 1;
-                    report.freed_bytes = report.freed_bytes.saturating_add(seg.fingerprint.size);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => report.failed_removals += 1,
-            }
-        }
-        report.remaining_files += 1;
-        report.remaining_bytes = report.remaining_bytes.saturating_add(seg.fingerprint.size);
-    }
-    report
+    super::compact::prune_telemetry_locked(paths, max_age_ms, clear_all)
 }
 
 #[cfg(test)]
@@ -751,7 +829,7 @@ mod tests {
             if recreate {
                 std::fs::write(&active, serde_json::to_vec(&markers[2])?)?;
             }
-            let read = read_stable_segments(|| {
+            let (read, _) = read_stable_segments(|| {
                 before_rotation
                     .take()
                     .unwrap_or_else(|| inspect_store(&paths))
@@ -767,7 +845,7 @@ mod tests {
     fn continued_rotation_stops_with_an_incomplete_read() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut attempts = 0;
-        let result = super::read_stable_segments(|| {
+        let (result, _) = super::read_stable_segments(|| {
             attempts += 1;
             let file = dir.path().join(format!("events.{attempts}.jsonl"));
             assert!(std::fs::write(file, "").is_ok());

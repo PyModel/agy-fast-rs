@@ -254,8 +254,8 @@ fn non_null_non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueryOutcome {
     Answered,
-    Rejected,
-    Failed,
+    Rejected(&'static str),
+    Failed(&'static str),
 }
 
 struct ExecutedQuerySection {
@@ -276,7 +276,7 @@ impl ExecutedQuerySection {
     /// An empty result answers the query only when the scan covered its scope.
     fn empty_scan(mut self, incomplete: bool) -> Self {
         if incomplete {
-            self.outcome = QueryOutcome::Failed;
+            self.outcome = QueryOutcome::Failed("Search incomplete");
         }
         self
     }
@@ -354,14 +354,43 @@ impl From<PathListing> for ExecutedQuerySection {
     }
 }
 
-fn schema_err(header: &str, msg: &str) -> String {
+struct RejectedQuery {
+    text: String,
+    reason: &'static str,
+}
+
+fn schema_err(header: &str, reason: &'static str) -> RejectedQuery {
+    RejectedQuery {
+        text: validation_text(header, reason),
+        reason,
+    }
+}
+
+fn validation_text(header: &str, msg: &str) -> String {
     let msg = with_validation_example(msg, EXAMPLE_BATCH_SEARCH);
     format!("{header}\nERROR: {msg}")
 }
 
 fn runtime_err(header: &str, msg: &str) -> ExecutedQuerySection {
+    // Runtime details can quote the pattern or command. Only a fixed label goes to telemetry.
+    let reason = [
+        "Invalid regex",
+        "Unsupported fileType",
+        "Path does not exist",
+        "Target file does not exist",
+        "Cannot access target file",
+        "git query timed out",
+        "git execution error",
+        "git exited",
+        "impact analysis exceeded the call deadline",
+        "Negated glob pattern must not be empty",
+        "Fuzzy pattern must not be blank",
+    ]
+    .into_iter()
+    .find(|label| msg.starts_with(label))
+    .unwrap_or("Search query failed");
     ExecutedQuerySection {
-        outcome: QueryOutcome::Failed,
+        outcome: QueryOutcome::Failed(reason),
         ..ExecutedQuerySection::fixed(format!("{header}\nERROR: {msg}"))
     }
 }
@@ -536,10 +565,10 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     for (idx, q) in query_maps.into_iter().enumerate() {
         match parse_raw_query(&q, idx, &base_cwd) {
             Ok(pq) => parsed_queries.push(pq),
-            Err(text) => {
+            Err(RejectedQuery { text, reason }) => {
                 if let Some(slot) = ordered_opt.get_mut(idx) {
                     *slot = Some(ExecutedQuerySection {
-                        outcome: QueryOutcome::Rejected,
+                        outcome: QueryOutcome::Rejected(reason),
                         ..ExecutedQuerySection::fixed(text)
                     });
                 }
@@ -726,7 +755,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
         .enumerate()
         .map(|(idx, slot)| {
             slot.unwrap_or_else(|| ExecutedQuerySection {
-                outcome: QueryOutcome::Failed,
+                outcome: QueryOutcome::Failed("Search worker failed"),
                 ..ExecutedQuerySection::fixed(format!(
                     "## Query {}\nError: {fallback_err}",
                     idx + 1
@@ -741,13 +770,22 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     };
     // Runtime failures remain per-query diagnostics on the wire. Only answers
     // (including valid empty searches) contribute to batching savings.
-    let unanswered = executed
-        .iter()
-        .filter(|s| s.outcome != QueryOutcome::Answered)
-        .count();
-    let all_rejected =
-        !executed.is_empty() && executed.iter().all(|s| s.outcome == QueryOutcome::Rejected);
-    crate::utils::telemetry::record_search_outcome(unanswered, all_rejected);
+    let mut unanswered = 0;
+    let mut rejection = None;
+    let mut failure = None;
+    for section in &executed {
+        match section.outcome {
+            QueryOutcome::Answered => continue,
+            QueryOutcome::Rejected(reason) => rejection.get_or_insert(reason),
+            QueryOutcome::Failed(reason) => failure.get_or_insert(reason),
+        };
+        unanswered += 1;
+    }
+    let all_rejected = rejection.is_some() && failure.is_none() && unanswered == executed.len();
+    crate::utils::telemetry::record_unanswered(unanswered);
+    if let Some(reason) = failure.or(rejection) {
+        crate::utils::telemetry::record_search_failure(all_rejected, reason);
+    }
     McpToolResult {
         text: render_reply(&executed, limit).await,
         is_error: all_rejected,

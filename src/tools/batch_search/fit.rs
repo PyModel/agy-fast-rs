@@ -24,8 +24,8 @@ pub(super) use blocks::{Block, BlockSection};
 pub(super) use listing::{ListedPath, PathListing, PathSection};
 pub(super) use matches::{DEFAULT_TEXT_MATCHES, FileLines, MAX_LOCATED_MATCHES, MatchSection};
 
-use super::ExecutedQuerySection;
 use super::smart::CustomFitFn;
+use super::{ExecutedQuerySection, QueryOutcome};
 
 const SEPARATOR: &str = "\n\n";
 
@@ -216,15 +216,26 @@ fn fit_sections(sections: &[ExecutedQuerySection], limit: Size) -> Fitted {
     }
 }
 
-fn join_texts<'a>(texts: impl Iterator<Item = Cow<'a, str>>) -> String {
-    texts.collect::<Vec<_>>().join(SEPARATOR)
+fn join_texts<'a>(
+    sections: &'a [ExecutedQuerySection],
+    render: impl Fn(&'a ExecutedQuerySection) -> Cow<'a, str>,
+) -> (String, usize) {
+    let texts: Vec<_> = sections.iter().map(render).collect();
+    let answer_bytes = sections
+        .iter()
+        .zip(&texts)
+        .filter(|(section, _)| section.outcome == QueryOutcome::Answered)
+        .map(|(_, text)| text.len())
+        .reduce(|total, bytes| total + SEPARATOR.len() + bytes)
+        .unwrap_or(0);
+    (texts.join(SEPARATOR), answer_bytes)
 }
 
 /// Joins the sections within `limit`. Saves the full answer when the reply leaves a part out.
 pub(super) async fn render_reply(sections: &[ExecutedQuerySection], limit: Size) -> String {
-    let wanted = join_texts(sections.iter().map(|s| Cow::Borrowed(s.text.as_str())));
+    let (wanted, answer_bytes) = join_texts(sections, |s| Cow::Borrowed(s.text.as_str()));
     crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(wanted.len()).unwrap_or(u64::MAX),
+        u64::try_from(answer_bytes).unwrap_or(u64::MAX),
     );
     if Size::of(&wanted).fits(limit) {
         return wanted;
@@ -235,8 +246,12 @@ pub(super) async fn render_reply(sections: &[ExecutedQuerySection], limit: Size)
     }
     crate::utils::telemetry::record_wire_clamped();
 
-    let mut full = join_texts(sections.iter().map(ExecutedQuerySection::full_text));
+    let (mut full, mut full_answer_bytes) = join_texts(sections, ExecutedQuerySection::full_text);
     if !full.ends_with('\n') {
+        // Keep the original spill length when the entire payload is an answer.
+        if full_answer_bytes == full.len() {
+            full_answer_bytes += 1;
+        }
         full.push('\n');
     }
     let separators = SEPARATOR.len() * sections.len().saturating_sub(1);
@@ -251,6 +266,7 @@ pub(super) async fn render_reply(sections: &[ExecutedQuerySection], limit: Size)
     )
     .await;
     if let Some((chars, bytes, footer)) = saved {
+        crate::utils::telemetry::record_answer_bytes(full_answer_bytes);
         let with_footer = format!(
             "{}{footer}",
             fit_sections(sections, limit.minus(Size { chars, bytes })).text

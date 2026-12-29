@@ -87,6 +87,7 @@ enum RenderedSection {
     Slice(preview::SliceSection),
     Symbols {
         full_text: String,
+        answer_bytes: usize,
         alternatives: Vec<(std::ops::Range<usize>, String)>,
     },
     Outline {
@@ -140,6 +141,17 @@ impl RenderedSection {
             | Self::Skeleton { full_text, .. }
             | Self::Static { full_text }
             | Self::Error { full_text } => full_text,
+        }
+    }
+
+    fn answer_bytes(&self) -> usize {
+        match self {
+            Self::Slice(slice) => slice.answer_bytes(),
+            Self::Symbols { answer_bytes, .. } => *answer_bytes,
+            Self::Outline { full_text, .. }
+            | Self::Skeleton { full_text, .. }
+            | Self::Static { full_text } => full_text.len(),
+            Self::Error { .. } => 0,
         }
     }
 
