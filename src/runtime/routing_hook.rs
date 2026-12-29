@@ -1,14 +1,16 @@
 //! `routing-hook`: keeps long sessions on agy-fast.
 //!
-//! Live sessions call agy-fast early and then drift back to shell searches. On `PostToolUse` the
-//! hook records each lone read-only shell search (the `benchmark analyze` definition, one search per
-//! pipeline) and each agy-fast call in a per-conversation marker file. A script with two or more
-//! searches is batched already, so it does not count. On `PreInvocation` it injects one short system
-//! message once the searches since the last agy-fast call or reminder cross a threshold that
-//! doubles after every reminder. The same event carries one notice about a large context
-//! (`context_notice`). Every path fails open with `{}`: a hint must never stop or slow a turn.
+//! Live sessions call agy-fast early and then drift back to shell searches or native file-tool
+//! streaks. On `PostToolUse` the hook records each pure read-only shell search (single or chained,
+//! with zero mutating/write segments) and each agy-fast call in a per-conversation marker file. On
+//! `PreInvocation` it injects one short system message once the searches since the last agy-fast
+//! call or reminder cross a threshold that doubles after every reminder, or when the bounded
+//! recent transcript tail shows a consecutive native `read_file` (3+) or `edit_file` (2+) streak.
+//! The same event carries one notice about a large context (`context_notice`). Every path fails
+//! open with `{}`: a hint must never stop or slow a turn.
 
 mod prune;
+mod streak;
 mod workspace;
 
 use std::io::Write;
@@ -128,7 +130,9 @@ fn has_error_field(outcome: &Value) -> bool {
 }
 
 // Inspect only host outcome wrappers. Tool arguments can contain error-like
-// data. A missing reply is not evidence of either success or failure.
+// data. Antigravity CLI 1.6.5 `PostToolUse` stdin sends top-level `error` only
+// on failure and omits tool results/status, so missing outcome fields remain
+// `HookOutcome::Unknown` rather than guessing `Success`.
 fn observed_outcome(payload: &Value) -> HookOutcome {
     let mut success = false;
     let mut malformed = false;
@@ -213,7 +217,7 @@ fn observe(tool_call: &Value, workspace: &Path) -> (Observed, Option<ObservedAgy
             };
             if is_agy_fast_cli_command(cmd) {
                 Observed::AgyFastCli
-            } else if count_readonly_searches(cmd) == 1 {
+            } else if count_readonly_searches(cmd) >= 1 {
                 Observed::Search
             } else {
                 Observed::Other
@@ -343,7 +347,7 @@ fn emit_hook_tool_attribution(
         &attr,
     );
     ev.observed_outcome = Some(outcome);
-    ev.ok = outcome == HookOutcome::Success;
+    ev.ok = outcome != HookOutcome::Failed;
     crate::utils::telemetry::write_oneshot_event(&ev, &paths);
 }
 
@@ -446,6 +450,13 @@ fn notify_large_context(
     }
 }
 
+fn session_lacks_mcp(payload: &Value, markers: &[u8]) -> bool {
+    let session_used_mcp = markers.contains(&AGY_FAST_MCP);
+    !session_used_mcp
+        && streak::transcript_path(payload)
+            .is_some_and(|p| cli_session_may_lack_mcp(p, Instant::now() + MCP_CHECK_BUDGET))
+}
+
 fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> String {
     // First, so that a user who turned the messages off does not pay for reading the transcript.
     if !reminders_enabled() {
@@ -471,36 +482,56 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     {
         return notice;
     }
-    let Some(path) = state else {
-        return EMPTY.into();
-    };
     let t = tally(&markers);
-    if !is_due(t) {
+    if t.reminders >= MAX_REMINDERS {
         return EMPTY.into();
     }
-    // A refused call ends a headless run, so a session that can get one gets no advice to try. An
-    // earlier call proves nothing: outside plan mode, a headless run approves it without a rule.
-    if plan_mode::may_refuse_calls(payload) {
+    if is_due(t) {
+        let Some(path) = state else {
+            return EMPTY.into();
+        };
+        // A refused call ends a headless run, so a session that can get one gets no advice to try.
+        // An earlier call proves nothing: outside plan mode, a headless run approves it without a
+        // rule.
+        if plan_mode::may_refuse_calls(payload) {
+            return EMPTY.into();
+        }
+        // Record the reminder before showing it, so a failed write cannot repeat it every call.
+        if !append_marker(&path, REMINDED) {
+            return EMPTY.into();
+        }
+        let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
+        let text = if session_lacks_mcp(payload, &markers) {
+            cli_reminder_text(t.since, &cli)
+        } else {
+            reminder_text(t.since, &cli)
+        };
+        return inject("routing_reminder", &text, payload, started);
+    }
+
+    let Some(due) = streak::detect_due_streak(payload, dir.as_deref(), conversation, t.reminders)
+    else {
+        return EMPTY.into();
+    };
+    let refused_in_plan_mode = match due.kind {
+        streak::StreakKind::Read => plan_mode::may_refuse_calls(payload),
+        streak::StreakKind::Edit => plan_mode::plan_notice(payload).is_some(),
+    };
+    if refused_in_plan_mode {
         return EMPTY.into();
     }
     // Record the reminder before showing it, so a failed write cannot repeat it every call.
-    if !append_marker(&path, REMINDED) {
+    if !record(conversation, REMINDED) {
         return EMPTY.into();
     }
+    streak::save_anchor(state_dir(false).as_deref(), conversation, due.next_anchor);
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
-    let session_used_mcp = markers.contains(&AGY_FAST_MCP);
-    let lacks_mcp = !session_used_mcp
-        && payload
-            .get("transcriptPath")
-            .and_then(Value::as_str)
-            .is_some_and(|p| {
-                cli_session_may_lack_mcp(Path::new(p), Instant::now() + MCP_CHECK_BUDGET)
-            });
-    let text = if lacks_mcp {
-        cli_reminder_text(t.since, &cli)
-    } else {
-        reminder_text(t.since, &cli)
-    };
+    let text = streak::reminder_text(
+        due.kind,
+        due.count,
+        &cli,
+        session_lacks_mcp(payload, &markers),
+    );
     inject("routing_reminder", &text, payload, started)
 }
 
@@ -619,7 +650,12 @@ mod tests {
         );
         assert_eq!(run("git log --oneline -5"), Observed::Search);
         assert_eq!(run("rg -n foo src | head -20"), Observed::Search);
-        assert_eq!(run("rg -n foo src; rg -n bar src"), Observed::Other);
+        assert_eq!(run("rg -n foo src; rg -n bar src"), Observed::Search);
+        assert_eq!(run("rg -n foo src && rg -n bar src"), Observed::Search);
+        assert_eq!(run("git status --short && rg -n foo src"), Observed::Search);
+        assert_eq!(run("rg -n foo src > out.txt"), Observed::Other);
+        assert_eq!(run("rg -n foo src | tee out.txt"), Observed::Other);
+        assert_eq!(run("rg -n foo src && rm -f tmp"), Observed::Other);
         assert_eq!(run("cargo test --locked"), Observed::Other);
         assert_eq!(run("cargo fmt && grep -n x Cargo.toml"), Observed::Other);
         assert_eq!(run("rg 'agy-fast --cli' README.md"), Observed::Search);
@@ -737,5 +773,35 @@ mod tests {
         assert_eq!(routing_hook_response(Some(&json!([1])), now), EMPTY);
         let unknown = json!({"hookEventName": "Stop", "conversationId": "abc"});
         assert_eq!(routing_hook_response(Some(&unknown), now), EMPTY);
+    }
+
+    #[test]
+    fn observed_outcome_matches_agy_1_6_5_post_tool_use_contract() {
+        // Antigravity CLI 1.6.5 PostToolUse omits tool results and sends top-level `error` only
+        // when the tool fails.
+        let omitted = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "c0ffee00-0000-4000-8000-000000000001",
+            "stepIdx": 5,
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "mcp_agy-fast_fast_batch_search",
+                "args": {}
+            }
+        });
+        assert_eq!(observed_outcome(&omitted), HookOutcome::Unknown);
+
+        let failed = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "c0ffee00-0000-4000-8000-000000000001",
+            "stepIdx": 5,
+            "error": "exit status 1",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {"CommandLine": "agy-fast-mcp --cli search --text x"}
+            }
+        });
+        assert_eq!(observed_outcome(&failed), HookOutcome::Failed);
     }
 }

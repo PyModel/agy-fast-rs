@@ -206,7 +206,7 @@ fn pre_with_users(
 fn a_large_context_is_reported_once_until_it_was_compacted() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;
-    assert_eq!(pre_with_context(&home, 298_000, None)?, None);
+    assert_eq!(pre_with_context(&home, 178_000, None)?, None);
     assert!(
         !state_dir(&home).exists(),
         "a small context writes no state"
@@ -402,9 +402,21 @@ fn other_commands_do_not_count_and_agy_fast_use_resets_the_count() -> TestResult
 }
 
 #[test]
-fn a_command_that_already_batches_its_searches_does_not_count() -> TestResult {
+fn chained_readonly_searches_count_while_writes_stay_excluded() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let home = real_home(&tmp)?;
+    for cmd in [
+        "rg -n foo src > out.txt",
+        "rg -n foo src | tee out.txt",
+        "git status --short && rm -f tmp.txt",
+    ] {
+        shell(&home, cmd)?;
+    }
+    assert_eq!(
+        reminder(&pre(&home, CONV)?)?,
+        None,
+        "mutating commands and write redirects stay excluded"
+    );
     for cmd in [
         "rg -n a src; rg -n b src; rg -n c src",
         "git status --short && git log --oneline -5",
@@ -412,20 +424,20 @@ fn a_command_that_already_batches_its_searches_does_not_count() -> TestResult {
     ] {
         shell(&home, cmd)?;
     }
-    assert_eq!(
-        reminder(&pre(&home, CONV)?)?,
-        None,
-        "scripts with two or more searches are batched already"
-    );
-    // One pipeline is one search, whatever filters it.
+    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after three chained searches")?;
+    assert!(text.contains("3 shell searches"), "{text}");
+    assert!(text.contains("batch_search"), "{text}");
+
+    // One pipeline is still one search, whatever filters it.
+    let other = "c0ffee00-0000-4000-8000-000000000099";
     for cmd in [
         "rg -n foo src | head -20 | wc -l",
         "cd src && rg -n bar | sort",
         "echo start; git log --oneline |\n head -5",
     ] {
-        shell(&home, cmd)?;
+        post(&home, other, "run_command", &json!({"CommandLine": cmd}))?;
     }
-    let text = reminder(&pre(&home, CONV)?)?.ok_or("no reminder after three lone searches")?;
+    let text = reminder(&pre(&home, other)?)?.ok_or("no reminder after three lone searches")?;
     assert!(text.contains("3 shell searches"), "{text}");
     Ok(())
 }

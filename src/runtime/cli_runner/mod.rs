@@ -351,7 +351,7 @@ pub fn format_cli_usage() -> String {
         "                          [--path|--paths <dir>] [--file-type <t>] [--glob-filter <g>] [--enclosing] [--dedup] [--group-noisy]",
         "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
         "                          [--context <0..20>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
-        "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; one --path per query scope)",
+        "                          (modifiers before a query scope only to that query; trailing modifiers apply to all; repeat --path to expand across paths, max 20 queries)",
         "  check   | run_checks    <cmd...> [--compact|--full] [--output-mode compact|full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
         "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>]",
         "                          [--verify-timeout <sec>] [--max-verify-chars <N>]",
@@ -741,5 +741,213 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_search_queries(args: &[&str]) -> Result<Vec<Value>, String> {
+        let raw: Vec<String> = args.iter().map(|&s| s.to_owned()).collect();
+        let opts = parse_tool_flags(CliCanonicalTool::BatchSearch, &raw)?;
+        let json_input = payload::validate_inline_json_input(CliCanonicalTool::BatchSearch, &opts)?;
+        let map =
+            payload::build_tool_payload(CliCanonicalTool::BatchSearch, false, opts, json_input)?;
+        map.get("queries")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| "missing queries array".to_owned())
+    }
+
+    #[test]
+    fn search_expands_repeated_pre_query_and_trailing_paths_preserving_modifiers()
+    -> Result<(), String> {
+        let pre = build_search_queries(&[
+            "-i",
+            "--context",
+            "2",
+            "--path",
+            "dirA",
+            "--paths",
+            "dirB",
+            "-p",
+            "dirA",
+            "--text",
+            "needle",
+        ])?;
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["path"], json!("dirA"));
+        assert_eq!(pre[1]["path"], json!("dirB"));
+        assert_eq!(pre[0]["caseSensitive"], json!(false));
+        assert_eq!(pre[1]["caseSensitive"], json!(false));
+        assert_eq!(pre[0]["contextLines"], json!(2));
+        assert_eq!(pre[1]["contextLines"], json!(2));
+
+        let trailing = build_search_queries(&[
+            "--text",
+            "alpha",
+            "--symbol",
+            "Beta",
+            "--path",
+            "src",
+            "--path=tests",
+            "--glob-filter",
+            "*.rs",
+        ])?;
+        assert_eq!(trailing.len(), 4);
+        let pairs: Vec<(&str, &str, &str)> = trailing
+            .iter()
+            .map(|q| {
+                (
+                    q["type"].as_str().unwrap_or(""),
+                    q["pattern"].as_str().unwrap_or(""),
+                    q["path"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("text", "alpha", "src"),
+                ("text", "alpha", "tests"),
+                ("symbol", "Beta", "src"),
+                ("symbol", "Beta", "tests"),
+            ]
+        );
+        assert!(trailing.iter().all(|q| q["glob"] == json!("*.rs")));
+        Ok(())
+    }
+
+    #[test]
+    fn search_repeated_paths_handle_mixed_scopes_double_dash_and_implicit_type()
+    -> Result<(), String> {
+        // Mixed: first query is explicitly scoped, second is unscoped and inherits trailing paths.
+        let mixed = build_search_queries(&[
+            "--path", "dirA", "--text", "foo", "--text", "bar", "--path", "dirB", "--path", "dirC",
+        ])?;
+        let mixed_pairs: Vec<(&str, &str)> = mixed
+            .iter()
+            .map(|q| {
+                (
+                    q["pattern"].as_str().unwrap_or(""),
+                    q["path"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mixed_pairs,
+            vec![("foo", "dirA"), ("bar", "dirB"), ("bar", "dirC")]
+        );
+
+        // Pre-query + trailing --path on the same query scope expands without duplicating.
+        let combined = build_search_queries(&[
+            "--path", "dirA", "--text", "foo", "--path", "dirB", "--path", " dirA ",
+        ])?;
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[0]["path"], json!("dirA"));
+        assert_eq!(combined[1]["path"], json!("dirB"));
+
+        // Implicit positional query with trailing --type applies type to every expanded path.
+        let implicit = build_search_queries(&[
+            "foo.*bar", "--path", "dirA", "--path", "dirB", "--type", "regex",
+        ])?;
+        assert_eq!(implicit.len(), 2);
+        assert!(implicit.iter().all(|q| q["type"] == json!("regex")));
+
+        // `--` separator forwards repeated paths to every post-`--` pattern.
+        let dd = build_search_queries(&["--path", "dirA", "--path", "dirB", "--", "-p1", "-p2"])?;
+        assert_eq!(dd.len(), 4);
+        assert_eq!(dd[0]["pattern"], json!("-p1"));
+        assert_eq!(dd[0]["path"], json!("dirA"));
+        assert_eq!(dd[1]["pattern"], json!("-p1"));
+        assert_eq!(dd[1]["path"], json!("dirB"));
+        assert_eq!(dd[2]["pattern"], json!("-p2"));
+        assert_eq!(dd[2]["path"], json!("dirA"));
+        assert_eq!(dd[3]["pattern"], json!("-p2"));
+        assert_eq!(dd[3]["path"], json!("dirB"));
+        Ok(())
+    }
+
+    #[test]
+    fn search_repeated_paths_enforce_batch_cap_empty_values_and_json_exclusivity() {
+        // Exactly 20 expanded queries (10 patterns * 2 paths) succeeds.
+        let mut exact_20: Vec<String> = Vec::new();
+        for i in 0..10 {
+            exact_20.push("--text".to_owned());
+            exact_20.push(format!("q{i}"));
+        }
+        exact_20.extend(
+            ["--path", "a", "--path", "b"]
+                .into_iter()
+                .map(ToOwned::to_owned),
+        );
+        let exact_refs: Vec<&str> = exact_20.iter().map(String::as_str).collect();
+        assert_eq!(build_search_queries(&exact_refs).map(|q| q.len()), Ok(20));
+
+        // 21 expanded queries (1 query * 21 distinct paths) fails cleanly.
+        let mut over_21: Vec<String> = Vec::new();
+        for i in 0..21 {
+            over_21.push("--path".to_owned());
+            over_21.push(format!("d{i}"));
+        }
+        over_21.extend(["--text".to_owned(), "needle".to_owned()]);
+        let over_err = parse_tool_flags(CliCanonicalTool::BatchSearch, &over_21);
+        assert!(
+            over_err
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("21") && e.contains("20")),
+            "expected cap error, got: {:?}",
+            over_err.as_ref().err()
+        );
+        let over_meta: Vec<HookArgMeta<'_>> = over_21
+            .iter()
+            .map(|s| HookArgMeta {
+                value: s.as_str(),
+                starts_quoted: false,
+                has_unquoted_glob: false,
+                has_unquoted_backslash: false,
+                has_outside_dquote_comma: false,
+                outside_dquote_eq_count: 0,
+                split_piece_starts_with_dash: false,
+            })
+            .collect();
+        assert_eq!(
+            check_guaranteed_cli_exec(CliCanonicalTool::BatchSearch, false, &over_21, &over_meta),
+            HookCliExecCheck::Aborts
+        );
+
+        // `--help` still succeeds even alongside >20 `--path` flags.
+        over_21.push("--help".to_owned());
+        assert!(
+            parse_tool_flags(CliCanonicalTool::BatchSearch, &over_21)
+                .is_ok_and(|opts| opts.show_help)
+        );
+
+        // Missing or empty `--path` values fail cleanly.
+        for bad in [
+            &["--path"][..],
+            &["--path=", "--text", "foo"][..],
+            &["--path", "", "--text", "foo"][..],
+            &["--path", "   ", "--text", "foo"][..],
+            &["--path", "dirA", "--path"][..],
+        ] {
+            let err = build_search_queries(bad);
+            assert!(err.is_err(), "expected error for {bad:?}, got {err:?}");
+        }
+
+        // Combining `--json` with repeated `--path` still fails as conflicting input sources.
+        let conflict =
+            build_search_queries(&["--json", r#"{"queries":[]}"#, "--path", "a", "--path", "b"]);
+        assert!(
+            conflict
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("Cannot combine JSON input")),
+            "expected JSON conflict, got: {conflict:?}"
+        );
+
+        // Help text documents repeatable `--path`.
+        let usage = format_cli_usage();
+        assert!(
+            usage.contains("repeat --path") && !usage.contains("one --path per query scope"),
+            "{usage}"
+        );
     }
 }

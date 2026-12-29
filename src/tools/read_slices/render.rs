@@ -443,7 +443,7 @@ pub(super) fn render_slices(
 
                 if has_valid_range {
                     if has_served_lines {
-                        loaded.record_served_bytes();
+                        loaded.record_served_slice_bytes();
                     }
                     section_entries.push(RenderedSection::Slice(section));
                 } else {
