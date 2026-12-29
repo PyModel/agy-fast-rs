@@ -73,7 +73,7 @@ impl GitSummary {
                 text.push_str(&count);
                 if !has_untracked {
                     text.push_str(" (tracked only; git timed out)");
-                } else if max_changes > 0 {
+                } else if !*has_more && max_changes > 0 {
                     text.push_str(" (fresh; skip git status)");
                 }
                 if !changes.is_empty() && max_changes > 0 {
@@ -542,6 +542,20 @@ mod tests {
         assert_eq!(
             tracked_only.fit(512).as_deref(),
             Some("Git: branch main; 1 changed (tracked only; git timed out): M src/lib.rs")
+        );
+
+        let truncated_known = GitSummary {
+            branch: "main".to_owned(),
+            working_tree: WorkingTree::Known {
+                changes: vec!["M src/lib.rs".to_owned()],
+                has_more: true,
+                has_untracked: true,
+            },
+            commits: Vec::new(),
+        };
+        assert_eq!(
+            truncated_known.fit(512).as_deref(),
+            Some("Git: branch main; 1+ changed: M src/lib.rs+")
         );
 
         let unknown = GitSummary {

@@ -777,7 +777,10 @@ fn assemble_stable(
     let remaining_after_layout = layout
         .as_ref()
         .map_or(left, |text| left.saturating_sub(text.len() + 1));
-    let header_line = if layout.is_some() && remaining_after_layout >= " | fresh; skip ls".len() {
+    let header_line = if layout.is_some()
+        && !sections.layout.scan_timed_out()
+        && remaining_after_layout >= " | fresh; skip ls".len()
+    {
         format!("{header} | fresh; skip ls")
     } else {
         header.to_owned()
@@ -809,3 +812,70 @@ use workspace::{
     is_strictly_inside_dir, parse_pnpm_workspace_packages, parse_snapshot_jsonc,
     sanitize_workspace_pattern,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assemble_stable_emits_skip_ls_only_when_layout_is_present_and_complete() {
+        let header = "[agy-fast startup snapshot] Workspace: /repo";
+        let complete_layout = Layout::from_test_parts(vec!["Cargo.toml".to_owned()], false);
+        let (complete_out, _) = assemble_stable(
+            header,
+            &StableSections {
+                project: &[],
+                env: None,
+                workspaces: None,
+                rules: None,
+                layout: &complete_layout,
+            },
+            512,
+        );
+        assert!(complete_out.contains("Workspace: /repo | fresh; skip ls\nLayout: Cargo.toml"));
+
+        let timed_out_unknown = Layout::from_test_parts(Vec::new(), true);
+        let (unknown_out, _) = assemble_stable(
+            header,
+            &StableSections {
+                project: &[],
+                env: None,
+                workspaces: None,
+                rules: None,
+                layout: &timed_out_unknown,
+            },
+            512,
+        );
+        assert!(unknown_out.contains("Layout: unknown (scan timed out)"));
+        assert!(!unknown_out.contains("skip ls"));
+
+        let timed_out_partial = Layout::from_test_parts(vec!["Cargo.toml".to_owned()], true);
+        let (partial_out, _) = assemble_stable(
+            header,
+            &StableSections {
+                project: &[],
+                env: None,
+                workspaces: None,
+                rules: None,
+                layout: &timed_out_partial,
+            },
+            512,
+        );
+        assert!(partial_out.contains("Layout: Cargo.toml (scan timed out)"));
+        assert!(!partial_out.contains("skip ls"));
+
+        let empty_layout = Layout::default();
+        let (empty_out, _) = assemble_stable(
+            header,
+            &StableSections {
+                project: &[],
+                env: None,
+                workspaces: None,
+                rules: None,
+                layout: &empty_layout,
+            },
+            512,
+        );
+        assert!(!empty_out.contains("skip ls"));
+    }
+}

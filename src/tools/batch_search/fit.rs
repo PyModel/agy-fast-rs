@@ -185,10 +185,10 @@ fn custom_fit_kept_signal(text: &str) -> bool {
     }
     // `impact` count-only minimal fallbacks omit every file/symbol/caller location
     // (`changed: N file(s), ...` or `impact: sym (path:line) — N direct caller(s), ...`),
-    // optionally followed only by a `... [call graph incomplete ...]` note.
+    // optionally followed only by `[...]` or `... [...]` disclaimer/truncation notes.
     let non_note_lines = body_lines
         .iter()
-        .filter(|line| !line.starts_with("... ["))
+        .filter(|line| !line.starts_with("... [") && !line.starts_with('['))
         .count();
     if non_note_lines <= 1 && (first.starts_with("changed: ") || first.starts_with("impact: ")) {
         return false;
@@ -482,6 +482,12 @@ mod tests {
         ));
         assert!(!custom_fit_kept_signal(
             "## Query 4 [impact] @changed\nchanged: 3 file(s), 5 symbol(s), 4 caller(s), 2 test file(s)\n... [call graph incomplete — skipped source files or scan limit reached]"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 4 [impact] @changed\nchanged: 3 file(s), 5 symbol(s), 4 caller(s), 2 test file(s)\n[impact not assessed for 1 path missing from call graph — README.md]\n[Git diff and graph read separately — concurrent working tree edits may misidentify symbols.]\n[Post-edit graph only — removed symbols and their callers are not assessed.]"
+        ));
+        assert!(custom_fit_kept_signal(
+            "## Query 4 [impact] @changed\nchanged files (1, unstaged):\n  src/a.rs (new:1-5)\ntouched symbols (1):\n  run (fn) src/a.rs:1-10\n[Git diff and graph read separately — concurrent working tree edits may misidentify symbols.]"
         ));
         assert!(!custom_fit_kept_signal(
             "## Query 5 [impact] run\nimpact: run (src/a.rs:10) — 4 direct caller(s), 2 transitive, 3 callee(s), 1 test file(s)"

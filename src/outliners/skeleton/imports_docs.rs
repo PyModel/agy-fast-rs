@@ -6,7 +6,7 @@ use crate::utils::utf16::js_trim;
 
 use super::{
     BLOCK_CMT_CLOSE_RE, BLOCK_CMT_OPEN_RE, BLOCK_CMT_STAR_RE, CLIKE_IMPORT_RE, CLIKE_USING_RE,
-    CLIKE_USING_STMT_RE, GO_IMPORT_BLOCK_RE, GO_IMPORT_SINGLE_RE, LINE_COMMENT_RE,
+    CLIKE_USING_STMT_RE, GO_IMPORT_BLOCK_RE, GO_IMPORT_SINGLE_RE, IDENT_RE, LINE_COMMENT_RE,
     PY_HASH_PREFIX_RE, PY_IMPORT_RE, RULE_ONLY_RE, RUST_IMPORT_RE, SLASH_PREFIX_RE, SkeletonLang,
     TRAILING_SEMI_RE, TS_DYNAMIC_IMPORT_RE, TS_FROM_RE, TS_IMPORT_START_RE, TS_REQUIRE_RE,
     WS_RUN_RE, cap_skeleton_line, leading_ws, re_strip_first, skeleton_brace_lang,
@@ -75,12 +75,14 @@ where
     let mut parts: Vec<&str> = vec![lines.get(start).map_or("", |l| js_trim(l))];
     let mut j = start + 1;
     let lim = lines.len().min(start.saturating_add(max_span));
+    let mut found_end = false;
     while j < lim {
         let t = js_trim(&lines[j]);
         if !(t.is_empty() || (lang == SkeletonLang::Py && t.starts_with('#'))) {
             parts.push(t);
         }
         if done(t) {
+            found_end = true;
             break;
         }
         j += 1;
@@ -91,10 +93,49 @@ where
         |r| r.replace_all(&joined, " ").into_owned(),
     );
     imports.push(cap_skeleton_line(&collapsed, 140));
-    j.min(lines.len().saturating_sub(1))
+    if found_end {
+        j
+    } else {
+        j.saturating_sub(1).max(start)
+    }
 }
 
 const SKIP_IMPORT_MAX_SPAN: usize = 200;
+
+/// Strips `//` line comments and same-line (possibly nested) `/* ... */` block comments from a
+/// trimmed Rust import line so trailing comments never hide a terminating `;`.
+fn rust_import_line_code(trimmed: &str) -> String {
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i..i + 2) == Some(b"//") {
+            break;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch_len = next_char_len(trimmed, i);
+        if let Some(seg) = trimmed.get(i..i + ch_len) {
+            out.push_str(seg);
+        }
+        i += ch_len;
+    }
+    js_trim(&out).to_owned()
+}
 
 /// Scans forward from `start` until `done` matches or `max_span` lines have been scanned.
 /// Returns `(last_scanned_idx, found_terminator)` without advancing past an unchecked line.
@@ -136,16 +177,28 @@ fn is_rust_pub_reexport(trimmed: &str) -> bool {
         .is_some_and(|tail| tail.starts_with([' ', '\t']))
 }
 
-fn is_clike_using_alias(trimmed: &str) -> bool {
+enum ClikeUsingKind {
+    Import,
+    Alias,
+    LocalDecl,
+}
+
+fn classify_clike_using(trimmed: &str) -> ClikeUsingKind {
     let code = re_strip_first(&LINE_COMMENT_RE, trimmed);
-    let Some(rest) = code.strip_prefix("using") else {
-        return false;
+    let stmt = code.split(';').next().unwrap_or(&code);
+    let Some(rest) = stmt.strip_prefix("using") else {
+        return ClikeUsingKind::Import;
     };
     let rest = rest.trim_start_matches([' ', '\t']);
-    if rest.is_empty() || rest.starts_with("namespace") && rest[9..].starts_with([' ', '\t']) {
-        return false;
+    let Some((lhs, _)) = rest.split_once('=') else {
+        return ClikeUsingKind::Import;
+    };
+    let lhs = lhs.trim();
+    if !lhs.is_empty() && lhs != "namespace" && re_is_match(&IDENT_RE, lhs) {
+        ClikeUsingKind::Alias
+    } else {
+        ClikeUsingKind::LocalDecl
     }
-    rest.contains('=')
 }
 
 /// Summarizes private import runs into a single compact line (`// imports: N lines` or
@@ -242,36 +295,50 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
                 import_lines += 1;
             }
         } else if lang == SkeletonLang::Rust && !indented && re_is_match(&RUST_IMPORT_RE, t) {
+            let code = rust_import_line_code(t);
+            let next_indented = lines
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with(' ') || next.starts_with('\t'));
             if is_rust_pub_reexport(t) {
-                if t.ends_with(';') {
+                if code.ends_with(';') {
                     reexports.push(cap_skeleton_line(t, 140));
-                } else {
+                } else if code.contains('{') || next_indented {
+                    let span = if code.contains('{') { 20 } else { 4 };
                     i = collapse_import_until(
                         lines,
                         lang,
                         i,
-                        20,
-                        |s| s.ends_with(';'),
+                        span,
+                        |s| rust_import_line_code(s).ends_with(';'),
                         &mut reexports,
                     );
+                } else {
+                    reexports.push(cap_skeleton_line(t, 140));
                 }
-            } else if t.ends_with(';') {
+            } else if code.ends_with(';') {
                 import_lines += 1;
-            } else {
+            } else if code.contains('{') || next_indented {
+                let span = if code.contains('{') {
+                    SKIP_IMPORT_MAX_SPAN
+                } else {
+                    4
+                };
                 let (end, complete) =
-                    skip_import_until(lines, i, SKIP_IMPORT_MAX_SPAN, |s| s.ends_with(';'));
+                    skip_import_until(lines, i, span, |s| rust_import_line_code(s).ends_with(';'));
                 import_lines += end - i + 1;
                 import_lines_partial |= !complete;
                 i = end;
+            } else {
+                import_lines += 1;
             }
         } else if lang == SkeletonLang::Clike {
             if re_is_match(&CLIKE_IMPORT_RE, t) {
                 import_lines += 1;
             } else if re_is_match(&CLIKE_USING_RE, t) && !re_is_match(&CLIKE_USING_STMT_RE, t) {
-                if is_clike_using_alias(t) {
-                    reexports.push(cap_skeleton_line(t, 140));
-                } else {
-                    import_lines += 1;
+                match classify_clike_using(t) {
+                    ClikeUsingKind::Alias => reexports.push(cap_skeleton_line(t, 140)),
+                    ClikeUsingKind::Import => import_lines += 1,
+                    ClikeUsingKind::LocalDecl => {}
                 }
             }
         }
@@ -486,22 +553,22 @@ mod tests {
         );
 
         let clike = to_lines(
-            "#include <vector>\n#include \"local.h\"\nusing namespace std;\nusing Id = unsigned long;\nusing (var x = open()) {}\nclass A {}\n",
+            "#include <vector>\n#include \"local.h\"\nusing namespace std;\nusing Foo::bar; /* a = b */\nusing Id = unsigned long;\nusing (var x = open()) {}\nclass A {\n    void run() {\n        using var reader = open();\n        using Stream s = open();\n    }\n}\n",
         );
         assert_eq!(
             extract_skeleton_imports(&clike, SkeletonLang::Clike),
-            vec!["// imports: 3 lines", "using Id = unsigned long;"]
+            vec!["// imports: 4 lines", "using Id = unsigned long;"]
         );
 
         let rust = to_lines(
-            "use std::fs;\npub(crate) use crate::internal::A;\npub(crate) extern crate alloc;\npub extern crate std as api;\npub use crate::api::{\n    One,\n    Two,\n};\nfn f() {}\n",
+            "use std::fs;\nuse std::io; // needed for Read\npub struct Config {\n    pub x: usize,\n}\npub(crate) use crate::internal::A;\npub(crate) extern crate alloc;\npub extern crate std as api; // public re-export\nuse std::{\n    // comment with ;\n    path,\n}; // end imports\npub use crate::api::{\n    One,\n    Two,\n}; // api\nfn f() {}\n",
         );
         assert_eq!(
             extract_skeleton_imports(&rust, SkeletonLang::Rust),
             vec![
-                "// imports: 3 lines",
-                "pub extern crate std as api;",
-                "pub use crate::api::{ One, Two, };",
+                "// imports: 8 lines",
+                "pub extern crate std as api; // public re-export",
+                "pub use crate::api::{ One, Two, }; // api",
             ]
         );
 

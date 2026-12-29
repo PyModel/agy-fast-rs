@@ -236,6 +236,19 @@ impl Layout {
         self.dirs.is_empty() && self.files.is_empty()
     }
 
+    pub(super) const fn scan_timed_out(&self) -> bool {
+        self.scan_timed_out
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_parts(files: Vec<String>, scan_timed_out: bool) -> Self {
+        Self {
+            dirs: Vec::new(),
+            files,
+            scan_timed_out,
+        }
+    }
+
     /// Renders the layout in as much detail as `budget` bytes allow. A rendering leaves out whole
     /// names only, and each gap carries its count.
     pub(super) fn fit(&self, budget: usize) -> Option<String> {
