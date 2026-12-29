@@ -926,7 +926,8 @@ fn clean_swarm_rules(opts: &InstallerOptions) -> Result<(), String> {
     let (c, result) = rules::cleanup_status(
         !opts.skip_acp && !opts.is_project && !opts.is_custom_target,
         // The command line can name another target, so do not spell out a command here.
-        "repeat the command that you ran, with the same options",
+        // An uninstall removes the `agy-fast` command before this cleanup runs.
+        "repeat the command that you ran, with the same options. If 'agy-fast' is no longer on your PATH, run the 'agy-fast-mcp' binary of a release with the same arguments",
     );
     let tot = c.cleaned_files + c.deleted_files;
     if !opts.quiet && (tot > 0 || c.cleaned_excludes > 0) {

@@ -352,6 +352,69 @@ fn prune_legacy_refuses_symlink_store() -> TestResult {
 
 #[cfg(unix)]
 #[test]
+fn prune_all_removes_a_segment_that_its_owner_cannot_read() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir()?;
+    let store = fs::canonicalize(home.path())?.join("store");
+    fs::create_dir(&store)?;
+    let segment = store.join(ACTIVE_SEGMENT_NAME);
+    fs::write(&segment, format!("{}\n", v3_event(20, "read_slices", true)))?;
+    fs::set_permissions(&segment, fs::Permissions::from_mode(0o000))?;
+
+    let out = agy(home.path())
+        .args(["telemetry", "prune", "--all", "--json"])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!segment.exists(), "{out:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn compaction_under_a_strict_umask_leaves_a_segment_that_accepts_appends() -> TestResult {
+    use agy_fast::utils::telemetry::{RotationPolicy, append_line_strict};
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir()?;
+    let store = fs::canonicalize(home.path())?.join("store");
+    fs::create_dir(&store)?;
+    let segment = store.join(ACTIVE_SEGMENT_NAME);
+    fs::write(
+        &segment,
+        format!("{{\"v\":1}}\n{}\n", v3_event(20, "read_slices", true)),
+    )?;
+    // The locks exist already, as they do in a store that was used before.
+    for lock in [".rotate.lock", ".rotate-hook-attr.lock"] {
+        fs::write(store.join(lock), "")?;
+        fs::set_permissions(store.join(lock), fs::Permissions::from_mode(0o600))?;
+    }
+
+    let prune = agy(home.path());
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 0200; exec \"$0\" telemetry prune --legacy --json",
+        ])
+        .arg(prune.get_program())
+        .current_dir(home.path())
+        .envs(prune.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !fs::read_to_string(&segment)?.contains("\"v\":1"),
+        "{out:?}"
+    );
+    assert_eq!(fs::metadata(&segment)?.permissions().mode() & 0o777, 0o600);
+    let line = v3_event(30, "batch_search", true).to_string();
+    assert!(append_line_strict(
+        &paths_for(&store),
+        &line,
+        RotationPolicy::default()
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn a_linked_stream_lock_stops_appends_and_pruning_without_following_the_link() -> TestResult {
     use agy_fast::utils::telemetry::{RotationPolicy, append_line_strict};
 

@@ -12,6 +12,8 @@ use super::super::storage::{
 pub(super) struct PruneDir {
     #[cfg(unix)]
     handle: File,
+    #[cfg(unix)]
+    leaf: PathBuf,
     #[cfg(windows)]
     path: PathBuf,
     #[cfg(windows)]
@@ -42,7 +44,9 @@ mod unix {
         StreamLockAcquireError, fs, io, storage,
     };
     use crate::utils::fs_utils::{is_owned_by_current_user, random_hex_bytes, try_file_lock_at};
-    use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, renameat, statat, unlinkat};
+    use rustix::fs::{
+        AtFlags, Dir, Mode, OFlags, fchmod, open, openat, renameat, statat, unlinkat,
+    };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -66,7 +70,10 @@ mod unix {
                 };
                 handle = owned_dir(openat(&handle, part, flags, Mode::empty())?.into())?;
             }
-            Ok(Self { handle })
+            Ok(Self {
+                handle,
+                leaf: leaf.to_path_buf(),
+            })
         }
 
         pub(in super::super) fn lock(
@@ -100,9 +107,31 @@ mod unix {
                     entry.file_name().to_bytes(),
                 )))
             });
-            storage::list_segments_from(names, Some(stream), |name| {
-                self.read(name).map(|(_, meta)| meta)
-            })
+            storage::list_segments_from(names, Some(stream), |name| self.stat(name))
+        }
+
+        /// The metadata of a segment. A segment that its owner cannot read can still be
+        /// listed and removed: its metadata then comes from the path, and counts only when
+        /// it describes the file that the verified directory holds under that name.
+        fn stat(&self, name: &Path) -> io::Result<fs::Metadata> {
+            use std::os::unix::fs::MetadataExt;
+            match self.read(name) {
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+                result => return result.map(|(_, meta)| meta),
+            }
+            let held = statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let meta = fs::symlink_metadata(self.leaf.join(name))?;
+            #[expect(
+                clippy::useless_conversion,
+                reason = "the width of st_ino and st_dev differs between platforms"
+            )]
+            let same = u64::try_from(held.st_ino).ok() == Some(meta.ino())
+                && u64::try_from(held.st_dev).ok() == Some(meta.dev());
+            if same {
+                Ok(meta)
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
         }
 
         pub(in super::super) fn read(&self, name: &Path) -> io::Result<(File, fs::Metadata)> {
@@ -124,6 +153,11 @@ mod unix {
             let flags =
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let file = File::from(openat(&self.handle, &name, flags, Mode::RUSR | Mode::WUSR)?);
+            // The umask can take the owner's write bit, and the segment keeps this mode.
+            if let Err(err) = fchmod(&file, Mode::RUSR | Mode::WUSR) {
+                let _ = unlinkat(&self.handle, &name, AtFlags::empty());
+                return Err(err.into());
+            }
             Ok(TempSegment {
                 dir: self,
                 name: Some(name),

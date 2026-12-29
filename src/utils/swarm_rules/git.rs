@@ -457,6 +457,49 @@ fn path_present_or_unreadable(path: &Path) -> bool {
     !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
+enum MainWorktree {
+    At(PathBuf),
+    /// A bare repository.
+    None,
+    Unknown,
+}
+
+/// Where the main worktree of a Git folder is. A folder named `.git` sits in it. A separate
+/// Git folder, as `git init --separate-git-dir` makes, names it in `core.worktree`.
+fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
+    if git_common_dir.file_name() == Some(OsStr::new(".git")) {
+        return git_common_dir
+            .parent()
+            .map_or(MainWorktree::Unknown, |root| MainWorktree::At(root.into()));
+    }
+    let Some(config) = read_regular_file_nofollow_bounded(
+        &git_common_dir.join("config"),
+        SWARM_RULES_GIT_META_MAX_BYTES,
+        false,
+    )
+    .ok()
+    .and_then(|bytes| String::from_utf8(bytes).ok()) else {
+        return MainWorktree::Unknown;
+    };
+    let mut in_core = false;
+    let mut found = MainWorktree::Unknown;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[core]");
+        } else if in_core && let Some((key, value)) = line.split_once('=') {
+            let value = value.trim().trim_matches('"');
+            match key.trim().to_ascii_lowercase().as_str() {
+                "worktree" if !value.is_empty() && !has_unsafe_control_chars(value) => {
+                    return MainWorktree::At(resolve_path(value, Some(git_common_dir)));
+                }
+                "bare" if value.eq_ignore_ascii_case("true") => found = MainWorktree::None,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
     const MAX_WORKTREE_SCAN: usize = 256;
     let Some(info_dir) = exclude_path.parent() else {
@@ -480,11 +523,13 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
     {
         return true;
     }
-    if git_common_dir.file_name() == Some(OsStr::new(".git"))
-        && let Some(main_root) = git_common_dir.parent()
-        && path_present_or_unreadable(&main_root.join(rel))
-    {
-        return true;
+    match main_worktree_of(git_common_dir) {
+        MainWorktree::At(main_root) if path_present_or_unreadable(&main_root.join(rel)) => {
+            return true;
+        }
+        // Nothing says where the main worktree is, so the line may still cover a file in it.
+        MainWorktree::Unknown => return true,
+        MainWorktree::At(_) | MainWorktree::None => {}
     }
     let worktrees_dir = git_common_dir.join("worktrees");
     match std::fs::symlink_metadata(&worktrees_dir) {
@@ -677,6 +722,8 @@ mod tests {
     fn failed_exclude_cleanup_keeps_one_retry_until_removal_succeeds() -> std::io::Result<()> {
         let repo = tempfile::tempdir()?;
         std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
+        // This Git folder has no main worktree that the exclusion could cover.
+        std::fs::write(repo.path().join("config"), "[core]\n\tbare = true\n")?;
         let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
             .ok_or_else(|| std::io::Error::other("no entry added"))?;
         let original = std::fs::read(&added.exclude_path)?;
@@ -733,6 +780,45 @@ mod tests {
         let kept =
             prune_stale_tracked_entries_sync(vec![live.clone(), away, retry.clone()], None, 2);
         assert_eq!(kept, [live, retry]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_separate_git_folder_still_guards_the_file_in_its_main_worktree() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (git, main) = (tmp.path().join("metadata"), tmp.path().join("main"));
+        std::fs::create_dir_all(git.join("info"))?;
+        std::fs::create_dir(&main)?;
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let exclude = git.join("info/exclude");
+        let config = |text: String| std::fs::write(git.join("config"), text);
+
+        // `git init --separate-git-dir` records the worktree in the configuration.
+        config(format!(
+            "[core]\n\tbare = false\n\tworktree = {}\n",
+            main.display()
+        ))?;
+        assert!(!has_live_worktree_using_exclude_entry(
+            &exclude,
+            "/GEMINI.md"
+        ));
+        std::fs::write(main.join("GEMINI.md"), "rules\n")?;
+        assert!(has_live_worktree_using_exclude_entry(
+            &exclude,
+            "/GEMINI.md"
+        ));
+        // A bare repository has no main worktree.
+        config("[core]\n\tbare = true\n".to_owned())?;
+        assert!(!has_live_worktree_using_exclude_entry(
+            &exclude,
+            "/GEMINI.md"
+        ));
+        // Nothing says where the main worktree is: keep the exclusion.
+        config("[core]\n\tbare = false\n".to_owned())?;
+        assert!(has_live_worktree_using_exclude_entry(
+            &exclude,
+            "/GEMINI.md"
+        ));
         Ok(())
     }
 

@@ -109,7 +109,7 @@ Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启�
 
 当多个配置文件使用同一仓库时，它们会通过共享 Git 目录中的 `agy-fast-swarm-rules.lock` 协调对 Git 排除项的更改。该文件以及缓存目录中的 `swarm-rules-state.lock` 在清理后会保留。
 
-如果清理未能完成，命令会以退出码 1 结束。这适用于 `agy-fast config`、`agy-fast uninstall`，以及带 `--swarm-rules off` 的 `agy-fast install` 和 `agy-fast update`。设置已保存。消息会列出每个仍有内容未清理的路径及其原因。使用 `agy-fast config --json` 时，请在 `swarmRulesCleanupNote` 中查看。其他命令没有 JSON 输出。如果再次运行可以完成清理，消息末尾会说明需要重复的操作。已变成符号链接或目录的 `GEMINI.md` 只报告一次。agy-fast 不会通过链接写入，因此它会停止跟踪该文件，并把区块及其 Git 排除项留给你手动删除。随 Git 目录一起移动的排除项（例如执行 `git submodule absorbgitdirs` 之后）同样只报告一次。
+如果清理未能完成，命令会以退出码 1 结束。这适用于 `agy-fast config`、`agy-fast uninstall`，以及带 `--swarm-rules off` 的 `agy-fast install` 和 `agy-fast update`。设置已保存。消息会列出每个仍有内容未清理的路径及其原因。使用 `agy-fast config --json` 时，请在 `swarmRulesCleanupNote` 中查看。其他命令没有 JSON 输出。如果再次运行可以完成清理，消息末尾会说明需要重复的操作。卸载会在清理工作区之前移除 `agy-fast` 命令。要重复卸载，请使用发布版中的 `agy-fast-mcp` 可执行文件并传入相同的参数。已变成符号链接或目录的 `GEMINI.md` 只报告一次。agy-fast 不会通过链接写入，因此它会停止跟踪该文件，并把区块及其 Git 排除项留给你手动删除。随 Git 目录一起移动的排除项（例如执行 `git submodule absorbgitdirs` 之后）同样只报告一次。
 
 agy-fast 每个配置文件最多跟踪 200 个工作区。会话启动时，文件夹缺失的工作区会保留其记录，因为它所在的卷可能暂时不可用。文件夹已被删除时记录会被移除，agy-fast 的判断依据是其父文件夹中仍有其他内容。清理必须能访问工作区才能清理它：如果清理运行时文件夹缺失，记录会被移除，区块仍留在工作区中。列表已满时，最早的不可访问工作区记录会为新工作区让出位置。如果没有可移除的记录，新工作区不会获得区块。
 
