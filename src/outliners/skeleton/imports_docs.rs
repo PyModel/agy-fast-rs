@@ -94,7 +94,11 @@ where
     j.min(lines.len().saturating_sub(1))
 }
 
-fn skip_import_until<F>(lines: &[String], start: usize, max_span: usize, done: F) -> usize
+const SKIP_IMPORT_MAX_SPAN: usize = 200;
+
+/// Scans forward from `start` until `done` matches or `max_span` lines have been scanned.
+/// Returns `(last_scanned_idx, found_terminator)` without advancing past an unchecked line.
+fn skip_import_until<F>(lines: &[String], start: usize, max_span: usize, done: F) -> (usize, bool)
 where
     F: Fn(&str) -> bool,
 {
@@ -102,11 +106,11 @@ where
     let lim = lines.len().min(start.saturating_add(max_span));
     while j < lim {
         if done(js_trim(&lines[j])) {
-            break;
+            return (j, true);
         }
         j += 1;
     }
-    j.min(lines.len().saturating_sub(1))
+    (j.saturating_sub(1).max(start), false)
 }
 
 fn is_rust_pub_reexport(trimmed: &str) -> bool {
@@ -114,17 +118,43 @@ fn is_rust_pub_reexport(trimmed: &str) -> bool {
         return false;
     };
     let rest = after_pub.trim_start_matches([' ', '\t']);
-    rest.len() < after_pub.len()
-        && rest
-            .strip_prefix("use")
-            .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    if rest.len() == after_pub.len() {
+        return false;
+    }
+    if rest
+        .strip_prefix("use")
+        .is_some_and(|tail| tail.starts_with([' ', '\t']))
+    {
+        return true;
+    }
+    rest.strip_prefix("extern")
+        .and_then(|tail| {
+            let after_extern = tail.trim_start_matches([' ', '\t']);
+            (after_extern.len() < tail.len()).then_some(after_extern)
+        })
+        .and_then(|tail| tail.strip_prefix("crate"))
+        .is_some_and(|tail| tail.starts_with([' ', '\t']))
+}
+
+fn is_clike_using_alias(trimmed: &str) -> bool {
+    let code = re_strip_first(&LINE_COMMENT_RE, trimmed);
+    let Some(rest) = code.strip_prefix("using") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if rest.is_empty() || rest.starts_with("namespace") && rest[9..].starts_with([' ', '\t']) {
+        return false;
+    }
+    rest.contains('=')
 }
 
 /// Summarizes private import runs into a single compact line (`// imports: N lines` or
-/// `# imports: N lines`) while preserving Rust unrestricted `pub use` re-exports so
-/// exported module APIs remain visible in skeleton output.
+/// `# imports: N lines`, with `+` if a grouped import exceeded the scan cap) while preserving
+/// Rust unrestricted `pub use` / `pub extern crate` re-exports and C-like `using Alias = ...;`
+/// type aliases so exported module APIs remain visible in skeleton output.
 pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String> {
     let mut import_lines = 0usize;
+    let mut import_lines_partial = false;
     let mut reexports: Vec<String> = Vec::new();
     let mut state = ScanState::default();
     let b_lang = skeleton_brace_lang(lang);
@@ -162,10 +192,11 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
         if lang == SkeletonLang::Ts && !indented {
             if re_is_match(&TS_IMPORT_START_RE, t) && !re_is_match(&TS_DYNAMIC_IMPORT_RE, t) {
                 if t.contains('{') && !t.contains('}') && !re_is_match(&TRAILING_SEMI_RE, t) {
-                    let end = skip_import_until(lines, i, 30, |s| {
+                    let (end, complete) = skip_import_until(lines, i, SKIP_IMPORT_MAX_SPAN, |s| {
                         re_is_match(&TS_FROM_RE, s) || s.ends_with(';')
                     });
                     import_lines += end - i + 1;
+                    import_lines_partial |= !complete;
                     i = end;
                 } else {
                     import_lines += 1;
@@ -175,8 +206,10 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
             }
         } else if lang == SkeletonLang::Py && !indented && re_is_match(&PY_IMPORT_RE, t) {
             if t.contains('(') && !t.contains(')') {
-                let end = skip_import_until(lines, i, 20, |s| s.contains(')'));
+                let (end, complete) =
+                    skip_import_until(lines, i, SKIP_IMPORT_MAX_SPAN, |s| s.contains(')'));
                 import_lines += end - i + 1;
+                import_lines_partial |= !complete;
                 i = end;
             } else {
                 import_lines += 1;
@@ -225,15 +258,22 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
             } else if t.ends_with(';') {
                 import_lines += 1;
             } else {
-                let end = skip_import_until(lines, i, 20, |s| s.ends_with(';'));
+                let (end, complete) =
+                    skip_import_until(lines, i, SKIP_IMPORT_MAX_SPAN, |s| s.ends_with(';'));
                 import_lines += end - i + 1;
+                import_lines_partial |= !complete;
                 i = end;
             }
-        } else if lang == SkeletonLang::Clike
-            && (re_is_match(&CLIKE_IMPORT_RE, t)
-                || (re_is_match(&CLIKE_USING_RE, t) && !re_is_match(&CLIKE_USING_STMT_RE, t)))
-        {
-            import_lines += 1;
+        } else if lang == SkeletonLang::Clike {
+            if re_is_match(&CLIKE_IMPORT_RE, t) {
+                import_lines += 1;
+            } else if re_is_match(&CLIKE_USING_RE, t) && !re_is_match(&CLIKE_USING_STMT_RE, t) {
+                if is_clike_using_alias(t) {
+                    reexports.push(cap_skeleton_line(t, 140));
+                } else {
+                    import_lines += 1;
+                }
+            }
         }
 
         i += 1;
@@ -242,8 +282,13 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
     let cmt = if lang == SkeletonLang::Py { "#" } else { "//" };
     let mut out: Vec<String> = Vec::new();
     if import_lines > 0 {
-        let unit = if import_lines == 1 { "line" } else { "lines" };
-        out.push(format!("{cmt} imports: {import_lines} {unit}"));
+        let unit = if import_lines == 1 && !import_lines_partial {
+            "line"
+        } else {
+            "lines"
+        };
+        let suffix = if import_lines_partial { "+" } else { "" };
+        out.push(format!("{cmt} imports: {import_lines}{suffix} {unit}"));
     }
     if reexports.len() > 6 {
         let total = reexports.len();
@@ -441,19 +486,46 @@ mod tests {
         );
 
         let clike = to_lines(
-            "#include <vector>\n#include \"local.h\"\nusing namespace std;\nusing (var x = open()) {}\nclass A {}\n",
+            "#include <vector>\n#include \"local.h\"\nusing namespace std;\nusing Id = unsigned long;\nusing (var x = open()) {}\nclass A {}\n",
         );
         assert_eq!(
             extract_skeleton_imports(&clike, SkeletonLang::Clike),
-            vec!["// imports: 3 lines"]
+            vec!["// imports: 3 lines", "using Id = unsigned long;"]
         );
 
         let rust = to_lines(
-            "use std::fs;\npub(crate) use crate::internal::A;\npub use crate::api::{\n    One,\n    Two,\n};\nfn f() {}\n",
+            "use std::fs;\npub(crate) use crate::internal::A;\npub(crate) extern crate alloc;\npub extern crate std as api;\npub use crate::api::{\n    One,\n    Two,\n};\nfn f() {}\n",
         );
         assert_eq!(
             extract_skeleton_imports(&rust, SkeletonLang::Rust),
-            vec!["// imports: 2 lines", "pub use crate::api::{ One, Two, };"]
+            vec![
+                "// imports: 3 lines",
+                "pub extern crate std as api;",
+                "pub use crate::api::{ One, Two, };",
+            ]
+        );
+
+        // 22-line grouped Rust import counts all 22 lines accurately (opening + 20 items + closing).
+        let mut grouped = vec!["use crate::big::{".to_owned()];
+        for n in 0..20 {
+            grouped.push(format!("    Item{n},"));
+        }
+        grouped.push("};".to_owned());
+        grouped.push("pub fn run() {}".to_owned());
+        assert_eq!(
+            extract_skeleton_imports(&grouped, SkeletonLang::Rust),
+            vec!["// imports: 22 lines"]
+        );
+
+        // Unclosed/oversized grouped import beyond SKIP_IMPORT_MAX_SPAN reports a partial `+` count.
+        let mut huge = vec!["use crate::huge::{".to_owned()];
+        for n in 0..(SKIP_IMPORT_MAX_SPAN + 5) {
+            huge.push(format!("    Sym{n},"));
+        }
+        huge.push("};".to_owned());
+        assert_eq!(
+            extract_skeleton_imports(&huge, SkeletonLang::Rust),
+            vec![format!("// imports: {SKIP_IMPORT_MAX_SPAN}+ lines")]
         );
 
         let no_imports = to_lines("pub fn solo() -> usize { 1 }\n");

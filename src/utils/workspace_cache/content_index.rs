@@ -275,7 +275,8 @@ pub(crate) fn load_saved(root: &Path) {
     let cell = {
         let mut loaded = super::lock_recover(&LOADED);
         if loaded.len() >= MAX_LOADED_ROOTS && !loaded.contains_key(root) {
-            loaded.clear();
+            // Prune only idle entries so active single-flight loaders keep sharing their OnceLock.
+            loaded.retain(|_, entry| Arc::strong_count(entry) > 1);
         }
         Arc::clone(
             loaded
@@ -563,5 +564,29 @@ fn collect_files_for_root_handles_workspace_subdirs_and_canonical_aliases()
         assert!(is_oneshot_cli());
     }
     assert_eq!(is_oneshot_cli(), before);
+
+    // Pruning LOADED at MAX_LOADED_ROOTS must preserve entries held by active callers.
+    {
+        let active_root = tmp.path().join("active_root");
+        let active_cell = Arc::new(OnceLock::new());
+        let mut loaded = super::lock_recover(&LOADED);
+        loaded.clear();
+        loaded.insert(active_root.clone(), Arc::clone(&active_cell));
+        for idx in 1..MAX_LOADED_ROOTS {
+            loaded.insert(
+                tmp.path().join(format!("idle_{idx}")),
+                Arc::new(OnceLock::new()),
+            );
+        }
+        assert_eq!(loaded.len(), MAX_LOADED_ROOTS);
+        loaded.retain(|_, entry| Arc::strong_count(entry) > 1);
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded
+                .get(&active_root)
+                .is_some_and(|kept| Arc::ptr_eq(kept, &active_cell))
+        );
+        loaded.clear();
+    }
     Ok(())
 }

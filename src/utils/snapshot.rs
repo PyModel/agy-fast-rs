@@ -703,10 +703,7 @@ pub(crate) async fn build_session_snapshot(
     );
 
     let (stable, is_cut) = assemble_stable(
-        &format!(
-            "[agy-fast startup snapshot] Workspace: {} | fresh; skip ls/git status",
-            cwd.display()
-        ),
+        &format!("[agy-fast startup snapshot] Workspace: {}", cwd.display()),
         &StableSections {
             project: &project_hints,
             env: env_summary.as_deref(),
@@ -777,8 +774,16 @@ fn assemble_stable(
     let layout_budget = left.saturating_sub(1);
     let layout = sections.layout.fit(layout_budget);
     is_cut |= layout.is_none() && !sections.layout.is_empty();
+    let remaining_after_layout = layout
+        .as_ref()
+        .map_or(left, |text| left.saturating_sub(text.len() + 1));
+    let header_line = if layout.is_some() && remaining_after_layout >= " | fresh; skip ls".len() {
+        format!("{header} | fresh; skip ls")
+    } else {
+        header.to_owned()
+    };
 
-    let stable = std::iter::once(header.to_owned())
+    let stable = std::iter::once(header_line)
         .chain(
             [project, env, workspaces, rules, layout]
                 .into_iter()

@@ -57,7 +57,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     };
 
     let base_desc = format!(
-        "Batch multi-file edits (1/file; unique current target or line bounds). Prefer bestEffort: true across files; dryRun validates; diff +-2L; verify post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
+        "Batch multi-file edits (1/file; unique current target or line bounds). Atomic default; bestEffort: true permits partial independent edits only; dryRun validates; diff +-2L; verify post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
     );
     let description = if prefer_string_edits {
         base_desc

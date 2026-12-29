@@ -73,6 +73,8 @@ impl GitSummary {
                 text.push_str(&count);
                 if !has_untracked {
                     text.push_str(" (tracked only; git timed out)");
+                } else if max_changes > 0 {
+                    text.push_str(" (fresh; skip git status)");
                 }
                 if !changes.is_empty() && max_changes > 0 {
                     text.push_str(": ");
@@ -523,7 +525,9 @@ mod tests {
         };
         assert_eq!(
             known.fit(512).as_deref(),
-            Some("Git: branch main; 1 changed: M src/lib.rs\nCommits: a17fb51 init")
+            Some(
+                "Git: branch main; 1 changed (fresh; skip git status): M src/lib.rs\nCommits: a17fb51 init"
+            )
         );
 
         let tracked_only = GitSummary {

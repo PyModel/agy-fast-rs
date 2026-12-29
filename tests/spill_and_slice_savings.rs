@@ -179,15 +179,23 @@ async fn batch_search_eight_context_queries_stay_inline_without_spill() -> TestR
             res.text
         );
         assert!(
-            res.text.contains(&format!("ctx_marker_{idx}")),
-            "missing match text for query {idx}:\n{}",
+            res.text
+                .contains(&format!("3: let hit_{idx}_0 = ctx_marker_{idx}")),
+            "missing match line for query {idx}:\n{}",
             res.text
         );
-        assert!(
-            res.text.contains(&format!("before_{idx}_0")),
-            "missing context line for query {idx}:\n{}",
-            res.text
-        );
+        for ctx_line in [
+            format!("1- // context before {idx}_0"),
+            format!("2- let before_{idx}_0 = setup_step(0);"),
+            format!("4- let after_{idx}_0 = finish_step(hit_{idx}_0);"),
+            format!("5- // context after {idx}_0"),
+        ] {
+            assert!(
+                res.text.contains(&ctx_line),
+                "missing rendered context line `{ctx_line}` for query {idx}:\n{}",
+                res.text
+            );
+        }
     }
     Ok(())
 }

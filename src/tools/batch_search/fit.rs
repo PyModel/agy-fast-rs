@@ -173,20 +173,30 @@ impl ExecutedQuerySection {
 }
 
 /// Returns `true` when a `Custom` budgeted renderer (`symbol`, `bm25`, `related`, `impact`)
-/// retained substantive items rather than collapsing to an all-omitted stub.
+/// retained substantive items rather than collapsing to an all-omitted or count-only stub.
 fn custom_fit_kept_signal(text: &str) -> bool {
-    let mut body = text.lines().skip(1).peekable();
-    let Some(&first) = body.peek() else {
+    let body_lines: Vec<&str> = text.lines().skip(1).collect();
+    let Some(&first) = body_lines.first() else {
         return false;
     };
     // BM25 zero-item fallback: `<header>\n... [N ranked hit(s) omitted]`
     if first.starts_with("... [") && first.contains(" omitted]") {
         return false;
     }
+    // `impact` count-only minimal fallbacks omit every file/symbol/caller location
+    // (`changed: N file(s), ...` or `impact: sym (path:line) — N direct caller(s), ...`),
+    // optionally followed only by a `... [call graph incomplete ...]` note.
+    let non_note_lines = body_lines
+        .iter()
+        .filter(|line| !line.starts_with("... ["))
+        .count();
+    if non_note_lines <= 1 && (first.starts_with("changed: ") || first.starts_with("impact: ")) {
+        return false;
+    }
     // `related` zero-item fallback: every non-empty bucket only renders `  ... (+N more)`.
     let mut saw_indented_omit = false;
     let mut saw_indented_item = false;
-    for line in body {
+    for line in body_lines {
         if line.starts_with("  ... (+") {
             saw_indented_omit = true;
         } else if line.starts_with("  ") && !line.starts_with("  ... (") {
@@ -466,6 +476,18 @@ mod tests {
         ));
         assert!(custom_fit_kept_signal(
             "## Query 3 [related] src/a.rs\nImports:\n  src/b.rs\n  ... (+4 more)"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 4 [impact] @changed\nchanged: 3 file(s), 5 symbol(s), 4 caller(s), 2 test file(s)"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 4 [impact] @changed\nchanged: 3 file(s), 5 symbol(s), 4 caller(s), 2 test file(s)\n... [call graph incomplete — skipped source files or scan limit reached]"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 5 [impact] run\nimpact: run (src/a.rs:10) — 4 direct caller(s), 2 transitive, 3 callee(s), 1 test file(s)"
+        ));
+        assert!(custom_fit_kept_signal(
+            "## Query 5 [impact] run\nimpact: run (fn) src/a.rs:10-20 public\ndiffusion: visited 4, iterations 2, truncated false\ndirect callers (1):\n  caller (fn) src/b.rs:5"
         ));
     }
 }

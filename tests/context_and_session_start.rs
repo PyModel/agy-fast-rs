@@ -105,12 +105,19 @@ fn init_dirty_git_workspace(home: &Path, workspace: &Path) -> TestResult {
         workspace.join("package.json"),
         json!({ "name": "session-start-test", "scripts": { "test": "vitest" } }).to_string(),
     )?;
+    let empty_gitconfig = home.join(".empty-gitconfig");
+    fs::write(&empty_gitconfig, "")?;
     let run_git = |args: &[&str]| -> TestResult {
         let out = Command::new("git")
             .args(args)
             .current_dir(workspace)
             .env("HOME", home)
             .env("USERPROFILE", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_CONFIG_GLOBAL", &empty_gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Test")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
@@ -202,13 +209,13 @@ fn s7_snapshot_header_signals_freshness_keeps_plan_git_and_preserves_stable_pref
             "{label}: missing leading marker: {msg}"
         );
         assert!(
-            msg.contains("| fresh; skip ls/git status"),
-            "{label}: missing freshness hint: {msg}"
+            msg.contains("| fresh; skip ls"),
+            "{label}: missing layout freshness hint: {msg}"
         );
         assert!(msg.contains("Layout: "), "{label}: missing Layout: {msg}");
         assert!(
-            msg.contains("Git: branch main; 2 changed:"),
-            "{label}: expected live Git summary: {msg}"
+            msg.contains("Git: branch main; 2 changed (fresh; skip git status):"),
+            "{label}: expected live Git summary with freshness hint: {msg}"
         );
         assert!(
             msg.len() <= MAX_SNAPSHOT_BYTES,
@@ -220,6 +227,10 @@ fn s7_snapshot_header_signals_freshness_keeps_plan_git_and_preserves_stable_pref
     assert!(
         !subagent.contains("Git: branch "),
         "subagent must omit Git summary: {subagent}"
+    );
+    assert!(
+        !subagent.contains("skip git status"),
+        "subagent without Git must not claim skip git status: {subagent}"
     );
     assert!(
         normal.starts_with(&subagent),
@@ -292,6 +303,10 @@ exec \"{real_git}\" \"$@\"\n",
         "unexpected tracked fallback snapshot: {fb_msg}"
     );
     assert!(
+        !fb_msg.contains("skip git status"),
+        "tracked-only fallback must not claim skip git status: {fb_msg}"
+    );
+    assert!(
         fb_msg.contains("Commits: "),
         "expected commits from fast git log: {fb_msg}"
     );
@@ -332,6 +347,10 @@ sleep 1\n",
     assert!(
         wedged_msg.contains("Git: branch main; status unknown (git timed out)"),
         "unexpected wedged snapshot: {wedged_msg}"
+    );
+    assert!(
+        !wedged_msg.contains("skip git status"),
+        "wedged git timeout must not claim skip git status: {wedged_msg}"
     );
     Ok(())
 }

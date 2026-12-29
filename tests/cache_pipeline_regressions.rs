@@ -433,8 +433,10 @@ fn s3_s6_default_remains_opt_in_and_symlink_alias_shares_canonical_catalog() -> 
     let telem = home.join("telem");
     private_dir(&telem)?;
     let out_alias = base_command(&home, &cache, Some(&telem), Some("1"))
-        .current_dir(&alias_ws)
-        .args(["--cli", "search", "--text", "canonical_needle"])
+        .current_dir(&home)
+        .args(["--cli", "search", "--cwd"])
+        .arg(&alias_ws)
+        .args(["--text", "canonical_needle"])
         .output_busy_retry()?;
     assert!(out_alias.status.success(), "{out_alias:?}");
     assert_eq!(

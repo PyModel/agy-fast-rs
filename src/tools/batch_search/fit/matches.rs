@@ -1,6 +1,6 @@
 //! The matches of one content query, with text where it fits and line numbers everywhere else.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::content::{FileMatches, format_matched_file_header};
 use super::super::format::{MAX_SEARCH_LINE_CHARS, format_line_snippet};
@@ -170,71 +170,50 @@ impl FileLines {
 struct Pick<'a> {
     file: &'a FileLines,
     texts: usize,
+    admitted_matches: HashSet<usize>,
     contexts: BTreeSet<usize>,
     can_grow: bool,
 }
 
 impl Pick<'_> {
-    /// True when every intermediate line strictly between a shown match and `target`
-    /// is either displayed (including `extra_contexts` / `next_texts`) or a deduplicated
-    /// match line collapsed by `dedup`.
-    fn has_contiguous_anchor_path_with(
-        &self,
-        next_texts: usize,
-        extra_contexts: &BTreeSet<usize>,
-        matched_line: usize,
-        target: usize,
-    ) -> bool {
-        let (start, end) = if matched_line < target {
-            (matched_line + 1, target)
-        } else {
-            (target + 1, matched_line)
-        };
-        (start..end).all(|line_no| {
-            self.contexts.contains(&line_no)
-                || extra_contexts.contains(&line_no)
-                || self.file.collapsed_match_lines.contains(&line_no)
-                || self
-                    .file
-                    .matches
-                    .iter()
-                    .take(next_texts)
-                    .any(|line| line.number == line_no)
-        })
-    }
-
-    /// Context lines that become anchored when advancing `self.texts` to `next_texts`.
+    /// Context lines that become contiguously anchored when admitting `self.file.matches[self.texts]`.
+    ///
+    /// Any newly anchored context line must lie within `1..=context_lines` of the newly admitted
+    /// match with an unbroken chain of already-shown lines, collapsed dedup anchors, or new context
+    /// lines in between, so scanning outward from that match alone is `O(context_lines)` per step.
     fn collect_new_context(&self, next_texts: usize, context_lines: usize) -> (Vec<usize>, Size) {
         if context_lines == 0 {
             return (Vec::new(), Size::default());
         }
-        let mut added_set = BTreeSet::new();
+        let Some(new_match) = self.file.matches.get(next_texts.saturating_sub(1)) else {
+            return (Vec::new(), Size::default());
+        };
+        let mut added = Vec::new();
         let mut added_size = Size::default();
-        for distance in 1..=context_lines {
-            for matched in self.file.matches.iter().take(next_texts) {
-                let before = matched.number.checked_sub(distance);
-                let candidates = [before, Some(matched.number + distance)];
-                for number in candidates.into_iter().flatten() {
-                    let Some(line) = self.file.contexts.get(&number) else {
-                        continue;
-                    };
-                    if self.contexts.contains(&number)
-                        || added_set.contains(&number)
-                        || !self.has_contiguous_anchor_path_with(
-                            next_texts,
-                            &added_set,
-                            matched.number,
-                            number,
-                        )
-                    {
-                        continue;
-                    }
-                    added_set.insert(number);
+        for backward in [true, false] {
+            for distance in 1..=context_lines {
+                let Some(number) = (if backward {
+                    new_match.number.checked_sub(distance)
+                } else {
+                    new_match.number.checked_add(distance)
+                }) else {
+                    break;
+                };
+                if self.contexts.contains(&number)
+                    || self.admitted_matches.contains(&number)
+                    || self.file.collapsed_match_lines.contains(&number)
+                {
+                    continue;
+                }
+                if let Some(line) = self.file.contexts.get(&number) {
+                    added.push(number);
                     added_size += Size::of(&line.text);
+                } else {
+                    break;
                 }
             }
         }
-        (added_set.into_iter().collect(), added_size)
+        (added, added_size)
     }
 
     fn render(&self) -> String {
@@ -352,6 +331,7 @@ impl MatchSection {
             .map(|file| Pick {
                 file,
                 texts: 0,
+                admitted_matches: HashSet::new(),
                 contexts: BTreeSet::new(),
                 can_grow: !file.matches.is_empty(),
             })
@@ -378,6 +358,9 @@ impl MatchSection {
                 }
                 used = grown;
                 texts += 1;
+                if let Some(admitted) = pick.file.matches.get(pick.texts) {
+                    pick.admitted_matches.insert(admitted.number);
+                }
                 pick.texts = next_texts;
                 pick.contexts.extend(new_contexts);
                 pick.can_grow = pick.texts < pick.file.matches.len();
@@ -609,5 +592,83 @@ mod tests {
         assert!(s.compact_size(8).bytes < Size::of(&s.wanted_text()).bytes);
         s.max_text = 2;
         assert_eq!(s.scaled_max_text(8), 2);
+    }
+
+    #[test]
+    fn large_context_full_text_scales_linearly_and_bridges_collapsed_anchors() {
+        // 500 spaced matches with context_lines = 20 exercises `full_text` without quadratic rescan.
+        let mut lines = Vec::new();
+        for index in 0..500usize {
+            let center = 50 + index * 50;
+            for line_no in (center - 20)..=(center + 20) {
+                let is_match = line_no == center;
+                lines.push(SearchLine {
+                    line_number: line_no,
+                    text: format!("let v_{line_no} = 1;"),
+                    is_match,
+                    match_start: is_match.then_some(4),
+                    match_end: is_match.then_some(5),
+                });
+            }
+        }
+        let wide = MatchSection {
+            header: "## Query 1 [text] v_".to_owned(),
+            files: vec![FileLines::new(&FileMatches {
+                file: "src/wide.rs".to_owned(),
+                lines,
+                count: None,
+                encoding: None,
+                is_generated_header: false,
+            })],
+            is_capped: false,
+            context_lines: 20,
+            max_text: 40,
+            footer: String::new(),
+        };
+        let full = wide.full_text();
+        assert!(full.contains("  30- let v_30 = 1;"));
+        assert!(full.contains("  50: let v_50 = 1;"));
+        assert!(full.contains("  25020- let v_25020 = 1;"));
+
+        // Contiguous anchor bridging through a collapsed dedup line still anchors context beyond it.
+        let bridged = FileLines::from_prepared(
+            &FileMatches {
+                file: "src/bridge.rs".to_owned(),
+                lines: vec![
+                    SearchLine {
+                        line_number: 10,
+                        text: "hit_a".to_owned(),
+                        is_match: true,
+                        match_start: Some(0),
+                        match_end: Some(5),
+                    },
+                    SearchLine {
+                        line_number: 12,
+                        text: "ctx_after_collapsed".to_owned(),
+                        is_match: false,
+                        match_start: None,
+                        match_end: None,
+                    },
+                ],
+                count: None,
+                encoding: None,
+                is_generated_header: false,
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+            BTreeSet::from([11usize]),
+            None,
+        );
+        let bridged_section = MatchSection {
+            header: "## Query 1".to_owned(),
+            files: vec![bridged],
+            is_capped: false,
+            context_lines: 2,
+            max_text: 10,
+            footer: String::new(),
+        };
+        let rendered = bridged_section.full_text();
+        assert!(rendered.contains("  10: hit_a"));
+        assert!(rendered.contains("  12- ctx_after_collapsed"));
     }
 }
