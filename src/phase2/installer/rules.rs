@@ -21,10 +21,10 @@ use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
 };
 use crate::utils::swarm_rules::{
-    SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
-    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, acquire_swarm_rules_lock,
-    has_live_worktree_using_exclude_entry, is_safe_git_exclude_path, lock_git_exclude,
-    strip_exclude_entry, strip_marked_block,
+    GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
+    SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
+    SwarmRulesLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
+    strip_exclude_entry, strip_marked_block, try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -43,12 +43,15 @@ pub struct SkippedLocalRule {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SwarmCleanupSummary {
     pub cleaned_files: usize,
     pub deleted_files: usize,
     pub cleaned_excludes: usize,
+    /// Tracked entries that a later run has to clean.
     pub remaining_entries: usize,
+    /// One line for each path that still has something in place, with the cause.
+    pub problems: Vec<String>,
 }
 
 pub fn parse_rules_profile_value(raw: &str) -> Option<&'static str> {
@@ -444,19 +447,20 @@ pub fn inspect_swarm_rules_status() -> Value {
     out
 }
 
+/// The lines of a cleanup report that a message shows. It only counts the others.
+const MAX_LISTED_CLEANUP_PROBLEMS: usize = 8;
+
 /// Remove the Swarm CLI blocks that session starts wrote into workspaces.
 ///
 /// Each Gemini home tracks the blocks it wrote. `every_home` also covers the homes that
 /// follow the settings of this one: `~/.gemini` and the isolated ACP profiles.
-pub fn cleanup_tracked_swarm_rules(every_home: bool) -> SwarmCleanupSummary {
-    let (summary, result) = cleanup_status(every_home);
-    if let Err(message) = result {
-        eprintln!("{message}");
-    }
-    summary
-}
-
-pub(super) fn cleanup_status(every_home: bool) -> (SwarmCleanupSummary, Result<(), String>) {
+///
+/// The error names every path that still has something in place and gives the cause. It ends
+/// with `retry_command` when a later run of that command can finish the cleanup.
+pub(super) fn cleanup_status(
+    every_home: bool,
+    retry_command: &str,
+) -> (SwarmCleanupSummary, Result<(), String>) {
     let mut homes = Vec::from_iter(resolve_agy_fast_cache_dir(
         None::<&GeminiHomeEnv>,
         None,
@@ -475,26 +479,49 @@ pub(super) fn cleanup_status(every_home: bool) -> (SwarmCleanupSummary, Result<(
     let mut failed_homes = 0;
     let mut seen = HashSet::new();
     for home in homes {
-        if seen.insert(home.cache_dir.clone()) {
-            let Ok(cleaned) = cleanup_tracked_home(&home) else {
+        if !seen.insert(home.cache_dir.clone()) {
+            continue;
+        }
+        match cleanup_tracked_home(&home) {
+            Ok(cleaned) => {
+                total.cleaned_files += cleaned.cleaned_files;
+                total.deleted_files += cleaned.deleted_files;
+                total.cleaned_excludes += cleaned.cleaned_excludes;
+                total.remaining_entries += cleaned.remaining_entries;
+                total.problems.extend(cleaned.problems);
+            }
+            Err(error) => {
                 failed_homes += 1;
-                continue;
-            };
-            total.cleaned_files += cleaned.cleaned_files;
-            total.deleted_files += cleaned.deleted_files;
-            total.cleaned_excludes += cleaned.cleaned_excludes;
-            total.remaining_entries += cleaned.remaining_entries;
+                total.problems.push(error.to_string());
+            }
         }
     }
-    let status = if failed_homes > 0 || total.remaining_entries > 0 {
-        Err(format!(
-            "Swarm CLI rules cleanup is incomplete ({failed_homes} unavailable home(s), {} pending entries in accessible homes). Check file access and retry after other sessions finish.",
-            total.remaining_entries
-        ))
-    } else {
-        Ok(())
-    };
+    let retry = (failed_homes > 0 || total.remaining_entries > 0).then_some(retry_command);
+    let status = cleanup_report(&total.problems, retry);
     (total, status)
+}
+
+fn cleanup_report(problems: &[String], retry_command: Option<&str>) -> Result<(), String> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let mut lines = vec!["Swarm CLI rules cleanup is incomplete:".to_owned()];
+    lines.extend(
+        problems
+            .iter()
+            .take(MAX_LISTED_CLEANUP_PROBLEMS)
+            .map(|problem| format!("  - {problem}")),
+    );
+    if problems.len() > MAX_LISTED_CLEANUP_PROBLEMS {
+        lines.push(format!(
+            "  - and {} more",
+            problems.len() - MAX_LISTED_CLEANUP_PROBLEMS
+        ));
+    }
+    if let Some(command) = retry_command {
+        lines.push(format!("Fix these, then run '{command}' again."));
+    }
+    Err(lines.join("\n"))
 }
 
 fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanupSummary> {
@@ -508,124 +535,204 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
         {
             return Ok(s);
         }
-        return Err(ErrorKind::PermissionDenied.into());
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{}: not a private folder of this user, so agy-fast did not read the Swarm rules state in it. Check its owner and that no part of the path is a link.",
+                home.cache_dir.display()
+            ),
+        ));
     };
     // Each home is locked and released separately, including across aliased profiles.
-    let _guard = acquire_swarm_rules_lock(&safe).ok_or(ErrorKind::WouldBlock)?;
+    let _guard = try_acquire_swarm_rules_lock(&safe).map_err(|miss| match miss {
+        SwarmRulesLockError::Busy(lock) => Error::new(
+            ErrorKind::WouldBlock,
+            format!(
+                "{}: held by another agy-fast process. Wait for it to finish.",
+                lock.display()
+            ),
+        ),
+        SwarmRulesLockError::Unusable(cause) => Error::other(cause),
+    })?;
     let sp = safe.join(SWARM_RULES_STATE_FILENAME);
+    let at_state =
+        |kind: ErrorKind, cause: String| Error::new(kind, format!("{}: {cause}", sp.display()));
+    let not_state = |detail: &dyn std::fmt::Display| {
+        at_state(
+            ErrorKind::InvalidData,
+            format!(
+                "not valid Swarm rules state ({detail}), so agy-fast cannot tell which workspaces it lists. Move the file away to start again."
+            ),
+        )
+    };
     let raw = match read_file_nofollow_bounded_string(&sp, SPILL_CONFIG_MAX_BYTES * 4, true) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(s),
-        result => result?,
+        Err(e) => return Err(at_state(e.kind(), format!("could not be read ({e})."))),
+        Ok(raw) => raw,
     };
-    let mut state: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
-    if state.get("version").is_some_and(|v| v != 1) {
-        return Err(ErrorKind::InvalidData.into());
+    let mut state: Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| not_state(&e))?;
+    match state.get("version") {
+        None => {}
+        Some(version) if *version == 1 => {}
+        // A newer agy-fast owns this file. Its records must survive an older binary.
+        Some(version) if version.as_u64().is_some_and(|v| v > 1) => {
+            return Err(at_state(
+                ErrorKind::InvalidData,
+                format!(
+                    "written by a newer agy-fast (state version {version}). Update agy-fast first."
+                ),
+            ));
+        }
+        Some(version) => return Err(not_state(&format_args!("version {version}"))),
     }
     let entries = state
         .get_mut("entries")
         .and_then(Value::as_array_mut)
-        .ok_or(ErrorKind::InvalidData)?;
+        .ok_or_else(|| not_state(&"no entries list"))?;
     // Clean the tracked workspaces first. One may be the last user of a detached exclusion.
-    entries.sort_by_key(|entry| entry.get("filePath").and_then(Value::as_str) == Some(""));
+    entries.sort_by_key(|entry| {
+        entry
+            .get("filePath")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    });
     let mut rem = Vec::new();
     for entry in entries.drain(..) {
-        let Some(fp_s) = entry.get("filePath").and_then(Value::as_str) else {
-            rem.push(entry);
-            continue;
-        };
-        let (fp, created) = (
-            Path::new(fp_s),
-            entry
-                .get("createdFile")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let ok: Result<(), ()> = (|| {
-            let exclude = entry
-                .get("excludePath")
-                .and_then(Value::as_str)
-                .map(Path::new);
-            let repo_guard = match exclude {
-                Some(path)
-                    if !fs::symlink_metadata(path)
-                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
-                {
-                    Some(lock_git_exclude(path).ok_or(())?)
-                }
-                _ => None,
-            };
-            // A detached exclusion belongs to a previous workspace at this path.
-            let has_file = if fp_s.is_empty() {
-                if exclude.is_none() {
-                    return Err(());
-                }
-                false
-            } else {
-                match fs::symlink_metadata(fp) {
-                    Ok(st) if st.is_file() => true,
-                    Err(e) if e.kind() == ErrorKind::NotFound => false,
-                    _ => return Err(()),
-                }
-            };
-            if has_file {
-                let raw = read_file_nofollow_bounded_string(fp, MAX_CONFIG_FILE_BYTES, false)
-                    .map_err(|_| ())?;
-                let res =
-                    strip_marked_block(&raw, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
-                if res.removed {
-                    if created && res.is_empty {
-                        fs::remove_file(fp).map_err(|_| ())?;
-                        s.deleted_files += 1;
-                    } else {
-                        write_file_atomically(fp, &res.content, None).map_err(|_| ())?;
-                        s.cleaned_files += 1;
-                    }
-                }
+        match clean_tracked_entry(&entry, &mut s) {
+            Ok(None) => {}
+            Ok(Some(left_in_place)) => s.problems.push(left_in_place),
+            Err(pending) => {
+                s.problems.push(pending);
+                rem.push(entry);
             }
-            if let (Some(ep), Some(_lock)) = (exclude, repo_guard) {
-                if !is_safe_git_exclude_path(ep) {
-                    return Err(());
-                }
-                let ex = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
-                    .map_err(|_| ())?;
-                let item = entry
-                    .get("excludeEntry")
-                    .and_then(Value::as_str)
-                    .map_or("", str::trim);
-                let (changed, next) = if item.is_empty() {
-                    let r =
-                        strip_marked_block(&ex, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
-                    (r.removed, r.content)
-                } else {
-                    strip_exclude_entry(&ex, item)
-                };
-                if changed {
-                    if (!has_file
-                        && !item.is_empty()
-                        && has_live_worktree_using_exclude_entry(ep, item))
-                        || !is_safe_git_exclude_path(ep)
-                    {
-                        return Err(());
-                    }
-                    write_file_atomically(ep, &next, None).map_err(|_| ())?;
-                    s.cleaned_excludes += 1;
-                }
-            }
-            Ok(())
-        })();
-        if ok.is_err() {
-            rem.push(entry);
         }
     }
     s.remaining_entries = rem.len();
     if rem.is_empty() {
-        fs::remove_file(&sp)?;
+        fs::remove_file(&sp)
+            .map_err(|e| at_state(e.kind(), format!("could not be deleted ({e}).")))?;
     } else {
         *entries = rem;
         let txt = serde_json::to_string(&state)?;
-        write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600)).map_err(Error::other)?;
+        write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600))
+            .map_err(|e| at_state(ErrorKind::Other, format!("could not be updated ({e}).")))?;
     }
     Ok(s)
+}
+
+/// Whether nothing is at the path that gave `error`: it is missing, or a folder on the way to
+/// it is missing or became a file.
+fn is_gone(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Cleans the workspace file and the Git exclusion of one tracked entry.
+///
+/// `Ok(Some(_))` names what agy-fast left in place for good. The entry is released then,
+/// because no later run could clean it. `Err(_)` says why the entry stays for a later run.
+fn clean_tracked_entry(
+    entry: &Value,
+    s: &mut SwarmCleanupSummary,
+) -> Result<Option<String>, String> {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str);
+    let failed = |path: &Path, what: &str, cause: &dyn std::fmt::Display| {
+        format!("{}: {what} ({cause}).", path.display())
+    };
+    let not_git_exclude = |path: &Path| {
+        format!(
+            "{}: not a regular file in a Git folder, so agy-fast did not change it.",
+            path.display()
+        )
+    };
+    let exclude = text("excludePath").map(Path::new);
+    let repo_guard = match exclude {
+        Some(path) if !fs::symlink_metadata(path).is_err_and(|e| is_gone(&e)) => {
+            Some(try_lock_git_exclude(path).map_err(|miss| match miss {
+                GitExcludeLockError::NotGitExclude => not_git_exclude(path),
+                GitExcludeLockError::Busy => format!(
+                    "{}: another agy-fast process is changing it. Wait for it to finish.",
+                    path.display()
+                ),
+                GitExcludeLockError::Unusable(lock, e) => failed(&lock, "could not be opened", &e),
+            })?)
+        }
+        _ => None,
+    };
+    // A detached exclusion belongs to a previous workspace at this path, and has no file.
+    let file = text("filePath").filter(|fp| !fp.is_empty()).map(Path::new);
+    let mut left_in_place = None;
+    // Whether the entry's own path still holds something, which its exclusion then covers.
+    let mut occupied = false;
+    if let Some(fp) = file {
+        match fs::symlink_metadata(fp) {
+            Ok(st) if st.is_file() => {
+                occupied = true;
+                let raw = read_file_nofollow_bounded_string(fp, MAX_CONFIG_FILE_BYTES, false)
+                    .map_err(|e| failed(fp, "could not be read", &e))?;
+                let res =
+                    strip_marked_block(&raw, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
+                if res.removed {
+                    let created = entry.get("createdFile").and_then(Value::as_bool);
+                    if created == Some(true) && res.is_empty {
+                        fs::remove_file(fp).map_err(|e| failed(fp, "could not be deleted", &e))?;
+                        s.deleted_files += 1;
+                    } else {
+                        write_file_atomically(fp, &res.content, None)
+                            .map_err(|e| failed(fp, "could not be changed", &e))?;
+                        s.cleaned_files += 1;
+                    }
+                }
+            }
+            Err(e) if is_gone(&e) => {}
+            // agy-fast does not write through a link, and no retry changes what this path is.
+            Ok(st) => {
+                occupied = true;
+                let kind = if st.file_type().is_symlink() {
+                    "symbolic link"
+                } else if st.is_dir() {
+                    "directory"
+                } else {
+                    "special file"
+                };
+                left_in_place = Some(format!(
+                    "{}: now a {kind}, so agy-fast left it alone and no longer tracks it. If the Swarm block is still in it, delete the lines from '{SWARM_RULES_START_MARKER}' to '{SWARM_RULES_END_MARKER}' by hand.",
+                    fp.display()
+                ));
+            }
+            Err(e) => return Err(failed(fp, "could not be inspected", &e)),
+        }
+    }
+    if let (Some(ep), Some(_lock)) = (exclude, repo_guard) {
+        if !is_safe_git_exclude_path(ep) {
+            return Err(not_git_exclude(ep));
+        }
+        let ex = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
+            .map_err(|e| failed(ep, "could not be read", &e))?;
+        let item = text("excludeEntry").map_or("", str::trim);
+        let (changed, next) = if item.is_empty() {
+            let r = strip_marked_block(&ex, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+            (r.removed, r.content)
+        } else {
+            strip_exclude_entry(&ex, item)
+        };
+        if changed {
+            if !occupied && !item.is_empty() && has_live_worktree_using_exclude_entry(ep, item) {
+                return Err(format!(
+                    "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",
+                    ep.display()
+                ));
+            }
+            if !is_safe_git_exclude_path(ep) {
+                return Err(not_git_exclude(ep));
+            }
+            write_file_atomically(ep, &next, None)
+                .map_err(|e| failed(ep, "could not be changed", &e))?;
+            s.cleaned_excludes += 1;
+        }
+    }
+    Ok(left_in_place)
 }
 
 #[cfg(test)]
@@ -717,6 +824,28 @@ mod tests {
         assert_eq!(fs::read_to_string(exclude)?.trim(), "");
         assert!(!sp.exists());
         Ok(())
+    }
+
+    #[test]
+    fn cleanup_report_lists_each_problem_and_asks_for_a_retry_only_when_one_can_help() {
+        assert_eq!(cleanup_report(&[], Some("agy-fast uninstall")), Ok(()));
+        let one = ["/w/GEMINI.md: now a directory".to_owned()];
+        assert_eq!(
+            cleanup_report(&one, None),
+            Err(
+                "Swarm CLI rules cleanup is incomplete:\n  - /w/GEMINI.md: now a directory"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            cleanup_report(&one, Some("agy-fast uninstall")),
+            Err("Swarm CLI rules cleanup is incomplete:\n  - /w/GEMINI.md: now a directory\nFix these, then run 'agy-fast uninstall' again.".to_owned())
+        );
+        let many: Vec<String> = (1..=10).map(|n| format!("problem {n},")).collect();
+        let text = cleanup_report(&many, None).err().unwrap_or_default();
+        assert!(text.contains("problem 8,"), "{text}");
+        assert!(!text.contains("problem 9,"), "{text}");
+        assert!(text.ends_with("\n  - and 2 more"), "{text}");
     }
 
     #[test]

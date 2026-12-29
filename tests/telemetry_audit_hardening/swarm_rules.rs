@@ -809,5 +809,7 @@ async fn swarm_rules_lock_timeout_leaves_rules_unwritten_and_retryable() -> Test
     Ok(())
 }
 
+#[path = "swarm_rules/cleanup.rs"]
+mod cleanup;
 #[path = "swarm_rules/registration.rs"]
 mod registration;

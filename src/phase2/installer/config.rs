@@ -575,17 +575,8 @@ pub(super) fn finish_action<T>(
 }
 
 fn cleanup_after_config() -> (rules::SwarmCleanupSummary, Result<(), String>) {
-    let (summary, result) = rules::cleanup_status(true);
-    (
-        summary,
-        result.map_err(|e| {
-            format!("Config saved. {e} Run 'agy-fast config --swarm-rules off' to retry.")
-        }),
-    )
-}
-
-pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
-    run_config_command(opts, &mut None)
+    let (summary, result) = rules::cleanup_status(true, "agy-fast config --swarm-rules off");
+    (summary, result.map_err(|e| format!("Config saved. {e}")))
 }
 
 pub(super) fn run_config_command(

@@ -200,19 +200,41 @@ pub(super) fn write_rules_if_unchanged(
     }
 }
 
+/// Why [`try_lock_git_exclude`] did not take the lock of a repository.
+#[derive(Debug)]
+pub(crate) enum GitExcludeLockError {
+    /// The path is not `info/exclude` below a real Git directory.
+    NotGitExclude,
+    /// Another process holds the lock.
+    Busy,
+    /// The lock file at this path cannot be opened.
+    Unusable(PathBuf, std::io::Error),
+}
+
 // Independent cache homes can publish into the same repository. Use a nonblocking
 // repository lock inside the home lock, and leave the Git directory mode untouched.
-pub(crate) fn lock_git_exclude(path: &Path) -> Option<crate::utils::fs_utils::HeldFileLock> {
-    let info = path.parent()?;
-    let git = info.parent()?;
-    if path.file_name()? != "exclude"
-        || info.file_name()? != "info"
-        || !is_real_dir(git)
-        || !is_valid_git_head(git)
-    {
-        return None;
+pub(crate) fn try_lock_git_exclude(
+    path: &Path,
+) -> Result<crate::utils::fs_utils::HeldFileLock, GitExcludeLockError> {
+    let git = path
+        .parent()
+        .filter(|info| {
+            path.file_name() == Some(OsStr::new("exclude"))
+                && info.file_name() == Some(OsStr::new("info"))
+        })
+        .and_then(Path::parent)
+        .filter(|git| is_real_dir(git) && is_valid_git_head(git))
+        .ok_or(GitExcludeLockError::NotGitExclude)?;
+    let lock = git.join("agy-fast-swarm-rules.lock");
+    match crate::utils::fs_utils::try_file_lock(&lock, true) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => Err(GitExcludeLockError::Busy),
+        Err(error) => Err(GitExcludeLockError::Unusable(lock, error)),
     }
-    crate::utils::fs_utils::try_file_lock(&git.join("agy-fast-swarm-rules.lock"), true).ok()?
+}
+
+pub(crate) fn lock_git_exclude(path: &Path) -> Option<crate::utils::fs_utils::HeldFileLock> {
+    try_lock_git_exclude(path).ok()
 }
 
 pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult {
@@ -508,19 +530,69 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
     false
 }
 
-/// Drops tracked entries whose workspace directory and rules file are both missing (`NotFound`)
-/// and removes any managed `.git/info/exclude` lines that no surviving entry or
-/// `protected_exclude` still references.
+/// What the disk says about the workspace of a tracked entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    /// The folder or its rules file is there, or cannot be inspected.
+    Present,
+    /// The folder is gone and its parent still holds something else: somebody deleted it.
+    Deleted,
+    /// The folder is gone together with its parent, or the parent is empty. A volume that is
+    /// away looks like this, and the workspace comes back with it.
+    Unreachable,
+}
+
+fn workspace_on_disk(entry: &SwarmRulesTrackedEntry) -> Workspace {
+    if !(is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path)) {
+        return Workspace::Present;
+    }
+    let parent_holds_something = Path::new(&entry.workspace_dir)
+        .parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))));
+    if parent_holds_something {
+        Workspace::Deleted
+    } else {
+        Workspace::Unreachable
+    }
+}
+
+/// Drops the tracked entries that have nothing left to clean, and removes any managed
+/// `.git/info/exclude` lines that no surviving entry or `protected_exclude` still references.
+///
+/// An entry goes when its workspace was deleted, or when it only holds an exclusion that can
+/// now be removed. An entry whose workspace is unreachable stays, because a missing folder is
+/// no proof that its rules file is gone: only when more than `room` entries would remain do
+/// the oldest unreachable ones, which are last in the list, make way for a new workspace.
 pub(super) fn prune_stale_tracked_entries_sync(
     entries: Vec<SwarmRulesTrackedEntry>,
     protected_exclude: Option<(&str, &str)>,
+    room: usize,
 ) -> Vec<SwarmRulesTrackedEntry> {
+    let mut on_disk: Vec<Workspace> = entries
+        .iter()
+        .map(|entry| {
+            if entry.is_exclude_only() {
+                Workspace::Deleted
+            } else {
+                workspace_on_disk(entry)
+            }
+        })
+        .collect();
+    let staying = on_disk
+        .iter()
+        .filter(|state| **state != Workspace::Deleted)
+        .count();
+    on_disk
+        .iter_mut()
+        .rev()
+        .filter(|state| **state == Workspace::Unreachable)
+        .take(staying.saturating_sub(room))
+        .for_each(|state| *state = Workspace::Deleted);
     let mut surviving = Vec::with_capacity(entries.len());
     let mut dead = Vec::new();
-    for entry in entries {
-        if entry.is_exclude_only()
-            || (is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path))
-        {
+    for (entry, state) in entries.into_iter().zip(on_disk) {
+        if state == Workspace::Deleted {
             dead.push(entry);
         } else {
             surviving.push(entry);
@@ -614,18 +686,48 @@ mod tests {
             updated_at: "2026-01-01T00:00:00.000Z".into(),
         };
         std::fs::write(&added.exclude_path, [0xff])?;
-        let pending = prune_stale_tracked_entries_sync(vec![entry.clone(), entry.clone()], None);
+        let pending =
+            prune_stale_tracked_entries_sync(vec![entry.clone(), entry.clone()], None, usize::MAX);
         assert_eq!(pending, [entry]);
         assert_eq!(std::fs::read(&added.exclude_path)?, [0xff]);
         std::fs::write(&added.exclude_path, &original)?;
         let guard = lock_git_exclude(&added.exclude_path)
             .ok_or_else(|| std::io::Error::other("missing repository lock"))?;
-        let retry = prune_stale_tracked_entries_sync(pending, None);
+        let retry = prune_stale_tracked_entries_sync(pending, None, usize::MAX);
         assert_eq!(retry.len(), 1);
         assert_eq!(std::fs::read(&added.exclude_path)?, original);
         drop(guard);
-        assert_eq!(prune_stale_tracked_entries_sync(retry, None).len(), 0);
+        assert_eq!(
+            prune_stale_tracked_entries_sync(retry, None, usize::MAX).len(),
+            0
+        );
         assert_eq!(std::fs::read_to_string(&added.exclude_path)?, "");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclude_lock_refuses_a_linked_lock_file_and_a_folder_that_is_not_git() -> std::io::Result<()>
+    {
+        let repo = tempfile::tempdir()?;
+        let exclude = repo.path().join("info/exclude");
+        std::fs::create_dir(repo.path().join("info"))?;
+        // No HEAD yet: this is not a Git directory, so nothing may be created in it.
+        assert!(matches!(
+            try_lock_git_exclude(&exclude),
+            Err(GitExcludeLockError::NotGitExclude)
+        ));
+        assert!(!repo.path().join("agy-fast-swarm-rules.lock").exists());
+
+        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
+        let outside = repo.path().join("outside");
+        std::os::unix::fs::symlink(&outside, repo.path().join("agy-fast-swarm-rules.lock"))?;
+        assert!(matches!(
+            try_lock_git_exclude(&exclude),
+            Err(GitExcludeLockError::Unusable(..))
+        ));
+        assert!(lock_git_exclude(&exclude).is_none());
+        assert!(!outside.exists());
         Ok(())
     }
 

@@ -107,7 +107,11 @@ EOF
 
 Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup snapshot. They do read the workspace `GEMINI.md`. With `agy-fast config --swarm-rules on`, each session start keeps a short marked block there that gives workers the `agy-fast-mcp --cli` commands. In a Git repository, a new `GEMINI.md` is added to `.git/info/exclude`. Plan-mode sessions and folders without write access get no block. `agy-fast config --swarm-rules off` and `agy-fast uninstall` remove the blocks.
 
-When several profiles use the same repository, they coordinate changes to Git exclusions through `agy-fast-swarm-rules.lock` in the shared Git directory. If cleanup cannot finish, the command exits with code 1. The setting is already saved. With `--json`, check `swarmRulesCleanupNote`. Check file access, close other sessions and repeat `agy-fast config --swarm-rules off` to retry cleanup.
+When several profiles use the same repository, they coordinate changes to Git exclusions through `agy-fast-swarm-rules.lock` in the shared Git directory. That file and `swarm-rules-state.lock` in the cache directory stay in place after cleanup.
+
+If cleanup cannot finish, the command exits with code 1. This applies to `agy-fast config`, to `agy-fast uninstall`, and to `agy-fast install` and `agy-fast update` with `--swarm-rules off`. The setting is already saved. The message names each path that still has something in place and gives the cause. With `--json`, read it in `swarmRulesCleanupNote`. When a later run can finish the cleanup, the message ends with the command to repeat. A `GEMINI.md` that became a symbolic link or a directory is reported once. agy-fast does not write through a link, so it removes its Git exclusion, stops tracking the file and leaves the block for you to delete.
+
+agy-fast tracks up to 200 workspaces per profile. A workspace whose folder is missing keeps its record, because the volume that holds it can be away. The record goes when the folder was deleted, which agy-fast concludes when the parent folder still holds something else. When the list is full, the oldest records of unreachable workspaces make room for a new workspace. If none can go, the new workspace gets no block.
 
 ## Routing reminders
 

@@ -13,13 +13,14 @@ use serde_json::Value;
 mod git;
 mod state;
 pub use git::ensure_git_info_exclude_entry;
-use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
 pub(crate) use git::{
-    has_live_worktree_using_exclude_entry, is_safe_git_exclude_path, lock_git_exclude,
-    strip_exclude_entry,
+    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
+    strip_exclude_entry, try_lock_git_exclude,
 };
-pub(crate) use state::acquire_swarm_rules_lock;
+use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
+use state::acquire_swarm_rules_lock;
 use state::{CommitOutcome, commit_swarm_rules_sync};
+pub(crate) use state::{SwarmRulesLockError, try_acquire_swarm_rules_lock};
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, detect_utf16_bom, normalize_lexical,

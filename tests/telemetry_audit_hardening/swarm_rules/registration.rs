@@ -1,14 +1,14 @@
 use super::*;
 
-struct SyncFixture {
+pub(super) struct SyncFixture {
     _tmp: tempfile::TempDir,
-    home: std::path::PathBuf,
-    cache: std::path::PathBuf,
-    options: SwarmRulesSyncOptions,
+    pub(super) home: std::path::PathBuf,
+    pub(super) cache: std::path::PathBuf,
+    pub(super) options: SwarmRulesSyncOptions,
 }
 
 impl SyncFixture {
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let root = real_home(&tmp)?;
         let home = root.join("home");
@@ -43,12 +43,45 @@ impl SyncFixture {
         })
     }
 
-    fn gemini(&self) -> std::path::PathBuf {
+    pub(super) fn gemini(&self) -> std::path::PathBuf {
         self.options.workspace_dir.join("GEMINI.md")
     }
 
-    fn state(&self) -> std::path::PathBuf {
+    pub(super) fn state(&self) -> std::path::PathBuf {
         self.cache.join(SWARM_RULES_STATE_FILENAME)
+    }
+
+    /// Runs `agy-fast config --swarm-rules off --json` in this home, as a user does.
+    pub(super) fn disable(&self) -> std::io::Result<std::process::Output> {
+        Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env_remove("GEMINI_HOME")
+            .env_remove("AGY_FAST_CACHE_DIR")
+            .env_remove("AGY_FAST_SWARM_RULES")
+            .env("AGY_FAST_AUTO_UPDATE", "off")
+            .args(["config", "--swarm-rules", "off", "--json"])
+            .output()
+    }
+
+    /// Starts a session in another Git workspace of the same home.
+    pub(super) async fn sync_in(
+        &self,
+        workspace: &Path,
+    ) -> Result<SwarmRulesSyncStatus, Box<dyn std::error::Error>> {
+        fs::create_dir_all(workspace)?;
+        if !workspace.join(".git").exists() {
+            assert!(
+                git_cmd(workspace, &self.home)
+                    .args(["init", "-q"])
+                    .status()?
+                    .success()
+            );
+        }
+        let mut options = self.options.clone();
+        options.workspace_dir = workspace.to_path_buf();
+        Ok(sync_workspace_swarm_rules(&options).await.status)
     }
 
     async fn while_waiting(
@@ -240,18 +273,7 @@ async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> Te
         sync_workspace_swarm_rules(&f.options).await.status,
         SwarmRulesSyncStatus::Created
     );
-    let disable = || {
-        Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
-            .current_dir(&f.home)
-            .env("HOME", &f.home)
-            .env("USERPROFILE", &f.home)
-            .env_remove("GEMINI_HOME")
-            .env_remove("AGY_FAST_CACHE_DIR")
-            .env_remove("AGY_FAST_SWARM_RULES")
-            .env("AGY_FAST_AUTO_UPDATE", "off")
-            .args(["config", "--swarm-rules", "off", "--json"])
-            .output()
-    };
+    let disable = || f.disable();
     let lock = hold_exclusive_lock(&f.cache.join("swarm-rules-state.lock"))?;
     let busy = disable()?;
     drop(lock);
@@ -259,11 +281,11 @@ async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> Te
     let json: serde_json::Value = serde_json::from_slice(&busy.stdout)?;
     assert_eq!(json["ok"], false);
     assert_eq!(json["saved"]["swarmRules"], false);
-    assert!(
-        json["swarmRulesCleanupNote"]
-            .as_str()
-            .is_some_and(|s| s.contains("--swarm-rules off"))
-    );
+    let note = cleanup_note(&busy)?;
+    assert!(note.contains("--swarm-rules off"), "{note}");
+    // A busy lock is named as one, so the user knows that waiting is enough.
+    assert!(note.contains("swarm-rules-state.lock"), "{note}");
+    assert!(note.contains("another agy-fast process"), "{note}");
     assert!(f.state().exists());
     assert!(f.gemini().exists());
 
@@ -274,7 +296,11 @@ async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> Te
             .workspace_dir
             .join(".git/agy-fast-swarm-rules.lock"),
     )?;
-    assert_eq!(disable()?.status.code(), Some(1));
+    let repo_busy = disable()?;
+    assert_eq!(repo_busy.status.code(), Some(1), "{repo_busy:?}");
+    let note = cleanup_note(&repo_busy)?;
+    assert!(names_path(&note, "repo/.git/info/exclude"), "{note}");
+    assert!(note.contains("another agy-fast process"), "{note}");
     assert!(f.state().exists());
     assert!(f.gemini().exists());
     assert_eq!(fs::read(&exclude)?, original);
@@ -283,6 +309,9 @@ async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> Te
     fs::write(&exclude, [0xff])?;
     let partial = disable()?;
     assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    let note = cleanup_note(&partial)?;
+    assert!(names_path(&note, "repo/.git/info/exclude"), "{note}");
+    assert!(note.contains("could not be read"), "{note}");
     assert!(!f.gemini().exists());
     assert!(f.state().exists());
 
@@ -291,5 +320,112 @@ async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> Te
     assert!(retry.status.success(), "{retry:?}");
     assert!(!f.state().exists());
     assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+    Ok(())
+}
+
+/// Whether `note` names a path that ends in `tail`. The start of a recorded path and its
+/// separators differ between platforms, so compare the end with `/` as the separator.
+pub(super) fn names_path(note: &str, tail: &str) -> bool {
+    note.replace('\\', "/").contains(tail)
+}
+
+/// The `swarmRulesCleanupNote` of a `config --json` reply.
+pub(super) fn cleanup_note(
+    out: &std::process::Output,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    Ok(json["swarmRulesCleanupNote"]
+        .as_str()
+        .ok_or_else(|| format!("no swarmRulesCleanupNote in {json}"))?
+        .to_owned())
+}
+
+#[tokio::test]
+async fn swarm_rules_keep_the_record_while_the_parent_of_a_workspace_is_missing() -> TestResult {
+    check_absent_workspace_keeps_its_record(false).await
+}
+
+#[tokio::test]
+async fn swarm_rules_keep_the_record_while_the_parent_of_a_workspace_is_empty() -> TestResult {
+    check_absent_workspace_keeps_its_record(true).await
+}
+
+/// A volume that is away leaves its mount point missing or empty, and then comes back.
+/// A session that starts elsewhere in between must not forget the workspace on it.
+async fn check_absent_workspace_keeps_its_record(mount_point_stays: bool) -> TestResult {
+    let f = SyncFixture::new()?;
+    let root = f.home.parent().ok_or("fixture home has no parent")?;
+    let (volume, away) = (root.join("volume"), root.join("away"));
+    let workspace = volume.join("project");
+    assert_eq!(f.sync_in(&workspace).await?, SwarmRulesSyncStatus::Created);
+    let exclude = workspace.join(".git/info/exclude");
+    assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+
+    if mount_point_stays {
+        fs::create_dir(&away)?;
+        fs::rename(&workspace, away.join("project"))?;
+    } else {
+        fs::rename(&volume, &away)?;
+    }
+    assert_eq!(
+        sync_workspace_swarm_rules(&f.options).await.status,
+        SwarmRulesSyncStatus::Created
+    );
+    if mount_point_stays {
+        fs::rename(away.join("project"), &workspace)?;
+    } else {
+        fs::rename(&away, &volume)?;
+    }
+
+    let out = f.disable()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!workspace.join("GEMINI.md").exists());
+    assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+    assert!(!f.gemini().exists());
+    assert!(!f.state().exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_full_list_gives_the_oldest_unreachable_record_to_a_new_workspace() -> TestResult
+{
+    let f = SyncFixture::new()?;
+    let root = f.home.parent().ok_or("fixture home has no parent")?;
+    let tracked = |dir: &Path| SwarmRulesTrackedEntry {
+        workspace_dir: dir.to_string_lossy().into_owned(),
+        file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
+        created_file: true,
+        exclude_path: None,
+        exclude_entry: None,
+        updated_at: "2026-01-01T00:00:00.000Z".into(),
+    };
+    // The newest record is first. Both unreachable ones are older than every live one.
+    let mut entries = Vec::with_capacity(SWARM_RULES_MAX_TRACKED);
+    for i in 0..SWARM_RULES_MAX_TRACKED - 2 {
+        let live = root.join(format!("live-{i}"));
+        fs::create_dir(&live)?;
+        entries.push(tracked(&live));
+    }
+    let (newer, oldest) = (root.join("away/newer"), root.join("away/oldest"));
+    entries.extend([tracked(&newer), tracked(&oldest)]);
+    let seeded = SwarmRulesStateFile {
+        version: 1,
+        entries,
+    };
+    fs::write(f.state(), serde_json::to_string(&seeded)?)?;
+
+    assert_eq!(
+        sync_workspace_swarm_rules(&f.options).await.status,
+        SwarmRulesSyncStatus::Created
+    );
+    let saved: SwarmRulesStateFile = serde_json::from_slice(&fs::read(f.state())?)?;
+    let dirs: Vec<&str> = saved
+        .entries
+        .iter()
+        .map(|e| e.workspace_dir.as_str())
+        .collect();
+    assert_eq!(dirs.len(), SWARM_RULES_MAX_TRACKED);
+    assert!(dirs.contains(&&*newer.to_string_lossy()), "{dirs:?}");
+    assert!(!dirs.contains(&&*oldest.to_string_lossy()), "{dirs:?}");
     Ok(())
 }

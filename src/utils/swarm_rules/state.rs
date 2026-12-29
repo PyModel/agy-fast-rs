@@ -20,7 +20,18 @@ use super::{
 use crate::phase2::updater::{UpdateLockGuard, acquire_lock};
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
-pub(crate) fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<UpdateLockGuard> {
+/// Why [`try_acquire_swarm_rules_lock`] did not take the lock of a cache home.
+#[derive(Debug)]
+pub(crate) enum SwarmRulesLockError {
+    /// Another process held the lock at this path for the whole wait.
+    Busy(PathBuf),
+    /// The lock file cannot be used. The text names it and gives the cause.
+    Unusable(String),
+}
+
+pub(crate) fn try_acquire_swarm_rules_lock(
+    cache_dir: &Path,
+) -> Result<UpdateLockGuard, SwarmRulesLockError> {
     // Windows may already have spent 180 ms retrying a sharing violation inside acquire_lock.
     // Count that time toward the hook's wait budget too.
     const WAIT: Duration = Duration::from_millis(1500);
@@ -28,15 +39,21 @@ pub(crate) fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<UpdateLockGua
     let lock_path = cache_dir.join("swarm-rules-state.lock");
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(guard) = acquire_lock(&lock_path).ok()? {
-            return Some(guard);
+        if let Some(guard) = acquire_lock(&lock_path).map_err(SwarmRulesLockError::Unusable)? {
+            return Ok(guard);
         }
-        let left = deadline.checked_duration_since(Instant::now())?;
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(SwarmRulesLockError::Busy(lock_path));
+        };
         std::thread::sleep(POLL.min(left));
         if Instant::now() >= deadline {
-            return None;
+            return Err(SwarmRulesLockError::Busy(lock_path));
         }
     }
+}
+
+pub(crate) fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<UpdateLockGuard> {
+    try_acquire_swarm_rules_lock(cache_dir).ok()
 }
 
 fn load_state(path: &Path) -> Result<SwarmRulesStateFile, ()> {
@@ -130,6 +147,8 @@ fn register(
             .exclude_path
             .as_deref()
             .zip(entry.exclude_entry.as_deref()),
+        // The new entry takes one place.
+        SWARM_RULES_MAX_TRACKED - 1,
     );
     entries.insert(0, entry);
     SwarmRulesStateFile {
@@ -461,7 +480,10 @@ mod tests {
         );
         assert_eq!(pending.exclude_entry.as_deref(), Some("/GEMINI.md"));
         fs::remove_file(&path)?;
-        assert_eq!(prune_stale_tracked_entries_sync(saved.entries, None), prior);
+        assert_eq!(
+            prune_stale_tracked_entries_sync(saved.entries, None, SWARM_RULES_MAX_TRACKED),
+            prior
+        );
         assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
         Ok(())
     }
