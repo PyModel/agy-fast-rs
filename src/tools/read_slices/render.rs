@@ -738,7 +738,7 @@ pub(super) fn render_slices(
         .filter(|&bytes| bytes != 0)
         .reduce(|total, bytes| total + separator.len() + bytes)
         .unwrap_or(0);
-    crate::utils::telemetry::record_slice_answer_bytes(answer_bytes);
+    crate::utils::telemetry::record_answer_bytes(answer_bytes);
     crate::utils::telemetry::record_wire_clamped();
 
     let has_slices_or_symbols = !slices.is_empty() || !symbol_requests.is_empty();

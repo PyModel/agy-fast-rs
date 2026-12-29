@@ -107,6 +107,8 @@ EOF
 
 Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启动快照，但它们会读取工作区的 `GEMINI.md`。启用 `agy-fast config --swarm-rules on` 后，每次会话启动都会在其中维护一个简短的带标记区块，向工作智能体提供 `agy-fast-mcp --cli` 命令。在 Git 仓库中，新建的 `GEMINI.md` 会加入 `.git/info/exclude`。计划模式会话和没有写入权限的文件夹不会获得该区块。`agy-fast config --swarm-rules off` 和 `agy-fast uninstall` 会删除这些区块。
 
+当多个配置文件使用同一仓库时，它们会通过共享 Git 目录中的 `agy-fast-swarm-rules.lock` 协调对 Git 排除项的更改。 如果清理未能完成，命令会以退出码 1 结束。设置已保存。使用 `--json` 时，请查看 `swarmRulesCleanupNote`。请检查文件访问权限，关闭其他会话并再次运行 `agy-fast config --swarm-rules off` 以重试清理。
+
 ## 路由提醒
 
 在长会话中，模型可能会忘记 agy-fast 规则，又开始用 shell 命令搜索。`agy-fast-routing` 钩子会统计这类搜索。`PostToolUse` 会看到每次 `run_command` 和 agy-fast MCP 调用。只含一次只读搜索（例如 `rg`、`grep` 或 `git log`）的命令计一次，即使它把结果通过管道传给 `head` 或 `sort` 也是如此。包含两次或更多搜索的脚本已经是批量操作，不计数。调用 agy-fast 会把计数清零。累计 3 次搜索后，`PreInvocation` 会在下一次模型调用之前注入一条简短的系统消息。之后的提醒出现在第 6 次和第 12 次搜索之后，每个对话最多提醒 3 次。消息会指出 `batch_search` 和备用的 `agy-fast-mcp --cli`。如果 `agy` CLI 会话的技能可能隐藏 MCP 工具，则只指出 `--cli` 命令（见[故障排查](TROUBLESHOOTING.md)第 13 节）。如果计划模式会话的设置没有批准 agy-fast，则不会收到提醒（第 16 节）。

@@ -232,3 +232,64 @@ async fn swarm_rules_unsafe_exclude_still_guards_tracked_files() -> TestResult {
     assert_eq!(fs::read_to_string(f.gemini())?, "tracked\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn swarm_rules_partial_cleanup_reports_saved_setting_and_can_retry() -> TestResult {
+    let f = SyncFixture::new()?;
+    assert_eq!(
+        sync_workspace_swarm_rules(&f.options).await.status,
+        SwarmRulesSyncStatus::Created
+    );
+    let disable = || {
+        Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+            .current_dir(&f.home)
+            .env("HOME", &f.home)
+            .env("USERPROFILE", &f.home)
+            .env_remove("GEMINI_HOME")
+            .env_remove("AGY_FAST_CACHE_DIR")
+            .env_remove("AGY_FAST_SWARM_RULES")
+            .env("AGY_FAST_AUTO_UPDATE", "off")
+            .args(["config", "--swarm-rules", "off", "--json"])
+            .output()
+    };
+    let lock = hold_exclusive_lock(&f.cache.join("swarm-rules-state.lock"))?;
+    let busy = disable()?;
+    drop(lock);
+    assert_eq!(busy.status.code(), Some(1), "{busy:?}");
+    let json: serde_json::Value = serde_json::from_slice(&busy.stdout)?;
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["saved"]["swarmRules"], false);
+    assert!(
+        json["swarmRulesCleanupNote"]
+            .as_str()
+            .is_some_and(|s| s.contains("--swarm-rules off"))
+    );
+    assert!(f.state().exists());
+    assert!(f.gemini().exists());
+
+    let exclude = f.options.workspace_dir.join(".git/info/exclude");
+    let original = fs::read(&exclude)?;
+    let repo_lock = hold_exclusive_lock(
+        &f.options
+            .workspace_dir
+            .join(".git/agy-fast-swarm-rules.lock"),
+    )?;
+    assert_eq!(disable()?.status.code(), Some(1));
+    assert!(f.state().exists());
+    assert!(f.gemini().exists());
+    assert_eq!(fs::read(&exclude)?, original);
+    drop(repo_lock);
+
+    fs::write(&exclude, [0xff])?;
+    let partial = disable()?;
+    assert_eq!(partial.status.code(), Some(1), "{partial:?}");
+    assert!(!f.gemini().exists());
+    assert!(f.state().exists());
+
+    fs::write(&exclude, original)?;
+    let retry = disable()?;
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!f.state().exists());
+    assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+    Ok(())
+}

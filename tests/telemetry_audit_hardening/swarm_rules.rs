@@ -29,6 +29,7 @@ fn git_cmd(cwd: &Path, home: &Path) -> Command {
     }
     cmd.current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("HOME", home)
         .env("USERPROFILE", home);
     cmd
@@ -489,6 +490,15 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
 #[tokio::test]
 async fn swarm_rules_reused_workspace_path_prefers_new_repo_exclude_over_stale_record() -> TestResult
 {
+    check_reused_workspace(false).await
+}
+
+#[tokio::test]
+async fn swarm_rules_reused_workspace_retries_shared_old_exclusion() -> TestResult {
+    check_reused_workspace(true).await
+}
+
+async fn check_reused_workspace(shared: bool) -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = real_home(&tmp)?;
     let home = root.join("home");
@@ -513,6 +523,15 @@ async fn swarm_rules_reused_workspace_path_prefers_new_repo_exclude_over_stale_r
             .success()
     );
     let old_exclude = old_repo.join(".git/info/exclude");
+    fs::create_dir_all(old_repo.join(".git/info"))?;
+    fs::write(
+        &old_exclude,
+        format!("*.log\n{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
+    )?;
+    let old_sibling = old_repo.join("GEMINI.md");
+    if shared {
+        fs::write(&old_sibling, "# still in use\n")?;
+    }
     let new_info = reused_repo.join(".git/info");
     fs::create_dir_all(&new_info)?;
     let new_exclude = new_info.join("exclude");
@@ -551,13 +570,13 @@ async fn swarm_rules_reused_workspace_path_prefers_new_repo_exclude_over_stale_r
     env.insert("HOME".into(), home_str.clone());
     env.insert("USERPROFILE".into(), home_str);
 
-    let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+    let options = SwarmRulesSyncOptions {
         workspace_dir: reused_repo,
         plugin_dir: plugin,
         env: Some(env),
         force_enable: true,
-    })
-    .await;
+    };
+    let res = sync_workspace_swarm_rules(&options).await;
     assert_eq!(res.status, SwarmRulesSyncStatus::Created);
 
     let exclude_text = fs::read_to_string(&new_exclude)?;
@@ -589,6 +608,28 @@ async fn swarm_rules_reused_workspace_path_prefers_new_repo_exclude_over_stale_r
         saved_exclude.contains("reused-repo"),
         "expected reused-repo exclude, got {saved_exclude}"
     );
+    if shared {
+        assert!(fs::read_to_string(&old_exclude)?.contains("/GEMINI.md"));
+        let new_file = options.workspace_dir.join("GEMINI.md");
+        let before = fs::read(&new_file)?;
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(
+            saved
+                .entries
+                .iter()
+                .filter(|e| e.file_path == entry.file_path)
+                .count(),
+            1
+        );
+        fs::remove_file(old_sibling)?;
+        let retry = sync_workspace_swarm_rules(&options).await;
+        assert_eq!(retry.status, SwarmRulesSyncStatus::Unchanged);
+        assert_eq!(fs::read(new_file)?, before);
+    }
+    assert_eq!(fs::read_to_string(&old_exclude)?.trim(), "*.log");
+    assert_eq!(fs::read_to_string(&new_exclude)?, exclude_text);
+    let final_state: SwarmRulesStateFile = serde_json::from_slice(&fs::read(&state_path)?)?;
+    assert_eq!(final_state.entries, std::slice::from_ref(entry));
     Ok(())
 }
 

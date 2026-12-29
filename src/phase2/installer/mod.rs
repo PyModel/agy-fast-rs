@@ -136,7 +136,7 @@ fn dispatch_inner(args: &[String], json_mode: &mut Option<bool>) -> Result<u8, S
     match cmd {
         "install" => install::run_install(&opts).map(|()| 0),
         "update" => update_cmd::run_update(&opts).map(|()| 0),
-        "config" => config::run_config(&opts).map(|()| 0),
+        "config" => config::run_config_command(&opts, json_mode).map(|()| 0),
         "swarm-brief" => rules::run_swarm_brief(&opts).map(|()| 0),
         "uninstall" => install::run_uninstall(&opts).map(|()| 0),
         "status" | "doctor" => {

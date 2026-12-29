@@ -14,7 +14,10 @@ mod git;
 mod state;
 pub use git::ensure_git_info_exclude_entry;
 use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
-pub(crate) use git::{is_safe_git_exclude_path, strip_exclude_entry};
+pub(crate) use git::{
+    has_live_worktree_using_exclude_entry, is_safe_git_exclude_path, lock_git_exclude,
+    strip_exclude_entry,
+};
 pub(crate) use state::acquire_swarm_rules_lock;
 use state::{CommitOutcome, commit_swarm_rules_sync};
 
@@ -57,6 +60,16 @@ pub struct SwarmRulesTrackedEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_entry: Option<String>,
     pub updated_at: String,
+}
+
+impl SwarmRulesTrackedEntry {
+    /// An outstanding Git exclusion with no workspace left to clean.
+    fn is_exclude_only(&self) -> bool {
+        self.workspace_dir.is_empty()
+            && self.file_path.is_empty()
+            && self.exclude_path.is_some()
+            && self.exclude_entry.is_some()
+    }
 }
 
 /// On-disk JSON state file (`swarm-rules-state.json`).

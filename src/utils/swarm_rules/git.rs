@@ -200,6 +200,21 @@ pub(super) fn write_rules_if_unchanged(
     }
 }
 
+// Independent cache homes can publish into the same repository. Use a nonblocking
+// repository lock inside the home lock, and leave the Git directory mode untouched.
+pub(crate) fn lock_git_exclude(path: &Path) -> Option<std::fs::File> {
+    let info = path.parent()?;
+    let git = info.parent()?;
+    if path.file_name()? != "exclude"
+        || info.file_name()? != "info"
+        || !is_real_dir(git)
+        || !is_valid_git_head(git)
+    {
+        return None;
+    }
+    crate::utils::fs_utils::try_file_lock(&git.join("agy-fast-swarm-rules.lock"), true).ok()?
+}
+
 pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult {
     ExcludeEntryResult {
         exclude_path: common_dir.join("info/exclude"),
@@ -420,7 +435,7 @@ fn path_present_or_unreadable(path: &Path) -> bool {
     !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
-fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
+pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
     const MAX_WORKTREE_SCAN: usize = 256;
     let Some(info_dir) = exclude_path.parent() else {
         return false;
@@ -503,7 +518,9 @@ pub(super) fn prune_stale_tracked_entries_sync(
     let mut surviving = Vec::with_capacity(entries.len());
     let mut dead = Vec::new();
     for entry in entries {
-        if is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path) {
+        if entry.is_exclude_only()
+            || (is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path))
+        {
             dead.push(entry);
         } else {
             surviving.push(entry);
@@ -540,7 +557,12 @@ pub(super) fn prune_stale_tracked_entries_sync(
         let key = (path_compare_key(ep), trimmed.to_owned());
         if kept_excludes.insert(key) {
             let exclude_path = PathBuf::from(ep);
-            if has_live_worktree_using_exclude_entry(&exclude_path, trimmed)
+            if !path_present_or_unreadable(&exclude_path) {
+                continue;
+            }
+            let guard = lock_git_exclude(&exclude_path);
+            if guard.is_none()
+                || has_live_worktree_using_exclude_entry(&exclude_path, trimmed)
                 || !remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
                     exclude_path,
                     entry: trimmed.to_owned(),
@@ -562,10 +584,13 @@ pub async fn ensure_git_info_exclude_entry(
 ) -> Option<ExcludeEntryResult> {
     let common = git_common_dir.to_path_buf();
     let rel = rel_posix_path.to_owned();
-    tokio::task::spawn_blocking(move || ensure_git_info_exclude_entry_sync(&common, &rel))
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock_git_exclude(&common.join("info/exclude"))?;
+        ensure_git_info_exclude_entry_sync(&common, &rel)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -592,8 +617,14 @@ mod tests {
         let pending = prune_stale_tracked_entries_sync(vec![entry.clone(), entry.clone()], None);
         assert_eq!(pending, [entry]);
         assert_eq!(std::fs::read(&added.exclude_path)?, [0xff]);
-        std::fs::write(&added.exclude_path, original)?;
-        assert_eq!(prune_stale_tracked_entries_sync(pending, None).len(), 0);
+        std::fs::write(&added.exclude_path, &original)?;
+        let guard = lock_git_exclude(&added.exclude_path)
+            .ok_or_else(|| std::io::Error::other("missing repository lock"))?;
+        let retry = prune_stale_tracked_entries_sync(pending, None);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(std::fs::read(&added.exclude_path)?, original);
+        drop(guard);
+        assert_eq!(prune_stale_tracked_entries_sync(retry, None).len(), 0);
         assert_eq!(std::fs::read_to_string(&added.exclude_path)?, "");
         Ok(())
     }

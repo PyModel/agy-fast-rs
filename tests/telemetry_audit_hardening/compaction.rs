@@ -343,6 +343,77 @@ fn prune_legacy_refuses_symlink_store() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn prune_refuses_a_symlinked_cache_root_before_touching_either_stream() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let real = home.path().join("real");
+    let store = real.join("telemetry");
+    let cache = home.path().join("cache");
+    fs::create_dir_all(&store)?;
+    std::os::unix::fs::symlink(&real, &cache)?;
+    let events = store.join(ACTIVE_SEGMENT_NAME);
+    let rotated = store.join("hook-attributions.1000.abcdef.jsonl");
+    let current = format!("{}\n", v3_event(10, "batch_search", true));
+    let mixed = format!("{{\"v\":1}}\n{current}");
+    fs::write(&events, &mixed)?;
+    fs::write(&rotated, "{\"v\":1}\n")?;
+    fs::File::options()
+        .write(true)
+        .open(&rotated)?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))?;
+
+    for mode in [["--legacy"].as_slice(), &["--days", "7"], &["--all"]] {
+        let out = agy(home.path())
+            .env_remove("AGY_FAST_TELEMETRY_DIR")
+            .env("AGY_FAST_CACHE_DIR", &cache)
+            .args(["telemetry", "prune", "--json"])
+            .args(mode)
+            .output_busy_retry()?;
+        assert_eq!(out.status.code(), Some(1), "{mode:?}: {out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["readErrors"], 1);
+        assert_eq!(report["removedFiles"], 0);
+        assert_eq!(report["freedBytes"], 0);
+        assert_eq!(fs::read_to_string(&events)?, mixed);
+        assert_eq!(fs::read_to_string(&rotated)?, "{\"v\":1}\n");
+        assert_eq!(fs::read_dir(&store)?.count(), 2, "unexpected lock files");
+    }
+
+    // An explicit telemetry directory requires ownership of the leaf only.
+    let out = agy(home.path())
+        .env("AGY_FAST_TELEMETRY_DIR", cache.join("telemetry"))
+        .args(["telemetry", "prune", "--legacy", "--json"])
+        .output_busy_retry()?;
+    let report = assert_json_ok(&out)?;
+    assert_eq!(report["removedLegacyLines"], 2);
+    assert_eq!(fs::read_to_string(events)?, current);
+    assert!(!rotated.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_refuses_a_symlinked_profile_cache_above_the_store_parent() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let gemini = home.path().join(".gemini");
+    let real = home.path().join("real");
+    let store = real.join("agy-fast/telemetry");
+    fs::create_dir(&gemini)?;
+    fs::create_dir_all(&store)?;
+    std::os::unix::fs::symlink(&real, gemini.join("cache"))?;
+    let active = store.join(ACTIVE_SEGMENT_NAME);
+    fs::write(&active, "{\"v\":1}\n")?;
+    let out = agy_multi(home.path(), &gemini)
+        .args(["telemetry", "prune", "--all", "--json"])
+        .output_busy_retry()?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["readErrors"], 1);
+    assert_eq!(fs::read_to_string(active)?, "{\"v\":1}\n");
+    Ok(())
+}
+
 #[test]
 fn summary_retains_unreadable_source_without_polluting_totals() -> TestResult {
     let home = tempfile::tempdir()?;

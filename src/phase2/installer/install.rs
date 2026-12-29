@@ -700,24 +700,29 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
             }
         }
     }
-    let _ = config::persist_config_patch_from_opts(opts, true)?;
+    let config_result =
+        config::persist_config_patch_from_opts(opts, true).and_then(|outcome| outcome.cleanup);
 
     let doc = post_action_doctor_options(&dst, opts, sync_iso, want_shims);
-    let outcome = doctor::run_doctor_with_agy_probe(&dst, opts.quiet, &doc, Some(agy_probe))?;
+    let health = doctor::run_doctor_with_agy_probe(&dst, opts.quiet, &doc, Some(agy_probe));
     // The check reads the installed files, so a parallel install must not replace them before.
     drop(lock);
-    if !outcome.ok {
-        return Err(format!(
-            "Post-install health check failed: {}",
-            outcome.failure_cause()
-        ));
-    }
-    if let Some(error) = shim_error {
-        return Err(format!(
-            "The plugin is installed and works, but its PATH commands are not: {error} Move that file away and run '{}', or choose another directory with --bin-shim-dir <dir>.",
-            shim_repair_command(&dst, opts, &outcome.scope)
-        ));
-    }
+    let checks = health.and_then(|outcome| {
+        if !outcome.ok {
+            return Err(format!(
+                "Post-install health check failed: {}",
+                outcome.failure_cause()
+            ));
+        }
+        if let Some(error) = shim_error {
+            return Err(format!(
+                "The plugin is installed and works, but its PATH commands are not: {error} Move that file away and run '{}', or choose another directory with --bin-shim-dir <dir>.",
+                shim_repair_command(&dst, opts, &outcome.scope)
+            ));
+        }
+        Ok(outcome)
+    });
+    let outcome = config::finish_action(checks, config_result)?;
     if !opts.quiet {
         println!(
             "\nInstallation complete. Next steps:\n  - Antigravity CLI (agy)    : Start a new `agy` session (check `/plugin` and `/mcp`).\n  - Antigravity Desktop / IDE: Open Plugins > Installed > agy-fast (MCP tab shows 'agy-fast_fast'; use Software Engineering layout in App Settings)."
@@ -788,7 +793,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         }
         // Workspace rules outlive a plugin directory that was deleted by hand.
         if !opts.dry_run {
-            clean_swarm_rules(opts);
+            clean_swarm_rules(opts)?;
         }
         return Ok(());
     }
@@ -914,14 +919,12 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         recovery::remove_leftovers(lock, &dst);
     }
     drop(lock);
-    clean_swarm_rules(opts);
-    Ok(())
+    clean_swarm_rules(opts)
 }
 
-fn clean_swarm_rules(opts: &InstallerOptions) {
-    let c = rules::cleanup_tracked_swarm_rules(
-        !opts.skip_acp && !opts.is_project && !opts.is_custom_target,
-    );
+fn clean_swarm_rules(opts: &InstallerOptions) -> Result<(), String> {
+    let (c, result) =
+        rules::cleanup_status(!opts.skip_acp && !opts.is_project && !opts.is_custom_target);
     let tot = c.cleaned_files + c.deleted_files;
     if !opts.quiet && (tot > 0 || c.cleaned_excludes > 0) {
         println!(
@@ -929,4 +932,5 @@ fn clean_swarm_rules(opts: &InstallerOptions) {
             c.deleted_files, c.cleaned_files, c.cleaned_excludes
         );
     }
+    result
 }

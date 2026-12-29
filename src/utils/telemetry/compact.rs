@@ -305,11 +305,15 @@ fn compact_segment(
 
 fn verify_telemetry_dir(paths: &TelemetryPaths) -> Result<Option<PathBuf>, ()> {
     let dir = &paths.telemetry_dir;
-    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    if !verify_real_dir_owned(dir) {
-        return Err(());
+    // Check the writer's required directories before canonicalization can hide a symlink.
+    // Public callers may supply only ancestors in strict_dirs, so always check the leaf.
+    for required in paths.strict_dirs.iter().chain([dir]) {
+        if !verify_real_dir_owned(required) {
+            if fs::symlink_metadata(required).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                return Ok(None);
+            }
+            return Err(());
+        }
     }
     let real_dir = fs::canonicalize(dir).map_err(|_| ())?;
     if !verify_real_dir_owned(&real_dir) {

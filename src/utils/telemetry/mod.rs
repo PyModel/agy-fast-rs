@@ -448,7 +448,7 @@ pub struct CallStats {
     unanswered: AtomicU32,
     search_failure: std::sync::OnceLock<(&'static str, &'static str)>,
     check_failure: std::sync::OnceLock<(&'static str, Option<String>)>,
-    slice_answer_bytes: std::sync::OnceLock<u64>,
+    answer_bytes: std::sync::OnceLock<u64>,
     edit_failure: std::sync::OnceLock<&'static str>,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
@@ -734,10 +734,10 @@ pub(crate) fn record_search_failure(all_rejected: bool, reason: &'static str) {
     }
 }
 
-pub(crate) fn record_slice_answer_bytes(bytes: usize) {
+pub(crate) fn record_answer_bytes(bytes: usize) {
     if let Some(stats) = current_call_stats() {
         let _ = stats
-            .slice_answer_bytes
+            .answer_bytes
             .set(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 }
@@ -824,12 +824,8 @@ pub fn build_event(
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
-    // A slice spill includes diagnostic messages. Credit only the measured answer content.
-    let answer_bytes = stats
-        .slice_answer_bytes
-        .get()
-        .copied()
-        .unwrap_or(spilled_bytes);
+    // A spill can include diagnostic messages. Credit only the measured answer content.
+    let answer_bytes = stats.answer_bytes.get().copied().unwrap_or(spilled_bytes);
     let raw_bytes = raw_recorded.max(emitted_bytes).max(answer_bytes);
     let verify_us = stats.verify_us.load(Ordering::Relaxed).min(total_us);
     let tokens_in = estimate_tokens_from_bytes(input_bytes);

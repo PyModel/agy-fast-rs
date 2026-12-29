@@ -536,26 +536,62 @@ fn purge_all_spill_files(include_isolated_acp: bool) -> usize {
     removed
 }
 
-pub(crate) fn persist_config_patch_from_opts(
+/// Only a failed preference write is eligible for the post-update warning.
+pub(super) struct PersistOutcome {
+    pub(super) cleanup: Result<(), String>,
+}
+
+pub(super) fn persist_config_patch_from_opts(
     opts: &InstallerOptions,
     include_repo: bool,
-) -> Result<bool, String> {
+) -> Result<PersistOutcome, String> {
     let (patch, dels) = build_patch(opts, include_repo);
     if patch.is_empty() && dels.is_empty() {
-        return Ok(false);
+        return Ok(PersistOutcome { cleanup: Ok(()) });
     }
     let _ = write_updater_config_file(&patch, &dels)?;
-    if opts.swarm_rules == Some(false) {
-        let _ = rules::cleanup_tracked_swarm_rules(true);
-    }
     if opts.spill == Some(false) {
         let include_isolated_acp = !opts.is_project && !opts.is_custom_target && !opts.skip_acp;
         let _ = purge_all_spill_files(include_isolated_acp);
     }
-    Ok(true)
+    let cleanup = if opts.swarm_rules == Some(false) {
+        cleanup_after_config().1
+    } else {
+        Ok(())
+    };
+    Ok(PersistOutcome { cleanup })
+}
+
+/// Installation checks run even after a config error. Keep both diagnostics if both fail.
+pub(super) fn finish_action<T>(
+    action: Result<T, String>,
+    config: Result<(), String>,
+) -> Result<T, String> {
+    match (action, config) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(message)) => Err(message),
+        (Err(error), Err(message)) => Err(format!("{error}\n{message}")),
+    }
+}
+
+fn cleanup_after_config() -> (rules::SwarmCleanupSummary, Result<(), String>) {
+    let (summary, result) = rules::cleanup_status(true);
+    (
+        summary,
+        result.map_err(|e| {
+            format!("Config saved. {e} Run 'agy-fast config --swarm-rules off' to retry.")
+        }),
+    )
 }
 
 pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
+    run_config_command(opts, &mut None)
+}
+
+pub(super) fn run_config_command(
+    opts: &InstallerOptions,
+    json_mode: &mut Option<bool>,
+) -> Result<(), String> {
     let (cfg_path, cfg) = if opts.reset {
         write_updater_config_file(&Map::new(), CONFIG_PREFERENCE_KEYS)?
     } else {
@@ -633,9 +669,15 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
         };
         notes.push(("appliedRulesProfileNote", note));
     }
+    let mut cleanup = Ok(());
     if opts.swarm_rules == Some(false) || opts.reset {
-        let c = rules::cleanup_tracked_swarm_rules(true);
-        if c.cleaned_files + c.deleted_files > 0 || c.cleaned_excludes > 0 {
+        let (c, result) = cleanup_after_config();
+        cleanup = result;
+        if let Err(message) = &cleanup {
+            if opts.json {
+                notes.push(("swarmRulesCleanupNote", message.clone()));
+            }
+        } else if c.cleaned_files + c.deleted_files > 0 || c.cleaned_excludes > 0 {
             notes.push((
                 "swarmRulesCleanupNote",
                 format!(
@@ -660,6 +702,10 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
     if opts.json {
         let mut p = json!({ "configPath": cfg_path.to_string_lossy(), "saved": cfg, "effective": res.effective, "envOverrides": res.env_overrides });
         if let Some(m) = p.as_object_mut() {
+            if let Err(error) = &cleanup {
+                m.insert("ok".into(), Value::Bool(false));
+                m.insert("error".into(), Value::String(error.clone()));
+            }
             if !res.invalid_env_overrides.is_empty() {
                 m.insert(
                     "invalidEnvOverrides".into(),
@@ -674,6 +720,8 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
             "{}",
             serde_json::to_string_pretty(&p).map_err(|e| format!("Serialize JSON: {e}"))?
         );
+        // A partial failure already has its one JSON response, including the saved preferences.
+        *json_mode = Some(false);
     } else if !opts.quiet {
         println!("agy-fast config ({}):", cfg_path.display());
         for k in CONFIG_PREFERENCE_KEYS {
@@ -703,5 +751,5 @@ pub fn run_config(opts: &InstallerOptions) -> Result<(), String> {
             println!("  {note}");
         }
     }
-    Ok(())
+    cleanup
 }

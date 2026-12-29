@@ -750,7 +750,10 @@ pub(crate) async fn reserve_and_commit_spill_async(
     .ok()
     .flatten();
     if let Some((footer_chars, footer_bytes, footer, capped_bytes)) = committed {
-        crate::utils::telemetry::record_raw_bytes_at_least(raw_len);
+        // Search measures its answered sections separately from the diagnostics in the spill.
+        if tool != SpillToolName::BatchSearch {
+            crate::utils::telemetry::record_raw_bytes_at_least(raw_len);
+        }
         crate::utils::telemetry::record_spilled_bytes(capped_bytes);
         crate::utils::telemetry::record_wire_clamped();
         return Some((footer_chars, footer_bytes, footer));

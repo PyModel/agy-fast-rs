@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::utils::fs_utils::{
     FileFingerprint, create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user,
     open_append_nofollow, open_regular_file_sync, random_hex_bytes, resolve_agy_fast_cache_dir,
-    resolve_path, verify_real_dir_owned,
+    resolve_path, try_file_lock, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
@@ -458,60 +458,6 @@ pub(super) struct StreamLock {
     _file: fs::File,
 }
 
-#[cfg(unix)]
-fn open_stream_lock(lock_path: &Path, exclusive: bool) -> std::io::Result<Option<fs::File>> {
-    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
-    use rustix::io::Errno;
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = fs::File::from(open(lock_path, flags, Mode::RUSR | Mode::WUSR)?);
-    let meta = file.metadata()?;
-    if !meta.is_file() || !is_owned_by_current_user(&meta) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let op = if exclusive {
-        FlockOperation::NonBlockingLockExclusive
-    } else {
-        FlockOperation::NonBlockingLockShared
-    };
-    match flock(&file, op) {
-        Ok(()) => Ok(Some(file)),
-        Err(Errno::WOULDBLOCK) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-#[cfg(windows)]
-fn open_stream_lock(lock_path: &Path, exclusive: bool) -> std::io::Result<Option<fs::File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let share = if exclusive {
-        0
-    } else {
-        FILE_SHARE_READ | FILE_SHARE_WRITE
-    };
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(share)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    match opts.open(lock_path) {
-        Ok(file) => {
-            let meta = file.metadata()?;
-            if !meta.file_type().is_file() {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(Some(file))
-        }
-        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
 pub(super) enum StreamLockAcquireError {
     Contended,
     ReadOnlyDir,
@@ -528,7 +474,7 @@ impl StreamLock {
         let lock_path = real_dir.join(lock_name);
         let deadline = Instant::now() + wait;
         loop {
-            match open_stream_lock(&lock_path, exclusive) {
+            match try_file_lock(&lock_path, exclusive) {
                 Ok(Some(file)) => return Ok(Self { _file: file }),
                 Ok(None) if !wait.is_zero() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(STREAM_LOCK_POLL_MS));

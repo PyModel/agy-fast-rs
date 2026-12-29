@@ -23,7 +23,8 @@ use crate::utils::rules_profile::{
 use crate::utils::swarm_rules::{
     SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
     SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, acquire_swarm_rules_lock,
-    is_safe_git_exclude_path, strip_exclude_entry, strip_marked_block,
+    has_live_worktree_using_exclude_entry, is_safe_git_exclude_path, lock_git_exclude,
+    strip_exclude_entry, strip_marked_block,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -448,6 +449,14 @@ pub fn inspect_swarm_rules_status() -> Value {
 /// Each Gemini home tracks the blocks it wrote. `every_home` also covers the homes that
 /// follow the settings of this one: `~/.gemini` and the isolated ACP profiles.
 pub fn cleanup_tracked_swarm_rules(every_home: bool) -> SwarmCleanupSummary {
+    let (summary, result) = cleanup_status(every_home);
+    if let Err(message) = result {
+        eprintln!("{message}");
+    }
+    summary
+}
+
+pub(super) fn cleanup_status(every_home: bool) -> (SwarmCleanupSummary, Result<(), String>) {
     let mut homes = Vec::from_iter(resolve_agy_fast_cache_dir(
         None::<&GeminiHomeEnv>,
         None,
@@ -463,43 +472,65 @@ pub fn cleanup_tracked_swarm_rules(every_home: bool) -> SwarmCleanupSummary {
         }));
     }
     let mut total = SwarmCleanupSummary::default();
+    let mut failed_homes = 0;
     let mut seen = HashSet::new();
     for home in homes {
         if seen.insert(home.cache_dir.clone()) {
-            let cleaned = cleanup_tracked_home(&home);
+            let Ok(cleaned) = cleanup_tracked_home(&home) else {
+                failed_homes += 1;
+                continue;
+            };
             total.cleaned_files += cleaned.cleaned_files;
             total.deleted_files += cleaned.deleted_files;
             total.cleaned_excludes += cleaned.cleaned_excludes;
             total.remaining_entries += cleaned.remaining_entries;
         }
     }
-    total
+    let status = if failed_homes > 0 || total.remaining_entries > 0 {
+        Err(format!(
+            "Swarm CLI rules cleanup is incomplete ({failed_homes} unavailable home(s), {} pending entries in accessible homes). Check file access and retry after other sessions finish.",
+            total.remaining_entries
+        ))
+    } else {
+        Ok(())
+    };
+    (total, status)
 }
 
-fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
+fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanupSummary> {
+    use std::io::{Error, ErrorKind};
+
     let mut s = SwarmCleanupSummary::default();
-    let Some(safe) = config::verify_safe_cache_dir(&home.cache_dir, &home.strict_dirs).safe_dir
-    else {
-        return s;
+    let check = config::verify_safe_cache_dir(&home.cache_dir, &home.strict_dirs);
+    let Some(safe) = check.safe_dir else {
+        if !check.unsafe_path
+            && fs::symlink_metadata(&home.cache_dir).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            return Ok(s);
+        }
+        return Err(ErrorKind::PermissionDenied.into());
     };
     // Each home is locked and released separately, including across aliased profiles.
-    let Some(_guard) = acquire_swarm_rules_lock(&safe) else {
-        eprintln!("Could not lock Swarm CLI rules for cleanup. Retry after other sessions finish.");
-        return s;
-    };
+    let _guard = acquire_swarm_rules_lock(&safe).ok_or(ErrorKind::WouldBlock)?;
     let sp = safe.join(SWARM_RULES_STATE_FILENAME);
-    let Some(entries) = read_file_nofollow_bounded_string(&sp, SPILL_CONFIG_MAX_BYTES * 4, true)
-        .ok()
-        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-        .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
-    else {
-        return s;
+    let raw = match read_file_nofollow_bounded_string(&sp, SPILL_CONFIG_MAX_BYTES * 4, true) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(s),
+        result => result?,
     };
-    let is_reg =
-        |p: &Path| lstat_safe(p).is_some_and(|st| !st.file_type().is_symlink() && st.is_file());
+    let mut state: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+    if state.get("version").is_some_and(|v| v != 1) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let entries = state
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .ok_or(ErrorKind::InvalidData)?;
+    // Clean the tracked workspaces first. One may be the last user of a detached exclusion.
+    entries.sort_by_key(|entry| entry.get("filePath").and_then(Value::as_str) == Some(""));
     let mut rem = Vec::new();
-    for entry in entries {
+    for entry in entries.drain(..) {
         let Some(fp_s) = entry.get("filePath").and_then(Value::as_str) else {
+            rem.push(entry);
             continue;
         };
         let (fp, created) = (
@@ -510,7 +541,33 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
                 .unwrap_or(false),
         );
         let ok: Result<(), ()> = (|| {
-            if is_reg(fp) {
+            let exclude = entry
+                .get("excludePath")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            let repo_guard = match exclude {
+                Some(path)
+                    if !fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+                {
+                    Some(lock_git_exclude(path).ok_or(())?)
+                }
+                _ => None,
+            };
+            // A detached exclusion belongs to a previous workspace at this path.
+            let has_file = if fp_s.is_empty() {
+                if exclude.is_none() {
+                    return Err(());
+                }
+                false
+            } else {
+                match fs::symlink_metadata(fp) {
+                    Ok(st) if st.is_file() => true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    _ => return Err(()),
+                }
+            };
+            if has_file {
                 let raw = read_file_nofollow_bounded_string(fp, MAX_CONFIG_FILE_BYTES, false)
                     .map_err(|_| ())?;
                 let res =
@@ -525,15 +582,7 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
                     }
                 }
             }
-            if let Some(ep) = entry
-                .get("excludePath")
-                .and_then(Value::as_str)
-                .map(Path::new)
-            {
-                if fs::symlink_metadata(ep).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return Ok(());
-                }
+            if let (Some(ep), Some(_lock)) = (exclude, repo_guard) {
                 if !is_safe_git_exclude_path(ep) {
                     return Err(());
                 }
@@ -551,7 +600,11 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
                     strip_exclude_entry(&ex, item)
                 };
                 if changed {
-                    if !is_safe_git_exclude_path(ep) {
+                    if (!has_file
+                        && !item.is_empty()
+                        && has_live_worktree_using_exclude_entry(ep, item))
+                        || !is_safe_git_exclude_path(ep)
+                    {
                         return Err(());
                     }
                     write_file_atomically(ep, &next, None).map_err(|_| ())?;
@@ -566,16 +619,58 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
     }
     s.remaining_entries = rem.len();
     if rem.is_empty() {
-        let _ = fs::remove_file(&sp);
-    } else if let Ok(txt) = serde_json::to_string_pretty(&json!({"version": 1, "entries": rem})) {
-        let _ = write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600));
+        fs::remove_file(&sp)?;
+    } else {
+        *entries = rem;
+        let txt = serde_json::to_string(&state)?;
+        write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600)).map_err(Error::other)?;
     }
-    s
+    Ok(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_rules_opt_out_keeps_detached_exclusion_for_live_sibling() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let home = ResolvedCacheDir {
+            cache_dir: root.clone(),
+            target_dir: root.clone(),
+            strict_dirs: vec![root.clone()],
+        };
+        let state = root.join(SWARM_RULES_STATE_FILENAME);
+        let sibling = root.join("GEMINI.md");
+        let exclude = root.join(".git/info/exclude");
+        fs::create_dir_all(root.join(".git/info"))?;
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(&sibling, "in use")?;
+        fs::write(
+            &exclude,
+            format!("*.log\n{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
+        )?;
+        fs::write(
+            &state,
+            json!({
+                "version": 1,
+                "entries": [{
+                    "workspaceDir": "", "filePath": "", "createdFile": false,
+                    "excludePath": exclude, "excludeEntry": "/GEMINI.md"
+                }]
+            })
+            .to_string(),
+        )?;
+        assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
+        assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+        assert_eq!(fs::read_to_string(&sibling)?, "in use");
+        fs::remove_file(sibling)?;
+        assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
+        assert_eq!(fs::read_to_string(exclude)?.trim(), "*.log");
+        assert!(!state.exists());
+        Ok(())
+    }
 
     #[test]
     fn swarm_rules_failed_opt_out_retries_exclude_cleanup() -> std::io::Result<()> {
@@ -601,7 +696,7 @@ mod tests {
             }]
         });
         fs::write(&sp, state.to_string())?;
-        assert_eq!(cleanup_tracked_home(&home).remaining_entries, 1);
+        assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
         assert!(sp.is_file());
         fs::write(
             &exclude,
@@ -613,12 +708,12 @@ mod tests {
             let outside = cache.join("outside");
             fs::rename(&info, &outside)?;
             std::os::unix::fs::symlink(&outside, &info)?;
-            assert_eq!(cleanup_tracked_home(&home).remaining_entries, 1);
+            assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
             assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
             fs::remove_file(&info)?;
             fs::rename(outside, info)?;
         }
-        assert_eq!(cleanup_tracked_home(&home).cleaned_excludes, 1);
+        assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
         assert_eq!(fs::read_to_string(exclude)?.trim(), "");
         assert!(!sp.exists());
         Ok(())

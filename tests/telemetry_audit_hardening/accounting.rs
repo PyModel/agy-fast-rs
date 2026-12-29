@@ -360,7 +360,12 @@ fn cli_event_with_source(
         .output_busy_retry()?;
     let mut events = read_ndjson_events(&telem_dir)?;
     assert_eq!(events.len(), 1);
-    Ok((out, events.pop().ok_or("missing telemetry event")?))
+    let event = events.pop().ok_or("missing telemetry event")?;
+    if spill && tool == "search" {
+        let on_disk = find_spill_size_for_tool(&home.join("spill"), "batch_search")?;
+        assert_eq!(event["spilled_bytes"], on_disk);
+    }
+    Ok((out, event))
 }
 
 #[test]
@@ -483,5 +488,64 @@ fn mixed_symbol_savings_count_each_rendered_span_once() -> TestResult {
     assert_eq!(event["wire_clamped"], true);
     assert_eq!(event["raw_bytes"], expected, "{event}");
     assert!(event["tokens_saved"].as_u64().unwrap_or(0) > 0, "{event}");
+    Ok(())
+}
+
+#[test]
+fn truncated_search_rejections_never_earn_savings() -> TestResult {
+    let queries = json!([
+        {"type":"text","pattern":"absent","path":"tiny.rs"},
+        {"type":"text","pattern":"x".repeat(4000),"path":42}
+    ]);
+    let mut events = Vec::new();
+    for (spill, limit) in [(false, 500), (true, 2000)] {
+        let args = json!({"queries":queries,"maxChars":limit});
+        let (out, event) = cli_event("search", &args, spill)?;
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8(out.stdout)?.contains("(no matches)"));
+        assert_eq!(event["ok"], true);
+        assert_eq!(event["wire_clamped"], true);
+        assert_eq!(event["spilled_bytes"].as_u64().unwrap_or(0) > 0, spill);
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .all(|event| event["raw_bytes"] == event["emitted_bytes"]
+                && event["tokens_saved"].as_u64().unwrap_or(0) == 0),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_search_credits_only_answered_queries_and_their_separator() -> TestResult {
+    let mut source = String::new();
+    for i in 0..80 {
+        writeln!(source, "pub fn needle_{i}() {{ /* useful content */ }}")?;
+    }
+    let hits = json!({"type":"text","pattern":"needle","path":"tiny.rs","maxResults":100});
+    let empty = json!({"type":"text","pattern":"absent","path":"tiny.rs"});
+    let valid = json!({"queries":[hits, empty],"maxChars":20000});
+    let (out, _) = cli_event_with_source("search", &valid, false, &source)?;
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("needle_79") && text.contains("(no matches)"));
+    let expected = u64::try_from(text.trim_end().len())?;
+
+    let failed = json!({"type":"text","pattern":"x".repeat(4000),"path":"missing.rs"});
+    for (spill, limit) in [(false, 500), (true, 2000)] {
+        // With the default result limit only the spill has text for all 80 hits.
+        let mut args = json!({"queries":[hits, empty, failed],"maxChars":limit});
+        if spill {
+            args["queries"][0]["maxResults"] = Value::Null;
+        }
+        let (out, event) = cli_event_with_source("search", &args, spill, &source)?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(event["wire_clamped"], true);
+        assert_eq!(event["round_trips_saved"], 1);
+        assert_eq!(event["raw_bytes"], expected, "{event}");
+        assert!(event["tokens_saved"].as_u64().unwrap_or(0) > 0, "{event}");
+    }
     Ok(())
 }
