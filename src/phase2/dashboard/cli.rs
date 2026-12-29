@@ -332,6 +332,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
 }
 
 /// Execute `agy-fast dashboard`.
+#[optimize(size)]
 pub fn run_dashboard_cli(args: &[String]) -> u8 {
     match run_dashboard_inner(args) {
         Ok(()) => 0,

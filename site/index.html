@@ -602,7 +602,7 @@ agy-fast swarm-brief</code></pre>
         <section class="doc-section" id="reproduce">
           <h2 data-i18n>Reproduce benchmarks and evaluations locally</h2>
           <p data-i18n class="section-desc">
-            Regenerate the JSON dataset backing every chart on this page, run the 4-pillar evaluation suite, or execute the full Rust + MSRV 1.88.0 workspace gate offline.
+            Regenerate the JSON dataset backing every chart on this page, run the 4-pillar evaluation suite, or execute the full Rust + MSRV 1.101.0 workspace gate offline.
           </p>
           <div class="code-panel">
             <div class="code-wrap">
@@ -615,7 +615,7 @@ python3 scripts/generate_benchmark_charts.py
 # 2. Run deterministic Pillars 1-3 evals + strict agy plugin validate
 ./evals/run_evals.sh
 
-# 3. Run full workspace gate (bash -n, fmt, clippy, deny, doc, tests, MSRV 1.88.0)
+# 3. Run full workspace gate (bash -n, fmt, clippy, deny, doc, tests, MSRV 1.101.0)
 ./scripts/check.sh
 
 # 4. Clean uninstall (removes plugin dir, managed PATH shims, and disables via agy)

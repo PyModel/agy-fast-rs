@@ -275,6 +275,7 @@ impl Scan {
         Ok((read, Some(turn)))
     }
 
+    #[optimize(speed)]
     fn scan_batch(&self, range: std::ops::Range<usize>) -> BatchOutput {
         let positions = self.files.order.get(range).unwrap_or(&[]);
         let paths: Vec<PathBuf> = positions.iter().map(|&idx| self.files.path(idx)).collect();

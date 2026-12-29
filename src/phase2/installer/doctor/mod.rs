@@ -201,6 +201,7 @@ pub fn run_doctor(
     run_doctor_with_agy_probe(target_dir, quiet, opts, None)
 }
 
+#[optimize(size)]
 pub(crate) fn run_doctor_with_agy_probe(
     target_dir: &Path,
     quiet: bool,

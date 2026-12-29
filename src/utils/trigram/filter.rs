@@ -36,6 +36,7 @@ impl GramFilter {
 
     /// Summarizes a file's bytes. Returns `None` for a legacy encoding, whose bytes are not the
     /// text that searches see.
+    #[optimize(speed)]
     pub(crate) fn of_text(bytes: &[u8]) -> Option<Self> {
         let folded = if bytes.is_ascii() {
             None
@@ -134,6 +135,7 @@ pub(crate) enum IndexedContents {
 }
 
 impl IndexedContents {
+    #[optimize(speed)]
     pub(crate) fn admits(&self, query: &GramQuery) -> bool {
         match self {
             Self::Binary => false,

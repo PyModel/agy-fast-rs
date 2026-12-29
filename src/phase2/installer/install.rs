@@ -405,6 +405,7 @@ fn guard_not_ancestor(target: &Path, repo: &Path, verb: &str) -> Result<bool, St
     Ok(dc == rc)
 }
 
+#[optimize(size)]
 pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let source = bundle::resolve_plugin_source();
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
@@ -601,6 +602,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     Ok(())
 }
 
+#[optimize(size)]
 pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
     #[cfg(windows)]
     if !opts.dry_run {

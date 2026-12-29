@@ -110,6 +110,7 @@ fn find_header_separator(slice: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+#[optimize(speed)]
 pub(super) fn parse_single_content_length(
     header_bytes: &[u8],
 ) -> Result<usize, ContentLengthError> {

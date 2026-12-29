@@ -15,7 +15,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 CURRENT_STEP="init"
-MSRV_DIR="target/msrv-1.88"
+MSRV_DIR="target/msrv-1.101"
 TIMEOUT_BIN=""
 ERROR_REPORTED=0
 
@@ -175,7 +175,7 @@ elif [[ "${CHECK_REQUIRE_NEXTEST:-0}" == "1" ]]; then
 else
   run_step 600 "Tests (lib, bin, integration, doc)" cargo test --locked --no-fail-fast
 fi
-run_step 600 "MSRV 1.88.0 check" cargo +1.88.0 check --locked --target-dir "$MSRV_DIR"
+run_step 600 "MSRV 1.101.0 check" cargo +1.101.0 check --locked --target-dir "$MSRV_DIR"
 if [[ -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ]]; then
   rm -rf "$MSRV_DIR"
 fi

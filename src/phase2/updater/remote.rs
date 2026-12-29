@@ -315,6 +315,7 @@ fn resolve_tag_commits(
     Ok((Some(obj_sha.to_string()), None))
 }
 
+#[optimize(size)]
 pub fn fetch_latest_remote_version(
     repo_url: &str,
     channel: UpdateChannel,

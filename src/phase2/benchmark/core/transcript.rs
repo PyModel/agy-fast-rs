@@ -131,6 +131,7 @@ fn for_each_transcript_line(
     for_each_transcript_line_from_file(File::open(file_path)?, on_line)
 }
 
+#[optimize(speed)]
 pub(super) fn load_transcript_jsonl_file_detailed(
     file_path: &Path,
 ) -> io::Result<(LoadedSession, u64)> {
@@ -277,6 +278,7 @@ fn system_time_to_epoch_ms(t: SystemTime) -> i64 {
 /// follow full RFC 8259 semantics without heap-allocating skipped fields. Any unreadable file,
 /// malformed tail line, oversized final line, or tail with no dated step defers to the full
 /// streaming parser.
+#[optimize(speed)]
 pub(super) fn may_reach_window_handle(file: &mut File, meta: &fs::Metadata, since_ms: i64) -> bool {
     let mut written_before = || -> io::Result<bool> {
         let modified = system_time_to_epoch_ms(meta.modified()?);

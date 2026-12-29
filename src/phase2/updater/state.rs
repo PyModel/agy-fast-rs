@@ -162,8 +162,7 @@ fn config_from_map(m: &Map<String, Value>) -> UpdaterConfig {
 #[must_use]
 pub fn read_updater_config(env: &EnvMap) -> UpdaterConfig {
     read_json_map(&get_updater_paths(env, None).config_file, true)
-        .map(|m| config_from_map(&m))
-        .unwrap_or_default()
+        .map_or_default(|m| config_from_map(&m))
 }
 
 pub(crate) fn write_updater_config_map(
@@ -235,9 +234,7 @@ pub fn read_update_state(env: &EnvMap, plugin_dir: Option<&Path>) -> UpdateState
 }
 
 fn read_state_file(path: &Path) -> UpdateState {
-    read_json_map(path, true)
-        .map(|m| UpdateState::from_json_map(&m))
-        .unwrap_or_default()
+    read_json_map(path, true).map_or_default(|m| UpdateState::from_json_map(&m))
 }
 
 /// Waits for the turn of this process to change the state in `file`.

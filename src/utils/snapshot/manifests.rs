@@ -182,8 +182,7 @@ pub(super) async fn detect_manifests_in_dir(
         let all_scripts: Vec<String> = pkg
             .get("scripts")
             .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|m| m.keys().cloned().collect());
         let label = if pkg_name.is_empty() {
             format!("{prefix}package.json")
         } else {

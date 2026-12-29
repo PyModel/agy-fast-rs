@@ -176,6 +176,7 @@ fn run_analyze(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     0
 }
 
+#[optimize(size)]
 fn run_compare(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     let mut before_path = String::new();
     let mut after_path = String::new();
@@ -541,6 +542,7 @@ fn run_suggest(args: &[String], now_ms: i64, env: &EnvMap) -> u8 {
     0
 }
 
+#[optimize(size)]
 pub fn run_benchmark_cli(args: &[String]) -> u8 {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();

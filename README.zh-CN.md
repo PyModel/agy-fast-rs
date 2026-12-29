@@ -94,7 +94,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyM
 `agy-fast-mcp` 内嵌了完整的插件包（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`、`skills/token-dashboard/SKILL.md`、图标和许可证），因此 `install` 可以在任意目录运行，不需要 git 源码目录：
 
 ```sh
-# 从源码构建（需要 Rust 1.88.0 或更高版本）
+# 从源码构建（需要 Rust 1.101.0 或更高版本）
 git clone https://github.com/PyModel/agy-fast-rs.git
 cd agy-fast-rs
 ./scripts/install.sh --from-source
@@ -137,7 +137,7 @@ agy-fast dashboard --json --days 7
 
 ## 验证与评估
 
-运行标准的工作区门禁检查（脚本检查、已改动源文件的大小、`rustfmt`、`clippy -D warnings`、`cargo-deny`、`rustdoc -D warnings`、全部单元/集成/评估测试，以及 MSRV `1.88.0`）：
+运行标准的工作区门禁检查（脚本检查、已改动源文件的大小、`rustfmt`、`clippy -D warnings`、`cargo-deny`、`rustdoc -D warnings`、全部单元/集成/评估测试，以及 MSRV `1.101.0`）：
 
 ```sh
 ./scripts/check.sh

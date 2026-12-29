@@ -2,7 +2,7 @@
 name = "agy-fast-rs"
 version = "0.14.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.101"
 license = "MIT"
 authors = ["Elkaix — PyModel LLC"]
 description = "Pure-Rust MCP server and CLI tool accelerator for Google Antigravity"
@@ -97,8 +97,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+trim-paths = "object"
 
-# Keep size tuning off the search, snapshot and transcript paths.
+# Keep size tuning off the search, snapshot and transcript paths; cold CLI/installer/schema
+# functions opt into per-function `#[optimize(size)]` while hot loops pin `#[optimize(speed)]`.
 [profile.release.package.rustls]
 opt-level = "s"
 

@@ -440,6 +440,7 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> io::Result<()> {
     tmp.persist(dst).map(|_| ()).map_err(|e| e.error)
 }
 
+#[optimize(size)]
 pub fn sync_staged_dir_in_place_atomically(
     stage_root: &Path,
     dst_root: &Path,

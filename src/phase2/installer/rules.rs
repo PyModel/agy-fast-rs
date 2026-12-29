@@ -58,6 +58,7 @@ pub const fn estimate_rule_tokens(text: &str) -> usize {
     }
 }
 
+#[optimize(size)]
 pub fn apply_rules_profile_to_copied_plugin_dir(
     plugin_dir: &Path,
     rules_profile: &str,
@@ -278,6 +279,7 @@ pub fn inspect_swarm_rules_status() -> Value {
 ///
 /// The error names every path that still has something in place and gives the cause. It ends
 /// with `retry`, which says what to do next, when a later run can finish the cleanup.
+#[optimize(size)]
 pub(super) fn cleanup_status(
     every_home: bool,
     retry: &str,

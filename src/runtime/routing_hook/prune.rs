@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{read_regular_file_nofollow_bounded, write_private_file_atomic};
 
-const STATE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+const STATE_TTL: Duration = Duration::from_hours(168);
 const PRUNE_LOCK_FILE: &str = ".prune-lock";
 const PRUNE_STAMP_FILE: &str = ".prune-stamp";
 const PRUNE_INTERVAL_SECS: u64 = 24 * 3600;

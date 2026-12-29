@@ -78,7 +78,7 @@ fn connection_scan_rejects_markers_more_than_30_seconds_ahead() -> TestResult {
     fs::create_dir_all(&dir)?;
     let marker = dir.join(format!("{:032x}.live", 1));
     // The limit is 30 seconds. 45 leaves this test 15 seconds to read the marker.
-    for ahead in [Duration::from_secs(45), Duration::from_secs(365 * 86_400)] {
+    for ahead in [Duration::from_secs(45), Duration::from_hours(8760)] {
         let file = fs::File::create(&marker)?;
         file.set_len(2)?;
         file.set_modified(SystemTime::now() + ahead)?;
@@ -178,8 +178,7 @@ fn routing_hook_skips_prune_while_prune_lock_is_held() -> TestResult {
     let routing = home.join(".gemini/cache/agy-fast/routing");
     fs::create_dir_all(&routing)?;
     let stale = routing.join("00000000-0000-4000-8000-000000000099");
-    fs::File::create(&stale)?
-        .set_modified(SystemTime::now() - Duration::from_secs(10 * 24 * 3600))?;
+    fs::File::create(&stale)?.set_modified(SystemTime::now() - Duration::from_hours(240))?;
 
     let lock = hold_exclusive_lock(&routing.join(".prune-lock"))?;
     let conv1 = "11111111-0000-4000-8000-000000000001";

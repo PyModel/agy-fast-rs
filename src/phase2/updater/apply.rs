@@ -202,6 +202,7 @@ fn acquire_lock_with_dir(
     }))
 }
 
+#[optimize(size)]
 pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
     let owned_env;
     let env = if let Some(e) = opts.env {

@@ -70,7 +70,7 @@ const INSTALL_TABS = {
   },
   source: {
     code: "git clone https://github.com/PyModel/agy-fast-rs.git\ncd agy-fast-rs\n./scripts/install.sh --from-source",
-    note: "Requires Rust 1.88.0+. Compiles target/release/agy-fast-mcp with --locked and installs the embedded plugin bundle.",
+    note: "Requires Rust 1.101.0+. Compiles target/release/agy-fast-mcp with --locked and installs the embedded plugin bundle.",
   },
   project: {
     code: "agy-fast-mcp install --project /path/to/repo",

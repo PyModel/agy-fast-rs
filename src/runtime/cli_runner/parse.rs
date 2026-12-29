@@ -21,6 +21,7 @@ fn parse_inline_bool_flag(flag: &str, inline_value: Option<&str>) -> Result<bool
     }
 }
 
+#[optimize(size)]
 pub(super) fn parse_tool_flags(
     tool: CliCanonicalTool,
     raw_args: &[String],

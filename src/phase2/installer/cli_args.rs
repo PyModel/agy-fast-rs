@@ -136,6 +136,7 @@ fn take_dir(
 }
 
 /// Parse CLI arguments (excluding binary name) into [`InstallerOptions`].
+#[optimize(size)]
 pub fn parse_args(args: &[String]) -> Result<InstallerOptions, String> {
     let mut opts = InstallerOptions {
         command: "install".into(),

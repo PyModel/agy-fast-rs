@@ -353,6 +353,7 @@ fn leave_available(
     ))
 }
 
+#[optimize(size)]
 pub(crate) fn apply_native_release_update(
     ctx: &NativeUpdateContext<'_>,
 ) -> Result<UpdateRunResult, String> {
