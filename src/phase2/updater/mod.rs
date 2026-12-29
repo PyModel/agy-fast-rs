@@ -164,23 +164,56 @@ fn updater_paths(
     }
 }
 
+fn matches_non_symlinked_global_layout(resolved: &Path, root: &Path, suffix: &[&str]) -> bool {
+    let mut cur = resolved;
+    for expected in suffix.iter().rev() {
+        if crate::phase2::installer::lstat_safe(cur).is_some_and(|st| st.file_type().is_symlink()) {
+            return false;
+        }
+        let Some(name) = cur.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return false;
+        };
+        let matched = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            name.eq_ignore_ascii_case(expected)
+        } else {
+            name == *expected
+        };
+        if !matched {
+            return false;
+        }
+        let Some(parent) = cur.parent().filter(|p| *p != cur) else {
+            return false;
+        };
+        cur = parent;
+    }
+    to_compare_path(&canonicalize_existing_path(cur))
+        == to_compare_path(&canonicalize_existing_path(root))
+}
+
 pub(crate) fn is_global_plugin_dir(plugin_dir: &Path, env: &EnvMap) -> bool {
     let resolved = resolve_path(&plugin_dir.to_string_lossy(), None);
-    if crate::phase2::installer::lstat_safe(&resolved).is_some_and(|st| st.file_type().is_symlink())
+    let home_root = get_home_dir(env);
+    if home_root.is_absolute()
+        && matches_non_symlinked_global_layout(
+            &resolved,
+            &home_root,
+            &[".gemini", "config", "plugins", "agy-fast"],
+        )
     {
-        return false;
-    }
-    let target = canonicalize_entry_compare_path(&resolved);
-    let home_global = get_home_dir(env).join(".gemini/config/plugins/agy-fast");
-    if target == canonicalize_entry_compare_path(&home_global) {
         return true;
     }
     get_env(env, "GEMINI_HOME")
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
         .is_some_and(|gh| {
-            let gemini_global = resolve_path(gh, None).join("config/plugins/agy-fast");
-            target == canonicalize_entry_compare_path(&gemini_global)
+            let gemini_root = resolve_path(gh, None);
+            !crate::phase2::installer::lstat_safe(&gemini_root)
+                .is_some_and(|st| st.file_type().is_symlink())
+                && matches_non_symlinked_global_layout(
+                    &resolved,
+                    &gemini_root,
+                    &["config", "plugins", "agy-fast"],
+                )
         })
 }
 
@@ -354,6 +387,45 @@ mod tests {
         assert!(!is_global_plugin_dir(&global_link, &env));
         assert!(!is_global_plugin_dir(&with_slash, &env));
         assert!(!is_global_plugin_dir(&with_dot, &env));
+        Ok(())
+    }
+
+    #[test]
+    fn unix_is_global_plugin_dir_rejects_symlinked_global_parent_and_project_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().join("home");
+        let project_plugins = tmp.path().join("workspace/.agents/plugins");
+        let project_plugin = project_plugins.join("agy-fast");
+        fs::create_dir_all(&project_plugin)?;
+
+        let global_plugins = home.join(".gemini/config/plugins");
+        fs::create_dir_all(global_plugins.parent().ok_or("missing config dir")?)?;
+        symlink(&project_plugins, &global_plugins)?;
+
+        let mut env = EnvMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
+
+        // Neither the project path nor the path reached through the symlinked global parent
+        // may qualify as the global plugin directory.
+        assert!(!is_global_plugin_dir(&project_plugin, &env));
+        assert!(!is_global_plugin_dir(
+            &global_plugins.join("agy-fast"),
+            &env
+        ));
+
+        // Control: a non-symlinked global layout under GEMINI_HOME still qualifies, even if the
+        // outer OS temp path contains symlinks (such as `/var` -> `/private/var` on macOS).
+        let alt_gemini = tmp.path().join("alt-gemini");
+        let alt_global = alt_gemini.join("config/plugins/agy-fast");
+        fs::create_dir_all(&alt_global)?;
+        env.insert(
+            "GEMINI_HOME".into(),
+            alt_gemini.to_string_lossy().into_owned(),
+        );
+        assert!(is_global_plugin_dir(&alt_global, &env));
+        assert!(is_global_plugin_dir(&fs::canonicalize(&alt_global)?, &env));
         Ok(())
     }
 }

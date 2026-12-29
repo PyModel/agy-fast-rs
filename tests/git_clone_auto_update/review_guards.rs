@@ -23,7 +23,7 @@ use tempfile::TempDir;
 
 use super::{
     TestResult, cli_command, clone_into, create_source_bare_repo, mock_release_http,
-    native_bin_name, offline_env, out_text, run_git,
+    native_bin_name, offline_env, out_text, run_git, run_git_output,
 };
 
 #[cfg(unix)]
@@ -623,5 +623,125 @@ fn git_clone_ignorecase_true_does_not_hide_case_variant_file() -> TestResult {
     } else {
         assert!(variant_path.is_file());
     }
+    Ok(())
+}
+
+#[test]
+fn git_clone_reflog_only_local_commit_after_hard_reset_blocks_conversion() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Create a local-only commit and then `git reset --hard origin/main` so the commit is only
+    // reachable through reflogs (not `--all`).
+    fs::write(plugin.join("README.md"), "# local commit before reset\n")?;
+    run_git(&plugin, &["add", "README.md"])?;
+    run_git(&plugin, &["commit", "-m", "local work before reset"])?;
+    let reset_sha =
+        String::from_utf8_lossy(&run_git_output(&plugin, &["rev-parse", "HEAD"])?.stdout)
+            .trim()
+            .to_owned();
+    assert_ne!(reset_sha, "");
+    run_git(&plugin, &["reset", "--hard", "origin/main"])?;
+
+    let env = offline_env(tmp.path());
+    assert!(
+        !is_clean_plugin_git_clone(&plugin),
+        "reflog-reachable local commit must fail closed in clean-clone check"
+    );
+    assert_eq!(
+        detect_install_kind(&plugin, &env),
+        InstallKind::GitDirty,
+        "clone with reflog-only local commit must classify as GitDirty"
+    );
+
+    let client = mock_release_http(tmp.path(), "0.15.0")?;
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin.clone(),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(res.status, UpdateRunStatus::Available);
+    assert!(
+        plugin.join(".git").is_dir(),
+        "clone with reflog-only local commit must not be converted"
+    );
+    // Confirm the reset commit object is still recoverable in `.git`.
+    let verified_out = run_git_output(
+        &plugin,
+        &["rev-parse", "--verify", &format!("{reset_sha}^{{commit}}")],
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&verified_out.stdout).trim(),
+        reset_sha
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_global_plugins_parent_never_converts_project_clone() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let project_plugins = tmp.path().join("workspace/.agents/plugins");
+    let project_plugin = project_plugins.join("agy-fast");
+    clone_into(tmp.path(), &bare, &project_plugin, &[])?;
+
+    // Symlink `$HOME/.gemini/config/plugins` -> `<workspace>/.agents/plugins`.
+    let global_plugins = home.join(".gemini/config/plugins");
+    fs::create_dir_all(global_plugins.parent().ok_or("missing config dir")?)?;
+    symlink(&project_plugins, &global_plugins)?;
+
+    let env = offline_env(tmp.path());
+    let newer_client = mock_release_http(tmp.path(), "0.15.0")?;
+
+    // 1) Background update targeting the real project path (without `is_project` or
+    //    `is_custom_target`, matching the background launcher) must not convert the project clone.
+    let via_project = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: project_plugin.clone(),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(via_project.status, UpdateRunStatus::Available);
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "project clone must not convert when global plugins parent symlinks to its parent"
+    );
+    let notice = consume_snapshot_update_notice(&project_plugin, "0.14.0", &env)
+        .ok_or("expected manual notice for project clone")?;
+    assert!(
+        !notice.contains("agy-fast update --prompt"),
+        "project clone notice must not suggest auto-update prompt: {notice}"
+    );
+
+    // 2) Background update targeting `$HOME/.gemini/config/plugins/agy-fast` through the
+    //    symlinked global parent must also refuse conversion.
+    let via_global_parent = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: global_plugins.join("agy-fast"),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(via_global_parent.status, UpdateRunStatus::Available);
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "project clone reached through symlinked global parent must not convert"
+    );
     Ok(())
 }

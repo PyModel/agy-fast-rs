@@ -309,6 +309,7 @@ fn has_no_local_only_commits(resolved: &Path, env: &EnvMap) -> bool {
             "rev-list",
             "HEAD",
             "--all",
+            "--reflog",
             "--not",
             "--remotes",
             "--max-count=1",

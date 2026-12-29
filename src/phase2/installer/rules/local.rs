@@ -218,14 +218,151 @@ pub(crate) fn snapshot_local_rules_strict(
 }
 
 #[cfg(unix)]
-fn is_same_inode_as_any(path: &Path, targets: &[PathBuf]) -> bool {
+fn is_same_file_as_any<P: AsRef<Path>>(path: &Path, targets: &[P]) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(src) = lstat_safe(path) else {
         return false;
     };
     targets.iter().any(|target| {
-        lstat_safe(target).is_some_and(|dst| dst.dev() == src.dev() && dst.ino() == src.ino())
+        lstat_safe(target.as_ref())
+            .is_some_and(|dst| dst.dev() == src.dev() && dst.ino() == src.ino())
     })
+}
+
+#[cfg(not(unix))]
+fn is_same_file_as_any<P: AsRef<Path>>(path: &Path, targets: &[P]) -> bool {
+    if lstat_safe(path).is_none_or(|st| st.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(src_canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    targets.iter().any(|target| {
+        let target_path = target.as_ref();
+        lstat_safe(target_path).is_some_and(|st| !st.file_type().is_symlink())
+            && fs::canonicalize(target_path).is_ok_and(|dst| dst == src_canon)
+    })
+}
+
+enum Phase2Undo {
+    Restore { backup: PathBuf, target: PathBuf },
+    Remove(PathBuf),
+}
+
+fn rollback_phase2(undo: Vec<Phase2Undo>) {
+    for step in undo.into_iter().rev() {
+        match step {
+            Phase2Undo::Remove(path) => {
+                let _ = fs::remove_file(path);
+            }
+            Phase2Undo::Restore { backup, target } => {
+                let _ = fs::rename(backup, target);
+            }
+        }
+    }
+}
+
+fn backup_existing_rule_target(
+    rules_dir: &Path,
+    dst_path: &Path,
+    dst_name: &str,
+    existing_names: &[String],
+) -> Result<(PathBuf, PathBuf), String> {
+    let alias_candidates: Vec<PathBuf> = if existing_names.iter().any(|n| n == dst_name) {
+        Vec::new()
+    } else {
+        existing_names
+            .iter()
+            .map(|n| rules_dir.join(n))
+            .filter(|cand| {
+                lstat_safe(cand).is_some_and(|st| !st.file_type().is_symlink())
+                    && is_same_file_as_any(cand, &[dst_path])
+            })
+            .collect()
+    };
+    let backup = rules_dir.join(format!(
+        ".agy-refresh-bak-{}-{}",
+        std::process::id(),
+        random_hex_bytes(8)
+    ));
+    fs::rename(dst_path, &backup).map_err(|e| {
+        format!(
+            "Failed to back up staged local rule {}: {e}",
+            dst_path.display()
+        )
+    })?;
+    let restore_target = alias_candidates
+        .into_iter()
+        .find(|cand| lstat_safe(cand).is_none())
+        .unwrap_or_else(|| dst_path.to_path_buf());
+    Ok((backup, restore_target))
+}
+
+fn commit_staged_rule_temps(
+    rules_dir: &Path,
+    staged: &[(PathBuf, PathBuf, String)],
+    existing_names: &[String],
+) -> Result<(Vec<String>, Vec<PathBuf>), String> {
+    let mut restored = Vec::with_capacity(staged.len());
+    let mut written_paths = Vec::with_capacity(staged.len());
+    let mut undo: Vec<Phase2Undo> = Vec::with_capacity(staged.len());
+
+    let cleanup_remaining = |from_idx: usize| {
+        for (rem_tmp, _, _) in &staged[from_idx..] {
+            let _ = fs::remove_file(rem_tmp);
+        }
+    };
+
+    for (idx, (tmp_path, dst_path, name)) in staged.iter().enumerate() {
+        let current_backup = match lstat_safe(dst_path) {
+            Some(st) if st.file_type().is_symlink() => {
+                cleanup_remaining(idx);
+                rollback_phase2(undo);
+                return Err(format!(
+                    "Refusing to overwrite symlinked staged local rule {}",
+                    dst_path.display()
+                ));
+            }
+            Some(st) if st.is_file() => {
+                match backup_existing_rule_target(rules_dir, dst_path, name, existing_names) {
+                    Ok(pair) => Some(pair),
+                    Err(err) => {
+                        cleanup_remaining(idx);
+                        rollback_phase2(undo);
+                        return Err(err);
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        if let Err(e) = fs::rename(tmp_path, dst_path) {
+            cleanup_remaining(idx);
+            if let Some((backup, target)) = current_backup {
+                let _ = fs::rename(backup, target);
+            }
+            rollback_phase2(undo);
+            return Err(format!(
+                "Failed to replace staged local rule {}: {e}",
+                dst_path.display()
+            ));
+        }
+
+        if let Some((backup, target)) = current_backup {
+            undo.push(Phase2Undo::Restore { backup, target });
+        } else {
+            undo.push(Phase2Undo::Remove(dst_path.clone()));
+        }
+        restored.push(name.clone());
+        written_paths.push(dst_path.clone());
+    }
+
+    for step in undo {
+        if let Phase2Undo::Restore { backup, .. } = step {
+            let _ = fs::remove_file(backup);
+        }
+    }
+    Ok((restored, written_paths))
 }
 
 fn write_staged_rule_temp(rules_dir: &Path, file: &PreservedLocalRule) -> Result<PathBuf, String> {
@@ -276,9 +413,10 @@ fn write_staged_rule_temp(rules_dir: &Path, file: &PreservedLocalRule) -> Result
 
 /// Replaces staged `rules/*.local.md` files with `latest` after a pre-swap refresh.
 ///
-/// Writes every replacement rule to a hidden temporary file in `stage_dir/rules` before moving
-/// files into place or removing obsolete copies, so any validation or write failure leaves the
-/// previous complete staged snapshot intact on disk.
+/// Writes every replacement rule to a hidden temporary file in `stage_dir/rules` before
+/// transactionally moving files into place (rolling back earlier moves on rename failure) and
+/// removing obsolete copies, so any validation, write, or rename failure leaves the previous
+/// complete staged snapshot intact on disk.
 pub(crate) fn refresh_staged_local_rules(
     stage_dir: &Path,
     latest: &[PreservedLocalRule],
@@ -347,22 +485,9 @@ pub(crate) fn refresh_staged_local_rules(
         }
     }
 
-    // Phase 2: atomically move each staged temporary file into its target filename.
-    let mut restored = Vec::with_capacity(staged.len());
-    let mut written_paths = Vec::with_capacity(staged.len());
-    for (idx, (tmp_path, dst_path, name)) in staged.iter().enumerate() {
-        if let Err(e) = fs::rename(tmp_path, dst_path) {
-            for (rem_tmp, _, _) in &staged[idx..] {
-                let _ = fs::remove_file(rem_tmp);
-            }
-            return Err(format!(
-                "Failed to replace staged local rule {}: {e}",
-                dst_path.display()
-            ));
-        }
-        restored.push(name.clone());
-        written_paths.push(dst_path.clone());
-    }
+    // Phase 2: transactionally move each staged temporary file into its target filename, rolling
+    // back already-replaced and newly created targets if any later rename fails.
+    let (restored, written_paths) = commit_staged_rule_temps(&rules_dir, &staged, &existing_names)?;
 
     // Phase 3: remove previously staged `*.local.md` files that are no longer in `latest`.
     for old_name in existing_names {
@@ -370,24 +495,12 @@ pub(crate) fn refresh_staged_local_rules(
             continue;
         }
         let old_path = rules_dir.join(&old_name);
-        // Every newly staged file was created with `create_new(true)` (a fresh inode). On Unix,
-        // matching `(dev, ino)` catches all filesystem aliasing (ASCII/Unicode case folding and
-        // macOS NFC/NFD normalization) without deleting newly written rules on case-insensitive volumes.
-        #[cfg(unix)]
-        if is_same_inode_as_any(&old_path, &written_paths) {
+        // Every newly staged file was created with `create_new(true)`. Checking platform file
+        // identity (`(dev, ino)` on Unix; canonical on-disk path via `GetFinalPathNameByHandleW`
+        // on Windows) protects newly written rules on case-insensitive volumes while still
+        // removing obsolete case-variant files on case-sensitive directories.
+        if is_same_file_as_any(&old_path, &written_paths) {
             continue;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &written_paths;
-            let old_lower = old_name.to_lowercase();
-            let old_upper = old_name.to_uppercase();
-            if latest
-                .iter()
-                .any(|f| f.name.to_lowercase() == old_lower || f.name.to_uppercase() == old_upper)
-            {
-                continue;
-            }
         }
         if let Err(e) = fs::remove_file(&old_path)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -503,25 +616,43 @@ mod tests {
             "existing staged rule must remain untouched on validation failure"
         );
 
-        // Obstructing target B.local.md with a directory forces rename failure; A.local.md must
-        // survive with no stray temporary files left behind.
+        // Obstructing target B.local.md with a directory forces a mid-Phase-2 rename failure;
+        // earlier replacements (A.local.md) must roll back to their exact v1 bytes (even when an
+        // earlier-sorting hard link shares A.local.md's inode), newly created files
+        // (AA_NEW.local.md) must be removed, and no stray temp/backup files may remain.
+        fs::hard_link(
+            stage.join("rules/A.local.md"),
+            stage.join("rules/0_alias.local.md"),
+        )?;
         fs::create_dir_all(stage.join("rules/B.local.md"))?;
         let obstructed = vec![
             rule("A.local.md", b"# rule A v2\n"),
+            rule("AA_NEW.local.md", b"# rule AA new\n"),
             rule("B.local.md", b"# rule B\n"),
         ];
         assert!(refresh_staged_local_rules(stage, &obstructed).is_err());
+        assert_eq!(
+            fs::read(stage.join("rules/A.local.md"))?,
+            b"# rule A v1\n",
+            "A.local.md must roll back to its original v1 bytes after a later rename failure"
+        );
+        assert_eq!(
+            fs::read(stage.join("rules/0_alias.local.md"))?,
+            b"# rule A v1\n",
+            "hard-linked sibling must remain intact on rollback"
+        );
         assert!(
-            stage.join("rules/A.local.md").is_file(),
-            "A.local.md must remain on disk after rename failure"
+            !stage.join("rules/AA_NEW.local.md").exists(),
+            "newly created rule before the failed rename must be removed on rollback"
         );
         for entry in fs::read_dir(stage.join("rules"))? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             assert!(
                 !name.contains(".agy-refresh-"),
-                "failed refresh must clean up temp file {name}"
+                "failed refresh must clean up temp/backup file {name}"
             );
         }
+        fs::remove_file(stage.join("rules/0_alias.local.md"))?;
         fs::remove_dir(stage.join("rules/B.local.md"))?;
 
         // Unix write-failure probe: read-only rules/ dir makes temp-file creation fail while
@@ -572,23 +703,51 @@ mod tests {
         );
         assert!(!stage.join("rules/C.local.md").exists());
 
-        // Non-ASCII case-variant rename (`café.local.md` -> `CAFÉ.local.md`) must never unlink the
-        // newly staged rule on case-insensitive APFS/HFS+/NTFS filesystems.
-        let unicode_stage = tempfile::TempDir::new()?;
+        // Non-ASCII and ASCII case-variant replacements must preserve the newly staged rule on
+        // case-insensitive volumes while removing obsolete distinct case-variant files on
+        // case-sensitive directories.
+        let case_stage = tempfile::TempDir::new()?;
+        let case_rules = case_stage.path().join("rules");
+        fs::create_dir_all(&case_rules)?;
+        fs::write(case_rules.join(".case-probe"), b"probe")?;
+        let case_sensitive = !case_rules.join(".CASE-PROBE").exists();
+        fs::remove_file(case_rules.join(".case-probe"))?;
+
         let _ = restore_local_rule_files(
-            unicode_stage.path(),
-            &[rule("caf\u{00e9}.local.md", b"# lower\n")],
+            case_stage.path(),
+            &[
+                rule("a.local.md", b"# lower ascii\n"),
+                rule("caf\u{00e9}.local.md", b"# lower\n"),
+            ],
         )?;
-        let unicode_ok = refresh_staged_local_rules(
-            unicode_stage.path(),
-            &[rule("CAF\u{00c9}.local.md", b"# upper\n")],
+        let variant_ok = refresh_staged_local_rules(
+            case_stage.path(),
+            &[
+                rule("A.local.md", b"# upper ascii\n"),
+                rule("CAF\u{00c9}.local.md", b"# upper\n"),
+            ],
         )?;
-        assert_eq!(unicode_ok, vec!["CAF\u{00c9}.local.md"]);
+        assert_eq!(variant_ok, vec!["A.local.md", "CAF\u{00c9}.local.md"]);
         assert_eq!(
-            fs::read(unicode_stage.path().join("rules/CAF\u{00c9}.local.md"))?,
+            fs::read(case_rules.join("A.local.md"))?,
+            b"# upper ascii\n",
+            "newly staged ASCII case-variant rule must survive obsolete cleanup"
+        );
+        assert_eq!(
+            fs::read(case_rules.join("CAF\u{00c9}.local.md"))?,
             b"# upper\n",
             "newly staged non-ASCII case-variant rule must survive obsolete cleanup"
         );
+        if case_sensitive {
+            assert!(
+                !case_rules.join("a.local.md").exists(),
+                "obsolete ASCII case-variant file must be removed on case-sensitive dirs"
+            );
+            assert!(
+                !case_rules.join("caf\u{00e9}.local.md").exists(),
+                "obsolete non-ASCII case-variant file must be removed on case-sensitive dirs"
+            );
+        }
         Ok(())
     }
 }
