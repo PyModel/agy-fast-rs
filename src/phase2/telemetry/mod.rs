@@ -645,8 +645,7 @@ fn aggregate_with_samples(
             error_summary: ev
                 .error_summary
                 .as_deref()
-                .map(sanitize_diagnostic_summary)
-                .unwrap_or_default(),
+                .map_or_default(sanitize_diagnostic_summary),
             batch_size: ev.batch_size.max(default_batch_size()),
             wire_clamped: ev.wire_clamped,
             drift_recovered: ev.drift_recovered,

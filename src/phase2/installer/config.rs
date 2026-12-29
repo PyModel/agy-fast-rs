@@ -277,6 +277,7 @@ type BoolSpec = (
     bool,
 );
 
+#[optimize(size)]
 pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigResolution {
     let (mut saved, mut eff, mut overrides) = (Map::new(), Map::new(), Map::new());
     let mut put = |k: &str, ev: &str, sv: Option<Value>, fv: Option<Value>, def: Value| {
@@ -505,6 +506,7 @@ fn build_patch(
 /// Purges cached spill files across every home governed by `config.json` (`~/.gemini`, the active
 /// `GEMINI_HOME`, and optionally discovered isolated ACP profiles) unless an explicit spill/cache
 /// dir override restricts the scope.
+#[optimize(size)]
 fn purge_all_spill_files(include_isolated_acp: bool) -> usize {
     if env_trimmed("AGY_FAST_SPILL_DIR").is_some() || env_trimmed("AGY_FAST_CACHE_DIR").is_some() {
         return crate::utils::spill::purge_spill_files(None);
@@ -580,6 +582,7 @@ fn cleanup_after_config() -> (rules::SwarmCleanupSummary, Result<(), String>) {
     (summary, result.map_err(|e| format!("Config saved. {e}")))
 }
 
+#[optimize(size)]
 pub(super) fn run_config_command(
     opts: &InstallerOptions,
     json_mode: &mut Option<bool>,

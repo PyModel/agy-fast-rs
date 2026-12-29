@@ -194,6 +194,7 @@ fn split_f64_row(
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn format_metrics_markdown(m: &BenchmarkMetrics) -> String {
     let fast_cnt = fast_total(m);
     let rc_total = tool_cnt(m, "run_checks");
@@ -389,6 +390,7 @@ pub fn format_metrics_markdown(m: &BenchmarkMetrics) -> String {
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn format_compare_markdown(
     before: &BenchmarkMetrics,
     after: &BenchmarkMetrics,
@@ -639,6 +641,7 @@ pub fn format_compare_markdown(
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn format_usage_split_markdown(split: &UsageSplitMetrics) -> String {
     let overall = &split.overall;
     let wo = &split.without_agy_fast;

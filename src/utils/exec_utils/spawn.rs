@@ -197,8 +197,7 @@ fn take_stream_buffer(shared: &Arc<Mutex<StreamBuffer>>) -> (Vec<u8>, bool) {
         tail,
     } = shared
         .lock()
-        .map(|mut guard| std::mem::take(&mut *guard))
-        .unwrap_or_default();
+        .map_or_default(|mut guard| std::mem::take(&mut *guard));
     if tail.len > 0 {
         let suffix = tail.take_tail();
         let skip = suffix

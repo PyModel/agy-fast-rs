@@ -538,6 +538,7 @@ pub(crate) fn acp_rejects_eager_tools(acp_present: bool, cli_version: Option<&st
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn inspect_isolated_plugin_dir(iso: &IsolatedProfile) -> Value {
     let (mut status, mut mode, mut link, mut ver, mut reason) = ("missing", None, None, None, None);
     if let Some(st) = lstat_safe(&iso.plugin_dir) {
@@ -585,6 +586,7 @@ pub fn inspect_isolated_plugin_dir(iso: &IsolatedProfile) -> Value {
     out
 }
 
+#[optimize(size)]
 pub(crate) fn verify_mcp_binary_live(
     executable: &Path,
     args: &[String],

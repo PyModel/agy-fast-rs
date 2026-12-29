@@ -43,7 +43,7 @@ pub(super) const FINGERPRINT_WINDOW_BYTES: u64 = 8 * 1024;
 /// `RACY_WINDOW` after the mtime. 2 s also covers the coarsest common mtime granularity (FAT).
 pub(crate) const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Only transcripts modified within 15 minutes of the refresh clock are kept in incremental state.
-const ACTIVE_FILE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const ACTIVE_FILE_WINDOW: Duration = Duration::from_mins(15);
 /// Evict active entries untouched for 2 minutes so idle sessions release parsed step memory.
 const IDLE_EVICT_AFTER: Duration = Duration::from_secs(120);
 const MAX_INCREMENTAL_FILES: usize = 16;

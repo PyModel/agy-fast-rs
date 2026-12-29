@@ -61,9 +61,7 @@ fn get_home_dir_safe(env: &HashMap<String, String>) -> String {
     {
         return h.clone();
     }
-    home_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    home_dir().map_or_default(|p| p.to_string_lossy().into_owned())
 }
 
 fn build_enriched_path(env: &HashMap<String, String>) -> String {
@@ -74,9 +72,7 @@ fn build_enriched_path(env: &HashMap<String, String>) -> String {
     }
 
     let home = get_home_dir_safe(env);
-    let exe_path = cached_current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let exe_path = cached_current_exe().map_or_default(|p| p.to_string_lossy().into_owned());
     let cache_key = format!("{}|{raw_path}|{home}|{exe_path}", std::env::consts::OS);
 
     if let Ok(guard) = ENRICHED_PATH_CACHE.lock()

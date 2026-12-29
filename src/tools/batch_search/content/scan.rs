@@ -156,6 +156,7 @@ fn multiline_match_lines(
 }
 
 /// `lines` holds every line of the file that `kept_matches` and their context can show.
+#[optimize(speed)]
 pub(super) fn build_file_matches(
     rel_file: String,
     lines: &BTreeMap<usize, String>,
@@ -519,6 +520,7 @@ fn next_literal_candidate(content: &str, from: usize, regex: &Regex) -> Option<u
 }
 
 /// Scans one file. When `is_over` ends the scan, the result is `SkipReason::LargeFileLimit`.
+#[optimize(speed)]
 pub(super) fn scan_file_bytes(
     abs_file: &Path,
     rel_file: String,

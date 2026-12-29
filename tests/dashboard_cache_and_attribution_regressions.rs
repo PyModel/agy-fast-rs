@@ -336,6 +336,10 @@ fn may_reach_window_handles_spaced_escaped_and_nested_timestamps_without_false_s
 {
     let dir = tempfile::tempdir()?;
     // 2020-01-01T00:00:00Z -> strictly before since_ms = 2026-12-20T00:00:00Z.
+    #[expect(
+        clippy::duration_suboptimal_units,
+        reason = "Unix epoch timestamp in seconds for 2020-01-01T00:00:00Z"
+    )]
     let old_mtime = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
     let since_ms = parse_time_ms(Some("2026-12-20T00:00:00Z")).ok_or("parse since_ms")?;
 

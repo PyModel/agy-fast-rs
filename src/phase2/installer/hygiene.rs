@@ -75,6 +75,7 @@ fn read_dir_bounded(
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn inspect_local_antigravity_storage(
     home: &Path,
     gemini_override: Option<&str>,
@@ -207,6 +208,7 @@ pub fn inspect_host_context_hygiene(
 }
 
 #[must_use]
+#[optimize(size)]
 pub fn inspect_host_context_hygiene_with_agy_version(
     workspace_dir: Option<&Path>,
     home: &Path,

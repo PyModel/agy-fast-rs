@@ -130,8 +130,7 @@ pub(super) fn disabled_tools(config: &JsonMap) -> Vec<&str> {
         .get("mcpServers")
         .and_then(|servers| servers.pointer("/fast/disabledTools"))
         .and_then(Value::as_array)
-        .map(|tools| tools.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_default(|tools| tools.iter().filter_map(Value::as_str).collect())
 }
 
 pub(super) fn session_start_command(hooks: &JsonMap) -> Option<&str> {

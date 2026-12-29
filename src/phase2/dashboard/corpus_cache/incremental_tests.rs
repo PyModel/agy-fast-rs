@@ -351,6 +351,10 @@ fn concurrent_replacement_is_stamped_with_opened_handle_metadata_not_pre_open_pr
         "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":999999,",
         "\"cache_read_tokens\":0,\"output_tokens\":10}\n"
     );
+    #[expect(
+        clippy::duration_suboptimal_units,
+        reason = "Unix epoch timestamp in seconds matches adjacent t_repl fixture"
+    )]
     let t_orig = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
     let t_repl = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_200);
     fs::write(&tx, original)?;
@@ -431,6 +435,10 @@ fn incremental_tail_update_mutates_retained_state_in_place_without_cloning() -> 
         );
     }
     fs::write(&tx, &body)?;
+    #[expect(
+        clippy::duration_suboptimal_units,
+        reason = "Unix epoch timestamp in seconds matches adjacent t2 fixture"
+    )]
     let t1 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
     let t2 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_200);
     fs::File::options()

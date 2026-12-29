@@ -560,10 +560,7 @@ fn analyze_session_inner(
 
             if calls.len() == 1 {
                 acc.single_tool_turns += 1;
-                let single_name = calls
-                    .first()
-                    .map(get_canonical_tool_name)
-                    .unwrap_or_default();
+                let single_name = calls.first().map_or_default(get_canonical_tool_name);
                 if !single_name.is_empty()
                     && prev_single_tool_name.as_deref() == Some(single_name.as_str())
                 {

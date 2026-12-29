@@ -101,14 +101,11 @@ async fn filter_reverse_importers(
                 {
                     continue;
                 }
-                let rel_specs: Vec<&str> = QUOTED_REL_RE
-                    .as_ref()
-                    .map(|re| {
-                        re.captures_iter(t)
-                            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let rel_specs: Vec<&str> = QUOTED_REL_RE.as_ref().map_or_default(|re| {
+                    re.captures_iter(t)
+                        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                        .collect()
+                });
                 if !rel_specs.is_empty() {
                     if rel_specs.iter().any(|sp| {
                         resolve_local_import_sync(sp, from_dir, &ws)
@@ -130,14 +127,11 @@ async fn filter_reverse_importers(
                     }
                     continue;
                 }
-                let quoted: Vec<&str> = QUOTED_ANY_RE
-                    .as_ref()
-                    .map(|re| {
-                        re.captures_iter(t)
-                            .filter_map(|c| c.get(1).map(|m| m.as_str()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let quoted: Vec<&str> = QUOTED_ANY_RE.as_ref().map_or_default(|re| {
+                    re.captures_iter(t)
+                        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                        .collect()
+                });
                 if !quoted.is_empty() {
                     if quoted.iter().any(|q| seg_re.is_match(q)) {
                         importers.insert(fm.file.clone());
@@ -774,8 +768,7 @@ pub(in super::super) async fn run_related_queries_fused(
             .copied()
             .flatten()
             .and_then(|s| raw_reverse.get_mut(s))
-            .map(|r| split_importer_search(std::mem::replace(r, Err(String::new()))))
-            .unwrap_or_default();
+            .map_or_default(|r| split_importer_search(std::mem::replace(r, Err(String::new()))));
         let needle = reverse_importer_needle(&target.rel_target);
         let imported_by = filter_reverse_importers(
             files,

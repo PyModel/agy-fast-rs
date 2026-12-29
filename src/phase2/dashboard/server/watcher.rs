@@ -86,8 +86,7 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
         .windows
         .read()
         .ok()
-        .map(|store| store.active_views())
-        .unwrap_or_default();
+        .map_or_default(|store| store.active_views());
     if active.is_empty() {
         return;
     }

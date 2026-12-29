@@ -17,6 +17,7 @@ pub(super) fn apply_schema_compat(
     }
 }
 
+#[optimize(size)]
 pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> McpToolDefinition {
     let prefer_string_edits = compat.edits_format == ResolvedEditsFormat::String;
     let edits_schema = if prefer_string_edits {
@@ -102,6 +103,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     }
 }
 
+#[optimize(size)]
 pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "batch_search".to_owned(),
@@ -157,6 +159,7 @@ pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     }
 }
 
+#[optimize(size)]
 pub(super) fn build_read_slices_tool_definition(compat: &ResolvedHostCompat) -> McpToolDefinition {
     let prefer_string_slices = compat.edits_format == ResolvedEditsFormat::String;
     let slices_schema = if prefer_string_slices {
@@ -237,6 +240,7 @@ pub(super) fn build_read_slices_tool_definition(compat: &ResolvedHostCompat) -> 
     }
 }
 
+#[optimize(size)]
 pub(super) fn build_quick_outline_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "quick_outline".to_owned(),
@@ -267,6 +271,7 @@ pub(super) fn build_quick_outline_tool_definition() -> McpToolDefinition {
     }
 }
 
+#[optimize(size)]
 pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "run_checks".to_owned(),

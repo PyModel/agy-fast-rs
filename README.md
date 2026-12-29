@@ -96,7 +96,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/PyM
 `agy-fast-mcp` embeds its full plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/token-dashboard/SKILL.md`, icons, and license), so `install` works from any directory without a git checkout:
 
 ```sh
-# Build from source (requires Rust 1.88.0+)
+# Build from source (requires Rust 1.101.0+)
 git clone https://github.com/PyModel/agy-fast-rs.git
 cd agy-fast-rs
 ./scripts/install.sh --from-source
@@ -139,7 +139,7 @@ agy-fast dashboard --json --days 7
 
 ## Verification & Evals
 
-Run the canonical workspace gate (script checks, changed source file size, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, all unit/integration/eval tests, and MSRV `1.88.0`):
+Run the canonical workspace gate (script checks, changed source file size, `rustfmt`, `clippy -D warnings`, `cargo-deny`, `rustdoc -D warnings`, all unit/integration/eval tests, and MSRV `1.101.0`):
 
 ```sh
 ./scripts/check.sh
