@@ -8,3 +8,5 @@ mod compaction;
 mod diagnostics;
 #[path = "telemetry_audit_hardening/runtime_cache.rs"]
 mod runtime_cache;
+#[path = "telemetry_audit_hardening/swarm_rules.rs"]
+mod swarm_rules;

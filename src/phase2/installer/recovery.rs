@@ -76,6 +76,21 @@ fn wait_for_locks(
     Ok((!held.is_empty()).then_some(PluginLock { held }))
 }
 
+fn has_unsafe_lock_ancestor(paths: &UpdaterPaths) -> bool {
+    [
+        Some(paths.cache_dir.as_path()),
+        paths.default_installs_parent.as_deref(),
+        paths.lock_file.parent(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|dir| {
+        lstat_safe(dir).is_some_and(|meta| {
+            meta.file_type().is_symlink() || !meta.is_dir() || !is_owned_by_current_user(&meta)
+        })
+    })
+}
+
 fn wait_for_lock(
     paths: &UpdaterPaths,
     wait: Duration,
@@ -86,6 +101,7 @@ fn wait_for_lock(
     loop {
         match updater::acquire_lock_for_paths(paths, &paths.lock_file) {
             Ok(Some(guard)) => return Ok(Some(guard)),
+            Err(err) if has_unsafe_lock_ancestor(paths) => return Err(err),
             Err(_) => return Ok(None),
             Ok(None) if Instant::now() >= deadline => {
                 return Err(format!(
@@ -531,6 +547,44 @@ mod tests {
             fs::symlink_metadata(&custom_cache)?.permissions().mode() & 0o777,
             0o700
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_lock_rejects_symlinked_default_cache_and_installs_ancestors() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let plugin = root.join("custom-plugin");
+        let real_dir = root.join("real-target");
+        fs::create_dir_all(&plugin)?;
+        fs::create_dir_all(&real_dir)?;
+
+        // Case 1: symlinked default cache dir (`~/.gemini/cache/agy-fast`).
+        let cache_home = root.join("home-cache");
+        let gemini_cache = cache_home.join(".gemini/cache");
+        fs::create_dir_all(&gemini_cache)?;
+        symlink(&real_dir, gemini_cache.join("agy-fast"))?;
+        let mut cache_env = updater::EnvMap::new();
+        let cache_home_str = cache_home.to_string_lossy().into_owned();
+        cache_env.insert("HOME".into(), cache_home_str.clone());
+        cache_env.insert("USERPROFILE".into(), cache_home_str);
+        let cache_paths = updater::get_updater_paths(&cache_env, Some(&plugin));
+        assert!(wait_for_lock(&cache_paths, Duration::ZERO, true).is_err());
+
+        // Case 2: symlinked default `installs/` parent (`~/.gemini/cache/agy-fast/installs`).
+        let installs_home = root.join("home-installs");
+        let agy_cache = installs_home.join(".gemini/cache/agy-fast");
+        fs::create_dir_all(&agy_cache)?;
+        symlink(&real_dir, agy_cache.join("installs"))?;
+        let mut installs_env = updater::EnvMap::new();
+        let installs_home_str = installs_home.to_string_lossy().into_owned();
+        installs_env.insert("HOME".into(), installs_home_str.clone());
+        installs_env.insert("USERPROFILE".into(), installs_home_str);
+        let installs_paths = updater::get_updater_paths(&installs_env, Some(&plugin));
+        assert!(wait_for_lock(&installs_paths, Duration::ZERO, true).is_err());
         Ok(())
     }
 

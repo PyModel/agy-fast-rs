@@ -193,6 +193,7 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
         return;
     }
     let orig_size = src_meta.len();
+    let orig_mtime = src_meta.modified().ok();
 
     let Ok(mut tmp) = create_private_temp_file(real_dir) else {
         report.read_errors += 1;
@@ -228,12 +229,6 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
         return;
     }
 
-    if tmp.as_file().sync_all().is_err() {
-        report.read_errors += 1;
-        record_remaining(report, orig_size);
-        return;
-    }
-
     if stats.kept_bytes == 0 {
         drop(tmp);
         match fs::remove_file(&seg.path) {
@@ -252,6 +247,15 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
                 record_remaining(report, orig_size);
             }
         }
+        return;
+    }
+
+    if let Some(mtime) = orig_mtime {
+        let _ = tmp.as_file().set_modified(mtime);
+    }
+    if tmp.as_file().sync_all().is_err() {
+        report.read_errors += 1;
+        record_remaining(report, orig_size);
         return;
     }
 
