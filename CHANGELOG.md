@@ -9,11 +9,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### ⚠ BREAKING CHANGES
 
-* **telemetry:** harden telemetry diagnostics, compaction, and cache state ([#106](https://github.com/PyModel/agy-fast-rs/issues/106))
+* **telemetry:** Check the exit status of `config`, `uninstall`, and `install` or `update` with `--swarm-rules off`. They exit 1 when Swarm cleanup is incomplete. `config`, `install` and `update` save the setting first. The message names each path and its cause. With `config --json`, read it in `swarmRulesCleanupNote`. `telemetry prune --legacy` removes records of older schemas for good. Stop or reload MCP servers from before the update before you run it. Summary JSON keeps sources with read errors. Connection markers dated more than 30 seconds ahead count as read errors. ([#106](https://github.com/PyModel/agy-fast-rs/pull/106))
 
 ### Bug Fixes
 
-* **telemetry:** harden telemetry diagnostics, compaction, and cache state ([#106](https://github.com/PyModel/agy-fast-rs/issues/106)) ([249eabc](https://github.com/PyModel/agy-fast-rs/commit/249eabce2d793755ecad94618a16d77ee8230302))
+* **telemetry:** harden telemetry diagnostics, compaction, and cache state ([#106](https://github.com/PyModel/agy-fast-rs/issues/106)) ([249eabc](https://github.com/PyModel/agy-fast-rs/commit/249eabce2d793755ecad94618a16d77ee8230302)) by @elkaix
 
 ## [0.13.0](https://github.com/PyModel/agy-fast-rs/compare/v0.12.2...v0.13.0) (2026-12-28)
 
