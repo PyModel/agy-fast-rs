@@ -2,25 +2,20 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use tempfile::{Builder as TempFileBuilder, NamedTempFile};
-
-use crate::utils::fs_utils::{
-    is_owned_by_current_user, open_regular_file_sync, verify_real_dir_owned,
-};
+mod directory;
+use directory::PruneDir;
 
 use super::MAX_EVENT_LINE_BYTES;
 use super::storage::{
-    DEFAULT_MAX_AGE_MS, EVENTS_STREAM, ForeignSchema, HOOK_ATTR_STREAM, SegmentMeta, StreamLock,
-    StreamLockAcquireError, TelemetryPaths, foreign_schema, list_verified_segments_checked,
-    now_epoch_ms,
+    DEFAULT_MAX_AGE_MS, EVENTS_STREAM, ForeignSchema, HOOK_ATTR_STREAM, SegmentMeta,
+    StreamLockAcquireError, TelemetryPaths, foreign_schema, now_epoch_ms,
 };
+use crate::utils::fs_utils::is_owned_by_current_user;
 
 const COMPACT_LOCK_WAIT: Duration = Duration::from_millis(1_000);
-const PERSIST_RETRIES: usize = 5;
-const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(20);
 const LINE_LIMIT: usize = MAX_EVENT_LINE_BYTES + 2;
 
 /// Result of pruning local telemetry segments.
@@ -56,8 +51,8 @@ fn is_droppable_legacy_line(line: &[u8]) -> bool {
         && matches!(foreign_schema(record), Some(ForeignSchema::Legacy))
 }
 
-fn count_legacy_lines(path: &Path) -> io::Result<(usize, u64)> {
-    let (file, meta) = open_regular_file_sync(path, true)?;
+fn count_legacy_lines(dir: &PruneDir, path: &Path) -> io::Result<(usize, u64)> {
+    let (file, meta) = dir.read(path)?;
     if !is_owned_by_current_user(&meta) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -154,53 +149,20 @@ fn filter_stream(
     Ok(stats)
 }
 
-fn create_private_temp_file(real_dir: &Path) -> io::Result<NamedTempFile> {
-    let tmp = TempFileBuilder::new()
-        .prefix(".compact.")
-        .suffix(".tmp")
-        .tempfile_in(real_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(tmp)
-}
-
-fn persist_with_retry(mut tmp: NamedTempFile, target: &Path) -> io::Result<()> {
-    for attempt in 0..=PERSIST_RETRIES {
-        match tmp.persist(target) {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                let retryable =
-                    cfg!(windows) && err.error.kind() == io::ErrorKind::PermissionDenied;
-                if retryable && attempt < PERSIST_RETRIES {
-                    tmp = err.file;
-                    std::thread::sleep(PERSIST_RETRY_DELAY);
-                    continue;
-                }
-                return Err(err.error);
-            }
-        }
-    }
-    Err(io::Error::other("unable to persist compacted segment"))
-}
-
 fn record_remaining(report: &mut PruneReport, bytes: u64) {
     report.remaining_files += 1;
     report.remaining_bytes = report.remaining_bytes.saturating_add(bytes);
 }
 
-/// Caller must hold [`StreamLock::acquire_exclusive`] for the segment's stream so appends and
+/// Caller must hold the exclusive stream lock for the segment's stream so appends and
 /// rotations cannot interleave with filtering or in-place replacement.
 fn compact_segment(
-    real_dir: &Path,
+    real_dir: &PruneDir,
     seg: &SegmentMeta,
     report: &mut PruneReport,
     set_modified: impl FnOnce(&fs::File, std::time::SystemTime) -> io::Result<()>,
 ) {
-    let Ok((legacy_count, scan_len)) = count_legacy_lines(&seg.path) else {
+    let Ok((legacy_count, scan_len)) = count_legacy_lines(real_dir, &seg.path) else {
         report.read_errors += 1;
         record_remaining(report, seg.fingerprint.size);
         return;
@@ -210,7 +172,7 @@ fn compact_segment(
         return;
     }
 
-    let Ok((src_file, src_meta)) = open_regular_file_sync(&seg.path, true) else {
+    let Ok((src_file, src_meta)) = real_dir.read(&seg.path) else {
         report.read_errors += 1;
         record_remaining(report, scan_len);
         return;
@@ -227,7 +189,7 @@ fn compact_segment(
         return;
     };
 
-    let Ok(mut tmp) = create_private_temp_file(real_dir) else {
+    let Ok(mut tmp) = real_dir.temporary() else {
         report.read_errors += 1;
         record_remaining(report, orig_size);
         return;
@@ -263,7 +225,7 @@ fn compact_segment(
 
     if stats.kept_bytes == 0 {
         drop(tmp);
-        match fs::remove_file(&seg.path) {
+        match real_dir.remove(&seg.path) {
             Ok(()) => {
                 report.removed_files += 1;
                 report.removed_legacy_lines += stats.removed_legacy;
@@ -290,7 +252,7 @@ fn compact_segment(
     }
 
     // Replace the verified segment in place so readers never observe two copies of retained rows.
-    if persist_with_retry(tmp, &seg.path).is_err() {
+    if tmp.persist(&seg.path).is_err() {
         report.read_errors += 1;
         record_remaining(report, orig_size);
         return;
@@ -303,25 +265,6 @@ fn compact_segment(
     record_remaining(report, stats.kept_bytes);
 }
 
-fn verify_telemetry_dir(paths: &TelemetryPaths) -> Result<Option<PathBuf>, ()> {
-    let dir = &paths.telemetry_dir;
-    // Check the writer's required directories before canonicalization can hide a symlink.
-    // Public callers may supply only ancestors in strict_dirs, so always check the leaf.
-    for required in paths.strict_dirs.iter().chain([dir]) {
-        if !verify_real_dir_owned(required) {
-            if fs::symlink_metadata(required).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-                return Ok(None);
-            }
-            return Err(());
-        }
-    }
-    let real_dir = fs::canonicalize(dir).map_err(|_| ())?;
-    if !verify_real_dir_owned(&real_dir) {
-        return Err(());
-    }
-    Ok(Some(real_dir))
-}
-
 /// Remove rotated or all telemetry segments while holding each stream's exclusive lock so
 /// concurrent `prune --legacy` compaction cannot recreate deleted files.
 pub(super) fn prune_telemetry_locked(
@@ -329,10 +272,10 @@ pub(super) fn prune_telemetry_locked(
     max_age_ms: Option<u64>,
     clear_all: bool,
 ) -> PruneReport {
-    let real_dir = match verify_telemetry_dir(paths) {
+    let real_dir = match PruneDir::open(paths) {
         Ok(Some(dir)) => dir,
         Ok(None) => return PruneReport::default(),
-        Err(()) => {
+        Err(_) => {
             return PruneReport {
                 read_errors: 1,
                 ..PruneReport::default()
@@ -343,11 +286,7 @@ pub(super) fn prune_telemetry_locked(
     let now = now_epoch_ms();
     let cutoff = max_age_ms.unwrap_or(DEFAULT_MAX_AGE_MS);
     for stream in [EVENTS_STREAM, HOOK_ATTR_STREAM] {
-        let _lock_guard = match StreamLock::acquire_exclusive_detailed(
-            &real_dir,
-            stream.lock_name,
-            COMPACT_LOCK_WAIT,
-        ) {
+        let _lock_guard = match real_dir.lock(stream.lock_name, COMPACT_LOCK_WAIT) {
             Ok(guard) => Some(guard),
             // A non-writable directory cannot be compacted either; fall through so removal
             // attempts still report accurate `failed_removals` and remaining counts.
@@ -357,13 +296,13 @@ pub(super) fn prune_telemetry_locked(
                 continue;
             }
         };
-        let (segments, list_errors) = list_verified_segments_checked(&real_dir, Some(stream));
+        let (segments, list_errors) = real_dir.list(stream);
         report.read_errors += list_errors;
         for (seg, _) in segments {
             let should_remove = clear_all
                 || (!seg.is_active && cutoff > 0 && now.saturating_sub(seg.mtime_ms) > cutoff);
             if should_remove {
-                match fs::remove_file(&seg.path) {
+                match real_dir.remove(&seg.path) {
                     Ok(()) => {
                         report.removed_files += 1;
                         report.freed_bytes =
@@ -385,10 +324,10 @@ pub(super) fn prune_telemetry_locked(
 /// preserving current-schema, future-schema, and corrupt lines.
 #[must_use]
 pub fn prune_legacy_telemetry(paths: &TelemetryPaths) -> PruneReport {
-    let real_dir = match verify_telemetry_dir(paths) {
+    let real_dir = match PruneDir::open(paths) {
         Ok(Some(dir)) => dir,
         Ok(None) => return PruneReport::default(),
-        Err(()) => {
+        Err(_) => {
             return PruneReport {
                 read_errors: 1,
                 ..PruneReport::default()
@@ -398,13 +337,11 @@ pub fn prune_legacy_telemetry(paths: &TelemetryPaths) -> PruneReport {
 
     let mut report = PruneReport::default();
     for stream in [EVENTS_STREAM, HOOK_ATTR_STREAM] {
-        let Some(_lock_guard) =
-            StreamLock::acquire_exclusive(&real_dir, stream.lock_name, COMPACT_LOCK_WAIT)
-        else {
+        let Ok(_lock_guard) = real_dir.lock(stream.lock_name, COMPACT_LOCK_WAIT) else {
             report.read_errors += 1;
             continue;
         };
-        let (segments, list_errors) = list_verified_segments_checked(&real_dir, Some(stream));
+        let (segments, list_errors) = real_dir.list(stream);
         report.read_errors += list_errors;
         for (seg, _) in segments {
             compact_segment(&real_dir, &seg, &mut report, fs::File::set_modified);
@@ -426,10 +363,76 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::utils::telemetry::storage::append_line_to_verified_dir;
+    use crate::utils::telemetry::storage::{StreamLock, append_line_to_verified_dir};
     use crate::utils::telemetry::{
         ACTIVE_SEGMENT_NAME, RotationPolicy, TELEMETRY_SCHEMA_VERSION, read_events,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn pruning_holds_cache_and_leaf_until_completion() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("cache");
+        let leaf = cache.join("telemetry");
+        fs::create_dir_all(&leaf)?;
+        let paths = TelemetryPaths {
+            cache_dir: cache.clone(),
+            strict_dirs: vec![cache.clone(), leaf.clone()],
+            telemetry_dir: leaf.clone(),
+        };
+        let open = PruneDir::open(&paths)?.ok_or_else(|| io::Error::other("missing directory"))?;
+        let moved = root.path().join("moved");
+        assert!(fs::rename(&leaf, &moved).is_err());
+        assert!(fs::rename(&cache, &moved).is_err());
+        drop(open);
+        fs::rename(&cache, &moved)?;
+        assert!(moved.join("telemetry").is_dir());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_the_directory_open_across_a_cache_move() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = root.path().join("cache");
+        let leaf = cache.join("telemetry");
+        fs::create_dir_all(&leaf)?;
+        let paths = TelemetryPaths {
+            cache_dir: cache.clone(),
+            strict_dirs: vec![cache.clone(), leaf.clone()],
+            telemetry_dir: leaf.clone(),
+        };
+        let live = format!("{{\"v\":{TELEMETRY_SCHEMA_VERSION}}}\n");
+        let legacy = "{\"v\":1}\n";
+        let rotated = "events.123.abcdef.jsonl";
+        fs::write(leaf.join(ACTIVE_SEGMENT_NAME), format!("{legacy}{live}"))?;
+        fs::write(leaf.join(rotated), legacy)?;
+        let open = PruneDir::open(&paths)?.ok_or_else(|| io::Error::other("missing directory"))?;
+        let moved = root.path().join("moved");
+        fs::rename(&cache, &moved)?;
+        fs::create_dir_all(&leaf)?;
+        let _lock = open
+            .lock(EVENTS_STREAM.lock_name, Duration::ZERO)
+            .map_err(|_| io::Error::other("lock failed"))?;
+        let (entries, errors) = open.list(EVENTS_STREAM);
+        assert_eq!(errors, 0);
+        assert_eq!(entries.len(), 2);
+        let mut report = PruneReport::default();
+        for (seg, _) in entries {
+            compact_segment(&open, &seg, &mut report, fs::File::set_modified);
+        }
+        let original = moved.join("telemetry");
+        assert_eq!(report.compacted_files, 1);
+        assert_eq!(report.removed_files, 1);
+        assert_eq!(
+            fs::read_to_string(original.join(ACTIVE_SEGMENT_NAME))?,
+            live
+        );
+        assert!(!original.join(rotated).exists());
+        assert!(original.join(EVENTS_STREAM.lock_name).is_file());
+        assert_eq!(fs::read_dir(&leaf)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn failed_mtime_restore_keeps_the_original_segment() -> io::Result<()> {
@@ -440,13 +443,19 @@ mod tests {
         let _guard =
             StreamLock::acquire_exclusive(dir.path(), EVENTS_STREAM.lock_name, Duration::ZERO)
                 .ok_or_else(|| io::Error::other("exclusive lock failed"))?;
-        let (entries, errors) = list_verified_segments_checked(dir.path(), Some(EVENTS_STREAM));
+        let open = PruneDir::open(&TelemetryPaths {
+            cache_dir: dir.path().to_path_buf(),
+            telemetry_dir: dir.path().to_path_buf(),
+            strict_dirs: Vec::new(),
+        })?
+        .ok_or_else(|| io::Error::other("missing directory"))?;
+        let (entries, errors) = open.list(EVENTS_STREAM);
         assert_eq!(errors, 0);
         let (seg, _) = entries
             .first()
             .ok_or_else(|| io::Error::other("missing segment"))?;
         let mut report = PruneReport::default();
-        compact_segment(dir.path(), seg, &mut report, |_, _| {
+        compact_segment(&open, seg, &mut report, |_, _| {
             Err(io::ErrorKind::PermissionDenied.into())
         });
 

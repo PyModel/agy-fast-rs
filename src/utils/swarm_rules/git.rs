@@ -202,7 +202,7 @@ pub(super) fn write_rules_if_unchanged(
 
 // Independent cache homes can publish into the same repository. Use a nonblocking
 // repository lock inside the home lock, and leave the Git directory mode untouched.
-pub(crate) fn lock_git_exclude(path: &Path) -> Option<std::fs::File> {
+pub(crate) fn lock_git_exclude(path: &Path) -> Option<crate::utils::fs_utils::HeldFileLock> {
     let info = path.parent()?;
     let git = info.parent()?;
     if path.file_name()? != "exclude"

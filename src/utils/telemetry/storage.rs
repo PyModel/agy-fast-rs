@@ -8,9 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::utils::fs_utils::{
-    FileFingerprint, create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user,
-    open_append_nofollow, open_regular_file_sync, random_hex_bytes, resolve_agy_fast_cache_dir,
-    resolve_path, try_file_lock, verify_real_dir_owned,
+    FileFingerprint, HeldFileLock, create_strict_dir_0700, fingerprint_from_meta,
+    is_owned_by_current_user, open_append_nofollow, open_regular_file_sync, random_hex_bytes,
+    resolve_agy_fast_cache_dir, resolve_path, try_file_lock, verify_real_dir_owned,
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
@@ -391,14 +391,29 @@ pub(super) fn list_verified_segments_checked(
     let Ok(entries) = fs::read_dir(real_dir) else {
         return (Vec::new(), 1);
     };
+    list_segments_from(
+        entries.map(|entry| entry.map(|e| e.path())),
+        only_stream,
+        |path| fs::symlink_metadata(path),
+    )
+}
+
+pub(super) fn list_segments_from(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+    only_stream: Option<SegmentStream>,
+    metadata: impl Fn(&Path) -> std::io::Result<fs::Metadata>,
+) -> SegmentListing {
     let mut out = Vec::new();
     let mut read_errors = 0usize;
     for entry_res in entries {
-        let Ok(entry) = entry_res else {
+        let Ok(path) = entry_res else {
             read_errors += 1;
             continue;
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy();
         let (matched_stream, hook_only) = match only_stream {
             Some(stream) if is_stream_segment_name(&name, stream) => {
                 (stream, stream.active_name == HOOK_ATTRIBUTION_SEGMENT_NAME)
@@ -407,8 +422,7 @@ pub(super) fn list_verified_segments_checked(
             None if is_stream_segment_name(&name, HOOK_ATTR_STREAM) => (HOOK_ATTR_STREAM, true),
             Some(_) | None => continue,
         };
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
@@ -429,8 +443,8 @@ pub(super) fn list_verified_segments_checked(
         let mtime_ms = u64::try_from(age_from_epoch.as_millis()).unwrap_or(u64::MAX);
         out.push((
             SegmentMeta {
-                path,
                 is_active: name == matched_stream.active_name,
+                path,
                 fingerprint: fingerprint_from_meta(&meta),
                 mtime_ms,
             },
@@ -455,7 +469,7 @@ const STREAM_LOCK_POLL_MS: u64 = 10;
 /// The lock file is never unlinked, so process crashes release the lock immediately with no
 /// stale-lock reaping races.
 pub(super) struct StreamLock {
-    _file: fs::File,
+    _file: HeldFileLock,
 }
 
 pub(super) enum StreamLockAcquireError {
@@ -472,9 +486,24 @@ impl StreamLock {
         wait: Duration,
     ) -> Result<Self, StreamLockAcquireError> {
         let lock_path = real_dir.join(lock_name);
+        Self::acquire_with(
+            wait,
+            || try_file_lock(&lock_path, exclusive),
+            || {
+                fs::symlink_metadata(&lock_path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            },
+        )
+    }
+
+    pub(super) fn acquire_with(
+        wait: Duration,
+        try_lock: impl Fn() -> std::io::Result<Option<HeldFileLock>>,
+        missing: impl Fn() -> bool,
+    ) -> Result<Self, StreamLockAcquireError> {
         let deadline = Instant::now() + wait;
         loop {
-            match try_file_lock(&lock_path, exclusive) {
+            match try_lock() {
                 Ok(Some(file)) => return Ok(Self { _file: file }),
                 Ok(None) if !wait.is_zero() && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(STREAM_LOCK_POLL_MS));
@@ -485,8 +514,7 @@ impl StreamLock {
                         err.kind(),
                         std::io::ErrorKind::PermissionDenied
                             | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) && fs::symlink_metadata(&lock_path)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    ) && missing() =>
                 {
                     return Err(StreamLockAcquireError::ReadOnlyDir);
                 }
@@ -504,7 +532,7 @@ impl StreamLock {
         lock_name: &str,
         wait: Duration,
     ) -> Option<Self> {
-        Self::acquire_detailed(real_dir, lock_name, true, wait).ok()
+        Self::acquire_exclusive_detailed(real_dir, lock_name, wait).ok()
     }
 
     pub(super) fn acquire_exclusive_detailed(

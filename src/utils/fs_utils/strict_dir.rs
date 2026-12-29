@@ -493,16 +493,45 @@ pub(crate) fn write_regular_file_nofollow(path: &Path, content: &[u8]) -> std::i
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) type HeldFileLock = std::fs::File;
+
+#[cfg(unix)]
+pub(crate) struct HeldFileLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for HeldFileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec. Release at the end of the operation.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 // Keep the returned file open for the duration of the operation. Never unlink a live lock.
 #[cfg(unix)]
 pub(crate) fn try_file_lock(
     lock_path: &Path,
     exclusive: bool,
-) -> std::io::Result<Option<std::fs::File>> {
-    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+) -> std::io::Result<Option<HeldFileLock>> {
+    try_file_lock_at(rustix::fs::CWD, lock_path, exclusive)
+}
+
+#[cfg(unix)]
+pub(crate) fn try_file_lock_at(
+    dir: impl std::os::fd::AsFd,
+    name: &Path,
+    exclusive: bool,
+) -> std::io::Result<Option<HeldFileLock>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
     use rustix::io::Errno;
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = std::fs::File::from(open(lock_path, flags, Mode::RUSR | Mode::WUSR)?);
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match openat(&dir, name, flags | OFlags::CREATE, Mode::RUSR | Mode::WUSR) {
+        // A concurrent creator on macOS can leave the lock present but return ENOENT.
+        // Only adopt an existing file, with the same no-follow and ownership checks.
+        Err(Errno::NOENT) => openat(&dir, name, flags, Mode::empty())?,
+        result => result?,
+    };
+    let file = std::fs::File::from(fd);
     let meta = file.metadata()?;
     if !meta.is_file() || !is_owned_by_current_user(&meta) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
@@ -513,7 +542,7 @@ pub(crate) fn try_file_lock(
         FlockOperation::NonBlockingLockShared
     };
     match flock(&file, op) {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(HeldFileLock(file))),
         Err(Errno::WOULDBLOCK) => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -523,7 +552,7 @@ pub(crate) fn try_file_lock(
 pub(crate) fn try_file_lock(
     lock_path: &Path,
     exclusive: bool,
-) -> std::io::Result<Option<std::fs::File>> {
+) -> std::io::Result<Option<HeldFileLock>> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -552,4 +581,19 @@ pub(crate) fn try_file_lock(
         Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_release_does_not_wait_for_an_inherited_descriptor() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("lock");
+    let held =
+        try_file_lock(&path, true)?.ok_or_else(|| std::io::Error::other("missing first lock"))?;
+    let inherited = held.0.try_clone()?;
+    assert!(try_file_lock(&path, true)?.is_none());
+    drop(held);
+    assert!(try_file_lock(&path, true)?.is_some());
+    drop(inherited);
+    Ok(())
 }

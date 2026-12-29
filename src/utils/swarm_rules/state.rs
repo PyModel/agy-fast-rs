@@ -80,6 +80,12 @@ fn changed_exclusion(record: &SwarmRulesTrackedEntry, target: Option<&ExcludeEnt
         || item.trim() != target.entry
 }
 
+fn detach_workspace(record: &mut SwarmRulesTrackedEntry) {
+    record.workspace_dir.clear();
+    record.file_path.clear();
+    record.created_file = false;
+}
+
 fn register(
     state: &SwarmRulesStateFile,
     mut entry: SwarmRulesTrackedEntry,
@@ -102,9 +108,7 @@ fn register(
             // The same workspace path now belongs to a different repository. Retry only
             // the old exclusion, never a workspace edit against its new occupant.
             let mut pending = record.clone();
-            pending.workspace_dir.clear();
-            pending.file_path.clear();
-            pending.created_file = false;
+            detach_workspace(&mut pending);
             retained.push(pending);
         } else {
             previous.get_or_insert(record);
@@ -211,16 +215,22 @@ pub(super) fn commit_swarm_rules_sync(
         || (upserted.changed
             && write_rules_if_unchanged(gemini_path, previous, &upserted.content).is_err())
     {
-        // An independently locked home may have used our exclusion and won creation.
-        // Keep a competing user note visible to Git.
+        // An editor can publish without taking the repository lock. Keep only the
+        // exclusion if the winning block uses it or the rollback needs a retry.
+        let managed = added.is_some() && has_managed_publication(gemini_path);
         if let Some(added) = &added
-            && !has_managed_publication(gemini_path)
-            && !remove_git_info_exclude_entry_sync(added)
+            && (managed || !remove_git_info_exclude_entry_sync(added))
         {
-            // Leave the registration for cleanup if we could not undo the exclusion.
-            return Err(());
+            // Reuse the slot reserved by register, even when the list is full.
+            let mut pending = next;
+            detach_workspace(pending.entries.first_mut().ok_or(())?);
+            save_state(&state_path, &pending)?;
+            if !managed {
+                return Err(());
+            }
+        } else {
+            rollback_registration();
         }
-        rollback_registration();
         return if disabled {
             Ok(CommitOutcome::Disabled)
         } else {
@@ -356,6 +366,103 @@ mod tests {
             saved.entries[0].exclude_entry.as_deref(),
             Some("/GEMINI.md")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn swarm_rules_editor_block_keeps_only_exclusion_at_capacity() -> std::io::Result<()> {
+        check_editor_conflict(false)
+    }
+
+    #[test]
+    fn swarm_rules_failed_exclusion_rollback_does_not_claim_editor_file() -> std::io::Result<()> {
+        check_editor_conflict(true)
+    }
+
+    fn check_editor_conflict(fail_removal: bool) -> std::io::Result<()> {
+        use crate::utils::swarm_rules::render_workspace_swarm_rules_block;
+
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let cache = root.join("cache");
+        let git = root.join(".git");
+        fs::create_dir(&git)?;
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let guard = acquire_swarm_rules_lock(&cache)
+            .ok_or_else(|| std::io::Error::other("missing lock"))?;
+        let state_path = cache.join(SWARM_RULES_STATE_FILENAME);
+        let path = root.join("GEMINI.md");
+        let target = (git.clone(), "GEMINI.md".to_owned());
+        let exclude = git.join("info/exclude");
+        let note = if fail_removal {
+            "user note".to_owned()
+        } else {
+            render_workspace_swarm_rules_block("editor-cli")
+        };
+        let mut prior = Vec::new();
+        if !fail_removal {
+            // Only one slot in the full state is available, from a missing workspace.
+            let mut state = SwarmRulesStateFile {
+                version: 1,
+                entries: Vec::new(),
+            };
+            for i in 0..SWARM_RULES_MAX_TRACKED {
+                let dir = root.join(format!("workspace-{i}"));
+                if i > 0 {
+                    fs::create_dir(&dir)?;
+                }
+                state.entries.push(SwarmRulesTrackedEntry {
+                    workspace_dir: dir.to_string_lossy().into_owned(),
+                    file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
+                    created_file: true,
+                    exclude_path: None,
+                    exclude_entry: None,
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                });
+            }
+            save_state(&state_path, &state).map_err(|()| std::io::Error::other("seed state"))?;
+            prior = state.entries.split_off(1);
+        }
+        let upserted = UpsertMarkedResult {
+            changed: true,
+            content: render_workspace_swarm_rules_block("main-cli"),
+        };
+        let mut original = Vec::new();
+        let mut edit = Ok(());
+        let result =
+            commit_swarm_rules_sync(guard, &cache, &path, None, &upserted, Some(&target), || {
+                edit = fs::write(&path, &note).and_then(|()| {
+                    original = fs::read(&exclude)?;
+                    if fail_removal {
+                        fs::write(&exclude, [0xff])?;
+                    }
+                    Ok(())
+                });
+                true
+            });
+        edit?;
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path)?, note);
+        if fail_removal {
+            fs::write(&exclude, original)?;
+        }
+        assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+        let saved = load_state(&state_path).map_err(|()| std::io::Error::other("read state"))?;
+        assert_eq!(saved.entries.len(), prior.len() + 1);
+        let pending = saved
+            .entries
+            .iter()
+            .find(|e| e.is_exclude_only())
+            .ok_or_else(|| std::io::Error::other("missing exclusion-only retry"))?;
+        assert!(!pending.created_file);
+        assert_eq!(
+            pending.exclude_path.as_deref().map(Path::new),
+            Some(exclude.as_path())
+        );
+        assert_eq!(pending.exclude_entry.as_deref(), Some("/GEMINI.md"));
+        fs::remove_file(&path)?;
+        assert_eq!(prune_stale_tracked_entries_sync(saved.entries, None), prior);
+        assert!(!fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
         Ok(())
     }
 

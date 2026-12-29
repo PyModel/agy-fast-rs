@@ -19,9 +19,11 @@ pub(crate) use cache_paths::{
 pub use glob::glob_to_regex;
 pub use listing::{DirCache, DirListing, WalkDirEntry};
 pub(crate) use listing::{clear_listings, is_settled};
+#[cfg(unix)]
+pub(crate) use strict_dir::try_file_lock_at;
 pub(crate) use strict_dir::{
-    create_strict_dir_0700, open_append_nofollow, try_file_lock, write_private_file_atomic,
-    write_regular_file_nofollow,
+    HeldFileLock, create_strict_dir_0700, open_append_nofollow, try_file_lock,
+    write_private_file_atomic, write_regular_file_nofollow,
 };
 pub use walk::{DirUnignoreFn, WalkOptions, WalkResult, walk_files_sync};
 
