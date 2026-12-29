@@ -94,8 +94,38 @@ where
     j.min(lines.len().saturating_sub(1))
 }
 
+fn skip_import_until<F>(lines: &[String], start: usize, max_span: usize, done: F) -> usize
+where
+    F: Fn(&str) -> bool,
+{
+    let mut j = start + 1;
+    let lim = lines.len().min(start.saturating_add(max_span));
+    while j < lim {
+        if done(js_trim(&lines[j])) {
+            break;
+        }
+        j += 1;
+    }
+    j.min(lines.len().saturating_sub(1))
+}
+
+fn is_rust_pub_reexport(trimmed: &str) -> bool {
+    let Some(after_pub) = trimmed.strip_prefix("pub") else {
+        return false;
+    };
+    let rest = after_pub.trim_start_matches([' ', '\t']);
+    rest.len() < after_pub.len()
+        && rest
+            .strip_prefix("use")
+            .is_some_and(|tail| tail.starts_with([' ', '\t']))
+}
+
+/// Summarizes private import runs into a single compact line (`// imports: N lines` or
+/// `# imports: N lines`) while preserving Rust unrestricted `pub use` re-exports so
+/// exported module APIs remain visible in skeleton output.
 pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> Vec<String> {
-    let mut imports: Vec<String> = Vec::new();
+    let mut import_lines = 0usize;
+    let mut reexports: Vec<String> = Vec::new();
     let mut state = ScanState::default();
     let b_lang = skeleton_brace_lang(lang);
     let mut py_lex_stack: Vec<PyLexFrame> = Vec::new();
@@ -132,25 +162,24 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
         if lang == SkeletonLang::Ts && !indented {
             if re_is_match(&TS_IMPORT_START_RE, t) && !re_is_match(&TS_DYNAMIC_IMPORT_RE, t) {
                 if t.contains('{') && !t.contains('}') && !re_is_match(&TRAILING_SEMI_RE, t) {
-                    i = collapse_import_until(
-                        lines,
-                        lang,
-                        i,
-                        30,
-                        |s| re_is_match(&TS_FROM_RE, s) || s.ends_with(';'),
-                        &mut imports,
-                    );
+                    let end = skip_import_until(lines, i, 30, |s| {
+                        re_is_match(&TS_FROM_RE, s) || s.ends_with(';')
+                    });
+                    import_lines += end - i + 1;
+                    i = end;
                 } else {
-                    imports.push(cap_skeleton_line(t, 140));
+                    import_lines += 1;
                 }
             } else if re_is_match(&TS_REQUIRE_RE, t) {
-                imports.push(cap_skeleton_line(t, 140));
+                import_lines += 1;
             }
         } else if lang == SkeletonLang::Py && !indented && re_is_match(&PY_IMPORT_RE, t) {
             if t.contains('(') && !t.contains(')') {
-                i = collapse_import_until(lines, lang, i, 20, |s| s.contains(')'), &mut imports);
+                let end = skip_import_until(lines, i, 20, |s| s.contains(')'));
+                import_lines += end - i + 1;
+                i = end;
             } else {
-                imports.push(cap_skeleton_line(t, 140));
+                import_lines += 1;
             }
         } else if lang == SkeletonLang::Go {
             if re_is_match(&GO_IMPORT_BLOCK_RE, t) {
@@ -158,46 +187,71 @@ pub(super) fn extract_skeleton_imports(lines: &[String], lang: SkeletonLang) -> 
                 let import_scan =
                     scan_braces_on_line(line, &mut import_scan_state, BraceLang::Go, false, false);
                 if import_scan.close_paren > 0 {
-                    imports.push(cap_skeleton_line(t, 140));
+                    import_lines += 1;
                 } else {
                     let mut j = i + 1;
+                    let mut spec_count = 0usize;
                     while j < lines.len() && !js_trim(&lines[j]).starts_with(')') {
                         let stripped = re_strip_first(&LINE_COMMENT_RE, js_trim(&lines[j]));
                         let spec = js_trim(&stripped);
                         if spec.contains('"') {
-                            imports.push(cap_skeleton_line(&format!("import {spec}"), 140));
+                            spec_count += 1;
                         }
                         j += 1;
                     }
-                    i = j.min(lines.len().saturating_sub(1));
+                    let end = j.min(lines.len().saturating_sub(1));
+                    if spec_count > 0 {
+                        import_lines += end - i + 1;
+                    }
+                    i = end;
                 }
             } else if re_is_match(&GO_IMPORT_SINGLE_RE, t) {
-                imports.push(cap_skeleton_line(t, 140));
+                import_lines += 1;
             }
         } else if lang == SkeletonLang::Rust && !indented && re_is_match(&RUST_IMPORT_RE, t) {
-            if t.ends_with(';') {
-                imports.push(cap_skeleton_line(t, 140));
+            if is_rust_pub_reexport(t) {
+                if t.ends_with(';') {
+                    reexports.push(cap_skeleton_line(t, 140));
+                } else {
+                    i = collapse_import_until(
+                        lines,
+                        lang,
+                        i,
+                        20,
+                        |s| s.ends_with(';'),
+                        &mut reexports,
+                    );
+                }
+            } else if t.ends_with(';') {
+                import_lines += 1;
             } else {
-                i = collapse_import_until(lines, lang, i, 20, |s| s.ends_with(';'), &mut imports);
+                let end = skip_import_until(lines, i, 20, |s| s.ends_with(';'));
+                import_lines += end - i + 1;
+                i = end;
             }
         } else if lang == SkeletonLang::Clike
             && (re_is_match(&CLIKE_IMPORT_RE, t)
                 || (re_is_match(&CLIKE_USING_RE, t) && !re_is_match(&CLIKE_USING_STMT_RE, t)))
         {
-            imports.push(cap_skeleton_line(t, 140));
+            import_lines += 1;
         }
 
         i += 1;
     }
 
-    if imports.len() <= 6 {
-        return imports;
-    }
-    let total = imports.len();
     let cmt = if lang == SkeletonLang::Py { "#" } else { "//" };
-    imports.truncate(6);
-    imports.push(format!("{cmt} ... (+{} more imports)", total - 6));
-    imports
+    let mut out: Vec<String> = Vec::new();
+    if import_lines > 0 {
+        let unit = if import_lines == 1 { "line" } else { "lines" };
+        out.push(format!("{cmt} imports: {import_lines} {unit}"));
+    }
+    if reexports.len() > 6 {
+        let total = reexports.len();
+        reexports.truncate(6);
+        reexports.push(format!("{cmt} ... (+{} more re-exports)", total - 6));
+    }
+    out.extend(reexports);
+    out
 }
 
 pub(super) fn is_single_line_attr_or_decorator(trimmed: &str, lang: SkeletonLang) -> bool {
@@ -368,4 +422,44 @@ pub(super) fn extract_preceding_doc(
     }
 
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_lines(src: &str) -> Vec<String> {
+        src.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn imports_collapse_to_single_line_across_languages_and_keep_rust_pub_reexports() {
+        let single = to_lines("import os\ndef main():\n    pass\n");
+        assert_eq!(
+            extract_skeleton_imports(&single, SkeletonLang::Py),
+            vec!["# imports: 1 line"]
+        );
+
+        let clike = to_lines(
+            "#include <vector>\n#include \"local.h\"\nusing namespace std;\nusing (var x = open()) {}\nclass A {}\n",
+        );
+        assert_eq!(
+            extract_skeleton_imports(&clike, SkeletonLang::Clike),
+            vec!["// imports: 3 lines"]
+        );
+
+        let rust = to_lines(
+            "use std::fs;\npub(crate) use crate::internal::A;\npub use crate::api::{\n    One,\n    Two,\n};\nfn f() {}\n",
+        );
+        assert_eq!(
+            extract_skeleton_imports(&rust, SkeletonLang::Rust),
+            vec!["// imports: 2 lines", "pub use crate::api::{ One, Two, };"]
+        );
+
+        let no_imports = to_lines("pub fn solo() -> usize { 1 }\n");
+        assert_eq!(
+            extract_skeleton_imports(&no_imports, SkeletonLang::Rust),
+            Vec::<String>::new()
+        );
+    }
 }

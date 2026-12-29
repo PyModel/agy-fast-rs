@@ -126,3 +126,45 @@ async fn an_answer_that_cannot_fit_says_what_is_missing() -> TestResult {
     assert!(text.contains(" of 400 matches across "), "{text}");
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_query_batch_scales_text_and_enclosing_budgets_without_truncating() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    for idx in 0..5usize {
+        let mut source = String::new();
+        for fn_idx in 0..16usize {
+            writeln!(source, "fn target_{idx}_{fn_idx}() {{")?;
+            writeln!(
+                source,
+                "    let payload = batch_needle_{idx}(\"{}\");",
+                "x".repeat(60)
+            )?;
+            source.push_str("}\n");
+        }
+        std::fs::write(tmp.path().join(format!("mod_{idx}.rs")), source)?;
+    }
+
+    let args = json!({
+        "cwd": tmp.path(),
+        "queries": [
+            { "type": "text", "pattern": "batch_needle_0", "contextLines": 1 },
+            { "type": "text", "pattern": "batch_needle_1", "contextLines": 1 },
+            { "type": "text", "pattern": "batch_needle_2", "enclosing": true },
+            { "type": "text", "pattern": "batch_needle_3", "enclosing": true },
+            { "type": "text", "pattern": "batch_needle_4" }
+        ]
+    });
+    let args = args.as_object().ok_or("arguments")?;
+    let result = run_batch_search(args, tmp.path()).await;
+    assert!(!result.is_error, "{}", result.text);
+    assert!(result.text.len() <= MAX_REPLY_BYTES, "{}", result.text);
+    assert!(!result.text.contains("truncated"), "{}", result.text);
+    for q in 1..=5 {
+        assert!(
+            result.text.contains(&format!("## Query {q}")),
+            "missing Query {q}:\n{}",
+            result.text
+        );
+    }
+    Ok(())
+}

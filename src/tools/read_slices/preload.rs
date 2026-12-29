@@ -58,22 +58,42 @@ fn open_file_for_slice_read(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+/// Antigravity's native single `read_file` response cap (45 KiB / 46,080 bytes).
+/// Ranged `read_slices` calls cap per-file `raw_bytes` credit here so repeated range reads
+/// on multi-megabyte files do not claim savings larger than a native read could emit.
+pub(super) const NATIVE_SINGLE_READ_MAX_BYTES: usize = 46_080;
+
 pub(super) struct LoadedFile {
     pub(super) revision: String,
     pub(super) content_rev: String,
     pub(super) lines: Vec<String>,
     pub(super) total_lines: usize,
     raw_bytes: usize,
+    credited_bytes: usize,
     pub(super) encoding: TextFileEncoding,
     pub(super) fingerprint: FileFingerprint,
     pub(super) content_hash: [u8; 32],
 }
 
 impl LoadedFile {
-    /// Only a section that yielded an answer earns credit, once per shared preload.
+    /// Credit full-file bytes for outline or symbol discovery where a native read would scan
+    /// the whole file, deduplicated across sections sharing one preload.
     pub(super) fn record_served_bytes(&mut self) {
-        let bytes = std::mem::take(&mut self.raw_bytes);
-        crate::utils::telemetry::record_raw_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.record_served_up_to(self.raw_bytes);
+    }
+
+    /// Credit ranged slice reads up to Antigravity's native single-read cap (`46_080` bytes),
+    /// deduplicated across sections sharing one preload.
+    pub(super) fn record_served_slice_bytes(&mut self) {
+        self.record_served_up_to(self.raw_bytes.min(NATIVE_SINGLE_READ_MAX_BYTES));
+    }
+
+    fn record_served_up_to(&mut self, target: usize) {
+        let delta = target.saturating_sub(self.credited_bytes);
+        if delta > 0 {
+            self.credited_bytes = target;
+            crate::utils::telemetry::record_raw_bytes(u64::try_from(delta).unwrap_or(u64::MAX));
+        }
     }
 }
 
@@ -171,6 +191,7 @@ fn read_text_file_bounded_single_open(
         lines,
         total_lines,
         raw_bytes: buf.len(),
+        credited_bytes: 0,
         encoding: decoded.encoding,
         fingerprint: fingerprint_from_meta(&meta),
         content_hash: content_sha256(&buf),

@@ -9,6 +9,8 @@ use super::{Fitted, Size};
 
 /// How many matches show their text when the caller sets no `maxResults`.
 pub(in super::super) const DEFAULT_TEXT_MATCHES: usize = 40;
+/// Minimum per-query match-text target when scaling a multi-query batch.
+const MIN_BATCH_TEXT_MATCHES: usize = 3;
 /// How many matches a search locates when the caller sets no `maxResults`. A reply has no room to
 /// locate many more.
 pub(in super::super) const MAX_LOCATED_MATCHES: usize = 500;
@@ -173,27 +175,66 @@ struct Pick<'a> {
 }
 
 impl Pick<'_> {
-    fn shows(&self, number: usize) -> bool {
-        self.contexts.contains(&number)
-            || self
-                .file
-                .matches
-                .iter()
-                .take(self.texts)
-                .any(|line| line.number == number)
-    }
-
     /// True when every intermediate line strictly between a shown match and `target`
-    /// is either displayed or a deduplicated match line collapsed by `dedup`.
-    fn has_contiguous_anchor_path(&self, matched_line: usize, target: usize) -> bool {
+    /// is either displayed (including `extra_contexts` / `next_texts`) or a deduplicated
+    /// match line collapsed by `dedup`.
+    fn has_contiguous_anchor_path_with(
+        &self,
+        next_texts: usize,
+        extra_contexts: &BTreeSet<usize>,
+        matched_line: usize,
+        target: usize,
+    ) -> bool {
         let (start, end) = if matched_line < target {
             (matched_line + 1, target)
         } else {
             (target + 1, matched_line)
         };
         (start..end).all(|line_no| {
-            self.shows(line_no) || self.file.collapsed_match_lines.contains(&line_no)
+            self.contexts.contains(&line_no)
+                || extra_contexts.contains(&line_no)
+                || self.file.collapsed_match_lines.contains(&line_no)
+                || self
+                    .file
+                    .matches
+                    .iter()
+                    .take(next_texts)
+                    .any(|line| line.number == line_no)
         })
+    }
+
+    /// Context lines that become anchored when advancing `self.texts` to `next_texts`.
+    fn collect_new_context(&self, next_texts: usize, context_lines: usize) -> (Vec<usize>, Size) {
+        if context_lines == 0 {
+            return (Vec::new(), Size::default());
+        }
+        let mut added_set = BTreeSet::new();
+        let mut added_size = Size::default();
+        for distance in 1..=context_lines {
+            for matched in self.file.matches.iter().take(next_texts) {
+                let before = matched.number.checked_sub(distance);
+                let candidates = [before, Some(matched.number + distance)];
+                for number in candidates.into_iter().flatten() {
+                    let Some(line) = self.file.contexts.get(&number) else {
+                        continue;
+                    };
+                    if self.contexts.contains(&number)
+                        || added_set.contains(&number)
+                        || !self.has_contiguous_anchor_path_with(
+                            next_texts,
+                            &added_set,
+                            matched.number,
+                            number,
+                        )
+                    {
+                        continue;
+                    }
+                    added_set.insert(number);
+                    added_size += Size::of(&line.text);
+                }
+            }
+        }
+        (added_set.into_iter().collect(), added_size)
     }
 
     fn render(&self) -> String {
@@ -231,12 +272,33 @@ impl MatchSection {
         self.frame_size() + self.files.iter().map(|file| file.size(0)).sum::<Size>()
     }
 
+    /// Per-query match-text target scaled dynamically by query count while preserving
+    /// single-query behavior.
+    pub(super) fn scaled_max_text(&self, query_count: usize) -> usize {
+        if query_count <= 1 {
+            return self.max_text;
+        }
+        let batch_cap = DEFAULT_TEXT_MATCHES
+            .div_ceil(query_count)
+            .max(MIN_BATCH_TEXT_MATCHES);
+        self.max_text.min(batch_cap)
+    }
+
+    /// Size of the query-count-scaled compact representation (fewer match texts, all locations).
+    pub(super) fn compact_size(&self, query_count: usize) -> Size {
+        Size::of(
+            &self
+                .fit_texts(self.scaled_max_text(query_count), Size::UNLIMITED)
+                .text,
+        )
+    }
+
     /// The size of everything but the files, with the longest notice that can follow them.
     fn frame_size(&self) -> Size {
         // The number of shown matches can have as many digits as the total.
         let digits = self.total_matches().to_string().len();
         Size::of(&self.header)
-            + Size::of(&self.notice(0, self.context_lines > 0))
+            + Size::of(&self.notice(0))
             + Size::of(&self.footer)
             + Size {
                 chars: digits,
@@ -244,16 +306,13 @@ impl MatchSection {
             }
     }
 
-    fn notice(&self, texts: usize, is_context_cut: bool) -> String {
+    fn notice(&self, texts: usize) -> String {
         let total = self.total_matches();
         let mut notice = String::new();
         if texts < total {
             notice = format!(
                 "\n... [{texts} of {total} matches shown with text, the others by line number]"
             );
-        }
-        if is_context_cut {
-            notice.push_str("\n... [truncated: omitted context lines]");
         }
         if self.is_capped {
             notice = format!("{notice}\n... [truncated at {total} matches]");
@@ -299,63 +358,37 @@ impl MatchSection {
             .collect();
         let mut texts = 0;
         // One match per file and round, so that a file with many matches does not hide the others.
+        // Admit each match atomically with its contiguous context lines so context is never cut
+        // after match text exhausts the budget.
         while texts < max_text && picks.iter().any(|pick| pick.can_grow) {
             for pick in picks.iter_mut().filter(|pick| pick.can_grow) {
-                let grown = used.minus(pick.file.size(pick.texts)) + pick.file.size(pick.texts + 1);
-                if texts == max_text || !grown.fits(room) {
+                if texts == max_text {
+                    pick.can_grow = false;
+                    continue;
+                }
+                let next_texts = pick.texts + 1;
+                let base_grown =
+                    used.minus(pick.file.size(pick.texts)) + pick.file.size(next_texts);
+                let (new_contexts, ctx_size) =
+                    pick.collect_new_context(next_texts, self.context_lines);
+                let grown = base_grown + ctx_size;
+                if !grown.fits(room) {
                     pick.can_grow = false;
                     continue;
                 }
                 used = grown;
                 texts += 1;
-                pick.texts += 1;
+                pick.texts = next_texts;
+                pick.contexts.extend(new_contexts);
                 pick.can_grow = pick.texts < pick.file.matches.len();
             }
         }
-        let is_context_cut = self.add_context(&mut picks, used, room);
 
         let body: String = picks.iter().map(Pick::render).collect();
         Fitted {
-            text: format!(
-                "{}{body}{}{}",
-                self.header,
-                self.notice(texts, is_context_cut),
-                self.footer
-            ),
-            is_complete: !is_context_cut,
+            text: format!("{}{body}{}{}", self.header, self.notice(texts), self.footer),
+            is_complete: true,
         }
-    }
-
-    /// Adds context lines from the nearest outwards. Returns whether one did not fit.
-    fn add_context(&self, picks: &mut [Pick<'_>], mut used: Size, room: Size) -> bool {
-        let mut is_cut = false;
-        for distance in 1..=self.context_lines {
-            for pick in picks.iter_mut() {
-                let file = pick.file;
-                for matched in file.matches.iter().take(pick.texts) {
-                    let before = matched.number.checked_sub(distance);
-                    let candidates = [before, Some(matched.number + distance)];
-                    for number in candidates.into_iter().flatten() {
-                        let Some(line) = file.contexts.get(&number) else {
-                            continue;
-                        };
-                        if pick.contexts.contains(&number)
-                            || !pick.has_contiguous_anchor_path(matched.number, number)
-                        {
-                            continue;
-                        }
-                        let grown = used + Size::of(&line.text);
-                        if grown.fits(room) {
-                            used = grown;
-                            pick.contexts.insert(number);
-                        } else {
-                            is_cut = true;
-                        }
-                    }
-                }
-            }
-        }
-        is_cut
     }
 }
 
@@ -563,5 +596,18 @@ mod tests {
             "{}",
             tight.text
         );
+    }
+
+    #[test]
+    fn scaled_max_text_preserves_single_query_and_scales_batches() {
+        let mut s = section(2, 30, 0);
+        assert_eq!(s.scaled_max_text(1), DEFAULT_TEXT_MATCHES);
+        assert_eq!(s.scaled_max_text(4), 10);
+        assert_eq!(s.scaled_max_text(8), 5);
+        assert_eq!(s.scaled_max_text(10), 4);
+        assert_eq!(s.scaled_max_text(20), MIN_BATCH_TEXT_MATCHES);
+        assert!(s.compact_size(8).bytes < Size::of(&s.wanted_text()).bytes);
+        s.max_text = 2;
+        assert_eq!(s.scaled_max_text(8), 2);
     }
 }

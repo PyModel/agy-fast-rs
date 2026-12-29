@@ -5,6 +5,9 @@ use indexmap::IndexMap;
 use super::locations::{FileLocations, fit_locations, numbers_text};
 use super::{Fitted, Size};
 
+/// Target enclosing-block budget shared across queries in a multi-query batch.
+const DEFAULT_BATCH_BLOCKS_BUDGET: usize = 12;
+
 pub(in super::super) struct Block {
     pub(in super::super) file: String,
     /// The matching lines in the block.
@@ -139,7 +142,29 @@ impl BlockSection {
         self.frame_size() + files
     }
 
+    /// Per-query enclosing-block cap scaled by query count (unlimited for single queries).
+    pub(super) fn scaled_max_blocks(query_count: usize) -> usize {
+        if query_count <= 1 {
+            usize::MAX
+        } else {
+            DEFAULT_BATCH_BLOCKS_BUDGET.div_ceil(query_count).max(1)
+        }
+    }
+
+    /// Size of the query-count-scaled compact representation (fewer blocks, all line numbers).
+    pub(super) fn compact_size(&self, query_count: usize) -> Size {
+        Size::of(
+            &self
+                .fit_blocks(Self::scaled_max_blocks(query_count), Size::UNLIMITED)
+                .text,
+        )
+    }
+
     pub(super) fn fit(&self, budget: Size) -> Fitted {
+        self.fit_blocks(usize::MAX, budget)
+    }
+
+    fn fit_blocks(&self, max_blocks: usize, budget: Size) -> Fitted {
         let mut files = self.files();
         let room = budget.minus(self.frame_size());
         let mut used: Size = files.iter().map(|file| Size::of(&file.render())).sum();
@@ -161,8 +186,11 @@ impl BlockSection {
         let mut shown = 0;
         let rounds = files.iter().map(|file| file.blocks.len()).max();
         // One block per file and round, so that a file with many blocks does not hide the others.
-        for round in 0..rounds.unwrap_or(0) {
+        'rounds: for round in 0..rounds.unwrap_or(0) {
             for file in &mut files {
+                if shown >= max_blocks {
+                    break 'rounds;
+                }
                 let others = used.minus(Size::of(&file.render()));
                 if round >= file.blocks.len() {
                     continue;
@@ -245,5 +273,15 @@ mod tests {
         assert_eq!(text.matches("[fn f").count(), 6);
         assert_eq!(text.matches("> hit").count(), 12);
         assert!(!text.contains("..."));
+    }
+
+    #[test]
+    fn scaled_max_blocks_preserves_single_query_and_shrinks_batches() {
+        let s = section(3, 5);
+        assert_eq!(BlockSection::scaled_max_blocks(1), usize::MAX);
+        assert_eq!(BlockSection::scaled_max_blocks(4), 3);
+        assert_eq!(BlockSection::scaled_max_blocks(6), 2);
+        assert_eq!(BlockSection::scaled_max_blocks(12), 1);
+        assert!(s.compact_size(6).bytes < Size::of(&s.wanted_text()).bytes);
     }
 }

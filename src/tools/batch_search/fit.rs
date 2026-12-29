@@ -111,7 +111,26 @@ impl ExecutedQuerySection {
         }
     }
 
-    fn fit(&self, budget: Size) -> Fitted {
+    /// The compact target size for a multi-query batch, scaled by `query_count` so no single
+    /// verbose query hogs the inline reply budget ahead of sibling queries.
+    fn compact_size(&self, query_count: usize) -> Size {
+        if query_count <= 1 {
+            return Size::of(&self.text);
+        }
+        let wanted = Size::of(&self.text);
+        let scaled = match &self.body {
+            SectionBody::Matches(section) => section.compact_size(query_count),
+            SectionBody::Blocks(section) => section.compact_size(query_count),
+            SectionBody::Paths(listing) => listing.complete_size(),
+            SectionBody::Fixed | SectionBody::Custom(_) => wanted,
+        };
+        Size {
+            chars: scaled.chars.min(wanted.chars),
+            bytes: scaled.bytes.min(wanted.bytes),
+        }
+    }
+
+    fn fit(&self, budget: Size, query_count: usize) -> Fitted {
         if Size::of(&self.text).fits(budget) {
             return Fitted {
                 text: self.text.clone(),
@@ -122,10 +141,21 @@ impl ExecutedQuerySection {
             SectionBody::Matches(section) => section.fit(budget),
             SectionBody::Blocks(section) => section.fit(budget),
             SectionBody::Paths(listing) => listing.fit(budget),
-            SectionBody::Custom(fit) => Fitted {
-                text: fit(budget.chars, budget.bytes).unwrap_or_else(|| self.text.clone()),
-                is_complete: false,
-            },
+            SectionBody::Custom(fit) => {
+                if let Some(fitted) = fit(budget.chars, budget.bytes)
+                    && Size::of(&fitted).fits(budget)
+                {
+                    let is_complete = query_count >= 2 && custom_fit_kept_signal(&fitted);
+                    return Fitted {
+                        text: fitted,
+                        is_complete,
+                    };
+                }
+                Fitted {
+                    text: self.text.clone(),
+                    is_complete: false,
+                }
+            }
             SectionBody::Fixed => Fitted {
                 text: self.text.clone(),
                 is_complete: false,
@@ -142,44 +172,114 @@ impl ExecutedQuerySection {
     }
 }
 
-/// Splits `total` between sections. When every section's complete answer fits, each section first
-/// gets what its complete answer needs and any remaining budget goes to the sections that want to
-/// show more. When even the complete answers overflow `total` (so truncation and disk spill are
-/// unavoidable), water-fill directly against `wanted` so smaller queries keep their match text
-/// snippets instead of being starved to bare line numbers by an overflowing sibling.
-fn allocate(wanted: &[usize], complete: &[Option<usize>], total: usize) -> Vec<usize> {
+/// Returns `true` when a `Custom` budgeted renderer (`symbol`, `bm25`, `related`, `impact`)
+/// retained substantive items rather than collapsing to an all-omitted stub.
+fn custom_fit_kept_signal(text: &str) -> bool {
+    let mut body = text.lines().skip(1).peekable();
+    let Some(&first) = body.peek() else {
+        return false;
+    };
+    // BM25 zero-item fallback: `<header>\n... [N ranked hit(s) omitted]`
+    if first.starts_with("... [") && first.contains(" omitted]") {
+        return false;
+    }
+    // `related` zero-item fallback: every non-empty bucket only renders `  ... (+N more)`.
+    let mut saw_indented_omit = false;
+    let mut saw_indented_item = false;
+    for line in body {
+        if line.starts_with("  ... (+") {
+            saw_indented_omit = true;
+        } else if line.starts_with("  ") && !line.starts_with("  ... (") {
+            saw_indented_item = true;
+        }
+    }
+    !saw_indented_omit || saw_indented_item
+}
+
+fn distribute_extra(base: &[usize], target: &[usize], total: usize) -> Vec<usize> {
+    let used: usize = base.iter().sum();
+    let remaining = total.saturating_sub(used);
+    if remaining == 0 {
+        return base.to_vec();
+    }
+    let need: Vec<usize> = target
+        .iter()
+        .zip(base)
+        .map(|(&t, &b)| t.saturating_sub(b))
+        .collect();
+    base.iter()
+        .zip(compute_water_fill_budgets(&need, remaining))
+        .map(|(&b, grant)| b + grant)
+        .collect()
+}
+
+/// Splits `total` between sections across three tiers:
+/// 1. When every section can be complete (non-shrinkable/custom sections get full `wanted` and
+///    shrinkable sections get their `complete_size`), guarantee zero spill first, then grow toward
+///    query-count-scaled `compact` targets and expand into any remaining budget.
+/// 2. When non-shrinkable/custom sections exceed Tier 1 but shrinkable complete answers plus a
+///    fair share for the rest fit, guarantee those floors, fill `compact` targets first, then
+///    expand into remaining budget.
+/// 3. When even complete answers overflow `total` (truncation is unavoidable), water-fill against
+///    `compact` targets first so focused queries keep high signal without starving siblings, then
+///    expand into any leftover budget.
+fn allocate_adaptive(
+    wanted: &[usize],
+    compact: &[usize],
+    complete: &[Option<usize>],
+    total: usize,
+) -> Vec<usize> {
+    let complete_floors: Vec<usize> = wanted
+        .iter()
+        .zip(complete)
+        .map(|(&w, c)| c.unwrap_or(w).min(w))
+        .collect();
+    if complete_floors.iter().sum::<usize>() <= total {
+        let mid = distribute_extra(&complete_floors, compact, total);
+        return distribute_extra(&mid, wanted, total);
+    }
+
     let fair = total / wanted.len().max(1);
     let floors: Vec<usize> = wanted
         .iter()
         .zip(complete)
-        .map(|(&wanted, complete)| complete.unwrap_or(fair).min(wanted))
+        .map(|(&w, c)| c.unwrap_or(fair).min(w))
         .collect();
-    let needed: usize = floors.iter().sum();
-    if needed > total {
-        return compute_water_fill_budgets(wanted, total);
+    if floors.iter().sum::<usize>() <= total {
+        let mid = distribute_extra(&floors, compact, total);
+        return distribute_extra(&mid, wanted, total);
     }
-    let extra: Vec<usize> = wanted
+
+    let effective_compact: Vec<usize> = compact
         .iter()
-        .zip(&floors)
-        .map(|(wanted, floor)| wanted - floor)
+        .zip(wanted)
+        .map(|(&c, &w)| c.min(w))
         .collect();
-    floors
-        .iter()
-        .zip(compute_water_fill_budgets(&extra, total - needed))
-        .map(|(floor, extra)| floor + extra)
-        .collect()
+    let mid = compute_water_fill_budgets(&effective_compact, total);
+    distribute_extra(&mid, wanted, total)
+}
+
+#[cfg(test)]
+fn allocate(wanted: &[usize], complete: &[Option<usize>], total: usize) -> Vec<usize> {
+    allocate_adaptive(wanted, wanted, complete, total)
 }
 
 fn fit_sections(sections: &[ExecutedQuerySection], limit: Size) -> Fitted {
-    let separators = SEPARATOR.len() * sections.len().saturating_sub(1);
+    let query_count = sections.len();
+    let separators = SEPARATOR.len() * query_count.saturating_sub(1);
     let wanted: Vec<Size> = sections.iter().map(|s| Size::of(&s.text)).collect();
+    let compact: Vec<Size> = sections
+        .iter()
+        .map(|s| s.compact_size(query_count))
+        .collect();
     let complete: Vec<Option<Size>> = sections
         .iter()
         .map(ExecutedQuerySection::complete_size)
         .collect();
     let split = |unit: fn(Size) -> usize| {
-        allocate(
+        allocate_adaptive(
             &wanted.iter().copied().map(unit).collect::<Vec<_>>(),
+            &compact.iter().copied().map(unit).collect::<Vec<_>>(),
             &complete
                 .iter()
                 .map(|size| size.map(unit))
@@ -194,7 +294,7 @@ fn fit_sections(sections: &[ExecutedQuerySection], limit: Size) -> Fitted {
                 .into_iter()
                 .zip(split(|size| size.bytes)),
         )
-        .map(|(section, (chars, bytes))| section.fit(Size { chars, bytes }))
+        .map(|(section, (chars, bytes))| section.fit(Size { chars, bytes }, query_count))
         .collect();
     let texts: Vec<&str> = fitted.iter().map(|section| section.text.as_str()).collect();
     let joined = texts.join(SEPARATOR);
@@ -280,7 +380,7 @@ pub(super) async fn render_reply(sections: &[ExecutedQuerySection], limit: Size)
 
 #[cfg(test)]
 mod tests {
-    use super::allocate;
+    use super::{allocate, allocate_adaptive, custom_fit_kept_signal};
 
     #[test]
     fn complete_answers_come_before_detail() {
@@ -318,5 +418,54 @@ mod tests {
         );
         // A section that cannot shrink gets a fair share.
         assert_eq!(allocate(&[5_000, 80], &[None, None], 1_000), [920, 80]);
+    }
+
+    #[test]
+    fn adaptive_allocation_preserves_fixed_and_scales_compact_targets_first() {
+        // Fixed/Custom section (700) fits alongside a shrinkable complete section (200) in 1,000.
+        assert_eq!(
+            allocate_adaptive(&[700, 2_000], &[700, 450], &[None, Some(200)], 1_000),
+            [700, 300]
+        );
+        // Tier 2: shrinkable sections reach scaled compact targets (600) before expanding toward
+        // full wanted (3,500), giving custom siblings the remaining room.
+        assert_eq!(
+            allocate_adaptive(
+                &[3_500, 3_500, 2_100, 2_100],
+                &[600, 600, 2_100, 2_100],
+                &[Some(300), Some(300), None, None],
+                5_400
+            ),
+            [600, 600, 2_100, 2_100]
+        );
+        // Unused budget after compact targets expands into full wanted.
+        assert_eq!(
+            allocate_adaptive(
+                &[3_500, 3_500, 2_100, 2_100],
+                &[600, 600, 2_100, 2_100],
+                &[Some(300), Some(300), None, None],
+                6_000
+            ),
+            [900, 900, 2_100, 2_100]
+        );
+    }
+
+    #[test]
+    fn custom_fit_signal_check_distinguishes_results_from_empty_stubs() {
+        assert!(custom_fit_kept_signal(
+            "## Query 1 [symbol] Foo\n[definitions]\nsrc/a.rs\n  1: struct Foo\n... (+10 more hits)"
+        ));
+        assert!(custom_fit_kept_signal(
+            "## Query 2 [bm25] auth\n1. src/auth.rs:1-5 (score 9.00)\n... (+4 more ranked hit(s))"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 2 [bm25] auth\n... [10 ranked hit(s) omitted]"
+        ));
+        assert!(!custom_fit_kept_signal(
+            "## Query 3 [related] src/a.rs\nImports:\n  ... (+5 more)\nTests: (none)"
+        ));
+        assert!(custom_fit_kept_signal(
+            "## Query 3 [related] src/a.rs\nImports:\n  src/b.rs\n  ... (+4 more)"
+        ));
     }
 }
