@@ -14,20 +14,16 @@ use agy_fast::phase2::installer::InstallerOptions;
 use agy_fast::phase2::installer::config::read_json_safe;
 use agy_fast::phase2::installer::install::assert_removable_target;
 use agy_fast::phase2::installer::update_cmd::run_update_with_env_and_client;
-#[cfg(unix)]
-use agy_fast::phase2::updater::{InstallKind, detect_install_kind};
 use agy_fast::phase2::updater::{
-    UpdateChannel, UpdateRunOptions, UpdateRunStatus, consume_snapshot_update_notice,
-    is_clean_plugin_git_clone, read_updater_config, run_plugin_update,
+    InstallKind, UpdateChannel, UpdateRunOptions, UpdateRunStatus, consume_snapshot_update_notice,
+    detect_install_kind, is_clean_plugin_git_clone, read_updater_config, run_plugin_update,
 };
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use tempfile::TempDir;
 
-#[cfg(unix)]
-use super::run_git;
 use super::{
     TestResult, cli_command, clone_into, create_source_bare_repo, mock_release_http,
-    native_bin_name, offline_env, out_text,
+    native_bin_name, offline_env, out_text, run_git,
 };
 
 #[cfg(unix)]
@@ -561,5 +557,71 @@ fn unix_global_symlink_with_trailing_slash_never_converts_or_triggers_auto_notic
         !notice.contains("agy-fast update --prompt"),
         "leaf symlink with trailing slash must not suggest auto-update prompt: {notice}"
     );
+    Ok(())
+}
+
+#[test]
+fn git_clone_ignorecase_true_does_not_hide_case_variant_file() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    // Explicitly enable `core.ignorecase=true` (as copied from a case-insensitive filesystem).
+    run_git(&plugin, &["config", "core.ignorecase", "true"])?;
+    let env = offline_env(tmp.path());
+    assert!(
+        is_clean_plugin_git_clone(&plugin),
+        "clean clone with core.ignorecase=true must still pass when tracked filenames match case"
+    );
+
+    // Probe filesystem case sensitivity inside the temporary directory.
+    let probe_lower = tmp.path().join(".case-probe");
+    let probe_upper = tmp.path().join(".CASE-PROBE");
+    fs::write(&probe_lower, b"probe")?;
+    let case_sensitive = !probe_upper.exists();
+
+    let untracked_body = "# untracked lowercase variant\n";
+    let variant_path = plugin.join("readme.md");
+    if case_sensitive {
+        // Case-sensitive FS (e.g. Linux): distinct untracked `readme.md` alongside tracked `README.md`.
+        fs::write(&variant_path, untracked_body)?;
+    } else {
+        // Case-insensitive FS (e.g. macOS/Windows): case-renamed `README.md` -> `readme.md`,
+        // which `core.ignorecase=true` would hide without `-c core.ignorecase=false`.
+        fs::rename(plugin.join("README.md"), &variant_path)?;
+    }
+
+    assert!(
+        !is_clean_plugin_git_clone(&plugin),
+        "core.ignorecase=true must not hide case-variant file in clean-clone check"
+    );
+    assert_eq!(
+        detect_install_kind(&plugin, &env),
+        InstallKind::GitDirty,
+        "case-variant file must classify clone as GitDirty"
+    );
+
+    let client = mock_release_http(tmp.path(), "0.15.0")?;
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin.clone(),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(res.status, UpdateRunStatus::Available);
+    assert!(
+        plugin.join(".git").is_dir(),
+        "clone with case-variant file must not be converted"
+    );
+    if case_sensitive {
+        assert_eq!(fs::read_to_string(&variant_path)?, untracked_body);
+    } else {
+        assert!(variant_path.is_file());
+    }
     Ok(())
 }

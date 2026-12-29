@@ -161,6 +161,8 @@ fn build_git_command(
             "-c",
             "core.attributesFile=",
             "-c",
+            "core.ignorecase=false",
+            "-c",
             "core.sshCommand=false",
             "-c",
             "protocol.allow=never",
