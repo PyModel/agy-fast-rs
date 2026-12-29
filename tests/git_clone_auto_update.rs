@@ -478,6 +478,7 @@ fn detect_install_kind_distinguishes_clean_clones_dirty_clones_and_dev_source() 
 
     // Missing git on PATH fails closed to GitDirty.
     let mut no_git_env = env.clone();
+    no_git_env.retain(|k, _| !k.eq_ignore_ascii_case("PATH"));
     no_git_env.insert(
         "PATH".to_owned(),
         tmp.path().join("empty-path").to_string_lossy().into_owned(),

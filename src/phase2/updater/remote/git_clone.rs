@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::phase2::installer::{PLUGIN_NAME, agy_cli, lstat_safe};
+use crate::phase2::installer::{PLUGIN_NAME, agy_cli, is_executable_file, lstat_safe};
 use crate::utils::fs_utils::{HARDENED_GIT_CONFIG_ARGS, is_owned_by_current_user, resolve_path};
 
 use super::super::state::read_json_map;
@@ -106,8 +107,40 @@ pub(super) fn is_clean_porcelain_z_status(stdout: &[u8]) -> bool {
     true
 }
 
-fn build_git_command(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+fn resolve_git_executable(env: &EnvMap) -> Option<PathBuf> {
+    let path_val: OsString = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| OsString::from(v))
+        .or_else(|| std::env::var_os("PATH"))?;
+    for dir in std::env::split_paths(&path_val).filter(|d| !d.as_os_str().is_empty()) {
+        #[cfg(windows)]
+        {
+            for name in ["git.exe", "git.cmd", "git.bat"] {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join("git");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn build_git_command(
+    git_exe: &Path,
+    plugin_dir: &Path,
+    env: &EnvMap,
+    subcommand_args: &[&str],
+) -> Command {
+    let mut cmd = Command::new(git_exe);
     cmd.args(HARDENED_GIT_CONFIG_ARGS)
         .arg("-C")
         .arg(plugin_dir)
@@ -151,7 +184,8 @@ fn build_git_command(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) 
 }
 
 fn run_hardened_git(plugin_dir: &Path, env: &EnvMap, subcommand_args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = build_git_command(plugin_dir, env, subcommand_args);
+    let git_exe = resolve_git_executable(env)?;
+    let mut cmd = build_git_command(&git_exe, plugin_dir, env, subcommand_args);
     let cap = agy_cli::spawn_and_capture(&mut cmd, None, GIT_CLEAN_TIMEOUT, "git").ok()?;
     cap.status.success().then_some(cap.stdout)
 }
