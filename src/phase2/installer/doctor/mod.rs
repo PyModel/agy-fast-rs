@@ -631,7 +631,11 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else {
         updater::detect_install_kind(target_dir, &updater::current_env())
     };
-    warnings.extend(install_kind_warning(install_kind, &scope));
+    warnings.extend(install_kind_warning(
+        install_kind,
+        &scope,
+        opts.is_custom_target,
+    ));
     let has_acp = agy_cli::acp_host_present(
         &discovered,
         host_label,
@@ -783,8 +787,16 @@ pub(crate) fn run_doctor_with_agy_probe(
     Ok(DoctorOutcome { ok, report, scope })
 }
 
-fn install_kind_warning(kind: updater::InstallKind, scope: &str) -> Option<String> {
+fn install_kind_warning(
+    kind: updater::InstallKind,
+    scope: &str,
+    is_custom_target: bool,
+) -> Option<String> {
     match kind {
+        updater::InstallKind::GitClone if is_custom_target => Some(
+            "Plugin directory is a git clone at a custom target, so automatic conversion is disabled; update it with git or reinstall into that path with a native bundle."
+                .to_string(),
+        ),
         updater::InstallKind::GitClone => Some(format!(
             "Plugin directory is a git clone (e.g. from 'agy plugin install <url>') and has no bundled auto-updating copy yet; run 'agy-fast update{scope}' (or wait for background auto-update) to convert it into a native bundle."
         )),
@@ -810,11 +822,14 @@ mod tests {
 
     #[test]
     fn install_kind_warning_handles_git_clone_and_git_dirty() {
-        assert_eq!(install_kind_warning(InstallKind::Copied, ""), None);
-        assert_eq!(install_kind_warning(InstallKind::Symlink, ""), None);
-        assert_eq!(install_kind_warning(InstallKind::DevSource, ""), None);
+        assert_eq!(install_kind_warning(InstallKind::Copied, "", false), None);
+        assert_eq!(install_kind_warning(InstallKind::Symlink, "", false), None);
+        assert_eq!(
+            install_kind_warning(InstallKind::DevSource, "", false),
+            None
+        );
 
-        let clone_global = install_kind_warning(InstallKind::GitClone, "");
+        let clone_global = install_kind_warning(InstallKind::GitClone, "", false);
         assert!(clone_global.is_some());
         let clone_msg = clone_global.unwrap_or_default();
         assert!(clone_msg.contains("git clone"), "{clone_msg}");
@@ -825,14 +840,24 @@ mod tests {
         assert!(clone_msg.contains("'agy-fast update'"), "{clone_msg}");
         assert!(clone_msg.contains("native bundle"), "{clone_msg}");
 
-        let clone_project = install_kind_warning(InstallKind::GitClone, " --project \"/tmp/ws\"");
+        let clone_project =
+            install_kind_warning(InstallKind::GitClone, " --project \"/tmp/ws\"", false);
         let clone_project_msg = clone_project.unwrap_or_default();
         assert!(
             clone_project_msg.contains("'agy-fast update --project \"/tmp/ws\"'"),
             "{clone_project_msg}"
         );
 
-        let dirty = install_kind_warning(InstallKind::GitDirty, "");
+        let clone_custom =
+            install_kind_warning(InstallKind::GitClone, " --target \"/tmp/custom\"", true);
+        let clone_custom_msg = clone_custom.unwrap_or_default();
+        assert!(
+            clone_custom_msg.contains("custom target")
+                && !clone_custom_msg.contains("agy-fast update"),
+            "custom target git clone must not recommend agy-fast update conversion: {clone_custom_msg}"
+        );
+
+        let dirty = install_kind_warning(InstallKind::GitDirty, "", false);
         assert!(dirty.is_some());
         let dirty_msg = dirty.unwrap_or_default();
         assert!(dirty_msg.contains("local changes"), "{dirty_msg}");
@@ -847,7 +872,8 @@ mod tests {
         assert!(dirty_msg.contains("scripts/install.sh"), "{dirty_msg}");
         assert!(dirty_msg.contains("scripts/install.ps1"), "{dirty_msg}");
 
-        let dirty_project = install_kind_warning(InstallKind::GitDirty, " --project \"/tmp/ws\"");
+        let dirty_project =
+            install_kind_warning(InstallKind::GitDirty, " --project \"/tmp/ws\"", false);
         let dirty_project_msg = dirty_project.unwrap_or_default();
         assert!(
             !dirty_project_msg.contains("agy plugin uninstall"),

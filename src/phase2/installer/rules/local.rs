@@ -21,6 +21,21 @@ pub(crate) fn same_local_rules(a: &[PreservedLocalRule], b: &[PreservedLocalRule
             .all(|(x, y)| x.name == y.name && x.content == y.content && x.mode == y.mode)
 }
 
+/// Merges a fresh local-rule snapshot onto previously preserved rules without dropping
+/// entries that disappeared while an external installer (`agy plugin install`) touched `dst`.
+pub(crate) fn merge_local_rules(
+    existing: &[PreservedLocalRule],
+    mut latest: Vec<PreservedLocalRule>,
+) -> Vec<PreservedLocalRule> {
+    for prev in existing {
+        if !latest.iter().any(|cur| cur.name == prev.name) {
+            latest.push(prev.clone());
+        }
+    }
+    latest.sort_by(|a, b| a.name.cmp(&b.name));
+    latest
+}
+
 #[derive(Debug, Clone)]
 pub struct SkippedLocalRule {
     pub name: String,

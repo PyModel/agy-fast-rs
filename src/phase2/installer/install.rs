@@ -291,17 +291,26 @@ struct StageReq<'a> {
 
 /// Re-validates the target and refreshes preserved `rules/*.local.md` inside `stage_dir`
 /// immediately before a destructive replacement (`agy plugin install` or atomic backup rename).
+///
+/// When `retain_existing_preserved` is true (fallback after `agy plugin install` touched `dst`),
+/// rules missing from post-`agy` `dst` are kept in `stage_dir` instead of being deleted.
 fn refresh_target_before_replace(
     req: &StageReq<'_>,
     stage_dir: &Path,
     preserved: &mut Vec<rules::PreservedLocalRule>,
     restored: &mut Vec<String>,
+    retain_existing_preserved: bool,
 ) -> Result<(), String> {
     assert_removable_target_with_mode(req.dst, req.allow_clean_global_git_clone)?;
     let latest = rules_to_keep(req.dst)?;
-    if !rules::same_local_rules(&latest, preserved) {
-        *restored = rules::refresh_staged_local_rules(stage_dir, &latest)?;
-        *preserved = latest;
+    let merged = if retain_existing_preserved {
+        rules::merge_local_rules(preserved, latest)
+    } else {
+        latest
+    };
+    if !rules::same_local_rules(&merged, preserved) {
+        *restored = rules::refresh_staged_local_rules(stage_dir, &merged)?;
+        *preserved = merged;
     }
     Ok(())
 }
@@ -387,7 +396,7 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
 
     let mut agy_fallback = None;
     if req.prefer_agy {
-        refresh_target_before_replace(req, stage.path(), &mut preserved, &mut restored)?;
+        refresh_target_before_replace(req, stage.path(), &mut preserved, &mut restored, false)?;
         match agy_cli::install_plugin_via_agy(stage.path()) {
             Ok(())
                 if verify_agy_materialized(stage.path(), req.dst, &restored)
@@ -403,7 +412,13 @@ fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option
         }
     }
 
-    refresh_target_before_replace(req, stage.path(), &mut preserved, &mut restored)?;
+    refresh_target_before_replace(
+        req,
+        stage.path(),
+        &mut preserved,
+        &mut restored,
+        agy_fallback.is_some(),
+    )?;
     let backup = backup_path_for(req.dst);
     let has_existing = lstat_safe(req.dst).is_some();
     if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {

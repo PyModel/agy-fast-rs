@@ -156,21 +156,19 @@ fn build_git_command(
             cmd.env(k, v);
         }
     }
-    if !has_path {
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
-        #[cfg(windows)]
-        for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
-            if get_env(env, key).is_none()
-                && let Some(val) = std::env::var_os(key)
-            {
-                cmd.env(key, val);
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = get_env;
+    if !has_path && let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
     }
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"] {
+        if get_env(env, key).is_none()
+            && let Some(val) = std::env::var_os(key)
+        {
+            cmd.env(key, val);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = get_env;
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("LC_ALL", "C")

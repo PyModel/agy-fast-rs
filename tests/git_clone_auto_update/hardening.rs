@@ -340,7 +340,8 @@ fn unix_unreadable_dirs_and_truncated_git_output_fail_closed() -> TestResult {
     let env = offline_env(tmp.path());
     let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
 
-    // 1. Truncated git status output (> 512 KiB) must fail closed even if prefix looks clean.
+    // 1. Truncated git status output (> 512 KiB) must fail closed even when the 512 KiB prefix
+    // consists solely of valid NUL-terminated local-rule records and stderr is empty.
     let trunc_clone = tmp.path().join("trunc/plugins/agy-fast");
     clone_into(tmp.path(), &bare, &trunc_clone, &[])?;
     assert_eq!(
@@ -350,20 +351,36 @@ fn unix_unreadable_dirs_and_truncated_git_output_fail_closed() -> TestResult {
     let fake_bin = tmp.path().join("fake-git-bin");
     fs::create_dir_all(&fake_bin)?;
     let fake_git = fake_bin.join("git");
-    // Delegate rev-parse to real git, but emit > 520 KiB of valid-looking local-rule records for
-    // `git status` so the 512 KiB capture cap triggers `stdout_truncated`.
+    // Each record is exactly 32 bytes (`?? rules/a123456789012.local.md\0`):
+    // - 16,384 records = exact 524,288-byte cap (positive control -> GitClone).
+    // - 16,385 records = 524,320 bytes (32 bytes past cap, clean 512 KiB prefix -> GitDirty only
+    //   via `stdout_truncated`).
     let real_git_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|d| d.join("git"))
         .find(|p| p.is_file())
         .ok_or("real git not found on PATH")?;
     let script = format!(
-        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"status\" ]; then\n    awk 'BEGIN {{ for (i = 0; i < 30000; i++) printf \"?? rules/a.local.md%c\", 0 }}'\n    exit 0\n  fi\ndone\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"status\" ]; then\n    awk -v n=\"${{FAKE_GIT_RECORDS:-0}}\" 'BEGIN {{ for (i = 0; i < n; i++) printf \"?? rules/a123456789012.local.md%c\", 0 }}'\n    exit $?\n  fi\ndone\nexec '{}' \"$@\"\n",
         real_git_path.display()
     );
     fs::write(&fake_git, script)?;
     fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755))?;
+    let fake_path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut exact_cap_env = env.clone();
+    exact_cap_env.insert("PATH".to_owned(), fake_path.clone());
+    exact_cap_env.insert("FAKE_GIT_RECORDS".to_owned(), "16384".to_owned());
+    assert_eq!(
+        detect_install_kind(&trunc_clone, &exact_cap_env),
+        InstallKind::GitClone,
+        "exact 512 KiB clean git status output through fake git wrapper must pass positive control"
+    );
     let mut trunc_env = env.clone();
-    trunc_env.insert("PATH".to_owned(), fake_bin.to_string_lossy().into_owned());
+    trunc_env.insert("PATH".to_owned(), fake_path);
+    trunc_env.insert("FAKE_GIT_RECORDS".to_owned(), "16385".to_owned());
     assert_eq!(
         detect_install_kind(&trunc_clone, &trunc_env),
         InstallKind::GitDirty,
@@ -495,6 +512,109 @@ fn unix_unreadable_dirs_and_truncated_git_output_fail_closed() -> TestResult {
     assert!(
         fs::read_to_string(race_clone.join("src/main.rs"))?.contains("saved mid-install"),
         "newly saved edit must survive"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_agy_fallback_preserves_local_rules() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+
+    // Case A: Mock `agy plugin install` wipes the existing clean git clone dir and fails with
+    // exit 1; fallback atomic swap must still preserve `rules/AGENTS.local.md`.
+    let home_a = tmp.path().join("home-a");
+    let work_a = tmp.path().join("work-a");
+    fs::create_dir_all(&work_a)?;
+    let dst_a = home_a.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &dst_a, &[])?;
+    let rule_a = "# survive agy wipe-and-fail\n";
+    fs::write(dst_a.join("rules/AGENTS.local.md"), rule_a)?;
+    let marker_a = tmp.path().join("agy-a-invoked");
+    let agy_dir_a = tmp.path().join("fake-agy-a");
+    fs::create_dir_all(&agy_dir_a)?;
+    fs::write(
+        agy_dir_a.join("agy"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  printf 'invoked' > '{}'\n  rm -rf '{}'\n  exit 1\nfi\nexit 0\n",
+            marker_a.display(),
+            dst_a.display()
+        ),
+    )?;
+    fs::set_permissions(agy_dir_a.join("agy"), fs::Permissions::from_mode(0o755))?;
+    let mut cmd_a = cli_command(&home_a, &work_a, &["install", "--no-acp"]);
+    cmd_a.env("PATH", format!("{}:{sys_path}", agy_dir_a.display()));
+    let out_a = cmd_a.output_busy_retry()?;
+    let txt_a = out_text(&out_a);
+    assert!(
+        out_a.status.success(),
+        "fallback install after agy wipe must succeed: {txt_a}"
+    );
+    assert!(
+        marker_a.is_file(),
+        "mock agy plugin install must actually run in Case A: {txt_a}"
+    );
+    assert!(
+        txt_a.contains("installed via filesystem fallback"),
+        "expected filesystem fallback warning in Case A: {txt_a}"
+    );
+    assert!(dst_a.join("bin").join(native_bin_name()).is_file());
+    assert!(!dst_a.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(dst_a.join("rules/AGENTS.local.md"))?,
+        rule_a
+    );
+
+    // Case B: Mock `agy plugin install` copies the staged bundle over an existing copied install
+    // while omitting `rules/AGENTS.local.md` and exits 0; `verify_agy_materialized` fails and
+    // fallback must restore `rules/AGENTS.local.md` rather than dropping it.
+    let home_b = tmp.path().join("home-b");
+    let work_b = tmp.path().join("work-b");
+    fs::create_dir_all(&work_b)?;
+    let seed_b = cli_command(&home_b, &work_b, &["install", "--no-enable", "--no-acp"])
+        .output_busy_retry()?;
+    assert!(seed_b.status.success(), "{}", out_text(&seed_b));
+    let dst_b = home_b.join(".gemini/config/plugins/agy-fast");
+    let rule_b = "# survive agy omit-local-rule\n";
+    fs::write(dst_b.join("rules/AGENTS.local.md"), rule_b)?;
+    let marker_b = tmp.path().join("agy-b-invoked");
+    let agy_dir_b = tmp.path().join("fake-agy-b");
+    fs::create_dir_all(&agy_dir_b)?;
+    fs::write(
+        agy_dir_b.join("agy"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  printf 'invoked' > '{}'\n  rm -rf '{}'\n  cp -R \"$3\" '{}'\n  rm -f '{}/rules/AGENTS.local.md'\n  exit 0\nfi\nexit 0\n",
+            marker_b.display(),
+            dst_b.display(),
+            dst_b.display(),
+            dst_b.display()
+        ),
+    )?;
+    fs::set_permissions(agy_dir_b.join("agy"), fs::Permissions::from_mode(0o755))?;
+    let mut cmd_b = cli_command(&home_b, &work_b, &["install", "--no-acp"]);
+    cmd_b.env("PATH", format!("{}:{sys_path}", agy_dir_b.display()));
+    let out_b = cmd_b.output_busy_retry()?;
+    let txt_b = out_text(&out_b);
+    assert!(
+        out_b.status.success(),
+        "fallback install after agy omitted local rule must succeed: {txt_b}"
+    );
+    assert!(
+        marker_b.is_file(),
+        "mock agy plugin install must actually run in Case B: {txt_b}"
+    );
+    assert!(
+        txt_b.contains("post-install verification failed")
+            && txt_b.contains("installed via filesystem fallback"),
+        "expected post-install verification fallback warning in Case B: {txt_b}"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_b.join("rules/AGENTS.local.md"))?,
+        rule_b
     );
     Ok(())
 }

@@ -12,8 +12,8 @@ pub use local::{
     PreservedLocalRule, SkippedLocalRule, restore_local_rule_files, snapshot_local_rule_files,
 };
 pub(crate) use local::{
-    refresh_staged_local_rules, same_local_rules, snapshot_local_rule_files_checked,
-    snapshot_local_rules_strict,
+    merge_local_rules, refresh_staged_local_rules, same_local_rules,
+    snapshot_local_rule_files_checked, snapshot_local_rules_strict,
 };
 
 use super::{

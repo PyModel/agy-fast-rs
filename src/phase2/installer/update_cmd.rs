@@ -217,10 +217,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             if let Some(ref u) = res.release_url {
                 println!("  - Release notes: {u}");
             }
-            if matches!(
-                res.install_kind,
-                InstallKind::Copied | InstallKind::GitClone
-            ) {
+            if res.install_kind == InstallKind::Copied
+                || (res.install_kind == InstallKind::GitClone && !opts.is_custom_target)
+            {
                 println!("  - Update now   : agy-fast update");
             }
         }
