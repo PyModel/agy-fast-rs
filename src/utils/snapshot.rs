@@ -29,8 +29,8 @@ pub const DEFAULT_SCAN_TIMEOUT_MS: u64 = 250;
 pub const ANTIGRAVITY_RULE_FILE_MAX_BYTES: u64 = 24_000;
 
 const DEFAULT_MAX_CHARS: usize = 1500;
-const DEFAULT_GIT_TIMEOUT_MS: u64 = 500;
-const GIT_STATUS_TRACKED_FALLBACK_MAX_MS: u64 = 250;
+const DEFAULT_GIT_TIMEOUT_MS: u64 = 250;
+const GIT_STATUS_TRACKED_FALLBACK_MAX_MS: u64 = 125;
 const SNAPSHOT_CONFIG_MAX_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_MANIFEST_MAX_BYTES: u64 = 256 * 1024;
 const SNAPSHOT_GIT_META_MAX_BYTES: u64 = 8 * 1024;
@@ -703,7 +703,10 @@ pub(crate) async fn build_session_snapshot(
     );
 
     let (stable, is_cut) = assemble_stable(
-        &format!("[agy-fast startup snapshot] Workspace: {}", cwd.display()),
+        &format!(
+            "[agy-fast startup snapshot] Workspace: {} | fresh; skip ls/git status",
+            cwd.display()
+        ),
         &StableSections {
             project: &project_hints,
             env: env_summary.as_deref(),

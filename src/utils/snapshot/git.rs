@@ -56,7 +56,7 @@ impl GitSummary {
         let mut text = format!("Git: branch {}; ", self.branch);
         match &self.working_tree {
             WorkingTree::Unknown(reason) => {
-                text.push_str("working tree unknown (");
+                text.push_str("status unknown (");
                 text.push_str(reason);
                 text.push(')');
             }
@@ -72,7 +72,7 @@ impl GitSummary {
                 };
                 text.push_str(&count);
                 if !has_untracked {
-                    text.push_str(" (untracked files not read: git timed out)");
+                    text.push_str(" (tracked only; git timed out)");
                 }
                 if !changes.is_empty() && max_changes > 0 {
                     text.push_str(": ");
@@ -373,6 +373,7 @@ pub(super) async fn get_git_summary(
 
     if !status_ok
         && active_status.timed_out
+        && !log_res.timed_out
         && (has_explicit_git_env || log_ok || fallback_branch.is_some())
     {
         let fb_timeout = timeout_ms.clamp(1, GIT_STATUS_TRACKED_FALLBACK_MAX_MS);
@@ -466,7 +467,7 @@ pub(super) async fn get_git_summary(
 
     let mut branch_notes: Vec<String> = Vec::new();
     if is_unborn {
-        branch_notes.push("unborn, no commits yet".to_owned());
+        branch_notes.push("unborn".to_owned());
     }
     if is_nested {
         let up = vec![".."; nesting_depth].join("/");
@@ -494,13 +495,59 @@ pub(super) async fn get_git_summary(
             has_untracked: !used_tracked_fallback,
         }
     } else if active_status.timed_out {
-        WorkingTree::Unknown("git status timed out")
+        WorkingTree::Unknown("git timed out")
     } else {
-        WorkingTree::Unknown("git status failed")
+        WorkingTree::Unknown("git failed")
     };
     Some(GitSummary {
-        branch: format!("`{branch}`{note_suffix}"),
+        branch: format!("{branch}{note_suffix}"),
         working_tree,
         commits: log_lines.into_iter().map(ToOwned::to_owned).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_summary_renders_compact_known_tracked_only_and_unknown_states() {
+        let known = GitSummary {
+            branch: "main".to_owned(),
+            working_tree: WorkingTree::Known {
+                changes: vec!["M src/lib.rs".to_owned()],
+                has_more: false,
+                has_untracked: true,
+            },
+            commits: vec!["a17fb51 init".to_owned()],
+        };
+        assert_eq!(
+            known.fit(512).as_deref(),
+            Some("Git: branch main; 1 changed: M src/lib.rs\nCommits: a17fb51 init")
+        );
+
+        let tracked_only = GitSummary {
+            branch: "main".to_owned(),
+            working_tree: WorkingTree::Known {
+                changes: vec!["M src/lib.rs".to_owned()],
+                has_more: false,
+                has_untracked: false,
+            },
+            commits: Vec::new(),
+        };
+        assert_eq!(
+            tracked_only.fit(512).as_deref(),
+            Some("Git: branch main; 1 changed (tracked only; git timed out): M src/lib.rs")
+        );
+
+        let unknown = GitSummary {
+            branch: "main (unborn)".to_owned(),
+            working_tree: WorkingTree::Unknown("git timed out"),
+            commits: Vec::new(),
+        };
+        assert_eq!(
+            unknown.fit(512).as_deref(),
+            Some("Git: branch main (unborn); status unknown (git timed out)")
+        );
+    }
 }
