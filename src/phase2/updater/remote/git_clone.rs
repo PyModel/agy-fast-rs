@@ -38,6 +38,7 @@ const STRIPPED_GIT_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
     "GIT_NO_LAZY_FETCH",
+    "XDG_CONFIG_HOME",
 ];
 
 /// Git metadata entries under `.git/` that indicate an in-progress merge, rebase, cherry-pick,
@@ -188,8 +189,11 @@ fn build_git_command(
     }
     #[cfg(not(windows))]
     let _ = get_env;
+    // Git maps `/dev/null` to the null device on both POSIX and Git for Windows (avoiding both
+    // empty-value stripping in Windows `.cmd`/`.bat` wrappers and Git for Windows `NUL` regressions).
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")

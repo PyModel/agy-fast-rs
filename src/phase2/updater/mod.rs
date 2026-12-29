@@ -165,12 +165,12 @@ fn updater_paths(
 }
 
 pub(crate) fn is_global_plugin_dir(plugin_dir: &Path, env: &EnvMap) -> bool {
-    if crate::phase2::installer::lstat_safe(plugin_dir)
-        .is_some_and(|st| st.file_type().is_symlink())
+    let resolved = resolve_path(&plugin_dir.to_string_lossy(), None);
+    if crate::phase2::installer::lstat_safe(&resolved).is_some_and(|st| st.file_type().is_symlink())
     {
         return false;
     }
-    let target = canonicalize_entry_compare_path(plugin_dir);
+    let target = canonicalize_entry_compare_path(&resolved);
     let home_global = get_home_dir(env).join(".gemini/config/plugins/agy-fast");
     if target == canonicalize_entry_compare_path(&home_global) {
         return true;
@@ -324,4 +324,36 @@ pub fn run_updater_cli(args: &[String]) -> u8 {
         println!("{}", res.message);
     }
     u8::from(res.status == UpdateRunStatus::Error)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    use super::{EnvMap, is_global_plugin_dir};
+
+    #[test]
+    fn unix_is_global_plugin_dir_rejects_leaf_symlink_with_trailing_separator()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let home = tmp.path().join("home");
+        let real_target = tmp.path().join("workspace/.agents/plugins/agy-fast");
+        fs::create_dir_all(&real_target)?;
+        let global_link = home.join(".gemini/config/plugins/agy-fast");
+        fs::create_dir_all(global_link.parent().ok_or("missing global plugin parent")?)?;
+        symlink(&real_target, &global_link)?;
+
+        let mut env = EnvMap::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
+
+        let with_slash = PathBuf::from(format!("{}/", global_link.display()));
+        let with_dot = global_link.join(".");
+        assert!(!is_global_plugin_dir(&global_link, &env));
+        assert!(!is_global_plugin_dir(&with_slash, &env));
+        assert!(!is_global_plugin_dir(&with_dot, &env));
+        Ok(())
+    }
 }

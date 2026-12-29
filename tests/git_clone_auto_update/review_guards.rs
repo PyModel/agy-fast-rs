@@ -17,8 +17,8 @@ use agy_fast::phase2::installer::update_cmd::run_update_with_env_and_client;
 #[cfg(unix)]
 use agy_fast::phase2::updater::{InstallKind, detect_install_kind};
 use agy_fast::phase2::updater::{
-    UpdateChannel, UpdateRunOptions, UpdateRunStatus, is_clean_plugin_git_clone,
-    read_updater_config, run_plugin_update,
+    UpdateChannel, UpdateRunOptions, UpdateRunStatus, consume_snapshot_update_notice,
+    is_clean_plugin_git_clone, read_updater_config, run_plugin_update,
 };
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use tempfile::TempDir;
@@ -93,7 +93,7 @@ fn unix_git_clean_filter_cannot_execute_during_clone_check_or_doctor() -> TestRe
     );
 
     // 2) Even when `.git/config` itself is clean, a global `~/.gitconfig` filter must also be
-    //    isolated (`GIT_CONFIG_GLOBAL=""` + `GIT_CONFIG_NOSYSTEM=1`).
+    //    isolated (`GIT_CONFIG_GLOBAL="/dev/null"` + `GIT_CONFIG_NOSYSTEM=1`).
     let root2 = tmp.path().join("root2");
     let home2 = root2.join("home");
     let clean_plugin = home2.join(".gemini/config/plugins/agy-fast");
@@ -109,7 +109,7 @@ fn unix_git_clean_filter_cannot_execute_during_clone_check_or_doctor() -> TestRe
         ),
     )?;
     // Modify README.md to different-length content so `git status` hashes it and would invoke
-    // the global clean filter if `GIT_CONFIG_GLOBAL=""` were missing.
+    // the global clean filter if `GIT_CONFIG_GLOBAL="/dev/null"` were missing.
     fs::write(
         clean_plugin.join("README.md"),
         "# modified to force global clean filter check\n",
@@ -165,7 +165,7 @@ fn git_clone_with_deleted_cargo_toml_still_refuses_replacement() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn unix_install_toctou_deleted_cargo_toml_rolls_back_dirty_clone() -> TestResult {
+fn unix_install_fallback_recheck_rejects_dirty_clone_after_cargo_toml_deleted() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new()?;
@@ -177,7 +177,8 @@ fn unix_install_toctou_deleted_cargo_toml_rolls_back_dirty_clone() -> TestResult
     clone_into(tmp.path(), &bare, &plugin, &[])?;
 
     // Fake `agy plugin install` deletes `Cargo.toml` (stripping source markers while making `.git`
-    // dirty) and exits 1 so the fallback path runs post-rename validation against `.git`.
+    // dirty) and exits 1 so the fallback path rejects the dirtied `.git` clone during its
+    // pre-rename `refresh_target_before_replace` / `assert_removable_target_with_mode` recheck.
     let fake_bin = tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin)?;
     fs::write(
@@ -202,7 +203,7 @@ fn unix_install_toctou_deleted_cargo_toml_rolls_back_dirty_clone() -> TestResult
     assert!(plugin.join(".git").is_dir(), ".git must be preserved");
     assert!(
         fs::read_to_string(plugin.join("README.md"))?.contains("dirty"),
-        "concurrent edit must survive rollback"
+        "concurrent edit must survive rejected fallback before any rename"
     );
     Ok(())
 }
@@ -442,5 +443,123 @@ fn global_clone_under_home_converts_even_when_gemini_home_differs() -> TestResul
     );
     assert!(!home_plugin.join(".git").exists());
     assert!(home_plugin.join("bin").join(native_bin_name()).is_file());
+    Ok(())
+}
+
+#[test]
+fn project_clone_notice_and_manual_message_stay_manual_even_on_global_path() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let plugin = home.join(".gemini/config/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &plugin, &[])?;
+
+    let env = offline_env(tmp.path());
+    let newer_client = mock_release_http(tmp.path(), "0.15.0")?;
+
+    // Background `is_project: true` check records `available_reason = "project git clone"`.
+    let bg = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin.clone(),
+        background: true,
+        is_project: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(bg.status, UpdateRunStatus::Available);
+    assert!(bg.message.contains("project git clone"), "{}", bg.message);
+
+    // Snapshot notice must treat `"project git clone"` as manual even when `plugin_dir` matches a
+    // global path (or shares a symlinked parent directory with it).
+    let notice = consume_snapshot_update_notice(&plugin, "0.14.0", &env)
+        .ok_or("expected snapshot update notice for project git clone")?;
+    assert!(
+        !notice.contains("agy-fast update --prompt"),
+        "project git clone notice must not suggest auto-update prompt: {notice}"
+    );
+    assert!(
+        notice.contains("project git clone"),
+        "notice should preserve project git clone reason: {notice}"
+    );
+
+    // Foreground `is_project: true` manual-update message should identify project plugin dirs.
+    let fg = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin.clone(),
+        is_project: true,
+        force: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(fg.status, UpdateRunStatus::ManualUpdateRequired);
+    assert!(
+        fg.message.contains("project plugin directories"),
+        "expected project scope label in manual update message: {}",
+        fg.message
+    );
+
+    // Dirty project clone must not suggest `agy plugin uninstall agy-fast` (global-only command).
+    fs::write(plugin.join("README.md"), "# dirty project edit\n")?;
+    let dirty = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: plugin,
+        is_project: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(dirty.status, UpdateRunStatus::Available);
+    assert!(
+        !dirty.message.contains("agy plugin uninstall"),
+        "project dirty clone hint must not suggest global agy uninstall: {}",
+        dirty.message
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_global_symlink_with_trailing_slash_never_converts_or_triggers_auto_notice() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let home = tmp.path().join("home");
+    let project_plugin = tmp.path().join("workspace/.agents/plugins/agy-fast");
+    clone_into(tmp.path(), &bare, &project_plugin, &[])?;
+
+    let global_link = home.join(".gemini/config/plugins/agy-fast");
+    fs::create_dir_all(global_link.parent().ok_or("missing plugin parent")?)?;
+    symlink(&project_plugin, &global_link)?;
+
+    let env = offline_env(tmp.path());
+    let newer_client = mock_release_http(tmp.path(), "0.15.0")?;
+    let with_slash = PathBuf::from(format!("{}/", global_link.display()));
+
+    let res = run_plugin_update(&UpdateRunOptions {
+        plugin_dir: with_slash.clone(),
+        background: true,
+        channel: Some(UpdateChannel::Release),
+        repo_url: Some("https://github.com/PyModel/agy-fast-rs".into()),
+        env: Some(&env),
+        http_client: Some(&newer_client),
+        ..UpdateRunOptions::default()
+    });
+    assert_eq!(res.status, UpdateRunStatus::Available);
+    assert!(
+        project_plugin.join(".git").is_dir(),
+        "leaf symlink with trailing slash must never convert the target git clone"
+    );
+    let notice = consume_snapshot_update_notice(&with_slash, "0.14.0", &env)
+        .ok_or("expected manual update notice for symlinked plugin dir")?;
+    assert!(
+        !notice.contains("agy-fast update --prompt"),
+        "leaf symlink with trailing slash must not suggest auto-update prompt: {notice}"
+    );
     Ok(())
 }

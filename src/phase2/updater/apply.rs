@@ -21,7 +21,7 @@ use super::state::{
     write_update_state,
 };
 use super::types::{
-    AutoUpdateMode, EnvMap, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
+    AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
     UpdateRunStatus, UpdateState, UpdateStatePatch,
 };
 use super::{current_env, get_updater_paths, is_global_plugin_dir, now_epoch_ms, now_iso};
@@ -44,13 +44,13 @@ fn updated_recently(state: &UpdateState, now: Timestamp) -> bool {
         })
 }
 
-fn manual_repo_migration_hint(plugin_dir: &Path, env: &EnvMap) -> String {
+fn manual_repo_migration_hint(plugin_dir: &Path, allow_global_hint: bool) -> String {
     let script = if cfg!(windows) {
         "scripts/install.ps1"
     } else {
         "scripts/install.sh"
     };
-    let remove = if is_global_plugin_dir(plugin_dir, env) {
+    let remove = if allow_global_hint {
         format!(
             "Move {} away or run `agy plugin uninstall agy-fast`",
             plugin_dir.display()
@@ -411,7 +411,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             };
             if matches!(kind, InstallKind::GitDirty | InstallKind::DevSource) {
                 msg.push(' ');
-                msg.push_str(&manual_repo_migration_hint(&plugin_dir, env));
+                msg.push_str(&manual_repo_migration_hint(&plugin_dir, !non_global_clone));
             }
             return Ok(UpdateRunResult::from_remote(
                 UpdateRunStatus::Available,
@@ -482,6 +482,8 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let manual_msg = if custom_target_clone {
             let scope_label = if opts.is_custom_target {
                 "custom --target directories"
+            } else if opts.is_project {
+                "project plugin directories"
             } else {
                 "non-global plugin directories"
             };

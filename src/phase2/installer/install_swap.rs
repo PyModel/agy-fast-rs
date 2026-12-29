@@ -328,3 +328,43 @@ pub(super) fn stage_and_swap(
     }
     Ok((restored, false, false, agy_fallback))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{StageReq, bundle, config, validate_renamed_backup};
+
+    #[test]
+    fn validate_renamed_backup_requires_clean_clone_for_dot_git_without_source_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let dst = tmp.path().join("agy-fast");
+        let backup = tmp.path().join(".agy-fast.agy-backup-test");
+        fs::create_dir_all(backup.join(".git"))?;
+        fs::write(backup.join("plugin.json"), r#"{"name":"agy-fast"}"#)?;
+
+        let source = bundle::PluginSource::Embedded;
+        let prefs = config::resolve_install_prefs("", "", "");
+        let make_req = |allow_clean_global_git_clone| StageReq {
+            source: &source,
+            dst: &dst,
+            prefs: &prefs,
+            preserved: &[],
+            allow_clean_global_git_clone,
+            in_place_fallback: false,
+            prefer_agy: false,
+            quiet: true,
+        };
+
+        // Even without Cargo.toml/src and with valid plugin.json, `.git` must trigger clean-clone
+        // validation and fail closed when the backup is not a provably clean clone.
+        assert!(validate_renamed_backup(&make_req(true), &backup).is_err());
+        assert!(validate_renamed_backup(&make_req(false), &backup).is_err());
+
+        // Control: once `.git` is absent, a plain copied bundle backup with valid plugin.json passes.
+        fs::remove_dir_all(backup.join(".git"))?;
+        assert!(validate_renamed_backup(&make_req(false), &backup).is_ok());
+        Ok(())
+    }
+}

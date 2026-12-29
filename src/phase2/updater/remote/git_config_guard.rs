@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use crate::phase2::installer::lstat_safe;
-use crate::utils::fs_utils::{is_owned_by_current_user, read_regular_file_nofollow_bounded};
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
 const MAX_GIT_CONFIG_BYTES: u64 = 64 * 1024;
 
@@ -23,17 +23,7 @@ pub(super) fn is_safe_git_config(dot_git: &Path) -> bool {
         return false;
     }
     let config_path = dot_git.join("config");
-    let Some(meta) = lstat_safe(&config_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || !is_owned_by_current_user(&meta)
-        || meta.len() > MAX_GIT_CONFIG_BYTES
-    {
-        return false;
-    }
-    let Ok(bytes) = read_regular_file_nofollow_bounded(&config_path, MAX_GIT_CONFIG_BYTES, false)
+    let Ok(bytes) = read_regular_file_nofollow_bounded(&config_path, MAX_GIT_CONFIG_BYTES, true)
     else {
         return false;
     };
@@ -142,12 +132,12 @@ impl<'a> ConfigParser<'a> {
                 Some(section)
             }
             b'.' => {
-                // Legacy `[section.subsection]` syntax: allow ASCII characters up to `]`.
+                // Legacy `[section.subsection]` syntax: allow ASCII alphanumerics, `-`, and `.` up to `]`.
                 self.pos += 1;
                 let sub_start = self.pos;
                 while self
                     .peek()
-                    .is_some_and(|b| b != b']' && b != b'\n' && b != b'\r')
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
                 {
                     self.pos += 1;
                 }
@@ -351,7 +341,9 @@ pub(super) fn is_safe_git_config_bytes(raw: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_git_config_bytes;
+    use std::fs;
+
+    use super::{MAX_GIT_CONFIG_BYTES, is_safe_git_config, is_safe_git_config_bytes};
 
     #[test]
     fn allows_standard_clone_configs_across_platforms() {
@@ -363,6 +355,9 @@ mod tests {
 
         let sha256_clone = b"[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectFormat = sha256\n\trefStorage = reftable\n";
         assert!(is_safe_git_config_bytes(sha256_clone));
+
+        let legacy_sub = b"[core]\n\tbare = false\n[remote.origin]\n\turl = https://github.com/PyModel/agy-fast-rs.git\n[branch.release-1.0]\n\tremote = origin\n";
+        assert!(is_safe_git_config_bytes(legacy_sub));
     }
 
     #[test]
@@ -388,6 +383,10 @@ mod tests {
             &b"[core]\n\tbare = false\n[remote \"origin\"]\n\tpartialclonefilter = blob:none\n"[..],
             &b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"[..],
             &b"[core]\n\tbare = false\n[submodule \"vendor\"]\n\turl = https://example.com/sub\n"[..],
+            &b"[core]\n\tbare = false\n[remote.foo bar]\n\turl = https://example.com/repo\n"[..],
+            &b"[core]\n\tbare = false\n[remote.a\"b]\n\turl = https://example.com/repo\n"[..],
+            "[core]\n\tbare = false\n[remote.caf\u{00e9}]\n\turl = https://example.com/repo\n"
+                .as_bytes(),
             &b""[..],
             &b"[core]\n\tbare = \"unclosed\n"[..],
         ] {
@@ -397,5 +396,48 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    #[test]
+    fn rejects_missing_directory_oversized_and_worktree_configs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let dot_git = tmp.path().join(".git");
+        fs::create_dir_all(&dot_git)?;
+        assert!(!is_safe_git_config(&dot_git));
+
+        fs::create_dir_all(dot_git.join("config"))?;
+        assert!(!is_safe_git_config(&dot_git));
+        fs::remove_dir(dot_git.join("config"))?;
+
+        let valid = b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        fs::write(dot_git.join("config"), valid)?;
+        assert!(is_safe_git_config(&dot_git));
+
+        let oversized_len = usize::try_from(MAX_GIT_CONFIG_BYTES)?.saturating_add(16);
+        let mut oversized = valid.to_vec();
+        oversized.resize(oversized_len, b'\n');
+        fs::write(dot_git.join("config"), &oversized)?;
+        assert!(!is_safe_git_config(&dot_git));
+
+        fs::write(dot_git.join("config"), valid)?;
+        fs::write(dot_git.join("config.worktree"), valid)?;
+        assert!(!is_safe_git_config(&dot_git));
+        fs::remove_file(dot_git.join("config.worktree"))?;
+
+        fs::create_dir_all(dot_git.join("modules"))?;
+        assert!(!is_safe_git_config(&dot_git));
+        fs::remove_dir(dot_git.join("modules"))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tmp.path().join("outside-config");
+            fs::write(&outside, valid)?;
+            fs::remove_file(dot_git.join("config"))?;
+            symlink(&outside, dot_git.join("config"))?;
+            assert!(!is_safe_git_config(&dot_git));
+        }
+        Ok(())
     }
 }

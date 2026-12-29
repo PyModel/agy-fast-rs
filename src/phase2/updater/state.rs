@@ -661,6 +661,7 @@ pub fn consume_snapshot_update_notice(
         } && !st.available_reason.as_deref().is_some_and(|r| {
             r.contains("manual update required")
                 || r.contains("custom target git clone")
+                || r.contains("project git clone")
                 || r.contains("non-global git clone")
         });
         let reason = st
