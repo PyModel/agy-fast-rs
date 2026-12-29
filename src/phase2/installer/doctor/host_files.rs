@@ -177,8 +177,9 @@ pub(super) fn global_mcp_config_path(g_root: &Path) -> PathBuf {
 
 /// Read-only inspection of Antigravity's global `mcp_config.json`.
 ///
-/// Never follows symlinks and never modifies the file. Missing, symlinked, unreadable, or
-/// non-JSON files produce no diagnostics.
+/// Never follows a symlink at `mcp_config.json` itself and never modifies the file. Parent
+/// directories (such as a dotfiles-symlinked `config/`) are still traversed. Missing, symlinked,
+/// unreadable, or non-JSON files produce no diagnostics.
 pub(super) fn inspect_global_mcp_config(
     g_root: &Path,
     require_enabled: bool,
