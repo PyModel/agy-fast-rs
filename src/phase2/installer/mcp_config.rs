@@ -58,13 +58,12 @@ pub fn extract_configured_mcp_tools(
     let raw_args: Vec<String> = fast
         .get("args")
         .and_then(Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let raw_tools = raw_args
         .iter()
         .enumerate()
@@ -158,8 +157,7 @@ pub fn apply_tool_loading_to_copied_plugin_dir(
     let existing_cmd = fast
         .get("command")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or_default(str::trim)
         .to_string();
     let eff_prof = config::parse_tool_profile_value(profile).unwrap_or("full");
     let enabled_tools = tool_profile_tools_or_default(eff_prof);

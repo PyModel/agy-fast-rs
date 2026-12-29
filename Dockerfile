@@ -1,5 +1,5 @@
 # Multi-stage pure-Rust container for agy-fast-mcp (zero Node.js, zero OpenSSL).
-FROM rust:1.88-alpine AS builder
+FROM rust:1.101-alpine AS builder
 
 RUN apk add --no-cache musl-dev
 

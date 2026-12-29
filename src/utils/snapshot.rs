@@ -600,6 +600,7 @@ pub async fn build_workspace_snapshot_with_options(
     Some(text)
 }
 
+#[optimize(speed)]
 pub(crate) async fn build_session_snapshot(
     cwd: &Path,
     options: &SnapshotOptions,

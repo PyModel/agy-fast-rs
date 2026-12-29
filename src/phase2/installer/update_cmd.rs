@@ -267,6 +267,7 @@ fn has_older_profile(dst: &Path, profiles: &[agy_cli::IsolatedProfile]) -> bool 
 ///
 /// The updater records a release as applied when its files are in place. A later step can still
 /// fail, and the next run then finds nothing to update, so it must check the installation again.
+#[optimize(size)]
 fn settle(
     status: UpdateRunStatus,
     dst: &Path,

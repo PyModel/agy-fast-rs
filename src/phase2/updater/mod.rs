@@ -198,6 +198,7 @@ fn emit_cli_err(bg: bool, json: bool, msg: &str) -> u8 {
     u8::from(!bg)
 }
 
+#[optimize(size)]
 pub fn run_updater_cli(args: &[String]) -> u8 {
     let mut pdir = std::env::current_exe()
         .ok()

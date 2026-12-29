@@ -379,7 +379,7 @@ async fn r1_roots_callback_order_and_list_changed_refresh() -> TestRes {
             let obs = Arc::clone(&observed_for_tool);
             let lr = Arc::clone(&latest_for_tool);
             Box::pin(async move {
-                let cur = lr.lock().map(|g| g.clone()).unwrap_or_default();
+                let cur = lr.lock().map_or_default(|g| g.clone());
                 if let Ok(mut o) = obs.lock() {
                     o.push(vec![cur.clone()]);
                 }

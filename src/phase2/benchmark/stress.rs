@@ -350,6 +350,7 @@ async fn scenario_2_large_outlines_and_utf8(
     })
 }
 
+#[optimize(size)]
 async fn scenario_3_batch_apply_edits(
     root: &Path,
     scale: StressScale,
@@ -611,6 +612,7 @@ async fn scenario_7_edge_paths(
 }
 
 /// Run the full 7-scenario offline stress & concurrency torture suite.
+#[optimize(size)]
 pub fn run_stress_benchmark(scale: StressScale) -> Result<StressReport, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -358,6 +358,7 @@ pub struct BraceScanResult {
 /// For `BraceLang::Rust`, `state.rust_raw_hashes` stores `0` when outside a raw string
 /// literal and `n + 1` when inside a raw string delimited by `n` `#` characters
 /// (so `r"..."` is encoded as `1` and `r#"..."#` as `2`).
+#[optimize(speed)]
 pub(crate) fn scan_braces_on_line(
     line: &str,
     state: &mut ScanState,
@@ -704,6 +705,7 @@ pub(crate) fn scan_braces_on_line(
 /// Find the 1-based ending line of a brace-delimited block starting at 0-based `start_idx`
 /// and byte column `start_col` on that first line.
 #[must_use]
+#[optimize(speed)]
 pub(crate) fn find_brace_block_end_from(
     lines: &[String],
     start_idx: usize,

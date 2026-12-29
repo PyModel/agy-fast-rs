@@ -728,7 +728,7 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
 
     // Seed 260 fresh entries (> legacy MAX_PRUNE_SCAN = 256) plus 80 stale entries (> 7 days old).
     let old_mtime = SystemTime::now()
-        .checked_sub(Duration::from_secs(10 * 24 * 3600))
+        .checked_sub(Duration::from_hours(240))
         .ok_or("clock underflow")?;
     for i in 0..260u32 {
         fs::write(routing_dir.join(format!("a-fresh-{i:03}")), b"s")?;
