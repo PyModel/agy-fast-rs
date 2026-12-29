@@ -230,6 +230,31 @@ fn same_version_conversion_skip_persists_across_background_checks() -> TestResul
             .as_deref(),
         Some("0.14.0")
     );
+
+    // Temporarily dirtying a tracked file (GitDirty -> UpToDate) must NOT clear the saved skip,
+    // so restoring the file later still respects the user's skip choice.
+    let main_rs = plugin.join("src/main.rs");
+    let orig_main = fs::read_to_string(&main_rs)?;
+    fs::write(&main_rs, "fn main() { /* temporary edit */ }\n")?;
+    let dirty_check = run_release_update(&plugin, &env, &client, false, true, false);
+    assert_eq!(dirty_check.install_kind, InstallKind::GitDirty);
+    assert_eq!(dirty_check.status, UpdateRunStatus::UpToDate);
+    assert_eq!(
+        read_update_state(&env, Some(&plugin))
+            .skipped_version
+            .as_deref(),
+        Some("0.14.0"),
+        "temporary GitDirty check must not wipe same-version conversion skip"
+    );
+
+    fs::write(&main_rs, orig_main)?;
+    let after_restore = run_release_update(&plugin, &env, &client, false, true, false);
+    assert_eq!(after_restore.install_kind, InstallKind::GitClone);
+    assert_eq!(after_restore.status, UpdateRunStatus::Available);
+    assert!(
+        plugin.join(".git").is_dir(),
+        "restoring a previously dirty file must not auto-convert a skipped version"
+    );
     Ok(())
 }
 
@@ -286,6 +311,100 @@ fn custom_target_update_refuses_to_convert_git_clone() -> TestResult {
     );
     assert!(plugin.join(".git").is_dir(), ".git must be preserved");
     assert!(plugin.join("src/main.rs").is_file());
+
+    // Even when a caller omits `is_custom_target` (defaults to `false`, e.g. `updater --plugin-dir`),
+    // a non-global plugin directory must still refuse automatic clone conversion.
+    let default_same = run_release_update(&plugin, &env, &same_client, false, true, false);
+    assert_eq!(
+        default_same.status,
+        UpdateRunStatus::UpToDate,
+        "{default_same:?}"
+    );
+    assert!(plugin.join(".git").is_dir());
+
+    let default_forced = run_release_update(&plugin, &env, &newer_client, false, false, true);
+    assert_eq!(
+        default_forced.status,
+        UpdateRunStatus::ManualUpdateRequired,
+        "{default_forced:?}"
+    );
+    assert!(
+        default_forced.message.contains("non-global"),
+        "expected non-global scope refusal: {}",
+        default_forced.message
+    );
+    assert!(plugin.join(".git").is_dir());
+    Ok(())
+}
+
+#[test]
+fn submodule_gitlink_fails_closed_even_when_parent_status_looks_clean() -> TestResult {
+    use agy_fast::phase2::updater::detect_install_kind;
+
+    let tmp = TempDir::new()?;
+    let env = offline_env(tmp.path());
+
+    // Create a clean submodule bare repo with an ignored directory pattern.
+    let sub_work = tmp.path().join("sub-work");
+    fs::create_dir_all(&sub_work)?;
+    run_git(&sub_work, &["init", "-b", "main"])?;
+    run_git(&sub_work, &["config", "user.email", "test@example.com"])?;
+    run_git(&sub_work, &["config", "user.name", "Test"])?;
+    fs::write(sub_work.join(".gitignore"), "ignored/\n")?;
+    fs::write(sub_work.join("lib.rs"), "pub fn v() {}\n")?;
+    run_git(&sub_work, &["add", "."])?;
+    run_git(&sub_work, &["commit", "-m", "sub init"])?;
+    let sub_bare = tmp.path().join("sub.git");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            sub_work.to_string_lossy().as_ref(),
+            sub_bare.to_string_lossy().as_ref(),
+        ],
+    )?;
+
+    // Add the submodule as a tracked gitlink (`160000`) to a clean plugin clone.
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let seed = tmp.path().join("seed-sub");
+    clone_into(tmp.path(), &bare, &seed, &[])?;
+    run_git(
+        &seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_bare.to_string_lossy().as_ref(),
+            "vendor",
+        ],
+    )?;
+    run_git(&seed, &["commit", "-m", "add vendor submodule"])?;
+    run_git(&seed, &["push", "origin", "HEAD:main"])?;
+
+    let plugin = tmp.path().join("sub/plugins/agy-fast");
+    run_git(
+        tmp.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--recurse-submodules",
+            bare.to_string_lossy().as_ref(),
+            plugin.to_string_lossy().as_ref(),
+        ],
+    )?;
+    fs::create_dir_all(plugin.join("vendor/ignored"))?;
+    fs::write(
+        plugin.join("vendor/ignored/user-work.txt"),
+        "must not be deleted\n",
+    )?;
+    assert_eq!(
+        detect_install_kind(&plugin, &env),
+        InstallKind::GitDirty,
+        "clones with tracked submodule gitlinks (160000) must fail closed"
+    );
     Ok(())
 }
 
@@ -478,9 +597,19 @@ fn unix_unreadable_dirs_and_truncated_git_output_fail_closed() -> TestResult {
         out_text(&copied_reinst)
     );
     assert_eq!(fs::read_to_string(&copied_rule)?, "# copied local rule\n");
+    Ok(())
+}
 
-    // 4. Global install TOCTOU guard: fake `agy` dirties src/main.rs during prefer_agy and fails;
-    // the pre-swap recheck must refuse replacement and preserve the new edit.
+#[cfg(unix)]
+#[test]
+fn unix_install_toctou_dirty_clone_aborts_swap() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+
+    // Global install TOCTOU guard: fake `agy` dirties src/main.rs during prefer_agy and fails;
+    // the pre-swap recheck must refuse replacement and preserve the new edit (also runs as root).
     let home_race = tmp.path().join("home-race");
     let work_race = tmp.path().join("work-race");
     fs::create_dir_all(&work_race)?;
@@ -570,8 +699,8 @@ fn unix_agy_fallback_preserves_local_rules() -> TestResult {
     );
 
     // Case B: Mock `agy plugin install` copies the staged bundle over an existing copied install
-    // while omitting `rules/AGENTS.local.md` and exits 0; `verify_agy_materialized` fails and
-    // fallback must restore `rules/AGENTS.local.md` rather than dropping it.
+    // while omitting `rules/AGENTS.local.md` and returns valid `plugin list --json`; ONLY the
+    // missing local rule triggers `verify_agy_materialized` failure, and fallback must restore it.
     let home_b = tmp.path().join("home-b");
     let work_b = tmp.path().join("work-b");
     fs::create_dir_all(&work_b)?;
@@ -587,7 +716,7 @@ fn unix_agy_fallback_preserves_local_rules() -> TestResult {
     fs::write(
         agy_dir_b.join("agy"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  printf 'invoked' > '{}'\n  rm -rf '{}'\n  cp -R \"$3\" '{}'\n  rm -f '{}/rules/AGENTS.local.md'\n  exit 0\nfi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"list\" ]; then printf '[{{\"name\":\"agy-fast\",\"enabled\":true}}]\\n'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"validate\" ]; then printf '{{\"findings\":[]}}\\n'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  printf 'invoked' > '{}'\n  rm -rf '{}'\n  cp -R \"$3\" '{}'\n  rm -f '{}/rules/AGENTS.local.md'\n  exit 0\nfi\nexit 0\n",
             marker_b.display(),
             dst_b.display(),
             dst_b.display(),
@@ -615,6 +744,92 @@ fn unix_agy_fallback_preserves_local_rules() -> TestResult {
     assert_eq!(
         fs::read_to_string(dst_b.join("rules/AGENTS.local.md"))?,
         rule_b
+    );
+
+    // Case C (positive control for Case B): Same mock `agy` retains `rules/AGENTS.local.md` and
+    // returns valid `plugin list --json` -> succeeds via native `agy plugin install` WITHOUT
+    // filesystem fallback, proving Case B fell back solely due to the omitted local rule.
+    let home_c = tmp.path().join("home-c");
+    let work_c = tmp.path().join("work-c");
+    fs::create_dir_all(&work_c)?;
+    let seed_c = cli_command(&home_c, &work_c, &["install", "--no-enable", "--no-acp"])
+        .output_busy_retry()?;
+    assert!(seed_c.status.success(), "{}", out_text(&seed_c));
+    let dst_c = home_c.join(".gemini/config/plugins/agy-fast");
+    let rule_c = "# native agy keeps local rule\n";
+    fs::write(dst_c.join("rules/AGENTS.local.md"), rule_c)?;
+    let marker_c = tmp.path().join("agy-c-invoked");
+    let agy_dir_c = tmp.path().join("fake-agy-c");
+    fs::create_dir_all(&agy_dir_c)?;
+    fs::write(
+        agy_dir_c.join("agy"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.7.0'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"list\" ]; then printf '[{{\"name\":\"agy-fast\",\"enabled\":true}}]\\n'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"validate\" ]; then printf '{{\"findings\":[]}}\\n'; exit 0; fi\nif [ \"$1\" = \"plugin\" ] && [ \"$2\" = \"install\" ]; then\n  printf 'invoked' > '{}'\n  rm -rf '{}'\n  cp -R \"$3\" '{}'\n  exit 0\nfi\nexit 0\n",
+            marker_c.display(),
+            dst_c.display(),
+            dst_c.display()
+        ),
+    )?;
+    fs::set_permissions(agy_dir_c.join("agy"), fs::Permissions::from_mode(0o755))?;
+    let mut cmd_c = cli_command(&home_c, &work_c, &["install", "--no-acp"]);
+    cmd_c.env("PATH", format!("{}:{sys_path}", agy_dir_c.display()));
+    let out_c = cmd_c.output_busy_retry()?;
+    let txt_c = out_text(&out_c);
+    assert!(
+        out_c.status.success(),
+        "native agy control install must succeed: {txt_c}"
+    );
+    assert!(
+        marker_c.is_file(),
+        "mock agy plugin install must run in Case C: {txt_c}"
+    );
+    assert!(
+        !txt_c.contains("installed via filesystem fallback"),
+        "Case C control must succeed via native agy without fallback: {txt_c}"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_c.join("rules/AGENTS.local.md"))?,
+        rule_c
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_install_replaces_symlink_to_dirty_source_checkout() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let bare = create_source_bare_repo(tmp.path(), "0.14.0", "v0.14.0")?;
+    let checkout = tmp.path().join("dev-checkout");
+    clone_into(tmp.path(), &bare, &checkout, &[])?;
+    let dirty_body = "fn main() { /* unsaved dev work */ }\n";
+    fs::write(checkout.join("src/main.rs"), dirty_body)?;
+
+    let home = tmp.path().join("home-link");
+    let work = tmp.path().join("work-link");
+    fs::create_dir_all(&work)?;
+    let dst = home.join(".gemini/config/plugins/agy-fast");
+    fs::create_dir_all(dst.parent().ok_or("missing plugin parent")?)?;
+    symlink(&checkout, &dst)?;
+
+    let out =
+        cli_command(&home, &work, &["install", "--no-enable", "--no-acp"]).output_busy_retry()?;
+    assert!(
+        out.status.success(),
+        "install must replace symlink pointing to a source checkout without touching the checkout: {}",
+        out_text(&out)
+    );
+    assert!(
+        !fs::symlink_metadata(&dst)?.file_type().is_symlink(),
+        "dst must now be a real copied bundle directory"
+    );
+    assert!(dst.join("bin").join(native_bin_name()).is_file());
+    assert!(!dst.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(checkout.join("src/main.rs"))?,
+        dirty_body,
+        "linked dev checkout must stay completely intact"
     );
     Ok(())
 }

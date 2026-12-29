@@ -631,11 +631,7 @@ pub(crate) fn run_doctor_with_agy_probe(
     } else {
         updater::detect_install_kind(target_dir, &updater::current_env())
     };
-    warnings.extend(install_kind_warning(
-        install_kind,
-        &scope,
-        opts.is_custom_target,
-    ));
+    warnings.extend(install_kind_warning(install_kind, &scope, is_global));
     let has_acp = agy_cli::acp_host_present(
         &discovered,
         host_label,
@@ -790,11 +786,11 @@ pub(crate) fn run_doctor_with_agy_probe(
 fn install_kind_warning(
     kind: updater::InstallKind,
     scope: &str,
-    is_custom_target: bool,
+    is_global: bool,
 ) -> Option<String> {
     match kind {
-        updater::InstallKind::GitClone if is_custom_target => Some(
-            "Plugin directory is a git clone at a custom target, so automatic conversion is disabled; update it with git or reinstall into that path with a native bundle."
+        updater::InstallKind::GitClone if !is_global => Some(
+            "Plugin directory is a non-global git clone, so automatic conversion is disabled; update it with git or reinstall into that path with a native bundle."
                 .to_string(),
         ),
         updater::InstallKind::GitClone => Some(format!(
@@ -822,14 +818,11 @@ mod tests {
 
     #[test]
     fn install_kind_warning_handles_git_clone_and_git_dirty() {
-        assert_eq!(install_kind_warning(InstallKind::Copied, "", false), None);
-        assert_eq!(install_kind_warning(InstallKind::Symlink, "", false), None);
-        assert_eq!(
-            install_kind_warning(InstallKind::DevSource, "", false),
-            None
-        );
+        assert_eq!(install_kind_warning(InstallKind::Copied, "", true), None);
+        assert_eq!(install_kind_warning(InstallKind::Symlink, "", true), None);
+        assert_eq!(install_kind_warning(InstallKind::DevSource, "", true), None);
 
-        let clone_global = install_kind_warning(InstallKind::GitClone, "", false);
+        let clone_global = install_kind_warning(InstallKind::GitClone, "", true);
         assert!(clone_global.is_some());
         let clone_msg = clone_global.unwrap_or_default();
         assert!(clone_msg.contains("git clone"), "{clone_msg}");
@@ -840,24 +833,17 @@ mod tests {
         assert!(clone_msg.contains("'agy-fast update'"), "{clone_msg}");
         assert!(clone_msg.contains("native bundle"), "{clone_msg}");
 
-        let clone_project =
-            install_kind_warning(InstallKind::GitClone, " --project \"/tmp/ws\"", false);
-        let clone_project_msg = clone_project.unwrap_or_default();
-        assert!(
-            clone_project_msg.contains("'agy-fast update --project \"/tmp/ws\"'"),
-            "{clone_project_msg}"
-        );
+        for non_global_scope in [" --project \"/tmp/ws\"", " --target \"/tmp/custom\""] {
+            let clone_non_global =
+                install_kind_warning(InstallKind::GitClone, non_global_scope, false);
+            let msg = clone_non_global.unwrap_or_default();
+            assert!(
+                msg.contains("non-global git clone") && !msg.contains("agy-fast update"),
+                "non-global git clone must not recommend agy-fast update conversion: {msg}"
+            );
+        }
 
-        let clone_custom =
-            install_kind_warning(InstallKind::GitClone, " --target \"/tmp/custom\"", true);
-        let clone_custom_msg = clone_custom.unwrap_or_default();
-        assert!(
-            clone_custom_msg.contains("custom target")
-                && !clone_custom_msg.contains("agy-fast update"),
-            "custom target git clone must not recommend agy-fast update conversion: {clone_custom_msg}"
-        );
-
-        let dirty = install_kind_warning(InstallKind::GitDirty, "", false);
+        let dirty = install_kind_warning(InstallKind::GitDirty, "", true);
         assert!(dirty.is_some());
         let dirty_msg = dirty.unwrap_or_default();
         assert!(dirty_msg.contains("local changes"), "{dirty_msg}");

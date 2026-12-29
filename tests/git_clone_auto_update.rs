@@ -705,11 +705,13 @@ fn check_only_reports_available_conversion_and_never_downgrades_ahead_clone() ->
     assert!(check.message.contains("native bundle"), "{}", check.message);
     assert!(plugin.join(".git").is_dir(), "--check must not mutate");
 
-    // Clone ahead of latest release must NEVER downgrade.
+    // Clone ahead of latest release at the global path must NEVER downgrade.
     let bare_ahead = create_source_bare_repo(tmp.path(), "0.99.0", "v0.99.0")?;
-    let ahead_plugin = tmp.path().join("ahead/plugins/agy-fast");
+    let ahead_root = tmp.path().join("ahead-root");
+    let ahead_env = offline_env(&ahead_root);
+    let ahead_plugin = ahead_root.join("home/.gemini/config/plugins/agy-fast");
     clone_into(tmp.path(), &bare_ahead, &ahead_plugin, &[])?;
-    let ahead_res = run_release_update(&ahead_plugin, &env, &client, false, true, false);
+    let ahead_res = run_release_update(&ahead_plugin, &ahead_env, &client, false, true, false);
     assert_eq!(ahead_res.status, UpdateRunStatus::UpToDate, "{ahead_res:?}");
     assert!(ahead_plugin.join(".git").is_dir());
     Ok(())

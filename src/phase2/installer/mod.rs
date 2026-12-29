@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod doctor_report;
 pub mod hygiene;
 pub mod install;
+mod install_swap;
 pub mod mcp_config;
 mod recovery;
 pub mod rules;

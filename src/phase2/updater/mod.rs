@@ -294,11 +294,13 @@ pub fn run_updater_cli(args: &[String]) -> u8 {
             Err(e) => emit_cli_err(bg, json, &e),
         };
     }
+    let is_custom_target = !is_global_plugin_dir(&pdir, &env);
     let res = run_plugin_update(&UpdateRunOptions {
         plugin_dir: pdir,
         background: bg,
         check_only: check,
         force,
+        is_custom_target,
         env: Some(&env),
         ..UpdateRunOptions::default()
     });

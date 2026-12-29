@@ -181,10 +181,13 @@ fn build_git_command(
     cmd
 }
 
-/// Parses `git ls-files -v -z` output and returns `true` only when at least one tracked file is
-/// present and every index entry has the normal `H ` state (rejecting `h` assume-unchanged, `S`
-/// skip-worktree, and other index flags that can hide tracked working-tree edits from `git status`).
-pub(super) fn is_clean_ls_files_v_z(stdout: &[u8]) -> bool {
+/// Parses `git ls-files -v --stage -z` output (`<tag> <mode> <oid> <stage>\t<path>\0`) and
+/// returns `true` only when at least one tracked file is present and every index entry has:
+/// - normal `H` state (rejecting `h` assume-unchanged, `S` skip-worktree, etc.),
+/// - a regular file or symlink mode (`100644`, `100755`, `120000` — explicitly rejecting `160000`
+///   submodule gitlinks whose nested ignored/untracked files parent `git status` does not report),
+/// - a hex object ID, stage `0` (no unmerged index entries), and non-empty path.
+pub(super) fn is_clean_ls_files_v_stage_z(stdout: &[u8]) -> bool {
     if stdout.is_empty() || !stdout.ends_with(&[0]) {
         return false;
     }
@@ -194,8 +197,34 @@ pub(super) fn is_clean_ls_files_v_z(stdout: &[u8]) -> bool {
     if body.is_empty() {
         return false;
     }
-    body.split(|&b| b == 0)
-        .all(|record| record.len() > 2 && record.starts_with(b"H "))
+    body.split(|&b| b == 0).all(|record| {
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return false;
+        };
+        let (meta, path) = (&record[..tab], &record[tab + 1..]);
+        if path.is_empty() {
+            return false;
+        }
+        let mut fields = meta.split(|&b| b == b' ');
+        let Some(tag) = fields.next() else {
+            return false;
+        };
+        let Some(mode) = fields.next() else {
+            return false;
+        };
+        let Some(oid) = fields.next() else {
+            return false;
+        };
+        let Some(stage) = fields.next() else {
+            return false;
+        };
+        fields.next().is_none()
+            && tag == b"H"
+            && matches!(mode, b"100644" | b"100755" | b"120000")
+            && !oid.is_empty()
+            && oid.iter().all(u8::is_ascii_hexdigit)
+            && stage == b"0"
+    })
 }
 
 fn run_hardened_git_checked(
@@ -343,11 +372,12 @@ pub(crate) fn is_clean_plugin_git_clone_with_env(plugin_dir: &Path, env: &EnvMap
         return false;
     }
 
-    let Some(ls_out) = run_hardened_git_checked(&resolved, env, &["ls-files", "-v", "-z"], true)
+    let Some(ls_out) =
+        run_hardened_git_checked(&resolved, env, &["ls-files", "-v", "--stage", "-z"], true)
     else {
         return false;
     };
-    if !is_clean_ls_files_v_z(&ls_out) {
+    if !is_clean_ls_files_v_stage_z(&ls_out) {
         return false;
     }
 
@@ -408,23 +438,29 @@ mod tests {
     }
 
     #[test]
-    fn ls_files_v_z_rejects_assume_unchanged_and_skip_worktree_flags() {
-        assert!(is_clean_ls_files_v_z(b"H plugin.json\0H README.md\0"));
-        for bad in [
-            &b""[..],
-            b"\0",
-            b"H plugin.json",
-            b"H \0",
-            b"h README.md\0",
-            b"S README.md\0",
-            b"H plugin.json\0h README.md\0",
-            b"H plugin.json\0S README.md\0",
-            b"M README.md\0",
-        ] {
+    fn ls_files_v_stage_z_rejects_flags_submodules_and_unmerged_stages() {
+        let oid = "8bf5062527a6222cf32057211dc9f4db89b38048";
+        let ok = format!("H 100644 {oid} 0\tplugin.json\0H 100755 {oid} 0\tscripts/check.sh\0");
+        assert!(is_clean_ls_files_v_stage_z(ok.as_bytes()));
+        let bad_cases = [
+            String::new(),
+            "\0".to_owned(),
+            format!("H 100644 {oid} 0\tplugin.json"),
+            format!("H 100644 {oid} 0\t\0"),
+            format!("h 100644 {oid} 0\tREADME.md\0"),
+            format!("S 100644 {oid} 0\tREADME.md\0"),
+            format!("M 100644 {oid} 0\tREADME.md\0"),
+            format!("H 160000 {oid} 0\tvendor\0"),
+            format!("H 100644 {oid} 0\tplugin.json\0H 160000 {oid} 0\tvendor\0"),
+            format!("H 100644 {oid} 1\tREADME.md\0"),
+            format!("H 100644 {oid} 2\tREADME.md\0"),
+            "H 100644 not-hex 0\tREADME.md\0".to_owned(),
+            "H plugin.json\0".to_owned(),
+        ];
+        for bad in &bad_cases {
             assert!(
-                !is_clean_ls_files_v_z(bad),
-                "must reject ls-files output: {:?}",
-                String::from_utf8_lossy(bad)
+                !is_clean_ls_files_v_stage_z(bad.as_bytes()),
+                "must reject ls-files output: {bad:?}"
             );
         }
     }

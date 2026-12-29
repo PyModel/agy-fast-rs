@@ -659,12 +659,13 @@ pub fn consume_snapshot_update_notice(
         );
         let auto_ok = match avail_kind {
             InstallKind::Copied => is_native_rust_plugin_install(plugin_dir),
-            InstallKind::GitClone => true,
+            InstallKind::GitClone => is_global_plugin_dir(plugin_dir, env),
             InstallKind::GitDirty | InstallKind::DevSource | InstallKind::Symlink => false,
-        } && !st
-            .available_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("manual update required"));
+        } && !st.available_reason.as_deref().is_some_and(|r| {
+            r.contains("manual update required")
+                || r.contains("custom target git clone")
+                || r.contains("non-global git clone")
+        });
         let reason = st
             .available_reason
             .as_deref()

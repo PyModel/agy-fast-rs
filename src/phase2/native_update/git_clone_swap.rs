@@ -263,7 +263,7 @@ pub(super) fn swap_git_clone_bundle(
             ctx.plugin_dir.display()
         ));
     }
-    let latest_rules = rules::snapshot_local_rules_strict(ctx.plugin_dir, "convert")?;
+    let mut latest_rules = rules::snapshot_local_rules_strict(ctx.plugin_dir, "convert")?;
     if !rules::same_local_rules(&preserved, &latest_rules) {
         let _ = rules::refresh_staged_local_rules(swap_stage.path(), &latest_rules)?;
     }
@@ -276,30 +276,69 @@ pub(super) fn swap_git_clone_bundle(
             ctx.plugin_dir.display()
         ));
     }
-    if let Err(err) = rename_with_lock_retry(swap_stage.path(), ctx.plugin_dir) {
-        let rb_err = rename_with_lock_retry(&backup, ctx.plugin_dir).err();
-        drop(turn);
-        if let Some(rb) = rb_err {
-            return Err(format!(
-                "Failed to swap staged native bundle into {}: {err}; rollback incomplete: failed to restore backup from {}: {rb}",
-                ctx.plugin_dir.display(),
+
+    // Post-rename TOCTOU check on the isolated backup before committing `swap_stage` into
+    // `ctx.plugin_dir`: catches any edit saved between the pre-rename check and `rename`.
+    let rollback_backup = |reason: String| -> String {
+        if let Err(rb) = rename_with_lock_retry(&backup, ctx.plugin_dir) {
+            format!(
+                "{reason}; rollback incomplete: failed to restore backup from {}: {rb}",
                 backup.display()
-            ));
+            )
+        } else {
+            reason
         }
-        return Err(format!(
+    };
+    if !is_clean_plugin_git_clone_with_env(&backup, ctx.env) {
+        drop(turn);
+        return Err(rollback_backup(format!(
+            "Refusing to convert {}: git clone changed before backup rename; restored original directory.",
+            ctx.plugin_dir.display()
+        )));
+    }
+    let post_rename_rules = match rules::snapshot_local_rules_strict(&backup, "convert") {
+        Ok(r) => r,
+        Err(err) => {
+            drop(turn);
+            return Err(rollback_backup(err));
+        }
+    };
+    if !rules::same_local_rules(&latest_rules, &post_rename_rules) {
+        if let Err(err) = rules::refresh_staged_local_rules(swap_stage.path(), &post_rename_rules) {
+            drop(turn);
+            return Err(rollback_backup(err));
+        }
+        latest_rules = post_rename_rules;
+    }
+
+    if let Err(err) = rename_with_lock_retry(swap_stage.path(), ctx.plugin_dir) {
+        drop(turn);
+        return Err(rollback_backup(format!(
             "Failed to swap staged native bundle into {}: {err}",
             ctx.plugin_dir.display()
-        ));
+        )));
     }
     let _ = swap_stage.keep();
     drop(turn);
 
-    let post_warn = match remove_dir_all_clearing_readonly(&backup) {
-        Ok(()) => String::new(),
-        Err(err) => format!(
-            " (warning: converted to native bundle, but failed to remove backup {}: {err})",
+    // Final immutability check before deleting the backup: if an already-open handle wrote into
+    // `backup` during the swap rename, retain the backup on disk and report its path.
+    let backup_still_unchanged = is_clean_plugin_git_clone_with_env(&backup, ctx.env)
+        && rules::snapshot_local_rules_strict(&backup, "convert")
+            .is_ok_and(|after| rules::same_local_rules(&after, &latest_rules));
+    let post_warn = if backup_still_unchanged {
+        match remove_dir_all_clearing_readonly(&backup) {
+            Ok(()) => String::new(),
+            Err(err) => format!(
+                " (warning: converted to native bundle, but failed to remove backup {}: {err})",
+                backup.display()
+            ),
+        }
+    } else {
+        format!(
+            " (warning: converted to native bundle, but retained backup {} because files changed after rename)",
             backup.display()
-        ),
+        )
     };
     Ok(SwapOutcome::Swapped { post_warn })
 }

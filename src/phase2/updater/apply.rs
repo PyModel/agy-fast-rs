@@ -289,7 +289,9 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let has_native_bin =
             fs::symlink_metadata(crate::phase2::installer::native_binary_path(&plugin_dir))
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-        let allow_clone_convert = kind == InstallKind::GitClone && !opts.is_custom_target;
+        let non_global_clone = opts.is_custom_target || !is_global_plugin_dir(&plugin_dir, env);
+        let allow_clone_convert = kind == InstallKind::GitClone && !non_global_clone;
+        let conversion_incomplete = matches!(kind, InstallKind::GitClone | InstallKind::GitDirty);
         let convert_clone = allow_clone_convert
             && channel == super::types::UpdateChannel::Release
             && !has_native_bin
@@ -315,7 +317,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     None,
-                    saved.skip_is_spent(&cur, false),
+                    saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
             })?;
             return Ok(UpdateRunResult::from_remote(
@@ -341,7 +343,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let is_held = is_hold_time
             && prev.available_reason.as_deref() == Some(PROMPT_HOLD)
             && prev.available_version == remote.version;
-        let custom_target_clone = kind == InstallKind::GitClone && opts.is_custom_target;
+        let custom_target_clone = kind == InstallKind::GitClone && non_global_clone;
         let notify_only = opts.check_only
             || skipped_bg
             || (unattended && is_held)
@@ -357,6 +359,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 InstallKind::GitDirty => Some("git clone with local changes"),
                 InstallKind::DevSource => Some("local source repo"),
                 InstallKind::GitClone if opts.is_custom_target => Some("custom target git clone"),
+                InstallKind::GitClone if non_global_clone => Some("non-global git clone"),
                 InstallKind::Copied | InstallKind::GitClone if skipped_bg => Some(SKIPPED_BY_USER),
                 InstallKind::Copied | InstallKind::GitClone
                     if opts.background && settings.mode == AutoUpdateMode::Notify =>
@@ -387,7 +390,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     Some((kind, reason)),
-                    is_outdated || saved.skip_is_spent(&cur, convert_clone),
+                    is_outdated || saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
             })?;
             let suf = reason.map_or_else(String::new, |r| format!(" ({r})"));
@@ -474,8 +477,13 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             |v| format!("v{cur} -> v{v}"),
         );
         let manual_msg = if custom_target_clone {
+            let scope_label = if opts.is_custom_target {
+                "custom --target directories"
+            } else {
+                "non-global plugin directories"
+            };
             format!(
-                "Update available ({label}), but automatic git-clone conversion is disabled for custom --target directories ('{}'). Update the clone manually or reinstall into a clean bundle directory.",
+                "Update available ({label}), but automatic git-clone conversion is disabled for {scope_label} ('{}'). Update the clone manually or reinstall into a clean bundle directory.",
                 plugin_dir.display()
             )
         } else if kind == InstallKind::GitClone {

@@ -130,7 +130,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                 println!("{}", check.message);
             }
             let managed = check.install_kind == InstallKind::Copied
-                || (check.install_kind == InstallKind::GitClone && !opts.is_custom_target);
+                || (check.install_kind == InstallKind::GitClone
+                    && !opts.is_project
+                    && !opts.is_custom_target);
             let label = check.latest_version.as_deref().map_or_else(
                 || "latest".into(),
                 |lv| {
@@ -218,7 +220,9 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
                 println!("  - Release notes: {u}");
             }
             if res.install_kind == InstallKind::Copied
-                || (res.install_kind == InstallKind::GitClone && !opts.is_custom_target)
+                || (res.install_kind == InstallKind::GitClone
+                    && !opts.is_project
+                    && !opts.is_custom_target)
             {
                 println!("  - Update now   : agy-fast update");
             }
