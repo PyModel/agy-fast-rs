@@ -16,9 +16,9 @@ use crate::utils::fs_utils::{
 };
 
 /// Context size at which the message is due.
-const NOTICE_TOKENS: u64 = 300_000;
+const NOTICE_TOKENS: u64 = 180_000;
 /// A later context below this size was compacted, so the message can be due again.
-const REARM_TOKENS: u64 = 150_000;
+const REARM_TOKENS: u64 = 100_000;
 /// In 620 sessions, the last turn with token counts was at most 82 KB from the end.
 const TAIL_BYTES: u64 = 256 * 1024;
 /// The largest of 619 measured transcripts had 28 MB.
@@ -374,13 +374,14 @@ mod tests {
 
     #[test]
     fn one_notice_until_the_context_was_compacted() {
-        assert_eq!(step(b"", Some(299_999)), Step::Nothing);
-        assert_eq!(step(b"ss", Some(300_000)), Step::Notify(300_000));
-        assert_eq!(step(b"sscs", Some(400_000)), Step::Nothing);
-        assert_eq!(step(b"c", Some(150_000)), Step::Nothing);
-        assert_eq!(step(b"c", Some(149_999)), Step::Rearm);
-        assert_eq!(step(b"ck", Some(149_999)), Step::Nothing);
-        assert_eq!(step(b"ck", Some(310_000)), Step::Notify(310_000));
+        assert_eq!(step(b"", Some(179_999)), Step::Nothing);
+        assert_eq!(step(b"ss", Some(180_000)), Step::Notify(180_000));
+        assert_eq!(step(b"", Some(200_000)), Step::Notify(200_000));
+        assert_eq!(step(b"sscs", Some(250_000)), Step::Nothing);
+        assert_eq!(step(b"c", Some(100_000)), Step::Nothing);
+        assert_eq!(step(b"c", Some(99_999)), Step::Rearm);
+        assert_eq!(step(b"ck", Some(99_999)), Step::Nothing);
+        assert_eq!(step(b"ck", Some(200_000)), Step::Notify(200_000));
         assert_eq!(step(b"c", None), Step::Nothing);
     }
 

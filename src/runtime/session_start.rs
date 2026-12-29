@@ -341,12 +341,15 @@ async fn run_session_start_with_read(
     };
 
     let is_subagent = is_subagent_session(payload);
+    // Keep live Git state for `/plan` sessions: `is_plan_prompt` matches both interactive and
+    // headless `/plan` runs (which review/plan against the current branch and dirty files, and may
+    // later exit plan mode in the same session without another `SessionStart`). Tail latency is
+    // bounded by `DEFAULT_GIT_TIMEOUT_MS` + tracked `-uno` fallback in `utils::snapshot::git`.
     let stable_prefix_only =
         is_subagent || crate::utils::env_flags::env_var_is_truthy("AGY_FAST_STABLE_PREFIX_ONLY");
     let snapshot_opts = SnapshotOptions {
         max_chars: Some(MAX_SNAPSHOT_BYTES),
         max_bytes: Some(MAX_SNAPSHOT_BYTES),
-        git_timeout_ms: Some(500),
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();

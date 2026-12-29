@@ -261,9 +261,13 @@ impl TelemetryEvent {
         }
         if self.is_hook_attribution() {
             return self.surface == TelemetrySurface::Hook
-                && self
-                    .observed_outcome
-                    .is_none_or(|outcome| self.ok == (outcome == HookOutcome::Success))
+                && self.observed_outcome.is_none_or(|outcome| match outcome {
+                    HookOutcome::Success => self.ok,
+                    HookOutcome::Failed => !self.ok,
+                    // Preserve backward compatibility with v3 records (`unknown` + `ok: false`)
+                    // while allowing current `unknown` observations to carry `ok: true`.
+                    HookOutcome::Unknown => true,
+                })
                 && matches!(
                     self.observed_surface,
                     Some(TelemetrySurface::Mcp | TelemetrySurface::Cli)
@@ -383,7 +387,7 @@ impl TelemetryEvent {
             drift_recovered: 0,
             rollback_triggered: false,
             checks_failed: 0,
-            ok: false,
+            ok: true,
             error_code: None,
             error_summary: None,
             dropped: 0,

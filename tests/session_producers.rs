@@ -133,7 +133,7 @@ fn separate_failed_unknown_and_successful_observations() -> TestResult {
         .zip(["failed", "unknown", "success", "unknown"])
     {
         assert_eq!(ev["observed_outcome"], expected);
-        assert_eq!(ev["ok"], expected == "success");
+        assert_eq!(ev["ok"], expected != "failed");
     }
     assert!(!home.join("store").join(ACTIVE_SEGMENT_NAME).exists());
     Ok(())
@@ -264,7 +264,10 @@ fn malformed_correlation_fields_cannot_enter_the_store() -> TestResult {
     let record = serialize_event_bounded(&event).ok_or("missing marker")?;
     assert!(!record.contains("source_index"));
     assert_eq!(event.observed_outcome, Some(HookOutcome::Unknown));
-    assert!(!event.ok);
+    assert!(event.ok);
+    event.observed_outcome = Some(HookOutcome::Failed);
+    assert!(serialize_event_bounded(&event).is_none());
+    event.ok = false;
     event.observed_outcome = Some(HookOutcome::Success);
     assert!(serialize_event_bounded(&event).is_none());
     event.ok = true;

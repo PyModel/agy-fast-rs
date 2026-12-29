@@ -6,6 +6,8 @@ use crate::utils::utf16::js_trim;
 
 use super::CliCanonicalTool;
 
+pub(super) const MAX_BATCH_SEARCH_QUERIES: usize = 20;
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchQueryModifiers {
     pub(super) path: Option<String>,
@@ -651,23 +653,92 @@ pub(super) fn consume_search_pattern(
     consume_value(raw_args, idx, arg, inline_value)
 }
 
-pub(super) fn push_scoped_query(
-    opts: &mut ParsedCliOptions,
+pub(super) struct PendingSearchQuery {
+    pub(super) query_type: &'static str,
+    pub(super) pattern: String,
+    pub(super) explicit_type: bool,
+    pub(super) mods: SearchQueryModifiers,
+    pub(super) paths: Vec<String>,
+}
+
+pub(super) fn push_distinct_path(paths: &mut Vec<String>, val: String) {
+    let trimmed = js_trim(&val);
+    if !paths.iter().any(|existing| js_trim(existing) == trimmed) {
+        paths.push(val);
+    }
+}
+
+pub(super) fn push_pending_search_query(
+    pending_queries: &mut Vec<PendingSearchQuery>,
     base_type: &'static str,
     pattern: String,
-    explicit: bool,
+    explicit_type: bool,
     pending_mods: &mut SearchQueryModifiers,
     pending_type: &mut Option<&'static str>,
-    pending_path_flag: &mut Option<String>,
+    pending_paths: &mut Vec<String>,
 ) {
-    let idx = opts.search_queries.len();
-    let mut q = CliSearchQuery::new(base_type, pattern);
-    q.apply_modifiers(pending_mods);
-    opts.search_queries.push(q);
-    if !explicit {
-        opts.implicit_type_query_indices.insert(idx);
-    }
-    *pending_mods = SearchQueryModifiers::default();
+    pending_queries.push(PendingSearchQuery {
+        query_type: base_type,
+        pattern,
+        explicit_type,
+        mods: std::mem::take(pending_mods),
+        paths: std::mem::take(pending_paths),
+    });
     *pending_type = None;
-    *pending_path_flag = None;
+}
+
+pub(super) fn finalize_search_queries(
+    opts: &mut ParsedCliOptions,
+    mut pending_queries: Vec<PendingSearchQuery>,
+    trailing_paths: Vec<String>,
+) -> Result<(), String> {
+    if pending_queries.is_empty() {
+        if let Some(first) = trailing_paths.into_iter().next() {
+            opts.trailing_search_mods.path = Some(first);
+        }
+        return Ok(());
+    }
+    if !trailing_paths.is_empty() {
+        let all_scoped = pending_queries.iter().all(|q| !q.paths.is_empty());
+        for q in &mut pending_queries {
+            if q.paths.is_empty() || all_scoped {
+                for p in &trailing_paths {
+                    push_distinct_path(&mut q.paths, p.clone());
+                }
+            }
+        }
+    }
+    let has_multi_path = pending_queries.iter().any(|q| q.paths.len() > 1);
+    let expanded_total = pending_queries
+        .iter()
+        .fold(0usize, |acc, q| acc.saturating_add(q.paths.len().max(1)));
+    if has_multi_path && expanded_total > MAX_BATCH_SEARCH_QUERIES {
+        return Err(format!(
+            "Expanding repeated --path flags produces {expanded_total} queries, which exceeds the batch_search maximum of {MAX_BATCH_SEARCH_QUERIES} queries per call. Narrow the path list, omit --path to search the whole --cwd, or split into multiple calls."
+        ));
+    }
+    opts.search_queries.reserve(expanded_total);
+    for pq in pending_queries {
+        if pq.paths.is_empty() {
+            let idx = opts.search_queries.len();
+            let mut q = CliSearchQuery::new(pq.query_type, pq.pattern);
+            q.apply_modifiers(&pq.mods);
+            opts.search_queries.push(q);
+            if !pq.explicit_type {
+                opts.implicit_type_query_indices.insert(idx);
+            }
+        } else {
+            for path in pq.paths {
+                let idx = opts.search_queries.len();
+                let mut q = CliSearchQuery::new(pq.query_type, pq.pattern.clone());
+                q.apply_modifiers(&pq.mods);
+                q.mods.path = Some(path);
+                opts.search_queries.push(q);
+                if !pq.explicit_type {
+                    opts.implicit_type_query_indices.insert(idx);
+                }
+            }
+        }
+    }
+    Ok(())
 }

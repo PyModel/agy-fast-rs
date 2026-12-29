@@ -58,7 +58,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
     };
 
     let base_desc = format!(
-        "Atomic multi-file edits (1 entry/file, copy a unique current target or bound it by line). bestEffort writes valid files; dryRun validates; diff shows +-2 lines; verify runs post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
+        "Batch multi-file edits (1/file; unique current target or line bounds). Atomic default; bestEffort: true permits partial independent edits only; dryRun validates; diff +-2L; verify post-write (60s/4000c, {MCP_CALL_BUDGET_SEC}s max, CI=1). 9600B max; abs cwd if no roots/list."
     );
     let description = if prefer_string_edits {
         base_desc
@@ -107,7 +107,7 @@ pub(super) fn build_apply_edits_tool_definition(compat: &ResolvedHostCompat) -> 
 pub(super) fn build_batch_search_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "batch_search".to_owned(),
-        description: "Parallel text|regex|symbol|related|bm25|impact|fuzzy|glob(*/{a,b}; ./*=top-level)|git(ro). outputMode: content|files_with_matches|count. Query path/cwd; abs cwd if no roots/list. Skips lockfiles/*.min.*/*.map. Defaults: content, contextLines=0(<=20). 40 matches show text, the rest line numbers; maxResults(<=200) limits both. 9600B max.".to_owned(),
+        description: "Batch parallel queries in 1 call: prefer bm25|impact|symbol, plus text|regex|related|fuzzy|glob(*/{a,b}; ./*=top-level)|git(ro). outputMode: content|files_with_matches|count. Query path/cwd; abs cwd if no roots/list. Skips lockfiles/*.min.*/*.map. Defaults: content, contextLines=0(<=20); maxResults(<=200). 9600B max.".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -193,7 +193,7 @@ pub(super) fn build_read_slices_tool_definition(compat: &ResolvedHostCompat) -> 
 
     McpToolDefinition {
         name: "read_slices".to_owned(),
-        description: "Batch outlines (max 40), symbol bodies ('path::sym,Cls.m'), <=120-line slices ('path:s-e', 1-based), or budgeted QUBO context pack ({pack:{query}}). delta skips seen spans. For >150 known lines use parallel read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
+        description: "Symbol bodies ('path::sym,Cls.m'), context packs ({pack:{query}}), outlines (<=40), or small slices ('path:s-e', 1-based). Known multi-file ranges >150 total lines: use parallel read_file. delta skips seen spans. Abs cwd if no roots/list. 9600B max.".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -244,7 +244,7 @@ pub(super) fn build_read_slices_tool_definition(compat: &ResolvedHostCompat) -> 
 pub(super) fn build_quick_outline_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "quick_outline".to_owned(),
-        description: "Fast outlines or signatures-only skeleton (mode='skeleton') for up to 40 files before ranged read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
+        description: "Batch outlines or signatures-only skeleton (mode='skeleton') for <=40 files before ranged read_file. Abs cwd if no roots/list. 9600B max.".to_owned(),
         input_schema: json_object(json!({
             "type": "object",
             "properties": {
@@ -276,7 +276,7 @@ pub(super) fn build_run_checks_tool_definition() -> McpToolDefinition {
     McpToolDefinition {
         name: "run_checks".to_owned(),
         description: format!(
-            "Run >=2 independent checks concurrently (1 cmd/stdout: use run_command). CI=1 default (override with CI=). Shows up to 2 KB per check; longer logs become a summary (failures keep their errors). concurrency=4; failFast stops on first fail; timeoutSec=60 ({MCP_CALL_BUDGET_SEC}s shared). Abs cwd if no roots/list; 9600B max."
+            "Batch >=2 independent checks in 1 call (1 cmd/stdout: use run_command). CI=1 default (override with CI=). 2 KB/check; longer logs summarize (failures keep errors). concurrency=4; failFast stops on 1st fail; timeoutSec=60 ({MCP_CALL_BUDGET_SEC}s shared). Abs cwd if no roots/list; 9600B max."
         ),
         input_schema: json_object(json!({
             "type": "object",

@@ -94,18 +94,18 @@
   },
   "budgets": {
     "measuredOn": {
-      "version": "0.12.2-6-g1b0e545-dirty"
+      "version": "0.14.0-5-g04b6bfe"
     },
-    "binaryBytes": 11083648,
-    "binaryMb": 10.57,
+    "binaryBytes": 11319648,
+    "binaryMb": 10.8,
     "contextCompression": {
       "quickOutline6RustFiles": {
         "fileCount": 6,
-        "rawBytes": 148235,
-        "rawEstTokens": 37059,
-        "batchedBytes": 9371,
-        "batchedEstTokens": 2343,
-        "reductionRatio": 15.82,
+        "rawBytes": 149211,
+        "rawEstTokens": 37303,
+        "batchedBytes": 9470,
+        "batchedEstTokens": 2368,
+        "reductionRatio": 15.76,
         "tokensSavedPct": 93.7
       },
       "readSlices2Symbols": {
@@ -126,30 +126,30 @@
     "inlineResponseCapBytes": 9600,
     "schemas": {
       "fullStandard": {
-        "bytes": 6188,
-        "estTokens": 1547,
+        "bytes": 6101,
+        "estTokens": 1526,
         "toolCount": 5
       },
       "fullMinimalCompat": {
-        "bytes": 5633,
-        "estTokens": 1409,
+        "bytes": 5546,
+        "estTokens": 1387,
         "toolCount": 5
       },
       "minimalProfile": {
-        "bytes": 4112,
-        "estTokens": 1028,
+        "bytes": 4033,
+        "estTokens": 1009,
         "toolCount": 3
       },
       "readonlyProfile": {
-        "bytes": 3498,
-        "estTokens": 875,
+        "bytes": 3471,
+        "estTokens": 868,
         "toolCount": 3
       }
     },
     "rules": {
       "default": {
-        "bytes": 1468,
-        "estTokens": 367
+        "bytes": 1460,
+        "estTokens": 365
       },
       "compact": {
         "bytes": 1161,

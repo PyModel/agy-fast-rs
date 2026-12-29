@@ -413,7 +413,7 @@ pub fn render_workspace_swarm_rules_block(cli_cmd: &str) -> String {
     [
         SWARM_RULES_START_MARKER,
         &format!(
-            "No agy-fast MCP tools? Use one `{cli_cmd}` call instead of `rg`, `find` and `git` chains: `search --path src --text foo --symbol Bar --git \"status --short\"`, `outline a b`, `slice a:1-60`, `check \"c1\" \"c2\"`."
+            "No MCP? Batch into 1 `{cli_cmd}` call (not `rg`/`find`/`git`): `search --path src --text foo --symbol Bar --bm25 \"q\" --git \"status --short\"`, `pack \"q\"`, `outline a b`, `slice a::sym`, `check \"c1\" \"c2\"`."
         ),
         SWARM_RULES_END_MARKER,
     ]

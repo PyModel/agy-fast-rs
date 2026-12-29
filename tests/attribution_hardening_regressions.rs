@@ -636,7 +636,7 @@ fn routing_hook_skips_unexecuted_shell_branches_and_isolates_hook_segment() -> T
         "agy-fast-mcp --cli search --max-chars nope --text x",
         "agy-fast-mcp --cli search --max-chars=nope --text x",
         "agy-fast-mcp --cli search --type regex --text x",
-        "agy-fast-mcp --cli search --path a --path b --text x",
+        "agy-fast-mcp --cli search --file a.json --file b.json",
         "agy-fast-mcp --cli search --json '{bad'",
         "agy-fast-mcp --cli search --json '{}' --text x",
         "agy-fast-mcp --cli search",
