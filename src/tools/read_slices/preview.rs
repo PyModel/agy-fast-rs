@@ -60,6 +60,20 @@ impl SliceSection {
         &self.text[offset..]
     }
 
+    pub(super) fn answer_bytes(&self) -> usize {
+        let lines: usize = self
+            .blocks
+            .iter()
+            .filter(|block| block.lines.is_some())
+            .map(|block| block.bytes.len() + 1)
+            .sum();
+        if lines == 0 {
+            0
+        } else {
+            self.header_len + lines
+        }
+    }
+
     pub(super) fn fit(self, chars: usize, bytes: usize) -> String {
         // Leave tiny budgets and unrepresentable paths to the outer head truncator.
         self.preview(chars, bytes).unwrap_or(self.text)

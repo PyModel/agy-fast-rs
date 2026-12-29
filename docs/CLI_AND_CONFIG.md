@@ -137,7 +137,7 @@ The edit planner records the cause before the summary is shortened. A complete s
 
 A command that exits, receives a signal or times out counts as a check result. Commands that cannot start, are cancelled or never run save no round trips. A NUL byte in a command rejects the request before any check or edit starts.
 
-Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --legacy` compacts selected stores by removing only older schema records while keeping current-schema and malformed lines. Stop or reload pre-upgrade MCP server processes before running `telemetry prune --legacy` so older writers do not append to replaced files. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
+Use `telemetry prune --days N` to remove rotated segments older than N days. `telemetry prune --legacy` compacts selected stores by removing only older schema records while keeping current, newer and malformed records. Upgrade agy-fast to read newer records. Stop or reload pre-upgrade MCP server processes before running `telemetry prune --legacy` so older writers do not append to replaced files. `telemetry prune --all` also removes active segments in every selected store. Never combine those options. Prune rejects filters before deletion. Check `readErrors` and `failedRemovals` if prune exits with status 1. Successful removals remain in effect.
 
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
 
@@ -149,7 +149,7 @@ Loss records carry no reliable tool, workspace or time for the lost calls. The t
 
 `telemetry summary --json` and **Diagnostics → Session coverage** separate current connections from recorded activity. Each instrumented MCP server uses a random `instance_id` and a reply `sequence` starting at 1. A connection can serve multiple conversations. Older binaries do not advertise connections.
 
-`connections` counts disjoint states at capture time, independent of the selected event window. Loaded servers await initialization. Ready servers have initialized without a tool reply. Used servers have replied within five minutes. Idle servers last replied earlier. A stale marker has missed two minutes of updates. The writer refreshes private markers every 30 seconds and removes its marker on normal exit. Writers reclaim abandoned markers after a day. A scan checks up to 512 entries per store. Check `truncated` and `readErrors` before using totals.
+`connections` counts disjoint states at capture time, independent of the selected event window. Loaded servers await initialization. Ready servers have initialized without a tool reply. Used servers have replied within five minutes. Idle servers last replied earlier. A stale marker has missed two minutes of updates. The writer refreshes private markers every 30 seconds and removes its marker on normal exit. Writers reclaim abandoned markers after a day. A marker up to 30 seconds ahead counts as fresh. Larger clock differences count toward `readErrors` and do not establish a live connection. A scan checks up to 2,048 directory entries and 512 `.live` markers per store. Check `truncated` and `readErrors` before using totals.
 
 `summary.attribution.sessionHealth` reports direct MCP and CLI calls separately from hooks. Session and root counts require explicit keys. A root start requires a successful `session_start` for that root in the same store by the window end. A missing record does not prove a startup failure. `failedChecks` counts failed checks separately from other tool errors.
 
@@ -182,7 +182,7 @@ agy-fast dashboard --json [--days 7]
 ```
 
 Token savings are reported in two strictly separated channels and are never merged into one unlabeled total:
-- **Measured direct savings**: byte compression for usable answers, including failing check results (`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`). Failed reads and rolled-back edits receive no credit.
+- **Measured direct savings**: byte compression for usable answers, including failing check results (`ceil(max(0, raw_bytes - emitted_bytes) / 4)`). Failed reads and rolled-back edits receive no credit. `spilled_bytes` includes diagnostics written to disk. Truncating out-of-bounds messages saves no tokens.
 - **Modeled turn-elimination savings**: avoided LLM turns anchored to With-vs-Without `agy-fast` turns per 10 logical ops, reported as an uncached-input floor to total-context ceiling. Both selected groups need turns and logical operations. Missing evidence produces an unavailable estimate. A nonpositive improvement produces zero avoided turns. Batched operations measure tool round trips separately.
 
 ## Environment Variables

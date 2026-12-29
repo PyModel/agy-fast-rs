@@ -137,7 +137,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 命令退出、因信号终止或超时均计为检查结果。无法启动、被取消或未运行的命令不计入节省的往返次数。命令含有 NUL 字节时，工具会在执行任何检查或编辑之前拒绝整个请求。
 
-使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --legacy` 会压缩所选存储，仅移除旧版 schema 记录，保留当前版本和格式错误的记录。运行 `telemetry prune --legacy` 前请先停止或重载升级前启动的 MCP 服务器进程，避免旧版写入器继续向已替换的文件追加记录。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这些选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
+使用 `telemetry prune --days N` 删除早于 N 天的轮转文件。`telemetry prune --legacy` 会压缩所选存储，仅移除旧版 schema 记录，保留当前版本、更高版本和格式错误的记录。请升级 agy-fast 以读取更高版本的记录。运行 `telemetry prune --legacy` 前请先停止或重载升级前启动的 MCP 服务器进程，避免旧版写入器继续向已替换的文件追加记录。`telemetry prune --all` 也会删除所有选中存储中的活动文件。不要同时使用这些选项。清理命令在删除前会拒绝筛选条件。如果清理以状态码 1 退出，请检查 `readErrors` 和 `failedRemovals`。已删除的文件不会恢复。
 
 钩子将归因记录单独写入 `hook-attributions.jsonl`，与 `events.jsonl` 分开存储。两个文件流独立轮转，默认各保留最多五个 2 MiB 的分段（每个流 10 MiB）。
 
@@ -145,7 +145,7 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 `telemetry summary --json` 与 **Diagnostics → Session coverage** 将当前连接与历史活动分开。每个 MCP 服务器使用随机 `instance_id` 和从 1 开始的回复序号 `sequence`。一个连接可以服务多个会话。旧版本不报告连接。
 
-`connections` 显示采集时的互斥状态，不受事件时间窗口影响。loaded 表示等待初始化，ready 表示已初始化但尚未回复工具调用，used 表示最近五分钟内回复过，idle 表示上次回复已超过五分钟。写入器每 30 秒更新私有标记，正常退出时移除。两分钟未更新的标记记为 stale，超过一天的废弃标记由后续写入器回收。每个存储最多扫描 512 项。请检查 `truncated` 和 `readErrors`。
+`connections` 显示采集时的互斥状态，不受事件时间窗口影响。loaded 表示等待初始化，ready 表示已初始化但尚未回复工具调用，used 表示最近五分钟内回复过，idle 表示上次回复已超过五分钟。写入器每 30 秒更新私有标记，正常退出时移除。两分钟未更新的标记记为 stale，超过一天的废弃标记由后续写入器回收。标记时间比当前时间快 30 秒以内时按刚更新处理。超过此范围的标记计入 `readErrors`，不计入活动连接。每个存储最多检查 2,048 个目录项和 512 个 `.live` 标记。请检查 `truncated` 和 `readErrors`。
 
 `summary.attribution.sessionHealth` 将 MCP 和 CLI 直接调用与钩子观测分开。会话、根会话和子会话计数需要明确的键。根会话启动要求在窗口结束前，同一存储中有对应的成功 `session_start`。缺少记录不能证明启动失败。`failedChecks` 单独统计检查失败次数。
 
@@ -182,7 +182,7 @@ agy-fast dashboard --json [--days 7]
 ```
 
 节省的 token 分为两个严格独立的类别报告，绝不合并成一个没有标注的总数：
-- **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)`）。
+- **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil(max(0, raw_bytes - emitted_bytes) / 4)`）。`spilled_bytes` 包含写入磁盘的诊断信息。截短越界提示不会增加节省量。
 - **模型估算的轮次节省**：避免的 LLM 轮次，以每 10 个逻辑操作在使用与不使用 `agy-fast` 时的轮次为基准，报告从未缓存输入（下限）到总上下文（上限）的范围。两个选定组都必须包含轮次和逻辑操作。证据不足时不提供估算，没有改善时避免的轮次为零。工具往返次数单独计量。
 
 ## 环境变量

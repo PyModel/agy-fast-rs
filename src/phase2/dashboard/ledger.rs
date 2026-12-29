@@ -45,7 +45,7 @@ const DAY_MS: i64 = 86_400_000;
 const HOURLY_SPAN_THRESHOLD_MS: i64 = 48 * HOUR_MS;
 
 const ACCOUNTING_NOTE: &str = "Measured Direct Savings (telemetry byte compression) and Modeled Turn-Elimination Savings (avoided LLM turns x measured context) use different provenance and are never merged into one total.";
-const MEASURED_FORMULA: &str = "sum(ceil((max(raw_bytes, emitted_bytes, spilled_bytes) - emitted_bytes) / 4)) for usable results, including failed checks";
+const MEASURED_FORMULA: &str = "sum(ceil(max(0, raw_bytes - emitted_bytes) / 4)) for usable results, including failed checks. Spill size can include diagnostics and does not add savings.";
 
 fn duration_ms(start: Instant) -> f64 {
     let raw = start.elapsed().as_secs_f64() * 1000.0;

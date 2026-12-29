@@ -542,11 +542,30 @@ mod tests {
             signal: Some("SIGTERM".to_owned()),
             ..ExecResult::default()
         };
-        for (results, surface_error, code, trips) in [
-            ([launch.clone(), launch.clone()], false, "tool_error", 0),
-            ([launch, timeout.clone()], true, "timeout", 0),
-            ([signal.clone(), timeout], true, "timeout", 1),
-            ([signal, sample_exec(Some(1))], true, "non_zero_exit", 1),
+        for (results, surface_error, code, trips, badge) in [
+            (
+                [launch.clone(), launch.clone()],
+                false,
+                "tool_error",
+                0,
+                "[ERROR]",
+            ),
+            (
+                [signal.clone(), launch.clone()],
+                true,
+                "tool_error",
+                0,
+                "[ERROR]",
+            ),
+            ([launch, timeout.clone()], true, "timeout", 0, "[TIMEOUT]"),
+            ([signal.clone(), timeout], true, "timeout", 1, "[TIMEOUT]"),
+            (
+                [signal, sample_exec(Some(1))],
+                true,
+                "non_zero_exit",
+                1,
+                "SIGTERM",
+            ),
         ] {
             let outcomes = results.map(|result| CheckRunOutcome {
                 spec: sample_spec("check"),
@@ -573,6 +592,8 @@ mod tests {
             );
             assert!(!event.ok);
             assert_eq!(event.error_code.as_deref(), Some(code));
+            let summary = event.error_summary.unwrap_or_default();
+            assert!(summary.contains(badge), "{summary}");
             assert_eq!(event.checks_failed, 2);
             assert_eq!(event.round_trips_saved, trips);
         }

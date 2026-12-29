@@ -12,10 +12,11 @@ use crate::utils::telemetry::{
     resolve_telemetry_paths,
 };
 
+use super::sources::read_all_sources_with_legacy_count;
 use super::{
     SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, aggregate_with_samples,
     discover_telemetry_sources, evaluate_telemetry_decisions_with_context, merge_source_events,
-    read_all_sources, summarize_sources,
+    summarize_sources,
 };
 
 const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
@@ -520,7 +521,7 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
         return 0;
     }
 
-    let mut source_views = read_all_sources();
+    let (mut source_views, legacy_count) = read_all_sources_with_legacy_count();
     let connections = if subcmd == "summary" {
         crate::utils::telemetry::connections::ConnectionSummary::collect(
             source_views.iter().map(|s| &s.source.paths),
@@ -547,17 +548,20 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let health = super::ReadHealth::new(&read, &filter);
     let status = u8::from(!health.coverage.is_complete());
     if status != 0 {
-        let hint = if read.unsupported_lines > 0
-            && read.corrupt_lines == 0
-            && read_errors == 0
-            && health.dropped_events == 0
-        {
+        let schemas_only =
+            read.corrupt_lines == 0 && read_errors == 0 && health.dropped_events == 0;
+        let upgrade = if schemas_only && read.unsupported_lines > legacy_count {
+            " Upgrade agy-fast to read newer schema records."
+        } else {
+            ""
+        };
+        let prune = if schemas_only && legacy_count > 0 {
             " Reload older MCP sessions, then run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved)."
         } else {
             ""
         };
         eprintln!(
-            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.{hint}",
+            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.{upgrade}{prune}",
             read.unsupported_lines, read.corrupt_lines, health.dropped_events
         );
         if read_errors > 0 && read.files_read == 0 && !matches!(subcmd, "summary" | "errors") {

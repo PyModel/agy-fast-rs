@@ -333,3 +333,155 @@ fn out_of_bounds_only_read_slices_records_zero_tokens_saved_without_file_credit(
     }
     Ok(())
 }
+
+fn cli_event(
+    tool: &str,
+    args: &Value,
+    spill: bool,
+) -> Result<(std::process::Output, Value), Box<dyn std::error::Error>> {
+    cli_event_with_source(tool, args, spill, "fn hello() {}\n")
+}
+
+fn cli_event_with_source(
+    tool: &str,
+    args: &Value,
+    spill: bool,
+    source: &str,
+) -> Result<(std::process::Output, Value), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let home = real_home(&tmp)?;
+    let ws = home.join("ws");
+    let telem_dir = home.join("telemetry");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("tiny.rs"), source)?;
+    let out = isolated_cmd(&home, &ws, &home.join("spill"), &telem_dir)
+        .env("AGY_FAST_SPILL", if spill { "1" } else { "0" })
+        .args(["--cli", tool, "--json", &args.to_string()])
+        .output_busy_retry()?;
+    let mut events = read_ndjson_events(&telem_dir)?;
+    assert_eq!(events.len(), 1);
+    Ok((out, events.pop().ok_or("missing telemetry event")?))
+}
+
+#[test]
+fn validation_diagnostic_ignores_multiline_query_headings() -> TestResult {
+    let pattern = "first\nERROR: fixture";
+    let args = json!({"queries":[{"type":"regex","pattern":pattern,"path":42}]});
+    let (out, event) = cli_event("search", &args, false)?;
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains(pattern) && text.contains("Query 'path' must be a string path"));
+    assert_eq!(event["error_code"], "protocol_error");
+    assert_eq!(
+        event["error_summary"],
+        "ERROR: Query 'path' must be a string path"
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_diagnostic_excludes_rejected_regex_text() -> TestResult {
+    let invalid = json!({"type":"regex","pattern":"fixture_unclosed("});
+    let rejected = json!({"type":"regex","pattern":"fixture","path":42});
+    for queries in [json!([invalid]), json!([rejected, invalid])] {
+        let (out, event) = cli_event("search", &json!({"queries":queries}), false)?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stdout)?.contains("Invalid regex"));
+        assert_eq!(event["error_code"], "tool_error");
+        assert_eq!(event["error_summary"], "ERROR: Invalid regex");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn check_diagnostic_names_the_command_that_timed_out() -> TestResult {
+    let args = json!({"commands":[
+        {"name":"lint","command":"exit 1"},
+        {"name":"tests","command":"sleep 5","timeoutSec":1}
+    ]});
+    let (out, event) = cli_event("check", &args, false)?;
+    assert!(!out.status.success());
+    assert_eq!(event["error_code"], "timeout");
+    let summary = event["error_summary"]
+        .as_str()
+        .ok_or("missing failure summary")?;
+    assert!(
+        summary.contains("[TIMEOUT] tests") && !summary.contains("lint"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
+fn truncated_out_of_bounds_messages_never_earn_savings() -> TestResult {
+    for spill in [false, true] {
+        for include_line in [false, true] {
+            let mut ranges = vec![[999, 1000]; 80];
+            if include_line {
+                ranges.insert(0, [1, 1]);
+            }
+            let args = json!({"slices":[{"path":"tiny.rs","ranges":ranges}],"maxChars":if spill { 2000 } else { 1000 }});
+            let (out, event) = cli_event("slice", &args, spill)?;
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8(out.stdout)?.contains("out of bounds"));
+            assert_eq!(event["ok"], true);
+            assert_eq!(event["wire_clamped"], true);
+            assert_eq!(event["spilled_bytes"].as_u64().unwrap_or(0) > 0, spill);
+            assert_eq!(event["tokens_saved"].as_u64().unwrap_or(0), 0, "{event}");
+            assert_eq!(event["raw_bytes"], event["emitted_bytes"], "{event}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn truncated_symbol_diagnostics_never_earn_savings() -> TestResult {
+    for spill in [false, true] {
+        let mut names = vec![String::from("hello")];
+        names.extend((0..80).map(|i| format!("missing_{i}")));
+        let args = json!({
+            "symbols": [{"path":"tiny.rs","names":names}],
+            "maxChars": if spill { 2000 } else { 1000 }
+        });
+        let (out, event) = cli_event("slice", &args, spill)?;
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout)?;
+        assert!(
+            text.contains("fn hello()") && text.contains("NOT FOUND"),
+            "{text}"
+        );
+        assert_eq!(event["ok"], true);
+        assert_eq!(event["wire_clamped"], true);
+        assert_eq!(event["spilled_bytes"].as_u64().unwrap_or(0) > 0, spill);
+        assert_eq!(event["tokens_saved"].as_u64().unwrap_or(0), 0, "{event}");
+        assert_eq!(event["raw_bytes"], event["emitted_bytes"], "{event}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_symbol_savings_count_each_rendered_span_once() -> TestResult {
+    let mut names: Vec<_> = (0..40).map(|i| format!("method_{i}")).collect();
+    let mut source = String::new();
+    for name in &names {
+        writeln!(source, "fn {name}() {{}}")?;
+    }
+    let valid = json!({"symbols":[{"path":"tiny.rs","names":names}],"maxChars":20000});
+    let (full, _) = cli_event_with_source("slice", &valid, false, &source)?;
+    assert!(full.status.success());
+    let spans = String::from_utf8(full.stdout)?;
+    assert!(spans.contains("fn method_39()"));
+    let expected = u64::try_from(spans.trim_end().len())?;
+
+    names.insert(0, String::from("missing"));
+    names.push(String::from("method_0"));
+    let mixed = json!({"symbols":[{"path":"tiny.rs","names":names}],"maxChars":1000});
+    let (out, event) = cli_event_with_source("slice", &mixed, false, &source)?;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("NOT FOUND"));
+    assert_eq!(event["wire_clamped"], true);
+    assert_eq!(event["raw_bytes"], expected, "{event}");
+    assert!(event["tokens_saved"].as_u64().unwrap_or(0) > 0, "{event}");
+    Ok(())
+}

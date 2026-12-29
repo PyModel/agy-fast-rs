@@ -22,7 +22,8 @@ use crate::utils::rules_profile::{
 };
 use crate::utils::swarm_rules::{
     SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
-    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, strip_exclude_entry, strip_marked_block,
+    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, acquire_swarm_rules_lock,
+    is_safe_git_exclude_path, strip_exclude_entry, strip_marked_block,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -481,6 +482,11 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
     else {
         return s;
     };
+    // Each home is locked and released separately, including across aliased profiles.
+    let Some(_guard) = acquire_swarm_rules_lock(&safe) else {
+        eprintln!("Could not lock Swarm CLI rules for cleanup. Retry after other sessions finish.");
+        return s;
+    };
     let sp = safe.join(SWARM_RULES_STATE_FILENAME);
     let Some(entries) = read_file_nofollow_bounded_string(&sp, SPILL_CONFIG_MAX_BYTES * 4, true)
         .ok()
@@ -523,9 +529,16 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
                 .get("excludePath")
                 .and_then(Value::as_str)
                 .map(Path::new)
-                && is_reg(ep)
-                && let Ok(ex) = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
             {
+                if fs::symlink_metadata(ep).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Ok(());
+                }
+                if !is_safe_git_exclude_path(ep) {
+                    return Err(());
+                }
+                let ex = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
+                    .map_err(|_| ())?;
                 let item = entry
                     .get("excludeEntry")
                     .and_then(Value::as_str)
@@ -537,7 +550,11 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
                 } else {
                     strip_exclude_entry(&ex, item)
                 };
-                if changed && write_file_atomically(ep, &next, None).is_ok() {
+                if changed {
+                    if !is_safe_git_exclude_path(ep) {
+                        return Err(());
+                    }
+                    write_file_atomically(ep, &next, None).map_err(|_| ())?;
                     s.cleaned_excludes += 1;
                 }
             }
@@ -559,6 +576,53 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> SwarmCleanupSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_rules_failed_opt_out_retries_exclude_cleanup() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = fs::canonicalize(tmp.path())?;
+        let home = ResolvedCacheDir {
+            cache_dir: cache.clone(),
+            target_dir: cache.clone(),
+            strict_dirs: vec![cache.clone()],
+        };
+        let sp = cache.join(SWARM_RULES_STATE_FILENAME);
+        let path = cache.join("GEMINI.md");
+        let exclude = cache.join(".git/info/exclude");
+        fs::create_dir_all(cache.join(".git/info"))?;
+        fs::write(cache.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(&exclude, [0xff])?;
+        let state = json!({
+            "version": 1,
+            "entries": [{
+                "filePath": path,
+                "excludePath": exclude,
+                "excludeEntry": "/GEMINI.md"
+            }]
+        });
+        fs::write(&sp, state.to_string())?;
+        assert_eq!(cleanup_tracked_home(&home).remaining_entries, 1);
+        assert!(sp.is_file());
+        fs::write(
+            &exclude,
+            format!("{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
+        )?;
+        #[cfg(unix)]
+        {
+            let info = cache.join(".git/info");
+            let outside = cache.join("outside");
+            fs::rename(&info, &outside)?;
+            std::os::unix::fs::symlink(&outside, &info)?;
+            assert_eq!(cleanup_tracked_home(&home).remaining_entries, 1);
+            assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+            fs::remove_file(&info)?;
+            fs::rename(outside, info)?;
+        }
+        assert_eq!(cleanup_tracked_home(&home).cleaned_excludes, 1);
+        assert_eq!(fs::read_to_string(exclude)?.trim(), "");
+        assert!(!sp.exists());
+        Ok(())
+    }
 
     #[test]
     fn strip_exclude_entry_ignores_end_marker_before_start() {

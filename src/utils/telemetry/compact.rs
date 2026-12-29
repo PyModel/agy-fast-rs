@@ -1,4 +1,4 @@
-//! Explicit compaction of legacy-schema telemetry segments (`prune --legacy`).
+//! Pruning and explicit compaction of legacy-schema telemetry segments.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -13,8 +13,8 @@ use crate::utils::fs_utils::{
 
 use super::MAX_EVENT_LINE_BYTES;
 use super::storage::{
-    DEFAULT_MAX_AGE_MS, EVENTS_STREAM, HOOK_ATTR_STREAM, PruneReport, SegmentMeta, StreamLock,
-    StreamLockAcquireError, TelemetryPaths, is_legacy_schema_line, list_verified_segments_checked,
+    DEFAULT_MAX_AGE_MS, EVENTS_STREAM, ForeignSchema, HOOK_ATTR_STREAM, SegmentMeta, StreamLock,
+    StreamLockAcquireError, TelemetryPaths, foreign_schema, list_verified_segments_checked,
     now_epoch_ms,
 };
 
@@ -23,14 +23,37 @@ const PERSIST_RETRIES: usize = 5;
 const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(20);
 const LINE_LIMIT: usize = MAX_EVENT_LINE_BYTES + 2;
 
+/// Result of pruning local telemetry segments.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+    pub remaining_files: usize,
+    pub remaining_bytes: u64,
+    pub read_errors: usize,
+    pub failed_removals: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub compacted_files: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub removed_legacy_lines: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires fn(&T) -> bool"
+)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 fn is_droppable_legacy_line(line: &[u8]) -> bool {
     let record = line
         .strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))
         .unwrap_or(line);
     record.len() <= MAX_EVENT_LINE_BYTES
-        && !record.trim_ascii().is_empty()
-        && is_legacy_schema_line(record)
+        && matches!(foreign_schema(record), Some(ForeignSchema::Legacy))
 }
 
 fn count_legacy_lines(path: &Path) -> io::Result<(usize, u64)> {
@@ -171,7 +194,12 @@ fn record_remaining(report: &mut PruneReport, bytes: u64) {
 
 /// Caller must hold [`StreamLock::acquire_exclusive`] for the segment's stream so appends and
 /// rotations cannot interleave with filtering or in-place replacement.
-fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport) {
+fn compact_segment(
+    real_dir: &Path,
+    seg: &SegmentMeta,
+    report: &mut PruneReport,
+    set_modified: impl FnOnce(&fs::File, std::time::SystemTime) -> io::Result<()>,
+) {
     let Ok((legacy_count, scan_len)) = count_legacy_lines(&seg.path) else {
         report.read_errors += 1;
         record_remaining(report, seg.fingerprint.size);
@@ -193,7 +221,11 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
         return;
     }
     let orig_size = src_meta.len();
-    let orig_mtime = src_meta.modified().ok();
+    let Ok(orig_mtime) = src_meta.modified() else {
+        report.read_errors += 1;
+        record_remaining(report, orig_size);
+        return;
+    };
 
     let Ok(mut tmp) = create_private_temp_file(real_dir) else {
         report.read_errors += 1;
@@ -250,10 +282,8 @@ fn compact_segment(real_dir: &Path, seg: &SegmentMeta, report: &mut PruneReport)
         return;
     }
 
-    if let Some(mtime) = orig_mtime {
-        let _ = tmp.as_file().set_modified(mtime);
-    }
-    if tmp.as_file().sync_all().is_err() {
+    // Retention uses the segment's original modification time.
+    if set_modified(tmp.as_file(), orig_mtime).is_err() || tmp.as_file().sync_all().is_err() {
         report.read_errors += 1;
         record_remaining(report, orig_size);
         return;
@@ -373,7 +403,7 @@ pub fn prune_legacy_telemetry(paths: &TelemetryPaths) -> PruneReport {
         let (segments, list_errors) = list_verified_segments_checked(&real_dir, Some(stream));
         report.read_errors += list_errors;
         for (seg, _) in segments {
-            compact_segment(&real_dir, &seg, &mut report);
+            compact_segment(&real_dir, &seg, &mut report, fs::File::set_modified);
         }
     }
     report
@@ -396,6 +426,35 @@ mod tests {
     use crate::utils::telemetry::{
         ACTIVE_SEGMENT_NAME, RotationPolicy, TELEMETRY_SCHEMA_VERSION, read_events,
     };
+
+    #[test]
+    fn failed_mtime_restore_keeps_the_original_segment() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rotated = dir.path().join("events.1000.abcdef.jsonl");
+        let original = format!("{{\"v\":1}}\n{{\"v\":{TELEMETRY_SCHEMA_VERSION}}}\n");
+        fs::write(&rotated, &original)?;
+        let _guard =
+            StreamLock::acquire_exclusive(dir.path(), EVENTS_STREAM.lock_name, Duration::ZERO)
+                .ok_or_else(|| io::Error::other("exclusive lock failed"))?;
+        let (entries, errors) = list_verified_segments_checked(dir.path(), Some(EVENTS_STREAM));
+        assert_eq!(errors, 0);
+        let (seg, _) = entries
+            .first()
+            .ok_or_else(|| io::Error::other("missing segment"))?;
+        let mut report = PruneReport::default();
+        compact_segment(dir.path(), seg, &mut report, |_, _| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+
+        assert_eq!(report.read_errors, 1);
+        assert_eq!(report.compacted_files, 0);
+        assert_eq!(report.removed_legacy_lines, 0);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.remaining_files, 1);
+        assert_eq!(report.remaining_bytes, seg.fingerprint.size);
+        assert_eq!(fs::read_to_string(&rotated)?, original);
+        Ok(())
+    }
 
     #[test]
     fn stream_lock_shared_allows_readers_and_blocks_exclusive() -> io::Result<()> {

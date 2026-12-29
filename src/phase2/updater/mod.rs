@@ -143,7 +143,6 @@ fn updater_paths(
         |d| resolve_path(d, None),
     );
     let mut state_dir = cache_dir.clone();
-    let mut default_installs_parent = None;
     if custom.is_none()
         && let Some(pdir) = plugin_dir
     {
@@ -153,7 +152,6 @@ fn updater_paths(
             let dig = hex::encode(Sha256::digest(canon.as_bytes()));
             let installs_dir = cache_dir.join("installs");
             state_dir = installs_dir.join(dig.get(..16).unwrap_or(&dig));
-            default_installs_parent = Some(installs_dir);
         }
     }
     UpdaterPaths {
@@ -161,7 +159,6 @@ fn updater_paths(
         config_file: cache_dir.join("config.json"),
         lock_file: state_dir.join("update.lock"),
         cache_dir,
-        default_installs_parent,
     }
 }
 

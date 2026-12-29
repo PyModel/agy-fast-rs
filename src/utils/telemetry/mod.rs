@@ -446,9 +446,9 @@ pub(crate) const fn default_batch_size() -> u32 {
 pub struct CallStats {
     decoded_batch_size: AtomicU32,
     unanswered: AtomicU32,
-    all_queries_rejected: AtomicBool,
-    check_failure: std::sync::OnceLock<&'static str>,
-    check_failure_summary: std::sync::OnceLock<String>,
+    search_failure: std::sync::OnceLock<(&'static str, &'static str)>,
+    check_failure: std::sync::OnceLock<(&'static str, Option<String>)>,
+    slice_answer_bytes: std::sync::OnceLock<u64>,
     edit_failure: std::sync::OnceLock<&'static str>,
     external_input_bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
@@ -723,15 +723,22 @@ pub(crate) fn record_unanswered(count: usize) {
 
 // The CLI fails when every query fails at runtime. MCP returns per-query
 // diagnostics. Neither surface's status alone identifies a schema rejection.
-pub(crate) fn record_search_outcome(unanswered: usize, all_rejected: bool) {
+pub(crate) fn record_search_failure(all_rejected: bool, reason: &'static str) {
     if let Some(stats) = current_call_stats() {
-        stats.unanswered.store(
-            u32::try_from(unanswered).unwrap_or(u32::MAX),
-            Ordering::Relaxed,
-        );
-        stats
-            .all_queries_rejected
-            .store(all_rejected, Ordering::Relaxed);
+        let code = if all_rejected {
+            "protocol_error"
+        } else {
+            "tool_error"
+        };
+        let _ = stats.search_failure.set((code, reason));
+    }
+}
+
+pub(crate) fn record_slice_answer_bytes(bytes: usize) {
+    if let Some(stats) = current_call_stats() {
+        let _ = stats
+            .slice_answer_bytes
+            .set(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 }
 
@@ -759,10 +766,7 @@ pub(crate) fn record_check_failures(
         } else {
             "non_zero_exit"
         };
-        let _ = stats.check_failure.set(code);
-        if let Some(text) = summary {
-            let _ = stats.check_failure_summary.set(text);
-        }
+        let _ = stats.check_failure.set((code, summary));
     }
 }
 
@@ -820,9 +824,13 @@ pub fn build_event(
     let raw_recorded = stats.raw_bytes.load(Ordering::Relaxed);
     let emitted_bytes = emitted_bytes.max(stats.emitted_bytes.load(Ordering::Relaxed));
     let spilled_bytes = stats.spilled_bytes.load(Ordering::Relaxed);
-    // Spill files hold the full pre-truncation body, while `emitted_bytes` is the
-    // truncated inline preview plus footer — never sum them or tokens_saved double-counts.
-    let raw_bytes = raw_recorded.max(emitted_bytes).max(spilled_bytes);
+    // A slice spill includes diagnostic messages. Credit only the measured answer content.
+    let answer_bytes = stats
+        .slice_answer_bytes
+        .get()
+        .copied()
+        .unwrap_or(spilled_bytes);
+    let raw_bytes = raw_recorded.max(emitted_bytes).max(answer_bytes);
     let verify_us = stats.verify_us.load(Ordering::Relaxed).min(total_us);
     let tokens_in = estimate_tokens_from_bytes(input_bytes);
     let tokens_out = estimate_tokens_from_bytes(emitted_bytes);
@@ -843,38 +851,31 @@ pub fn build_event(
     } else {
         0
     };
-    let (error_code, error_summary) = if unanswered_batch {
-        let code = if stats.all_queries_rejected.load(Ordering::Relaxed) {
-            "protocol_error"
+    let (error_code, error_summary) =
+        if is_error && let Some((code, reason)) = stats.search_failure.get() {
+            redact::diagnostic(code, &format!("ERROR: {reason}"))
+        } else if is_error
+            && tool == "apply_edits"
+            && let Some(code) = stats.edit_failure.get()
+        {
+            redact::diagnostic(code, output_text)
+        } else if is_error && checks_failed > 0 && !rollback_triggered {
+            if let Some((code, summary)) = stats.check_failure.get() {
+                redact::diagnostic(code, summary.as_deref().unwrap_or(output_text))
+            } else {
+                redact::diagnostic("non_zero_exit", output_text)
+            }
+        } else if unanswered_batch {
+            redact::diagnostic("tool_error", output_text)
         } else {
-            "tool_error"
+            classify_error(
+                tool,
+                output_text,
+                is_error,
+                corrupted_args,
+                rollback_triggered,
+            )
         };
-        redact::diagnostic(code, output_text)
-    } else if is_error
-        && tool == "apply_edits"
-        && let Some(code) = stats.edit_failure.get()
-    {
-        redact::diagnostic(code, output_text)
-    } else if is_error && checks_failed > 0 && !rollback_triggered {
-        let code = stats
-            .check_failure
-            .get()
-            .copied()
-            .unwrap_or("non_zero_exit");
-        let summary_src = stats
-            .check_failure_summary
-            .get()
-            .map_or(output_text, String::as_str);
-        redact::diagnostic(code, summary_src)
-    } else {
-        classify_error(
-            tool,
-            output_text,
-            is_error,
-            corrupted_args,
-            rollback_triggered,
-        )
-    };
 
     TelemetryEvent {
         v: TELEMETRY_SCHEMA_VERSION,

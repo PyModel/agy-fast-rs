@@ -79,7 +79,7 @@ fn wait_for_locks(
 fn has_unsafe_lock_ancestor(paths: &UpdaterPaths) -> bool {
     [
         Some(paths.cache_dir.as_path()),
-        paths.default_installs_parent.as_deref(),
+        paths.default_installs_parent(),
         paths.lock_file.parent(),
     ]
     .into_iter()
@@ -460,7 +460,6 @@ mod tests {
             config_file: cache.join("config.json"),
             lock_file: cache.join("update.lock"),
             cache_dir: cache,
-            default_installs_parent: None,
         }
     }
 
@@ -509,8 +508,8 @@ mod tests {
 
         let default_paths = updater::get_updater_paths(&env, Some(&plugin));
         let default_entry = updater::entry_updater_paths(&env, &plugin);
-        assert!(default_paths.default_installs_parent.is_some());
-        assert!(default_entry.default_installs_parent.is_some());
+        assert!(default_paths.default_installs_parent().is_some());
+        assert!(default_entry.default_installs_parent().is_some());
 
         let installs = home.join(".gemini/cache/agy-fast/installs");
         fs::create_dir_all(&installs)?;
@@ -533,8 +532,8 @@ mod tests {
         );
         let custom_paths = updater::get_updater_paths(&env, Some(&plugin));
         let custom_entry = updater::entry_updater_paths(&env, &plugin);
-        assert!(custom_paths.default_installs_parent.is_none());
-        assert!(custom_entry.default_installs_parent.is_none());
+        assert!(custom_paths.default_installs_parent().is_none());
+        assert!(custom_entry.default_installs_parent().is_none());
 
         let custom_guard = wait_for_lock(&custom_paths, Duration::ZERO, true)?
             .ok_or("custom lock should acquire")?;

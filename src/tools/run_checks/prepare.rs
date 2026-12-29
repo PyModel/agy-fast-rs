@@ -57,7 +57,6 @@ pub(super) fn prepare_check_render(
     let mut cancelled_count = 0;
     let mut not_run_count = 0;
     let mut raw_total_output_bytes = 0;
-    let mut timed_out = false;
     let mut unavailable = 0;
     for outcome in outcomes {
         if outcome.skipped_by_fail_fast {
@@ -70,7 +69,6 @@ pub(super) fn prepare_check_render(
                 passed_count += 1;
             } else {
                 failed_count += 1;
-                timed_out |= result.timed_out;
                 unavailable += usize::from(!result.has_process_outcome());
             }
         } else {
@@ -98,25 +96,26 @@ pub(super) fn prepare_check_render(
         ));
     }
     let summary_header = format!("Checks: {} (wall: {wall_ms}ms)", counts.join(", "));
-    let failure_summary = outcomes.iter().find_map(|o| {
-        if o.skipped_by_fail_fast || o.cancelled_by_fail_fast || o.passed {
-            return None;
-        }
-        let res = o.result.as_ref()?;
-        Some(format!(
+    // Prefer a timeout, then a launch failure, then an exit or signal. Ties keep request order.
+    let failure = outcomes
+        .iter()
+        .filter(|o| !o.skipped_by_fail_fast && !o.cancelled_by_fail_fast && !o.passed)
+        .filter_map(|o| Some((&o.spec, o.result.as_ref()?)))
+        .min_by_key(|(_, res)| (!res.timed_out, res.has_process_outcome()));
+    if let Some((spec, res)) = failure {
+        let summary = format!(
             "{summary_header} | ## [{}] {} ({}ms)",
             outcome_badge(false, res),
-            o.spec.name,
+            spec.name,
             res.duration_ms
-        ))
-    });
-
-    crate::utils::telemetry::record_check_failures(
-        failed_count,
-        timed_out,
-        unavailable > 0,
-        failure_summary,
-    );
+        );
+        crate::utils::telemetry::record_check_failures(
+            failed_count,
+            res.timed_out,
+            !res.has_process_outcome(),
+            Some(summary),
+        );
+    }
     crate::utils::telemetry::record_unanswered(
         skipped_count + cancelled_count + not_run_count + unavailable,
     );
@@ -367,16 +366,7 @@ fn build_compact_prepared(
             continue;
         }
 
-        let badge = if res.error.is_some() {
-            "ERROR".to_string()
-        } else if res.timed_out {
-            "TIMEOUT".to_string()
-        } else {
-            format!(
-                "FAIL ({})",
-                format_exit_failure_label(res.exit_code.map(i64::from), res.signal.as_deref())
-            )
-        };
+        let badge = outcome_badge(false, res);
         let badge_line = format!("## [{badge} {}ms] {}", res.duration_ms, o.spec.name);
         let echo_cmd = cap_cmd_display(
             &flatten_one_line_cmd(&o.spec.command),

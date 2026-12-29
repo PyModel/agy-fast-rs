@@ -14,6 +14,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::utf16::slice_utf8_bytes;
 
+pub use super::compact::PruneReport;
 use super::{TELEMETRY_SCHEMA_VERSION, TelemetryEvent};
 
 #[derive(serde::Deserialize)]
@@ -31,24 +32,28 @@ struct StoredTelemetryEvent {
     failed_model: Option<String>,
 }
 
-pub(super) fn is_unsupported_schema_line(record: &[u8]) -> bool {
-    record.trim_ascii_start().starts_with(b"{")
-        && serde_json::from_slice::<RecordVersion>(record)
-            .is_ok_and(|header| header.v != u64::from(TELEMETRY_SCHEMA_VERSION))
+pub(super) enum ForeignSchema {
+    Legacy,
+    Newer,
 }
 
-pub(super) fn is_legacy_schema_line(record: &[u8]) -> bool {
-    record.trim_ascii_start().starts_with(b"{")
-        && serde_json::from_slice::<RecordVersion>(record)
-            .is_ok_and(|header| header.v < u64::from(TELEMETRY_SCHEMA_VERSION))
-}
-
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires fn(&T) -> bool"
-)]
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
+pub(super) fn foreign_schema(record: &[u8]) -> Option<ForeignSchema> {
+    if !record.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    // The typed header rejects duplicate versions, but ignores malformed strings in other
+    // fields. Validate the entire foreign record before reporting it or permitting deletion.
+    let version = serde_json::from_slice::<RecordVersion>(record).ok()?.v;
+    let current = u64::from(TELEMETRY_SCHEMA_VERSION);
+    if version == current {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(record).ok()?;
+    Some(if version < current {
+        ForeignSchema::Legacy
+    } else {
+        ForeignSchema::Newer
+    })
 }
 
 /// Maximum bytes per active NDJSON segment before rotation (2 MiB).
@@ -125,22 +130,6 @@ pub struct ReadEventsResult {
     pub files_read: usize,
     pub total_bytes: u64,
     pub read_errors: usize,
-}
-
-/// Result of pruning local telemetry segments.
-#[derive(Debug, Clone, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PruneReport {
-    pub removed_files: usize,
-    pub freed_bytes: u64,
-    pub remaining_files: usize,
-    pub remaining_bytes: u64,
-    pub read_errors: usize,
-    pub failed_removals: usize,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub compacted_files: usize,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub removed_legacy_lines: usize,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -693,10 +682,14 @@ pub(crate) fn store_fingerprint(paths: &TelemetryPaths) -> StoreFingerprint {
 /// Read all valid telemetry events from `paths`, skipping malformed or truncated NDJSON lines.
 #[must_use]
 pub fn read_events(paths: &TelemetryPaths) -> ReadEventsResult {
+    read_events_with_legacy_count(paths).0
+}
+
+pub(crate) fn read_events_with_legacy_count(paths: &TelemetryPaths) -> (ReadEventsResult, usize) {
     read_stable_segments(|| inspect_store(paths))
 }
 
-fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEventsResult {
+fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> (ReadEventsResult, usize) {
     let (mut segments, mut read_errors) = inspect();
     // A rotation can replace the active path before open succeeds. Compare names
     // across the read, ignoring normal appends. Discard the first pass on change
@@ -706,8 +699,9 @@ fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEven
             read_errors,
             ..ReadEventsResult::default()
         };
+        let mut legacy_count = 0;
         for (seg, hook_only) in &segments {
-            if read_segment(&seg.path, *hook_only, &mut result).is_err() {
+            if read_segment(&seg.path, *hook_only, &mut result, &mut legacy_count).is_err() {
                 result.read_errors += 1;
             }
         }
@@ -718,20 +712,24 @@ fn read_stable_segments(mut inspect: impl FnMut() -> SegmentListing) -> ReadEven
             .eq(next.iter().map(|(s, _)| &s.path))
         {
             result.read_errors = result.read_errors.max(errors);
-            return result;
+            return (result, legacy_count);
         }
         (segments, read_errors) = (next, errors);
     }
-    ReadEventsResult {
-        read_errors: read_errors.max(1),
-        ..ReadEventsResult::default()
-    }
+    (
+        ReadEventsResult {
+            read_errors: read_errors.max(1),
+            ..ReadEventsResult::default()
+        },
+        0,
+    )
 }
 
 fn read_segment(
     path: &Path,
     hook_only: bool,
     result: &mut ReadEventsResult,
+    legacy_count: &mut usize,
 ) -> std::io::Result<()> {
     let (file, meta) = open_regular_file_sync(path, true)?;
     if !is_owned_by_current_user(&meta) {
@@ -778,8 +776,9 @@ fn read_segment(
             // A foreign schema may lack required fields or use a different type.
             // Probe only rejected rows so current records need just one decode.
             _ => {
-                if is_unsupported_schema_line(record) {
+                if let Some(schema) = foreign_schema(record) {
                     result.unsupported_lines += 1;
+                    *legacy_count += usize::from(matches!(schema, ForeignSchema::Legacy));
                 } else {
                     result.corrupt_lines += 1;
                 }
@@ -856,7 +855,7 @@ mod tests {
             if recreate {
                 std::fs::write(&active, serde_json::to_vec(&markers[2])?)?;
             }
-            let read = read_stable_segments(|| {
+            let (read, _) = read_stable_segments(|| {
                 before_rotation
                     .take()
                     .unwrap_or_else(|| inspect_store(&paths))
@@ -872,7 +871,7 @@ mod tests {
     fn continued_rotation_stops_with_an_incomplete_read() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut attempts = 0;
-        let result = super::read_stable_segments(|| {
+        let (result, _) = super::read_stable_segments(|| {
             attempts += 1;
             let file = dir.path().join(format!("events.{attempts}.jsonl"));
             assert!(std::fs::write(file, "").is_ok());

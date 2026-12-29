@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use agy_fast::utils::swarm_rules::{
-    SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_STATE_FILENAME,
-    SwarmRulesStateFile, SwarmRulesSyncOptions, SwarmRulesSyncStatus, SwarmRulesTrackedEntry,
-    sync_workspace_swarm_rules,
+    SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_MAX_TRACKED,
+    SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile, SwarmRulesSyncOptions, SwarmRulesSyncStatus,
+    SwarmRulesTrackedEntry, sync_workspace_swarm_rules,
 };
 
 use super::runtime_cache::{hold_exclusive_lock, real_home};
@@ -398,30 +399,53 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
     )?;
 
     let dead_b = root.join("dead-b");
-    let seed_dead_b = || -> TestResult {
-        let seeded = SwarmRulesStateFile {
-            version: 1,
-            entries: vec![SwarmRulesTrackedEntry {
-                workspace_dir: dead_b.to_string_lossy().into_owned(),
-                file_path: dead_b.join("GEMINI.md").to_string_lossy().into_owned(),
-                created_file: true,
-                exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
-                exclude_entry: Some("/GEMINI.md".into()),
-                updated_at: "2026-01-01T00:00:00.000Z".into(),
-            }],
-        };
-        fs::write(
-            cache.join(SWARM_RULES_STATE_FILENAME),
-            serde_json::to_string_pretty(&seeded)?,
-        )?;
-        Ok(())
+    let mut seeded = SwarmRulesStateFile {
+        version: 1,
+        entries: vec![SwarmRulesTrackedEntry {
+            workspace_dir: dead_b.to_string_lossy().into_owned(),
+            file_path: dead_b.join("GEMINI.md").to_string_lossy().into_owned(),
+            created_file: true,
+            exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
+            exclude_entry: Some("/GEMINI.md".into()),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        }],
     };
-    seed_dead_b()?;
+    // Fill the list as it would be after another worktree had been evicted.
+    for i in 1..SWARM_RULES_MAX_TRACKED {
+        let path = root.join(format!("survivor-{i}"));
+        fs::create_dir(&path)?;
+        seeded.entries.push(SwarmRulesTrackedEntry {
+            workspace_dir: path.to_string_lossy().into_owned(),
+            file_path: path.join("GEMINI.md").to_string_lossy().into_owned(),
+            created_file: true,
+            exclude_path: None,
+            exclude_entry: None,
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        });
+    }
+    fs::write(
+        cache.join(SWARM_RULES_STATE_FILENAME),
+        serde_json::to_string_pretty(&seeded)?,
+    )?;
 
     let mut env = HashMap::new();
     let home_str = home.to_string_lossy().into_owned();
     env.insert("HOME".into(), home_str.clone());
     env.insert("USERPROFILE".into(), home_str);
+
+    let full = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
+        workspace_dir: other_repo.clone(),
+        plugin_dir: plugin.clone(),
+        env: Some(env.clone()),
+        force_enable: true,
+    })
+    .await;
+    assert_eq!(full.status, SwarmRulesSyncStatus::Error);
+    assert!(!other_repo.join("GEMINI.md").exists());
+    let still_tracked: SwarmRulesStateFile =
+        serde_json::from_slice(&fs::read(cache.join(SWARM_RULES_STATE_FILENAME))?)?;
+    assert_eq!(still_tracked, seeded);
+    fs::remove_dir(root.join("survivor-1"))?;
 
     let res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
         workspace_dir: other_repo,
@@ -440,8 +464,8 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
         "{text_before}"
     );
 
+    // No reseed: the successful sync must remember the deferred cleanup.
     fs::remove_file(&wt_gemini)?;
-    seed_dead_b()?;
     let res2 = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
         workspace_dir: other_repo_2,
         plugin_dir: plugin,
@@ -692,6 +716,7 @@ async fn swarm_rules_lock_timeout_leaves_rules_unwritten_and_retryable() -> Test
     env.insert("USERPROFILE".into(), home_str);
 
     let lock = hold_exclusive_lock(&cache.join("swarm-rules-state.lock"))?;
+    let started = Instant::now();
     let blocked = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
         workspace_dir: repo.clone(),
         plugin_dir: plugin.clone(),
@@ -700,6 +725,10 @@ async fn swarm_rules_lock_timeout_leaves_rules_unwritten_and_retryable() -> Test
     })
     .await;
     assert_eq!(blocked.status, SwarmRulesSyncStatus::Error);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "lock wait must leave room in the 5 s hook budget"
+    );
     assert!(!repo.join("GEMINI.md").exists());
 
     drop(lock);
@@ -738,3 +767,6 @@ async fn swarm_rules_lock_timeout_leaves_rules_unwritten_and_retryable() -> Test
     );
     Ok(())
 }
+
+#[path = "swarm_rules/registration.rs"]
+mod registration;

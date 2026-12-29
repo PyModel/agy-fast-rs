@@ -71,6 +71,26 @@ fn connection_scan_handles_future_mtimes_and_skips_stray_files() -> TestResult {
 }
 
 #[test]
+fn connection_scan_rejects_marker_a_year_ahead() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = telemetry_paths(&real_home(&tmp)?);
+    let dir = paths.telemetry_dir.join("connections");
+    fs::create_dir_all(&dir)?;
+    let marker = dir.join(format!("{:032x}.live", 1));
+    let file = fs::File::create(&marker)?;
+    file.set_len(2)?;
+    file.set_modified(SystemTime::now() + Duration::from_secs(365 * 86_400))?;
+    drop(file);
+
+    let counts = ConnectionSummary::collect([&paths]);
+    assert_eq!(counts.used, 0);
+    assert_eq!(counts.stale, 0);
+    assert_eq!(counts.read_errors, 1);
+    assert!(marker.is_file());
+    Ok(())
+}
+
+#[test]
 fn connection_scan_bounds_large_directories_of_stray_files() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let root = real_home(&tmp)?;

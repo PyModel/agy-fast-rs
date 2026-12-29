@@ -504,6 +504,7 @@ pub(super) fn render_slices(
                     None
                 };
                 let mut has_symbol_hit = false;
+                let mut answer_bytes = 0;
                 let mut emitted_spans: HashSet<(usize, usize)> = HashSet::new();
                 for raw_query in &req.names {
                     let q_raw = js_trim(raw_query);
@@ -611,6 +612,10 @@ pub(super) fn render_slices(
                             }
                         }
                         let block_text = snippet.join("\n");
+                        if start <= end {
+                            // Only a rendered span and its preceding newline count as an answer.
+                            answer_bytes += 1 + block_text.len();
+                        }
                         if start <= end && !loaded.content_rev.is_empty() {
                             emitted_candidates.push(EmittedSpanCandidate {
                                 section_idx: section_entries.len(),
@@ -636,6 +641,9 @@ pub(super) fn render_slices(
                     format_encoding_tag(loaded.encoding),
                     loaded.revision
                 );
+                if answer_bytes > 0 {
+                    answer_bytes += full_text.len();
+                }
                 let mut alternatives = Vec::new();
                 for (index, block) in blocks.into_iter().enumerate() {
                     full_text.push('\n');
@@ -652,6 +660,7 @@ pub(super) fn render_slices(
                     loaded.record_served_bytes();
                     section_entries.push(RenderedSection::Symbols {
                         full_text,
+                        answer_bytes,
                         alternatives,
                     });
                 } else {
@@ -722,9 +731,14 @@ pub(super) fn render_slices(
         };
     }
 
-    crate::utils::telemetry::record_raw_bytes_at_least(
-        u64::try_from(raw_bytes).unwrap_or(u64::MAX),
-    );
+    // A clipped diagnostic is not saved file content, even if the whole reply spills to disk.
+    let answer_bytes = section_entries
+        .iter()
+        .map(RenderedSection::answer_bytes)
+        .filter(|&bytes| bytes != 0)
+        .reduce(|total, bytes| total + separator.len() + bytes)
+        .unwrap_or(0);
+    crate::utils::telemetry::record_slice_answer_bytes(answer_bytes);
     crate::utils::telemetry::record_wire_clamped();
 
     let has_slices_or_symbols = !slices.is_empty() || !symbol_requests.is_empty();
@@ -849,6 +863,7 @@ pub(super) fn render_slices(
                 RenderedSection::Symbols {
                     full_text,
                     alternatives,
+                    ..
                 } if exceeds_budget => fit_symbols(full_text, alternatives, c_budget, b_budget),
                 other => {
                     if is_outline_section && exceeds_budget {

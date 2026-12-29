@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -222,13 +222,37 @@ impl UpdateStatePatch {
     }
 }
 
+/// Paths for an updater cache and its installation state.
+///
+/// ```
+/// use agy_fast::phase2::updater::UpdaterPaths;
+/// use std::path::PathBuf;
+///
+/// let cache_dir = PathBuf::from("cache");
+/// let paths = UpdaterPaths {
+///     state_file: cache_dir.join("update-state.json"),
+///     config_file: cache_dir.join("config.json"),
+///     lock_file: cache_dir.join("update.lock"),
+///     cache_dir,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdaterPaths {
     pub cache_dir: PathBuf,
     pub state_file: PathBuf,
     pub config_file: PathBuf,
     pub lock_file: PathBuf,
-    pub(crate) default_installs_parent: Option<PathBuf>,
+}
+
+impl UpdaterPaths {
+    pub(crate) fn default_installs_parent(&self) -> Option<&Path> {
+        // A custom cache holds state directly, even if its own path ends in installs/<id>.
+        // Only the default layout creates both files below the cache root.
+        let state_dir = self.state_file.parent()?;
+        let parent = state_dir.parent()?;
+        (self.lock_file.parent() == Some(state_dir) && parent == self.cache_dir.join("installs"))
+            .then_some(parent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -222,6 +222,62 @@ fn prune_legacy_preserves_corrupt_and_oversized_lines_and_suppresses_hint() -> T
 }
 
 #[test]
+fn malformed_legacy_rows_survive_pruning_verbatim() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let store = home.path().join("store");
+    fs::create_dir(&store)?;
+    let active = store.join(ACTIVE_SEGMENT_NAME);
+    let malformed =
+        b"{\"v\":1,\"tool\":\"\xff\"}\r\n{\"v\":2,\"extra\":[\"\\ud800\"]}\n{\"v\":1,\"v\":3}\n";
+    fs::write(&active, [b"{\"v\":1}\n".as_slice(), malformed].concat())?;
+    let hooks = store.join(HOOK_ATTRIBUTION_SEGMENT_NAME);
+    let invalid_hook = b"{\"v\":2,\"extra\":{\"name\":\"\xff\"}}";
+    fs::write(&hooks, invalid_hook)?;
+
+    let before = agy(home.path())
+        .args(["telemetry", "summary", "--json"])
+        .output_busy_retry()?;
+    let summary: Value = serde_json::from_slice(&before.stdout)?;
+    let output = agy(home.path())
+        .args(["telemetry", "prune", "--legacy", "--json"])
+        .output_busy_retry()?;
+    let report = assert_json_ok(&output)?;
+    assert_eq!(fs::read(&active)?, malformed);
+    assert_eq!(fs::read(&hooks)?, invalid_hook);
+    assert_eq!(report["removedLegacyLines"], 1);
+    assert_eq!(report["removedFiles"], 0);
+    assert_eq!(summary["summary"]["corruptLines"], 4);
+    assert_eq!(summary["summary"]["unsupportedLines"], 1);
+    assert!(!String::from_utf8_lossy(&before.stderr).contains("prune --legacy"));
+    Ok(())
+}
+
+#[test]
+fn schema_hint_distinguishes_legacy_and_newer_stores() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let primary = home.path().join(".gemini/cache/agy-fast/telemetry");
+    let isolated_home = home.path().join("isolated");
+    let isolated = isolated_home.join("cache/agy-fast/telemetry");
+    fs::create_dir_all(&primary)?;
+    fs::create_dir_all(&isolated)?;
+    let newer = json!({"v": TELEMETRY_SCHEMA_VERSION + 1});
+    fs::write(primary.join(ACTIVE_SEGMENT_NAME), format!("{newer}\n"))?;
+    for mixed in [false, true] {
+        if mixed {
+            fs::write(isolated.join(HOOK_ATTRIBUTION_SEGMENT_NAME), "{\"v\":1}\n")?;
+        }
+        let out = agy_multi(home.path(), &isolated_home)
+            .args(["telemetry", "summary", "--json"])
+            .output_busy_retry()?;
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert_eq!(stderr.contains("prune --legacy"), mixed, "{stderr}");
+        assert!(stderr.contains("Upgrade agy-fast"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn prune_legacy_rejects_invalid_flags_and_overrides() -> TestResult {
     let home = tempfile::tempdir()?;
     let store = home.path().join("store");

@@ -95,9 +95,9 @@ pub(super) fn ensure_updater_state_dir(
     paths: &UpdaterPaths,
     dir: &Path,
 ) -> Result<PathBuf, String> {
-    if let Some(ref installs_dir) = paths.default_installs_parent {
+    if let Some(installs_dir) = paths.default_installs_parent() {
         // Tighten a pre-existing `installs/` parent too; `create_strict_dir_0700` only chmods its target.
-        let parent_strict = [paths.cache_dir.clone(), installs_dir.clone()];
+        let parent_strict = [paths.cache_dir.clone(), installs_dir.to_path_buf()];
         create_strict_dir_0700(installs_dir, &parent_strict).ok_or_else(|| {
             format!(
                 "Refusing to access unsafe or non-owned cache directory: {}",
@@ -106,7 +106,7 @@ pub(super) fn ensure_updater_state_dir(
         })?;
         let state_strict = [
             paths.cache_dir.clone(),
-            installs_dir.clone(),
+            installs_dir.to_path_buf(),
             dir.to_path_buf(),
         ];
         return create_strict_dir_0700(dir, &state_strict).ok_or_else(|| {

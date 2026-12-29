@@ -11,8 +11,9 @@ use serde::Serialize;
 
 use super::TelemetryFilter;
 use crate::phase2::installer::{agy_cli, canonicalize_entry_compare_path, config};
+use crate::utils::telemetry::storage::read_events_with_legacy_count;
 use crate::utils::telemetry::{
-    ReadEventsResult, TelemetryPaths, TelemetrySurface, read_events, resolve_telemetry_paths,
+    ReadEventsResult, TelemetryPaths, TelemetrySurface, resolve_telemetry_paths,
 };
 
 /// Fewer session starts than this say nothing about the host: one swarm run can cause them.
@@ -117,13 +118,20 @@ pub fn discover_telemetry_sources() -> Vec<TelemetrySource> {
 /// Read every discovered store.
 #[must_use]
 pub fn read_all_sources() -> Vec<SourceEvents> {
-    discover_telemetry_sources()
+    read_all_sources_with_legacy_count().0
+}
+
+pub(super) fn read_all_sources_with_legacy_count() -> (Vec<SourceEvents>, usize) {
+    let mut legacy_count = 0;
+    let stores = discover_telemetry_sources()
         .into_iter()
-        .map(|source| SourceEvents {
-            read: read_events(&source.paths),
-            source,
+        .map(|source| {
+            let (read, legacy) = read_events_with_legacy_count(&source.paths);
+            legacy_count += legacy;
+            SourceEvents { source, read }
         })
-        .collect()
+        .collect();
+    (stores, legacy_count)
 }
 
 /// Merge stores into one chronological event stream.

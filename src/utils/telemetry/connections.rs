@@ -359,8 +359,15 @@ impl ConnectionSummary {
                 self.read_errors += 1;
                 continue;
             };
-            // Treat slight future mtimes (e.g. NTP clock skew) as age 0 rather than read errors.
-            let age = modified.elapsed().unwrap_or(Duration::ZERO);
+            // Allow one refresh interval of clock skew. A larger offset cannot establish liveness.
+            let age = match modified.elapsed() {
+                Ok(age) => age,
+                Err(skew) if skew.duration() <= PULSE => Duration::ZERO,
+                Err(_) => {
+                    self.read_errors += 1;
+                    continue;
+                }
+            };
             if age >= EXPIRES {
                 self.stale += 1;
                 if reap && age >= RETAIN && fs::remove_file(entry.path()).is_ok() {

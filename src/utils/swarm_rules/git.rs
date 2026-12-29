@@ -88,15 +88,7 @@ pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepo
                 if common != gd && (!is_real_dir(&common) || !is_valid_git_head(&common)) {
                     return None;
                 }
-                let info_dir = common.join("info");
-                if is_invalid_optional_entry(&info_dir, true) {
-                    return None;
-                }
-                if is_real_dir(&info_dir)
-                    && is_invalid_optional_entry(&info_dir.join("exclude"), false)
-                {
-                    return None;
-                }
+                // A bad exclude path must not bypass the index check. Validate it at use.
                 return Some(GitRepoInfo {
                     repo_root: current,
                     git_common_dir: common,
@@ -163,7 +155,7 @@ pub(super) async fn is_git_tracked_file(repo_root: &Path, rel_posix: &str) -> Tr
     TrackedState::Unknown
 }
 
-pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std::io::Result<()> {
+fn stage_file(file_path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile> {
     let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let base = file_path
         .file_name()
@@ -181,7 +173,63 @@ pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std
     if let Some(perms) = existing_perms {
         let _ = tmp.as_file().set_permissions(perms);
     }
+    Ok(tmp)
+}
+
+pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std::io::Result<()> {
+    let tmp = stage_file(file_path, content)?;
     tmp.persist(file_path).map(|_| ()).map_err(|e| e.error)
+}
+
+/// The state lock coordinates our own writers, but editors do not take that lock.
+pub(super) fn write_rules_if_unchanged(
+    path: &Path,
+    previous: Option<&str>,
+    content: &str,
+) -> std::io::Result<()> {
+    let tmp = stage_file(path, content)?;
+    if let Some(previous) = previous {
+        let current =
+            read_regular_file_nofollow_bounded(path, super::ANTIGRAVITY_RULE_CAP_BYTES, false)?;
+        if current != previous.as_bytes() {
+            return Err(std::io::Error::other("workspace rules changed during sync"));
+        }
+        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+    } else {
+        tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
+    }
+}
+
+pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult {
+    ExcludeEntryResult {
+        exclude_path: common_dir.join("info/exclude"),
+        entry: format!("/{}", rel.trim_start_matches('/')),
+        added: false,
+    }
+}
+
+/// Recover a missing registration without adding an exclusion for a user's own file.
+pub(super) fn managed_exclude_entry(target: &ExcludeEntryResult) -> bool {
+    if !is_safe_git_exclude_path(&target.exclude_path) {
+        return false;
+    }
+    let Ok(raw) = read_regular_file_nofollow_bounded(
+        &target.exclude_path,
+        SWARM_RULES_TARGET_MAX_BYTES,
+        false,
+    ) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END).is_some_and(
+        |(start, end)| {
+            text[start..end]
+                .lines()
+                .any(|line| line.trim() == target.entry)
+        },
+    )
 }
 
 pub(super) fn ensure_git_info_exclude_entry_sync(
@@ -194,9 +242,12 @@ pub(super) fn ensure_git_info_exclude_entry_sync(
     if !is_real_dir(git_common_dir) {
         return None;
     }
-    let entry = format!("/{}", rel_posix_path.trim_start_matches('/'));
+    let ExcludeEntryResult {
+        exclude_path,
+        entry,
+        ..
+    } = exclude_target(git_common_dir, rel_posix_path);
     let info_dir = git_common_dir.join("info");
-    let exclude_path = info_dir.join("exclude");
 
     match std::fs::symlink_metadata(&info_dir) {
         Ok(info_meta) => {
@@ -320,7 +371,7 @@ pub(crate) fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
     (updated != raw, updated)
 }
 
-fn is_safe_git_exclude_path(exclude_path: &Path) -> bool {
+pub(crate) fn is_safe_git_exclude_path(exclude_path: &Path) -> bool {
     if exclude_path.file_name() != Some(OsStr::new("exclude")) {
         return false;
     }
@@ -340,26 +391,25 @@ fn is_safe_git_exclude_path(exclude_path: &Path) -> bool {
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
-/// Takes back an entry that [`ensure_git_info_exclude_entry`] added.
-pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) {
+/// Returns false if cleanup must retry this entry.
+pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) -> bool {
     if !is_safe_git_exclude_path(&added.exclude_path) {
-        return;
+        return !path_present_or_unreadable(&added.exclude_path);
     }
     let Ok(bytes) = read_regular_file_nofollow_bounded(
         &added.exclude_path,
         SWARM_RULES_TARGET_MAX_BYTES,
         false,
     ) else {
-        return;
+        return false;
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        return;
+        return false;
     };
     let (changed, next) = strip_exclude_entry(&text, &added.entry);
-    if changed && is_safe_git_exclude_path(&added.exclude_path) {
-        // The entry is harmless, so a failure here needs no report.
-        let _ = write_file_atomically_sync(&added.exclude_path, &next);
-    }
+    !changed
+        || (is_safe_git_exclude_path(&added.exclude_path)
+            && write_file_atomically_sync(&added.exclude_path, &next).is_ok())
 }
 
 fn is_missing_path(path: &str) -> bool {
@@ -477,22 +527,28 @@ pub(super) fn prune_stale_tracked_entries_sync(
         }
     }
     for entry in dead {
-        let (Some(ep), Some(ee)) = (entry.exclude_path, entry.exclude_entry) else {
+        let (Some(ep), Some(ee)) = (
+            entry.exclude_path.as_deref(),
+            entry.exclude_entry.as_deref(),
+        ) else {
             continue;
         };
         let trimmed = ee.trim();
         if ep.is_empty() || trimmed.is_empty() {
             continue;
         }
-        let key = (path_compare_key(&ep), trimmed.to_owned());
+        let key = (path_compare_key(ep), trimmed.to_owned());
         if kept_excludes.insert(key) {
             let exclude_path = PathBuf::from(ep);
-            if !has_live_worktree_using_exclude_entry(&exclude_path, trimmed) {
-                remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
+            if has_live_worktree_using_exclude_entry(&exclude_path, trimmed)
+                || !remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
                     exclude_path,
                     entry: trimmed.to_owned(),
                     added: false,
-                });
+                })
+            {
+                // Keep one owner for a later retry, including during transient read/write errors.
+                surviving.push(entry);
             }
         }
     }
@@ -515,6 +571,44 @@ pub async fn ensure_git_info_exclude_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_exclude_cleanup_keeps_one_retry_until_removal_succeeds() -> std::io::Result<()> {
+        let repo = tempfile::tempdir()?;
+        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
+        let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
+            .ok_or_else(|| std::io::Error::other("no entry added"))?;
+        let original = std::fs::read(&added.exclude_path)?;
+        let gone = repo.path().join("gone");
+        let entry = SwarmRulesTrackedEntry {
+            workspace_dir: gone.to_string_lossy().into_owned(),
+            file_path: gone.join("GEMINI.md").to_string_lossy().into_owned(),
+            created_file: true,
+            exclude_path: Some(added.exclude_path.to_string_lossy().into_owned()),
+            exclude_entry: Some(added.entry),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        std::fs::write(&added.exclude_path, [0xff])?;
+        let pending = prune_stale_tracked_entries_sync(vec![entry.clone(), entry.clone()], None);
+        assert_eq!(pending, [entry]);
+        assert_eq!(std::fs::read(&added.exclude_path)?, [0xff]);
+        std::fs::write(&added.exclude_path, original)?;
+        assert_eq!(prune_stale_tracked_entries_sync(pending, None).len(), 0);
+        assert_eq!(std::fs::read_to_string(&added.exclude_path)?, "");
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_or_new_workspace_file_survives_a_stale_write() -> std::io::Result<()> {
+        let repo = tempfile::tempdir()?;
+        let path = repo.path().join("GEMINI.md");
+        std::fs::write(&path, "new note")?;
+        for snapshot in [Some("old note"), None] {
+            assert!(write_rules_if_unchanged(&path, snapshot, "generated").is_err());
+            assert_eq!(std::fs::read_to_string(&path)?, "new note");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_removed_exclude_entry_leaves_the_other_lines() -> std::io::Result<()> {
