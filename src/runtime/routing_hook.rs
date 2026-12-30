@@ -29,7 +29,8 @@ use crate::utils::fs_utils::{
     create_strict_dir_0700, open_append_nofollow, read_regular_file_nofollow_bounded,
     resolve_agy_fast_cache_dir, verify_real_dir_owned,
 };
-use crate::utils::plan_mode;
+use crate::utils::mcp_identity::LAZY_CALL;
+use crate::utils::plan_mode::PlanAccess;
 use crate::utils::saved_settings::saved_setting;
 use crate::utils::session_workspace::is_subagent_session;
 use crate::utils::swarm_rules::resolve_swarm_cli_command;
@@ -118,10 +119,14 @@ fn post_tool_outcomes(payload: &Value) -> impl Iterator<Item = &Value> {
     )
 }
 
-fn has_error_field(outcome: &Value) -> bool {
+fn has_error_field(outcome: &Value, routing: Observed) -> bool {
     match outcome.get("error") {
         None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::String(s)) => match s.trim() {
+            "" => false,
+            "exit status 1" if routing == Observed::Search => false,
+            _ => true,
+        },
         Some(Value::Bool(true)) => true,
         Some(Value::Object(map)) => !map.is_empty(),
         Some(Value::Array(arr)) => !arr.is_empty(),
@@ -133,13 +138,13 @@ fn has_error_field(outcome: &Value) -> bool {
 // data. Antigravity CLI 1.6.5 `PostToolUse` stdin sends top-level `error` only
 // on failure and omits tool results/status, so missing outcome fields remain
 // `HookOutcome::Unknown` rather than guessing `Success`.
-fn observed_outcome(payload: &Value) -> HookOutcome {
+fn observed_outcome(payload: &Value, routing: Observed) -> HookOutcome {
     let mut success = false;
     let mut malformed = false;
     for result in post_tool_outcomes(payload)
         .flat_map(|outer| std::iter::once(outer).chain(outer.get("result")))
     {
-        if has_error_field(result) {
+        if has_error_field(result, routing) {
             return HookOutcome::Failed;
         }
         if let Some(status) = result.get("status").and_then(Value::as_str).map(str::trim) {
@@ -147,6 +152,7 @@ fn observed_outcome(payload: &Value) -> HookOutcome {
                 "failed",
                 "error",
                 "denied",
+                "blocked",
                 "cancelled",
                 "canceled",
                 "timeout",
@@ -182,11 +188,13 @@ fn observed_outcome(payload: &Value) -> HookOutcome {
                 Value::Null => {}
                 Value::Number(n) => match n.as_f64() {
                     Some(0.0) => success = true,
+                    Some(1.0) if routing == Observed::Search => {}
                     Some(value) if value.fract() == 0.0 => return HookOutcome::Failed,
                     _ => malformed = true,
                 },
                 Value::String(s) => match s.trim().parse::<i64>() {
                     Ok(0) => success = true,
+                    Ok(1) if routing == Observed::Search => {}
                     Ok(_) => return HookOutcome::Failed,
                     Err(_) => malformed = true,
                 },
@@ -297,7 +305,7 @@ fn record(conversation: &str, marker: u8) -> bool {
 fn cli_reminder_text(searches: usize, cli: &str) -> String {
     let text = |cli: &str| {
         format!(
-            "agy-fast: {searches} shell searches since its last use. Put the next searches and git reads in one command: `{cli} search --text foo --symbol Bar --git \"log -5\"`. Read files with `read_file`."
+            "agy-fast: {searches} shell searches since its last use. If allowed, batch searches and git reads: `{cli} search --text foo --symbol Bar --git \"log -5\"`. Read files with `read_file`."
         )
     };
     let full = text(cli);
@@ -306,7 +314,7 @@ fn cli_reminder_text(searches: usize, cli: &str) -> String {
     }
     // Keep a long path if any text can hold it: it means that the bare name is not on `PATH`.
     let short = format!(
-        "agy-fast: {searches} shell searches. Batch them: `{cli} search --text foo --git \"log -5\"`."
+        "agy-fast: {searches} shell searches. If allowed: `{cli} search --text foo --git \"log -5\"`."
     );
     if short.len() < MAX_REMINDER_BYTES {
         return short;
@@ -316,7 +324,7 @@ fn cli_reminder_text(searches: usize, cli: &str) -> String {
 
 fn reminder_text(searches: usize, cli: &str) -> String {
     let with_cli = format!(
-        "agy-fast: {searches} shell searches since its last use. Put the next searches and git reads in one `batch_search` call (`queries`; `cwd` for another repo) and read files with `read_file`. No MCP tools? Run `{cli} search --text foo --git \"log -5\"`."
+        "agy-fast: {searches} shell searches since its last use. Batch independent searches and git reads in one `batch_search` call (queries, cwd). {LAZY_CALL} If MCP is absent and shell allowed: `{cli} search --text foo --git \"log -5\"`."
     );
     if with_cli.len() < MAX_REMINDER_BYTES {
         return with_cli;
@@ -327,7 +335,7 @@ fn reminder_text(searches: usize, cli: &str) -> String {
         return short_cli;
     }
     format!(
-        "agy-fast: {searches} shell searches. Batch next searches and git reads in `batch_search`, and read files with `read_file`."
+        "agy-fast: {searches} shell searches. Batch independent searches and git reads in one `batch_search` call. {LAZY_CALL}"
     )
 }
 
@@ -493,7 +501,7 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         // A refused call ends a headless run, so a session that can get one gets no advice to try.
         // An earlier call proves nothing: outside plan mode, a headless run approves it without a
         // rule.
-        if plan_mode::may_refuse_calls(payload) {
+        if !PlanAccess::detect(payload).suggest_reads() {
             return EMPTY.into();
         }
         // Record the reminder before showing it, so a failed write cannot repeat it every call.
@@ -513,11 +521,10 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     else {
         return EMPTY.into();
     };
-    let refused_in_plan_mode = match due.kind {
-        streak::StreakKind::Read => plan_mode::may_refuse_calls(payload),
-        streak::StreakKind::Edit => plan_mode::plan_notice(payload).is_some(),
-    };
-    if refused_in_plan_mode {
+    let access = PlanAccess::detect(payload);
+    if !access.suggest_reads()
+        || (due.kind == streak::StreakKind::Edit && access != PlanAccess::Normal)
+    {
         return EMPTY.into();
     }
     // Record the reminder before showing it, so a failed write cannot repeat it every call.
@@ -526,12 +533,7 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     }
     streak::save_anchor(state_dir(false).as_deref(), conversation, due.next_anchor);
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
-    let text = streak::reminder_text(
-        due.kind,
-        due.count,
-        &cli,
-        session_lacks_mcp(payload, &markers),
-    );
+    let text = streak::reminder_text(due, &cli, session_lacks_mcp(payload, &markers));
     inject("routing_reminder", &text, payload, started)
 }
 
@@ -550,15 +552,12 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
                 return EMPTY.into();
             };
             let (routing, attribution) = observe(call, &workspace_of(payload));
+            // Search exit 1 can mean no matches. Explicit errors still take precedence.
+            let outcome = observed_outcome(payload, routing);
             if let Some(observed) = attribution {
-                let outcome = observed_outcome(payload);
                 emit_hook_tool_attribution(payload, &observed, outcome);
-                if outcome == HookOutcome::Failed {
-                    return EMPTY.into();
-                }
             }
-            // A shell search with no matches can exit 1 and still count for routing.
-            if post_tool_outcomes(payload).any(is_error_status) {
+            if outcome == HookOutcome::Failed {
                 return EMPTY.into();
             }
             let marker = match routing {
@@ -789,7 +788,10 @@ mod tests {
                 "args": {}
             }
         });
-        assert_eq!(observed_outcome(&omitted), HookOutcome::Unknown);
+        assert_eq!(
+            observed_outcome(&omitted, Observed::AgyFastMcp),
+            HookOutcome::Unknown
+        );
 
         let failed = json!({
             "hookEventName": "PostToolUse",
@@ -802,6 +804,9 @@ mod tests {
                 "args": {"CommandLine": "agy-fast-mcp --cli search --text x"}
             }
         });
-        assert_eq!(observed_outcome(&failed), HookOutcome::Failed);
+        assert_eq!(
+            observed_outcome(&failed, Observed::AgyFastMcp),
+            HookOutcome::Failed
+        );
     }
 }

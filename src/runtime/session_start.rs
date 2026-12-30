@@ -19,7 +19,7 @@ use crate::utils::host_compat::{
     resolve_host_compat,
 };
 use crate::utils::output_filter::truncate_with_byte_notice;
-use crate::utils::plan_mode;
+use crate::utils::plan_mode::PlanAccess;
 use crate::utils::session_workspace::{is_subagent_session, resolve_session_workspace_dir};
 use crate::utils::snapshot::{
     SessionSnapshot, SnapshotOptions, build_session_snapshot,
@@ -355,7 +355,7 @@ async fn run_session_start_with_read(
     let rules_dir = workspace_dir.clone();
     let updater_prep_fut = async {
         if is_subagent {
-            return None;
+            return (false, None);
         }
         let updater_plugin_dir = plugin_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -366,26 +366,31 @@ async fn run_session_start_with_read(
             );
             let env = current_env();
             let settings = resolve_updater_settings(&env);
+            let lazy = settings.tool_loading == crate::phase2::updater::ToolLoadingMode::Lazy;
             if settings.mode == AutoUpdateMode::Off {
-                return None;
+                return (lazy, None);
             }
             let current_version = read_installed_version(&updater_plugin_dir);
             if claim_background_check(&settings, &updater_plugin_dir, &current_version, &env) {
                 let _ = spawn_background_update_check(&updater_plugin_dir, &env);
             }
-            Some((updater_plugin_dir, env, current_version))
+            (lazy, Some((updater_plugin_dir, env, current_version)))
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_default()
     };
 
     let transcript_path = pick_str_field(payload, "transcriptPath", "transcript_path");
     let artifact_directory_path =
         pick_str_field(payload, "artifactDirectoryPath", "artifact_directory_path");
     let model_name = pick_str_field(payload, "modelName", "model_name");
+    let access = PlanAccess::detect(payload);
+    let plan = access != PlanAccess::Normal;
     let compat_notice_fut = async move {
         tokio::task::spawn_blocking(move || {
+            if plan {
+                return None;
+            }
             let config_edits_format = read_saved_edits_format_sync(None);
             let host_compat = resolve_host_compat(&HostSignals {
                 client_name: None,
@@ -407,7 +412,7 @@ async fn run_session_start_with_read(
     let swarm_ws = workspace_dir.clone();
     let swarm_plugin = plugin_dir.clone();
     // A plan-mode session must not change the workspace.
-    let sync_swarm_rules = !is_subagent && !plan_mode::is_plan_prompt(payload);
+    let sync_swarm_rules = !is_subagent && !plan;
     let swarm_fut = async move {
         if sync_swarm_rules {
             let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
@@ -420,7 +425,7 @@ async fn run_session_start_with_read(
         }
     };
 
-    let (snapshot_opt, oversized_rule_res, updater_prep, compat_notice, ()) = tokio::join!(
+    let (snapshot_opt, oversized_rule_res, (lazy_tools, updater_prep), compat_notice, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
         updater_prep_fut,
@@ -445,13 +450,21 @@ async fn run_session_start_with_read(
         None
     };
 
-    let plan_notice = plan_mode::plan_notice(payload).map(str::to_owned);
+    let plan_notice = access.notice().map(str::to_owned);
+    let discovery = (access.suggest_reads() && lazy_tools)
+        .then(|| crate::utils::mcp_identity::LAZY_CALL.to_owned());
 
-    let notices: Vec<String> = [plan_notice, rule_limit_notice, compat_notice, update_notice]
-        .into_iter()
-        .flatten()
-        .filter(|notice| !notice.is_empty())
-        .collect();
+    let notices: Vec<String> = [
+        plan_notice,
+        rule_limit_notice,
+        discovery,
+        compat_notice,
+        update_notice,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|notice| !notice.is_empty())
+    .collect();
     let (message_text, truncated) = assemble_message(snapshot_opt, &notices);
     if message_text.is_empty() {
         write_payload("{}\n");

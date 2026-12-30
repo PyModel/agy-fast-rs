@@ -121,31 +121,45 @@ pub(crate) fn missing_plan_rules(app_dir: &Path) -> Option<Vec<String>> {
     )
 }
 
-fn plan_session_permissions(payload: &Value) -> Option<Permissions> {
-    if !is_plan_prompt(payload) {
-        return None;
+/// An unreadable plan profile is not evidence of approval or denial.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanAccess {
+    Normal,
+    Unknown,
+    Unapproved,
+    ReadOnly,
+    Approved,
+}
+
+impl PlanAccess {
+    pub(crate) fn detect(payload: &Value) -> Self {
+        if !is_plan_prompt(payload) {
+            return Self::Normal;
+        }
+        let permissions = payload
+            .get("transcriptPath")
+            .or_else(|| payload.get("transcript_path"))
+            .and_then(Value::as_str)
+            .and_then(|path| cli_app_dir(Path::new(path)))
+            .and_then(Permissions::load);
+        match permissions {
+            None => Self::Unknown,
+            Some(p) if !p.refused(&READ_ONLY_TOOLS).is_empty() => Self::Unapproved,
+            Some(p) if !p.refused(&ACTING_TOOLS).is_empty() => Self::ReadOnly,
+            Some(_) => Self::Approved,
+        }
     }
-    let transcript = payload
-        .get("transcriptPath")
-        .or_else(|| payload.get("transcript_path"))
-        .and_then(Value::as_str)?;
-    Permissions::load(cli_app_dir(Path::new(transcript))?)
-}
 
-/// Whether `agy` can refuse a read-only agy-fast call of the plan-mode CLI session behind `payload`.
-pub(crate) fn may_refuse_calls(payload: &Value) -> bool {
-    plan_session_permissions(payload).is_some_and(|p| !p.refused(&READ_ONLY_TOOLS).is_empty())
-}
+    pub(crate) fn suggest_reads(self) -> bool {
+        matches!(self, Self::Normal | Self::ReadOnly | Self::Approved)
+    }
 
-/// What a plan-mode CLI session must know about refused agy-fast calls.
-pub(crate) fn plan_notice(payload: &Value) -> Option<&'static str> {
-    let permissions = plan_session_permissions(payload)?;
-    if !permissions.refused(&READ_ONLY_TOOLS).is_empty() {
-        Some(UNAPPROVED_NOTICE)
-    } else if !permissions.refused(&ACTING_TOOLS).is_empty() {
-        Some(READ_ONLY_NOTICE)
-    } else {
-        None
+    pub(crate) fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Unapproved => Some(UNAPPROVED_NOTICE),
+            Self::ReadOnly => Some(READ_ONLY_NOTICE),
+            _ => None,
+        }
     }
 }
 
