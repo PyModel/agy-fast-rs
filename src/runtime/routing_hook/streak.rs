@@ -2,7 +2,7 @@
 //!
 //! Runs inside the existing `PreInvocation` hook without adding any `PostToolUse` matchers in
 //! `hooks.json`. Reads at most [`STREAK_TAIL_BYTES`] from the tail of `transcriptPath` (fail-open
-//! on missing, symlinked, or unreadable files), skips `GENERIC` tool result lines via fast byte
+//! on missing, symlinked, or unreadable files), skips ordinary `GENERIC` tool results via fast byte
 //! prefiltering, and tracks a per-conversation byte-offset anchor (`<conversation>.streak`) so the
 //! same streak never fires twice and later thresholds double alongside shell-search reminders.
 
@@ -42,20 +42,26 @@ pub(super) struct StreakAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DueStreak {
     pub(super) kind: StreakKind,
-    pub(super) count: usize,
+    count: usize,
+    missing_path: bool,
     pub(super) next_anchor: StreakAnchor,
 }
 
-/// Zero-allocation detector for `SYSTEM_MESSAGE` steps emitted by `agy-fast`.
+/// Inspect only fixed markers. Never copy transcript paths or result text into prompts.
 #[derive(Default)]
-struct AgyFastContent(bool);
+enum TailContent {
+    #[default]
+    Other,
+    Reminder,
+    MissingFile,
+}
 
-impl<'de> Deserialize<'de> for AgyFastContent {
+impl<'de> Deserialize<'de> for TailContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct ContentVisitor;
 
         impl<'de> Visitor<'de> for ContentVisitor {
-            type Value = AgyFastContent;
+            type Value = TailContent;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("any JSON value")
@@ -63,43 +69,49 @@ impl<'de> Deserialize<'de> for AgyFastContent {
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 let trimmed = v.trim_start();
-                Ok(AgyFastContent(
-                    trimmed.starts_with("agy-fast:") || trimmed.starts_with("[agy-fast"),
-                ))
+                Ok(
+                    if trimmed.starts_with("agy-fast:") || trimmed.starts_with("[agy-fast") {
+                        TailContent::Reminder
+                    } else if trimmed.trim_end().ends_with("file does not exist") {
+                        TailContent::MissingFile
+                    } else {
+                        TailContent::Other
+                    },
+                )
             }
 
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(AgyFastContent(false))
+                Ok(TailContent::Other)
             }
         }
 
@@ -114,7 +126,7 @@ struct TailStep<'a> {
     #[serde(default, borrow)]
     status: Option<Cow<'a, str>>,
     #[serde(default)]
-    content: AgyFastContent,
+    content: TailContent,
     #[serde(default)]
     tool_calls: Option<Vec<TailToolCall<'a>>>,
 }
@@ -263,7 +275,9 @@ fn classify_tool_name(name: Option<&str>) -> Option<StreakKind> {
     }
 }
 
-fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize)> {
+fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize, bool)> {
+    let mut pending_missing = false;
+    let mut missing_path = false;
     let mut active: Option<StreakKind> = None;
     let mut count = 0usize;
 
@@ -276,6 +290,7 @@ fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize)> {
             && memchr::memmem::find(line, b"USER_INPUT").is_none()
             && memchr::memmem::find(line, b"CHECKPOINT").is_none()
             && memchr::memmem::find(line, b"SYSTEM_MESSAGE").is_none()
+            && memchr::memmem::find(line, b"file does not exist").is_none()
         {
             continue;
         }
@@ -284,8 +299,12 @@ fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize)> {
         };
         match step.step_type.as_deref() {
             Some("USER_INPUT" | "CHECKPOINT") => break,
+            Some("GENERIC") => {
+                pending_missing |= step.status.as_deref() == Some("ERROR")
+                    && matches!(step.content, TailContent::MissingFile);
+            }
             Some("SYSTEM_MESSAGE") => {
-                if step.content.0 {
+                if matches!(step.content, TailContent::Reminder) {
                     break;
                 }
             }
@@ -300,6 +319,13 @@ fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize)> {
                 let calls = step.tool_calls.as_deref().unwrap_or(&[]);
                 if calls.is_empty() {
                     break;
+                }
+                // Tool results have no call IDs. Only attribute errors to an all-read turn.
+                if pending_missing {
+                    missing_path |= calls
+                        .iter()
+                        .all(|call| call.name.as_deref() == Some("read_file"));
+                    pending_missing = false;
                 }
                 for call in calls.iter().rev() {
                     let Some(kind) = classify_tool_name(call.name.as_deref()) else {
@@ -319,7 +345,7 @@ fn detect_streak_in_tail(tail: &[u8]) -> Option<(StreakKind, usize)> {
         }
     }
 
-    active.map(|kind| (kind, count))
+    active.map(|kind| (kind, count, kind == StreakKind::Read && missing_path))
 }
 
 /// Inspects the bounded transcript tail for a due consecutive `read_file` (3+) or `edit_file` (2+)
@@ -361,8 +387,13 @@ pub(super) fn detect_due_streak(
         buf.as_slice()
     };
 
-    let (kind, count) = detect_streak_in_tail(slice)?;
-    if count < required_threshold(kind, reminders) {
+    let (kind, count, missing_path) = detect_streak_in_tail(slice)?;
+    // Long parallel reads can burn all three reminders before a missing path surfaces.
+    // Keep the final slot for a different operation or actionable failure evidence.
+    if reminders >= super::MAX_REMINDERS
+        || (kind == StreakKind::Read && !missing_path && reminders + 1 == super::MAX_REMINDERS)
+        || count < required_threshold(kind, if missing_path { 0 } else { reminders })
+    {
         return None;
     }
 
@@ -370,6 +401,7 @@ pub(super) fn detect_due_streak(
     Some(DueStreak {
         kind,
         count,
+        missing_path,
         next_anchor: StreakAnchor {
             offset: actual_end,
             head_hash,
@@ -380,79 +412,44 @@ pub(super) fn detect_due_streak(
     })
 }
 
-pub(super) fn reminder_text(kind: StreakKind, count: usize, cli: &str, lacks_mcp: bool) -> String {
-    match (kind, lacks_mcp) {
-        (StreakKind::Read, true) => {
-            let full = |c: &str| {
-                format!(
-                    "agy-fast: {count} consecutive `read_file` calls. Batch targeted symbol/outline reads in one command: `{c} slice file.rs::sym` or `{c} outline a.rs b.rs`."
-                )
-            };
-            let text = full(cli);
-            if text.len() < MAX_REMINDER_BYTES {
-                return text;
-            }
-            let short = format!(
-                "agy-fast: {count} consecutive `read_file` calls. Batch them: `{cli} slice file.rs::sym`."
-            );
-            if short.len() < MAX_REMINDER_BYTES {
-                return short;
-            }
-            full("agy-fast-mcp --cli")
-        }
-        (StreakKind::Read, false) => {
-            let full = format!(
-                "agy-fast: {count} consecutive `read_file` calls. Batch targeted symbol/outline/pack reads in one `read_slices` or `quick_outline` call (no MCP? `{cli} slice`)."
-            );
-            if full.len() < MAX_REMINDER_BYTES {
-                return full;
-            }
-            let short = format!(
-                "agy-fast: {count} consecutive `read_file` calls. Use `read_slices` / `quick_outline` or `{cli} slice`."
-            );
-            if short.len() < MAX_REMINDER_BYTES {
-                return short;
-            }
-            format!(
-                "agy-fast: {count} consecutive `read_file` calls. Batch targeted symbol/outline/pack reads in `read_slices` or `quick_outline`."
-            )
-        }
-        (StreakKind::Edit, true) => {
-            let full = |c: &str| {
-                format!(
-                    "agy-fast: {count} consecutive `edit_file` calls. Batch multi-hunk or multi-file edits in one command: `{c} edit --path file.rs --old a --new b`."
-                )
-            };
-            let text = full(cli);
-            if text.len() < MAX_REMINDER_BYTES {
-                return text;
-            }
-            let short = format!(
-                "agy-fast: {count} consecutive `edit_file` calls. Batch them: `{cli} edit --path file.rs --old a --new b`."
-            );
-            if short.len() < MAX_REMINDER_BYTES {
-                return short;
-            }
-            full("agy-fast-mcp --cli")
-        }
-        (StreakKind::Edit, false) => {
-            let full = format!(
-                "agy-fast: {count} consecutive `edit_file` calls. Batch multi-hunk or multi-file edits in one `apply_edits` call (no MCP? `{cli} edit`)."
-            );
-            if full.len() < MAX_REMINDER_BYTES {
-                return full;
-            }
-            let short = format!(
-                "agy-fast: {count} consecutive `edit_file` calls. Use `apply_edits` or `{cli} edit`."
-            );
-            if short.len() < MAX_REMINDER_BYTES {
-                return short;
-            }
-            format!(
-                "agy-fast: {count} consecutive `edit_file` calls. Batch multi-hunk or multi-file edits in one `apply_edits` call."
-            )
-        }
+pub(super) fn reminder_text(due: DueStreak, cli: &str, lacks_mcp: bool) -> String {
+    let count = due.count;
+    let (tool, guidance, command) = match due.kind {
+        StreakKind::Read if due.missing_path => (
+            "read_file",
+            "A path was missing. Stop guessing. Resolve names with `batch_search` glob queries before reading confirmed paths.",
+            r#"search --glob "*.rs""#,
+        ),
+        StreakKind::Read => (
+            "read_file",
+            "Check unknown paths by glob first. Batch short ranges in `read_slices` (lineRanges, delta:true). Use `quick_outline` for structure, parallel reads for >150 total lines.",
+            "slice a.rs:1-8 b.rs:2-9",
+        ),
+        StreakKind::Edit => (
+            "edit_file",
+            "Batch independent hunks with unique targets in one atomic `apply_edits` call.",
+            "edit --stdin",
+        ),
+    };
+    let prefix = format!("agy-fast: {count} consecutive `{tool}` calls.");
+    if !lacks_mcp {
+        return format!("{prefix} {guidance} {}", super::LAZY_CALL);
     }
+    let advice = if due.missing_path {
+        "A path was missing. Resolve names before retrying."
+    } else {
+        "Batch independent calls."
+    };
+    let action = format!("If permitted: `{cli} {command}`.");
+    let text = format!("{prefix} {advice} {action}");
+    if text.len() < MAX_REMINDER_BYTES {
+        return text;
+    }
+    let short = format!("agy-fast: {action}");
+    if short.len() < MAX_REMINDER_BYTES {
+        return short;
+    }
+    format!("{prefix} {advice}")
 }
 
 #[cfg(test)]
@@ -487,7 +484,7 @@ mod tests {
         .join("\n");
         assert_eq!(
             detect_streak_in_tail(three_reads.as_bytes()),
-            Some((StreakKind::Read, 3))
+            Some((StreakKind::Read, 3, false))
         );
 
         let two_edits = [
@@ -500,13 +497,13 @@ mod tests {
         .join("\n");
         assert_eq!(
             detect_streak_in_tail(two_edits.as_bytes()),
-            Some((StreakKind::Edit, 2))
+            Some((StreakKind::Edit, 2, false))
         );
 
         let same_turn_edits = planner(&["edit_file", "edit_file"]);
         assert_eq!(
             detect_streak_in_tail(same_turn_edits.as_bytes()),
-            Some((StreakKind::Edit, 2))
+            Some((StreakKind::Edit, 2, false))
         );
 
         // Unrelated system message does not break a streak; agy-fast system message does.
@@ -518,7 +515,7 @@ mod tests {
         .join("\n");
         assert_eq!(
             detect_streak_in_tail(with_host_sys.as_bytes()),
-            Some((StreakKind::Edit, 2))
+            Some((StreakKind::Edit, 2, false))
         );
 
         let with_agy_sys = [
@@ -529,7 +526,7 @@ mod tests {
         .join("\n");
         assert_eq!(
             detect_streak_in_tail(with_agy_sys.as_bytes()),
-            Some((StreakKind::Edit, 1))
+            Some((StreakKind::Edit, 1, false))
         );
 
         // USER_INPUT, CHECKPOINT, empty PLANNER_RESPONSE, ERROR, or other tool breaks the streak.
@@ -586,16 +583,66 @@ mod tests {
     }
 
     #[test]
+    fn reserve_last_read_reminder_for_verified_missing_file_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("transcript_full.jsonl");
+        let payload = json!({"transcriptPath": path});
+        let reads = planner(&["read_file"; 12]);
+        let missing =
+            json!({"type":"GENERIC","status":"ERROR","content":"Tool error: file does not exist"});
+        for result in [
+            generic("Tool error: file does not exist"),
+            json!({"type":"GENERIC","status":"ERROR","content":"permission denied"}).to_string(),
+        ] {
+            std::fs::write(&path, format!("{reads}\n{result}\n"))?;
+            assert!(detect_due_streak(&payload, None, "fixture", 2).is_none());
+        }
+        std::fs::write(
+            &path,
+            format!("{}\n{missing}\n", planner(&["read_file"; 3])),
+        )?;
+        let due = detect_due_streak(&payload, None, "fixture", 2).ok_or("missing file reminder")?;
+        let msg = reminder_text(due, "agy-fast-mcp --cli", false);
+        assert!(
+            msg.contains("batch_search") && msg.contains("glob") && msg.contains("call_mcp_tool")
+        );
+        assert!(!msg.contains("src/lib.rs"));
+        let cli = reminder_text(due, "agy-fast-mcp --cli", true);
+        assert!(cli.contains("search --glob") && !cli.contains("batch_search"));
+        assert!(detect_due_streak(&payload, None, "fixture", 3).is_none());
+        let mixed = planner(&["run_command", "read_file", "read_file", "read_file"]);
+        std::fs::write(&path, format!("{mixed}\n{missing}\n"))?;
+        assert!(detect_due_streak(&payload, None, "fixture", 2).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn streak_reminders_stay_compact_and_single_line_for_all_cli_lengths() {
         let long = format!("\"/{}/agy-fast-mcp\" --cli", "d".repeat(300));
         let ultra = format!("\"/{}/agy-fast-mcp\" --cli", "d".repeat(420));
         for kind in [StreakKind::Read, StreakKind::Edit] {
             for lacks_mcp in [false, true] {
                 for cli in ["agy-fast-mcp --cli", long.as_str(), ultra.as_str()] {
-                    let msg = reminder_text(kind, 4, cli, lacks_mcp);
+                    let due = DueStreak {
+                        kind,
+                        count: usize::MAX,
+                        missing_path: false,
+                        next_anchor: StreakAnchor {
+                            offset: 0,
+                            head_hash: 0,
+                            tail_hash: 0,
+                            dev: 0,
+                            ino: 0,
+                        },
+                    };
+                    let msg = reminder_text(due, cli, lacks_mcp);
                     assert!(msg.starts_with("agy-fast: "), "{msg}");
                     assert!(!msg.contains('\n'), "{msg}");
                     assert!(msg.len() < MAX_REMINDER_BYTES, "{}: {msg}", msg.len());
+                    if lacks_mcp && cli == long {
+                        assert!(msg.contains(cli) && msg.contains("permitted"), "{msg}");
+                    }
                     if lacks_mcp {
                         assert!(!msg.contains("read_slices"), "{msg}");
                         assert!(!msg.contains("quick_outline"), "{msg}");

@@ -41,14 +41,14 @@ pub fn render_compact_plugin_rules() -> String {
         "# agy-fast tool routing",
         COMPACT_RULES_MARKER,
         "",
-        "Read only needed lines. Batch each turn into one `mcp_agy-fast_fast_<tool>` call with an existing absolute `cwd`. If missing, use `call_mcp_tool` with `ServerName: \"agy-fast_fast\"`, and never open its schema files.",
+        "Glob unknown paths first. Batch independent reads in one `mcp_agy-fast_fast_<tool>` call with an existing absolute `cwd`. If missing, use `call_mcp_tool` with `ServerName: \"agy-fast_fast\", ToolName, Arguments`. Never open schema files.",
         "",
         "- 2+ searches: `batch_search {queries: [{type: text|regex|glob|fuzzy|symbol|related|bm25|impact|git, pattern, path?}]}`",
         "- 3+ or large files: `quick_outline {paths, mode: \"skeleton\"}`, ranged `read_file`; bodies/ranges/pack: `read_slices {symbols, lineRanges, delta?}` or `{pack: {query}}`.",
         "- 2+ hunks: `apply_edits {\"edits\":[{\"path\":\"a\",\"hunks\":[{\"target\":\"old\",\"replacement\":\"new\"}]},{\"path\":\"b\",\"create\":\"text\"}]}`. With `call_mcp_tool` or string schema, pass `edits` or `slices` as a JSON array string, e.g. `\"[{\\\"path\\\":\\\"b\\\",\\\"create\\\":\\\"text\\\"}]\"`. Use a unique current target. Omit `verify` unless sending a command. If edits collapse, use `edit_file`.",
         "- 2+ checks: `run_checks {commands: [{command}]}`",
         "",
-        "Tools missing: `agy-fast-mcp --cli search --text foo --git \"status --short\"`, `agy-fast-mcp --cli pack \"q\"`, `outline a b`, `check \"c1\" \"c2\"`. Never write in Plan Mode.",
+        "Tools missing and CLI allowed: `agy-fast-mcp --cli search --text foo --git \"status --short\"`, `agy-fast-mcp --cli pack \"q\"`, `outline a b`, `check \"c1\" \"c2\"`. Never write in Plan Mode.",
         "",
     ]
     .join("\n")
