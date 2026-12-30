@@ -5,7 +5,8 @@ Branch `fix/session-routing` starts at `e21914a`. Preserve permission boundaries
 - [x] F01–F07. Show the lazy call fields, batch independent reads, and keep a reminder available for missing paths. Verify the reminder cap and both rule profiles.
 - [x] F08–F09. Count an adjacent host echo once. Exclude denied and failed searches while preserving no-match results.
 - [x] F10–F11. Verify stale leases stay outside active counts. Retain strict coverage for legacy records that lack current attribution fields.
-- [x] V01. The full gate passed with 1,018 tests and zero skips. The release build passed. Track hosted evidence on the PR.
+- [x] V01. The full gate passed with 1,020 tests and zero skips. Track the release build and hosted evidence on the PR.
+- [x] R01–R03. Count an EOF identified only by the host. Keep the permission condition and resolved path when shortening reminders.
 
 A host can withhold tools or refuse a command. Only a new host session can establish whether the model used the suggested tools.
 

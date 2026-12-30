@@ -440,13 +440,16 @@ pub(super) fn reminder_text(due: DueStreak, cli: &str, lacks_mcp: bool) -> Strin
     } else {
         "Batch independent calls."
     };
-    let message = |bin: &str| format!("{prefix} {advice} If permitted: `{bin} {command}`.");
-    let text = message(cli);
+    let action = format!("If permitted: `{cli} {command}`.");
+    let text = format!("{prefix} {advice} {action}");
     if text.len() < MAX_REMINDER_BYTES {
-        text
-    } else {
-        message("agy-fast-mcp --cli")
+        return text;
     }
+    let short = format!("agy-fast: {action}");
+    if short.len() < MAX_REMINDER_BYTES {
+        return short;
+    }
+    format!("{prefix} {advice}")
 }
 
 #[cfg(test)]
@@ -637,6 +640,9 @@ mod tests {
                     assert!(msg.starts_with("agy-fast: "), "{msg}");
                     assert!(!msg.contains('\n'), "{msg}");
                     assert!(msg.len() < MAX_REMINDER_BYTES, "{}: {msg}", msg.len());
+                    if lacks_mcp && cli == long {
+                        assert!(msg.contains(cli) && msg.contains("permitted"), "{msg}");
+                    }
                     if lacks_mcp {
                         assert!(!msg.contains("read_slices"), "{msg}");
                         assert!(!msg.contains("quick_outline"), "{msg}");

@@ -329,10 +329,15 @@ fn reminder_text(searches: usize, cli: &str) -> String {
     if with_cli.len() < MAX_REMINDER_BYTES {
         return with_cli;
     }
-    let short_cli =
-        format!("agy-fast: {searches} shell searches. Use `batch_search` or `{cli} search`.");
-    if short_cli.len() < MAX_REMINDER_BYTES {
-        return short_cli;
+    let prefix = format!("agy-fast: {searches} shell searches. Use `batch_search`.");
+    let fallback = format!("No MCP, shell allowed? `{cli} search`.");
+    let short = format!("{prefix} {LAZY_CALL} {fallback}");
+    if short.len() < MAX_REMINDER_BYTES {
+        return short;
+    }
+    let minimal = format!("agy-fast: {searches} shell searches. batch_search. {fallback}");
+    if minimal.len() < MAX_REMINDER_BYTES {
+        return minimal;
     }
     format!(
         "agy-fast: {searches} shell searches. Batch independent searches and git reads in one `batch_search` call. {LAZY_CALL}"
@@ -735,6 +740,15 @@ mod tests {
             assert_eq!(id(bad), None, "{bad:?}");
         }
         assert_eq!(conversation_id(&json!({"conversationId": 7})), None);
+    }
+
+    #[test]
+    fn shortened_search_hint_preserves_permission_and_discovery() {
+        let cli = format!("/{} --cli", "d".repeat(114));
+        let text = reminder_text(3, &cli);
+        assert!(text.contains(&cli) && text.contains(LAZY_CALL), "{text}");
+        assert!(text.contains("MCP") && text.contains("allowed"), "{text}");
+        assert!(text.len() < MAX_REMINDER_BYTES);
     }
 
     #[test]

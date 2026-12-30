@@ -52,6 +52,7 @@ fn is_planner_error_echo(previous: &TranscriptStep, message: &TranscriptStep) ->
     };
     attempt.parse::<std::num::NonZeroU32>().is_ok()
         && previous.error.as_ref().and_then(Value::as_str) == Some(detail)
+        && has_network_disconnect_error(previous.error.as_ref(), previous.content.as_ref())
 }
 
 /// Analyze one loaded session into its additive benchmark monoid plus per-turn token records.
@@ -903,6 +904,13 @@ mod tests {
             disconnects(vec![planner.clone(), echo.clone(), planner, echo]),
             2
         );
+    }
+
+    #[test]
+    fn disconnect_counts_eof_recognized_only_in_the_host_message() {
+        let planner = failure(1, "PLANNER_RESPONSE", "unexpected EOF");
+        let echo = failure(2, "ERROR_MESSAGE", "API error (attempt 1): unexpected EOF");
+        assert_eq!(disconnects(vec![planner, echo]), 1);
     }
 
     #[test]
