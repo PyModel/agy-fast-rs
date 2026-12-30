@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### ⚠ BREAKING CHANGES
 
-* **updater:** Background updates now default to `auto`. Run `agy-fast config --auto-update notify` for notices only or `agy-fast config --auto-update off` to disable checks. On the release channel, an update can replace a clean global plugin clone with a native bundle. Keep development work in a separate clone. If `agy-fast doctor` exits 1 because the global `mcp_config.json` disables `agy-fast_fast`, remove `"disabled": true` from that server entry to enable it and start a new session. ([#110](https://github.com/PyModel/agy-fast-rs/pull/110))
+* **updater:** Background updates now default to `auto`. Run `agy-fast config --auto-update notify` for notices only or `agy-fast config --auto-update off` to disable background checks. Unset `AGY_FAST_AUTO_UPDATE` in the updater’s environment so the saved setting takes effect. On the release channel, an update can replace a clean global plugin clone with a native bundle. Keep development work in a separate clone. If `agy-fast doctor` exits 1 because the global `mcp_config.json` disables `agy-fast_fast`, remove `"disabled": true` from that server entry to enable it and start a new session. ([#110](https://github.com/PyModel/agy-fast-rs/pull/110))
 * **telemetry:** hook_attribution now sets ok=true on unknown outcomes (forward readers remain compatible with legacy unknown+ok:false rows), and --cli search expands repeated --path flags while rejecting empty --path values.
 * **build:** Building from source now requires Rust 1.101.0 or newer (up from 1.88.0).
 
