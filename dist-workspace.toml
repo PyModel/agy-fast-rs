@@ -2,6 +2,9 @@
 members = ["cargo:."]
 
 # Config for 'dist' (cargo-dist 0.34.0)
+# Release builds automatically honor root rust-toolchain.toml via rustup;
+# cargo-dist 0.34.0 deprecates rust-toolchain-version and release.yml does not
+# override the toolchain on any target runner.
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
