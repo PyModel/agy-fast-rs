@@ -482,6 +482,7 @@ struct MockMismatchReleaseHttp {
     tag: String,
     archive_name: String,
     expected_sha: String,
+    http_status: u16,
     bad_bytes: Vec<u8>,
     streamed: std::sync::atomic::AtomicBool,
 }
@@ -524,6 +525,9 @@ impl HttpClient for MockMismatchReleaseHttp {
         self.streamed
             .store(true, std::sync::atomic::Ordering::Release);
         if url.ends_with(&self.archive_name) {
+            if self.http_status != 200 {
+                return Ok((self.http_status, String::new()));
+            }
             if self.bad_bytes.len() > max_bytes {
                 return Err(format!(
                     "HTTP response body exceeds maximum allowed size ({max_bytes} bytes)"
@@ -564,11 +568,30 @@ fn dir_contains_name_recursive(dir: &Path, needle: &str) -> Result<bool, std::io
 }
 
 #[test]
-fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn std::error::Error>> {
+fn f20_failed_streaming_download_cleans_up_temp_file() -> Result<(), Box<dyn std::error::Error>> {
     let cands = candidate_release_archive_names();
-    if cands.is_empty() {
+    // A host without a release archive has nothing to download.
+    let Some(&archive_name) = cands.first() else {
+        if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+            return Err("every host in CI has a release archive".into());
+        }
         return Ok(());
+    };
+    for (http_status, expected_message) in [
+        (200, "SHA-256 mismatch"),
+        (503, "(HTTP 503)"),
+        (404, "(HTTP 404)"),
+    ] {
+        failed_download_leaves_no_files(archive_name, http_status, expected_message)?;
     }
+    Ok(())
+}
+
+fn failed_download_leaves_no_files(
+    archive_name: &str,
+    http_status: u16,
+    expected_message: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().join("home");
     let plugin = home.join(".gemini/config/plugins/agy-fast");
@@ -587,8 +610,9 @@ fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn s
     let env = env_for_home(&home);
     let client = MockMismatchReleaseHttp {
         tag: "v9.9.9".to_owned(),
-        archive_name: cands[0].to_owned(),
+        archive_name: archive_name.to_owned(),
         expected_sha: hex::encode(Sha256::digest(b"good archive bytes")),
+        http_status,
         bad_bytes: b"corrupted archive bytes".to_vec(),
         streamed: std::sync::atomic::AtomicBool::new(false),
     };
@@ -605,7 +629,7 @@ fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn s
         "expected updater to exercise streaming download_to_writer"
     );
     assert_eq!(res.status, UpdateRunStatus::Error);
-    assert!(res.message.contains("SHA-256 mismatch"), "{}", res.message);
+    assert!(res.message.contains(expected_message), "{}", res.message);
     assert_eq!(res.install_kind, InstallKind::Copied);
 
     let cache_dir = home.join(".gemini/cache/agy-fast");
@@ -635,7 +659,8 @@ fn f26b_watcher_shuts_down_promptly_on_long_poll_interval() -> Result<(), Box<dy
         poll_interval_ms: 1_000,
     };
     let mut server = DashboardServer::start(cfg)?;
-    // Give watcher thread a brief moment to enter `wait_timeout`.
+    // Usually long enough for the watcher to wait. The unit test of `wait_for_next_tick` covers a
+    // shutdown at every moment.
     thread::sleep(Duration::from_millis(40));
     let start = Instant::now();
     server.shutdown();

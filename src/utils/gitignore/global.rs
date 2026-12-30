@@ -151,8 +151,12 @@ fn expand_user_path(value: &str, home: Option<&Path>) -> Option<PathBuf> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfigRead {
-    Found(String),
-    Absent,
+    /// The fingerprint is that of the opened file, not of the path.
+    Read {
+        configured: Option<String>,
+        fingerprint: FileFingerprint,
+    },
+    Missing,
     Failed,
 }
 
@@ -187,20 +191,29 @@ fn resolve_configured_excludes_file(
         }
     }
     let mut configured = None;
-    let mut read_failed = false;
-    for path in inputs.configs.iter().flatten() {
+    // The file can change between the `stat` and the read. Such a result is valid for this call,
+    // but the cache must not keep it under the fingerprint of another state.
+    let mut matches_key = true;
+    for (path, expected) in inputs.configs.iter().zip(&inputs.fingerprints) {
+        let Some(path) = path else {
+            continue;
+        };
         match read_config(path) {
-            ConfigRead::Found(val) => {
-                configured = Some(val);
-                break;
+            ConfigRead::Read {
+                configured: value,
+                fingerprint,
+            } => {
+                matches_key &= *expected == Some(fingerprint);
+                configured = value;
+                if configured.is_some() {
+                    break;
+                }
             }
-            ConfigRead::Absent => {}
-            ConfigRead::Failed => {
-                read_failed = true;
-            }
+            ConfigRead::Missing => matches_key &= expected.is_none(),
+            ConfigRead::Failed => matches_key = false,
         }
     }
-    if !has_racy && !read_failed {
+    if !has_racy && matches_key {
         *lock_recover(cache_slot) = Some(CachedGlobalConfig {
             inputs,
             configured: configured.clone(),
@@ -211,11 +224,11 @@ fn resolve_configured_excludes_file(
 
 fn read_gitconfig_excludes_file(path: &Path) -> ConfigRead {
     match read_regular_file_bounded(path, MAX_GIT_CONFIG_BYTES) {
-        Ok((bytes, _, _)) => match excludes_file_of(&String::from_utf8_lossy(&bytes)) {
-            Some(val) => ConfigRead::Found(val),
-            None => ConfigRead::Absent,
+        Ok((bytes, _, meta)) => ConfigRead::Read {
+            configured: excludes_file_of(&String::from_utf8_lossy(&bytes)),
+            fingerprint: fingerprint_from_meta(&meta),
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigRead::Absent,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigRead::Missing,
         Err(_) => ConfigRead::Failed,
     }
 }
@@ -542,6 +555,71 @@ mod tests {
         );
         assert_eq!(second.as_deref(), Some("~/.ignore_ok"));
         assert_eq!(reads, 2);
+        Ok(())
+    }
+
+    /// The file changes between the `stat` that keys the cache and the read of its content.
+    #[test]
+    fn global_config_cache_skips_publication_when_the_file_changes_before_the_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().to_path_buf();
+        let gitconfig = home.join(".gitconfig");
+        let aside = home.join("aside");
+        let now_ms = 1_700_000_010_000_u128;
+        let slot: Mutex<Option<CachedGlobalConfig>> = Mutex::new(None);
+        let write_old = |value: &str| -> std::io::Result<()> {
+            std::fs::write(&gitconfig, format!("[core]\n\texcludesFile = {value}\n"))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&gitconfig)?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        };
+        let resolve = |read: &mut dyn FnMut(&Path) -> ConfigRead| {
+            resolve_configured_excludes_file(
+                Some(&home),
+                None,
+                [Some(gitconfig.clone()), None],
+                now_ms,
+                &slot,
+                read,
+            )
+        };
+
+        // Absent at the `stat`, present for the read, and absent again.
+        let mut io = Vec::new();
+        let during = resolve(&mut |path| {
+            io.push(write_old("~/.created"));
+            let read = read_gitconfig_excludes_file(path);
+            io.push(std::fs::remove_file(path));
+            read
+        });
+        io.into_iter().collect::<std::io::Result<()>>()?;
+        assert_eq!(during.as_deref(), Some("~/.created"));
+        assert_eq!(resolve(&mut read_gitconfig_excludes_file), None);
+
+        // Present at the `stat`, absent for the read, and then the same file again.
+        *lock_recover(&slot) = None;
+        write_old("~/.moved")?;
+        let mut io = Vec::new();
+        let during = resolve(&mut |path| {
+            io.push(std::fs::rename(path, &aside));
+            let read = read_gitconfig_excludes_file(path);
+            io.push(std::fs::rename(&aside, path));
+            read
+        });
+        io.into_iter().collect::<std::io::Result<()>>()?;
+        assert_eq!(during, None);
+        assert!(
+            lock_recover(&slot).is_none(),
+            "a read that does not match its key must not be cached"
+        );
+        assert_eq!(
+            resolve(&mut read_gitconfig_excludes_file).as_deref(),
+            Some("~/.moved")
+        );
         Ok(())
     }
 }

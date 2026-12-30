@@ -123,6 +123,28 @@ class CheckShTests(unittest.TestCase):
         # does not check its syntax first.
         self.assertIn("scripts/check-source-size.sh", steps[0].split())
 
+    @unittest.skipIf(os.name == "nt", "a drive letter cannot be an entry of a POSIX PATH")
+    def test_active_rustc_follows_the_cargo_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, version in (("rustc", "1.1.0"), ("a", "1.2.0"), ("b", "1.3.0")):
+                tool = Path(tmp) / name
+                tool.write_text(f"#!/bin/sh\necho 'rustc {version} (0 2026-01-01)'\n", encoding="utf-8")
+                tool.chmod(0o755)
+            first, second = (Path(tmp, name).as_posix() for name in ("a", "b"))
+            for overrides, expected in (
+                ("", "1.1.0"),
+                (f'CARGO_BUILD_RUSTC="{second}";', "1.3.0"),
+                (f'RUSTC="{first}"; CARGO_BUILD_RUSTC="{second}";', "1.2.0"),
+                (f'RUSTC="{Path(tmp).as_posix()}/missing";', ""),
+            ):
+                with self.subTest(overrides=overrides):
+                    proc = self._run_sourced(
+                        f'unset RUSTC CARGO_BUILD_RUSTC; PATH="{Path(tmp).as_posix()}:$PATH"; {overrides} '
+                        'parse_rustc_version "$(active_rustc_version_line)"'
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout.strip(), expected)
+
     def test_parse_rustc_version_handles_stable_and_prerelease(self) -> None:
         cases = [
             ("rustc 1.101.0 (abc123 2026-01-01)", "1.101.0"),

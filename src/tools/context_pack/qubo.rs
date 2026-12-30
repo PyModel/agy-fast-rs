@@ -106,6 +106,11 @@ pub(crate) struct QuboSolution {
 /// improving 2-opt swaps and negative-marginal removals, enforcing
 /// `sum(costs[i] * x_i) <= budget`.
 ///
+/// The incremental marginals only rule candidates out. A candidate that could still win gets its
+/// exact score, so every score that is kept or compared is exact, and rounding in the increments
+/// cannot change the selection. Candidates are visited in ascending order, so a later one wins only
+/// when it is better by more than the tolerance, never on a tie.
+///
 /// # Errors
 /// Returns an error if the input matrix dimensions mismatch or contain non-finite weights.
 pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSolution, String> {
@@ -128,19 +133,17 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 if is_sel || used.saturating_add(cost_j) > budget {
                     continue;
                 }
-                let mut gain = marginal.get(j).copied().unwrap_or(0.0);
+                let approx = marginal.get(j).copied().unwrap_or(0.0);
                 let err = marginal_error_bound(
                     marginal_abs.get(j).copied().unwrap_or(0.0),
                     marginal_ops.get(j).copied().unwrap_or(1),
                 );
                 let threshold =
-                    best.map_or(MOVE_EPSILON, |(_, best_score)| best_score - MOVE_EPSILON);
-                if gain + err <= threshold {
+                    best.map_or(MOVE_EPSILON, |(_, best_score)| best_score + MOVE_EPSILON);
+                if approx + err <= threshold {
                     continue;
                 }
-                if needs_exact_recompute(gain, err, MOVE_EPSILON, best.map(|(_, bs)| bs)) {
-                    gain = marginal_gain(problem, &selected, j, None);
-                }
+                let gain = marginal_gain(problem, &selected, j, None);
                 if gain <= MOVE_EPSILON {
                     continue;
                 }
@@ -177,10 +180,6 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 marginal_abs.get(i).copied().unwrap_or(0.0),
                 marginal_ops.get(i).copied().unwrap_or(1),
             );
-            if error_exceeds_tolerance(remove_err) {
-                remove_gain = marginal_gain(problem, &selected, i, None);
-                remove_err = 0.0;
-            }
             for j in 0..k {
                 let is_sel_j = selected.get(j).copied().unwrap_or(true);
                 let cost_j = problem.costs.get(j).copied().unwrap_or(usize::MAX);
@@ -194,29 +193,22 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                     .copied()
                     .unwrap_or(0.0);
                 let approx_add = marginal.get(j).copied().unwrap_or(0.0) - pair_ji;
-                let mut delta = -remove_gain + approx_add;
+                let approx_delta = -remove_gain + approx_add;
                 let add_err = marginal_error_bound(
                     marginal_abs.get(j).copied().unwrap_or(0.0) + pair_ji.abs(),
                     marginal_ops.get(j).copied().unwrap_or(1).saturating_add(1),
                 );
-                let total_err = remove_err + add_err;
-                let threshold = best_swap.map_or(MOVE_EPSILON, |(_, _, bd)| bd - MOVE_EPSILON);
-                if delta + total_err <= threshold {
+                // The subtraction rounds too, in this estimate and in the exact value.
+                let total_err = remove_err + add_err + approx_delta.abs() * 4.0 * f64::EPSILON;
+                let threshold = best_swap.map_or(MOVE_EPSILON, |(_, _, bd)| bd + MOVE_EPSILON);
+                if approx_delta + total_err <= threshold {
                     continue;
                 }
-                if needs_exact_recompute(
-                    delta,
-                    total_err,
-                    MOVE_EPSILON,
-                    best_swap.map(|(_, _, bd)| bd),
-                ) {
-                    if remove_err > 0.0 {
-                        remove_gain = marginal_gain(problem, &selected, i, None);
-                        remove_err = 0.0;
-                    }
-                    let exact_add = marginal_gain(problem, &selected, j, Some(i));
-                    delta = -remove_gain + exact_add;
+                if remove_err > 0.0 {
+                    remove_gain = marginal_gain(problem, &selected, i, None);
+                    remove_err = 0.0;
                 }
+                let delta = -remove_gain + marginal_gain(problem, &selected, j, Some(i));
                 if delta <= MOVE_EPSILON {
                     continue;
                 }
@@ -271,18 +263,16 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if !selected.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let mut gain = marginal.get(i).copied().unwrap_or(0.0);
+            let approx = marginal.get(i).copied().unwrap_or(0.0);
             let err = marginal_error_bound(
                 marginal_abs.get(i).copied().unwrap_or(0.0),
                 marginal_ops.get(i).copied().unwrap_or(1),
             );
-            let threshold = best_remove.map_or(-MOVE_EPSILON, |(_, bg)| bg + MOVE_EPSILON);
-            if gain - err >= threshold {
+            let threshold = best_remove.map_or(-MOVE_EPSILON, |(_, bg)| bg - MOVE_EPSILON);
+            if approx - err >= threshold {
                 continue;
             }
-            if needs_exact_recompute(gain, err, -MOVE_EPSILON, best_remove.map(|(_, bg)| bg)) {
-                gain = marginal_gain(problem, &selected, i, None);
-            }
+            let gain = marginal_gain(problem, &selected, i, None);
             if gain >= -MOVE_EPSILON {
                 continue;
             }
@@ -335,18 +325,13 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
     })
 }
 
+/// Upper bound for the distance between an incremental marginal and its exact recomputation.
 fn marginal_error_bound(abs_sum: f64, op_count: usize) -> f64 {
     abs_sum * (usize_to_f64(op_count) + 1.0) * f64::EPSILON
 }
 
 fn error_exceeds_tolerance(err: f64) -> bool {
     err > MOVE_EPSILON * 0.1
-}
-
-fn needs_exact_recompute(val: f64, err: f64, zero_threshold: f64, best: Option<f64>) -> bool {
-    error_exceeds_tolerance(err)
-        || (val - zero_threshold).abs() <= err
-        || best.is_some_and(|b| (val - b).abs() <= MOVE_EPSILON + err)
 }
 
 fn apply_add(
@@ -766,6 +751,58 @@ mod tests {
         assert_eq!(fast_cancel.swaps, ref_cancel.swaps);
         assert!((fast_cancel.objective - ref_cancel.objective).abs() <= 1e-12);
 
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_solver_matches_reference_near_the_tie_tolerance() -> Result<(), String> {
+        // The winner's score must be exact: an incremental score that is off by one rounding step
+        // moves a later candidate across the tie tolerance.
+        let mut seed = 0x0BAD_5EED_1234_5678_u64;
+        // The high bits, because the low bits of this generator repeat after a few steps.
+        let mut roll = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0) % n
+        };
+        let mut diverged = Vec::new();
+        for case_idx in 0..20_000usize {
+            let k = 3 + roll(8);
+            // Half of the cases have only the small weights that add up to equal scores.
+            let weights = [5, 8][roll(2)];
+            // Large magnitudes, where one rounding step is wider than the tolerance.
+            let scale = [1.0, 1.0, 1.0, 1e4, 1e9][roll(5)];
+            let unary: Vec<f64> = (0..k)
+                .map(|_| {
+                    let base = [1.5, 1.5, 1.5, 1.68, 1.85, -0.35][roll(6)];
+                    base * scale + (usize_to_f64(roll(5)) - 2.0) * MOVE_EPSILON
+                })
+                .collect();
+            let mut pair = vec![vec![0.0; k]; k];
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    let w =
+                        [0.18, 0.18, 0.35, 0.35, 0.53, 0.0, -0.75, -1000.0][roll(weights)] * scale;
+                    pair[i][j] = w;
+                    pair[j][i] = w;
+                }
+            }
+            let costs: Vec<usize> = (0..k).map(|_| 1 + roll(3)).collect();
+            let budget = (costs.iter().sum::<usize>() / 2).max(1);
+            let problem = QuboProblem { unary, pair, costs };
+            let got = solve_qubo(&problem, budget)?;
+            let want = solve_qubo_reference(&problem, budget)?;
+            if got.selected != want.selected || got.swaps != want.swaps {
+                diverged.push(case_idx);
+            }
+        }
+        assert!(
+            diverged.is_empty(),
+            "{} of 20000 cases differ from the reference, first {:?}",
+            diverged.len(),
+            diverged.first()
+        );
         Ok(())
     }
 }

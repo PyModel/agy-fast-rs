@@ -50,6 +50,11 @@ parse_rustc_version() {
   fi
 }
 
+# The version of the compiler that cargo uses here, which these variables can replace.
+active_rustc_version_line() {
+  "${RUSTC:-${CARGO_BUILD_RUSTC:-rustc}}" --version 2>/dev/null || true
+}
+
 normalize_rust_version() {
   local ver="$1"
   if [[ "$ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
@@ -175,7 +180,7 @@ main() {
     exit 1
   fi
   MSRV_TOOLCHAIN="$(normalize_rust_version "$MSRV_RAW")"
-  ACTIVE_TOOLCHAIN="$(parse_rustc_version "$(rustc --version 2>/dev/null || true)")"
+  ACTIVE_TOOLCHAIN="$(parse_rustc_version "$(active_rustc_version_line)")"
   MSRV_DIR="target/msrv-${MSRV_RAW}"
   TIMEOUT_BIN=""
   ERROR_REPORTED=0
@@ -260,7 +265,7 @@ main() {
   fi
 
   if should_run_msrv_check "$MSRV_RAW" "$ACTIVE_TOOLCHAIN" "${CHECK_FORCE_MSRV:-0}"; then
-    run_step 600 "MSRV ${MSRV_TOOLCHAIN} check" cargo +"${MSRV_TOOLCHAIN}" check --locked --target-dir "$MSRV_DIR"
+    run_step 600 "MSRV ${MSRV_TOOLCHAIN} check" env -u RUSTC -u CARGO_BUILD_RUSTC cargo +"${MSRV_TOOLCHAIN}" check --locked --target-dir "$MSRV_DIR"
     if [[ -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ]]; then
       rm -rf "$MSRV_DIR"
     fi

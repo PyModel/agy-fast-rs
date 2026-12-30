@@ -6,6 +6,12 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::phase2::installer::PLUGIN_NAME;
+use crate::utils::fs_utils::random_hex_bytes;
+
+#[cfg(windows)]
+const WINDOWS_LOCK_RETRY_MS: &[u64] = &[25, 50, 100, 200, 400, 800];
+
 /// Reads one chunk from `reader` into `buf`, retrying on `io::ErrorKind::Interrupted`.
 pub(crate) fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -15,12 +21,6 @@ pub(crate) fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> io::Re
         }
     }
 }
-
-use crate::phase2::installer::PLUGIN_NAME;
-use crate::utils::fs_utils::random_hex_bytes;
-
-#[cfg(windows)]
-const WINDOWS_LOCK_RETRY_MS: &[u64] = &[25, 50, 100, 200, 400, 800];
 
 pub(crate) fn is_locked_err(err: &io::Error) -> bool {
     #[cfg(windows)]
@@ -83,4 +83,45 @@ pub(crate) fn backup_path_for(dst: &Path) -> PathBuf {
         std::process::id(),
         random_hex_bytes(8)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns each result once, and then the end of the file.
+    struct Scripted(std::vec::IntoIter<io::Result<&'static [u8]>>);
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let data = self.0.next().unwrap_or(Ok(b""))?;
+            buf[..data.len()].copy_from_slice(data);
+            Ok(data.len())
+        }
+    }
+
+    #[test]
+    fn read_retry_eintr_retries_only_an_interrupted_read() -> io::Result<()> {
+        let interrupted = || Err(io::Error::from(io::ErrorKind::Interrupted));
+        let mut reader = Scripted(
+            vec![
+                interrupted(),
+                interrupted(),
+                Ok(b"abc".as_slice()),
+                Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                Ok(b"later".as_slice()),
+            ]
+            .into_iter(),
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(read_retry_eintr(&mut reader, &mut buf)?, 3);
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(
+            read_retry_eintr(&mut reader, &mut buf).map_err(|e| e.kind()),
+            Err(io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(read_retry_eintr(&mut reader, &mut buf)?, 5);
+        assert_eq!(read_retry_eintr(&mut reader, &mut buf)?, 0);
+        Ok(())
+    }
 }

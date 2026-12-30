@@ -936,3 +936,31 @@ pub fn build_usage_split_from_refs(sessions: &[&AnalyzedSession]) -> UsageSplitM
     let items: Vec<&SessionBenchAccum> = sessions.iter().map(|s| &s.bench).collect();
     build_usage_split_from_benches(&items)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::nth_in_sorted_slices;
+
+    #[test]
+    fn nth_in_sorted_slices_matches_a_full_sort_for_any_number_of_slices() {
+        for count in 1..=12usize {
+            // Uneven lengths, one empty slice, and values that repeat within and across slices.
+            let slices: Vec<Vec<f64>> = (0..count)
+                .map(|i| {
+                    let mut slice: Vec<f64> = (0..(i * 5) % 13)
+                        .map(|j| f64::from(u8::try_from((i * 7 + j * 11) % 17).unwrap_or(0)))
+                        .collect();
+                    slice.sort_by(f64::total_cmp);
+                    slice
+                })
+                .collect();
+            let refs: Vec<&[f64]> = slices.iter().map(Vec::as_slice).collect();
+            let mut all = slices.concat();
+            all.sort_by(f64::total_cmp);
+            let got: Vec<f64> = (0..all.len())
+                .map(|n| nth_in_sorted_slices(&refs, n))
+                .collect();
+            assert_eq!(got, all, "{count} slices");
+        }
+    }
+}

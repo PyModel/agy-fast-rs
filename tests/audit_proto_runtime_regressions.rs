@@ -87,12 +87,27 @@ async fn f7_and_f22_mcp_framing_handles_valid_and_invalid_utf8_and_mixed_header_
     listen.await?;
 
     let text = String::from_utf8(output)?;
-    assert!(text.contains("\"id\":1"), "missing id 1 response: {text}");
-    assert!(text.contains("\"id\":2"), "missing id 2 response: {text}");
-    assert!(
-        text.contains("\"id\":3") || text.contains("-32601"),
-        "invalid UTF-8 frame should degrade cleanly to method-not-found / parse error: {text}"
-    );
+    // The output mixes both framings, so read each JSON value and skip the headers between them.
+    let mut responses: Vec<Value> = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        responses.push(values.next().ok_or("no JSON value")??);
+        let end = values.byte_offset();
+        rest = &rest[end..];
+    }
+    let by_id = |id: u64| {
+        let mut found = responses.iter().filter(|r| r["id"] == json!(id));
+        match (found.next(), found.next()) {
+            (Some(only), None) => Ok(only),
+            _ => Err(format!("expected one response with id {id}: {text}")),
+        }
+    };
+    assert!(by_id(1)?["result"].is_object(), "{text}");
+    assert!(by_id(2)?["result"]["tools"].is_array(), "{text}");
+    // The invalid byte is replaced, so the request keeps its id and only its method is unknown.
+    assert_eq!(by_id(3)?["error"]["code"], json!(-32601), "{text}");
     Ok(())
 }
 
@@ -336,6 +351,15 @@ fn f19_routing_hook_saves_streak_anchor_both_when_state_dir_missing_and_present(
         );
         let mode = fs::metadata(state_dir_path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "expected routing state dir repaired to 0700");
+        assert!(
+            state_dir_path.join("conv-f19-0500-repair.streak").exists(),
+            "the anchor must be saved in the repaired dir"
+        );
+        assert_eq!(
+            run(&ro_payload)?,
+            json!({}),
+            "a saved anchor must stop a second reminder"
+        );
     }
 
     Ok(())

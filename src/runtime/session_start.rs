@@ -86,14 +86,13 @@ impl StdinPayloadRead {
 
 /// Incremental byte-level tracker for a top-level JSON object (`{ ... }`).
 ///
-/// Tracks leading ASCII whitespace (plus optional leading UTF-8 BOM), brace nesting depth,
-/// string quoting, and backslash escapes across arbitrary chunk boundaries so `serde_json`
-/// only parses once when the outer `{...}` closes (avoiding O(N^2) re-parses on chunked input).
+/// Skips to the first `{`, then tracks brace nesting depth, string quoting, and backslash escapes
+/// across arbitrary chunk boundaries so `serde_json` only parses once when the outer `{...}` closes
+/// (avoiding O(N^2) re-parses on chunked input). That parse decides whether the skipped bytes were
+/// only whitespace, so this tracker does not repeat the rules of `js_trim`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObjectScanState {
-    Leading {
-        bom_matched: u8,
-    },
+    Leading,
     InObject {
         depth: usize,
         in_string: bool,
@@ -111,37 +110,22 @@ struct JsonObjectTracker {
 impl Default for JsonObjectTracker {
     fn default() -> Self {
         Self {
-            state: ObjectScanState::Leading { bom_matched: 0 },
+            state: ObjectScanState::Leading,
         }
     }
 }
 
 impl JsonObjectTracker {
     fn feed(&mut self, bytes: &[u8]) {
-        const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
         for &b in bytes {
             match self.state {
-                ObjectScanState::Leading { bom_matched } => {
-                    if bom_matched == 0 && matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                        continue;
-                    }
-                    if let Some(&expected) = UTF8_BOM.get(usize::from(bom_matched))
-                        && b == expected
-                    {
-                        self.state = ObjectScanState::Leading {
-                            bom_matched: bom_matched + 1,
-                        };
-                    } else if bom_matched == 3 && matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                        // Skip ASCII whitespace following a leading UTF-8 BOM.
-                    } else if (bom_matched == 0 || bom_matched == 3) && b == b'{' {
+                ObjectScanState::Leading => {
+                    if b == b'{' {
                         self.state = ObjectScanState::InObject {
                             depth: 1,
                             in_string: false,
                             escaped: false,
                         };
-                    } else {
-                        self.state = ObjectScanState::DeferToEof;
-                        break;
                     }
                 }
                 ObjectScanState::InObject {
@@ -798,5 +782,37 @@ mod tests {
         let arr =
             read_stdin_payload_from(std::io::Cursor::new(b"[1, 2, 3]"), 100, MAX_STDIN_BYTES).await;
         assert_eq!(arr, StdinPayloadRead::Ok(json!([1, 2, 3])));
+    }
+
+    /// The final parse trims these characters, so they must not make the hook wait for the end of
+    /// a stdin that the host keeps open.
+    #[tokio::test]
+    async fn an_object_after_unicode_whitespace_does_not_wait_for_eof() -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        for lead in ["\u{a0}", "\u{feff}", " \u{2003}\n", "\u{b}\u{c}"] {
+            let (mut writer, reader) = tokio::io::duplex(256);
+            writer
+                .write_all(format!("{lead}{{\"a\":\"}}\"}}").as_bytes())
+                .await?;
+            let (read, timed_out) =
+                read_stdin_payload_from_with_status(reader, 200, MAX_STDIN_BYTES).await;
+            assert!(!timed_out, "{lead:?}");
+            assert_eq!(read, StdinPayloadRead::Ok(json!({"a": "}"})), "{lead:?}");
+        }
+        // An object inside other JSON is not the payload.
+        for text in ["[{\"a\":1}]", "[{\"a\":1}, 2]"] {
+            let (mut writer, reader) = tokio::io::duplex(256);
+            for byte in text.as_bytes() {
+                writer.write_all(&[*byte]).await?;
+            }
+            drop(writer);
+            let read = read_stdin_payload_from(reader, 2_000, MAX_STDIN_BYTES).await;
+            assert_eq!(
+                read,
+                StdinPayloadRead::Ok(serde_json::from_str(text).unwrap_or(Value::Null))
+            );
+        }
+        Ok(())
     }
 }

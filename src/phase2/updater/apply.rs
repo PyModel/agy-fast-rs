@@ -186,17 +186,6 @@ pub(crate) fn acquire_lock_for_paths(
     acquire_lock_with_dir(lock_path, |dir| ensure_updater_state_dir(paths, dir))
 }
 
-/// Opens and tries to acquire an already-prepared lock file without re-validating its parent dir.
-pub(crate) fn try_open_lock(lock_path: &Path) -> Result<Option<UpdateLockGuard>, String> {
-    let locked = open_locked(lock_path)
-        .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))?;
-    Ok(locked.map(|mut file| {
-        // The open file is the lock. Its text only names the owner, so a full disk does not matter.
-        let _ = write_owner(&mut file, std::process::id());
-        UpdateLockGuard { file }
-    }))
-}
-
 fn acquire_lock_with_dir(
     lock_path: &Path,
     ensure_dir: impl FnOnce(&Path) -> Result<PathBuf, String>,
@@ -204,7 +193,13 @@ fn acquire_lock_with_dir(
     if let Some(parent) = lock_path.parent() {
         ensure_dir(parent)?;
     }
-    try_open_lock(lock_path)
+    let locked = open_locked(lock_path)
+        .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))?;
+    Ok(locked.map(|mut file| {
+        // The open file is the lock. Its text only names the owner, so a full disk does not matter.
+        let _ = write_owner(&mut file, std::process::id());
+        UpdateLockGuard { file }
+    }))
 }
 
 #[optimize(size)]

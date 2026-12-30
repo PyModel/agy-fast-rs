@@ -421,9 +421,56 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        MAX_POOLED_AGENTS, STREAM_CHUNK_BYTES, agent_for, copy_bounded_with_sha256,
-        pooled_by_timeout,
+        HttpBytesResponse, HttpClient, HttpResponse, MAX_POOLED_AGENTS, STREAM_CHUNK_BYTES,
+        agent_for, copy_bounded_with_sha256, pooled_by_timeout,
     };
+
+    /// A client with only `get_bytes`, so it uses the default `download_to_writer`.
+    struct BytesOnly(u16);
+
+    impl HttpClient for BytesOnly {
+        fn get(&self, _: &str, _: &[(&str, &str)], _: u64) -> Result<HttpResponse, String> {
+            Err("not used".into())
+        }
+
+        fn get_bytes(
+            &self,
+            _: &str,
+            _: &[(&str, &str)],
+            _: u64,
+            _: usize,
+        ) -> Result<HttpBytesResponse, String> {
+            Ok(HttpBytesResponse {
+                status: self.0,
+                body: b"body".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn default_download_writes_only_a_successful_body_within_the_cap() {
+        let download = |status: u16, cap: usize| {
+            let mut sink = Vec::new();
+            let result = BytesOnly(status).download_to_writer("", &[], 0, cap, &mut sink);
+            (result, sink)
+        };
+        assert_eq!(
+            download(200, 4),
+            (
+                Ok((200, hex::encode(Sha256::digest(b"body")))),
+                b"body".to_vec()
+            )
+        );
+        for status in [199, 300, 404, 503] {
+            assert_eq!(
+                download(status, 4),
+                (Ok((status, String::new())), Vec::new())
+            );
+        }
+        let (result, sink) = download(200, 3);
+        assert!(result.is_err_and(|e| e.contains("exceeds maximum allowed size")));
+        assert_eq!(sink, Vec::<u8>::new());
+    }
 
     #[test]
     fn agent_connect_timeout_follows_the_request_timeout() {
