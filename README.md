@@ -22,6 +22,8 @@
 
 A single-binary, pure-Rust MCP server, CLI accelerator, and self-contained Antigravity plugin (`agy-fast-mcp`) maintained by Elkaix — PyModel LLC.
 
+[Latest Antigravity CLI release notes](upstream/AGY_CLI_CHANGELOG.md)
+
 Batching multiple searches, edits, outlines, slices, and verification checks into one call reduces round-trip tool latency with zero Node.js or OpenSSL runtime dependencies.
 
 ## Benchmarks: Rust (`agy-fast-rs`) vs TypeScript (`agy-fast`)

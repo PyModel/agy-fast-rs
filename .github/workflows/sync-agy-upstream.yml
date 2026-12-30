@@ -1,0 +1,82 @@
+name: Sync Antigravity CLI changelog
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-agy-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check official stable releases
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_agy_changelog.py
+          git add -- upstream/AGY_CLI_CHANGELOG.md upstream/agy-cli-state.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          echo "version=$(jq -er .latestTag upstream/agy-cli-state.json)" >> "$GITHUB_OUTPUT"
+          cp upstream/{AGY_CLI_CHANGELOG.md,agy-cli-state.json} "$RUNNER_TEMP/"
+      - name: Mint release bot token for the review branch
+        if: steps.sync.outputs.version != ''
+        id: bot
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or refresh the upstream review
+        if: steps.sync.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          VERSION: ${{ steps.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          branch="chore/sync-agy-$VERSION"
+          title="chore(upstream): sync agy $VERSION changelog"
+          gh auth setup-git
+          git config user.name 'pymodel-release-bot[bot]'
+          git config user.email 'pymodel-release-bot[bot]@users.noreply.github.com'
+          # Only append to an existing version branch. Retry PR creation after a partial run.
+          git restore --source=HEAD --staged --worktree -- upstream
+          remote=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n "$remote" ]]; then
+            git fetch origin "refs/heads/$branch"
+            # Refuse unrelated edits before reusing a branch.
+            git diff --exit-code --name-only origin/main...FETCH_HEAD -- . \
+              ':(exclude)upstream/AGY_CLI_CHANGELOG.md' ':(exclude)upstream/agy-cli-state.json'
+            git switch -c "$branch" FETCH_HEAD
+          else
+            git switch -c "$branch"
+          fi
+          mkdir -p upstream
+          cp "$RUNNER_TEMP"/{AGY_CLI_CHANGELOG.md,agy-cli-state.json} upstream/
+          git add -- upstream/AGY_CLI_CHANGELOG.md upstream/agy-cli-state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "$title"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          existing=$(gh pr list --base main --head "$branch" --state open --json number --jq 'length')
+          if [[ "$existing" == 0 ]]; then
+            gh pr create --base main --head "$branch" --title "$title" --body \
+              "Review [agy $VERSION](https://github.com/google-antigravity/antigravity-cli/releases/tag/$VERSION) for changes to plugin installation, hooks, local rules and headless output. Check the recorded CLI fixtures in evals/ before adopting changed behavior."
+          fi
