@@ -548,7 +548,8 @@ fn dir_contains_name_recursive(dir: &Path, needle: &str) -> Result<bool, std::io
     }
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        for entry in fs::read_dir(&cur)?.flatten() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
             let name = entry.file_name();
             if name.to_string_lossy().contains(needle) {
                 return Ok(true);
@@ -608,10 +609,13 @@ fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn s
     assert_eq!(res.install_kind, InstallKind::Copied);
 
     let cache_dir = home.join(".gemini/cache/agy-fast");
-    let leftover = dir_contains_name_recursive(&cache_dir, "agy-archive")?;
     assert!(
-        !leftover,
+        !dir_contains_name_recursive(&cache_dir, "agy-archive")?,
         "temporary archive file should be cleaned up recursively on error"
+    );
+    assert!(
+        !dir_contains_name_recursive(&cache_dir, "staging-native-")?,
+        "temporary native staging directory should be cleaned up on error"
     );
     Ok(())
 }
