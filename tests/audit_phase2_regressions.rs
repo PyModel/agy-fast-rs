@@ -1,7 +1,8 @@
 //! Regression tests for phase2 audit fixes:
 //! - F2: concurrent `config.json` read-modify-write locking (`config.lock`)
-//! - F12: single-pass `summarize_sources` and scalar `corrupted_args_quiet_until`
-//! - F13: 6-bucket `build_usage_split_from_benches` equivalence with `merge_session_bench`
+//! - F12: single-pass `summarize_sources` counts (the quiet window of `corrupted_args_quiet_until`
+//!   is not public, so `phase2::telemetry::decisions` tests it)
+//! - F13: 6-bucket `build_usage_split_from_benches` equality with `merge_session_bench`
 //! - F14: pre-canonicalized model filter & cached `primary_model_of`
 //! - F20: streaming archive download temp-file cleanup on HTTP/SHA-256 errors
 //! - F26b: prompt watcher shutdown via `notify_cv`
@@ -131,7 +132,7 @@ fn f2_config_lock_unusable_dir_fails_closed_without_modifying_config()
 }
 
 #[test]
-fn f12_summarize_sources_and_scalar_quiet_window_match_expected()
+fn f12_summarize_sources_matches_aggregate_counts_for_unordered_events()
 -> Result<(), Box<dyn std::error::Error>> {
     let make_ev = |ts_ms: u64,
                    surface: TelemetrySurface,
@@ -292,19 +293,14 @@ fn f13_usage_split_six_bucket_matches_direct_merge_session_bench()
         merge_session_bench(&filtered)
     };
 
+    // Every total is added in input order, so also the unrounded ratios are equal bit for bit.
     let assert_equiv =
-        |mut actual: agy_fast::phase2::benchmark::BenchmarkMetrics,
-         mut expected: agy_fast::phase2::benchmark::BenchmarkMetrics| {
-            assert!(
-                (actual.avg_cache_hit_rate - expected.avg_cache_hit_rate).abs() <= 1e-12,
-                "avg_cache_hit_rate drift: {} vs {}",
-                actual.avg_cache_hit_rate,
-                expected.avg_cache_hit_rate
+        |actual: agy_fast::phase2::benchmark::BenchmarkMetrics,
+         expected: agy_fast::phase2::benchmark::BenchmarkMetrics| {
+            assert_eq!(
+                actual.avg_cache_hit_rate.to_bits(),
+                expected.avg_cache_hit_rate.to_bits()
             );
-            // Normalize the unrounded f64 sum ratio after verifying <= 1e-12 equivalence so
-            // non-associative IEEE-754 summation order does not mask any exact mismatch below.
-            actual.avg_cache_hit_rate = 0.0;
-            expected.avg_cache_hit_rate = 0.0;
             assert_eq!(actual, expected);
         };
 
@@ -758,4 +754,34 @@ fn f26e_incremental_fingerprint_tracks_appends_across_8k_boundary()
         "expected incremental load after large append hash update: {stats4:?} -> {stats5:?}"
     );
     Ok(())
+}
+
+#[test]
+fn f13_usage_split_float_totals_match_input_order_merge() {
+    // In input order 2^53 absorbs every later `+ 1.0`. A per-bucket `1.0 + 1.0` subtotal is not
+    // absorbed, so adding bucket subtotals reports a different total than the ordered merge.
+    let acc = |kind: SessionKind, active_time_sec: f64| SessionBenchAccum {
+        has_planner: true,
+        kind,
+        active_time_sec,
+        ..SessionBenchAccum::default()
+    };
+    let all = [
+        acc(SessionKind::Main, 9_007_199_254_740_992.0),
+        acc(SessionKind::Subagent, 1.0),
+        acc(SessionKind::Subagent, 1.0),
+        acc(SessionKind::Swarm, 1.0),
+    ];
+    let refs: Vec<&SessionBenchAccum> = all.iter().collect();
+    let split = build_usage_split_from_benches(&refs);
+    let ordered = merge_session_bench(&refs);
+    assert_eq!(
+        split.overall.active_time_sec.to_bits(),
+        ordered.active_time_sec.to_bits(),
+        "overall {} vs ordered {}",
+        split.overall.active_time_sec,
+        ordered.active_time_sec
+    );
+    assert_eq!(split.overall, ordered);
+    assert_eq!(split.without_agy_fast, ordered);
 }

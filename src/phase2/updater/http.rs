@@ -1,28 +1,52 @@
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+use crate::utils::workspace_cache::lock_recover;
 
 use super::types::{
     ALLOWED_GITHUB_ASSET_HOSTS, MAX_CHECKSUMS_BYTES, MAX_GITHUB_API_BYTES, MAX_HTTP_ERROR_BYTES,
     MAX_HTTP_REDIRECTS,
 };
 
-/// Connect timeout on the lazily initialized shared `ureq::Agent`. Any request whose overall
-/// timeout is at least this long reuses the shared TLS/connection pool; shorter per-request
-/// timeouts build a dedicated agent so `timeout_connect` never exceeds `timeout_ms`.
-const SHARED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// The updater uses few distinct timeouts, so this only bounds an unexpected caller.
+const MAX_POOLED_AGENTS: usize = 4;
 
-fn shared_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
+/// Returns the pooled value for `timeout`, building it on first use and dropping the oldest entry
+/// when the pool is full.
+fn pooled_by_timeout<T: Clone>(
+    pool: &mut Vec<(Duration, T)>,
+    timeout: Duration,
+    build: impl FnOnce() -> T,
+) -> T {
+    if let Some((_, hit)) = pool.iter().find(|(t, _)| *t == timeout) {
+        return hit.clone();
+    }
+    let value = build();
+    if pool.len() >= MAX_POOLED_AGENTS {
+        pool.remove(0);
+    }
+    pool.push((timeout, value.clone()));
+    value
+}
+
+/// An agent whose connect timeout equals the request timeout, shared by all requests with that
+/// timeout so they reuse its TLS configuration and connection pool.
+///
+/// In `ureq` 2 the connect timeout of an agent replaces the request deadline while connecting, and
+/// it cannot be unset. One agent with a fixed connect timeout would therefore cut a longer request
+/// timeout short, or let a shorter one run over.
+fn agent_for(timeout: Duration) -> ureq::Agent {
+    static AGENTS: Mutex<Vec<(Duration, ureq::Agent)>> = Mutex::new(Vec::new());
+    pooled_by_timeout(&mut lock_recover(&AGENTS), timeout, || {
         ureq::AgentBuilder::new()
             .https_only(true)
             .redirects(0)
-            .timeout_connect(SHARED_CONNECT_TIMEOUT)
+            .timeout_connect(timeout)
             .build()
     })
 }
@@ -152,17 +176,7 @@ fn open_with_redirects(
     fixed_cap: Option<usize>,
 ) -> Result<(RedirectOutcome, usize), String> {
     let timeout = Duration::from_millis(timeout_ms);
-    let owned_agent;
-    let agent: &ureq::Agent = if timeout >= SHARED_CONNECT_TIMEOUT {
-        shared_agent()
-    } else {
-        owned_agent = ureq::AgentBuilder::new()
-            .https_only(true)
-            .redirects(0)
-            .timeout_connect(timeout)
-            .build();
-        &owned_agent
-    };
+    let agent = agent_for(timeout);
     let mut cur = validate_redirect_url(url, ALLOWED_GITHUB_ASSET_HOSTS)?;
     let init_host = parse_https_host(&cur).unwrap_or_default();
     let mut cap = fixed_cap.unwrap_or_else(|| body_cap_for(&cur));
@@ -404,13 +418,45 @@ mod tests {
 
     use sha2::{Digest, Sha256};
 
-    use super::{STREAM_CHUNK_BYTES, copy_bounded_with_sha256, shared_agent};
+    use std::time::Duration;
+
+    use super::{
+        MAX_POOLED_AGENTS, STREAM_CHUNK_BYTES, agent_for, copy_bounded_with_sha256,
+        pooled_by_timeout,
+    };
 
     #[test]
-    fn shared_agent_returns_same_static_instance() {
-        let a = std::ptr::from_ref(shared_agent());
-        let b = std::ptr::from_ref(shared_agent());
-        assert_eq!(a, b);
+    fn agent_connect_timeout_follows_the_request_timeout() {
+        for secs in [3, 60] {
+            let agent = format!("{:?}", agent_for(Duration::from_secs(secs)));
+            assert!(
+                agent.contains(&format!("timeout_connect: Some({secs}s)")),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_builds_once_per_timeout_and_drops_the_oldest_when_full() {
+        let mut pool = Vec::new();
+        let mut built = 0usize;
+        let mut get = |pool: &mut Vec<(Duration, u64)>, secs: u64| {
+            pooled_by_timeout(pool, Duration::from_secs(secs), || {
+                built += 1;
+                secs
+            })
+        };
+        assert_eq!(get(&mut pool, 60), 60);
+        assert_eq!(get(&mut pool, 60), 60);
+        assert_eq!(get(&mut pool, 3), 3);
+        let cap = u64::try_from(MAX_POOLED_AGENTS).unwrap_or(u64::MAX);
+        for secs in 100..100 + cap {
+            assert_eq!(get(&mut pool, secs), secs);
+        }
+        assert_eq!(pool.len(), MAX_POOLED_AGENTS);
+        // 60 was the oldest entry, so it is built again.
+        assert_eq!(get(&mut pool, 60), 60);
+        assert_eq!(built, 3 + MAX_POOLED_AGENTS);
     }
 
     #[test]

@@ -481,3 +481,25 @@ fn scrub_secrets_redacts_url_userinfo_containing_pem_marker() {
         "https://[REDACTED]@example.com/path"
     );
 }
+
+#[test]
+fn each_precheck_index_names_the_pattern_of_its_pass() -> Result<(), Box<dyn std::error::Error>> {
+    // A sample that only its own pattern matches, so a reordered `SCRUB_PRECHECKS` fails here
+    // and cannot skip a redaction pass unnoticed.
+    let ghp = format!("ghp_{}", "a1B2".repeat(6));
+    let samples = [
+        (PRECHECK_TOKENS, ghp.as_str()),
+        (PRECHECK_AUTH, "Bearer abcdefghijkl"),
+        (PRECHECK_KEYS, "-----BEGIN PRIVATE KEY-----"),
+        (PRECHECK_URL, "db://user:pw@host"),
+        (PRECHECK_KV_PREFIXED, "password=hunter2hunter2"),
+        (PRECHECK_ENV, "GITHUB_TOKEN=abcdefgh"),
+    ];
+    assert_eq!(samples.len(), SCRUB_PRECHECKS.len());
+    let set = SCRUB_PRECHECK_SET.as_ref().ok_or("precheck set")?;
+    for (index, sample) in samples {
+        let matched: Vec<usize> = set.matches(sample).into_iter().collect();
+        assert_eq!(matched, [index], "{sample}");
+    }
+    Ok(())
+}

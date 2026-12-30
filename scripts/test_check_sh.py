@@ -113,8 +113,15 @@ class CheckShTests(unittest.TestCase):
             )
 
     def test_shell_syntax_check_covers_check_source_size(self) -> None:
-        text = CHECK_SH.read_text(encoding="utf-8")
-        self.assertIn("scripts/check-source-size.sh", text)
+        steps = [
+            line
+            for line in CHECK_SH.read_text(encoding="utf-8").splitlines()
+            if '"Shell syntax checks"' in line
+        ]
+        self.assertEqual(len(steps), 1, steps)
+        # Only this step's own arguments count: "Maintained source size" runs the script, which
+        # does not check its syntax first.
+        self.assertIn("scripts/check-source-size.sh", steps[0].split())
 
     def test_parse_rustc_version_handles_stable_and_prerelease(self) -> None:
         cases = [

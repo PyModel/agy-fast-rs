@@ -47,17 +47,24 @@ const ENV_SECRET_PRECHECK: &str =
 /// Each entry is either identical to or a strict literal-anchored superset of its corresponding
 /// scrubbing pass, so a clean payload returns `Cow::Borrowed` in one scan with zero false
 /// negatives, and dirty payloads only run the passes that actually matched.
-static SCRUB_PRECHECK_SET: LazyLock<Option<RegexSet>> = LazyLock::new(|| {
-    RegexSet::new([
-        SECRET_TOKEN_PATTERN,
-        AUTH_HEADER_PATTERN,
-        KEY_BEGIN_PATTERN,
-        URL_USERINFO_PRECHECK,
-        KV_AND_PREFIXED_PRECHECK,
-        ENV_SECRET_PRECHECK,
-    ])
-    .ok()
-});
+static SCRUB_PRECHECK_SET: LazyLock<Option<RegexSet>> =
+    LazyLock::new(|| RegexSet::new(SCRUB_PRECHECKS).ok());
+
+/// The patterns of [`SCRUB_PRECHECK_SET`], in the order of the `PRECHECK_*` indexes.
+const SCRUB_PRECHECKS: [&str; 6] = [
+    SECRET_TOKEN_PATTERN,
+    AUTH_HEADER_PATTERN,
+    KEY_BEGIN_PATTERN,
+    URL_USERINFO_PRECHECK,
+    KV_AND_PREFIXED_PRECHECK,
+    ENV_SECRET_PRECHECK,
+];
+const PRECHECK_TOKENS: usize = 0;
+const PRECHECK_AUTH: usize = 1;
+const PRECHECK_KEYS: usize = 2;
+const PRECHECK_URL: usize = 3;
+const PRECHECK_KV_PREFIXED: usize = 4;
+const PRECHECK_ENV: usize = 5;
 
 static SECRET_TOKEN_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(SECRET_TOKEN_PATTERN).ok());
@@ -240,15 +247,15 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
                 // `URL_USERINFO_RE` can also expand a 7-byte `a://:b@` value to 15 bytes
                 // (`a://[REDACTED]@`), which crosses the `{8,}` threshold of KV/prefixed/env
                 // rules, so propagate `keys -> url -> kv_prefixed/env`.
-                let keys = matches.matched(2);
-                let url = matches.matched(3) || keys;
+                let keys = matches.matched(PRECHECK_KEYS);
+                let url = matches.matched(PRECHECK_URL) || keys;
                 (
-                    matches.matched(0),
-                    matches.matched(1),
+                    matches.matched(PRECHECK_TOKENS),
+                    matches.matched(PRECHECK_AUTH),
                     keys,
                     url,
-                    matches.matched(4) || url,
-                    matches.matched(5) || url,
+                    matches.matched(PRECHECK_KV_PREFIXED) || url,
+                    matches.matched(PRECHECK_ENV) || url,
                 )
             }
             None => (true, true, true, true, true, true),

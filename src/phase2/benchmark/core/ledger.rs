@@ -489,17 +489,24 @@ impl BenchFold {
     }
 
     fn add_session(&mut self, acc: &SessionBenchAccum) {
-        self.add_common(acc);
+        self.add_session_totals(acc);
         if let Some(first_ctx) = acc.first_turn_context {
             self.first_turn_context_samples.push(first_ctx);
+        }
+        self.acc
+            .estimated_thinking_samples
+            .extend_from_slice(&acc.estimated_thinking_samples);
+    }
+
+    /// Adds every total of `acc` and none of its samples.
+    fn add_session_totals(&mut self, acc: &SessionBenchAccum) {
+        self.add_common(acc);
+        if let Some(first_ctx) = acc.first_turn_context {
             self.first_turn_context_sum += first_ctx;
         }
         for &v in &acc.estimated_thinking_samples {
             self.estimated_thinking_sum += v;
         }
-        self.acc
-            .estimated_thinking_samples
-            .extend_from_slice(&acc.estimated_thinking_samples);
         if acc.has_planner {
             self.valid_sessions += 1;
             sat_add_fields! {
@@ -523,21 +530,6 @@ impl BenchFold {
                 SessionKind::Main => self.main_sessions += 1,
             }
         }
-    }
-
-    fn add_fold_scalars(&mut self, other: &Self) {
-        self.add_common(&other.acc);
-        sat_add_fields! {
-            self, other;
-            valid_sessions, main_sessions, subagent_sessions, sessions_with_agy_fast,
-            sessions_with_snapshot, swarm_worker_sessions, swarm_worker_sessions_with_agy_fast,
-        }
-        sat_add_fields! {
-            self.acc, other.acc;
-            media_loaded_count, user_media_count, tool_media_count,
-        }
-        self.first_turn_context_sum += other.first_turn_context_sum;
-        self.estimated_thinking_sum += other.estimated_thinking_sum;
     }
 
     fn sort_samples(&mut self) {
@@ -678,15 +670,13 @@ impl BenchFold {
 }
 
 fn nth_in_sorted_slices(slices: &[&[f64]], mut target: usize) -> f64 {
-    let mut ranges = [(0usize, 0usize); 6];
-    let n = slices.len().min(ranges.len());
-    for (slot, slice) in ranges[..n].iter_mut().zip(slices.iter()) {
-        *slot = (0, slice.len());
-    }
+    let mut ranges: Vec<(usize, usize)> = slices.iter().map(|slice| (0, slice.len())).collect();
+    let mut less_offsets = vec![0usize; slices.len()];
+    let mut upper_offsets = vec![0usize; slices.len()];
     loop {
         let mut best_idx = 0usize;
         let mut best_len = 0usize;
-        for (i, &(start, end)) in ranges[..n].iter().enumerate() {
+        for (i, &(start, end)) in ranges.iter().enumerate() {
             let len = end.saturating_sub(start);
             if len > best_len {
                 best_len = len;
@@ -698,29 +688,26 @@ fn nth_in_sorted_slices(slices: &[&[f64]], mut target: usize) -> f64 {
         }
         let (b_start, b_end) = ranges[best_idx];
         let pivot = slices[best_idx][b_start + (b_end - b_start) / 2];
-        let mut less_offsets = [0usize; 6];
-        let mut upper_offsets = [0usize; 6];
         let mut less_count = 0usize;
         let mut upper_count = 0usize;
-        for (i, &(start, end)) in ranges[..n].iter().enumerate() {
-            if start < end {
-                let sub = &slices[i][start..end];
-                let a = sub.partition_point(|x| x.total_cmp(&pivot).is_lt());
-                let b = a + sub[a..].partition_point(|x| x.total_cmp(&pivot).is_le());
-                less_offsets[i] = a;
-                upper_offsets[i] = b;
-                less_count += a;
-                upper_count += b;
-            }
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            // An empty range has no offsets of its own, so it must not keep those of an earlier pass.
+            let sub = &slices[i][start..end.max(start)];
+            let a = sub.partition_point(|x| x.total_cmp(&pivot).is_lt());
+            let b = a + sub[a..].partition_point(|x| x.total_cmp(&pivot).is_le());
+            less_offsets[i] = a;
+            upper_offsets[i] = b;
+            less_count += a;
+            upper_count += b;
         }
         if target < less_count {
-            for (range, &off) in ranges[..n].iter_mut().zip(&less_offsets[..n]) {
+            for (range, &off) in ranges.iter_mut().zip(&less_offsets) {
                 range.1 = range.0 + off;
             }
         } else if target < upper_count {
             return pivot;
         } else {
-            for (range, &off) in ranges[..n].iter_mut().zip(&upper_offsets[..n]) {
+            for (range, &off) in ranges.iter_mut().zip(&upper_offsets) {
                 range.0 += off;
             }
             target -= upper_count;
@@ -751,7 +738,8 @@ fn median_of_sorted_slices(slices: &[&[f64]]) -> f64 {
     }
 }
 
-fn finish_sorted_folds(parts: &[&BenchFold]) -> BenchmarkMetrics {
+/// Medians come from the sorted samples of `parts`, and every total from `totals`.
+fn finish_sorted_folds(parts: &[&BenchFold], totals: &BenchFold) -> BenchmarkMetrics {
     let first_slices: Vec<&[f64]> = parts
         .iter()
         .map(|p| p.first_turn_context_samples.as_slice())
@@ -764,14 +752,7 @@ fn finish_sorted_folds(parts: &[&BenchFold]) -> BenchmarkMetrics {
     let think_len: usize = think_slices.iter().map(|s| s.len()).sum();
     let first_med = median_of_sorted_slices(&first_slices);
     let think_med = median_of_sorted_slices(&think_slices);
-    if let [only] = parts {
-        return only.to_metrics(first_len, first_med, think_len, think_med);
-    }
-    let mut combined = BenchFold::default();
-    for part in parts {
-        combined.add_fold_scalars(part);
-    }
-    combined.to_metrics(first_len, first_med, think_len, think_med)
+    totals.to_metrics(first_len, first_med, think_len, think_med)
 }
 
 /// Fold per-session accumulators in slice order into exact [`BenchmarkMetrics`].
@@ -900,6 +881,11 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
 #[must_use]
 pub fn build_usage_split_from_benches(items: &[&SessionBenchAccum]) -> UsageSplitMetrics {
     let mut buckets: [BenchFold; 6] = std::array::from_fn(|_| BenchFold::default());
+    // Float addition is not associative, so a cohort that spans several buckets adds its totals
+    // per session in input order, as `merge_session_bench` does, and not per bucket subtotal.
+    let mut all = BenchFold::default();
+    let mut by_fast: [BenchFold; 2] = std::array::from_fn(|_| BenchFold::default());
+    let mut by_kind: [BenchFold; 3] = std::array::from_fn(|_| BenchFold::default());
     for &acc in items {
         let kind_idx = match acc.kind {
             SessionKind::Main => 0,
@@ -908,26 +894,31 @@ pub fn build_usage_split_from_benches(items: &[&SessionBenchAccum]) -> UsageSpli
         };
         let fast_idx = usize::from(acc.session_fast_calls > 0);
         buckets[kind_idx * 2 + fast_idx].add_session(acc);
+        all.add_session_totals(acc);
+        by_fast[fast_idx].add_session_totals(acc);
+        by_kind[kind_idx].add_session_totals(acc);
     }
     for bucket in &mut buckets {
         bucket.sort_samples();
     }
     let [m_no, m_yes, s_no, s_yes, w_no, w_yes] = &buckets;
+    let [without_fast, with_fast] = &by_fast;
+    let [main, subagent, swarm] = &by_kind;
 
-    let make_kind = |no: &BenchFold, yes: &BenchFold| UsageSplitBucket {
-        overall: finish_sorted_folds(&[no, yes]),
-        with_agy_fast: finish_sorted_folds(&[yes]),
-        without_agy_fast: finish_sorted_folds(&[no]),
+    let make_kind = |no: &BenchFold, yes: &BenchFold, kind: &BenchFold| UsageSplitBucket {
+        overall: finish_sorted_folds(&[no, yes], kind),
+        with_agy_fast: finish_sorted_folds(&[yes], yes),
+        without_agy_fast: finish_sorted_folds(&[no], no),
     };
 
     UsageSplitMetrics {
-        overall: finish_sorted_folds(&[m_no, m_yes, s_no, s_yes, w_no, w_yes]),
-        with_agy_fast: finish_sorted_folds(&[m_yes, s_yes, w_yes]),
-        without_agy_fast: finish_sorted_folds(&[m_no, s_no, w_no]),
+        overall: finish_sorted_folds(&[m_no, m_yes, s_no, s_yes, w_no, w_yes], &all),
+        with_agy_fast: finish_sorted_folds(&[m_yes, s_yes, w_yes], with_fast),
+        without_agy_fast: finish_sorted_folds(&[m_no, s_no, w_no], without_fast),
         by_session_kind: Some(UsageSplitByKind {
-            main: make_kind(m_no, m_yes),
-            subagent: make_kind(s_no, s_yes),
-            swarm: make_kind(w_no, w_yes),
+            main: make_kind(m_no, m_yes, main),
+            subagent: make_kind(s_no, s_yes, subagent),
+            swarm: make_kind(w_no, w_yes, swarm),
         }),
     }
 }
