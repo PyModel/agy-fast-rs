@@ -559,11 +559,16 @@ async fn run_session_start_with_read(
     let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
 
     // Mutate update-notice state only after concurrent work completes, right before writing the
-    // response, so cancelled/aborted joins never drop a one-shot update notice.
+    // response, so cancelled/aborted joins never drop a one-shot update notice. Isolate the
+    // synchronous disk I/O and bounded lock backoff wait on the blocking pool.
     let update_notice = if !stable_prefix_only
         && let Some((updater_plugin_dir, env, current_version)) = updater_prep
     {
-        consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
+        tokio::task::spawn_blocking(move || {
+            consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
+        })
+        .await
+        .unwrap_or(None)
     } else {
         None
     };

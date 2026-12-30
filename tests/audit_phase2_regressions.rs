@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,8 +33,8 @@ use agy_fast::phase2::telemetry::{
     summarize_sources,
 };
 use agy_fast::phase2::updater::{
-    EnvMap, HttpBytesResponse, HttpClient, HttpResponse, InstallKind, UpdateChannel,
-    UpdateRunOptions, UpdateRunStatus, run_plugin_update, write_updater_config,
+    EnvMap, HttpClient, HttpResponse, InstallKind, UpdateChannel, UpdateRunOptions,
+    UpdateRunStatus, run_plugin_update, write_updater_config,
 };
 use agy_fast::utils::telemetry::attribution::model_matches_canonical;
 use agy_fast::utils::telemetry::{
@@ -487,6 +487,7 @@ struct MockMismatchReleaseHttp {
     archive_name: String,
     expected_sha: String,
     bad_bytes: Vec<u8>,
+    streamed: std::sync::atomic::AtomicBool,
 }
 
 impl HttpClient for MockMismatchReleaseHttp {
@@ -516,24 +517,53 @@ impl HttpClient for MockMismatchReleaseHttp {
         })
     }
 
-    fn get_bytes(
+    fn download_to_writer(
         &self,
         url: &str,
         _headers: &[(&str, &str)],
         _timeout_ms: u64,
-        _max_bytes: usize,
-    ) -> Result<HttpBytesResponse, String> {
+        max_bytes: usize,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<(u16, String), String> {
+        self.streamed
+            .store(true, std::sync::atomic::Ordering::Release);
         if url.ends_with(&self.archive_name) {
-            return Ok(HttpBytesResponse {
-                status: 200,
-                body: self.bad_bytes.clone(),
-            });
+            if self.bad_bytes.len() > max_bytes {
+                return Err(format!(
+                    "HTTP response body exceeds maximum allowed size ({max_bytes} bytes)"
+                ));
+            }
+            let mut hasher = Sha256::new();
+            for chunk in self.bad_bytes.chunks(5) {
+                hasher.update(chunk);
+                writer
+                    .write_all(chunk)
+                    .map_err(|e| format!("Failed to write downloaded body: {e}"))?;
+            }
+            return Ok((200, hex::encode(hasher.finalize())));
         }
-        Ok(HttpBytesResponse {
-            status: 404,
-            body: Vec::new(),
-        })
+        Ok((404, String::new()))
     }
+}
+
+fn dir_contains_name_recursive(dir: &Path, needle: &str) -> Result<bool, std::io::Error> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)?.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().contains(needle) {
+                return Ok(true);
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[test]
@@ -563,6 +593,7 @@ fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn s
         archive_name: cands[0].to_owned(),
         expected_sha: hex::encode(Sha256::digest(b"good archive bytes")),
         bad_bytes: b"corrupted archive bytes".to_vec(),
+        streamed: std::sync::atomic::AtomicBool::new(false),
     };
     let res = run_plugin_update(&UpdateRunOptions {
         plugin_dir: plugin,
@@ -572,17 +603,19 @@ fn f20_streaming_download_mismatch_cleans_up_temp_file() -> Result<(), Box<dyn s
         http_client: Some(&client),
         ..UpdateRunOptions::default()
     });
+    assert!(
+        client.streamed.load(std::sync::atomic::Ordering::Acquire),
+        "expected updater to exercise streaming download_to_writer"
+    );
     assert_eq!(res.status, UpdateRunStatus::Error);
     assert!(res.message.contains("SHA-256 mismatch"), "{}", res.message);
     assert_eq!(res.install_kind, InstallKind::Copied);
 
     let cache_dir = home.join(".gemini/cache/agy-fast");
-    let leftover = fs::read_dir(&cache_dir)?
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().contains("agy-archive"));
+    let leftover = dir_contains_name_recursive(&cache_dir, "agy-archive")?;
     assert!(
         !leftover,
-        "temporary archive file should be cleaned up on error"
+        "temporary archive file should be cleaned up recursively on error"
     );
     Ok(())
 }
@@ -599,7 +632,7 @@ fn f26b_watcher_shuts_down_promptly_on_long_poll_interval() -> Result<(), Box<dy
             transcript_roots: Some(vec![tmp.path().to_path_buf()]),
             telemetry_enabled: Some(false),
         },
-        poll_interval_ms: 10_000,
+        poll_interval_ms: 1_000,
     };
     let mut server = DashboardServer::start(cfg)?;
     // Give watcher thread a brief moment to enter `wait_timeout`.
@@ -608,8 +641,8 @@ fn f26b_watcher_shuts_down_promptly_on_long_poll_interval() -> Result<(), Box<dy
     server.shutdown();
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_secs(2),
-        "watcher shutdown took {elapsed:?} despite 10s poll interval"
+        elapsed < Duration::from_millis(500),
+        "watcher shutdown took {elapsed:?} despite condvar wakeup (clamped poll interval is 1s)"
     );
     Ok(())
 }

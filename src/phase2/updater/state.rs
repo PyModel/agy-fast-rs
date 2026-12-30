@@ -20,8 +20,8 @@ use super::types::{
     ToolProfile, UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
 };
 use super::{
-    UpdateLockGuard, UpdaterPaths, acquire_lock, acquire_lock_for_paths, get_env,
-    get_updater_paths, homebrew, is_global_plugin_dir,
+    UpdateLockGuard, UpdaterPaths, get_env, get_updater_paths, homebrew, is_global_plugin_dir,
+    try_open_lock,
 };
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
@@ -273,7 +273,12 @@ fn acquire_file_lock_with_backoff(
 /// not usable.
 fn lock_config(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, String> {
     let lock_path = paths.config_file.with_extension("lock");
-    acquire_file_lock_with_backoff(&paths.config_file, wait, || acquire_lock(&lock_path))
+    if let Some(parent) = lock_path.parent()
+        && parent != paths.cache_dir
+    {
+        ensure_private_cache_dir(parent)?;
+    }
+    acquire_file_lock_with_backoff(&paths.config_file, wait, || try_open_lock(&lock_path))
 }
 
 /// Waits for the turn of this process to change the state in `file`.
@@ -284,9 +289,10 @@ fn lock_config(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, 
 /// A write without a turn could lose the change of another process.
 fn lock_state(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, String> {
     let lock_path = paths.state_file.with_extension("lock");
-    acquire_file_lock_with_backoff(&paths.state_file, wait, || {
-        acquire_lock_for_paths(paths, &lock_path)
-    })
+    if let Some(parent) = lock_path.parent() {
+        ensure_updater_state_dir(paths, parent)?;
+    }
+    acquire_file_lock_with_backoff(&paths.state_file, wait, || try_open_lock(&lock_path))
 }
 
 /// Returns the state, which no other process can change until the caller drops the guard.

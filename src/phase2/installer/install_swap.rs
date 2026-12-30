@@ -2,7 +2,7 @@
 //! backup verification for `install`.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 use super::super::updater;
@@ -98,12 +98,14 @@ fn preserve_staged_rules_on_agy_error(
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
-        match file.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
+        let Some(dst) = buf.get_mut(filled..) else {
+            break;
+        };
+        let n = crate::phase2::swap_utils::read_retry_eintr(file, dst)?;
+        if n == 0 {
+            break;
         }
+        filled += n;
     }
     Ok(filled)
 }

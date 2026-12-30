@@ -150,6 +150,10 @@ fn f9_session_start_handles_chunked_stdin_with_braces_in_strings_without_waiting
     let home = real_home(&tmp)?;
     let ws = home.join("ws");
     fs::create_dir_all(&ws)?;
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )?;
 
     let mut child = agy(&home)
         .arg("session-start")
@@ -165,16 +169,32 @@ fn f9_session_start_handles_chunked_stdin_with_braces_in_strings_without_waiting
     })
     .to_string();
 
-    // Write payload in small chunks containing internal `}` bytes and keep stdin open until exit
-    // (the process must complete promptly on balanced `{...}` rather than stalling for timeout).
+    // Write payload in small chunks containing internal `}` bytes and keep stdin open until the
+    // child exits (proving completion on balanced `{...}` without waiting for EOF or timing out).
     let mut stdin = child.stdin.take().ok_or("missing stdin")?;
     for chunk in payload.as_bytes().chunks(17) {
         stdin.write_all(chunk)?;
         stdin.flush()?;
     }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let exited_before_eof = loop {
+        if child.try_wait()?.is_some() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     drop(stdin);
 
     let out = child.wait_with_output()?;
+    assert!(
+        exited_before_eof,
+        "session-start did not exit while stdin remained open"
+    );
     assert!(
         out.status.success(),
         "session-start failed: {:?} stderr={}",
@@ -182,7 +202,14 @@ fn f9_session_start_handles_chunked_stdin_with_braces_in_strings_without_waiting
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout)?;
-    assert!(parsed.is_object(), "expected JSON object output: {parsed}");
+    let msg = parsed
+        .pointer("/injectSteps/0/systemMessage/systemMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        msg.contains("[agy-fast startup snapshot]"),
+        "expected startup snapshot (proving payload parsed before stdin timeout), got: {parsed}"
+    );
     Ok(())
 }
 
@@ -284,6 +311,33 @@ fn f19_routing_hook_saves_streak_anchor_both_when_state_dir_missing_and_present(
         "anchor must advance when reusing pre-existing state_dir"
     );
     assert_eq!(run(&pre_payload)?, json!({}));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // An existing user-owned routing dir with mode 0500 must still be repaired to 0700 before
+        // recording a reminder and anchor for a new conversation.
+        let state_dir_path = anchor_path
+            .parent()
+            .ok_or("anchor_path missing parent state_dir")?;
+        fs::set_permissions(state_dir_path, fs::Permissions::from_mode(0o500))?;
+        let ro_payload = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-f19-0500-repair",
+            "workspacePath": ws.to_string_lossy(),
+            "transcriptPath": transcript.to_string_lossy(),
+        });
+        let repaired = run(&ro_payload)?;
+        assert_ne!(
+            repaired,
+            json!({}),
+            "expected routing reminder after repairing 0500 state dir"
+        );
+        let mode = fs::metadata(state_dir_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected routing state dir repaired to 0700");
+    }
+
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -98,8 +98,10 @@ pub trait HttpClient: Send + Sync {
             writer
                 .write_all(&dl.body)
                 .map_err(|e| format!("Failed to write downloaded body: {e}"))?;
+            Ok((dl.status, hex::encode(Sha256::digest(&dl.body))))
+        } else {
+            Ok((dl.status, String::new()))
         }
-        Ok((dl.status, hex::encode(Sha256::digest(&dl.body))))
     }
 }
 
@@ -251,7 +253,7 @@ fn copy_bounded_with_sha256(
     let mut total = 0u64;
     let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     loop {
-        match reader.read(&mut buf) {
+        match crate::phase2::swap_utils::read_retry_eintr(&mut reader, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -260,13 +262,12 @@ fn copy_bounded_with_sha256(
                         "HTTP response body exceeds maximum allowed size ({max_bytes} bytes)"
                     ));
                 }
-                let chunk = &buf[..n];
+                let chunk = buf.get(..n).unwrap_or_default();
                 hasher.update(chunk);
                 writer
                     .write_all(chunk)
                     .map_err(|e| format!("Failed to write downloaded body: {e}"))?;
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err.to_string()),
         }
     }

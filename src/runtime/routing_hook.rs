@@ -537,7 +537,9 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     }
     // Record the reminder before showing it, so a failed write cannot repeat it every call.
-    let Some(anchor_dir) = dir.or_else(|| state_dir(true)) else {
+    // Call `state_dir(true)` once before writing so existing Unix `0500` routing dirs still get
+    // repaired to `0700`, then reuse that single resolved directory for both marker and anchor.
+    let Some(anchor_dir) = state_dir(true) else {
         return EMPTY.into();
     };
     if !record_in_dir(&anchor_dir, conversation, REMINDED) {

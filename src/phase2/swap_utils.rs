@@ -3,8 +3,18 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+/// Reads one chunk from `reader` into `buf`, retrying on `io::ErrorKind::Interrupted`.
+pub(crate) fn read_retry_eintr(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
 
 use crate::phase2::installer::PLUGIN_NAME;
 use crate::utils::fs_utils::random_hex_bytes;

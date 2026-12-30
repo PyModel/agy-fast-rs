@@ -114,7 +114,7 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
     let mut selected = vec![false; k];
     let mut marginal = problem.unary.clone();
     let mut marginal_abs: Vec<f64> = problem.unary.iter().map(|w| w.abs()).collect();
-    let err_scale = (usize_to_f64(k) + 2.0) * f64::EPSILON;
+    let mut marginal_ops: Vec<usize> = vec![1; k];
     let mut used = 0usize;
     let mut swaps = 0usize;
 
@@ -129,16 +129,16 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                     continue;
                 }
                 let mut gain = marginal.get(j).copied().unwrap_or(0.0);
-                let err = marginal_abs.get(j).copied().unwrap_or(0.0) * err_scale;
+                let err = marginal_error_bound(
+                    marginal_abs.get(j).copied().unwrap_or(0.0),
+                    marginal_ops.get(j).copied().unwrap_or(1),
+                );
                 let threshold =
                     best.map_or(MOVE_EPSILON, |(_, best_score)| best_score - MOVE_EPSILON);
                 if gain + err <= threshold {
                     continue;
                 }
-                let near_boundary = err > MOVE_EPSILON * 0.1
-                    || (gain - MOVE_EPSILON).abs() <= err
-                    || best.is_some_and(|(_, bs)| (gain - bs).abs() <= MOVE_EPSILON + err);
-                if near_boundary {
+                if needs_exact_recompute(gain, err, MOVE_EPSILON, best.map(|(_, bs)| bs)) {
                     gain = marginal_gain(problem, &selected, j, None);
                 }
                 if gain <= MOVE_EPSILON {
@@ -154,7 +154,13 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(j) {
                 *slot = true;
             }
-            apply_add(problem, &mut marginal, &mut marginal_abs, j);
+            apply_add(
+                problem,
+                &mut marginal,
+                &mut marginal_abs,
+                &mut marginal_ops,
+                j,
+            );
             used = used.saturating_add(problem.costs.get(j).copied().unwrap_or(0));
         }
 
@@ -167,8 +173,11 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             let without_i = used.saturating_sub(cost_i);
             let mut remove_gain = marginal.get(i).copied().unwrap_or(0.0);
-            let mut remove_err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
-            if remove_err > MOVE_EPSILON * 0.1 {
+            let mut remove_err = marginal_error_bound(
+                marginal_abs.get(i).copied().unwrap_or(0.0),
+                marginal_ops.get(i).copied().unwrap_or(1),
+            );
+            if error_exceeds_tolerance(remove_err) {
                 remove_gain = marginal_gain(problem, &selected, i, None);
                 remove_err = 0.0;
             }
@@ -186,18 +195,21 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                     .unwrap_or(0.0);
                 let approx_add = marginal.get(j).copied().unwrap_or(0.0) - pair_ji;
                 let mut delta = -remove_gain + approx_add;
-                let add_err =
-                    (marginal_abs.get(j).copied().unwrap_or(0.0) + pair_ji.abs()) * err_scale;
+                let add_err = marginal_error_bound(
+                    marginal_abs.get(j).copied().unwrap_or(0.0) + pair_ji.abs(),
+                    marginal_ops.get(j).copied().unwrap_or(1).saturating_add(1),
+                );
                 let total_err = remove_err + add_err;
                 let threshold = best_swap.map_or(MOVE_EPSILON, |(_, _, bd)| bd - MOVE_EPSILON);
                 if delta + total_err <= threshold {
                     continue;
                 }
-                let near_boundary = total_err > MOVE_EPSILON * 0.1
-                    || (delta - MOVE_EPSILON).abs() <= total_err
-                    || best_swap
-                        .is_some_and(|(_, _, bd)| (delta - bd).abs() <= MOVE_EPSILON + total_err);
-                if near_boundary {
+                if needs_exact_recompute(
+                    delta,
+                    total_err,
+                    MOVE_EPSILON,
+                    best_swap.map(|(_, _, bd)| bd),
+                ) {
                     if remove_err > 0.0 {
                         remove_gain = marginal_gain(problem, &selected, i, None);
                         remove_err = 0.0;
@@ -230,13 +242,19 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 &selected,
                 &mut marginal,
                 &mut marginal_abs,
+                &mut marginal_ops,
                 i,
-                err_scale,
             );
             if let Some(slot) = selected.get_mut(j) {
                 *slot = true;
             }
-            apply_add(problem, &mut marginal, &mut marginal_abs, j);
+            apply_add(
+                problem,
+                &mut marginal,
+                &mut marginal_abs,
+                &mut marginal_ops,
+                j,
+            );
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             let cost_j = problem.costs.get(j).copied().unwrap_or(0);
             used = used.saturating_sub(cost_i).saturating_add(cost_j);
@@ -254,15 +272,15 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 continue;
             }
             let mut gain = marginal.get(i).copied().unwrap_or(0.0);
-            let err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
+            let err = marginal_error_bound(
+                marginal_abs.get(i).copied().unwrap_or(0.0),
+                marginal_ops.get(i).copied().unwrap_or(1),
+            );
             let threshold = best_remove.map_or(-MOVE_EPSILON, |(_, bg)| bg + MOVE_EPSILON);
             if gain - err >= threshold {
                 continue;
             }
-            let near_boundary = err > MOVE_EPSILON * 0.1
-                || (gain + MOVE_EPSILON).abs() <= err
-                || best_remove.is_some_and(|(_, bg)| (gain - bg).abs() <= MOVE_EPSILON + err);
-            if near_boundary {
+            if needs_exact_recompute(gain, err, -MOVE_EPSILON, best_remove.map(|(_, bg)| bg)) {
                 gain = marginal_gain(problem, &selected, i, None);
             }
             if gain >= -MOVE_EPSILON {
@@ -288,8 +306,8 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 &selected,
                 &mut marginal,
                 &mut marginal_abs,
+                &mut marginal_ops,
                 i,
-                err_scale,
             );
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             used = used.saturating_sub(cost_i);
@@ -317,8 +335,33 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
     })
 }
 
-fn apply_add(problem: &QuboProblem, marginal: &mut [f64], marginal_abs: &mut [f64], added: usize) {
-    for (c, (m, m_abs)) in marginal.iter_mut().zip(marginal_abs.iter_mut()).enumerate() {
+fn marginal_error_bound(abs_sum: f64, op_count: usize) -> f64 {
+    abs_sum * (usize_to_f64(op_count) + 1.0) * f64::EPSILON
+}
+
+fn error_exceeds_tolerance(err: f64) -> bool {
+    err > MOVE_EPSILON * 0.1
+}
+
+fn needs_exact_recompute(val: f64, err: f64, zero_threshold: f64, best: Option<f64>) -> bool {
+    error_exceeds_tolerance(err)
+        || (val - zero_threshold).abs() <= err
+        || best.is_some_and(|b| (val - b).abs() <= MOVE_EPSILON + err)
+}
+
+fn apply_add(
+    problem: &QuboProblem,
+    marginal: &mut [f64],
+    marginal_abs: &mut [f64],
+    marginal_ops: &mut [usize],
+    added: usize,
+) {
+    for (c, ((m, m_abs), ops)) in marginal
+        .iter_mut()
+        .zip(marginal_abs.iter_mut())
+        .zip(marginal_ops.iter_mut())
+        .enumerate()
+    {
         if c == added {
             continue;
         }
@@ -330,6 +373,7 @@ fn apply_add(problem: &QuboProblem, marginal: &mut [f64], marginal_abs: &mut [f6
             .unwrap_or(0.0);
         *m += w;
         *m_abs += w.abs();
+        *ops = ops.saturating_add(1);
     }
 }
 
@@ -338,10 +382,15 @@ fn apply_remove(
     selected: &[bool],
     marginal: &mut [f64],
     marginal_abs: &mut [f64],
+    marginal_ops: &mut [usize],
     removed: usize,
-    err_scale: f64,
 ) {
-    for (c, (m, m_abs)) in marginal.iter_mut().zip(marginal_abs.iter_mut()).enumerate() {
+    for (c, ((m, m_abs), ops)) in marginal
+        .iter_mut()
+        .zip(marginal_abs.iter_mut())
+        .zip(marginal_ops.iter_mut())
+        .enumerate()
+    {
         if c == removed {
             continue;
         }
@@ -351,34 +400,44 @@ fn apply_remove(
             .and_then(|row| row.get(removed))
             .copied()
             .unwrap_or(0.0);
+        let next_abs = *m_abs + w.abs();
+        let next_ops = ops.saturating_add(1);
         if w.abs() > LARGE_WEIGHT_RECOMPUTE_THRESHOLD
-            || (*m_abs + w.abs()) * err_scale > MOVE_EPSILON * 0.1
+            || error_exceeds_tolerance(marginal_error_bound(next_abs, next_ops))
         {
-            let (exact, exact_abs) = recompute_marginal(problem, selected, c);
+            let (exact, exact_abs, exact_ops) = recompute_marginal(problem, selected, c);
             *m = exact;
             *m_abs = exact_abs;
+            *ops = exact_ops;
         } else {
             *m -= w;
-            *m_abs += w.abs();
+            *m_abs = next_abs;
+            *ops = next_ops;
         }
     }
 }
 
-fn recompute_marginal(problem: &QuboProblem, selected: &[bool], candidate: usize) -> (f64, f64) {
+fn recompute_marginal(
+    problem: &QuboProblem,
+    selected: &[bool],
+    candidate: usize,
+) -> (f64, f64, usize) {
     let unary = problem.unary.get(candidate).copied().unwrap_or(0.0);
     let mut gain = unary;
     let mut abs_sum = unary.abs();
+    let mut ops = 1usize;
     let Some(row) = problem.pair.get(candidate) else {
-        return (gain, abs_sum);
+        return (gain, abs_sum, ops);
     };
     for (other, &is_selected) in selected.iter().enumerate() {
         if is_selected && other != candidate {
             let w = row.get(other).copied().unwrap_or(0.0);
             gain += w;
             abs_sum += w.abs();
+            ops = ops.saturating_add(1);
         }
     }
-    (gain, abs_sum)
+    (gain, abs_sum, ops)
 }
 
 fn marginal_gain(

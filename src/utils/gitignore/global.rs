@@ -149,13 +149,20 @@ fn expand_user_path(value: &str, home: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(value)).filter(|p| p.is_absolute())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigRead {
+    Found(String),
+    Absent,
+    Failed,
+}
+
 fn resolve_configured_excludes_file(
     home: Option<&Path>,
     xdg: Option<&Path>,
     configs: [Option<PathBuf>; 2],
     now_ms: u128,
     cache_slot: &Mutex<Option<CachedGlobalConfig>>,
-    mut read_config: impl FnMut(&Path) -> Option<String>,
+    mut read_config: impl FnMut(&Path) -> ConfigRead,
 ) -> Option<String> {
     let fingerprints = [
         configs[0].as_deref().and_then(stat_config_fingerprint),
@@ -179,18 +186,38 @@ fn resolve_configured_excludes_file(
             return cached.configured.clone();
         }
     }
-    let configured = inputs
-        .configs
-        .iter()
-        .flatten()
-        .find_map(|path| read_config(path));
-    if !has_racy {
+    let mut configured = None;
+    let mut read_failed = false;
+    for path in inputs.configs.iter().flatten() {
+        match read_config(path) {
+            ConfigRead::Found(val) => {
+                configured = Some(val);
+                break;
+            }
+            ConfigRead::Absent => {}
+            ConfigRead::Failed => {
+                read_failed = true;
+            }
+        }
+    }
+    if !has_racy && !read_failed {
         *lock_recover(cache_slot) = Some(CachedGlobalConfig {
             inputs,
             configured: configured.clone(),
         });
     }
     configured
+}
+
+fn read_gitconfig_excludes_file(path: &Path) -> ConfigRead {
+    match read_regular_file_bounded(path, MAX_GIT_CONFIG_BYTES) {
+        Ok((bytes, _, _)) => match excludes_file_of(&String::from_utf8_lossy(&bytes)) {
+            Some(val) => ConfigRead::Found(val),
+            None => ConfigRead::Absent,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigRead::Absent,
+        Err(_) => ConfigRead::Failed,
+    }
 }
 
 fn resolve_global_gitignore_path_from(
@@ -200,11 +227,14 @@ fn resolve_global_gitignore_path_from(
     now_ms: u128,
     cache_slot: &Mutex<Option<CachedGlobalConfig>>,
 ) -> Option<PathBuf> {
-    let configured =
-        resolve_configured_excludes_file(home, xdg, configs, now_ms, cache_slot, |path| {
-            let (bytes, _, _) = read_regular_file_bounded(path, MAX_GIT_CONFIG_BYTES).ok()?;
-            excludes_file_of(&String::from_utf8_lossy(&bytes))
-        });
+    let configured = resolve_configured_excludes_file(
+        home,
+        xdg,
+        configs,
+        now_ms,
+        cache_slot,
+        read_gitconfig_excludes_file,
+    );
     let default = xdg.map(|d| d.join("ignore"));
     match configured {
         // As in Git, a set value replaces the default file, also when it is empty or not usable.
@@ -413,9 +443,7 @@ mod tests {
                 &slot,
                 |path| {
                     *reads += 1;
-                    let (bytes, _, _) =
-                        read_regular_file_bounded(path, MAX_GIT_CONFIG_BYTES).ok()?;
-                    excludes_file_of(&String::from_utf8_lossy(&bytes))
+                    read_gitconfig_excludes_file(path)
                 },
             )
         };
@@ -463,6 +491,57 @@ mod tests {
             &slot,
         );
         assert_eq!(fallback, Some(xdg.join("ignore")));
+        Ok(())
+    }
+
+    #[test]
+    fn global_config_cache_skips_publication_on_transient_read_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().to_path_buf();
+        let xdg = home.join(".config").join("git");
+        let gitconfig = home.join(".gitconfig");
+        std::fs::write(&gitconfig, "[core]\n\texcludesFile = \"~/.ignore_ok\"\n")?;
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gitconfig)?
+            .set_modified(t1)?;
+        let now_ms = 1_700_000_010_000_u128;
+        let slot: Mutex<Option<CachedGlobalConfig>> = Mutex::new(None);
+        let mut reads = 0usize;
+
+        // First call simulates a transient read error (e.g., EMFILE / EACCES) while metadata succeeds.
+        let first = resolve_configured_excludes_file(
+            Some(&home),
+            Some(&xdg),
+            [Some(gitconfig.clone()), None],
+            now_ms,
+            &slot,
+            |_path| {
+                reads += 1;
+                ConfigRead::Failed
+            },
+        );
+        assert_eq!(first, None);
+        assert_eq!(reads, 1);
+
+        // Second call with identical metadata MUST retry instead of returning a cached negative result.
+        let second = resolve_configured_excludes_file(
+            Some(&home),
+            Some(&xdg),
+            [Some(gitconfig), None],
+            now_ms,
+            &slot,
+            |path| {
+                reads += 1;
+                read_gitconfig_excludes_file(path)
+            },
+        );
+        assert_eq!(second.as_deref(), Some("~/.ignore_ok"));
+        assert_eq!(reads, 2);
         Ok(())
     }
 }
