@@ -4,6 +4,25 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0](https://github.com/PyModel/agy-fast-rs/compare/v0.14.0...v0.15.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **updater:** default auto-update, convert clean clones, guard doctor ([#110](https://github.com/PyModel/agy-fast-rs/issues/110))
+* **telemetry:** hook_attribution now sets ok=true on unknown outcomes (forward readers remain compatible with legacy unknown+ok:false rows), and --cli search expands repeated --path flags while rejecting empty --path values.
+* **build:** Building from source now requires Rust 1.101.0 or newer (up from 1.88.0).
+
+### Features
+
+* **build:** adopt Rust 1.101.0, #[optimize], and trim-paths ([#112](https://github.com/PyModel/agy-fast-rs/issues/112)) ([84ce7ca](https://github.com/PyModel/agy-fast-rs/commit/84ce7caec48d9f917d8e1bffee5a7b2b99056291)) by @elkaix
+* **updater:** default auto-update, convert clean clones, guard doctor ([#110](https://github.com/PyModel/agy-fast-rs/issues/110)) ([7419003](https://github.com/PyModel/agy-fast-rs/commit/74190034ccff0742d548e17a83860e058351450b)) by @elkaix
+
+
+### Bug Fixes
+
+* **telemetry:** cut spills, speed cache/hooks, fix attribution ([#111](https://github.com/PyModel/agy-fast-rs/issues/111)) ([4393ece](https://github.com/PyModel/agy-fast-rs/commit/4393ecec417810499ff690b52c829a49a103cf79)) by @elkaix
+
 ## [0.14.0](https://github.com/PyModel/agy-fast-rs/compare/v0.13.0...v0.14.0) (2026-12-29)
 
 
