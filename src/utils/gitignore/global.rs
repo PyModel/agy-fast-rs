@@ -383,12 +383,16 @@ mod tests {
         let gitconfig = home.join(".gitconfig");
         let ignore_a = home.join(".ignore_a");
         let ignore_b = home.join(".ignore_b");
+        let format_gitconfig = |path: &Path| {
+            let escaped = path
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            format!("[core]\n\texcludesFile = \"{escaped}\"\n")
+        };
         std::fs::write(&ignore_a, "*.tmp\n")?;
         std::fs::write(&ignore_b, "*.bak\n")?;
-        std::fs::write(
-            &gitconfig,
-            format!("[core]\n\texcludesFile = {}\n", ignore_a.display()),
-        )?;
+        std::fs::write(&gitconfig, format_gitconfig(&ignore_a))?;
 
         // Backdate mtime outside the 250ms racy window so the fingerprint cache activates.
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -425,10 +429,7 @@ mod tests {
         assert_eq!(reads, 1);
 
         // Editing `.gitconfig` invalidates the cache and reflects the new excludesFile.
-        std::fs::write(
-            &gitconfig,
-            format!("[core]\n\texcludesFile = {}\n", ignore_b.display()),
-        )?;
+        std::fs::write(&gitconfig, format_gitconfig(&ignore_b))?;
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_005);
         std::fs::OpenOptions::new()
             .write(true)
