@@ -22,6 +22,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate release upgrade notes on the checked-out base
+        run: python3 scripts/release_notes.py
       - name: Check official stable releases
         id: sync
         env:
@@ -34,7 +36,6 @@ jobs:
             exit 0
           fi
           echo "version=$(jq -er .latestTag upstream/agy-cli-state.json)" >> "$GITHUB_OUTPUT"
-          cp upstream/{AGY_CLI_CHANGELOG.md,agy-cli-state.json} "$RUNNER_TEMP/"
       - name: Mint release bot token for the review branch
         if: steps.sync.outputs.version != ''
         id: bot
@@ -56,24 +57,38 @@ jobs:
           gh auth setup-git
           git config user.name 'pymodel-release-bot[bot]'
           git config user.email 'pymodel-release-bot[bot]@users.noreply.github.com'
-          # Only append to an existing version branch. Retry PR creation after a partial run.
-          git restore --source=HEAD --staged --worktree -- upstream
-          remote=$(git ls-remote --heads origin "refs/heads/$branch")
-          if [[ -n "$remote" ]]; then
-            git fetch origin "refs/heads/$branch"
-            # Refuse unrelated edits before reusing a branch.
-            git diff --exit-code --name-only origin/main...FETCH_HEAD -- . \
-              ':(exclude)upstream/AGY_CLI_CHANGELOG.md' ':(exclude)upstream/agy-cli-state.json'
-            git switch -c "$branch" FETCH_HEAD
-          else
-            git switch -c "$branch"
+          # The index holds the two generated files on the validated main tree.
+          # Keep that tree even when the previous review predates a repair on main.
+          base=$(git rev-parse HEAD)
+          tree=$(git write-tree)
+          ref="refs/heads/$branch"
+          remote=$(git ls-remote --heads origin refs/heads/main "$ref")
+          if [[ "$(awk '$2 == "refs/heads/main" {print $1}' <<< "$remote")" != "$base" ]]; then
+            echo "::error::main changed during sync. Retry from the current main."
+            exit 1
           fi
-          mkdir -p upstream
-          cp "$RUNNER_TEMP"/{AGY_CLI_CHANGELOG.md,agy-cli-state.json} upstream/
-          git add -- upstream/AGY_CLI_CHANGELOG.md upstream/agy-cli-state.json
-          if ! git diff --cached --quiet; then
-            git commit -m "$title"
-            git push origin "HEAD:refs/heads/$branch"
+          parents=(-p "$base")
+          previous=$(awk -v ref="$ref" '$2 == ref {print $1}' <<< "$remote")
+          if [[ -n "$previous" ]]; then
+            git fetch --no-tags origin "$ref"
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$previous" ]]; then
+              echo "::error::The sync branch changed during fetch. Retry from the current branch."
+              exit 1
+            fi
+            git diff --exit-code --name-only "$base...$previous" -- . \
+              ':(exclude)upstream/AGY_CLI_CHANGELOG.md' ':(exclude)upstream/agy-cli-state.json'
+            if git merge-base --is-ancestor "$base" "$previous"; then
+              parents=(-p "$previous")
+              if [[ "$(git rev-parse "$previous^{tree}")" == "$tree" ]]; then
+                parents=()
+              fi
+            elif ! git merge-base --is-ancestor "$previous" "$base"; then
+              parents=(-p "$previous" -p "$base")
+            fi
+          fi
+          if (( ${#parents[@]} )); then
+            commit=$(git commit-tree "$tree" "${parents[@]}" -m "$title")
+            git push origin "$commit:$ref"
           fi
           existing=$(gh pr list --base main --head "$branch" --state open --json number --jq 'length')
           if [[ "$existing" == 0 ]]; then

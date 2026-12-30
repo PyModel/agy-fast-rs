@@ -30,6 +30,9 @@ jobs:
           # The size of the release depends on all commits since the last tag.
           fetch-depth: 0
 
+      - name: Validate release upgrade notes on the checked-out base
+        run: python3 scripts/release_notes.py
+
       - name: Choose the size of the release
         id: size
         run: python3 scripts/release_config.py
