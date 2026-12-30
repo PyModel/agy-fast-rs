@@ -51,20 +51,33 @@ pub(super) async fn execute_checks_concurrently(
     let wall_start = Instant::now();
     let deadline = wall_start + Duration::from_millis(safe_budget_ms);
     let ff_state = fail_fast.then(|| Arc::new(FailFastState::new()));
-    let check_env: Arc<HashMap<String, String>> = Arc::new(build_non_interactive_check_env(None));
     let specs_arc = Arc::new(normalized);
     let next_idx = Arc::new(AtomicUsize::new(0));
     let total_cmds = specs_arc.len();
     let worker_count = concurrency.min(total_cmds);
+    let mut check_env: Option<Arc<HashMap<String, String>>> =
+        (worker_count > 0).then(|| Arc::new(build_non_interactive_check_env(None)));
 
     let mut join_set = JoinSet::new();
-    for _ in 0..worker_count {
+    for worker_idx in 0..worker_count {
         let specs = Arc::clone(&specs_arc);
         let cursor = Arc::clone(&next_idx);
-        let env_arc = Arc::clone(&check_env);
+        let env_arc = if worker_idx + 1 == worker_count {
+            check_env.take()
+        } else {
+            check_env.as_ref().map(Arc::clone)
+        };
         let ff = ff_state.clone();
         join_set.spawn(async move {
             let mut local = Vec::new();
+            let mut shared_env = env_arc;
+            let mut opts = ExecOptions {
+                cwd: None,
+                timeout_ms: None,
+                max_output_bytes: None,
+                env: None,
+                cancel: ff.as_deref().map(FailFastState::cancel_flag),
+            };
             loop {
                 let idx = cursor.fetch_add(1, Ordering::AcqRel);
                 let Some(spec) = specs.get(idx).cloned() else {
@@ -98,13 +111,13 @@ pub(super) async fn execute_checks_concurrently(
                     });
                     continue;
                 }
-                let opts = ExecOptions {
-                    cwd: Some(spec.cwd.clone()),
-                    timeout_ms: Some(spec.timeout_ms.min(remaining_ms)),
-                    max_output_bytes: None,
-                    env: Some((*env_arc).clone()),
-                    cancel: ff.as_deref().map(FailFastState::cancel_flag),
-                };
+                if opts.env.is_none()
+                    && let Some(env) = shared_env.take()
+                {
+                    opts.env = Some(Arc::unwrap_or_clone(env));
+                }
+                opts.cwd = Some(spec.cwd.clone());
+                opts.timeout_ms = Some(spec.timeout_ms.min(remaining_ms));
                 let child_start = Instant::now();
                 let exec_res = run_shell_command_async(&spec.command, &opts).await;
                 let duration_us =

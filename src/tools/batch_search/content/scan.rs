@@ -171,25 +171,30 @@ pub(super) fn build_file_matches(
         let from = m_idx.saturating_sub(context_lines);
         for (&j, text) in lines.range(from..=m_idx + context_lines) {
             let ln = j + 1;
-            let text = text.clone();
             if j == m_idx {
-                let already_match = line_map.get(&ln).is_some_and(|prev| prev.is_match);
-                if !already_match {
-                    line_map.insert(
-                        ln,
-                        SearchLine {
+                match line_map.entry(ln) {
+                    std::collections::btree_map::Entry::Occupied(mut occ) => {
+                        let prev = occ.get_mut();
+                        if !prev.is_match {
+                            prev.is_match = true;
+                            prev.match_start = m.match_start;
+                            prev.match_end = m.match_end;
+                        }
+                    }
+                    std::collections::btree_map::Entry::Vacant(vac) => {
+                        vac.insert(SearchLine {
                             line_number: ln,
-                            text,
+                            text: text.clone(),
                             is_match: true,
                             match_start: m.match_start,
                             match_end: m.match_end,
-                        },
-                    );
+                        });
+                    }
                 }
             } else {
-                line_map.entry(ln).or_insert(SearchLine {
+                line_map.entry(ln).or_insert_with(|| SearchLine {
                     line_number: ln,
-                    text,
+                    text: text.clone(),
                     is_match: false,
                     match_start: None,
                     match_end: None,
@@ -523,7 +528,7 @@ fn next_literal_candidate(content: &str, from: usize, regex: &Regex) -> Option<u
 #[optimize(speed)]
 pub(super) fn scan_file_bytes(
     abs_file: &Path,
-    rel_file: String,
+    make_rel_file: impl FnOnce() -> String,
     buf: &[u8],
     decoded_slot: &mut LazyDecodedBuffer,
     plan: &ScanPlan,
@@ -544,6 +549,7 @@ pub(super) fn scan_file_bytes(
         && plan.can_raw_fmatch_fast_path
         && let Ok(raw_utf8) = std::str::from_utf8(buf)
     {
+        let rel_file = make_rel_file();
         let is_generated_header = has_generated_header(&rel_file, raw_utf8);
         return Ok(Some(ScannedFile {
             rel_file,
@@ -682,6 +688,7 @@ pub(super) fn scan_file_bytes(
     if count == 0 {
         return Ok(None);
     }
+    let rel_file = make_rel_file();
     let is_generated_header = has_generated_header(&rel_file, content);
     Ok(Some(ScannedFile {
         rel_file,
@@ -772,7 +779,7 @@ mod tests {
             calls.set(0);
             scan_file_bytes(
                 Path::new("f"),
-                "f".to_owned(),
+                || "f".to_owned(),
                 text.as_bytes(),
                 &mut LazyDecodedBuffer::Unloaded,
                 &plan,
@@ -818,7 +825,7 @@ mod tests {
             let run = |plan: &ScanPlan| {
                 scan_file_bytes(
                     Path::new("f"),
-                    "f".to_owned(),
+                    || "f".to_owned(),
                     text.as_bytes(),
                     &mut LazyDecodedBuffer::Unloaded,
                     plan,

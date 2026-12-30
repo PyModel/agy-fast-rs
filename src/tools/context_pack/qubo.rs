@@ -6,6 +6,16 @@ pub(crate) const MAX_SWAPS: usize = 512;
 
 /// Numerical tolerance for strict improvement and deterministic tie-breaking.
 const MOVE_EPSILON: f64 = 1e-12;
+/// Threshold above which incremental removal recomputes an entry directly to avoid cancellation.
+const LARGE_WEIGHT_RECOMPUTE_THRESHOLD: f64 = 16.0;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "QUBO candidate counts (<= 200) fit exactly in f64 mantissa"
+)]
+const fn usize_to_f64(value: usize) -> f64 {
+    value as f64
+}
 
 /// Binary QUBO / Ising objective:
 /// `sum_i unary[i] * x_i + sum_{i < j} pair[i][j] * x_i * x_j`
@@ -102,6 +112,9 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
     problem.validate()?;
     let k = problem.unary.len();
     let mut selected = vec![false; k];
+    let mut marginal = problem.unary.clone();
+    let mut marginal_abs: Vec<f64> = problem.unary.iter().map(|w| w.abs()).collect();
+    let err_scale = (usize_to_f64(k) + 2.0) * f64::EPSILON;
     let mut used = 0usize;
     let mut swaps = 0usize;
 
@@ -115,7 +128,16 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 if is_sel || used.saturating_add(cost_j) > budget {
                     continue;
                 }
-                let gain = marginal_gain(problem, &selected, j, None);
+                let mut gain = marginal.get(j).copied().unwrap_or(0.0);
+                let err = marginal_abs.get(j).copied().unwrap_or(0.0) * err_scale;
+                let threshold =
+                    best.map_or(MOVE_EPSILON, |(_, best_score)| best_score - MOVE_EPSILON);
+                if gain + err <= threshold {
+                    continue;
+                }
+                if err > MOVE_EPSILON * 0.1 {
+                    gain = marginal_gain(problem, &selected, j, None);
+                }
                 if gain <= MOVE_EPSILON {
                     continue;
                 }
@@ -129,6 +151,7 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(j) {
                 *slot = true;
             }
+            apply_add(problem, &mut marginal, &mut marginal_abs, j);
             used = used.saturating_add(problem.costs.get(j).copied().unwrap_or(0));
         }
 
@@ -140,15 +163,35 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             }
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             let without_i = used.saturating_sub(cost_i);
-            let remove_gain = marginal_gain(problem, &selected, i, None);
+            let mut remove_gain = marginal.get(i).copied().unwrap_or(0.0);
+            let remove_err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
+            if remove_err > MOVE_EPSILON * 0.1 {
+                remove_gain = marginal_gain(problem, &selected, i, None);
+            }
             for j in 0..k {
                 let is_sel_j = selected.get(j).copied().unwrap_or(true);
                 let cost_j = problem.costs.get(j).copied().unwrap_or(usize::MAX);
                 if is_sel_j || without_i.saturating_add(cost_j) > budget {
                     continue;
                 }
-                let add_gain = marginal_gain(problem, &selected, j, Some(i));
-                let delta = -remove_gain + add_gain;
+                let pair_ji = problem
+                    .pair
+                    .get(j)
+                    .and_then(|row| row.get(i))
+                    .copied()
+                    .unwrap_or(0.0);
+                let approx_add = marginal.get(j).copied().unwrap_or(0.0) - pair_ji;
+                let mut delta = -remove_gain + approx_add;
+                let add_err =
+                    (marginal_abs.get(j).copied().unwrap_or(0.0) + pair_ji.abs()) * err_scale;
+                let threshold = best_swap.map_or(MOVE_EPSILON, |(_, _, bd)| bd - MOVE_EPSILON);
+                if delta + add_err <= threshold {
+                    continue;
+                }
+                if add_err > MOVE_EPSILON * 0.1 {
+                    let exact_add = marginal_gain(problem, &selected, j, Some(i));
+                    delta = -remove_gain + exact_add;
+                }
                 if delta <= MOVE_EPSILON {
                     continue;
                 }
@@ -169,9 +212,11 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(i) {
                 *slot = false;
             }
+            apply_remove(problem, &selected, &mut marginal, &mut marginal_abs, i);
             if let Some(slot) = selected.get_mut(j) {
                 *slot = true;
             }
+            apply_add(problem, &mut marginal, &mut marginal_abs, j);
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             let cost_j = problem.costs.get(j).copied().unwrap_or(0);
             used = used.saturating_sub(cost_i).saturating_add(cost_j);
@@ -188,7 +233,11 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if !selected.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let gain = marginal_gain(problem, &selected, i, None);
+            let mut gain = marginal.get(i).copied().unwrap_or(0.0);
+            let err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
+            if err > MOVE_EPSILON * 0.1 {
+                gain = marginal_gain(problem, &selected, i, None);
+            }
             if gain >= -MOVE_EPSILON {
                 continue;
             }
@@ -207,6 +256,7 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(i) {
                 *slot = false;
             }
+            apply_remove(problem, &selected, &mut marginal, &mut marginal_abs, i);
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             used = used.saturating_sub(cost_i);
             swaps += 1;
@@ -231,6 +281,67 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
         used_budget: used,
         swaps,
     })
+}
+
+fn apply_add(problem: &QuboProblem, marginal: &mut [f64], marginal_abs: &mut [f64], added: usize) {
+    for (c, (m, m_abs)) in marginal.iter_mut().zip(marginal_abs.iter_mut()).enumerate() {
+        if c == added {
+            continue;
+        }
+        let w = problem
+            .pair
+            .get(c)
+            .and_then(|row| row.get(added))
+            .copied()
+            .unwrap_or(0.0);
+        *m += w;
+        *m_abs += w.abs();
+    }
+}
+
+fn apply_remove(
+    problem: &QuboProblem,
+    selected: &[bool],
+    marginal: &mut [f64],
+    marginal_abs: &mut [f64],
+    removed: usize,
+) {
+    for (c, (m, m_abs)) in marginal.iter_mut().zip(marginal_abs.iter_mut()).enumerate() {
+        if c == removed {
+            continue;
+        }
+        let w = problem
+            .pair
+            .get(c)
+            .and_then(|row| row.get(removed))
+            .copied()
+            .unwrap_or(0.0);
+        if w.abs() > LARGE_WEIGHT_RECOMPUTE_THRESHOLD {
+            let (exact, exact_abs) = recompute_marginal(problem, selected, c);
+            *m = exact;
+            *m_abs = exact_abs;
+        } else {
+            *m -= w;
+            *m_abs = (*m_abs - w.abs()).max(m.abs());
+        }
+    }
+}
+
+fn recompute_marginal(problem: &QuboProblem, selected: &[bool], candidate: usize) -> (f64, f64) {
+    let unary = problem.unary.get(candidate).copied().unwrap_or(0.0);
+    let mut gain = unary;
+    let mut abs_sum = unary.abs();
+    let Some(row) = problem.pair.get(candidate) else {
+        return (gain, abs_sum);
+    };
+    for (other, &is_selected) in selected.iter().enumerate() {
+        if is_selected && other != candidate {
+            let w = row.get(other).copied().unwrap_or(0.0);
+            gain += w;
+            abs_sum += w.abs();
+        }
+    }
+    (gain, abs_sum)
 }
 
 fn marginal_gain(
@@ -339,6 +450,208 @@ mod tests {
         let sol_b = solve_qubo(&problem, 10)?;
         assert_eq!(sol_a.selected, vec![0, 1]);
         assert_eq!(sol_a.selected, sol_b.selected);
+        Ok(())
+    }
+
+    fn solve_qubo_reference(problem: &QuboProblem, budget: usize) -> Result<QuboSolution, String> {
+        problem.validate()?;
+        let k = problem.unary.len();
+        let mut selected = vec![false; k];
+        let mut used = 0usize;
+        let mut swaps = 0usize;
+
+        loop {
+            loop {
+                let mut best: Option<(usize, f64)> = None;
+                for j in 0..k {
+                    if selected[j] || used.saturating_add(problem.costs[j]) > budget {
+                        continue;
+                    }
+                    let gain = marginal_gain(problem, &selected, j, None);
+                    if gain <= MOVE_EPSILON {
+                        continue;
+                    }
+                    if better_candidate(gain, j, best) {
+                        best = Some((j, gain));
+                    }
+                }
+                let Some((j, _)) = best else {
+                    break;
+                };
+                selected[j] = true;
+                used = used.saturating_add(problem.costs[j]);
+            }
+
+            let mut best_swap: Option<(usize, usize, f64)> = None;
+            for i in 0..k {
+                if !selected[i] {
+                    continue;
+                }
+                let without_i = used.saturating_sub(problem.costs[i]);
+                let remove_gain = marginal_gain(problem, &selected, i, None);
+                for j in 0..k {
+                    if selected[j] || without_i.saturating_add(problem.costs[j]) > budget {
+                        continue;
+                    }
+                    let add_gain = marginal_gain(problem, &selected, j, Some(i));
+                    let delta = -remove_gain + add_gain;
+                    if delta <= MOVE_EPSILON {
+                        continue;
+                    }
+                    let improves = match best_swap {
+                        None => true,
+                        Some((bi, bj, bd)) => {
+                            delta > bd + MOVE_EPSILON
+                                || ((delta - bd).abs() <= MOVE_EPSILON && (i, j) < (bi, bj))
+                        }
+                    };
+                    if improves {
+                        best_swap = Some((i, j, delta));
+                    }
+                }
+            }
+            if let Some((i, j, _)) = best_swap {
+                selected[i] = false;
+                selected[j] = true;
+                used = used
+                    .saturating_sub(problem.costs[i])
+                    .saturating_add(problem.costs[j]);
+                swaps += 1;
+                if swaps >= MAX_SWAPS {
+                    break;
+                }
+                continue;
+            }
+
+            let mut best_remove: Option<(usize, f64)> = None;
+            for i in 0..k {
+                if !selected[i] {
+                    continue;
+                }
+                let gain = marginal_gain(problem, &selected, i, None);
+                if gain >= -MOVE_EPSILON {
+                    continue;
+                }
+                let improves = match best_remove {
+                    None => true,
+                    Some((bi, bg)) => {
+                        gain < bg - MOVE_EPSILON || ((gain - bg).abs() <= MOVE_EPSILON && i < bi)
+                    }
+                };
+                if improves {
+                    best_remove = Some((i, gain));
+                }
+            }
+            if let Some((i, _)) = best_remove {
+                selected[i] = false;
+                used = used.saturating_sub(problem.costs[i]);
+                swaps += 1;
+                if swaps >= MAX_SWAPS {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+
+        let selected_indices: Vec<usize> = selected
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &picked)| picked.then_some(idx))
+            .collect();
+        Ok(QuboSolution {
+            selected: selected_indices,
+            objective: problem.objective(&selected),
+            used_budget: used,
+            swaps,
+        })
+    }
+
+    #[test]
+    fn incremental_solver_matches_reference_on_edge_cases_and_random_instances()
+    -> Result<(), String> {
+        // K = 0
+        let empty = QuboProblem {
+            unary: vec![],
+            pair: vec![],
+            costs: vec![],
+        };
+        assert_eq!(solve_qubo(&empty, 100)?.selected, Vec::<usize>::new());
+
+        // K = 1, budget = 0 and budget >= cost
+        let single = QuboProblem {
+            unary: vec![1.5],
+            pair: vec![vec![0.0]],
+            costs: vec![5],
+        };
+        assert_eq!(solve_qubo(&single, 0)?.selected, Vec::<usize>::new());
+        assert_eq!(solve_qubo(&single, 5)?.selected, vec![0]);
+
+        // Huge duplicate penalties competing for the same slot (tests cancellation immunity)
+        let clone_swap = QuboProblem {
+            unary: vec![1.0, 1.0, 0.4, 0.4],
+            pair: vec![
+                vec![0.0, -1e9, 0.0, 0.0],
+                vec![-1e9, 0.0, 0.8, 0.8],
+                vec![0.0, 0.8, 0.0, 0.0],
+                vec![0.0, 0.8, 0.0, 0.0],
+            ],
+            costs: vec![4, 4, 3, 3],
+        };
+        let fast = solve_qubo(&clone_swap, 10)?;
+        let ref_sol = solve_qubo_reference(&clone_swap, 10)?;
+        assert_eq!(fast.selected, ref_sol.selected);
+        assert_eq!(fast.swaps, ref_sol.swaps);
+        assert!((fast.objective - ref_sol.objective).abs() <= 1e-12);
+
+        // Deterministic seeded pseudo-random suite covering greedy, 2-opt, clones, and removals.
+        let mut seed = 0x5EED_CAFE_1234_5678_u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for case_idx in 0..60usize {
+            let k = 2 + usize::try_from(next_u64() % 35).unwrap_or(0);
+            let mut unary = Vec::with_capacity(k);
+            let mut costs = Vec::with_capacity(k);
+            for _ in 0..k {
+                let raw = i32::try_from(next_u64() % 25).unwrap_or(0) - 5;
+                unary.push(f64::from(raw) * 0.25);
+                costs.push(usize::try_from(next_u64() % 12).unwrap_or(0));
+            }
+            let mut pair = vec![vec![0.0; k]; k];
+            for i in 0..k {
+                for j in (i + 1)..k {
+                    let roll = next_u64() % 20;
+                    let w = match roll {
+                        0 => -1000.0,
+                        1..=3 => 0.18,
+                        4..=5 => 0.35,
+                        6 => -0.75,
+                        _ => 0.0,
+                    };
+                    pair[i][j] = w;
+                    pair[j][i] = w;
+                }
+            }
+            let total_cost: usize = costs.iter().sum();
+            let budget = (total_cost / 2).max(1);
+            let problem = QuboProblem { unary, pair, costs };
+            let got = solve_qubo(&problem, budget)?;
+            let want = solve_qubo_reference(&problem, budget)?;
+            assert_eq!(got.selected, want.selected, "case {case_idx} selected");
+            assert_eq!(got.swaps, want.swaps, "case {case_idx} swaps");
+            assert_eq!(got.used_budget, want.used_budget, "case {case_idx} budget");
+            assert!(
+                (got.objective - want.objective).abs() <= 1e-12,
+                "case {case_idx} obj: {} vs {}",
+                got.objective,
+                want.objective
+            );
+        }
         Ok(())
     }
 }

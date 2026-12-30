@@ -146,12 +146,15 @@ fn enumerate(hir: &Hir) -> Option<Strings> {
         HirKind::Alternation(branches) => {
             let mut all = Strings::new();
             for branch in branches {
-                all = distinct(all.into_iter().chain(enumerate(branch)?).collect());
+                all.extend(enumerate(branch)?);
                 if all.len() > MAX_STRINGS {
-                    return None;
+                    all = distinct(all);
+                    if all.len() > MAX_STRINGS {
+                        return None;
+                    }
                 }
             }
-            Some(all)
+            Some(distinct(all))
         }
     }
 }

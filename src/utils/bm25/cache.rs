@@ -116,32 +116,51 @@ impl GlobalBm25Cache {
 static BM25_CACHE: LazyLock<Mutex<GlobalBm25Cache>> =
     LazyLock::new(|| Mutex::new(GlobalBm25Cache::default()));
 
+fn invalidate_workspace_keys(
+    ws: &mut WorkspaceBm25Cache,
+    keys: &[String],
+    lower_keys: &HashSet<String>,
+    case_insensitive: bool,
+) -> usize {
+    let before = ws.total_bytes;
+    for key in keys {
+        ws.remove(key);
+    }
+    if case_insensitive && !ws.files.is_empty() {
+        let matches: Vec<String> = ws
+            .files
+            .keys()
+            .filter(|k| lower_keys.contains(&k.to_lowercase()))
+            .cloned()
+            .collect();
+        for matched in matches {
+            ws.remove(&matched);
+        }
+    }
+    before.saturating_sub(ws.total_bytes)
+}
+
 /// Evict BM25 cached chunks for files written by `apply_edits`.
 pub(crate) fn invalidate_paths(paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
     let keys: Vec<String> = paths.iter().map(|p| norm_cache_path(p)).collect();
+    let case_insensitive = cfg!(target_os = "macos");
+    let lower_keys: HashSet<String> = if case_insensitive {
+        keys.iter().map(|k| k.to_lowercase()).collect()
+    } else {
+        HashSet::new()
+    };
     let mut cache = lock_recover(&BM25_CACHE);
     let mut freed = 0usize;
     for ws in cache.workspaces.values_mut() {
-        let before = ws.total_bytes;
-        for key in &keys {
-            ws.remove(key);
-            if cfg!(target_os = "macos") {
-                let lower = key.to_lowercase();
-                let matches: Vec<String> = ws
-                    .files
-                    .keys()
-                    .filter(|k| k.to_lowercase() == lower)
-                    .cloned()
-                    .collect();
-                for matched in matches {
-                    ws.remove(&matched);
-                }
-            }
-        }
-        freed = freed.saturating_add(before.saturating_sub(ws.total_bytes));
+        freed = freed.saturating_add(invalidate_workspace_keys(
+            ws,
+            &keys,
+            &lower_keys,
+            case_insensitive,
+        ));
     }
     cache.total_bytes = cache.total_bytes.saturating_sub(freed);
 }
@@ -550,5 +569,41 @@ mod tests {
             "UTF-16 BOM text must be tokenized into BM25 chunks"
         );
         Ok(())
+    }
+
+    #[test]
+    fn case_insensitive_invalidation_removes_matching_keys_in_single_pass() {
+        let make_entry = |bytes: usize| CachedBm25File {
+            fingerprint: FileFingerprint {
+                mtime_ms: 1,
+                ctime_ms: 1,
+                mtime_nsec: 0,
+                ctime_nsec: 0,
+                size: 1,
+                ino: 0,
+                dev: 0,
+            },
+            racy: false,
+            content_hash: [0u8; 32],
+            chunks: Arc::from([]),
+            approx_bytes: bytes,
+        };
+        let mut ws = WorkspaceBm25Cache::default();
+        ws.insert("/repo/Src/Alpha.rs".to_owned(), make_entry(100));
+        ws.insert("/repo/src/Beta.rs".to_owned(), make_entry(200));
+        ws.insert("/repo/src/Gamma.rs".to_owned(), make_entry(300));
+        assert_eq!(ws.total_bytes, 600);
+
+        let keys = vec![
+            "/repo/src/alpha.rs".to_owned(),
+            "/repo/SRC/BETA.RS".to_owned(),
+        ];
+        let lower_keys: HashSet<String> = keys.iter().map(|k| k.to_lowercase()).collect();
+        let freed = invalidate_workspace_keys(&mut ws, &keys, &lower_keys, true);
+        assert_eq!(freed, 300);
+        assert_eq!(ws.total_bytes, 300);
+        assert!(!ws.files.contains_key("/repo/Src/Alpha.rs"));
+        assert!(!ws.files.contains_key("/repo/src/Beta.rs"));
+        assert!(ws.files.contains_key("/repo/src/Gamma.rs"));
     }
 }

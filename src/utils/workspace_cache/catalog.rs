@@ -97,18 +97,21 @@ impl Catalog {
         let stamped = files
             .into_iter()
             .filter_map(|(rel, file)| Some((rel, file.stamp?, file.contents)));
+        let mut scratch = Vec::new();
         for entry in stamped.take(FILE_INDEX_MAX_FILES) {
             let entry: Entry = entry;
-            let json = serde_json::to_vec(&entry).ok()?;
-            let projected = u64::try_from(data.len().saturating_add(json.len()).saturating_add(34))
-                .unwrap_or(u64::MAX);
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, &entry).ok()?;
+            let projected =
+                u64::try_from(data.len().saturating_add(scratch.len()).saturating_add(34))
+                    .unwrap_or(u64::MAX);
             if projected > MAX_BYTES {
                 break;
             }
             if data.len() > 33 {
                 data.push(b',');
             }
-            data.extend(json);
+            data.extend_from_slice(&scratch);
         }
         data.push(b']');
         let dir = self.path.parent()?;

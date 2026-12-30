@@ -8,7 +8,7 @@
 
 mod cache;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::Arc;
@@ -143,6 +143,7 @@ pub(crate) struct CachedBm25Chunk {
     /// Sorted unique code-snippet tokens derived from the complete chunk body for dedup.
     pub(crate) dedup_tokens: Arc<[String]>,
     pub(crate) is_noisy: bool,
+    /// Strictly ascending by term (populated from a `BTreeMap`).
     pub(crate) term_weights: Vec<(String, f32)>,
     /// Unweighted raw body token count used for BM25 length normalization (`dl`).
     pub(crate) doc_len: f32,
@@ -262,11 +263,11 @@ fn build_chunk(
         .take(8)
         .map(|line| line.trim_end().to_owned())
         .collect();
-    let full_body = body_slice.join("\n");
-    let dedup_tokens: Arc<[String]> = tokenize_code_snippet(&full_body)
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into();
+    let mut dedup_set = BTreeSet::new();
+    for line in body_slice {
+        dedup_set.extend(tokenize_code_snippet(line));
+    }
+    let dedup_tokens: Arc<[String]> = dedup_set.into_iter().collect::<Vec<_>>().into();
     let doc_len = usize_to_f32(raw_body_tokens.max(1));
     let term_weights: Vec<(String, f32)> = tf.into_iter().collect();
 
@@ -455,7 +456,7 @@ fn score_bm25_chunk_refs_with_deadline(
     q_terms.sort();
     q_terms.dedup();
 
-    let mut postings: HashMap<&str, Vec<(usize, f64)>> = HashMap::new();
+    let mut postings: Vec<Vec<(usize, f64)>> = vec![Vec::new(); q_terms.len()];
     let mut total_len = 0.0_f64;
     let mut timed_out = false;
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -464,12 +465,49 @@ fn score_bm25_chunk_refs_with_deadline(
             break;
         }
         total_len += f64::from(chunk.doc_len);
-        for (term, weight) in &chunk.term_weights {
-            if q_terms.binary_search(term).is_ok() {
-                postings
-                    .entry(term.as_str())
-                    .or_default()
-                    .push((idx, f64::from(*weight)));
+        let tw = &chunk.term_weights;
+        if tw.is_empty() {
+            continue;
+        }
+        debug_assert!(tw.is_sorted_by(|a, b| a.0 < b.0));
+        if q_terms.len() <= tw.len() {
+            let mut lo = 0usize;
+            for (q_idx, q_term) in q_terms.iter().enumerate() {
+                let Some(rest) = tw.get(lo..) else {
+                    break;
+                };
+                match rest.binary_search_by(|(term, _)| term.as_str().cmp(q_term.as_str())) {
+                    Ok(rel) => {
+                        if let Some((_, weight)) = rest.get(rel)
+                            && let Some(slot) = postings.get_mut(q_idx)
+                        {
+                            slot.push((idx, f64::from(*weight)));
+                        }
+                        lo += rel + 1;
+                    }
+                    Err(rel) => {
+                        lo += rel;
+                    }
+                }
+            }
+        } else {
+            let mut q_lo = 0usize;
+            for (term, weight) in tw {
+                let Some(q_rest) = q_terms.get(q_lo..) else {
+                    break;
+                };
+                match q_rest.binary_search(term) {
+                    Ok(rel) => {
+                        let q_idx = q_lo + rel;
+                        if let Some(slot) = postings.get_mut(q_idx) {
+                            slot.push((idx, f64::from(*weight)));
+                        }
+                        q_lo = q_idx + 1;
+                    }
+                    Err(rel) => {
+                        q_lo += rel;
+                    }
+                }
             }
         }
     }
@@ -484,14 +522,14 @@ fn score_bm25_chunk_refs_with_deadline(
     let avgdl = (total_len / n).max(1.0);
     let mut scores: HashMap<usize, f64> = HashMap::new();
 
-    for term in &q_terms {
+    for list in &postings {
         if deadline_reached(deadline) {
             timed_out = true;
             break;
         }
-        let Some(list) = postings.get(term.as_str()) else {
+        if list.is_empty() {
             continue;
-        };
+        }
         let df = usize_to_f64(list.len());
         let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
         for (p_idx, &(doc_idx, tf)) in list.iter().enumerate() {
@@ -754,5 +792,126 @@ mod tests {
             + chunk.snippet_lines.len() * std::mem::size_of::<String>()
             + chunk.term_weights.len() * std::mem::size_of::<(String, f32)>();
         assert!(chunk.approx_bytes() >= raw_strings + min_overhead);
+    }
+
+    #[test]
+    fn bm25_indexed_binary_search_scoring_matches_linear_reference() {
+        let mut chunks = Vec::new();
+        chunks.extend(chunk_file_for_bm25(
+            "src/auth/token_validator.rs",
+            "src/auth/token_validator.rs",
+            &[
+                "pub fn validate_session_token(token: &str, secret: &str) -> bool {".to_owned(),
+                "    verify_hmac_signature(token, secret) && !is_revoked(token)".to_owned(),
+                "}".to_owned(),
+            ],
+        ));
+        chunks.extend(chunk_file_for_bm25(
+            "src/billing/invoice.rs",
+            "src/billing/invoice.rs",
+            &[
+                "pub fn settle_invoice(id: u64) -> Result<(), Error> {".to_owned(),
+                "    let token = fetch_payment_token(id)?;".to_owned(),
+                "    charge_gateway(token)".to_owned(),
+                "}".to_owned(),
+            ],
+        ));
+        chunks.extend(chunk_file_for_bm25(
+            "src/tiny.txt",
+            "src/tiny.txt",
+            &["token".to_owned()],
+        ));
+
+        let linear_reference = |query: &str| -> Vec<(String, usize, f64)> {
+            let mut q_terms = tokenize_code_terms(query);
+            q_terms.sort();
+            q_terms.dedup();
+            let mut postings: HashMap<&str, Vec<(usize, f64)>> = HashMap::new();
+            let mut total_len = 0.0_f64;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                total_len += f64::from(chunk.doc_len);
+                for (term, weight) in &chunk.term_weights {
+                    if q_terms.binary_search(term).is_ok() {
+                        postings
+                            .entry(term.as_str())
+                            .or_default()
+                            .push((idx, f64::from(*weight)));
+                    }
+                }
+            }
+            let n = usize_to_f64(chunks.len());
+            let avgdl = (total_len / n).max(1.0);
+            let mut scores: HashMap<usize, f64> = HashMap::new();
+            for term in &q_terms {
+                let Some(list) = postings.get(term.as_str()) else {
+                    continue;
+                };
+                let df = usize_to_f64(list.len());
+                let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+                for &(doc_idx, tf) in list {
+                    let dl = f64::from(chunks[doc_idx].doc_len);
+                    let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl);
+                    if denom > 0.0 {
+                        *scores.entry(doc_idx).or_insert(0.0) +=
+                            idf * (tf * (BM25_K1 + 1.0)) / denom;
+                    }
+                }
+            }
+            let mut ranked: Vec<(usize, f64)> =
+                scores.into_iter().filter(|&(_, s)| s > 0.0).collect();
+            ranked.sort_by(|&(ia, sa), &(ib, sb)| {
+                sb.total_cmp(&sa).then_with(|| {
+                    chunks[ia]
+                        .is_noisy
+                        .cmp(&chunks[ib].is_noisy)
+                        .then_with(|| chunks[ia].rel_path.cmp(&chunks[ib].rel_path))
+                        .then_with(|| chunks[ia].start_line.cmp(&chunks[ib].start_line))
+                })
+            });
+            ranked
+                .into_iter()
+                .map(|(i, s)| (chunks[i].rel_path.clone(), chunks[i].start_line, s))
+                .collect()
+        };
+
+        // Test both short queries (q_terms <= term_weights) and large queries (q_terms > tiny chunk).
+        for query in [
+            "validate session token",
+            "token",
+            "alpha beta gamma delta epsilon zeta eta theta token hmac invoice settle gateway",
+            "nonexistent_term_xyz",
+        ] {
+            let got: Vec<(String, usize, f64)> = score_bm25_chunks(&chunks, query, 10)
+                .into_iter()
+                .map(|h| (h.rel_path, h.start_line, h.score))
+                .collect();
+            let want = linear_reference(query);
+            assert_eq!(got.len(), want.len(), "query={query}");
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert_eq!(g.0, w.0, "query={query}");
+                assert_eq!(g.1, w.1, "query={query}");
+                assert_eq!(
+                    g.2.to_bits(),
+                    w.2.to_bits(),
+                    "exact parity for query={query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_by_line_dedup_tokens_match_joined_body_exactly() {
+        let lines = vec![
+            "let HTTPServer = build_http_client(42);".to_owned(),
+            "return v2Api.fetch_records();".to_owned(),
+            String::new(),
+            "a b 12345 café_über_handler".to_owned(),
+        ];
+        let chunks = chunk_file_for_bm25("src/demo.txt", "src/demo.txt", &lines);
+        assert_eq!(chunks.len(), 1);
+        let expected: Vec<String> = tokenize_code_snippet(&lines.join("\n"))
+            .into_iter()
+            .collect();
+        assert_eq!(chunks[0].dedup_tokens.as_ref(), expected.as_slice());
     }
 }

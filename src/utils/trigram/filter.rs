@@ -25,6 +25,35 @@ thread_local! {
     static SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Single-pass replacement of `\u{017F}` (`ſ`) -> `s` and `\u{212A}` (`K`) -> `k`.
+/// Returns `None` without allocating when neither character appears.
+fn fold_special_ascii_chars(text: &str) -> Option<Vec<u8>> {
+    // UTF-8 lead bytes: U+017F is [0xC5, 0xBF], U+212A is [0xE2, 0x84, 0xAA].
+    memchr::memchr2(0xC5, 0xE2, text.as_bytes())?;
+    let mut out: Option<Vec<u8>> = None;
+    let mut last_copied = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let replacement = match ch {
+            '\u{017F}' => b's',
+            '\u{212A}' => b'k',
+            _ => continue,
+        };
+        let buf = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+        if let Some(prefix) = text.as_bytes().get(last_copied..idx) {
+            buf.extend_from_slice(prefix);
+        }
+        buf.push(replacement);
+        last_copied = idx + ch.len_utf8();
+    }
+    if let Some(mut buf) = out {
+        if let Some(tail) = text.as_bytes().get(last_copied..) {
+            buf.extend_from_slice(tail);
+        }
+        return Some(buf);
+    }
+    None
+}
+
 impl GramFilter {
     pub(crate) fn new(trigrams: &[u32]) -> Self {
         Self::build(trigrams.len(), |draft| {
@@ -42,10 +71,9 @@ impl GramFilter {
             None
         } else {
             let text = std::str::from_utf8(bytes).ok()?;
-            text.contains(['\u{017F}', '\u{212A}'])
-                .then(|| text.replace('\u{017F}', "s").replace('\u{212A}', "k"))
+            fold_special_ascii_chars(text)
         };
-        let folded = folded.as_deref().unwrap_or_default().as_bytes();
+        let folded = folded.as_deref().unwrap_or_default();
         Some(Self::build(2 * (bytes.len() + folded.len()), |draft| {
             draft.add_all(bytes);
             // These two letters also match `s` and `k` when case is ignored.
@@ -412,6 +440,25 @@ mod tests {
         assert!(
             !index.contains_path("f1"),
             "oldest cold entry should be evicted"
+        );
+    }
+
+    #[test]
+    fn fold_special_ascii_chars_skips_unrelated_utf8_and_folds_single_pass() {
+        assert_eq!(fold_special_ascii_chars("plain ascii text"), None);
+        // Contains 0xC5 ('Ł') and 0xE2 ('—') lead bytes without U+017F or U+212A.
+        assert_eq!(fold_special_ascii_chars("Łódź — café 日本語"), None);
+        assert_eq!(
+            fold_special_ascii_chars("\u{017F}um"),
+            Some(b"sum".to_vec())
+        );
+        assert_eq!(
+            fold_special_ascii_chars("\u{212A}elvin"),
+            Some(b"kelvin".to_vec())
+        );
+        assert_eq!(
+            fold_special_ascii_chars("a\u{017F}b—\u{212A}c"),
+            Some("asb—kc".as_bytes().to_vec())
         );
     }
 }

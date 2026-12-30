@@ -11,6 +11,7 @@ use crate::tools::batch_search::dedup::{
 };
 use crate::utils::bm25::{
     Bm25Corpus, Bm25Hit, DEFAULT_RRF_K, fuse_rrf, prune_missing_files, score_bm25_chunk_groups,
+    tokenize_code_terms,
 };
 use crate::utils::fs_utils::{
     DecodeTextBufferOptions, TextFileEncoding, WalkOptions, decode_text_buffer,
@@ -29,7 +30,7 @@ use crate::utils::workspace_cache::{call_graph, content_sha256, norm_cache_path}
 
 use super::scoring::{
     build_file_symbol_index, extract_identifier_tokens, extract_query_terms,
-    match_hit_to_graph_symbol, score_symbol_direct,
+    match_hit_to_graph_symbol, score_symbol_direct_with_path_terms,
 };
 
 /// Maximum number of candidates passed into the QUBO matrix (`<= 200`).
@@ -358,19 +359,26 @@ fn rank_candidates(
     }
 
     let mut direct_scored: Vec<(u32, f64)> = Vec::new();
-    for sym in &graph.symbols {
-        let Some(file) = usize::try_from(sym.file_id)
-            .ok()
-            .and_then(|idx| graph.files.get(idx))
-        else {
-            continue;
-        };
-        if !path_matches_scope(&file.path, scope_rel) {
-            continue;
-        }
-        let score = score_symbol_direct(sym, &file.path, &query_terms);
-        if score > 0.0 {
-            direct_scored.push((sym.id, score));
+    if !query_terms.is_empty() {
+        let mut path_terms_by_file: Vec<Option<Vec<String>>> = vec![None; graph.files.len()];
+        for sym in &graph.symbols {
+            let Some(file_idx) = usize::try_from(sym.file_id).ok() else {
+                continue;
+            };
+            let Some(file) = graph.files.get(file_idx) else {
+                continue;
+            };
+            if !path_matches_scope(&file.path, scope_rel) {
+                continue;
+            }
+            let Some(slot) = path_terms_by_file.get_mut(file_idx) else {
+                continue;
+            };
+            let path_terms = slot.get_or_insert_with(|| tokenize_code_terms(&file.path));
+            let score = score_symbol_direct_with_path_terms(sym, path_terms, &query_terms);
+            if score > 0.0 {
+                direct_scored.push((sym.id, score));
+            }
         }
     }
     direct_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
