@@ -20,6 +20,8 @@
 
 `agy-fast-mcp` 是一个纯 Rust 编写的单文件程序，同时是 MCP 服务器、CLI 加速器和自包含的 Antigravity 插件，由 Elkaix — PyModel LLC 维护。
 
+[Antigravity CLI 最新发行说明（英文）](upstream/AGY_CLI_CHANGELOG.md)
+
 它把多次搜索、编辑、大纲提取、切片读取和验证检查合并为一次调用，减少工具往返的延迟，运行时不依赖 Node.js 或 OpenSSL。
 
 ## 基准测试：Rust（`agy-fast-rs`）对比 TypeScript（`agy-fast`）
