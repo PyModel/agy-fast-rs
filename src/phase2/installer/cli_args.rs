@@ -465,7 +465,7 @@ pub fn print_help() {
            --check | --prompt (-i)       (update) Check only, or prompt before applying\n\
            --skip-version <ver|none>     (update) Skip a release version ('none' clears)\n\
            --force                       (install, update) Re-apply even if already installed\n\
-           --auto-update notify|auto|off Background update mode (default notify)\n\
+           --auto-update auto|notify|off Background update mode (default auto)\n\
            --interval <hours>            Check interval in hours (1-720, default 4)\n\
            --channel release|main        Update channel (default release)\n\
            --repo <url|default>          Override update repository URL\n\

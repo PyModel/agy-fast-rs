@@ -19,7 +19,7 @@ use agy_fast::phase2::installer::rules::{
 use agy_fast::phase2::installer::shims::{extract_legacy_ps1_shim_target, is_legacy_owned_ps1};
 use agy_fast::phase2::installer::{parse_args, tool_profile_tools, validate_command_options};
 use agy_fast::phase2::updater::{
-    EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState, compare_semver,
+    AutoUpdateMode, EnvMap, HttpClient, HttpResponse, UpdateChannel, UpdateState, compare_semver,
     detect_tag_hijack, fetch_latest_remote_version, parse_archive_checksums, parse_semver,
     resolve_updater_settings, skip_update_version, validate_redirect_url,
 };
@@ -220,9 +220,16 @@ fn updater_semver_checksums_skip_and_mock_http() -> TestResult {
 
     let tmp = tempfile::tempdir()?;
     let mut env: EnvMap = BTreeMap::new();
-    env.insert("HOME".to_owned(), tmp.path().to_string_lossy().into_owned());
+    let home_str = tmp.path().to_string_lossy().into_owned();
+    env.insert("HOME".to_owned(), home_str.clone());
+    env.insert("USERPROFILE".to_owned(), home_str);
+    let default_settings = resolve_updater_settings(&env);
+    assert_eq!(default_settings.mode, AutoUpdateMode::Auto);
+    assert_eq!(default_settings.channel, UpdateChannel::Release);
+
     env.insert("AGY_FAST_AUTO_UPDATE".to_owned(), "notify".to_owned());
     let settings = resolve_updater_settings(&env);
+    assert_eq!(settings.mode, AutoUpdateMode::Notify);
     assert_eq!(settings.channel, UpdateChannel::Release);
 
     let skipped = skip_update_version("v0.5.0", &env, None)?;

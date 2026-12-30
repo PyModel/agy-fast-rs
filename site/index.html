@@ -446,7 +446,7 @@ brew update &amp;&amp; brew upgrade agy-fast-rs &amp;&amp; agy-fast update</code
               </button>
             </div>
             <div data-i18n class="code-note">
-              <code>update</code> verifies the SHA-256 checksum, tests the new binary, and replaces the plugin files. If it cannot replace all of them, it restores the old ones. It keeps your settings and <code>rules/*.local.md</code>. A new session shows a notice when a release is out. <code>agy-fast config --auto-update auto</code> installs it for you.
+              <code>update</code> verifies the SHA-256 checksum, tests the new binary, and replaces the plugin files. If it cannot replace all of them, it restores the old ones. It keeps your settings and <code>rules/*.local.md</code>. Background updates at session start now default to <code>auto</code> (updates that change tools, rules, or skills wait 24 hours after the last update to protect prompt caches). Switch to notices only or disable them with <code>agy-fast config --auto-update notify</code> or <code>off</code>.
             </div>
           </div>
         </section>
@@ -573,8 +573,8 @@ agy-fast swarm-brief</code></pre>
                 </tr>
                 <tr>
                   <td><code>--auto-update</code>, <code>AGY_FAST_AUTO_UPDATE</code></td>
-                  <td><code>notify</code> | <code>auto</code> | <code>off</code></td>
-                  <td data-i18n>Show a notice, install the release, or do not check. The check runs at session start, at most every 4 hours (<code>--interval</code>)</td>
+                  <td data-i18n><code>auto</code> | <code>notify</code> | <code>off</code> (default <code>auto</code>)</td>
+                  <td data-i18n>Install the release automatically, show a notice, or do not check. The check runs at session start, at most every 4 hours (<code>--interval</code>)</td>
                 </tr>
                 <tr>
                   <td><code>--routing-reminders</code>, <code>AGY_FAST_ROUTING_REMINDERS</code></td>

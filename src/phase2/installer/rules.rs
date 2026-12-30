@@ -2,21 +2,26 @@
 //! `swarm-brief` subcommand, and `swarm-rules-state.json` inspection/cleanup.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+mod local;
+pub use local::{
+    PreservedLocalRule, SkippedLocalRule, restore_local_rule_files, snapshot_local_rule_files,
+};
+pub(crate) use local::{
+    merge_local_rules, refresh_staged_local_rules, same_local_rules,
+    snapshot_local_rule_files_checked, snapshot_local_rules_strict,
+};
+
 use super::{
-    EXPECTED_MCP_TOOLS, InstallerOptions, MAX_CONFIG_FILE_BYTES, MAX_LOCAL_RULE_BYTES,
-    SPILL_CONFIG_MAX_BYTES, agy_cli, config, escape_posix_double_quoted, lstat_safe, mcp_config,
-    read_file_nofollow_bounded_string, write_file_atomically,
+    EXPECTED_MCP_TOOLS, InstallerOptions, MAX_CONFIG_FILE_BYTES, SPILL_CONFIG_MAX_BYTES, agy_cli,
+    config, escape_posix_double_quoted, lstat_safe, mcp_config, read_file_nofollow_bounded_string,
+    write_file_atomically,
 };
-use crate::utils::fs_utils::{
-    ResolvedCacheDir, main_home_cache_dir, read_regular_file_nofollow_bounded,
-    resolve_agy_fast_cache_dir,
-};
+use crate::utils::fs_utils::{ResolvedCacheDir, main_home_cache_dir, resolve_agy_fast_cache_dir};
 use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
 };
@@ -28,20 +33,6 @@ use crate::utils::swarm_rules::{
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
-
-#[derive(Debug, Clone)]
-pub struct PreservedLocalRule {
-    pub name: String,
-    pub content: Vec<u8>,
-    pub mode: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct SkippedLocalRule {
-    pub name: String,
-    pub bytes: Option<u64>,
-    pub reason: String,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct SwarmCleanupSummary {
@@ -65,173 +56,6 @@ pub const fn estimate_rule_tokens(text: &str) -> usize {
     } else {
         text.len().div_ceil(4)
     }
-}
-
-fn is_valid_local_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && name.to_ascii_lowercase().ends_with(".local.md")
-        && name.len() > ".local.md".len()
-        && !name.contains(['/', '\\', '\0'])
-        && Path::new(name)
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            == Some(name)
-}
-
-#[must_use]
-pub fn snapshot_local_rule_files(
-    plugin_dir: &Path,
-) -> (Vec<PreservedLocalRule>, Vec<SkippedLocalRule>) {
-    let (mut preserved, mut skipped) = (Vec::new(), Vec::new());
-    let rules_dir = plugin_dir.join("rules");
-    if lstat_safe(plugin_dir).is_none_or(|st| st.file_type().is_symlink() || !st.is_dir())
-        || lstat_safe(&rules_dir).is_none_or(|st| st.file_type().is_symlink() || !st.is_dir())
-    {
-        return (preserved, skipped);
-    }
-    let lim = format!("exceeds {}KB limit", MAX_LOCAL_RULE_BYTES / 1024);
-    if let Ok(entries) = fs::read_dir(&rules_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_valid_local_name(&name) {
-                continue;
-            }
-            let full = rules_dir.join(&name);
-            let Some(st) = lstat_safe(&full) else {
-                continue;
-            };
-            if st.file_type().is_symlink() {
-                skipped.push(SkippedLocalRule {
-                    name,
-                    bytes: None,
-                    reason: "symlink".into(),
-                });
-                continue;
-            }
-            if !st.is_file() {
-                continue;
-            }
-            if st.len() > MAX_LOCAL_RULE_BYTES {
-                skipped.push(SkippedLocalRule {
-                    name,
-                    bytes: Some(st.len()),
-                    reason: lim.clone(),
-                });
-                continue;
-            }
-            let content =
-                match read_regular_file_nofollow_bounded(&full, MAX_LOCAL_RULE_BYTES, false) {
-                    Ok(c) if (c.len() as u64) <= MAX_LOCAL_RULE_BYTES => c,
-                    Ok(c) => {
-                        skipped.push(SkippedLocalRule {
-                            name,
-                            bytes: Some(c.len() as u64),
-                            reason: lim.clone(),
-                        });
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-                        skipped.push(SkippedLocalRule {
-                            name,
-                            bytes: None,
-                            reason: lim.clone(),
-                        });
-                        continue;
-                    }
-                    Err(_) => {
-                        skipped.push(SkippedLocalRule {
-                            name,
-                            bytes: None,
-                            reason: "unreadable".into(),
-                        });
-                        continue;
-                    }
-                };
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                (st.permissions().mode() & 0o777) | 0o600
-            };
-            #[cfg(not(unix))]
-            let mode = 0o644;
-            preserved.push(PreservedLocalRule {
-                name,
-                content,
-                mode,
-            });
-        }
-    }
-    preserved.sort_by(|a, b| a.name.cmp(&b.name));
-    skipped.sort_by(|a, b| a.name.cmp(&b.name));
-    (preserved, skipped)
-}
-
-pub fn restore_local_rule_files(
-    plugin_dir: &Path,
-    preserved: &[PreservedLocalRule],
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let (mut restored, mut kept) = (Vec::new(), Vec::new());
-    if preserved.is_empty() {
-        return Ok((restored, kept));
-    }
-    let rules_dir = plugin_dir.join("rules");
-    if lstat_safe(&rules_dir).is_some_and(|st| st.file_type().is_symlink()) {
-        return Err(format!(
-            "Refusing to restore local rules into symlinked directory {}",
-            rules_dir.display()
-        ));
-    }
-    fs::create_dir_all(&rules_dir)
-        .map_err(|e| format!("Failed to create rules dir {}: {e}", rules_dir.display()))?;
-    for file in preserved {
-        if !is_valid_local_name(&file.name) {
-            return Err(format!(
-                "Refusing to restore local rule with unsafe filename: {}",
-                file.name
-            ));
-        }
-        let dst = rules_dir.join(&file.name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(if file.mode == 0 {
-                0o600
-            } else {
-                file.mode & 0o777
-            });
-        }
-        let mut fh = match opts.open(&dst) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                kept.push(file.name.clone());
-                continue;
-            }
-            Err(e) => {
-                return Err(format!(
-                    "Failed to restore local rule {}: {e}",
-                    dst.display()
-                ));
-            }
-        };
-        if let Err(e) = fh.write_all(&file.content) {
-            drop(fh);
-            let _ = fs::remove_file(&dst);
-            return Err(format!(
-                "Failed to restore local rule {}: {e}",
-                dst.display()
-            ));
-        }
-        #[cfg(unix)]
-        if file.mode != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fh.set_permissions(fs::Permissions::from_mode(file.mode & 0o777));
-        }
-        restored.push(file.name.clone());
-    }
-    Ok((restored, kept))
 }
 
 #[optimize(size)]

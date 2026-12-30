@@ -24,7 +24,7 @@ use super::types::{
     AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
     UpdateRunStatus, UpdateState, UpdateStatePatch,
 };
-use super::{current_env, get_updater_paths, now_epoch_ms, now_iso};
+use super::{current_env, get_updater_paths, is_global_plugin_dir, now_epoch_ms, now_iso};
 
 pub(crate) const SKIPPED_BY_USER: &str = "skipped by user";
 /// Why a release that changes the prompt waits. The next background check knows it by this text.
@@ -42,6 +42,25 @@ fn updated_recently(state: &UpdateState, now: Timestamp) -> bool {
             let age = now.as_millisecond().saturating_sub(at.as_millisecond());
             (0..PROMPT_HOLD_MS).contains(&age)
         })
+}
+
+fn manual_repo_migration_hint(plugin_dir: &Path, allow_global_hint: bool) -> String {
+    let script = if cfg!(windows) {
+        "scripts/install.ps1"
+    } else {
+        "scripts/install.sh"
+    };
+    let remove = if allow_global_hint {
+        format!(
+            "Move {} away or run `agy plugin uninstall agy-fast`",
+            plugin_dir.display()
+        )
+    } else {
+        format!("Move {} away", plugin_dir.display())
+    };
+    format!(
+        "Automatic updates cannot replace a local repository copy. {remove}, then reinstall via `{script}`."
+    )
 }
 
 /// Holds the lock file open. The system releases the lock when the process ends, also after a kill.
@@ -268,6 +287,20 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             &remote.git_ref,
             remote.commit_sha.as_deref(),
         );
+        let has_native_bin =
+            fs::symlink_metadata(crate::phase2::installer::native_binary_path(&plugin_dir))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+        let non_global_clone =
+            opts.is_custom_target || opts.is_project || !is_global_plugin_dir(&plugin_dir, env);
+        let allow_clone_convert = kind == InstallKind::GitClone && !non_global_clone;
+        let conversion_incomplete = matches!(kind, InstallKind::GitClone | InstallKind::GitDirty);
+        let convert_clone = allow_clone_convert
+            && channel == super::types::UpdateChannel::Release
+            && !has_native_bin
+            && remote
+                .version
+                .as_deref()
+                .is_some_and(|v| compare_semver(v, &cur) != Ordering::Less);
         let newer = if channel == super::types::UpdateChannel::Main {
             remote.commit_sha.is_some() && remote.commit_sha != prev.last_applied_commit
         } else {
@@ -277,7 +310,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                 .is_some_and(|v| compare_semver(v, &cur) == Ordering::Greater)
         };
 
-        if !opts.force && !newer {
+        if !opts.force && !newer && !convert_clone {
             let latest = remote.version.clone().unwrap_or_else(|| cur.clone());
             change_update_state(env, Some(&plugin_dir), |saved| {
                 Some(UpdateStatePatch::for_check(
@@ -286,7 +319,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     None,
-                    saved.skip_is_spent(&cur),
+                    saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
             })?;
             return Ok(UpdateRunResult::from_remote(
@@ -312,10 +345,12 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         let is_held = is_hold_time
             && prev.available_reason.as_deref() == Some(PROMPT_HOLD)
             && prev.available_version == remote.version;
+        let custom_target_clone = kind == InstallKind::GitClone && non_global_clone;
         let notify_only = opts.check_only
             || skipped_bg
             || (unattended && is_held)
             || (opts.background && settings.mode == AutoUpdateMode::Notify)
+            || (opts.background && custom_target_clone)
             || matches!(
                 kind,
                 InstallKind::Symlink | InstallKind::GitDirty | InstallKind::DevSource
@@ -323,15 +358,26 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
         if notify_only {
             let reason = match kind {
                 InstallKind::Symlink => Some("linked dev install"),
-                InstallKind::GitDirty => Some("uncommitted local changes"),
+                InstallKind::GitDirty => Some("git clone with local changes"),
                 InstallKind::DevSource => Some("local source repo"),
+                InstallKind::GitClone if opts.is_custom_target => Some("custom target git clone"),
+                InstallKind::GitClone if opts.is_project => Some("project git clone"),
+                InstallKind::GitClone if non_global_clone => Some("non-global git clone"),
                 InstallKind::Copied | InstallKind::GitClone if skipped_bg => Some(SKIPPED_BY_USER),
+                InstallKind::Copied | InstallKind::GitClone
+                    if opts.background && settings.mode == AutoUpdateMode::Notify =>
+                {
+                    Some("notify mode")
+                }
+                InstallKind::Copied | InstallKind::GitClone if is_held => Some(PROMPT_HOLD),
+                InstallKind::GitClone if convert_clone => {
+                    Some("convert git clone to native bundle")
+                }
                 InstallKind::Copied | InstallKind::GitClone
                     if settings.mode == AutoUpdateMode::Notify =>
                 {
                     Some("notify mode")
                 }
-                InstallKind::Copied | InstallKind::GitClone if is_held => Some(PROMPT_HOLD),
                 InstallKind::Copied | InstallKind::GitClone => None,
             };
             change_update_state(env, Some(&plugin_dir), |saved| {
@@ -347,14 +393,26 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &remote,
                     tags,
                     Some((kind, reason)),
-                    is_outdated || saved.skip_is_spent(&cur),
+                    is_outdated || saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
             })?;
             let suf = reason.map_or_else(String::new, |r| format!(" ({r})"));
-            let msg = remote.version.as_deref().map_or_else(
-                || format!("Update available on branch '{}'{suf}.", remote.git_ref),
-                |v| format!("Update available: v{cur} -> v{v}{suf}."),
-            );
+            let mut msg = if convert_clone && !newer {
+                let extra = reason
+                    .filter(|&r| r != "convert git clone to native bundle")
+                    .map_or_else(String::new, |r| format!("; {r}"));
+                let v = remote.version.as_deref().unwrap_or(&cur);
+                format!("Update available: v{v} (convert git clone to native bundle{extra}).")
+            } else {
+                remote.version.as_deref().map_or_else(
+                    || format!("Update available on branch '{}'{suf}.", remote.git_ref),
+                    |v| format!("Update available: v{cur} -> v{v}{suf}."),
+                )
+            };
+            if matches!(kind, InstallKind::GitDirty | InstallKind::DevSource) {
+                msg.push(' ');
+                msg.push_str(&manual_repo_migration_hint(&plugin_dir, !non_global_clone));
+            }
             return Ok(UpdateRunResult::from_remote(
                 UpdateRunStatus::Available,
                 cur.clone(),
@@ -366,14 +424,14 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             ));
         }
 
-        if !is_native_rust_plugin_install(&plugin_dir) {
+        if kind == InstallKind::Copied && !is_native_rust_plugin_install(&plugin_dir) {
             return Err(format!(
                 "Refusing to update non-native plugin directory '{}': missing native binary (reinstall via `agy-fast-mcp install --force`).",
                 plugin_dir.display()
             ));
         }
         let safe_repo = validate_repo_url(repo_url)?;
-        if kind == InstallKind::Copied
+        if (kind == InstallKind::Copied || allow_clone_convert)
             && remote.version.is_some()
             && let Some(slug) = extract_github_slug(&safe_repo)
             && !native_update::candidate_release_archive_names().is_empty()
@@ -421,6 +479,27 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             || format!("branch '{}'", remote.git_ref),
             |v| format!("v{cur} -> v{v}"),
         );
+        let manual_msg = if custom_target_clone {
+            let scope_label = if opts.is_custom_target {
+                "custom --target directories"
+            } else if opts.is_project {
+                "project plugin directories"
+            } else {
+                "non-global plugin directories"
+            };
+            format!(
+                "Update available ({label}), but automatic git-clone conversion is disabled for {scope_label} ('{}'). Update the clone manually or reinstall into a clean bundle directory.",
+                plugin_dir.display()
+            )
+        } else if kind == InstallKind::GitClone {
+            format!(
+                "Update available ({label}), but automatic conversion of a git clone requires a published GitHub release tag on the 'release' channel. Switch with `agy-fast config --channel release` or reinstall via GitHub Releases ({NATIVE_RELEASES_URL})."
+            )
+        } else {
+            format!(
+                "Update available ({label}), but automatic updates for native installs require a published GitHub release tag on a copied install. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`."
+            )
+        };
         Ok(UpdateRunResult::from_remote(
             UpdateRunStatus::ManualUpdateRequired,
             cur.clone(),
@@ -428,9 +507,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             &remote,
             cmp_url,
             kind,
-            format!(
-                "Update available ({label}), but automatic updates for native installs require a published GitHub release tag on a copied install. Update via GitHub Releases ({NATIVE_RELEASES_URL}) or rebuild with `cargo build --release` and run `agy-fast-mcp install --force`."
-            ),
+            manual_msg,
         ))
     })();
 

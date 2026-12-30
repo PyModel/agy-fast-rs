@@ -13,7 +13,7 @@ This guide covers every supported way to install, verify, upgrade, and remove `a
 | Standalone binary (`agy-fast-mcp install --bin-shim`) | Users who installed via `cargo-dist` or Homebrew | Yes (uses embedded bundle) | Yes (with `--bin-shim`) | Yes |
 | From source (`./scripts/install.sh --from-source`) | Contributors and custom builds | Yes | Yes | Yes (with cached crates) |
 | Workspace install (`agy-fast-mcp install --project .`) | Per-repo team setup (`.agents/plugins/agy-fast`) | Yes (project-scoped) | Optional (`--bin-shim`) | Yes |
-| `agy plugin install https://github.com/PyModel/agy-fast-rs` | Users with `agy-fast-mcp` already on `PATH` | Yes (via `agy` CLI) | Requires binary on `PATH` | No |
+| `agy plugin install https://github.com/PyModel/agy-fast-rs` | Users with `agy-fast-mcp` already on `PATH` | Clones source repo only (no bundled binary; clean clones auto-convert to native bundles on update) | Requires `agy-fast-mcp` on `PATH` | No |
 
 ## 1. One-Command Auto-Install
 
@@ -54,9 +54,9 @@ agy-fast update
 
 `brew upgrade` replaces the Homebrew copy only. The plugin has its own copy of the program, and Homebrew does not let a formula change files in your home directory. `agy-fast update` updates the plugin. It installs the latest release from GitHub, which can be later than the one that Homebrew has. On the `main` channel, it only checks: [reinstall the plugin](#check-and-apply-updates) instead.
 
-With `agy-fast config --auto-update auto` and a plugin newer than v0.10.0, you usually do not need the second command. A session start sees the newer Homebrew version and starts the update in the background, without a wait for the normal check interval. Sessions that start after the update is complete use the new version. Each Homebrew version gets one such early check, and there can be a pause of 5 minutes after another check. If the update fails, the normal interval applies again. In the default `notify` mode, a session shows a notice instead.
+In the default `auto` mode (with a plugin newer than v0.10.0), you usually do not need the second command; you only need to run `agy-fast config --auto-update auto` if you previously changed the setting. A session start sees the newer Homebrew version and starts the update in the background, without a wait for the normal check interval. Sessions that start after the update is complete use the new version. Each Homebrew version gets one such early check, and there can be a pause of 5 minutes after another check. If the update fails, the normal interval applies again. Run `agy-fast config --auto-update notify` if you prefer notices only.
 
-This early check needs the `release` channel, the official repository, and a plugin that is a copy with its own program, not a link. It does not look for a version that you skipped. In all other cases, [update the plugin yourself](#check-and-apply-updates).
+This early check needs the `release` channel, the official repository, and a plugin that is a copy with its own program (or a clean git clone), not a link. It does not look for a version that you skipped. In all other cases, [update the plugin yourself](#check-and-apply-updates).
 
 An older plugin does not have this function. Run `agy-fast update` once.
 
@@ -144,9 +144,22 @@ If `agy-fast-mcp` is already installed on your `PATH` (for example via Homebrew 
 agy plugin install https://github.com/PyModel/agy-fast-rs
 ```
 
-The repository's `mcp_config.json` uses `"command": "agy-fast-mcp"` and passes `agy plugin validate` with zero MCP/manifest warnings.
+The repository's `mcp_config.json` uses `"command": "agy-fast-mcp"` and passes `agy plugin validate` with zero MCP/manifest warnings. However, keep these limitations in mind:
 
-This route copies the source repository, so `agy-fast install`, `update` and `uninstall` do not replace or delete it. To change to the standard install, or to remove the plugin, run `agy plugin uninstall agy-fast` first. For GUI apps on macOS where `PATH` is stripped by `launchd`, prefer `agy-fast-mcp install` so `mcp_config.json` pins the concrete binary path.
+- `agy plugin install <url>` only clones the source repository once into `~/.gemini/config/plugins/agy-fast`. Antigravity has no built-in plugin auto-updater.
+- Because the source repository bundles no `agy-fast-mcp` binary, neither the MCP server nor the `SessionStart` hook or background updater runs unless `agy-fast-mcp` is already on `PATH`.
+- When `agy-fast-mcp` is already on `PATH` and the clone is clean (no local edits, uncommitted or untracked files other than `rules/*.local.md`, stashes, or unpushed commits), `agy-fast update` or background `auto` updates automatically convert it into a native self-updating bundle while preserving `rules/*.local.md`. Dirty clones with local changes are left untouched to protect local work.
+- For GUI apps on macOS where `PATH` is stripped by `launchd`, prefer the one-command installer or `agy-fast-mcp install` so `mcp_config.json` pins the concrete binary path.
+
+To switch manually to a self-contained native install (or recover a dirty or broken clone):
+
+```sh
+agy plugin uninstall agy-fast
+curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+agy-fast config --auto-update auto
+```
+
+If `agy-fast_fast` was previously disabled in `~/.gemini/config/mcp_config.json`, remove `"disabled": true` under `mcpServers.agy-fast_fast` and start a new session (`agy-fast doctor` detects and reports this state without editing your global `mcp_config.json`).
 
 ## 5. Upgrades, Rollback, and Clean Uninstall
 
@@ -158,11 +171,11 @@ Check for newer releases:
 agy-fast update --check
 ```
 
-For copied native pure-Rust installations, `agy-fast update` (or `agy-fast update --prompt`) downloads the latest GitHub Release archive, verifies its SHA-256 checksum (`sha256.sum` or `.sha256`), smoke-tests the staged binary, atomically replaces the live bundle (preserving `rules/*.local.md` and saved preferences), syncs managed shims and isolated ACP profiles, and runs post-update `doctor`.
+For copied native pure-Rust installations (and clean git clones when `agy-fast-mcp` is on `PATH`), `agy-fast update` (or `agy-fast update --prompt`) downloads the latest GitHub Release archive, verifies its SHA-256 checksum (`sha256.sum` or `.sha256`), smoke-tests the staged binary, atomically replaces the live bundle (preserving `rules/*.local.md` and saved preferences), syncs managed shims and isolated ACP profiles, and runs post-update `doctor`.
 
 An older updater can install the new binary but leave the previous `README.md` in place. Check **Plugins > Installed > agy-fast > Overview**. If images still appear broken on the release channel, run `agy-fast update --force` once with the new binary. This downloads and reapplies the latest release even if the version is unchanged. Reload the app and check the Overview again.
 
-Background `SessionStart` update checks default to `notify` mode and do not apply updates automatically unless you opt in with `agy-fast config --auto-update auto`.
+Background `SessionStart` update checks default to `auto` mode and install verified updates automatically on the `release` channel. To receive notices only or disable background checks, run `agy-fast config --auto-update notify` or `agy-fast config --auto-update off`.
 
 An update that changes the tool list, the rules or the skill of the plugin changes the prompt of every open `agy` session. Each of these sessions then loses its prompt cache and sends its whole context again. In `auto` mode, such an update therefore waits until 24 hours after the last update. Other updates install at once, and `agy-fast update` never waits.
 

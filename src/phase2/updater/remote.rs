@@ -15,6 +15,11 @@ use super::types::{
     RemoteVersionInfo, RemoteVersionSource, UpdateChannel,
 };
 
+mod git_clone;
+mod git_config_guard;
+pub use git_clone::is_clean_plugin_git_clone;
+pub(crate) use git_clone::is_clean_plugin_git_clone_with_env;
+
 const GH_HEADERS: &[(&str, &str)] = &[
     ("Accept", "application/vnd.github+json"),
     ("User-Agent", "agy-fast-updater"),
@@ -22,7 +27,7 @@ const GH_HEADERS: &[(&str, &str)] = &[
 const MAX_GITHUB_TAG_PAGES: usize = 10;
 
 #[must_use]
-pub fn detect_install_kind(plugin_dir: &Path, _env: &EnvMap) -> InstallKind {
+pub fn detect_install_kind(plugin_dir: &Path, env: &EnvMap) -> InstallKind {
     let resolved = resolve_path(&plugin_dir.to_string_lossy(), None);
     let Ok(lst) = fs::symlink_metadata(&resolved) else {
         return InstallKind::Copied;
@@ -35,14 +40,24 @@ pub fn detect_install_kind(plugin_dir: &Path, _env: &EnvMap) -> InstallKind {
         .replace('\\', "/")
         .to_ascii_lowercase();
     let is_pdir = norm.ends_with("/plugins/agy-fast") || norm.contains("/plugins/agy-fast/");
-    if resolved.join(".git").exists() {
+    if fs::symlink_metadata(resolved.join(".git")).is_ok() {
         return if is_pdir {
-            InstallKind::GitClone
+            if is_clean_plugin_git_clone_with_env(&resolved, env) {
+                InstallKind::GitClone
+            } else {
+                InstallKind::GitDirty
+            }
         } else {
             InstallKind::DevSource
         };
     }
-    if !is_pdir && resolved.join("src").exists() {
+    if is_pdir {
+        if resolved.join("Cargo.toml").exists() && resolved.join("src").exists() {
+            InstallKind::DevSource
+        } else {
+            InstallKind::Copied
+        }
+    } else if resolved.join("src").exists() {
         InstallKind::DevSource
     } else {
         InstallKind::Copied

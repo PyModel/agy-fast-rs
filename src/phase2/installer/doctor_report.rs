@@ -10,9 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::phase2::benchmark::suggest::TuningRecommendation;
 
+use super::super::updater::InstallKind;
 use super::{
     INSTALLER_VERSION, SPILL_SCAN_MAX_ENTRIES, SPILL_TTL_MS, config, doctor::host_files,
-    format_byte_size, is_safe_owned_entry, lstat_safe, now_epoch_ms, path_exists,
+    format_byte_size, is_safe_owned_entry, lstat_safe, now_epoch_ms,
 };
 
 static SPILL_RE: LazyLock<Option<Regex>> =
@@ -88,11 +89,19 @@ pub fn inspect_spill_cache() -> Value {
     out
 }
 
+fn format_install_kind(kind: InstallKind, is_symlink: bool) -> &'static str {
+    if is_symlink {
+        InstallKind::Symlink.as_str()
+    } else {
+        kind.as_str()
+    }
+}
+
 #[optimize(size)]
 pub(crate) fn print_doctor_text_report(
     rep: &Map<String, Value>,
-    (target_dir, scope): (&Path, &str),
-    is_symlink: bool,
+    scope: &str,
+    (install_kind, is_symlink): (InstallKind, bool),
     explicit_rg: Option<&Path>,
     tool_diff: (&[String], &[String]),
     check_storage: bool,
@@ -105,13 +114,7 @@ pub(crate) fn print_doctor_text_report(
     let ss = |o: &str, k: &str| sub(o, k).and_then(Value::as_str).unwrap_or("");
     let su = |o: &str, k: &str| sub(o, k).and_then(Value::as_u64).unwrap_or(0);
     let sb = |o: &str, k: &str| sub(o, k).and_then(Value::as_bool).unwrap_or(false);
-    let kind = if is_symlink {
-        "symlink"
-    } else if path_exists(&target_dir.join(".git")) {
-        "git-clone"
-    } else {
-        "copied"
-    };
+    let kind = format_install_kind(install_kind, is_symlink);
     let rg = explicit_rg.map_or_else(
         || {
             if b("ripgrep") {
@@ -365,5 +368,31 @@ pub(crate) fn print_doctor_text_report(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_install_kind;
+    use crate::phase2::updater::InstallKind;
+
+    #[test]
+    fn format_install_kind_uses_accurate_kind_and_preserves_symlink() {
+        assert_eq!(format_install_kind(InstallKind::Copied, false), "copied");
+        assert_eq!(
+            format_install_kind(InstallKind::GitClone, false),
+            "git-clone"
+        );
+        assert_eq!(
+            format_install_kind(InstallKind::GitDirty, false),
+            "git-dirty"
+        );
+        assert_eq!(format_install_kind(InstallKind::Symlink, false), "symlink");
+        assert_eq!(
+            format_install_kind(InstallKind::DevSource, false),
+            "dev-source"
+        );
+        assert_eq!(format_install_kind(InstallKind::GitClone, true), "symlink");
+        assert_eq!(format_install_kind(InstallKind::Copied, true), "symlink");
     }
 }

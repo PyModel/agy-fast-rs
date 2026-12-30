@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::installer::{
-    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, mcp_config, rules,
+    NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, lstat_safe, mcp_config, rules,
     tool_profile_tools_or_default,
 };
 pub use super::updater::parse_archive_checksums;
@@ -45,10 +45,12 @@ const PROMPT_FILES: &[&str] = &["rules/AGENTS.md", "skills/token-dashboard/SKILL
 const MAX_PROMPT_FILE_BYTES: u64 = 1024 * 1024;
 
 mod archive;
+mod git_clone_swap;
 use archive::extract_archive;
 pub use archive::validate_tar_verbose_listing_budget;
 #[cfg(windows)]
 pub(super) use archive::win_sys32_bin;
+pub(crate) use git_clone_swap::remove_dir_all_clearing_readonly;
 
 #[must_use]
 pub fn candidate_release_archive_names_for(os: &str, arch: &str) -> Vec<&'static str> {
@@ -257,6 +259,7 @@ fn changes_prompt(
     stage: &Path,
     staged_tools: &[Value],
     live: &Path,
+    install_kind: InstallKind,
     enabled: &[&str],
     env: &EnvMap,
 ) -> bool {
@@ -273,7 +276,14 @@ fn changes_prompt(
     let Ok(root) = fs::canonicalize(live) else {
         return false;
     };
-    let server = root.join("bin").join(NATIVE_BIN_NAME);
+    let bin_dir = root.join("bin");
+    let server = bin_dir.join(NATIVE_BIN_NAME);
+    if install_kind == InstallKind::GitClone
+        && lstat_safe(&bin_dir).is_none_or(|m| m.is_dir() && !m.file_type().is_symlink())
+        && lstat_safe(&server).is_none()
+    {
+        return has_other_file;
+    }
     if !fs::canonicalize(&server).is_ok_and(|real| real == server) {
         return false;
     }
@@ -420,6 +430,9 @@ pub(crate) fn apply_native_release_update(
             copy_staged_file(&found, &stage.join(rel), false)?;
         }
     }
+    if let Some(found) = find_safe_extracted_file(&ext_dir, &canon_ext, "LICENSE", 0) {
+        copy_staged_file(&found, &stage.join("LICENSE"), false)?;
+    }
     let staged_ver = super::updater::read_installed_version(&stage);
     if let Some(exp) = ctx.remote.version.as_deref()
         && super::updater::compare_semver(&staged_ver, exp) != std::cmp::Ordering::Equal
@@ -451,6 +464,7 @@ pub(crate) fn apply_native_release_update(
             &stage,
             &staged_tools,
             ctx.plugin_dir,
+            ctx.install_kind,
             tool_profile_tools_or_default(live.tool_profile.as_str()),
             ctx.env,
         )
@@ -458,62 +472,75 @@ pub(crate) fn apply_native_release_update(
         return leave_available(ctx, version, PROMPT_HOLD);
     }
 
-    let mut rels: Vec<&str> = RUNTIME_BUNDLE_FILES
-        .iter()
-        .copied()
-        .filter(|&r| r != "plugin.json")
-        .collect();
-    if stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
-        rels.push(RULES_DEFAULT_BACKUP_REL);
-    }
-    rels.push("plugin.json");
-    for &rel in rels
-        .iter()
-        .chain(std::iter::once(&RULES_DEFAULT_BACKUP_REL))
-    {
-        let lf = ctx.plugin_dir.join(rel);
-        match fs::symlink_metadata(&lf) {
-            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
-                return Err(format!(
-                    "Refusing to overwrite non-regular live file {}",
-                    lf.display()
-                ));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(format!("Failed to inspect live file {}: {e}", lf.display()));
-            }
-            _ => {}
+    let post_warn = if ctx.install_kind == InstallKind::GitClone {
+        match git_clone_swap::swap_git_clone_bundle(&stage, ctx)? {
+            git_clone_swap::SwapOutcome::Skipped(res) => return Ok(res),
+            git_clone_swap::SwapOutcome::Swapped { post_warn } => post_warn,
         }
-    }
-    // The user can skip the release while it downloads. With this turn, a skip is saved either
-    // before the check or after the release is installed.
-    let turn = if ctx.obey_skip {
-        let (turn, saved) = hold_update_state(ctx.env, Some(ctx.plugin_dir))?;
-        if let (Some(skipped), Some(version)) = (&saved.skipped_version, &ctx.remote.version)
-            && ver_eq(skipped, version)
-        {
-            drop(turn);
-            return leave_available(ctx, version, SKIPPED_BY_USER);
-        }
-        Some(turn)
     } else {
-        None
-    };
-    bundle::sync_staged_dir_in_place_atomically(&stage, ctx.plugin_dir, Some(&staged_bin), &rels)
-        .map_err(|err| format!("Failed while updating live plugin dir: {err}"))?;
-    drop(turn);
-    let mut post_warn = String::new();
-    if !stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
-        let old_backup = ctx.plugin_dir.join(RULES_DEFAULT_BACKUP_REL);
-        if let Err(err) = fs::remove_file(&old_backup)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            post_warn = format!(
-                " (warning: failed to remove stale backup {}: {err})",
-                old_backup.display()
-            );
+        let mut rels: Vec<&str> = RUNTIME_BUNDLE_FILES
+            .iter()
+            .copied()
+            .filter(|&r| r != "plugin.json")
+            .collect();
+        if stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
+            rels.push(RULES_DEFAULT_BACKUP_REL);
         }
-    }
+        rels.push("plugin.json");
+        for &rel in rels
+            .iter()
+            .chain(std::iter::once(&RULES_DEFAULT_BACKUP_REL))
+        {
+            let lf = ctx.plugin_dir.join(rel);
+            match fs::symlink_metadata(&lf) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    return Err(format!(
+                        "Refusing to overwrite non-regular live file {}",
+                        lf.display()
+                    ));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("Failed to inspect live file {}: {e}", lf.display()));
+                }
+                _ => {}
+            }
+        }
+        // The user can skip the release while it downloads. With this turn, a skip is saved either
+        // before the check or after the release is installed.
+        let turn = if ctx.obey_skip {
+            let (turn, saved) = hold_update_state(ctx.env, Some(ctx.plugin_dir))?;
+            if let (Some(skipped), Some(version)) = (&saved.skipped_version, &ctx.remote.version)
+                && ver_eq(skipped, version)
+            {
+                drop(turn);
+                return leave_available(ctx, version, SKIPPED_BY_USER);
+            }
+            Some(turn)
+        } else {
+            None
+        };
+        bundle::sync_staged_dir_in_place_atomically(
+            &stage,
+            ctx.plugin_dir,
+            Some(&staged_bin),
+            &rels,
+        )
+        .map_err(|err| format!("Failed while updating live plugin dir: {err}"))?;
+        drop(turn);
+        let mut warn = String::new();
+        if !stage.join(RULES_DEFAULT_BACKUP_REL).is_file() {
+            let old_backup = ctx.plugin_dir.join(RULES_DEFAULT_BACKUP_REL);
+            if let Err(err) = fs::remove_file(&old_backup)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                warn = format!(
+                    " (warning: failed to remove stale backup {}: {err})",
+                    old_backup.display()
+                );
+            }
+        }
+        warn
+    };
 
     let next_ver = ctx
         .remote
@@ -525,14 +552,23 @@ pub(crate) fn apply_native_release_update(
         &ctx.remote.git_ref,
         ctx.remote.commit_sha.as_deref(),
     );
+    let applied_from = if ctx.install_kind == InstallKind::GitClone {
+        if ver_eq(ctx.current_version, &next_ver) {
+            "git-clone".to_owned()
+        } else {
+            format!("git-clone:{}", ctx.current_version)
+        }
+    } else {
+        ctx.current_version.to_owned()
+    };
     let receipt = change_update_state(ctx.env, Some(ctx.plugin_dir), |saved| {
         Some(UpdateStatePatch::for_applied(
             ctx.timestamp,
-            ctx.current_version,
+            &applied_from,
             &next_ver,
             ctx.remote,
             known,
-            saved.skip_is_spent(&next_ver),
+            saved.skip_is_spent(&next_ver, false),
         ))
     });
     let warn = match receipt {
@@ -541,17 +577,35 @@ pub(crate) fn apply_native_release_update(
             "{post_warn} (warning: failed to persist update receipt: {err}; reload Desktop/IDE manually if MCP was running)"
         ),
     };
+    let (final_kind, message) = if ctx.install_kind == InstallKind::GitClone {
+        let msg = if ver_eq(ctx.current_version, &next_ver) {
+            format!(
+                "Converted git clone to native agy-fast bundle v{next_ver} (SHA-256 verified: {arc_name}).{warn}"
+            )
+        } else {
+            format!(
+                "Updated and converted git clone to native agy-fast bundle v{} -> v{next_ver} (SHA-256 verified: {arc_name}).{warn}",
+                ctx.current_version
+            )
+        };
+        (InstallKind::Copied, msg)
+    } else {
+        (
+            ctx.install_kind,
+            format!(
+                "Updated native agy-fast v{} -> v{next_ver} (SHA-256 verified: {arc_name}).{warn}",
+                ctx.current_version
+            ),
+        )
+    };
     let mut outcome = UpdateRunResult::from_remote(
         UpdateRunStatus::Updated,
         next_ver.clone(),
-        Some(next_ver.clone()),
+        Some(next_ver),
         ctx.remote,
         ctx.compare_url.clone(),
-        ctx.install_kind,
-        format!(
-            "Updated native agy-fast v{} -> v{next_ver} (SHA-256 verified: {arc_name}).{warn}",
-            ctx.current_version
-        ),
+        final_kind,
+        message,
     );
     outcome.checksum_verified = Some(true);
     Ok(outcome)
@@ -668,7 +722,14 @@ mod tests {
 
         fs::create_dir(&bin)?;
         std::os::unix::fs::symlink(&script, bin.join(NATIVE_BIN_NAME))?;
-        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!changes_prompt(
+            &stage,
+            &[],
+            &live,
+            InstallKind::Copied,
+            &[],
+            &EnvMap::new()
+        ));
         assert!(!marker.exists(), "linked file");
 
         fs::remove_dir_all(&bin)?;
@@ -676,8 +737,54 @@ mod tests {
         fs::create_dir(&outside)?;
         fs::copy(&script, outside.join(NATIVE_BIN_NAME))?;
         std::os::unix::fs::symlink(&outside, &bin)?;
-        assert!(!changes_prompt(&stage, &[], &live, &[], &EnvMap::new()));
+        assert!(!changes_prompt(
+            &stage,
+            &[],
+            &live,
+            InstallKind::Copied,
+            &[],
+            &EnvMap::new()
+        ));
         assert!(!marker.exists(), "linked folder");
+        Ok(())
+    }
+
+    #[test]
+    fn source_only_git_clone_preserves_prompt_file_change_detection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let live = tmp.path().join("live-clone");
+        let stage = tmp.path().join("stage");
+        for rel in PROMPT_FILES {
+            for (root, text) in [(&live, "v1"), (&stage, "v1")] {
+                let p = root.join(rel);
+                fs::create_dir_all(p.parent().ok_or("no parent")?)?;
+                fs::write(p, text)?;
+            }
+        }
+        assert!(
+            !changes_prompt(
+                &stage,
+                &[],
+                &live,
+                InstallKind::GitClone,
+                &[],
+                &EnvMap::new()
+            ),
+            "unchanged prompt files in a source-only clone must not trigger prompt hold"
+        );
+        fs::write(stage.join("rules/AGENTS.md"), "v2 changed rules")?;
+        assert!(
+            changes_prompt(
+                &stage,
+                &[],
+                &live,
+                InstallKind::GitClone,
+                &[],
+                &EnvMap::new()
+            ),
+            "changed rules/AGENTS.md in a source-only clone must trigger prompt hold"
+        );
         Ok(())
     }
 

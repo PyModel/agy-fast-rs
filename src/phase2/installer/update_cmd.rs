@@ -29,15 +29,6 @@ fn prompt_yn_skip(q: &str) -> &'static str {
     }
 }
 
-fn is_skipped(s: UpdateRunStatus) -> bool {
-    matches!(
-        s,
-        UpdateRunStatus::SkippedDisabled
-            | UpdateRunStatus::SkippedLocked
-            | UpdateRunStatus::ManualUpdateRequired
-    )
-}
-
 fn refresh_native_paths(dst: &Path) {
     if is_native_rust_plugin_install(dst) && config::copied_plugin_skip_reason(dst).is_none() {
         let _ = bundle::apply_native_install_paths(dst, dst, None);
@@ -64,6 +55,15 @@ fn handle_post_update_config_persist(
 }
 
 pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
+    run_update_with_env_and_client(opts, &updater::current_env(), None)
+}
+
+#[doc(hidden)]
+pub fn run_update_with_env_and_client(
+    opts: &InstallerOptions,
+    env: &updater::EnvMap,
+    http_client: Option<&dyn updater::HttpClient>,
+) -> Result<(), String> {
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
     if !path_exists(&dst) {
         return Err(format!(
@@ -82,15 +82,14 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         }
         return Ok(());
     }
-    let env = updater::current_env();
     let run_skip = |raw: &str| -> Result<(), String> {
         if matches!(raw.to_ascii_lowercase().as_str(), "none" | "clear") {
-            let _ = updater::clear_skipped_version(&env, Some(&dst))?;
+            let _ = updater::clear_skipped_version(env, Some(&dst))?;
             if !opts.quiet {
                 println!("Cleared skipped update version preference.");
             }
         } else {
-            let r = updater::skip_update_version(raw, &env, Some(&dst))?;
+            let r = updater::skip_update_version(raw, env, Some(&dst))?;
             if !opts.quiet {
                 println!("Skipped notifications for agy-fast v{}.", r.version);
             }
@@ -116,11 +115,13 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
         check_only,
         force: opts.force,
         background: false,
+        is_custom_target: opts.is_custom_target,
+        is_project: opts.is_project,
         channel: ch,
         repo_url: repo.clone(),
         timeout_ms: Some(60_000),
-        env: Some(&env),
-        http_client: None,
+        env: Some(env),
+        http_client,
         checksums_text: None,
     };
 
@@ -137,13 +138,21 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             if !opts.quiet {
                 println!("{}", check.message);
             }
-            let managed = matches!(
-                check.install_kind,
-                InstallKind::Copied | InstallKind::GitClone
-            );
+            let managed = check.install_kind == InstallKind::Copied
+                || (check.install_kind == InstallKind::GitClone
+                    && !opts.is_project
+                    && !opts.is_custom_target);
             let label = check.latest_version.as_deref().map_or_else(
                 || "latest".into(),
-                |lv| format!("v{} -> v{lv}", check.current_version),
+                |lv| {
+                    if check.install_kind == InstallKind::GitClone
+                        && updater::compare_semver(lv, &check.current_version) == Ordering::Equal
+                    {
+                        format!("v{lv} (convert git clone to native bundle)")
+                    } else {
+                        format!("v{} -> v{lv}", check.current_version)
+                    }
+                },
             );
             let q = if managed {
                 format!("Update agy-fast {label} now? [y]es / [n]o / [s]kip (default: n): ")
@@ -174,19 +183,27 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let res = prefetched.unwrap_or_else(|| updater::run_plugin_update(&make(opts.check_only)));
-    let changes_files =
-        !opts.check_only && res.status != UpdateRunStatus::Error && !is_skipped(res.status);
+    let changes_files = !opts.check_only
+        && matches!(
+            res.status,
+            UpdateRunStatus::Updated | UpdateRunStatus::UpToDate
+        );
+    let persists_config = !opts.check_only
+        && matches!(
+            res.status,
+            UpdateRunStatus::Updated | UpdateRunStatus::UpToDate | UpdateRunStatus::Available
+        );
     // One lock from the first change to the last check, so that no install runs between them.
     let lock = if changes_files {
         recovery::lock_plugin(&dst, opts.quiet)?
     } else {
         None
     };
-    let config_result = if changes_files {
+    let config_result = if persists_config {
         handle_post_update_config_persist(
             opts,
             res.status,
-            config::persist_config_patch_from_opts(opts, true),
+            config::persist_config_patch_from_opts_with_env(opts, true, env),
         )
     } else {
         Ok(())
@@ -216,7 +233,13 @@ pub fn run_update(opts: &InstallerOptions) -> Result<(), String> {
             if let Some(ref u) = res.release_url {
                 println!("  - Release notes: {u}");
             }
-            println!("  - Update now   : agy-fast update");
+            if res.install_kind == InstallKind::Copied
+                || (res.install_kind == InstallKind::GitClone
+                    && !opts.is_project
+                    && !opts.is_custom_target)
+            {
+                println!("  - Update now   : agy-fast update");
+            }
         }
     }
     if res.status == UpdateRunStatus::Error {

@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use super::super::{native_update, updater};
 pub use super::bundle::assert_source_files_present;
+use super::install_swap::{StageReq, stage_and_swap};
 pub use super::update_cmd::run_update;
 use super::{
-    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_executable_file,
-    is_strict_ancestor_path, lstat_safe, mcp_config, native_binary_path, now_epoch_ms, path_exists,
-    recovery, resolve_source_repo_root, rules, shims, to_compare_path,
-    tool_profile_tools_or_default,
+    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_strict_ancestor_path,
+    lstat_safe, native_binary_path, now_epoch_ms, path_exists, recovery, resolve_source_repo_root,
+    rules, shims, to_compare_path, tool_profile_tools_or_default,
 };
 use crate::utils::fs_utils::{random_hex_bytes, resolve_path};
 
@@ -50,7 +51,7 @@ const WINDOWS_LOCK_RETRY_MS: &[u64] = &[25, 50, 100, 200, 400, 800];
 /// Retries `fs::rename` briefly on Windows transient access/sharing errors (e.g. antivirus scans
 /// or just-exited hook/MCP process handle teardown), while failing promptly when a live process
 /// holds the directory open.
-fn rename_with_lock_retry(src: &Path, dst: &Path) -> io::Result<()> {
+pub(super) fn rename_with_lock_retry(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         let mut last_err = match fs::rename(src, dst) {
@@ -74,7 +75,7 @@ fn rename_with_lock_retry(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-fn is_locked_err(err: &io::Error) -> bool {
+pub(super) fn is_locked_err(err: &io::Error) -> bool {
     #[cfg(windows)]
     {
         err.raw_os_error().is_some_and(|c| matches!(c, 5 | 32 | 33))
@@ -93,7 +94,7 @@ fn is_locked_err(err: &io::Error) -> bool {
     }
 }
 
-fn map_fs_err(action: &str, target: &Path, err: &io::Error) -> String {
+pub(super) fn map_fs_err(action: &str, target: &Path, err: &io::Error) -> String {
     if is_locked_err(err) {
         format!(
             "Cannot replace {} ({err}): target is in use by a running MCP host process. Close it and retry.",
@@ -104,13 +105,13 @@ fn map_fs_err(action: &str, target: &Path, err: &io::Error) -> String {
     }
 }
 
-fn parent_or_dot(p: &Path) -> &Path {
+pub(super) fn parent_or_dot(p: &Path) -> &Path {
     p.parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn backup_path_for(dst: &Path) -> PathBuf {
+pub(super) fn backup_path_for(dst: &Path) -> PathBuf {
     let base = dst
         .file_name()
         .map_or_else(|| PLUGIN_NAME.into(), |n| n.to_string_lossy().into_owned());
@@ -122,7 +123,7 @@ fn backup_path_for(dst: &Path) -> PathBuf {
 }
 
 /// A copy of the repository can hold work that exists nowhere else, so only the user removes it.
-fn source_copy_error(verb: &str, target: &Path) -> String {
+pub(super) fn source_copy_error(verb: &str, target: &Path) -> String {
     // `agy` knows the global plugin only, so its command must not appear for another directory.
     let is_global = to_compare_path(target) == to_compare_path(&config::get_global_plugin_dir());
     let way_out = if is_global {
@@ -138,7 +139,16 @@ fn source_copy_error(verb: &str, target: &Path) -> String {
     )
 }
 
-pub fn assert_removable_target(target: &Path) -> Result<(), String> {
+fn is_clean_global_git_clone(target: &Path) -> bool {
+    let env = updater::current_env();
+    updater::is_global_plugin_dir(target, &env)
+        && updater::is_clean_plugin_git_clone_with_env(target, &env)
+}
+
+pub(super) fn assert_removable_target_with_mode(
+    target: &Path,
+    allow_clean_global_git_clone: bool,
+) -> Result<(), String> {
     let Some(st) = lstat_safe(target) else {
         return Ok(());
     };
@@ -158,7 +168,12 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
     {
         return Ok(());
     }
-    if path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src")) {
+    let has_dot_git = lstat_safe(&target.join(".git")).is_some();
+    let is_source_dir = path_exists(&target.join("Cargo.toml")) && path_exists(&target.join("src"));
+    if has_dot_git || is_source_dir {
+        if allow_clean_global_git_clone && is_clean_global_git_clone(target) {
+            return Ok(());
+        }
         return Err(source_copy_error("replace or delete", target));
     }
     let name = config::read_json_safe(&target.join("plugin.json"))
@@ -170,6 +185,10 @@ pub fn assert_removable_target(target: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub fn assert_removable_target(target: &Path) -> Result<(), String> {
+    assert_removable_target_with_mode(target, false)
 }
 
 pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
@@ -237,7 +256,9 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
             Err(err) => Err(err),
         };
         rename_res?;
-        if let Err(err) = recovery::delete_plugin_tree(&trash)
+        let del_res = recovery::delete_plugin_tree(&trash)
+            .or_else(|_| native_update::remove_dir_all_clearing_readonly(&trash));
+        if let Err(err) = del_res
             && !quiet
         {
             eprintln!(
@@ -256,179 +277,8 @@ pub(crate) fn remove_target_path(target: &Path, quiet: bool) -> io::Result<()> {
 /// # Errors
 ///
 /// Fails when a local rule cannot be copied, because the replacement would delete it.
-fn rules_to_keep(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>, String> {
-    let (preserved, skipped) = rules::snapshot_local_rule_files(dir);
-    if skipped.is_empty() {
-        return Ok(preserved);
-    }
-    let names: Vec<String> = skipped
-        .iter()
-        .map(|s| format!("rules/{} ({})", s.name, s.reason))
-        .collect();
-    Err(format!(
-        "Refusing to replace {}, because this would delete local rules that cannot be copied: {}. Move them out of that directory, then run the command again.",
-        dir.display(),
-        names.join(", ")
-    ))
-}
-
-struct StageReq<'a> {
-    source: &'a bundle::PluginSource,
-    dst: &'a Path,
-    prefs: &'a config::ResolvedInstallPrefs,
-    preserved: &'a [rules::PreservedLocalRule],
-    in_place_fallback: bool,
-    prefer_agy: bool,
-    quiet: bool,
-}
-
-fn same_file_bytes(a: &Path, b: &Path) -> bool {
-    fs::read(a)
-        .ok()
-        .zip(fs::read(b).ok())
-        .is_some_and(|(x, y)| x == y)
-}
-
-fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> bool {
-    let stage_bin = native_binary_path(stage);
-    let dst_bin = native_binary_path(dst);
-    let bin_ok = is_executable_file(&dst_bin)
-        && doctor::regular_file_len(&stage_bin)
-            .zip(doctor::regular_file_len(&dst_bin))
-            .is_some_and(|(sl, dl)| {
-                sl == dl
-                    && doctor::compute_regular_file_sha256_hex(&stage_bin)
-                        .zip(doctor::compute_regular_file_sha256_hex(&dst_bin))
-                        .is_some_and(|(a, b)| a == b)
-            });
-    bin_ok
-        && [
-            "plugin.json",
-            "mcp_config.json",
-            "hooks.json",
-            "rules/AGENTS.md",
-            "README.md",
-        ]
-        .iter()
-        .all(|r| same_file_bytes(&stage.join(r), &dst.join(r)))
-        && restored
-            .iter()
-            .all(|n| same_file_bytes(&stage.join("rules").join(n), &dst.join("rules").join(n)))
-}
-
-fn stage_and_swap(req: &StageReq<'_>) -> Result<(Vec<String>, bool, bool, Option<String>), String> {
-    let parent = parent_or_dot(req.dst);
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
-    let dst_stat = lstat_safe(req.dst);
-    let base = req.dst.file_name().unwrap_or_else(|| PLUGIN_NAME.as_ref());
-    let stage = tempfile::Builder::new()
-        .prefix(&format!(".{}.agy-stage-", base.to_string_lossy()))
-        .tempdir_in(parent)
-        .map_err(|e| {
-            format!(
-                "Failed to create staging directory in {}: {e}. Make that directory writable and free some disk space, then run the command again.",
-                parent.display()
-            )
-        })?;
-
-    bundle::materialize_runtime_files(req.source, stage.path())?;
-    bundle::apply_native_install_paths(stage.path(), req.dst, None)?;
-    let _ = mcp_config::apply_tool_loading_to_copied_plugin_dir(
-        stage.path(),
-        &req.prefs.tool_loading,
-        &req.prefs.tool_profile,
-        None,
-    )?;
-    let def_rules = req.source.as_dir().map(|d| d.join("rules/AGENTS.md"));
-    let _ = rules::apply_rules_profile_to_copied_plugin_dir(
-        stage.path(),
-        &req.prefs.rules_profile,
-        def_rules.as_deref(),
-    )?;
-    let (restored, _) = rules::restore_local_rule_files(stage.path(), req.preserved)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = dst_stat
-            .as_ref()
-            .filter(|st| st.is_dir() && !st.file_type().is_symlink())
-            .map_or(0o755, |st| (st.permissions().mode() & 0o777) | 0o700);
-        let _ = fs::set_permissions(stage.path(), fs::Permissions::from_mode(mode));
-    }
-
-    let mut agy_fallback = None;
-    if req.prefer_agy {
-        match agy_cli::install_plugin_via_agy(stage.path()) {
-            Ok(())
-                if verify_agy_materialized(stage.path(), req.dst, &restored)
-                    && agy_cli::query_agy_plugin_status(PLUGIN_NAME)
-                        .is_ok_and(|entry| entry.is_some()) =>
-            {
-                return Ok((restored, false, true, None));
-            }
-            Ok(()) => {
-                agy_fallback = Some("post-install verification failed".to_string());
-            }
-            Err(e) => agy_fallback = Some(e),
-        }
-    }
-
-    let backup = backup_path_for(req.dst);
-    let has_existing = lstat_safe(req.dst).is_some();
-    if has_existing && let Err(err) = rename_with_lock_retry(req.dst, &backup) {
-        if req.in_place_fallback
-            && dst_stat
-                .as_ref()
-                .is_some_and(|st| st.is_dir() && !st.file_type().is_symlink())
-            && is_locked_err(&err)
-        {
-            let res = bundle::collect_staged_sync_rel_paths(stage.path()).and_then(|rels| {
-                let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
-                bundle::sync_staged_dir_in_place_atomically(
-                    stage.path(),
-                    req.dst,
-                    Some(&native_binary_path(stage.path())),
-                    &refs,
-                )
-            });
-            if let Err(e) = res {
-                let msg = e.to_string();
-                if msg.contains("rollback incomplete") {
-                    let _ = stage.keep();
-                }
-                return Err(map_fs_err("sync files to", req.dst, &e));
-            }
-            return Ok((restored, true, false, agy_fallback));
-        }
-        return Err(map_fs_err("back up existing", req.dst, &err));
-    }
-    if let Err(err) = rename_with_lock_retry(stage.path(), req.dst) {
-        if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
-            return Err(format!(
-                "Failed to install staged directory into {}: {err}; failed to restore backup from {}: {rb}",
-                req.dst.display(),
-                backup.display()
-            ));
-        }
-        return Err(format!(
-            "Failed to install staged directory into {}: {err}",
-            req.dst.display()
-        ));
-    }
-    let _ = stage.keep();
-    if has_existing
-        && let Err(e) = remove_target_path(&backup, req.quiet)
-        && !req.quiet
-    {
-        eprintln!(
-            "Warning: installed {}, but failed to remove backup {}: {e}",
-            req.dst.display(),
-            backup.display()
-        );
-    }
-    Ok((restored, false, false, agy_fallback))
+pub(super) fn rules_to_keep(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>, String> {
+    rules::snapshot_local_rules_strict(dir, "replace")
 }
 
 /// Makes the plugin of an isolated profile equal to the one at `primary`.
@@ -488,6 +338,7 @@ fn replace_isolated(
         dst: dir,
         prefs,
         preserved: &preserved,
+        allow_clean_global_git_clone: false,
         in_place_fallback: false,
         prefer_agy: false,
         quiet,
@@ -561,12 +412,14 @@ fn guard_not_ancestor(target: &Path, repo: &Path, verb: &str) -> Result<bool, St
 pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     let source = bundle::resolve_plugin_source();
     let dst = resolve_path(&opts.target_dir.to_string_lossy(), None);
+    let is_global = !opts.is_project && !opts.is_custom_target;
     let mut same_dir = false;
     let repo = resolve_source_repo_root();
     let repo_real = fs::canonicalize(&repo).unwrap_or(repo);
     if (path_exists(&repo_real.join("src")) || path_exists(&repo_real.join("Cargo.toml")))
         && guard_not_ancestor(&dst, &repo_real, "install into")?
         && !matches!(source, bundle::PluginSource::Directory(_))
+        && !(is_global && is_clean_global_git_clone(&dst))
     {
         return Err(source_copy_error("overwrite", &dst));
     }
@@ -597,7 +450,6 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    let is_global = !opts.is_project && !opts.is_custom_target;
     let agy_probe = agy_cli::probe_agy_cli();
     let lock = recovery::lock_plugin(&dst, opts.quiet)?;
     #[cfg(windows)]
@@ -613,13 +465,14 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
         if let Some(lock) = &lock {
             recovery::clean_up_interrupted_install(lock, &dst, opts.quiet)?;
         }
-        assert_removable_target(&dst)?;
+        assert_removable_target_with_mode(&dst, is_global)?;
         let preserved = rules_to_keep(&dst)?;
         let (restored, in_place, via_agy, agy_fallback) = stage_and_swap(&StageReq {
             source: &source,
             dst: &dst,
             prefs: &prefs,
             preserved: &preserved,
+            allow_clean_global_git_clone: is_global,
             in_place_fallback: true,
             prefer_agy: is_global && !opts.skip_enable && agy_probe.available,
             quiet: opts.quiet,
@@ -734,16 +587,19 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
                 iso_targets.len()
             );
         }
-        if outcome
+        match outcome
             .report
             .get("updater")
             .and_then(|u| u.get("mode"))
             .and_then(Value::as_str)
-            == Some("notify")
         {
-            println!(
+            Some("auto") => println!(
+                "  - Updates (auto)           : Background auto-updates are enabled (opt out with `agy-fast config --auto-update notify` or `off`)."
+            ),
+            Some("notify") => println!(
                 "  - Updates (manual/notify)  : Run `agy-fast update`, or `agy-fast config --auto-update auto`."
-            );
+            ),
+            _ => {}
         }
     }
     Ok(())

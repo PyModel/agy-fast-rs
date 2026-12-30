@@ -203,7 +203,7 @@ Token savings are reported in two strictly separated channels and are never merg
 | `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
 | `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
 | `AGY_FAST_ROUTING_REMINDERS` | Set to `on` / `off` to control reminders to batch shell searches in long sessions (default `on`) |
-| `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`) |
+| `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`; default `auto`) |
 | `AGY_FAST_TELEMETRY`, `AGY_FAST_TOOL_LOADING`, `AGY_FAST_PROFILE`, `AGY_FAST_RULES_PROFILE`, `AGY_FAST_EDITS_FORMAT`, `AGY_FAST_UPDATE_CHANNEL`, `AGY_FAST_UPDATE_INTERVAL_HOURS`, `AGY_FAST_REPO` | Override the saved setting of `config --telemetry`, `--tool-loading`, `--profile`, `--rules-profile`, `--edits-format`, `--channel`, `--interval` and `--repo` |
 | `AGY_FAST_TELEMETRY_DIR` | Read and write telemetry events in one directory |
 | `AGY_FAST_SPILL_DIR` | Override the directory of the spill files |

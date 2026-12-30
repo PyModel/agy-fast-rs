@@ -106,9 +106,9 @@ agy-fast uninstall
 
 ## 14. `doctor` Reports a Damaged, Unreachable or Disabled Plugin
 
-- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that the plugin or its server is disabled.
-- **Cause:** Antigravity cannot load the plugin in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`.
-- **Fix:** Run the command in the message: `agy-fast install --force` restores the files, also when `plugin.json` is lost or damaged, and enables a server that has `"disabled": true` in `mcp_config.json`. `agy plugin enable agy-fast` enables the plugin. If `plugin.json` names another plugin, `install` does not replace the directory. Move the directory away first, as the message says. Then start a new session.
+- **Symptom:** `agy-fast doctor` exits `1` and names `plugin.json`, `mcp_config.json` or `hooks.json`, or says that the plugin or its server is disabled (including in the global `~/.gemini/config/mcp_config.json`).
+- **Cause:** Antigravity cannot load the plugin or expose `agy-fast_fast` in this state, even when the `agy-fast-mcp` binary works. `agy plugin validate` accepts some of these states, for example an empty `mcp_config.json`, and `doctor` also fails if `~/.gemini/config/mcp_config.json` disables `agy-fast_fast` (`"disabled": true` under `mcpServers.agy-fast_fast`).
+- **Fix:** Run the command in the message: `agy-fast install --force` restores the plugin files, also when `plugin.json` is lost or damaged, and enables a server that has `"disabled": true` in the plugin's `mcp_config.json`. `agy plugin enable agy-fast` enables the plugin. If `~/.gemini/config/mcp_config.json` disables `agy-fast_fast`, edit that file manually to remove `"disabled": true` under `mcpServers.agy-fast_fast` (`doctor` never edits your global `mcp_config.json`). If `plugin.json` names another plugin, `install` does not replace the directory. Move the directory away first, as the message says. Then start a new session.
 - **Warnings:** Lines that start with `Warning` do not change the exit code. They show a loss that leaves the tools usable: missing rules, single tools in `disabledTools`, saved settings that cannot be read, a `SessionStart` hook that is slower than its limit, or an `agy` that gave no validation result.
 
 ## 15. macOS Says That `agy-fast-mcp` Was "Not Opened"
@@ -138,3 +138,21 @@ agy-fast uninstall
   Do not use `mcp(agy-fast_fast/*)` for read-only sessions: it also approves `apply_edits` and `run_checks`, which change files and run commands.
 
 Until the rules are there, the startup message tells a plan-mode session to use the built-in file tools, and routing reminders stay silent. With the three rules, the message tells the session to call only these tools, because a refused `apply_edits` or `run_checks` call ends the run too. agy-fast cannot see rules from `agy --settings` or the `--dangerously-skip-permissions` flag, so such a session gets the same message.
+
+## 17. Installed via `agy plugin install <url>` and Auto-Update or Tools Do Not Run
+
+- **Symptom:** You installed the plugin with `agy plugin install https://github.com/PyModel/agy-fast-rs`, and new releases never auto-install, or the MCP tools and `SessionStart` hook never run.
+- **Cause:** Installing from the GitHub URL has four common failure modes:
+  1. Antigravity (`agy`) clones the repository once into `~/.gemini/config/plugins/agy-fast` and has no built-in plugin auto-updater.
+  2. Cloning the source repository bundles no `agy-fast-mcp` binary, so hooks fail open and exit `{}` (and the MCP server cannot start) unless `agy-fast-mcp` is already on `PATH`.
+  3. Older versions — and dirty git clones with local edits, untracked files (outside `rules/*.local.md`), stashes, or unpushed commits — cannot self-update in place. Clean clones on current releases automatically convert into a native bundle when `agy-fast-mcp` is on `PATH`.
+  4. Older versions defaulted `autoUpdate` to `notify`. Current versions default to `auto`, while an explicitly saved `notify` setting stays in effect until you change it.
+- **Fix:** Switch cleanly to a self-contained native installation:
+
+  ```sh
+  agy plugin uninstall agy-fast
+  curl -fsSL https://raw.githubusercontent.com/PyModel/agy-fast-rs/main/scripts/install.sh | bash
+  agy-fast config --auto-update auto
+  ```
+
+  Check `~/.gemini/config/mcp_config.json` and remove `"disabled": true` under `mcpServers.agy-fast_fast` if present, then start a new session and verify with `agy-fast doctor`.

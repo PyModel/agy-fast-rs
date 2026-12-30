@@ -73,6 +73,8 @@ pub(crate) struct CapturedOutput {
     pub(crate) status: ExitStatus,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
     pub(crate) elapsed_ms: u64,
 }
 
@@ -189,9 +191,17 @@ fn capture_inner(
     let spawn_rd = |mut p: Box<dyn Read + Send>| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let cap = usize::try_from(AGY_PIPE_CAP_BYTES).unwrap_or(512 * 1024);
             let mut buf = Vec::new();
-            let _ = p.by_ref().take(AGY_PIPE_CAP_BYTES).read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            let _ = p
+                .by_ref()
+                .take(AGY_PIPE_CAP_BYTES + 1)
+                .read_to_end(&mut buf);
+            let truncated = buf.len() > cap;
+            if truncated {
+                buf.truncate(cap);
+            }
+            let _ = tx.send((buf, truncated));
         });
         rx
     };
@@ -204,8 +214,8 @@ fn capture_inner(
         wait_child_with_timeout(&mut child, timeout, label, group).map_err(CaptureError::Other)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + AGY_PIPE_RECV_TIMEOUT;
-    let recv = |rx: Option<mpsc::Receiver<Vec<u8>>>, stream: &str| {
-        rx.map_or(Ok(Vec::new()), |r| {
+    let recv = |rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>, stream: &str| {
+        rx.map_or(Ok((Vec::new(), false)), |r| {
             r.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| {
                     CaptureError::Other(format!(
@@ -214,10 +224,14 @@ fn capture_inner(
                 })
         })
     };
+    let (stdout, stdout_truncated) = recv(stdout_rx, "stdout")?;
+    let (stderr, stderr_truncated) = recv(stderr_rx, "stderr")?;
     Ok(CapturedOutput {
         status,
-        stdout: recv(stdout_rx, "stdout")?,
-        stderr: recv(stderr_rx, "stderr")?,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
         elapsed_ms,
     })
 }

@@ -25,7 +25,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_agy-fast-mcp");
 const MINUTE_MS: i64 = 60 * 1000;
 
 struct Setup {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     home: PathBuf,
     prefix: PathBuf,
     plugin: PathBuf,
@@ -43,7 +43,7 @@ impl Setup {
             home,
             prefix: root.path().join("brew"),
             plugin,
-            _root: root,
+            root,
         })
     }
 
@@ -211,6 +211,88 @@ fn a_plugin_that_the_updater_cannot_replace_gets_no_early_check() -> TestResult 
     fs::rename(&setup.plugin, &real)?;
     std::os::unix::fs::symlink(&real, &setup.plugin)?;
     assert!(!setup.is_due("0.9.2", &[], &state), "linked plugin");
+    Ok(())
+}
+
+#[test]
+fn a_clean_git_clone_gets_the_early_homebrew_check_and_a_dirty_clone_does_not() -> TestResult {
+    let setup = Setup::new()?;
+    setup.brew_link("0.9.3")?;
+    let state = checked_an_hour_ago(None)?;
+
+    let origin = setup.root.path().join("origin");
+    fs::create_dir_all(&origin)?;
+    let run_git = |cwd: &Path, args: &[&str]| -> TestResult {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false"])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd.output_busy_retry()?;
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&origin, &["init", "-b", "main"])?;
+    run_git(&origin, &["config", "user.email", "test@example.com"])?;
+    run_git(&origin, &["config", "user.name", "Test"])?;
+    fs::write(
+        origin.join("plugin.json"),
+        r#"{"name":"agy-fast","version":"0.9.2"}"#,
+    )?;
+    run_git(&origin, &["add", "."])?;
+    run_git(&origin, &["commit", "-m", "init"])?;
+
+    let bare = setup.root.path().join("origin.git");
+    run_git(
+        setup.root.path(),
+        &[
+            "clone",
+            "--bare",
+            &origin.to_string_lossy(),
+            &bare.to_string_lossy(),
+        ],
+    )?;
+
+    fs::remove_dir_all(&setup.plugin)?;
+    run_git(
+        setup.root.path(),
+        &[
+            "clone",
+            &bare.to_string_lossy(),
+            &setup.plugin.to_string_lossy(),
+        ],
+    )?;
+    assert!(
+        setup.is_due("0.9.2", &[], &state),
+        "clean git clone should trigger early Homebrew check"
+    );
+
+    fs::write(setup.plugin.join("local-note.txt"), "dirty")?;
+    assert!(
+        !setup.is_due("0.9.2", &[], &state),
+        "dirty git clone must not trigger early Homebrew check"
+    );
     Ok(())
 }
 
