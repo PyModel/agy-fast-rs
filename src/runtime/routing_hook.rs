@@ -284,11 +284,7 @@ fn append_marker(path: &Path, marker: u8) -> bool {
         .is_ok()
 }
 
-/// Adds a marker and says whether it was written.
-fn record(conversation: &str, marker: u8) -> bool {
-    let Some(dir) = state_dir(true) else {
-        return false;
-    };
+fn record_in_dir(dir: &Path, conversation: &str, marker: u8) -> bool {
     let path = dir.join(conversation);
     let meta = std::fs::symlink_metadata(&path);
     // A full file takes no more markers, so one long conversation stays within the read bound.
@@ -296,9 +292,17 @@ fn record(conversation: &str, marker: u8) -> bool {
         return false;
     }
     if meta.is_err() {
-        prune::prune_stale(&dir, &path);
+        prune::prune_stale(dir, &path);
     }
     true
+}
+
+/// Adds a marker and says whether it was written.
+fn record(conversation: &str, marker: u8) -> bool {
+    let Some(dir) = state_dir(true) else {
+        return false;
+    };
+    record_in_dir(&dir, conversation, marker)
 }
 
 /// The reminder for a session that has no MCP tools: naming one would cost a failed call.
@@ -533,10 +537,13 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     }
     // Record the reminder before showing it, so a failed write cannot repeat it every call.
-    if !record(conversation, REMINDED) {
+    let Some(anchor_dir) = dir.or_else(|| state_dir(true)) else {
+        return EMPTY.into();
+    };
+    if !record_in_dir(&anchor_dir, conversation, REMINDED) {
         return EMPTY.into();
     }
-    streak::save_anchor(state_dir(false).as_deref(), conversation, due.next_anchor);
+    streak::save_anchor(Some(anchor_dir.as_path()), conversation, due.next_anchor);
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
     let text = streak::reminder_text(due, &cli, session_lacks_mcp(payload, &markers));
     inject("routing_reminder", &text, payload, started)

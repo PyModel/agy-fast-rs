@@ -84,14 +84,135 @@ impl StdinPayloadRead {
     }
 }
 
-fn ends_with_close_brace(buf: &[u8]) -> bool {
-    for &b in buf.iter().rev() {
-        if matches!(b, 0x20 | 0x09 | 0x0a | 0x0d) {
-            continue;
+/// Incremental byte-level tracker for a top-level JSON object (`{ ... }`).
+///
+/// Tracks leading ASCII whitespace (plus optional leading UTF-8 BOM), brace nesting depth,
+/// string quoting, and backslash escapes across arbitrary chunk boundaries so `serde_json`
+/// only parses once when the outer `{...}` closes (avoiding O(N^2) re-parses on chunked input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectScanState {
+    Leading {
+        bom_matched: u8,
+    },
+    InObject {
+        depth: usize,
+        in_string: bool,
+        escaped: bool,
+    },
+    Complete,
+    DeferToEof,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JsonObjectTracker {
+    state: ObjectScanState,
+}
+
+impl Default for JsonObjectTracker {
+    fn default() -> Self {
+        Self {
+            state: ObjectScanState::Leading { bom_matched: 0 },
         }
-        return b == 0x7d;
     }
-    false
+}
+
+impl JsonObjectTracker {
+    fn feed(&mut self, bytes: &[u8]) {
+        const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+        for &b in bytes {
+            match self.state {
+                ObjectScanState::Leading { bom_matched } => {
+                    if bom_matched == 0 && matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                        continue;
+                    }
+                    if let Some(&expected) = UTF8_BOM.get(usize::from(bom_matched))
+                        && b == expected
+                    {
+                        self.state = ObjectScanState::Leading {
+                            bom_matched: bom_matched + 1,
+                        };
+                    } else if bom_matched == 3 && matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                        // Skip ASCII whitespace following a leading UTF-8 BOM.
+                    } else if (bom_matched == 0 || bom_matched == 3) && b == b'{' {
+                        self.state = ObjectScanState::InObject {
+                            depth: 1,
+                            in_string: false,
+                            escaped: false,
+                        };
+                    } else {
+                        self.state = ObjectScanState::DeferToEof;
+                        break;
+                    }
+                }
+                ObjectScanState::InObject {
+                    mut depth,
+                    mut in_string,
+                    mut escaped,
+                } => {
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_string = false;
+                        }
+                        self.state = ObjectScanState::InObject {
+                            depth,
+                            in_string,
+                            escaped,
+                        };
+                    } else {
+                        match b {
+                            b'"' => {
+                                self.state = ObjectScanState::InObject {
+                                    depth,
+                                    in_string: true,
+                                    escaped: false,
+                                };
+                            }
+                            b'{' => {
+                                depth = depth.saturating_add(1);
+                                self.state = ObjectScanState::InObject {
+                                    depth,
+                                    in_string: false,
+                                    escaped: false,
+                                };
+                            }
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    self.state = ObjectScanState::Complete;
+                                } else {
+                                    self.state = ObjectScanState::InObject {
+                                        depth,
+                                        in_string: false,
+                                        escaped: false,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ObjectScanState::Complete => {
+                    if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                        self.state = ObjectScanState::DeferToEof;
+                        break;
+                    }
+                }
+                ObjectScanState::DeferToEof => break,
+            }
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        matches!(self.state, ObjectScanState::Complete)
+    }
+
+    fn defer_to_eof(&mut self) {
+        self.state = ObjectScanState::DeferToEof;
+    }
 }
 
 fn parse_complete_json_object(buf: &[u8]) -> Option<Value> {
@@ -114,6 +235,7 @@ async fn read_stdin_payload_from_with_status<R: AsyncRead + Unpin>(
     let read_cap = max_bytes.saturating_add(1);
     let mut collected = Vec::new();
     let mut chunk = vec![0u8; STDIN_READ_CHUNK_BYTES.min(read_cap.max(1))];
+    let mut tracker = JsonObjectTracker::default();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
     let mut truncated = false;
@@ -149,12 +271,16 @@ async fn read_stdin_payload_from_with_status<R: AsyncRead + Unpin>(
                     truncated = true;
                     break;
                 }
+                tracker.feed(got);
                 // Return immediately once a complete JSON object arrives instead of waiting
                 // the full timeout when a host keeps stdin open without EOF.
-                if ends_with_close_brace(got)
-                    && let Some(parsed) = parse_complete_json_object(&collected)
-                {
-                    return (StdinPayloadRead::Ok(parsed), false);
+                if tracker.is_complete() {
+                    if let Some(parsed) = parse_complete_json_object(&collected) {
+                        return (StdinPayloadRead::Ok(parsed), false);
+                    }
+                    // Balanced braces with invalid UTF-8/JSON syntax cannot become valid by
+                    // appending trailing whitespace; defer final classification to EOF/timeout.
+                    tracker.defer_to_eof();
                 }
             }
         }
@@ -353,12 +479,18 @@ async fn run_session_start_with_read(
         ..SnapshotOptions::default()
     };
     let rules_dir = workspace_dir.clone();
-    let updater_prep_fut = async {
-        if is_subagent {
-            return (false, None);
-        }
-        let updater_plugin_dir = plugin_dir.clone();
-        tokio::task::spawn_blocking(move || {
+    let transcript_path = pick_str_field(payload, "transcriptPath", "transcript_path");
+    let artifact_directory_path =
+        pick_str_field(payload, "artifactDirectoryPath", "artifact_directory_path");
+    let model_name = pick_str_field(payload, "modelName", "model_name");
+    let access = PlanAccess::detect(payload);
+    let plan = access != PlanAccess::Normal;
+    let updater_plugin_dir = plugin_dir.clone();
+    let blocking_prep_fut = tokio::task::spawn_blocking(move || {
+        let oversized_rule_files = detect_oversized_workspace_rule_files(&rules_dir);
+        let (lazy_tools, updater_prep) = if is_subagent {
+            (false, None)
+        } else {
             let _ = crate::utils::spill::prune_expired_spill_files(
                 None,
                 None,
@@ -368,29 +500,18 @@ async fn run_session_start_with_read(
             let settings = resolve_updater_settings(&env);
             let lazy = settings.tool_loading == crate::phase2::updater::ToolLoadingMode::Lazy;
             if settings.mode == AutoUpdateMode::Off {
-                return (lazy, None);
+                (lazy, None)
+            } else {
+                let current_version = read_installed_version(&updater_plugin_dir);
+                if claim_background_check(&settings, &updater_plugin_dir, &current_version, &env) {
+                    let _ = spawn_background_update_check(&updater_plugin_dir, &env);
+                }
+                (lazy, Some((updater_plugin_dir, env, current_version)))
             }
-            let current_version = read_installed_version(&updater_plugin_dir);
-            if claim_background_check(&settings, &updater_plugin_dir, &current_version, &env) {
-                let _ = spawn_background_update_check(&updater_plugin_dir, &env);
-            }
-            (lazy, Some((updater_plugin_dir, env, current_version)))
-        })
-        .await
-        .unwrap_or_default()
-    };
-
-    let transcript_path = pick_str_field(payload, "transcriptPath", "transcript_path");
-    let artifact_directory_path =
-        pick_str_field(payload, "artifactDirectoryPath", "artifact_directory_path");
-    let model_name = pick_str_field(payload, "modelName", "model_name");
-    let access = PlanAccess::detect(payload);
-    let plan = access != PlanAccess::Normal;
-    let compat_notice_fut = async move {
-        tokio::task::spawn_blocking(move || {
-            if plan {
-                return None;
-            }
+        };
+        let compat_notice = if plan {
+            None
+        } else {
             let config_edits_format = read_saved_edits_format_sync(None);
             let host_compat = resolve_host_compat(&HostSignals {
                 client_name: None,
@@ -403,11 +524,14 @@ async fn run_session_start_with_read(
                     .map(|m| edits_format_mode_str(m).to_owned()),
             });
             format_session_start_compat_notice(&host_compat)
-        })
-        .await
-        .ok()
-        .flatten()
-    };
+        };
+        (
+            oversized_rule_files,
+            lazy_tools,
+            updater_prep,
+            compat_notice,
+        )
+    });
 
     let swarm_ws = workspace_dir.clone();
     let swarm_plugin = plugin_dir.clone();
@@ -425,14 +549,13 @@ async fn run_session_start_with_read(
         }
     };
 
-    let (snapshot_opt, oversized_rule_res, (lazy_tools, updater_prep), compat_notice, ()) = tokio::join!(
+    let (snapshot_opt, blocking_prep_res, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
-        tokio::task::spawn_blocking(move || detect_oversized_workspace_rule_files(&rules_dir)),
-        updater_prep_fut,
-        compat_notice_fut,
+        blocking_prep_fut,
         swarm_fut,
     );
-    let oversized_rule_files = oversized_rule_res.unwrap_or_default();
+    let (oversized_rule_files, lazy_tools, updater_prep, compat_notice) =
+        blocking_prep_res.unwrap_or_default();
     let rule_limit_notice = format_rule_limit_notice(&oversized_rule_files);
 
     // Mutate update-notice state only after concurrent work completes, right before writing the
@@ -440,12 +563,7 @@ async fn run_session_start_with_read(
     let update_notice = if !stable_prefix_only
         && let Some((updater_plugin_dir, env, current_version)) = updater_prep
     {
-        tokio::task::spawn_blocking(move || {
-            consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
-        })
-        .await
-        .ok()
-        .flatten()
+        consume_snapshot_update_notice(&updater_plugin_dir, &current_version, &env)
     } else {
         None
     };
@@ -590,5 +708,90 @@ mod tests {
         let timed = read_stdin_payload_from(reader, 25, MAX_STDIN_BYTES).await;
         assert_eq!(timed, StdinPayloadRead::TimedOut { bytes: 0 });
         assert_eq!(timed.payload().err().map(|f| f.code), Some("stdin_timeout"));
+    }
+
+    #[test]
+    fn json_object_tracker_handles_braces_in_strings_escapes_and_splits() {
+        let mut tracker = JsonObjectTracker::default();
+        // Leading whitespace + nested braces + escaped quotes/backslashes + UTF-8 split across chunks.
+        let chunks: &[&[u8]] = &[
+            b"  \n\t",
+            b"{\"code\":\"fn a() { } \\\"}\\\"",
+            b" \\\\",
+            b"\",\"emoji\":\"\xf0\x9f",
+            b"\x98\x80\",\"nested\":{\"arr\":[{\"k\":1}]",
+            b"}}  \n",
+        ];
+        for (idx, chunk) in chunks.iter().enumerate() {
+            tracker.feed(chunk);
+            assert_eq!(
+                tracker.is_complete(),
+                idx + 1 == chunks.len(),
+                "chunk {idx} state={:?}",
+                tracker.state
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_stdin_returns_early_on_balanced_object_with_braces_in_strings() {
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        struct StalledChunkReader {
+            chunks: VecDeque<Vec<u8>>,
+        }
+
+        impl AsyncRead for StalledChunkReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                if let Some(chunk) = this.chunks.pop_front() {
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        this.chunks.push_front(chunk[take..].to_vec());
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                // Keep pipe open without EOF to prove early completion without waiting for timeout.
+                Poll::Pending
+            }
+        }
+
+        let payload = json!({
+            "cwd": "/tmp",
+            "prompt": "fn main() { let s = \"\\\"}\\\\\"; println!(\"😀\"); }",
+            "nested": [{"a": 1}, {"b": {"c": "}"}}]
+        })
+        .to_string();
+        // Split right after every `}` as well as inside multi-byte UTF-8 and escapes.
+        let raw = format!(" \t\n{payload}\n");
+        let bytes = raw.as_bytes();
+        let chunks: VecDeque<Vec<u8>> = bytes.chunks(3).map(<[u8]>::to_vec).collect();
+        let (read, timed_out) = read_stdin_payload_from_with_status(
+            StalledChunkReader { chunks },
+            2_000,
+            MAX_STDIN_BYTES,
+        )
+        .await;
+        assert!(
+            !timed_out,
+            "balanced object must complete without timing out"
+        );
+        assert_eq!(
+            read,
+            StdinPayloadRead::Ok(serde_json::from_str(&payload).unwrap_or(Value::Null))
+        );
+
+        // Non-object JSON still parses cleanly on EOF.
+        let arr =
+            read_stdin_payload_from(std::io::Cursor::new(b"[1, 2, 3]"), 100, MAX_STDIN_BYTES).await;
+        assert_eq!(arr, StdinPayloadRead::Ok(json!([1, 2, 3])));
     }
 }

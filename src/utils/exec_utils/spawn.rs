@@ -171,10 +171,12 @@ fn spawn_drain_task<R: AsyncRead + Unpin + Send + 'static>(
                             if tail_cap > 0 {
                                 let StreamBuffer { bytes, tail, .. } = &mut *guard;
                                 let end = super::decode::strip_trailing_incomplete_utf8(
-                                    &bytes[..head_cap],
+                                    bytes.get(..head_cap).unwrap_or(bytes),
                                 )
                                 .len();
-                                tail.push(&bytes[end..]);
+                                if let Some(moved) = bytes.get(end..) {
+                                    tail.push(moved);
+                                }
                                 bytes.truncate(end);
                                 tail.push(overflow);
                             }
@@ -211,7 +213,9 @@ fn take_stream_buffer(shared: &Arc<Mutex<StreamBuffer>>) -> (Vec<u8>, bool) {
         bytes.extend_from_slice(
             format!("\n... [truncated {omitted} middle bytes] ...\n").as_bytes(),
         );
-        bytes.extend_from_slice(&suffix[skip..]);
+        if let Some(clean_suffix) = suffix.get(skip..) {
+            bytes.extend_from_slice(clean_suffix);
+        }
     }
     (bytes, truncated)
 }

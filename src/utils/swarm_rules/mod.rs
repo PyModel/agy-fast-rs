@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -46,8 +44,7 @@ pub(super) const SWARM_RULES_TARGET_MAX_BYTES: u64 = 256 * 1024;
 pub(super) const SWARM_RULES_GIT_META_MAX_BYTES: u64 = 8 * 1024;
 pub(super) const GIT_CHECK_TIMEOUT_MS: u64 = 350;
 
-pub(super) static GITDIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
+pub(super) use crate::utils::fs_utils::GITDIR_RE;
 
 /// One persisted record of an injected/updated workspace `GEMINI.md` rule block.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

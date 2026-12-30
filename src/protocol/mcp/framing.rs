@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{
     Arc, BUFFER_COMPACT_THRESHOLD, BUFFER_SHRINK_THRESHOLD, JoinSet, MAX_HEADER_BYTES,
     OutgoingFrame, READ_CHUNK_BYTES, ServerInner, Value, dispatch_raw_json, js_trim, jsonrpc_error,
@@ -94,8 +96,14 @@ pub(super) fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> b
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
 }
 
+fn decode_frame_text(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+
 fn find_header_separator(slice: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..slice.len() {
+    let mut offset = 0;
+    while let Some(rel) = memchr::memchr2(b'\r', b'\n', slice.get(offset..)?) {
+        let i = offset + rel;
         let rest = slice.get(i..)?;
         if rest.starts_with(b"\r\n\r\n") {
             return Some((i, 4));
@@ -106,6 +114,7 @@ fn find_header_separator(slice: &[u8]) -> Option<(usize, usize)> {
         if rest.starts_with(b"\n\n") {
             return Some((i, 2));
         }
+        offset = i + 1;
     }
     None
 }
@@ -291,10 +300,11 @@ pub(super) async fn drain_buffer(
                 break;
             }
 
-            let body_text =
-                String::from_utf8_lossy(data.get(body_start..body_end).unwrap_or(b"")).into_owned();
+            {
+                let body_text = decode_frame_text(data.get(body_start..body_end).unwrap_or(b""));
+                dispatch_raw_json(inner, &body_text, true, out_tx, join_set).await;
+            }
             buffer.consume(body_end);
-            dispatch_raw_json(inner, &body_text, true, out_tx, join_set).await;
             continue;
         }
 
@@ -344,11 +354,54 @@ pub(super) async fn drain_buffer(
             continue;
         }
 
-        let line_raw = String::from_utf8_lossy(slice.get(..nl_idx).unwrap_or(b"")).into_owned();
-        buffer.consume(nl_idx + 1);
-        let trimmed = js_trim(&line_raw);
-        if !trimmed.is_empty() {
-            dispatch_raw_json(inner, trimmed, false, out_tx, join_set).await;
+        {
+            let line_raw = decode_frame_text(slice.get(..nl_idx).unwrap_or(b""));
+            let trimmed = js_trim(&line_raw);
+            if !trimmed.is_empty() {
+                dispatch_raw_json(inner, trimmed, false, out_tx, join_set).await;
+            }
         }
+        buffer.consume(nl_idx + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_frame_text_borrows_valid_utf8_without_copying() {
+        let valid = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let decoded = decode_frame_text(valid);
+        assert!(matches!(decoded, Cow::Borrowed(_)));
+        assert_eq!(
+            decoded.as_ptr(),
+            valid.as_ptr(),
+            "valid UTF-8 frame must borrow directly from the read buffer"
+        );
+
+        let invalid = b"{\"msg\":\"bad\xffbyte\"}";
+        let lossy = decode_frame_text(invalid);
+        assert!(matches!(lossy, Cow::Owned(_)));
+        assert!(lossy.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn find_header_separator_handles_all_line_ending_variants() {
+        assert_eq!(find_header_separator(b""), None);
+        assert_eq!(find_header_separator(b"Content-Length: 5\r\n"), None);
+        assert_eq!(find_header_separator(b"Content-Length: 5\r\n\r"), None);
+        assert_eq!(
+            find_header_separator(b"Content-Length: 5\r\n\r\n{}"),
+            Some((17, 4))
+        );
+        assert_eq!(
+            find_header_separator(b"Content-Type: a\r\nContent-Length: 5\r\n\r\n"),
+            Some((34, 4))
+        );
+        assert_eq!(find_header_separator(b"a\r\n\nb"), Some((1, 3)));
+        assert_eq!(find_header_separator(b"a\n\r\nb"), Some((1, 3)));
+        assert_eq!(find_header_separator(b"a\n\nb"), Some((1, 2)));
+        assert_eq!(find_header_separator(b"a\r\r\n\nb"), Some((2, 3)));
     }
 }

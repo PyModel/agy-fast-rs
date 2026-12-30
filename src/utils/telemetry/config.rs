@@ -1,0 +1,84 @@
+//! Telemetry opt-in/opt-out configuration and process-exit flush helper.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::storage::resolve_telemetry_paths;
+use super::writer::close_background;
+use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+use crate::utils::saved_settings::main_home_setting;
+
+const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
+/// Parse a telemetry boolean flag value from config or CLI/env strings.
+#[must_use]
+pub fn parse_telemetry_bool_value(val: &Value) -> Option<bool> {
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    val.as_str().and_then(parse_telemetry_flag_str)
+}
+
+/// Parse a telemetry flag string (`on|off|true|false|1|0|yes|no`).
+#[must_use]
+pub fn parse_telemetry_flag_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// Determine whether local telemetry is enabled (default `true`; opt-out via
+/// `AGY_FAST_TELEMETRY=0|off|false|no` or `"telemetry": false` in the `config.json` of this
+/// home or of `~/.gemini`).
+/// Under a test runner (`CARGO_MANIFEST_DIR`, `NEXTEST_RUN_ID`, `PYTEST_CURRENT_TEST`, or
+/// `AGY_FAST_TEST_MODE=1` set without an explicit cache/telemetry override), defaults to `false`
+/// so unit/integration tests and smoke scripts never pollute the user's real home cache.
+#[must_use]
+#[expect(
+    clippy::implicit_hasher,
+    reason = "matches spill/host_compat Option<&HashMap<String, String>> env API"
+)]
+pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
+    let get = |key: &str| -> Option<String> {
+        match env {
+            Some(map) => map.get(key).cloned(),
+            None => std::env::var(key).ok(),
+        }
+    };
+    if let Some(raw) = get("AGY_FAST_TELEMETRY")
+        && !raw.trim().is_empty()
+    {
+        return parse_telemetry_flag_str(&raw).unwrap_or(true);
+    }
+    if crate::utils::env_flags::is_test_runner_env(env)
+        && get("AGY_FAST_TELEMETRY_DIR").is_none()
+        && get("AGY_FAST_CACHE_DIR").is_none()
+    {
+        return false;
+    }
+    // Store availability is separate from opt-out. Writers still require resolved paths.
+    if let Some(paths) = resolve_telemetry_paths(env)
+        && let Ok(bytes) = read_regular_file_nofollow_bounded(
+            &paths.cache_dir.join("config.json"),
+            TELEMETRY_CONFIG_MAX_BYTES,
+            false,
+        )
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(val) =
+            serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text))
+        && let Some(enabled) = val.get("telemetry").and_then(parse_telemetry_bool_value)
+    {
+        return enabled;
+    }
+    get("AGY_FAST_TELEMETRY_DIR").is_some_and(|v| !v.trim().is_empty())
+        || main_home_setting(env, "telemetry", parse_telemetry_bool_value).unwrap_or(true)
+}
+
+/// Flush pending background telemetry events on process exit.
+pub fn flush_on_shutdown() {
+    close_background(Duration::from_millis(200));
+}
