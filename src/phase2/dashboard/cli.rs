@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -21,8 +22,17 @@ use super::ledger::{
 use super::server::{DashboardServer, DashboardServerConfig};
 use super::{DashboardDataSources, DashboardQueryFilter, DashboardTimeWindow, now_epoch_ms_i64};
 
-fn print_dashboard_help() {
-    println!(
+fn write_report(mut out: impl Write, report: &str) -> Result<(), String> {
+    match writeln!(out, "{report}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("cannot write dashboard output: {err}")),
+    }
+}
+
+fn print_dashboard_help() -> Result<(), String> {
+    write_report(
+        io::stdout().lock(),
         "agy-fast dashboard — zero-dependency live local telemetry & token ledger\n\n\
          Usage:\n  \
          agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]\n  \
@@ -36,8 +46,8 @@ fn print_dashboard_help() {
          --no-open           Do not attempt to open the system browser\n  \
          --export <FILE>     Write a self-contained offline HTML report and exit\n  \
          --json              Emit the unified DashboardSnapshot JSON and exit\n  \
-         -h, --help          Show this help text"
-    );
+         -h, --help          Show this help text",
+    )
 }
 
 #[derive(Debug, Default)]
@@ -281,26 +291,26 @@ fn wait_for_exit_signal() {
 fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
     let parsed = parse_cli_args(args)?;
     if parsed.show_help {
-        print_dashboard_help();
-        return Ok(());
+        return print_dashboard_help();
     }
     let window = resolve_window(&parsed)?;
 
     if parsed.json_mode {
         let snapshot = build_sync_snapshot(window);
         let text = serialize_snapshot_compact(&snapshot)?;
-        println!("{text}");
-        return Ok(());
+        return write_report(io::stdout().lock(), &text);
     }
 
     if let Some(export_path) = parsed.export_path {
         let snapshot = build_sync_snapshot(window);
         let bytes = write_offline_export_file(&export_path, &snapshot)?;
-        println!(
-            "Exported self-contained dashboard ({bytes} B) to {}",
-            export_path.display()
+        return write_report(
+            io::stdout().lock(),
+            &format!(
+                "Exported self-contained dashboard ({bytes} B) to {}",
+                export_path.display()
+            ),
         );
-        return Ok(());
     }
 
     let server_window =
@@ -318,11 +328,13 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
     })?;
 
     let url = server.url();
-    println!("agy-fast dashboard listening on {url}");
-    println!(
-        "Window: {} | Loopback-only, read-only, zero external requests. Press Ctrl-C to stop.",
-        super::build_window_summary(server_window).label
-    );
+    write_report(
+        io::stdout().lock(),
+        &format!(
+            "agy-fast dashboard listening on {url}\nWindow: {} | Loopback-only, read-only, zero external requests. Press Ctrl-C to stop.",
+            super::build_window_summary(server_window).label
+        ),
+    )?;
     if !parsed.no_open {
         try_open_browser(&url);
     }
@@ -339,6 +351,32 @@ pub fn run_dashboard_cli(args: &[String]) -> u8 {
         Err(msg) => {
             eprintln!("Error: {msg}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn handles_early_close_and_propagates_other_errors() {
+        let mut bytes = Vec::new();
+        assert!(write_report(&mut bytes, "{}").is_ok());
+        assert_eq!(bytes, b"{}\n");
+        assert!(write_report(&mut [0_u8; 1][..], "{}").is_err());
+        assert!(write_report(ClosedPipe, "{}").is_ok());
+    }
+
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 }
